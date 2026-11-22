@@ -24,7 +24,7 @@ pub(super) struct ScopedCandidateRead<'a> {
 
 // Only the evidence FTS tier uses this preference; it is neither a grant nor
 // a truth/authority upgrade. Existing exact and normative candidates stay first.
-fn preferred_evidence_filter(
+pub(super) fn preferred_evidence_filter(
     context: &SearchContext,
     filter: &SearchHardFilter,
 ) -> Option<SearchHardFilter> {
@@ -36,6 +36,7 @@ fn preferred_evidence_filter(
         StatementRole::DesiredOutcome | StatementRole::ExplicitConstraint => {
             (&["user"], "user_statement")
         }
+        StatementRole::Hypothesis => (&["assistant"], "agent_claim"),
         _ => return None,
     };
     if filter

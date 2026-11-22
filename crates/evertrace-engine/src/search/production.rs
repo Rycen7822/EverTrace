@@ -630,6 +630,12 @@ impl ProductionSearch {
             SuppressionSnapshot::Unavailable => unreachable!("handled above"),
         };
         let (source_role, authority) = source_filter(context.query_facets.source_boundary);
+        let (task_id, repository_id, worktree_id) = match context.query_facets.scope_boundary {
+            Some(ScopeBoundary::Task { task_id }) => (Some(task_id), None, None),
+            Some(ScopeBoundary::Repository { repository_id }) => (None, Some(repository_id), None),
+            Some(ScopeBoundary::Worktree { worktree_id }) => (None, None, Some(worktree_id)),
+            None => (context.task_id, context.repository_id, context.worktree_id),
+        };
         SearchHardFilter {
             readable_refs: time_scope
                 .and_then(|scope| scope.readable_refs)
@@ -649,9 +655,9 @@ impl ProductionSearch {
                     kinds: SCOPED_OBJECT_KINDS,
                     revisions: Some(grants.object_revisions.clone()),
                 }),
-            task_id: context.task_id.map(|id| id.to_string()),
-            repository_id: context.repository_id.map(|id| id.to_string()),
-            worktree_id: context.worktree_id.map(|id| id.to_string()),
+            task_id: task_id.map(|id| id.to_string()),
+            repository_id: repository_id.map(|id| id.to_string()),
+            worktree_id: worktree_id.map(|id| id.to_string()),
             inherited_global_constraints: BTreeSet::new(),
             source_kind: None,
             source_role,
@@ -705,18 +711,7 @@ impl ProductionSearch {
                 filter.lifecycle = None;
                 filter.authority = None;
                 filter.source_kind = Some("evidence_surface".into());
-                filter.source_role = match role {
-                    None => None,
-                    Some(SourceBoundary::User) => Some("user"),
-                    Some(SourceBoundary::Assistant | SourceBoundary::AgentInferred) => {
-                        Some("assistant")
-                    }
-                    Some(SourceBoundary::Tool) => Some("tool"),
-                    Some(SourceBoundary::Host) => Some("host"),
-                    Some(SourceBoundary::Imported) => Some("imported"),
-                    _ => unreachable!(),
-                }
-                .map(str::to_owned);
+                filter.source_role = role.and_then(evidence_source_role).map(str::to_owned);
                 if let Some(grants) = &self.candidate_grants {
                     filter.readable_refs = Some(grants.evidence_sources.clone());
                 }
@@ -883,24 +878,32 @@ impl ProductionSearch {
                 .filter(|_| !source_only)
                 .chain(evidence.map(|filter| (1, filter)));
             for (channel, filter) in channels {
-                let exact = snapshot.structured(&identifiers, &filter, limit).await?;
-                let fts = if atoms_only
-                    || source_only
-                    || self.exact_object_kind.is_some()
-                    || exact_query_reference(&context).is_some()
-                    || identifier_only_temporal_query(&context)
+                let mut tiers = vec![(0, snapshot.structured(&identifiers, &filter, limit).await?)];
+                if !atoms_only
+                    && !source_only
+                    && self.exact_object_kind.is_none()
+                    && exact_query_reference(&context).is_none()
+                    && !identifier_only_temporal_query(&context)
                 {
-                    Vec::new() // Explicit operands are not lexical queries.
-                } else {
-                    snapshot
-                        .fts(scoped_lexical_query(&context), &filter, limit)
-                        .await
-                        .unwrap_or_else(|_| {
-                            incomplete = true;
-                            Vec::new()
-                        })
-                };
-                for (tier, rows) in [exact, fts].into_iter().enumerate() {
+                    let preferred = (channel == 1)
+                        .then(|| super::retrieval::preferred_evidence_filter(&context, &filter))
+                        .flatten();
+                    for (tier, filter) in preferred
+                        .as_ref()
+                        .map(|value| (1, value))
+                        .into_iter()
+                        .chain([(2, &filter)])
+                    {
+                        match snapshot
+                            .fts(scoped_lexical_query(&context), filter, limit)
+                            .await
+                        {
+                            Ok(rows) => tiers.push((tier, rows)),
+                            Err(_) => incomplete = true,
+                        }
+                    }
+                }
+                for (tier, rows) in tiers {
                     for (rank, row) in rows.into_iter().enumerate() {
                         let order = target_anchor_position(&context, &row)
                             .map_or((tier + 1, rank, channel, 0), |position| {
@@ -1838,7 +1841,7 @@ impl ProductionSearch {
             .iter()
             .map(|id| (id.as_str(), !valid_target_reference(id)))
             .collect::<Vec<_>>();
-        let query = context.protected_query.trim();
+        let query = primary_query(&context).trim();
         let mut ranked = Vec::with_capacity(rows.len());
         for row in &rows {
             let inherited = row.object_kind.as_deref() == Some("atom_revision")
@@ -2111,9 +2114,26 @@ fn target_anchor_position(context: &SearchContext, row: &SearchProjectionRow) ->
         .position(|id| row.matches_reference(id))
 }
 
+// Strip only a protected suffix that agrees with the authoritative request-local facets.
+fn primary_query(context: &SearchContext) -> &str {
+    use evertrace_domain::query::StatementRole;
+
+    let text = &context.protected_query;
+    let facets = &context.query_facets;
+    if let Ok((query, Some(filters))) = super::explicit_search_filters(text)
+        && filters.source == facets.source_boundary
+        && filters.scope == facets.scope_boundary
+        && filters.statement.unwrap_or(StatementRole::Unknown) == facets.statement_role
+    {
+        query
+    } else {
+        text
+    }
+}
+
 fn scoped_lexical_query(context: &SearchContext) -> &str {
     if context.query_facets.answer_shape == Some(AnswerShape::EntityList)
-        && let Some(topic) = super::entity_list_topic(&context.protected_query)
+        && let Some(topic) = super::entity_list_topic(primary_query(context))
     {
         return topic;
     }
@@ -2122,7 +2142,7 @@ fn scoped_lexical_query(context: &SearchContext) -> &str {
 
 pub(super) fn exact_slot_primary(context: &SearchContext) -> &str {
     let facets = &context.query_facets;
-    let text = &context.protected_query;
+    let text = primary_query(context);
     // The protected IR must agree with the existing anchored exact-slot syntax.
     // An undeclared or redacted suffix stays ordinary lexical text.
     if context.budget.follow_ups_remaining != 0
@@ -2142,7 +2162,7 @@ pub(super) fn exact_slot_primary(context: &SearchContext) -> &str {
 }
 
 pub(super) fn exact_query_reference(context: &SearchContext) -> Option<&str> {
-    let reference = context.protected_query.trim();
+    let reference = primary_query(context).trim();
     // A matching sequence anchor binds the source domain, not an implicit answer operand.
     (valid_target_reference(reference)
         && !context
@@ -2172,8 +2192,7 @@ pub(super) fn identifier_only_temporal_query(context: &SearchContext) -> bool {
             .exact_identifiers
             .iter()
             .all(|id| facets.target_anchors.contains(id))
-        && context
-            .protected_query
+        && primary_query(context)
             .split_whitespace()
             .eq(facets.target_anchors.iter().map(String::as_str))
 }
@@ -2182,7 +2201,7 @@ fn exact_identifiers(context: &SearchContext) -> Vec<String> {
     let mut refs = context.query_facets.exact_identifiers.clone();
     refs.push(
         exact_query_reference(context)
-            .unwrap_or(&context.protected_query)
+            .unwrap_or_else(|| primary_query(context))
             .to_owned(),
     );
     refs.sort();
@@ -2258,6 +2277,17 @@ impl DiagnosticFtsFailure {
     }
 }
 
+fn evidence_source_role(boundary: SourceBoundary) -> Option<&'static str> {
+    Some(match boundary {
+        SourceBoundary::User => "user",
+        SourceBoundary::Assistant | SourceBoundary::AgentInferred => "assistant",
+        SourceBoundary::Tool => "tool",
+        SourceBoundary::Host => "host",
+        SourceBoundary::Imported => "imported",
+        SourceBoundary::ProjectPolicy | SourceBoundary::ObjectiveEvidence => return None,
+    })
+}
+
 fn source_filter(boundary: Option<SourceBoundary>) -> (Option<String>, Option<String>) {
     match boundary {
         None => (None, None),
@@ -2267,8 +2297,10 @@ fn source_filter(boundary: Option<SourceBoundary>) -> (Option<String>, Option<St
         }
         Some(SourceBoundary::Imported) => (None, Some("imported_claim".into())),
         Some(SourceBoundary::ProjectPolicy) => (None, Some("project_policy".into())),
-        Some(SourceBoundary::ObjectiveEvidence | SourceBoundary::Tool | SourceBoundary::Host) => {
-            (None, Some("objective_evidence".into()))
+        Some(SourceBoundary::ObjectiveEvidence) => (None, Some("objective_evidence".into())),
+        // An objectively supported object does not identify which raw source role produced it.
+        Some(boundary @ (SourceBoundary::Tool | SourceBoundary::Host)) => {
+            (evidence_source_role(boundary).map(str::to_owned), None)
         }
     }
 }
@@ -2364,20 +2396,14 @@ fn hard_compatible_with_inheritance(
 
 fn source_compatible(row: &SearchProjectionRow, boundary: Option<SourceBoundary>) -> bool {
     match row.row_variant.as_str() {
-        "evidence_surface" => match boundary {
-            None => true,
-            Some(SourceBoundary::User) => row.source_role.as_deref() == Some("user"),
-            Some(SourceBoundary::Assistant | SourceBoundary::AgentInferred) => {
-                row.source_role.as_deref() == Some("assistant")
-            }
-            Some(SourceBoundary::Tool) => row.source_role.as_deref() == Some("tool"),
-            Some(SourceBoundary::Host) => row.source_role.as_deref() == Some("host"),
-            Some(SourceBoundary::Imported) => row.source_role.as_deref() == Some("imported"),
-            Some(SourceBoundary::ProjectPolicy | SourceBoundary::ObjectiveEvidence) => false,
-        },
+        "evidence_surface" => boundary.is_none_or(|boundary| {
+            evidence_source_role(boundary)
+                .is_some_and(|role| row.source_role.as_deref() == Some(role))
+        }),
         "object" => {
-            let (_, authority) = source_filter(boundary);
-            authority.is_none_or(|value| row.authority.as_ref() == Some(&value))
+            let (role, authority) = source_filter(boundary);
+            role.is_none_or(|value| row.source_role.as_ref() == Some(&value))
+                && authority.is_none_or(|value| row.authority.as_ref() == Some(&value))
         }
         _ => false,
     }

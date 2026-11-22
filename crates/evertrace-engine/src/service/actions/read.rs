@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
-use evertrace_domain::query::{TemporalOrdering, TemporalQualifier};
+use evertrace_domain::query::{ScopeBoundary, TemporalOrdering, TemporalQualifier};
 
 use crate::search::read_context::{RelationArchiveBudget, SearchReadAccess};
 
@@ -168,6 +168,41 @@ impl McpActionService {
                 ["search_deadline_exhausted"],
             ));
         }
+        let input = query;
+        let Ok((query, declared_filters)) = crate::search::explicit_search_filters(input) else {
+            return ready(empty_result(
+                request_id,
+                McpServiceStatus::InvalidInput,
+                &label,
+                "unknown",
+                ["invalid_search_filter"],
+            ));
+        };
+        let filters = declared_filters.unwrap_or_default();
+        if declared_filters.is_some() && query.trim() == "@due" {
+            return ready(empty_result(
+                request_id,
+                McpServiceStatus::InvalidInput,
+                &label,
+                "unknown",
+                ["invalid_search_filter"],
+            ));
+        }
+        // A textual filter is not another workspace selector or an authorization grant.
+        let within_workspace = filters.scope.is_none_or(|boundary| match boundary {
+            ScopeBoundary::Task { task_id } => {
+                !scope.anchor.cwd_only && scope.anchor.task_id == Some(task_id)
+            }
+            ScopeBoundary::Repository { repository_id } => {
+                scope.anchor.repository_id == Some(repository_id)
+            }
+            ScopeBoundary::Worktree { worktree_id } => {
+                !scope.anchor.cwd_only && scope.anchor.worktree_id == Some(worktree_id)
+            }
+        });
+        if !within_workspace {
+            return ready(scope_unresolved(request_id));
+        }
         let relation = crate::search::explicit_atom_relation(query, &scope.target_anchors);
         let atom_relation = relation.is_some();
         let atom_history = relation.is_some_and(|(_, kind)| kind == crate::search::ATOM_SUPERSEDES);
@@ -189,6 +224,15 @@ impl McpActionService {
             ]);
         }
         let explicit_relation = atom_relation || physical.is_some() || support.is_some();
+        if declared_filters.is_some() && (physical.is_some() || support.is_some()) {
+            return ready(empty_result(
+                request_id,
+                McpServiceStatus::InvalidInput,
+                &label,
+                "unknown",
+                ["unsupported_filtered_relation"],
+            ));
+        }
         let Ok(temporal) = crate::search::explicit_temporal_query(query, &scope.target_anchors)
         else {
             return ready(empty_result(
@@ -250,16 +294,20 @@ impl McpActionService {
             } else {
                 SearchIntent::StageAssistance
             },
-            raw_query: query.to_owned(),
+            raw_query: input.to_owned(),
             protected_query: String::new(),
             protected_facets: BTreeSet::new(),
             execution: scope
                 .anchor
                 .execution_context(scope.context.frontier, &scope.context.scope),
             query_facets: QueryFacetSet {
-                statement_role: evertrace_domain::query::StatementRole::Unknown,
+                statement_role: filters
+                    .statement
+                    .unwrap_or(evertrace_domain::query::StatementRole::Unknown),
                 parse_status: if explicit_relation || exact_shape || episode_history {
                     FacetParseStatus::Complete
+                } else if declared_filters.is_some() {
+                    FacetParseStatus::Partial
                 } else {
                     FacetParseStatus::Unknown
                 },
@@ -291,8 +339,8 @@ impl McpActionService {
                     .map(|(_, _, qualifier)| qualifier)
                     .collect(),
                 quantity_constraints: quantity,
-                scope_boundary: None,
-                source_boundary: None,
+                scope_boundary: filters.scope,
+                source_boundary: filters.source,
                 answer_shape: if let Some((shape, _, _)) = temporal {
                     Some(shape)
                 } else if count_unit.is_some() {
@@ -327,7 +375,11 @@ impl McpActionService {
             },
         };
         self.protect_search_context(&mut context)?;
-        if atom_time && context.raw_query != context.protected_query {
+        if (atom_time && context.raw_query != context.protected_query)
+            || (declared_filters.is_some()
+                && !crate::search::explicit_search_filters(&context.protected_query)
+                    .is_ok_and(|(_, protected)| protected == declared_filters))
+        {
             return ready(empty_result(
                 request_id,
                 McpServiceStatus::Partial,

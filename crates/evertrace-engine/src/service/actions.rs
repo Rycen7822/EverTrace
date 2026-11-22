@@ -319,10 +319,20 @@ impl McpActionService {
             self.bindings
                 .retain_inventory_report(connection_id, &binding);
         }
-        if action == McpServiceAction::Search
-            && input != "@due"
-            && !work::has_work_refs(action, &input, &refs)
-        {
+        let filtered_search =
+            action == McpServiceAction::Search && crate::search::has_search_filter(&input);
+        let work_search = work::has_work_refs(action, &input, &refs);
+        if filtered_search && work_search {
+            // The explicit Work reader is not the ordinary QueryFacetSet pipeline.
+            return Ok(empty_result(
+                request_id,
+                McpServiceStatus::InvalidInput,
+                "unresolved",
+                "unknown",
+                ["unsupported_filtered_work_search"],
+            ));
+        }
+        if action == McpServiceAction::Search && input != "@due" && !work_search {
             let request = normal_search_scope_request(&binding, &client_cwd);
             let context = self
                 .writer
@@ -343,6 +353,9 @@ impl McpActionService {
                     && binding.anchor.is_some()
                     && !refs.is_empty())
             {
+                if filtered_search {
+                    return Ok(scope_unresolved(request_id));
+                }
                 return Box::pin(
                     self.passive_source_read(request_id, action, binding, input, refs),
                 )

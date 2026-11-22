@@ -1,7 +1,8 @@
 //! Bounded production retrieval and separate request-local diagnostics.
 
 use evertrace_domain::query::{
-    AnswerShape, QueryError, TemporalMode, TemporalOrdering, TemporalQualifier,
+    AnswerShape, QueryError, ScopeBoundary, SourceBoundary, StatementRole, TemporalMode,
+    TemporalOrdering, TemporalQualifier,
 };
 
 mod diagnostic;
@@ -19,6 +20,68 @@ pub use diagnostic::{DiagnosticRetrieval, DiagnosticSession};
 pub use production::{DiagnosticFtsFailure, ProductionSearch, SearchError};
 
 pub(crate) const ATOM_SUPERSEDES: &str = "atom_supersedes";
+
+const FILTER_SEPARATOR: &str = "; filter ";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ExplicitSearchFilters {
+    pub source: Option<SourceBoundary>,
+    pub statement: Option<StatementRole>,
+    pub scope: Option<ScopeBoundary>,
+}
+
+pub(crate) fn has_search_filter(input: &str) -> bool {
+    input.contains(FILTER_SEPARATOR) || input.trim_end().ends_with("; filter")
+}
+
+/// Parse only the reserved suffix of the existing Search input, never the meaning of its prose.
+pub(crate) fn explicit_search_filters(
+    input: &str,
+) -> Result<(&str, Option<ExplicitSearchFilters>), QueryError> {
+    let Some((query, clauses)) = input.split_once(FILTER_SEPARATOR) else {
+        return if has_search_filter(input) {
+            Err(QueryError::Invalid)
+        } else {
+            Ok((input, None))
+        };
+    };
+    let query = query.trim_end();
+    if query.trim().is_empty() || clauses.trim().is_empty() {
+        return Err(QueryError::Invalid);
+    }
+    let mut filters = ExplicitSearchFilters::default();
+    for clause in clauses.split_ascii_whitespace() {
+        let (key, value) = clause.split_once('=').ok_or(QueryError::Invalid)?;
+        match key {
+            "source" if filters.source.is_none() => {
+                filters.source = Some(
+                    serde_json::from_value(serde_json::Value::String(value.into()))
+                        .map_err(|_| QueryError::Invalid)?,
+                );
+            }
+            "statement" if filters.statement.is_none() => {
+                filters.statement = Some(
+                    serde_json::from_value(serde_json::Value::String(value.into()))
+                        .map_err(|_| QueryError::Invalid)?,
+                );
+            }
+            "scope" if filters.scope.is_none() => {
+                let scope = if let Ok(task_id) = value.parse() {
+                    ScopeBoundary::Task { task_id }
+                } else if let Ok(repository_id) = value.parse() {
+                    ScopeBoundary::Repository { repository_id }
+                } else if let Ok(worktree_id) = value.parse() {
+                    ScopeBoundary::Worktree { worktree_id }
+                } else {
+                    return Err(QueryError::Invalid);
+                };
+                filters.scope = Some(scope);
+            }
+            _ => return Err(QueryError::Invalid),
+        }
+    }
+    Ok((query, Some(filters)))
+}
 
 /// The whole request must name the relation and one stable operand. Other prose stays lexical.
 pub(crate) fn explicit_atom_relation<'a>(
