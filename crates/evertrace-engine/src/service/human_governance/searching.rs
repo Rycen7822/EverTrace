@@ -13,7 +13,7 @@ use crate::search::read_context::{
     repository_operation_read, search_observation_access,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 18;
+const SEARCH_HIT_ORDER_REVISION: u32 = 19;
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,

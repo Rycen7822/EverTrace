@@ -354,13 +354,13 @@ impl McpActionService {
                 } else {
                     explicit_relation.then_some(evertrace_domain::query::AnswerShape::SourceSnippet)
                 },
-                lifecycle_boundary: if atom_revision_history {
+                lifecycle_boundary: filters.lifecycle.unwrap_or(if atom_revision_history {
                     LifecycleBoundary::Any
                 } else if episode_history {
                     LifecycleBoundary::Terminal
                 } else {
                     LifecycleBoundary::Active
-                },
+                }),
             },
             task_id: scope.anchor.task_id,
             repository_id: scope.anchor.repository_id,
@@ -450,6 +450,7 @@ impl McpActionService {
         } else if physical.is_none()
             && !atom_relation
             && !supersession
+            && context.query_facets.lifecycle_boundary != LifecycleBoundary::Terminal
             // Methods and Procedures have neither Task coordinates nor a source authority.
             && filters.source.is_none()
             && !matches!(filters.scope, Some(ScopeBoundary::Task { .. }))

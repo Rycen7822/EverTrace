@@ -699,7 +699,7 @@ impl ProductionSearch {
         time_scope: Option<&TemporalReadScope<'_>>,
     ) -> Option<SearchHardFilter> {
         use evertrace_domain::query::SourceBoundary;
-        if self.exact_object_kind.is_some() {
+        if self.exact_object_kind.is_some() || !allows_raw_sources(context) {
             return None;
         }
         match context.query_facets.source_boundary {
@@ -2114,20 +2114,37 @@ fn target_anchor_position(context: &SearchContext, row: &SearchProjectionRow) ->
         .position(|id| row.matches_reference(id))
 }
 
-// Strip only a protected suffix that agrees with the authoritative request-local facets.
-fn primary_query(context: &SearchContext) -> &str {
+// The reserved suffix is syntax only when it agrees with the authoritative request-local facets.
+fn protected_search_filters(
+    context: &SearchContext,
+) -> Option<(&str, super::ExplicitSearchFilters)> {
     use evertrace_domain::query::StatementRole;
 
-    let text = &context.protected_query;
+    let (query, filters) = super::explicit_search_filters(&context.protected_query).ok()?;
+    let filters = filters?;
     let facets = &context.query_facets;
-    if let Ok((query, Some(filters))) = super::explicit_search_filters(text)
-        && filters.source == facets.source_boundary
+    (filters.source == facets.source_boundary
         && filters.scope == facets.scope_boundary
         && filters.statement.unwrap_or(StatementRole::Unknown) == facets.statement_role
-    {
-        query
-    } else {
-        text
+        && filters
+            .lifecycle
+            .is_none_or(|state| state == facets.lifecycle_boundary))
+    .then_some((query, filters))
+}
+
+fn primary_query(context: &SearchContext) -> &str {
+    protected_search_filters(context).map_or(context.protected_query.as_str(), |(query, _)| query)
+}
+
+fn allows_raw_sources(context: &SearchContext) -> bool {
+    match context.query_facets.lifecycle_boundary {
+        LifecycleBoundary::Any => true,
+        LifecycleBoundary::Terminal => false,
+        // The implicit active default keeps the raw evidence channel. A requested
+        // object state cannot be proved by a source snippet with no lifecycle.
+        LifecycleBoundary::Active => {
+            protected_search_filters(context).is_none_or(|(_, filters)| filters.lifecycle.is_none())
+        }
     }
 }
 
@@ -2348,6 +2365,7 @@ fn hard_compatible_with_inheritance(
             .is_some_and(|id| row.worktree_id.as_deref() == Some(id.to_string().as_str()));
     if !inherited_global_constraint && has_route && !route_matches
         || !source_compatible(row, context.query_facets.source_boundary)
+        || row.row_variant == "evidence_surface" && !allows_raw_sources(context)
         || row.row_variant == "object"
             && requires_current_objects(context)
             && row.currentness.as_deref() != Some("current")

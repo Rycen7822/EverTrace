@@ -1,8 +1,8 @@
 //! Bounded production retrieval and separate request-local diagnostics.
 
 use evertrace_domain::query::{
-    AnswerShape, QueryError, ScopeBoundary, SourceBoundary, StatementRole, TemporalMode,
-    TemporalOrdering, TemporalQualifier,
+    AnswerShape, LifecycleBoundary, QueryError, ScopeBoundary, SourceBoundary, StatementRole,
+    TemporalMode, TemporalOrdering, TemporalQualifier,
 };
 
 mod diagnostic;
@@ -28,6 +28,7 @@ pub(crate) struct ExplicitSearchFilters {
     pub source: Option<SourceBoundary>,
     pub statement: Option<StatementRole>,
     pub scope: Option<ScopeBoundary>,
+    pub lifecycle: Option<LifecycleBoundary>,
 }
 
 pub(crate) fn has_search_filter(input: &str) -> bool {
@@ -76,6 +77,12 @@ pub(crate) fn explicit_search_filters(
                     return Err(QueryError::Invalid);
                 };
                 filters.scope = Some(scope);
+            }
+            "lifecycle" if filters.lifecycle.is_none() => {
+                filters.lifecycle = Some(
+                    serde_json::from_value(serde_json::Value::String(value.into()))
+                        .map_err(|_| QueryError::Invalid)?,
+                );
             }
             _ => return Err(QueryError::Invalid),
         }
