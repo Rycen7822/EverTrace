@@ -2066,6 +2066,9 @@ pub(crate) fn read_relation_neighbours(
         RelationDirection::Adjacent => {
             format!("(source_id IN ({endpoints}) OR target_id IN ({endpoints}))")
         }
+        RelationDirection::WithinSources => {
+            format!("(source_id IN ({endpoints}) AND target_id IN ({endpoints}))")
+        }
         RelationDirection::AtomPredecessors => format!("source_id IN ({endpoints})"),
     };
     let kinds_sql = vec!["?"; kinds.len()].join(",");

@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
+use evertrace_domain::query::{TemporalOrdering, TemporalQualifier};
+
 use crate::search::read_context::{RelationArchiveBudget, SearchReadAccess};
 
 use super::*;
@@ -197,8 +199,17 @@ impl McpActionService {
                 ["invalid_temporal_query"],
             ));
         };
-        let validity = temporal.is_some_and(|(_, _, qualifier)| qualifier.is_validity());
-        let atom_revision_history = atom_history || validity;
+        let atom_time = temporal
+            .is_some_and(|(_, _, qualifier)| crate::search::mcp_atom_temporal(&[qualifier]));
+        let supersession = temporal.is_some_and(|(_, _, qualifier)| {
+            matches!(
+                qualifier,
+                TemporalQualifier::OrderBy {
+                    domain: TemporalOrdering::Supersession
+                }
+            )
+        });
+        let atom_revision_history = atom_history || atom_time;
         let count_unit = crate::search::explicit_count_unit(query, &scope.target_anchors);
         let exact_shape = temporal.is_some() || count_unit.is_some();
         let entity_list = crate::search::entity_list_topic(query).is_some();
@@ -301,12 +312,16 @@ impl McpActionService {
                 candidates_remaining: 3,
                 tokens_remaining: 1_200,
                 latency_us_remaining: latency_us,
-                hops_remaining: if explicit_relation { 2 } else { 0 },
+                hops_remaining: if explicit_relation || supersession {
+                    2
+                } else {
+                    0
+                },
                 follow_ups_remaining: u8::from(explicit_exact),
             },
         };
         self.protect_search_context(&mut context)?;
-        if validity && context.raw_query != context.protected_query {
+        if atom_time && context.raw_query != context.protected_query {
             return ready(empty_result(
                 request_id,
                 McpServiceStatus::Partial,
@@ -362,7 +377,7 @@ impl McpActionService {
             .await
             .map(NormalSearchAttempt::Done);
         }
-        if validity {
+        if atom_time {
             search = search.with_exact_object_kind("atom_revision");
         } else if episode_history {
             search = search.with_exact_object_kind("work_episode");
@@ -492,7 +507,7 @@ impl McpActionService {
                 &scope.client_cwd,
             );
             let changed_frontier = changed_frontier.or_else(|| {
-                (validity && fresh.frontier != read_access.frontier)
+                (atom_time && fresh.frontier != read_access.frontier)
                     .then_some("read_access_frontier_changed")
             });
             if fresh_anchor.as_ref() != Some(&scope.anchor) || changed_frontier.is_some() {
@@ -1178,10 +1193,9 @@ impl McpActionService {
         } = input;
         let now = unix_time_us_for_mcp();
         let facets = &context.query_facets;
-        let historical_validity =
-            matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
+        let atom_time = crate::search::mcp_atom_temporal(&facets.temporal_qualifiers);
         let explicit_atom_history = context.intent == SearchIntent::HistoryLookup
-            && (historical_validity
+            && (atom_time
                 || facets.relation_requirements.as_slice() == [crate::search::ATOM_SUPERSEDES]);
         let mut items = Vec::new();
         let mut omitted = BTreeSet::new();
@@ -1213,7 +1227,7 @@ impl McpActionService {
                     // Historical readings quote revisions; even a current root is not guidance.
                     if item.kind == "atom_revision" && explicit_atom_history {
                         item.partition = McpItemPartition::Evidence;
-                        if historical_validity {
+                        if atom_time {
                             item.applicability = None;
                         }
                     }

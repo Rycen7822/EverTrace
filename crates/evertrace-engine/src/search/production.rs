@@ -827,8 +827,10 @@ impl ProductionSearch {
         }
         let atom_relation = !context.query_facets.relation_requirements.is_empty();
         let qualifiers = &context.query_facets.temporal_qualifiers;
-        let validity = matches!(qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
-        let source_order = requested_ordering(qualifiers).filter(|order| {
+        let atom_time = super::mcp_atom_temporal(qualifiers);
+        let ordering = requested_ordering(qualifiers);
+        let supersession = ordering == Some(TemporalOrdering::Supersession);
+        let source_order = ordering.filter(|order| {
             matches!(
                 order,
                 TemporalOrdering::SourceSequence | TemporalOrdering::EventTime
@@ -837,7 +839,8 @@ impl ProductionSearch {
         let count_unit = context.query_facets.count_unit();
         let source_only =
             source_order.is_some() || count_unit == Some(CountUnit::SourceObservation);
-        let atoms_only = validity || atom_relation || count_unit == Some(CountUnit::ObjectRevision);
+        let atoms_only =
+            atom_time || atom_relation || count_unit == Some(CountUnit::ObjectRevision);
         let current_only = requires_current_objects(&context);
         let discover = async {
             let snapshot = self
@@ -957,19 +960,12 @@ impl ProductionSearch {
                     key,
                     kind,
                 } => {
-                    let verified = if validity {
+                    let verified = if atom_time {
                         access
-                            .checked_atom_validity(&revision)
+                            .checked_atom_position(&revision, supersession)
                             .await
-                            .map(|validity| {
-                                temporal_positions.insert(
-                                    revision.clone(),
-                                    TemporalPosition::Object {
-                                        validity: Some(validity),
-                                        revision_order: None,
-                                        contextual: false,
-                                    },
-                                );
+                            .map(|position| {
+                                temporal_positions.insert(revision.clone(), position);
                             })
                     } else if !current_only && kind == "atom_revision" {
                         access.check_revision(&revision).await
@@ -1020,7 +1016,7 @@ impl ProductionSearch {
             .as_micros()
             .try_into()
             .unwrap_or(u64::MAX);
-        if (validity || source_only || count_unit.is_some()) && frontiers.0 != frontiers.1 {
+        if (atom_time || source_only || count_unit.is_some()) && frontiers.0 != frontiers.1 {
             return Ok(ungrounded(deadline_result(
                 context,
                 "search_projection_stale",
@@ -1030,9 +1026,9 @@ impl ProductionSearch {
         }
         let exact_followup = context.budget.follow_ups_remaining > 0;
         let view_context =
-            (validity || atom_relation || source_only || exact_followup || count_unit.is_some())
+            (atom_time || atom_relation || source_only || exact_followup || count_unit.is_some())
                 .then(|| context.clone());
-        let mut result = if source_only || validity {
+        let mut result = if source_only || atom_time {
             SearchResult {
                 layer: RetrievalLayer::B,
                 candidates: Vec::new(),
@@ -1066,7 +1062,14 @@ impl ProductionSearch {
                 source_order == Some(TemporalOrdering::SourceSequence),
                 "source_sequence_coverage_unverified",
             ),
-            (validity && unavailable, "validity_interval_unverified"),
+            (
+                atom_time && unavailable,
+                if supersession {
+                    "revision_order_unverified"
+                } else {
+                    "validity_interval_unverified"
+                },
+            ),
         ] {
             if present {
                 result.degraded_reasons.insert(reason.into());
@@ -1082,12 +1085,12 @@ impl ProductionSearch {
                 checks_remaining,
             });
             let position = |reference: &str| temporal_positions.get(reference).cloned();
-            let time = (validity || source_order.is_some()).then_some(TemporalReadScope {
+            let time = (atom_time || source_order.is_some()).then_some(TemporalReadScope {
                 revision_bridge: None,
                 frontier: frontiers.1,
                 read: &position,
                 readable_refs: None, // The object/evidence filter uses these same-frontier access grants.
-                source_domain: !validity,
+                source_domain: !atom_time,
             });
             if let Some(page) = self
                 .finish_mcp_view(
@@ -1161,8 +1164,8 @@ impl ProductionSearch {
         {
             return None;
         }
-        let validity = time_scope.is_some_and(|scope| !scope.source_domain);
-        if validity {
+        let atom_time = time_scope.is_some_and(|scope| !scope.source_domain);
+        if atom_time {
             // Use the same pinned projection for candidate ranking and the final bounded answer.
             let mut selected = self
                 .search_snapshot(
@@ -1208,7 +1211,7 @@ impl ProductionSearch {
                 .await
                 .ok()?;
         }
-        let page = retrieval.finish(snapshot, access).await.ok()?;
+        let page = Box::pin(retrieval.finish(snapshot, access)).await.ok()?;
         page.validate().then_some(page)
     }
 
@@ -1460,10 +1463,11 @@ impl ProductionSearch {
         } else {
             limit.saturating_mul(4).min(32)
         };
-        let exact_identifiers = if self.exact_object_kind.is_none() {
-            exact_identifiers(&context)
-        } else {
+        let exact_time_operands = identifier_only_temporal_query(&context);
+        let exact_identifiers = if self.exact_object_kind.is_some() || exact_time_operands {
             Vec::new()
+        } else {
+            exact_identifiers(&context)
         };
         let mut structured = Vec::new();
         let mut degraded_reasons = BTreeSet::new();
@@ -1474,7 +1478,10 @@ impl ProductionSearch {
             degraded_reasons.insert("protected_facet_unverifiable".into());
         }
         let mut omitted_refs = BTreeSet::new();
-        if let Some(semantics) = &self.semantics {
+        // A coordinate-only request orders the nominated operands, not inherited guidance.
+        if let Some(semantics) = &self.semantics
+            && !exact_time_operands
+        {
             if semantics.incomplete {
                 degraded_reasons.insert("normative_resolution_incomplete".into());
             }
@@ -1521,7 +1528,7 @@ impl ProductionSearch {
                 .cloned()
                 .collect(),
         ] {
-            if source_rows.len() == 33 {
+            if exact_time_operands || source_rows.len() == 33 {
                 break;
             }
             if references.is_empty() {
@@ -1614,7 +1621,7 @@ impl ProductionSearch {
             || self.exact_object_kind.is_some()
             || exact_query_reference(&context).is_some()
             || exact_support
-            || identifier_only_temporal_query(&context)
+            || exact_time_operands
         {
             Ok(Vec::new())
         } else if force_fts_failure {

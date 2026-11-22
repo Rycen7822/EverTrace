@@ -667,7 +667,17 @@ impl NativeRetrieval<'_> {
                         .iter()
                         .all(|literal| candidate.text.contains(literal)))
         };
-        let mut kinds = self.context.query_facets.relation_requirements.clone();
+        let facets = &self.context.query_facets;
+        let fixed_revision_operands = requested_ordering(&facets.temporal_qualifiers)
+            == Some(TemporalOrdering::Supersession)
+            && (identifier_only_temporal_query(self.context)
+                || self.time_scope.is_some_and(|scope| !scope.source_domain))
+            && self
+                .result
+                .candidates
+                .iter()
+                .all(|candidate| candidate.row_variant == SearchCandidateVariant::Object);
+        let mut kinds = facets.relation_requirements.clone();
         if matches!(
             self.context.query_facets.answer_shape,
             Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
@@ -721,7 +731,10 @@ impl NativeRetrieval<'_> {
             && !self.objects.current_only
             && !self.context.query_facets.target_anchors.is_empty()
             && kinds.as_slice() == [super::ATOM_SUPERSEDES];
-        let direction = if predecessors {
+        let direction = if fixed_revision_operands {
+            // Unnominated neighbours must not spend the relation lookahead of a closed operand set.
+            RelationDirection::WithinSources
+        } else if predecessors {
             RelationDirection::AtomPredecessors
         } else {
             RelationDirection::Adjacent
@@ -739,7 +752,7 @@ impl NativeRetrieval<'_> {
             if kinds.is_empty() || frontier.is_empty() {
                 break;
             }
-            if self.remaining() == 0 {
+            if self.remaining() == 0 && !fixed_revision_operands {
                 self.degraded("relation_candidate_budget_exhausted");
                 break;
             }
@@ -771,7 +784,11 @@ impl NativeRetrieval<'_> {
                 edges.extend(
                     read.edges
                         .iter()
-                        .filter(|edge| sources.contains(&edge.0) && kinds.contains(&edge.2))
+                        .filter(|(source, target, kind)| {
+                            sources.contains(source)
+                                && kinds.contains(kind)
+                                && (!fixed_revision_operands || sources.contains(target))
+                        })
                         .map(|(source, target, kind)| {
                             evertrace_store::relations::RelationProjectionRow::edge(
                                 kind,
@@ -785,7 +802,7 @@ impl NativeRetrieval<'_> {
             if edges.len() > 64 {
                 self.degraded("relation_fanout_truncated");
             }
-            let edges: Vec<_> = edges.into_iter().take(64).collect();
+            edges.truncate(64);
             let targets = edges
                 .iter()
                 .filter_map(|edge| {
@@ -821,15 +838,18 @@ impl NativeRetrieval<'_> {
             } else {
                 Vec::new()
             };
-            if let Some(access) = access.as_mut() {
-                let Some(reopened) = self.admit_scoped_targets(snapshot, access, targets).await?
-                else {
-                    return Ok(self.invalidated("canonical_frontier_changed"));
-                };
-                snapshot = reopened;
-            } else {
-                self.lookup_relation_targets(&snapshot, &targets, &canonical_targets)
-                    .await?;
+            if !fixed_revision_operands {
+                if let Some(access) = access.as_mut() {
+                    let Some(reopened) =
+                        self.admit_scoped_targets(snapshot, access, targets).await?
+                    else {
+                        return Ok(self.invalidated("canonical_frontier_changed"));
+                    };
+                    snapshot = reopened;
+                } else {
+                    self.lookup_relation_targets(&snapshot, &targets, &canonical_targets)
+                        .await?;
+                }
             }
             let refs = self.references();
             for edge in &edges {

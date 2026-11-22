@@ -9,6 +9,7 @@ use evertrace_domain::{
     error::ErrorCode,
     query::{
         ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome,
+        RevisionOrderPosition,
     },
 };
 use evertrace_store::{
@@ -1823,21 +1824,44 @@ pub(crate) fn atom_validity(
     Some(atom.validity_interval)
 }
 
+pub(crate) fn revision_order_position(row: &ObjectRow) -> Option<RevisionOrderPosition> {
+    if row.source_event_seq == 0 {
+        return None;
+    }
+    Some(RevisionOrderPosition {
+        anchor: row.object_id.clone()?,
+        sequence: row.source_event_seq,
+    })
+}
+
 impl SearchReadAccess<'_> {
     pub async fn check_revision(&self, revision: &str) -> Result<(), ErrorCode> {
         self.checked_atom_revision(revision).await.map(drop)
     }
 
-    pub(super) async fn checked_atom_validity(
+    pub(super) async fn checked_atom_position(
         &self,
         revision: &str,
-    ) -> Result<evertrace_domain::semantic::ValidityInterval, ErrorCode> {
+        supersession: bool,
+    ) -> Result<super::TemporalPosition, ErrorCode> {
         let context = self.checked_atom_revision(revision).await?;
-        context
-            .selected
-            .as_ref()
-            .and_then(|row| atom_validity(row, revision))
-            .ok_or(ErrorCode::StoreCorrupt)
+        let row = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
+        let (validity, revision_order) = if supersession {
+            (
+                None,
+                Some(revision_order_position(row).ok_or(ErrorCode::StoreCorrupt)?),
+            )
+        } else {
+            (
+                Some(atom_validity(row, revision).ok_or(ErrorCode::StoreCorrupt)?),
+                None,
+            )
+        };
+        Ok(super::TemporalPosition::Object {
+            validity,
+            revision_order,
+            contextual: false,
+        })
     }
 
     async fn checked_atom_revision(

@@ -49,6 +49,7 @@ pub struct SearchSnapshot {
 #[derive(Clone, Copy)]
 pub enum RelationDirection {
     Adjacent,
+    WithinSources,
     AtomPredecessors,
 }
 

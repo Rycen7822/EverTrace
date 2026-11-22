@@ -13,7 +13,7 @@ use crate::search::read_context::{
     repository_operation_read, search_observation_access,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 14;
+const SEARCH_HIT_ORDER_REVISION: u32 = 15;
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
@@ -740,13 +740,10 @@ fn object_revision_order(
                 .is_some_and(evertrace_store::search::is_searchable_object_kind)
     });
     let row = rows.next()?;
-    if rows.any(|other| other.row_id != row.row_id) || row.source_event_seq == 0 {
+    if rows.any(|other| other.row_id != row.row_id) {
         return None;
     }
-    Some(evertrace_domain::query::RevisionOrderPosition {
-        anchor: row.object_id.clone()?,
-        sequence: row.source_event_seq,
-    })
+    crate::search::read_context::revision_order_position(row)
 }
 
 fn canonical_episode_sources(

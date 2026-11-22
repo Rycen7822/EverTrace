@@ -1,6 +1,8 @@
 //! Bounded production retrieval and separate request-local diagnostics.
 
-use evertrace_domain::query::{AnswerShape, QueryError, TemporalMode, TemporalQualifier};
+use evertrace_domain::query::{
+    AnswerShape, QueryError, TemporalMode, TemporalOrdering, TemporalQualifier,
+};
 
 mod diagnostic;
 pub(crate) mod execution;
@@ -94,12 +96,18 @@ fn source_target(reference: &str) -> bool {
         || EvidenceSurface::parse_candidate_ref(reference).is_some()
 }
 
+/// Ordinary MCP uses exact Atom revision operands for these coordinates.
+pub(crate) fn mcp_atom_temporal(qualifiers: &[TemporalQualifier]) -> bool {
+    matches!(qualifiers, [qualifier] if qualifier.is_validity()
+        || matches!(qualifier, TemporalQualifier::OrderBy { domain: TemporalOrdering::Supersession }))
+}
+
 /// Closed selectors over nominated operands. Date literals describe the query, never source clock evidence.
 pub(crate) fn explicit_temporal_query(
     input: &str,
     targets: &[String],
 ) -> Result<Option<(AnswerShape, TemporalMode, TemporalQualifier)>, QueryError> {
-    use evertrace_domain::{query::TemporalOrdering, revision::RevisionId};
+    use evertrace_domain::revision::RevisionId;
 
     let text = input.trim().trim_end_matches('?').trim_end();
     let mut words = text.split_ascii_whitespace();
@@ -168,6 +176,8 @@ pub(crate) fn explicit_temporal_query(
             (TemporalMode::Any, TemporalOrdering::ValidityStart)
         }
         ("validity", "start") => return Err(QueryError::Invalid),
+        ("supersession", "") if revisions() => (TemporalMode::Any, TemporalOrdering::Supersession),
+        ("supersession", "") => return Err(QueryError::Invalid),
         ("source", "sequence") if sources() => {
             (TemporalMode::Current, TemporalOrdering::SourceSequence)
         }
@@ -176,7 +186,14 @@ pub(crate) fn explicit_temporal_query(
     };
     let shape = match form.as_str() {
         "compare" if targets.len() == 2 => AnswerShape::TemporalComparison,
-        "compare" if domain == TemporalOrdering::ValidityStart => return Err(QueryError::Invalid),
+        "compare"
+            if matches!(
+                domain,
+                TemporalOrdering::ValidityStart | TemporalOrdering::Supersession
+            ) =>
+        {
+            return Err(QueryError::Invalid);
+        }
         "timeline" => AnswerShape::Timeline,
         "latest" => AnswerShape::Latest,
         _ => return Ok(None),
