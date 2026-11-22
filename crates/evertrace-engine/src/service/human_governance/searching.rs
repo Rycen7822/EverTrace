@@ -533,35 +533,9 @@ fn source_predecessor(
     receipt: &evertrace_domain::evidence::SourceReceipt,
 ) -> Option<evertrace_domain::evidence::SourceRevision> {
     let rows = index.get(receipt.source_revision.as_str())?;
-    if rows.len() > 64 {
-        return None;
-    }
-    let mut previous = None;
-    for row in rows {
-        if row.object_kind.as_deref() != Some("source_revision") {
-            continue;
-        }
-        let JournalPayload::SourceRevisionRecorded(value) =
-            serde_json::from_str(row.payload_json.as_deref()?).ok()?
-        else {
-            continue;
-        };
-        if value.source_instance_id != receipt.source_instance_id
-            || value.source_revision != receipt.source_revision
-        {
-            continue;
-        }
-        if value.mode != evertrace_domain::evidence::SourceRevisionMode::Replacement {
-            return None;
-        }
-        let parent = value.previous_source_revision?;
-        if parent == receipt.source_revision || previous.as_ref().is_some_and(|old| old != &parent)
-        {
-            return None;
-        }
-        previous = Some(parent);
-    }
-    previous
+    (rows.len() <= 64)
+        .then(|| crate::search::read_context::source_predecessor(receipt, rows.iter().copied()))
+        .flatten()
 }
 
 /// Find one revision's canonical witnesses; Native selects only after every request hard gate.

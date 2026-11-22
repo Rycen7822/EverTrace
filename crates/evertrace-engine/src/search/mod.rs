@@ -97,9 +97,10 @@ fn source_target(reference: &str) -> bool {
 }
 
 /// Ordinary MCP uses exact Atom revision operands for these coordinates.
-pub(crate) fn mcp_atom_temporal(qualifiers: &[TemporalQualifier]) -> bool {
+pub(crate) fn mcp_atom_temporal(qualifiers: &[TemporalQualifier], targets: &[String]) -> bool {
     matches!(qualifiers, [qualifier] if qualifier.is_validity()
-        || matches!(qualifier, TemporalQualifier::OrderBy { domain: TemporalOrdering::Supersession }))
+        || (matches!(qualifier, TemporalQualifier::OrderBy { domain: TemporalOrdering::Supersession })
+            && targets.iter().all(|id| id.parse::<evertrace_domain::revision::RevisionId>().is_ok())))
 }
 
 /// Closed selectors over nominated operands. Date literals describe the query, never source clock evidence.
@@ -176,7 +177,9 @@ pub(crate) fn explicit_temporal_query(
             (TemporalMode::Any, TemporalOrdering::ValidityStart)
         }
         ("validity", "start") => return Err(QueryError::Invalid),
-        ("supersession", "") if revisions() => (TemporalMode::Any, TemporalOrdering::Supersession),
+        ("supersession", "") if revisions() || sources() => {
+            (TemporalMode::Any, TemporalOrdering::Supersession)
+        }
         ("supersession", "") => return Err(QueryError::Invalid),
         ("source", "sequence") if sources() => {
             (TemporalMode::Current, TemporalOrdering::SourceSequence)

@@ -827,14 +827,17 @@ impl ProductionSearch {
         }
         let atom_relation = !context.query_facets.relation_requirements.is_empty();
         let qualifiers = &context.query_facets.temporal_qualifiers;
-        let atom_time = super::mcp_atom_temporal(qualifiers);
+        let atom_time = super::mcp_atom_temporal(qualifiers, &context.query_facets.target_anchors);
         let ordering = requested_ordering(qualifiers);
         let supersession = ordering == Some(TemporalOrdering::Supersession);
         let source_order = ordering.filter(|order| {
-            matches!(
-                order,
-                TemporalOrdering::SourceSequence | TemporalOrdering::EventTime
-            )
+            !atom_time
+                && matches!(
+                    order,
+                    TemporalOrdering::SourceSequence
+                        | TemporalOrdering::EventTime
+                        | TemporalOrdering::Supersession
+                )
         });
         let count_unit = context.query_facets.count_unit();
         let source_only =
@@ -1084,22 +1087,10 @@ impl ProductionSearch {
                 access,
                 checks_remaining,
             });
-            let position = |reference: &str| temporal_positions.get(reference).cloned();
-            let time = (atom_time || source_order.is_some()).then_some(TemporalReadScope {
-                revision_bridge: None,
-                frontier: frontiers.1,
-                read: &position,
-                readable_refs: None, // The object/evidence filter uses these same-frontier access grants.
-                source_domain: !atom_time,
-            });
+            let time =
+                (atom_time || source_order.is_some()).then_some((temporal_positions, !atom_time));
             if let Some(page) = self
-                .finish_mcp_view(
-                    &context,
-                    result.clone(),
-                    access.deadline,
-                    read,
-                    time.as_ref(),
-                )
+                .finish_mcp_view(&context, result.clone(), access.deadline, read, time)
                 .await
             {
                 return Ok(page);
@@ -1137,7 +1128,7 @@ impl ProductionSearch {
         mut result: SearchResult,
         expires: Instant,
         access: Option<ScopedCandidateRead<'_>>,
-        time_scope: Option<&TemporalReadScope<'_>>,
+        time: Option<(BTreeMap<String, TemporalPosition>, bool)>,
     ) -> Option<HumanSearchPage> {
         if result.projection_frontier != result.authoritative_frontier
             || result.completeness == RetrievalCompleteness::Unknown
@@ -1164,8 +1155,57 @@ impl ProductionSearch {
         {
             return None;
         }
-        let atom_time = time_scope.is_some_and(|scope| !scope.source_domain);
-        if atom_time {
+        let time = if let Some((mut positions, source_domain)) = time {
+            if source_domain
+                && requested_ordering(&context.query_facets.temporal_qualifiers)
+                    == Some(TemporalOrdering::Supersession)
+            {
+                let revisions = positions
+                    .values()
+                    .filter_map(|position| match position {
+                        TemporalPosition::Source { receipt, .. } => Some((
+                            receipt.source_instance_id.clone(),
+                            receipt.source_revision.clone(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                let rows = deadline
+                    .run(snapshot.source_revision_rows(&revisions))
+                    .await
+                    .ok()?
+                    .ok()??;
+                for position in positions.values_mut() {
+                    if let TemporalPosition::Source {
+                        receipt,
+                        previous_revision,
+                        revision_order,
+                        ..
+                    } = position
+                    {
+                        *previous_revision =
+                            super::read_context::source_predecessor(receipt, rows.iter());
+                        *revision_order = Some(evertrace_domain::query::RevisionOrderPosition {
+                            anchor: receipt.source_observation_id.to_string(),
+                            sequence: 0,
+                        });
+                    }
+                }
+            }
+            Some((positions, source_domain))
+        } else {
+            None
+        };
+        let position = |reference: &str| time.as_ref()?.0.get(reference).cloned();
+        let time_scope = time.as_ref().map(|(_, source_domain)| TemporalReadScope {
+            revision_bridge: None,
+            frontier: result.authoritative_frontier,
+            read: &position,
+            readable_refs: None, // The object/evidence filter uses these same-frontier access grants.
+            source_domain: *source_domain,
+        });
+        let time_scope = time_scope.as_ref();
+        if time_scope.is_some_and(|scope| !scope.source_domain) {
             // Use the same pinned projection for candidate ranking and the final bounded answer.
             let mut selected = self
                 .search_snapshot(

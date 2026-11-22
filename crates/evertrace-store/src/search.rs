@@ -1,6 +1,7 @@
 use evertrace_domain::evidence::{
-    EvidenceError, EvidenceSurface, InstructionAuthority, SourceArchiveMode, SourceObservation,
-    SourceReceipt, UnsupportedRecordClassification, evidence_span_hash, hex,
+    EvidenceError, EvidenceSurface, InstructionAuthority, SourceArchiveMode, SourceInstanceId,
+    SourceObservation, SourceReceipt, SourceRevision, UnsupportedRecordClassification,
+    evidence_span_hash, hex,
 };
 use std::sync::Arc;
 use std::{
@@ -342,6 +343,51 @@ impl SearchSnapshot {
                 crate::sqlite_state::read_relation_neighbours(
                     connection, frontier, &sources, &kinds, direction, limit,
                 )
+            })
+            .await
+    }
+
+    /// Point-read only descriptors for the already nominated source revisions.
+    pub async fn source_revision_rows(
+        &self,
+        revisions: &BTreeSet<(SourceInstanceId, SourceRevision)>,
+    ) -> Result<Option<Vec<crate::ObjectRow>>, StoreError> {
+        if revisions.len() > 3 {
+            return Err(StoreError::InvalidInput);
+        }
+        let keys = revisions
+            .iter()
+            .map(|(instance, revision)| {
+                let key = crate::projections::source_revision_key(instance, revision);
+                format!("object:evidence:source_revision:{key}")
+            })
+            .collect::<Vec<_>>();
+        let frontier = self.frontier;
+        self.readers
+            .lease_read(&self._lease, move |connection, cancel| {
+                use crate::sqlite_state::{
+                    read_object_checkpoint, read_object_row, read_persisted_frontier,
+                };
+                let _transaction = connection
+                    .unchecked_transaction()
+                    .map_err(|_| StoreError::Io)?;
+                if read_persisted_frontier(connection)? != frontier
+                    || read_object_checkpoint(connection)?
+                        .is_none_or(|(current, _)| current != frontier)
+                {
+                    return Ok(None);
+                }
+                let mut rows = Vec::new();
+                for key in keys {
+                    cancel.check()?;
+                    if let Some(row) = read_object_row(connection, &key)? {
+                        if row.source_event_seq > frontier {
+                            return Err(StoreError::StoreCorrupt);
+                        }
+                        rows.push(row);
+                    }
+                }
+                Ok(Some(rows))
             })
             .await
     }

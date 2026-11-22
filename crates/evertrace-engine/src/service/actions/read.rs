@@ -199,8 +199,9 @@ impl McpActionService {
                 ["invalid_temporal_query"],
             ));
         };
-        let atom_time = temporal
-            .is_some_and(|(_, _, qualifier)| crate::search::mcp_atom_temporal(&[qualifier]));
+        let atom_time = temporal.is_some_and(|(_, _, qualifier)| {
+            crate::search::mcp_atom_temporal(&[qualifier], &scope.target_anchors)
+        });
         let supersession = temporal.is_some_and(|(_, _, qualifier)| {
             matches!(
                 qualifier,
@@ -381,7 +382,7 @@ impl McpActionService {
             search = search.with_exact_object_kind("atom_revision");
         } else if episode_history {
             search = search.with_exact_object_kind("work_episode");
-        } else if physical.is_none() && !atom_relation {
+        } else if physical.is_none() && !atom_relation && !supersession {
             let include_probationary = self.operation_config.as_ref().map_or_else(
                 || evertrace_domain::config::ProcedureConfig::default().include_probationary,
                 |config| config.config().procedure.include_probationary,
@@ -1193,7 +1194,8 @@ impl McpActionService {
         } = input;
         let now = unix_time_us_for_mcp();
         let facets = &context.query_facets;
-        let atom_time = crate::search::mcp_atom_temporal(&facets.temporal_qualifiers);
+        let atom_time =
+            crate::search::mcp_atom_temporal(&facets.temporal_qualifiers, &facets.target_anchors);
         let explicit_atom_history = context.intent == SearchIntent::HistoryLookup
             && (atom_time
                 || facets.relation_requirements.as_slice() == [crate::search::ATOM_SUPERSEDES]);

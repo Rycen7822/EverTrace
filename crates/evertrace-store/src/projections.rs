@@ -15365,7 +15365,7 @@ fn apply_event(
             );
         }
         JournalPayload::SourceRevisionRecorded(value) => {
-            let key = source_revision_key(&value);
+            let key = source_revision_key(&value.source_instance_id, &value.source_revision);
             if let Some((existing, _)) = state.source_revisions.get(&key) {
                 if existing != &value {
                     return Err(StoreError::StoreCorrupt);
@@ -17941,7 +17941,7 @@ impl ReducerState {
                     .is_some()
             }
             JournalPayload::SourceRevisionRecorded(value) => {
-                let key = source_revision_key(&value);
+                let key = source_revision_key(&value.source_instance_id, &value.source_revision);
                 let fields = evidence_fields(
                     format!("object:evidence:source_revision:{key}"),
                     "source_revision",
@@ -19979,14 +19979,12 @@ fn surface_row_parts(
     (row, payload)
 }
 
-fn source_revision_key(value: &SourceRevisionRecorded) -> String {
-    format!(
-        "{}:{}{}:{}",
-        value.source_instance_id.as_str().len(),
-        value.source_instance_id.as_str(),
-        value.source_revision.as_str().len(),
-        value.source_revision.as_str()
-    )
+pub(crate) fn source_revision_key(
+    instance: &SourceInstanceId,
+    revision: &SourceRevision,
+) -> String {
+    let (instance, revision) = (instance.as_str(), revision.as_str());
+    format!("{}:{instance}{}:{revision}", instance.len(), revision.len())
 }
 
 // Actual journal rows read and validated by one successful objects catch-up.

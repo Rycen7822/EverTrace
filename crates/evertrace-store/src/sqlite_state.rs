@@ -1064,19 +1064,7 @@ impl SqliteState {
     }
 
     pub(crate) fn object_row(&self, reference: &str) -> Result<Option<ObjectRow>, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(SELECT_OBJECT_CHECKPOINT)
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut queried = statement
-                .query([reference])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            queried
-                .next()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .map(object_row_from_sql)
-                .transpose()
-        })
+        self.with_connection(|connection| read_object_row(connection, reference))
     }
 
     pub(crate) fn object_rows_without_source_facts(&self) -> Result<Vec<ObjectRow>, StoreError> {
@@ -2176,6 +2164,23 @@ fn read_relation_rows(connection: &Connection) -> Result<Vec<RelationProjectionR
     }
     rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
     Ok(rows)
+}
+
+pub(crate) fn read_object_row(
+    connection: &Connection,
+    reference: &str,
+) -> Result<Option<ObjectRow>, StoreError> {
+    let mut statement = connection
+        .prepare(SELECT_OBJECT_CHECKPOINT)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut queried = statement
+        .query([reference])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    queried
+        .next()
+        .map_err(|_| StoreError::StoreCorrupt)?
+        .map(object_row_from_sql)
+        .transpose()
 }
 
 pub(crate) fn read_object_checkpoint(

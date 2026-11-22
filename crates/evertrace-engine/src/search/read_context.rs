@@ -1707,6 +1707,42 @@ pub(crate) fn source_receipt<'a>(
     source_archive(reference, find_row).map(|(receipt, _)| receipt)
 }
 
+pub(crate) fn source_predecessor<'a>(
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+    rows: impl Iterator<Item = &'a ObjectRow>,
+) -> Option<evertrace_domain::evidence::SourceRevision> {
+    use evertrace_domain::evidence::SourceRevisionMode;
+
+    let mut previous = None;
+    for row in rows {
+        if row.object_kind.as_deref() != Some("source_revision")
+            || row.current_revision_id.as_deref() != Some(receipt.source_revision.as_str())
+        {
+            continue;
+        }
+        let JournalPayload::SourceRevisionRecorded(value) =
+            serde_json::from_str(row.payload_json.as_deref()?).ok()?
+        else {
+            return None;
+        };
+        if value.source_instance_id != receipt.source_instance_id
+            || value.source_revision != receipt.source_revision
+        {
+            continue;
+        }
+        if value.mode != SourceRevisionMode::Replacement {
+            return None;
+        }
+        let parent = value.previous_source_revision?;
+        if parent == receipt.source_revision || previous.as_ref().is_some_and(|old| old != &parent)
+        {
+            return None;
+        }
+        previous = Some(parent);
+    }
+    previous
+}
+
 type SourceArchive = (
     Box<evertrace_domain::evidence::SourceReceipt>,
     Box<evertrace_domain::evidence::SourceObservation>,
