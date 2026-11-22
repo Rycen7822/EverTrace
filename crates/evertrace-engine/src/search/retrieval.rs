@@ -1014,10 +1014,9 @@ impl NativeRetrieval<'_> {
                     .any(|reason| self.result.degraded_reasons.contains(*reason))
             })
             && self.remaining()
-                >= (if access.is_none()
-                    && gap.kind == NamedGapKind::ExactIdentifier
-                    && self.evidence.is_some()
-                {
+                >= (if gap.kind == NamedGapKind::TemporalEvidence {
+                    1 // Metadata locators describe the same middle revision; fetch at most one candidate body.
+                } else if access.is_none() && self.evidence.is_some() {
                     4
                 } else {
                     2
@@ -1039,7 +1038,10 @@ impl NativeRetrieval<'_> {
                 objects.object_access = None;
             }
             let evidence = self.evidence.clone().map(|mut filter| {
-                if access.is_some() {
+                if let Some(witnesses) = revision_witnesses {
+                    // These refs already crossed the live source gate; keep all other hard filters.
+                    filter.readable_refs = Some(witnesses.clone());
+                } else if access.is_some() {
                     filter.readable_refs = None; // Admit any newly discovered source before interpretation.
                 }
                 filter

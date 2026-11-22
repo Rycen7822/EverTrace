@@ -12,9 +12,13 @@ use evertrace_domain::query::{
     SuppressionSnapshot, TemporalMode, TemporalOrdering, TemporalQualifier,
     production_retrieval_layer, requested_ordering, valid_target_reference,
 };
-use evertrace_domain::{error::ErrorCode, evidence::SourceRevision};
+use evertrace_domain::{
+    error::ErrorCode,
+    evidence::{SourceInstanceId, SourceRevision},
+};
 use evertrace_store::{
-    SearchHardFilter, SearchIndex, SearchProjectionRow, StoreError, search::SearchObjectAccess,
+    SearchHardFilter, SearchIndex, SearchProjectionRow, StoreError,
+    search::{SearchObjectAccess, SearchSnapshot},
 };
 use thiserror::Error;
 
@@ -1122,13 +1126,67 @@ impl ProductionSearch {
             .grounded_view
     }
 
+    async fn scoped_revision_bridge<'q>(
+        context: &'q SearchContext,
+        snapshot: &SearchSnapshot,
+        positions: &BTreeMap<String, TemporalPosition>,
+        deadline: &RequestDeadline,
+    ) -> Option<(
+        &'q str,
+        SourceInstanceId,
+        SourceRevision,
+        SourceRevision,
+        u64,
+    )> {
+        use super::read_context::{
+            SourceBridgeOperands, source_bridge_targets, source_replacement,
+        };
+
+        let targets = source_bridge_targets(&context.query_facets)?;
+        let resolve = |id: evertrace_domain::ids::SourceObservationId| {
+            if let TemporalPosition::Source {
+                receipt,
+                previous_revision,
+                ..
+            } = positions.get(&id.to_string())?
+            {
+                Some((receipt.as_ref(), previous_revision.as_ref()))
+            } else {
+                None
+            }
+        };
+        let (left, left_parent) = resolve(targets[0].1)?;
+        let (right, right_parent) = resolve(targets[1].1)?;
+        let operands = SourceBridgeOperands::new([left, right], [left_parent, right_parent])?;
+        let keys = operands
+            .parents
+            .into_iter()
+            .flatten()
+            .map(|revision| (operands.source.clone(), revision.clone()))
+            .collect();
+        let rows = deadline
+            .run(snapshot.source_revision_rows(&keys))
+            .await
+            .ok()?
+            .ok()??;
+        let (endpoint, middle, parent, seq) =
+            operands.find(|revision| source_replacement(operands.source, revision, rows.iter()))?;
+        Some((
+            targets[endpoint].0,
+            operands.source.clone(),
+            middle.clone(),
+            parent.clone(),
+            seq,
+        ))
+    }
+
     async fn finish_mcp_view(
         &self,
         context: &SearchContext,
         mut result: SearchResult,
         expires: Instant,
-        access: Option<ScopedCandidateRead<'_>>,
-        time: Option<(BTreeMap<String, TemporalPosition>, bool)>,
+        mut access: Option<ScopedCandidateRead<'_>>,
+        mut time: Option<(BTreeMap<String, TemporalPosition>, bool)>,
     ) -> Option<HumanSearchPage> {
         if result.projection_frontier != result.authoritative_frontier
             || result.completeness == RetrievalCompleteness::Unknown
@@ -1142,7 +1200,7 @@ impl ProductionSearch {
             .try_into()
             .ok()?;
         let deadline = RequestDeadline::new(started, latency);
-        let snapshot = deadline
+        let mut snapshot = deadline
             .run(
                 self.index
                     .snapshot_after_validated_frontier(result.projection_frontier),
@@ -1155,50 +1213,119 @@ impl ProductionSearch {
         {
             return None;
         }
-        let time = if let Some((mut positions, source_domain)) = time {
-            if source_domain
-                && requested_ordering(&context.query_facets.temporal_qualifiers)
-                    == Some(TemporalOrdering::Supersession)
-            {
-                let revisions = positions
-                    .values()
-                    .filter_map(|position| match position {
-                        TemporalPosition::Source { receipt, .. } => Some((
-                            receipt.source_instance_id.clone(),
-                            receipt.source_revision.clone(),
-                        )),
-                        _ => None,
-                    })
-                    .collect();
-                let rows = deadline
-                    .run(snapshot.source_revision_rows(&revisions))
-                    .await
-                    .ok()?
-                    .ok()??;
-                for position in positions.values_mut() {
-                    if let TemporalPosition::Source {
-                        receipt,
-                        previous_revision,
-                        revision_order,
-                        ..
-                    } = position
-                    {
-                        *previous_revision =
-                            super::read_context::source_predecessor(receipt, rows.iter());
-                        *revision_order = Some(evertrace_domain::query::RevisionOrderPosition {
-                            anchor: receipt.source_observation_id.to_string(),
-                            sequence: 0,
-                        });
-                    }
+        let mut revision_bridge = None;
+        if let Some((positions, true)) = &mut time
+            && requested_ordering(&context.query_facets.temporal_qualifiers)
+                == Some(TemporalOrdering::Supersession)
+        {
+            let revisions = positions
+                .values()
+                .filter_map(|position| match position {
+                    TemporalPosition::Source { receipt, .. } => Some((
+                        receipt.source_instance_id.clone(),
+                        receipt.source_revision.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let rows = deadline
+                .run(snapshot.source_revision_rows(&revisions))
+                .await
+                .ok()?
+                .ok()??;
+            for position in positions.values_mut() {
+                if let TemporalPosition::Source {
+                    receipt,
+                    previous_revision,
+                    revision_order,
+                    ..
+                } = position
+                {
+                    *previous_revision =
+                        super::read_context::source_predecessor(receipt, rows.iter());
+                    *revision_order = Some(evertrace_domain::query::RevisionOrderPosition {
+                        anchor: receipt.source_observation_id.to_string(),
+                        sequence: 0,
+                    });
                 }
             }
-            Some((positions, source_domain))
-        } else {
-            None
-        };
+            if let Some(scoped) = access.take()
+                && result.degraded_reasons.is_empty()
+                && context.protected_facets.is_empty()
+                && let Some((endpoint, source, middle, parent, seq)) =
+                    Self::scoped_revision_bridge(context, &snapshot, positions, &deadline).await
+            {
+                // Authorization uses the writer's metadata readers; release our pin before awaiting it.
+                let frontier = snapshot.frontier();
+                drop(snapshot);
+                let read = scoped.access;
+                let witnesses = async {
+                    let ids = read
+                        .writer
+                        .search_revision_witness_refs(
+                            frontier,
+                            source.clone(),
+                            middle.clone(),
+                            seq,
+                            read.deadline,
+                        )
+                        .await
+                        .ok()??;
+                    if ids.len() > scoped.checks_remaining {
+                        return None;
+                    }
+                    let mut proved = BTreeMap::new();
+                    for id in ids {
+                        let reference = id.to_string();
+                        let receipt = match read.checked_source_receipt(&reference).await {
+                            Ok(receipt) => receipt,
+                            Err(ErrorCode::Untrusted) => continue,
+                            Err(_) => return None,
+                        };
+                        if receipt.source_instance_id != source || receipt.source_revision != middle
+                        {
+                            return None;
+                        }
+                        proved.insert(
+                            reference.clone(),
+                            TemporalPosition::Source {
+                                receipt,
+                                coverage_complete: false,
+                                previous_revision: Some(parent.clone()),
+                                revision_order: Some(
+                                    evertrace_domain::query::RevisionOrderPosition {
+                                        anchor: reference,
+                                        sequence: 0,
+                                    },
+                                ),
+                            },
+                        );
+                    }
+                    Some(proved)
+                };
+                // Keep the nested archive/access future off the daemon worker's stack.
+                if let Ok(Some(proved)) = deadline.run(Box::pin(witnesses)).await
+                    && !proved.is_empty()
+                {
+                    revision_bridge = Some((endpoint, proved.keys().cloned().collect()));
+                    positions.extend(proved);
+                }
+                snapshot = deadline
+                    .run(self.index.snapshot_after_validated_frontier(frontier))
+                    .await
+                    .ok()?
+                    .ok()?;
+                if snapshot.frontier() != frontier || snapshot.authoritative_frontier() != frontier
+                {
+                    return None;
+                }
+            }
+        }
         let position = |reference: &str| time.as_ref()?.0.get(reference).cloned();
         let time_scope = time.as_ref().map(|(_, source_domain)| TemporalReadScope {
-            revision_bridge: None,
+            revision_bridge: revision_bridge
+                .as_ref()
+                .map(|(endpoint, witnesses)| (*endpoint, witnesses)),
             frontier: result.authoritative_frontier,
             read: &position,
             readable_refs: None, // The object/evidence filter uses these same-frontier access grants.

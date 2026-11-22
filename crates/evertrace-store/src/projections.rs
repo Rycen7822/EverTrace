@@ -9408,6 +9408,37 @@ impl JournalAdmissionState {
         )
     }
 
+    pub(crate) fn archived_revision_witness_refs(
+        &self,
+        source: &SourceInstanceId,
+        revision: &SourceRevision,
+    ) -> Result<Vec<SourceObservationId>, StoreError> {
+        let Some(range) = self
+            .source_ranges
+            .get(&source_revision_ref(source, revision))
+        else {
+            return Ok(Vec::new());
+        };
+        let mut refs = Vec::new();
+        // Reuse the import's source-local locator; do not scan the corpus or grow a second index.
+        for id in range.receipt_ids.values().flatten().take(16) {
+            let (receipt, _) = self
+                .source_receipts
+                .get(id)
+                .ok_or(StoreError::StoreCorrupt)?;
+            if &receipt.source_instance_id != source || &receipt.source_revision != revision {
+                return Err(StoreError::StoreCorrupt);
+            }
+            if self
+                .evidence_surfaces
+                .contains_key(&receipt.source_observation_id)
+            {
+                refs.push(receipt.source_observation_id);
+            }
+        }
+        Ok(refs)
+    }
+
     pub(crate) fn source_observation_guard_matches(
         &self,
         guard: &crate::session_import::SourceObservationGuard,

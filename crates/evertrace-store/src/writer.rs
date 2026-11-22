@@ -2624,6 +2624,32 @@ impl JournalWriter {
         Err(StoreError::StoreCorrupt)
     }
 
+    /// Resolve metadata locators only, under the already confirmed Search boundary.
+    pub fn search_revision_witness_refs(
+        &self,
+        frontier: u64,
+        source: &evertrace_domain::evidence::SourceInstanceId,
+        revision: &evertrace_domain::evidence::SourceRevision,
+        descriptor_seq: u64,
+    ) -> Result<Option<Vec<evertrace_domain::ids::SourceObservationId>>, StoreError> {
+        if self.normal_search_admission_frontier()? != frontier {
+            return Ok(None);
+        }
+        if descriptor_seq == 0 || descriptor_seq > frontier {
+            return Err(StoreError::InvalidInput);
+        }
+        let refs = if crate::session_import::is_session_import_source(source.as_str()) {
+            self.admission_state
+                .archived_revision_witness_refs(source, revision)?
+        } else {
+            self.lock_sqlite()?
+                .source_revision_capture_witness(descriptor_seq)?
+                .into_iter()
+                .collect()
+        };
+        Ok((self.normal_search_admission_frontier()? == frontier).then_some(refs))
+    }
+
     pub async fn passive_source_current_context(
         &self,
         selection: &crate::projections::PassiveSourceSelection,

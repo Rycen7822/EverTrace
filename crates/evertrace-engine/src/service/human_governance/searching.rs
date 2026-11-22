@@ -545,69 +545,44 @@ fn source_revision_bridge(
     facets: &QueryFacetSet,
     deadline: std::time::Instant,
 ) -> Option<(String, BTreeSet<String>)> {
-    use evertrace_domain::evidence::EvidenceSurface;
+    use crate::search::read_context::{
+        SourceBridgeOperands, source_bridge_targets, source_replacement,
+    };
 
-    if facets.answer_shape != Some(AnswerShape::TemporalComparison)
-        || requested_ordering(&facets.temporal_qualifiers) != Some(TemporalOrdering::Supersession)
-        || facets.target_anchors.len() != 2
-    {
-        return None;
-    }
-    let targets = facets
-        .target_anchors
-        .iter()
-        .map(|target| {
-            let reference = EvidenceSurface::parse_candidate_ref(target)
-                .map_or_else(|| target.clone(), |(id, _, _)| id.to_string());
-            readable
-                .contains(&reference)
-                .then(|| source_receipt(index, &reference))
-                .flatten()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if targets[0].source_instance_id != targets[1].source_instance_id
-        || targets[0].source_revision == targets[1].source_revision
-    {
-        return None;
-    }
-    let parents = targets
-        .iter()
-        .map(|receipt| source_predecessor(index, receipt))
-        .collect::<Vec<_>>();
-    if parents.iter().all(Option::is_none)
-        || parents
-            .iter()
-            .enumerate()
-            .any(|(i, parent)| parent.as_ref() == Some(&targets[1 - i].source_revision))
-    {
-        return None;
-    }
-    let mut witnesses: [BTreeSet<String>; 2] = Default::default();
+    let targets = source_bridge_targets(facets)?;
+    let receipt = |id: evertrace_domain::ids::SourceObservationId| {
+        let reference = id.to_string();
+        readable
+            .contains(&reference)
+            .then(|| source_receipt(index, &reference))
+            .flatten()
+    };
+    let [left, right] = [receipt(targets[0].1)?, receipt(targets[1].1)?];
+    let parents = [
+        source_predecessor(index, &left),
+        source_predecessor(index, &right),
+    ];
+    let operands =
+        SourceBridgeOperands::new([&left, &right], parents.each_ref().map(Option::as_ref))?;
+    let (endpoint, middle, _, _) = operands.find(|revision| {
+        let rows = index.get(revision.as_str())?;
+        (rows.len() <= 64)
+            .then(|| source_replacement(operands.source, revision, rows.iter().copied()))
+            .flatten()
+    })?;
+    let mut witnesses = BTreeSet::new();
     for reference in readable {
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        let Some(receipt) = source_receipt(index, reference) else {
-            continue;
-        };
-        for i in 0..2 {
-            if receipt.source_instance_id == targets[i].source_instance_id
-                && Some(&receipt.source_revision) == parents[i].as_ref()
-            {
-                witnesses[i].insert(receipt.source_observation_id.to_string());
-            }
+        if let Some(receipt) = source_receipt(index, reference)
+            && &receipt.source_instance_id == operands.source
+            && &receipt.source_revision == middle
+        {
+            witnesses.insert(reference.clone());
         }
     }
-    let mut plans = witnesses
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, witnesses)| {
-            let receipt = source_receipt(index, witnesses.first()?)?;
-            (source_predecessor(index, &receipt).as_ref() == Some(&targets[1 - i].source_revision))
-                .then(|| (facets.target_anchors[i].clone(), witnesses))
-        })
-        .collect::<Vec<_>>();
-    if plans.len() == 1 { plans.pop() } else { None }
+    (!witnesses.is_empty()).then(|| (targets[endpoint].0.to_owned(), witnesses))
 }
 
 /// Admission verified each contiguous byte/CAS leg; this reader never computes a second digest.

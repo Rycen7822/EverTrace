@@ -593,6 +593,40 @@ impl SqliteState {
         })
     }
 
+    /// The admitting evidence command contains exactly one observation, regardless of event order.
+    pub(crate) fn source_revision_capture_witness(
+        &self,
+        descriptor_seq: u64,
+    ) -> Result<Option<evertrace_domain::ids::SourceObservationId>, StoreError> {
+        self.with_connection(|connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT json_extract(payload_json, '$.value.source_observation_id')
+                 FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
+                     WHERE seq=?1 AND event_type='source_revision_recorded_v1')
+                     AND event_type='source_observation_recorded_v1' ORDER BY ordinal LIMIT 2",
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut rows = statement
+                .query([descriptor_seq.to_be_bytes().as_slice()])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let observation = rows
+                .next()
+                .map_err(|_| StoreError::StoreCorrupt)?
+                .map(|row| {
+                    row.get::<_, String>(0)
+                        .map_err(|_| StoreError::StoreCorrupt)?
+                        .parse()
+                        .map_err(|_| StoreError::StoreCorrupt)
+                })
+                .transpose()?;
+            if rows.next().map_err(|_| StoreError::StoreCorrupt)?.is_some() {
+                return Err(StoreError::StoreCorrupt);
+            }
+            Ok(observation)
+        })
+    }
+
     pub(crate) fn same_journal_command(&self, cohort: [u64; 3]) -> Result<bool, StoreError> {
         self.with_connection(|connection| {
             let mut statement = connection

@@ -87,6 +87,16 @@ enum WriterRequest {
         candidate: evertrace_store::NormalSearchCandidateRequest,
         reply: oneshot::Sender<Result<evertrace_store::NormalSearchReadContext, WriterActorError>>,
     },
+    SearchRevisionWitnessRefs {
+        frontier: u64,
+        source: evertrace_domain::evidence::SourceInstanceId,
+        revision: evertrace_domain::evidence::SourceRevision,
+        descriptor_seq: u64,
+        deadline: Instant,
+        reply: oneshot::Sender<
+            Result<Option<Vec<evertrace_domain::ids::SourceObservationId>>, WriterActorError>,
+        >,
+    },
     PassiveSourceCurrent {
         selection: evertrace_store::PassiveSourceSelection,
         reply:
@@ -894,6 +904,29 @@ impl WriterHandle {
             .send(WriterRequest::NormalSearchCandidates {
                 request,
                 candidate,
+                reply,
+            })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub(crate) async fn search_revision_witness_refs(
+        &self,
+        frontier: u64,
+        source: evertrace_domain::evidence::SourceInstanceId,
+        revision: evertrace_domain::evidence::SourceRevision,
+        descriptor_seq: u64,
+        deadline: Instant,
+    ) -> Result<Option<Vec<evertrace_domain::ids::SourceObservationId>>, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::SearchRevisionWitnessRefs {
+                frontier,
+                source,
+                revision,
+                descriptor_seq,
+                deadline,
                 reply,
             })
             .await
@@ -1994,6 +2027,37 @@ async fn run_writer(
                     let fatal = result.is_err();
                     let _ = reply.send(result);
                     if fatal {
+                        return Err(WriterActorError::Store);
+                    }
+                }
+                WriterRequest::SearchRevisionWitnessRefs {
+                    frontier,
+                    source,
+                    revision,
+                    descriptor_seq,
+                    deadline,
+                    reply,
+                } => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = if Instant::now() >= deadline {
+                        Ok(None)
+                    } else {
+                        writer
+                            .as_ref()
+                            .ok_or(WriterActorError::Stopped)?
+                            .search_revision_witness_refs(
+                                frontier,
+                                &source,
+                                &revision,
+                                descriptor_seq,
+                            )
+                            .map_err(map_store_error)
+                    };
+                    let corrupt = matches!(result, Err(WriterActorError::StoreCorrupt));
+                    let _ = reply.send(result);
+                    if corrupt {
                         return Err(WriterActorError::Store);
                     }
                 }

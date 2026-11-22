@@ -7,6 +7,8 @@ use std::{
 
 use evertrace_domain::{
     error::ErrorCode,
+    evidence::{EvidenceSurface, SourceInstanceId, SourceReceipt, SourceRevision},
+    ids::SourceObservationId,
     query::{
         ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome,
         RevisionOrderPosition,
@@ -1707,16 +1709,94 @@ pub(crate) fn source_receipt<'a>(
     source_archive(reference, find_row).map(|(receipt, _)| receipt)
 }
 
+pub(crate) fn source_bridge_targets(
+    facets: &evertrace_domain::query::QueryFacetSet,
+) -> Option<[(&str, SourceObservationId); 2]> {
+    use evertrace_domain::query::{AnswerShape, TemporalOrdering, requested_ordering};
+    if facets.answer_shape != Some(AnswerShape::TemporalComparison)
+        || requested_ordering(&facets.temporal_qualifiers) != Some(TemporalOrdering::Supersession)
+    {
+        return None;
+    }
+    let [left, right] = facets.target_anchors.as_slice() else {
+        return None;
+    };
+    let resolve = |target: &str| {
+        target
+            .parse()
+            .ok()
+            .or_else(|| EvidenceSurface::parse_candidate_ref(target).map(|(id, _, _)| id))
+    };
+    Some([(left, resolve(left)?), (right, resolve(right)?)])
+}
+
+/// Both read scopes use the same two-hop replacement rule, independent of witness transport.
+pub(crate) struct SourceBridgeOperands<'a> {
+    pub source: &'a SourceInstanceId,
+    pub parents: [Option<&'a SourceRevision>; 2],
+    revisions: [&'a SourceRevision; 2],
+}
+
+impl<'a> SourceBridgeOperands<'a> {
+    pub(crate) fn new(
+        [left, right]: [&'a SourceReceipt; 2],
+        parents: [Option<&'a SourceRevision>; 2],
+    ) -> Option<Self> {
+        let revisions = [&left.source_revision, &right.source_revision];
+        (left.source_instance_id == right.source_instance_id
+            && revisions[0] != revisions[1]
+            && parents.iter().any(Option::is_some)
+            && parents[0] != Some(revisions[1])
+            && parents[1] != Some(revisions[0]))
+        .then_some(Self {
+            source: &left.source_instance_id,
+            parents,
+            revisions,
+        })
+    }
+
+    pub(crate) fn find(
+        &self,
+        mut descriptor: impl FnMut(&SourceRevision) -> Option<(SourceRevision, u64)>,
+    ) -> Option<(usize, &'a SourceRevision, &'a SourceRevision, u64)> {
+        let mut matches = self
+            .parents
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, middle)| {
+                let middle = middle?;
+                let (parent, seq) = descriptor(middle)?;
+                (parent == *self.revisions[1 - i]).then_some((
+                    i,
+                    middle,
+                    self.revisions[1 - i],
+                    seq,
+                ))
+            });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+}
+
 pub(crate) fn source_predecessor<'a>(
     receipt: &evertrace_domain::evidence::SourceReceipt,
     rows: impl Iterator<Item = &'a ObjectRow>,
 ) -> Option<evertrace_domain::evidence::SourceRevision> {
+    source_replacement(&receipt.source_instance_id, &receipt.source_revision, rows)
+        .map(|(parent, _)| parent)
+}
+
+pub(crate) fn source_replacement<'a>(
+    source: &evertrace_domain::evidence::SourceInstanceId,
+    revision: &evertrace_domain::evidence::SourceRevision,
+    rows: impl Iterator<Item = &'a ObjectRow>,
+) -> Option<(evertrace_domain::evidence::SourceRevision, u64)> {
     use evertrace_domain::evidence::SourceRevisionMode;
 
     let mut previous = None;
     for row in rows {
         if row.object_kind.as_deref() != Some("source_revision")
-            || row.current_revision_id.as_deref() != Some(receipt.source_revision.as_str())
+            || row.current_revision_id.as_deref() != Some(revision.as_str())
         {
             continue;
         }
@@ -1725,20 +1805,17 @@ pub(crate) fn source_predecessor<'a>(
         else {
             return None;
         };
-        if value.source_instance_id != receipt.source_instance_id
-            || value.source_revision != receipt.source_revision
-        {
+        if &value.source_instance_id != source || &value.source_revision != revision {
             continue;
         }
         if value.mode != SourceRevisionMode::Replacement {
             return None;
         }
         let parent = value.previous_source_revision?;
-        if parent == receipt.source_revision || previous.as_ref().is_some_and(|old| old != &parent)
-        {
+        if &parent == revision || previous.as_ref().is_some_and(|(old, _)| old != &parent) {
             return None;
         }
-        previous = Some(parent);
+        previous = Some((parent, row.source_event_seq));
     }
     previous
 }

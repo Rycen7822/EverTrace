@@ -210,6 +210,11 @@ impl McpActionService {
                 }
             )
         });
+        let source_bridge = supersession
+            && !atom_time
+            && temporal.is_some_and(|(shape, _, _)| {
+                shape == evertrace_domain::query::AnswerShape::TemporalComparison
+            });
         let atom_revision_history = atom_history || atom_time;
         let count_unit = crate::search::explicit_count_unit(query, &scope.target_anchors);
         let exact_shape = temporal.is_some() || count_unit.is_some();
@@ -318,7 +323,7 @@ impl McpActionService {
                 } else {
                     0
                 },
-                follow_ups_remaining: u8::from(explicit_exact),
+                follow_ups_remaining: u8::from(explicit_exact || source_bridge),
             },
         };
         self.protect_search_context(&mut context)?;
