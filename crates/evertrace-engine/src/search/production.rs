@@ -54,6 +54,7 @@ impl SourceSequenceScope {
     }
 }
 /// Canonical metadata only; current resolver state is not recomputed at a historical clock.
+#[derive(Clone)]
 pub(crate) enum TemporalPosition {
     Source {
         receipt: Box<evertrace_domain::evidence::SourceReceipt>,
@@ -825,15 +826,18 @@ impl ProductionSearch {
             return self.search(context).await.map(ungrounded);
         }
         let atom_relation = !context.query_facets.relation_requirements.is_empty();
-        let source_order = context
-            .query_facets
-            .answer_shape
-            .filter(|shape| shape.uses_temporal_order())
-            .and_then(|_| requested_ordering(&context.query_facets.temporal_qualifiers));
+        let qualifiers = &context.query_facets.temporal_qualifiers;
+        let validity = matches!(qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
+        let source_order = requested_ordering(qualifiers).filter(|order| {
+            matches!(
+                order,
+                TemporalOrdering::SourceSequence | TemporalOrdering::EventTime
+            )
+        });
         let count_unit = context.query_facets.count_unit();
         let source_only =
             source_order.is_some() || count_unit == Some(CountUnit::SourceObservation);
-        let atoms_only = atom_relation || count_unit == Some(CountUnit::ObjectRevision);
+        let atoms_only = validity || atom_relation || count_unit == Some(CountUnit::ObjectRevision);
         let current_only = requires_current_objects(&context);
         let discover = async {
             let snapshot = self
@@ -942,7 +946,7 @@ impl ProductionSearch {
             object_revisions: BTreeSet::new(),
             evidence_sources: BTreeSet::new(),
         };
-        let mut temporal_sources = BTreeMap::new();
+        let mut temporal_positions = BTreeMap::new();
         let mut restricted = false;
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
         let exhausted = offered.len() > SEARCH_ACCESS_WINDOW;
@@ -953,7 +957,21 @@ impl ProductionSearch {
                     key,
                     kind,
                 } => {
-                    let verified = if !current_only && kind == "atom_revision" {
+                    let verified = if validity {
+                        access
+                            .checked_atom_validity(&revision)
+                            .await
+                            .map(|validity| {
+                                temporal_positions.insert(
+                                    revision.clone(),
+                                    TemporalPosition::Object {
+                                        validity: Some(validity),
+                                        revision_order: None,
+                                        contextual: false,
+                                    },
+                                );
+                            })
+                    } else if !current_only && kind == "atom_revision" {
                         access.check_revision(&revision).await
                     } else {
                         access.check_current(&key, &revision, &kind).await
@@ -963,7 +981,15 @@ impl ProductionSearch {
                 OfferedRead::Evidence(source) => {
                     let verified = if source_order.is_some() {
                         access.checked_source_receipt(&source).await.map(|receipt| {
-                            temporal_sources.insert(source.clone(), receipt);
+                            temporal_positions.insert(
+                                source.clone(),
+                                TemporalPosition::Source {
+                                    receipt,
+                                    coverage_complete: false,
+                                    previous_revision: None,
+                                    revision_order: None,
+                                },
+                            );
                         })
                     } else {
                         access.check_evidence(&source).await
@@ -994,7 +1020,7 @@ impl ProductionSearch {
             .as_micros()
             .try_into()
             .unwrap_or(u64::MAX);
-        if (source_only || count_unit.is_some()) && frontiers.0 != frontiers.1 {
+        if (validity || source_only || count_unit.is_some()) && frontiers.0 != frontiers.1 {
             return Ok(ungrounded(deadline_result(
                 context,
                 "search_projection_stale",
@@ -1003,9 +1029,10 @@ impl ProductionSearch {
             )));
         }
         let exact_followup = context.budget.follow_ups_remaining > 0;
-        let view_context = (atom_relation || source_only || exact_followup || count_unit.is_some())
-            .then(|| context.clone());
-        let mut result = if source_only {
+        let view_context =
+            (validity || atom_relation || source_only || exact_followup || count_unit.is_some())
+                .then(|| context.clone());
+        let mut result = if source_only || validity {
             SearchResult {
                 layer: RetrievalLayer::B,
                 candidates: Vec::new(),
@@ -1039,6 +1066,7 @@ impl ProductionSearch {
                 source_order == Some(TemporalOrdering::SourceSequence),
                 "source_sequence_coverage_unverified",
             ),
+            (validity && unavailable, "validity_interval_unverified"),
         ] {
             if present {
                 result.degraded_reasons.insert(reason.into());
@@ -1053,23 +1081,13 @@ impl ProductionSearch {
                 access,
                 checks_remaining,
             });
-            let position = |reference: &str| {
-                temporal_sources
-                    .get(reference)
-                    .cloned()
-                    .map(|receipt| TemporalPosition::Source {
-                        receipt,
-                        coverage_complete: false,
-                        previous_revision: None,
-                        revision_order: None,
-                    })
-            };
-            let time = source_order.map(|_| TemporalReadScope {
+            let position = |reference: &str| temporal_positions.get(reference).cloned();
+            let time = (validity || source_order.is_some()).then_some(TemporalReadScope {
                 revision_bridge: None,
                 frontier: frontiers.1,
                 read: &position,
-                readable_refs: None, // The exact evidence filter uses these same-frontier access grants.
-                source_domain: true,
+                readable_refs: None, // The object/evidence filter uses these same-frontier access grants.
+                source_domain: !validity,
             });
             if let Some(page) = self
                 .finish_mcp_view(
@@ -1113,7 +1131,7 @@ impl ProductionSearch {
     async fn finish_mcp_view(
         &self,
         context: &SearchContext,
-        result: SearchResult,
+        mut result: SearchResult,
         expires: Instant,
         access: Option<ScopedCandidateRead<'_>>,
         time_scope: Option<&TemporalReadScope<'_>>,
@@ -1143,11 +1161,29 @@ impl ProductionSearch {
         {
             return None;
         }
+        let validity = time_scope.is_some_and(|scope| !scope.source_domain);
+        if validity {
+            // Use the same pinned projection for candidate ranking and the final bounded answer.
+            let mut selected = self
+                .search_snapshot(
+                    context.clone(),
+                    false,
+                    &snapshot,
+                    &deadline,
+                    false,
+                    None,
+                    time_scope,
+                )
+                .await
+                .ok()?;
+            selected.degraded_reasons.extend(result.degraded_reasons);
+            result = selected;
+        }
         let source_count = context.query_facets.count_unit() == Some(CountUnit::SourceObservation);
-        let evidence =
-            (source_count || time_scope.is_some() || result.budget.follow_ups_remaining > 0)
-                .then(|| self.evidence_filter(context, false, time_scope))
-                .flatten();
+        let source_time = time_scope.is_some_and(|scope| scope.source_domain);
+        let evidence = (source_count || source_time || result.budget.follow_ups_remaining > 0)
+            .then(|| self.evidence_filter(context, false, time_scope))
+            .flatten();
         let mut retrieval = super::retrieval::NativeRetrieval {
             context,
             result,
@@ -1161,7 +1197,7 @@ impl ProductionSearch {
             relation_read: None,
             include_hit_window: false,
         };
-        if source_count || time_scope.is_some() {
+        if source_count || source_time {
             let mode = if source_count {
                 ExactEvidence::Counted
             } else {

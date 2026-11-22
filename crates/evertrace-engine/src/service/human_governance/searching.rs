@@ -724,18 +724,7 @@ fn atom_validity(
     if rows.next().is_some() {
         return None;
     }
-    let JournalPayload::AtomRecorded(atom) =
-        serde_json::from_str(row.payload_json.as_deref()?).ok()?
-    else {
-        return None;
-    };
-    if atom.revision_id.to_string() != reference
-        || row.object_id.as_deref() != Some(atom.atom_id.to_string().as_str())
-        || atom.validate().is_err()
-    {
-        return None;
-    }
-    Some(atom.validity_interval)
+    crate::search::read_context::atom_validity(row, reference)
 }
 
 fn object_revision_order(

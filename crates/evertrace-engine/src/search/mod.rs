@@ -1,5 +1,7 @@
 //! Bounded production retrieval and separate request-local diagnostics.
 
+use evertrace_domain::query::{AnswerShape, QueryError, TemporalMode, TemporalQualifier};
+
 mod diagnostic;
 pub(crate) mod execution;
 mod production;
@@ -92,42 +94,94 @@ fn source_target(reference: &str) -> bool {
         || EvidenceSurface::parse_candidate_ref(reference).is_some()
 }
 
-/// Closed selectors over nominated source operands; no inference from question prose.
-pub(crate) fn explicit_source_shape(
+/// Closed selectors over nominated operands. Date literals describe the query, never source clock evidence.
+pub(crate) fn explicit_temporal_query(
     input: &str,
     targets: &[String],
-) -> Option<(
-    evertrace_domain::query::AnswerShape,
-    evertrace_domain::query::TemporalOrdering,
-)> {
-    use evertrace_domain::query::{AnswerShape, TemporalOrdering};
+) -> Result<Option<(AnswerShape, TemporalMode, TemporalQualifier)>, QueryError> {
+    use evertrace_domain::{query::TemporalOrdering, revision::RevisionId};
 
-    if targets.is_empty() || !targets.iter().all(|reference| source_target(reference)) {
-        return None;
-    }
     let text = input.trim().trim_end_matches('?').trim_end();
-    let (form, clause) = text.split_once(' ')?;
-    let (by, domain) = clause.split_once(' ')?;
-    if !by.eq_ignore_ascii_case("by") {
-        return None;
+    let mut words = text.split_ascii_whitespace();
+    let form = words.next().unwrap_or_default();
+    if !["compare", "timeline", "latest", "valid", "validity"]
+        .iter()
+        .any(|verb| form.eq_ignore_ascii_case(verb))
+    {
+        return Ok(None);
     }
-    let shape = if form.eq_ignore_ascii_case("compare") && targets.len() == 2 {
-        AnswerShape::TemporalComparison
-    } else if form.eq_ignore_ascii_case("timeline") {
-        AnswerShape::Timeline
-    } else if form.eq_ignore_ascii_case("latest") {
-        AnswerShape::Latest
-    } else {
-        return None;
+    let form = form.to_ascii_lowercase();
+    let operation = words.next().unwrap_or_default().to_ascii_lowercase();
+    let domain = words.next().unwrap_or_default();
+    let domain_word = domain.to_ascii_lowercase();
+    let operand = words.next().unwrap_or_default();
+    let trailing = words.next().is_some();
+    let revisions =
+        || !targets.is_empty() && targets.iter().all(|id| id.parse::<RevisionId>().is_ok());
+    let timestamp = |value| {
+        evertrace_codex::source_time::source_timestamp_us(value)
+            .filter(|at| *at >= 0)
+            .ok_or(QueryError::Invalid)
     };
-    let order = if domain.eq_ignore_ascii_case("source sequence") {
-        TemporalOrdering::SourceSequence
-    } else if domain.eq_ignore_ascii_case("event time") {
-        TemporalOrdering::EventTime
-    } else {
-        return None;
+    let predicate = match (form.as_str(), operation.as_str(), domain_word.as_str()) {
+        ("valid", "as", "of") => Some((
+            TemporalMode::AsOf,
+            TemporalQualifier::ValidityAsOf {
+                at_us: timestamp(operand)?,
+            },
+        )),
+        ("validity", "starts", "before") => Some((
+            TemporalMode::Before,
+            TemporalQualifier::ValidityStartsBefore {
+                at_us: timestamp(operand)?,
+            },
+        )),
+        ("validity", "starts", "after") => Some((
+            TemporalMode::After,
+            TemporalQualifier::ValidityStartsAfter {
+                at_us: timestamp(operand)?,
+            },
+        )),
+        ("validity", "overlaps", _) => {
+            let (start_us, end_us) = (timestamp(domain)?, timestamp(operand)?);
+            if start_us >= end_us {
+                return Err(QueryError::Invalid);
+            }
+            Some((
+                TemporalMode::Interval,
+                TemporalQualifier::ValidityInterval { start_us, end_us },
+            ))
+        }
+        _ => None,
     };
-    Some((shape, order))
+    if let Some((mode, qualifier)) = predicate {
+        return (!trailing && revisions())
+            .then_some(Some((AnswerShape::SourceSnippet, mode, qualifier)))
+            .ok_or(QueryError::Invalid);
+    }
+    if operation != "by" || !matches!(form.as_str(), "compare" | "timeline" | "latest") {
+        return Ok(None);
+    }
+    let sources = || !trailing && !targets.is_empty() && targets.iter().all(|id| source_target(id));
+    let (mode, domain) = match (domain_word.as_str(), operand.to_ascii_lowercase().as_str()) {
+        ("validity", "start") if !trailing && revisions() => {
+            (TemporalMode::Any, TemporalOrdering::ValidityStart)
+        }
+        ("validity", "start") => return Err(QueryError::Invalid),
+        ("source", "sequence") if sources() => {
+            (TemporalMode::Current, TemporalOrdering::SourceSequence)
+        }
+        ("event", "time") if sources() => (TemporalMode::Current, TemporalOrdering::EventTime),
+        _ => return Ok(None),
+    };
+    let shape = match form.as_str() {
+        "compare" if targets.len() == 2 => AnswerShape::TemporalComparison,
+        "compare" if domain == TemporalOrdering::ValidityStart => return Err(QueryError::Invalid),
+        "timeline" => AnswerShape::Timeline,
+        "latest" => AnswerShape::Latest,
+        _ => return Ok(None),
+    };
+    Ok(Some((shape, mode, TemporalQualifier::OrderBy { domain })))
 }
 
 pub(crate) fn explicit_count_unit(

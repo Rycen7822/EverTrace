@@ -1800,8 +1800,50 @@ pub(crate) const SCOPED_OBJECT_KINDS: &[&str] = &[
     "semantic_digest",
 ];
 
+pub(crate) fn atom_validity(
+    row: &ObjectRow,
+    revision: &str,
+) -> Option<evertrace_domain::semantic::ValidityInterval> {
+    if row.object_kind.as_deref() != Some("atom_revision")
+        || row.current_revision_id.as_deref() != Some(revision)
+    {
+        return None;
+    }
+    let JournalPayload::AtomRecorded(atom) =
+        serde_json::from_str(row.payload_json.as_deref()?).ok()?
+    else {
+        return None;
+    };
+    if atom.revision_id.to_string() != revision
+        || row.object_id.as_deref() != Some(atom.atom_id.to_string().as_str())
+        || atom.validate().is_err()
+    {
+        return None;
+    }
+    Some(atom.validity_interval)
+}
+
 impl SearchReadAccess<'_> {
     pub async fn check_revision(&self, revision: &str) -> Result<(), ErrorCode> {
+        self.checked_atom_revision(revision).await.map(drop)
+    }
+
+    pub(super) async fn checked_atom_validity(
+        &self,
+        revision: &str,
+    ) -> Result<evertrace_domain::semantic::ValidityInterval, ErrorCode> {
+        let context = self.checked_atom_revision(revision).await?;
+        context
+            .selected
+            .as_ref()
+            .and_then(|row| atom_validity(row, revision))
+            .ok_or(ErrorCode::StoreCorrupt)
+    }
+
+    async fn checked_atom_revision(
+        &self,
+        revision: &str,
+    ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
         self.check(
             ExactReadQuery::Fields(ExactFieldsQuery {
                 revision_ref: revision.to_owned(),
@@ -1810,7 +1852,6 @@ impl SearchReadAccess<'_> {
             Some("atom_revision"),
         )
         .await
-        .map(drop)
     }
 
     /// A lagging index may offer an immutable revision; only its current alias can grant Search access.

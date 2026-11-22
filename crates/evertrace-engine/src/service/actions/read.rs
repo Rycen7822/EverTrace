@@ -187,9 +187,20 @@ impl McpActionService {
             ]);
         }
         let explicit_relation = atom_relation || physical.is_some() || support.is_some();
-        let source_shape = crate::search::explicit_source_shape(query, &scope.target_anchors);
+        let Ok(temporal) = crate::search::explicit_temporal_query(query, &scope.target_anchors)
+        else {
+            return ready(empty_result(
+                request_id,
+                McpServiceStatus::InvalidInput,
+                &label,
+                "unknown",
+                ["invalid_temporal_query"],
+            ));
+        };
+        let validity = temporal.is_some_and(|(_, _, qualifier)| qualifier.is_validity());
+        let atom_revision_history = atom_history || validity;
         let count_unit = crate::search::explicit_count_unit(query, &scope.target_anchors);
-        let exact_shape = source_shape.is_some() || count_unit.is_some();
+        let exact_shape = temporal.is_some() || count_unit.is_some();
         let entity_list = crate::search::entity_list_topic(query).is_some();
         let exact_slots = if entity_list {
             None
@@ -217,7 +228,7 @@ impl McpActionService {
         }
         let mut context = SearchContext {
             query_anchor: scope.anchor.search_anchor(),
-            intent: if episode_history || atom_history {
+            intent: if episode_history || atom_revision_history {
                 SearchIntent::HistoryLookup
             } else {
                 SearchIntent::StageAssistance
@@ -250,23 +261,22 @@ impl McpActionService {
                 relation_requirements,
                 polarity: Polarity::Positive,
                 explicit_exclusions: Vec::new(),
-                temporal_mode: if atom_history {
-                    TemporalMode::Any
-                } else {
-                    TemporalMode::Current
-                },
-                temporal_qualifiers: source_shape
-                    .map(
-                        |(_, domain)| evertrace_domain::query::TemporalQualifier::OrderBy {
-                            domain,
-                        },
-                    )
+                temporal_mode: temporal.map_or(
+                    if atom_history {
+                        TemporalMode::Any
+                    } else {
+                        TemporalMode::Current
+                    },
+                    |(_, mode, _)| mode,
+                ),
+                temporal_qualifiers: temporal
                     .into_iter()
+                    .map(|(_, _, qualifier)| qualifier)
                     .collect(),
                 quantity_constraints: quantity,
                 scope_boundary: None,
                 source_boundary: None,
-                answer_shape: if let Some((shape, _)) = source_shape {
+                answer_shape: if let Some((shape, _, _)) = temporal {
                     Some(shape)
                 } else if count_unit.is_some() {
                     Some(evertrace_domain::query::AnswerShape::Count)
@@ -275,7 +285,7 @@ impl McpActionService {
                 } else {
                     explicit_relation.then_some(evertrace_domain::query::AnswerShape::SourceSnippet)
                 },
-                lifecycle_boundary: if atom_history {
+                lifecycle_boundary: if atom_revision_history {
                     LifecycleBoundary::Any
                 } else if episode_history {
                     LifecycleBoundary::Terminal
@@ -296,6 +306,15 @@ impl McpActionService {
             },
         };
         self.protect_search_context(&mut context)?;
+        if validity && context.raw_query != context.protected_query {
+            return ready(empty_result(
+                request_id,
+                McpServiceStatus::Partial,
+                &label,
+                "unknown",
+                ["protected_facet_unverifiable"],
+            ));
+        }
         context.budget.latency_us_remaining = u64::try_from(
             scope
                 .deadline
@@ -343,7 +362,9 @@ impl McpActionService {
             .await
             .map(NormalSearchAttempt::Done);
         }
-        if episode_history {
+        if validity {
+            search = search.with_exact_object_kind("atom_revision");
+        } else if episode_history {
             search = search.with_exact_object_kind("work_episode");
         } else if physical.is_none() && !atom_relation {
             let include_probationary = self.operation_config.as_ref().map_or_else(
@@ -420,6 +441,7 @@ impl McpActionService {
         let changed_frontier = [
             "execution_context_frontier_changed",
             "read_access_frontier_changed",
+            "canonical_frontier_changed",
         ]
         .into_iter()
         .find(|reason| found.degraded_reasons.contains(*reason));
@@ -469,6 +491,10 @@ impl McpActionService {
                 &scope.binding,
                 &scope.client_cwd,
             );
+            let changed_frontier = changed_frontier.or_else(|| {
+                (validity && fresh.frontier != read_access.frontier)
+                    .then_some("read_access_frontier_changed")
+            });
             if fresh_anchor.as_ref() != Some(&scope.anchor) || changed_frontier.is_some() {
                 if !retried_anchor && let Some(anchor) = fresh_anchor {
                     return Ok(NormalSearchAttempt::Retry(NormalSearchScope {
@@ -497,7 +523,7 @@ impl McpActionService {
                         .flatten()
                         .is_some_and(|(row, current)| {
                             current
-                                || (atom_history
+                                || (atom_revision_history
                                     && row.object_kind.as_deref() == Some("atom_revision"))
                         })
             };
@@ -592,7 +618,7 @@ impl McpActionService {
                         }) else {
                             continue;
                         };
-                        if atom_history && kind == "atom_revision" {
+                        if atom_revision_history && kind == "atom_revision" {
                             fresh_access.check_revision(&candidate.candidate_id).await
                         } else {
                             fresh_access
@@ -1151,6 +1177,12 @@ impl McpActionService {
             unavailable_current,
         } = input;
         let now = unix_time_us_for_mcp();
+        let facets = &context.query_facets;
+        let historical_validity =
+            matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
+        let explicit_atom_history = context.intent == SearchIntent::HistoryLookup
+            && (historical_validity
+                || facets.relation_requirements.as_slice() == [crate::search::ATOM_SUPERSEDES]);
         let mut items = Vec::new();
         let mut omitted = BTreeSet::new();
         let mut unreadable_methods = BTreeSet::new();
@@ -1178,13 +1210,12 @@ impl McpActionService {
             }
             match classify_search_candidate_rows(rows, label, candidate, now) {
                 Some(mut item) => {
-                    // An explicit predecessor trace quotes revisions; even its current root is not guidance.
-                    if item.kind == "atom_revision"
-                        && context.intent == SearchIntent::HistoryLookup
-                        && context.query_facets.relation_requirements.as_slice()
-                            == [crate::search::ATOM_SUPERSEDES]
-                    {
+                    // Historical readings quote revisions; even a current root is not guidance.
+                    if item.kind == "atom_revision" && explicit_atom_history {
                         item.partition = McpItemPartition::Evidence;
+                        if historical_validity {
+                            item.applicability = None;
+                        }
                     }
                     items.push(item);
                 }
