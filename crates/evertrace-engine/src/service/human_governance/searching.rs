@@ -13,7 +13,7 @@ use crate::search::read_context::{
     repository_operation_read, search_observation_access,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 17;
+const SEARCH_HIT_ORDER_REVISION: u32 = 18;
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
@@ -1365,6 +1365,7 @@ impl HumanGovernanceService {
         let access = crate::search::read_context::SearchReadAccess {
             writer: &self.writer,
             authority: RepositoryReadAuthority::retained(report),
+            selected_task: None,
             frontier,
             config_hash: self.effective_config_hash,
             deadline,
@@ -2088,6 +2089,7 @@ impl HumanGovernanceService {
                     frontier: snapshot.frontier,
                     config_hash: self.effective_config_hash,
                     deadline,
+                    selected_task: None,
                 };
                 global_support_path(
                     &index,
@@ -2379,6 +2381,7 @@ impl HumanGovernanceService {
                     frontier: snapshot.frontier,
                     config_hash: self.effective_config_hash,
                     deadline,
+                    selected_task: None,
                 });
             let mut production = crate::search::ProductionSearch::new(search.clone())
                 .with_canonical_sources(snapshot.frontier, canonical_sources)

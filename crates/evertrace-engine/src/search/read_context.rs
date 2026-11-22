@@ -15,7 +15,8 @@ use evertrace_domain::{
     },
 };
 use evertrace_store::{
-    JournalPayload, ObjectRow, projections::StoredFieldsContext, search::RelationDirection,
+    JournalPayload, ObjectRow, ObjectRowClass, projections::StoredFieldsContext,
+    search::RelationDirection,
 };
 
 use crate::{WriterHandle, repository::RepositoryReadAuthority};
@@ -1866,11 +1867,241 @@ fn source_archive<'a>(
     Some((receipt, observation))
 }
 
+pub(crate) fn validate_search_workstream_links(
+    work: &evertrace_domain::work::Workstream,
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+) -> Result<(), ErrorCode> {
+    let task = work.task_id.to_string();
+    for id in work
+        .parent_workstream_id
+        .iter()
+        .chain(&work.dependency_workstream_ids)
+    {
+        let reference = id.to_string();
+        let Some([linked]) = index.get(reference.as_str()).map(Vec::as_slice) else {
+            return Err(ErrorCode::Untrusted);
+        };
+        if linked.object_kind.as_deref() != Some("workstream")
+            || linked.object_id.as_deref() != Some(reference.as_str())
+            || linked.task_id.as_deref() != Some(task.as_str())
+        {
+            return Err(ErrorCode::Untrusted);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn structural_work_search_fact(
+    task: &str,
+    row: &ObjectRow,
+    payload: &JournalPayload,
+    live_workstream: bool,
+) -> bool {
+    row.task_id.as_deref() == Some(task)
+        && match payload {
+            JournalPayload::TaskRecorded(value) => {
+                row.object_id.as_deref() == Some(value.task_id.to_string().as_str())
+            }
+            JournalPayload::WorkstreamRecorded(value) => {
+                independently_scoped_workstream(row, value) || live_workstream
+            }
+            _ => false,
+        }
+}
+
+pub(crate) fn is_work_search_member_kind(kind: &str) -> bool {
+    matches!(kind, "workstream" | "work_episode" | "attempt")
+}
+
+fn decode_search_work(row: &ObjectRow) -> Result<JournalPayload, ErrorCode> {
+    let value: JournalPayload =
+        serde_json::from_str(row.payload_json.as_deref().ok_or(ErrorCode::StoreCorrupt)?)
+            .map_err(|_| ErrorCode::StoreCorrupt)?;
+    value.validate().map_err(|_| ErrorCode::StoreCorrupt)?;
+    Ok(value)
+}
+
+pub(crate) fn independent_search_member(
+    row: &ObjectRow,
+    payload: &JournalPayload,
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+) -> Result<bool, ErrorCode> {
+    use evertrace_domain::work::{AttemptExecutionStatus, EpisodeLifecycle};
+    // Only shapes whose actual dependencies are covered by the canonical read closure.
+    let (task, stream, repository) = match payload {
+        JournalPayload::WorkstreamRecorded(value) => {
+            // The indexed goal text can use exact lineage observations without reading the shared lane
+            // or interpreting its active Episode. Other Work candidates still need their own closure.
+            return Ok(independently_scoped_workstream(row, value)
+                || workstream_scope_identity(row, value)
+                    && !value.worktree_lineage_refs.is_empty()
+                    && value.worktree_lineage_refs.iter().all(|reference| {
+                        let mut observations = index
+                            .get(reference.as_str())
+                            .into_iter()
+                            .flatten()
+                            .filter(|row| {
+                                row.row_class == Some(ObjectRowClass::Object)
+                                    && row.object_kind.as_deref() == Some("source_observation")
+                                    && row.object_id.as_ref() == Some(reference)
+                            });
+                        reference
+                            .parse::<evertrace_domain::ids::SourceObservationId>()
+                            .is_ok()
+                            && observations.next().is_some()
+                            && observations.next().is_none()
+                    }));
+        }
+        JournalPayload::WorkEpisodeRecorded(value)
+            if value.lifecycle_status == EpisodeLifecycle::Closed
+                && value.execution_lane_ids.is_empty()
+                && value.attempt_ids.is_empty()
+                && value.competing_attempt_group_ids.is_empty()
+                && value.worktree_transition_refs.is_empty()
+                && value.interruption_refs.is_empty()
+                && value.completed_outcome_refs.is_empty()
+                && value.selected_outcome_refs.is_empty()
+                && value.checkpoint_refs.is_empty()
+                && value.capture_gap_refs.is_empty()
+                && value.capture_outage_refs.is_empty()
+                && value.work_artifact_refs.is_empty()
+                && value.segmentation_correction_refs.is_empty() =>
+        {
+            (
+                value.task_id,
+                value.workstream_id,
+                value.repository_instance_id,
+            )
+        }
+        JournalPayload::AttemptRecorded(value)
+            if value.execution_status == AttemptExecutionStatus::Proposed
+                && value.revision_generation == 1
+                && value.resume_state_assessment.is_none()
+                && value.composed_from_attempt_ids.is_empty()
+                && value.competing_group_ids.is_empty()
+                && value.worktree_transition_refs.is_empty()
+                && value.work_binding_revision_refs.is_empty()
+                && value.strategy_contract.search_policy_ref.is_none()
+                && value.strategy_contract.objective_ref.is_none()
+                && value.strategy_contract.target_refs.as_slice()
+                    == [value.workstream_id.to_string()] =>
+        {
+            (
+                value.task_id,
+                value.workstream_id,
+                value.repository_instance_id,
+            )
+        }
+        _ => return Ok(false),
+    };
+    let Some(repository) = repository else {
+        return Ok(false);
+    };
+    let stream_key = stream.to_string();
+    if row.repository_id.as_deref() != Some(repository.to_string().as_str())
+        || row.task_id.as_deref() != Some(task.to_string().as_str())
+        || row.workstream_id.as_deref() != Some(stream_key.as_str())
+    {
+        return Ok(false);
+    }
+    let Some([parent]) = index.get(stream_key.as_str()).map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    let JournalPayload::WorkstreamRecorded(work) = decode_search_work(parent)? else {
+        return Ok(false);
+    };
+    Ok(work.workstream_id == stream
+        && work.task_id == task
+        && work.repository_instance_id == Some(repository)
+        && independently_scoped_workstream(parent, &work))
+}
+
+fn independently_scoped_workstream(
+    row: &ObjectRow,
+    work: &evertrace_domain::work::Workstream,
+) -> bool {
+    workstream_scope_identity(row, work)
+        && work.worktree_lineage_refs.is_empty()
+        && work.active_episode_id.is_none()
+        && work.execution_lane_ids.is_empty()
+}
+
+fn workstream_scope_identity(row: &ObjectRow, work: &evertrace_domain::work::Workstream) -> bool {
+    work.repository_instance_id
+        .is_some_and(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
+        && row.task_id.as_deref() == Some(work.task_id.to_string().as_str())
+        && row.object_id.as_ref() == row.workstream_id.as_ref()
+        && row.object_id.as_deref() == Some(work.workstream_id.to_string().as_str())
+}
+
+fn work_search_authorization_rows(
+    root: &ObjectRow,
+    rows: &[ObjectRow],
+    selected_task: Option<evertrace_domain::ids::TaskId>,
+) -> Result<Option<Vec<ObjectRow>>, ErrorCode> {
+    let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
+    for row in rows {
+        if let Some(id) = row.object_id.as_deref() {
+            index.entry(id).or_default().push(row);
+        }
+    }
+    for row in rows
+        .iter()
+        .filter(|row| row.object_kind.as_deref() == Some("workstream"))
+    {
+        let JournalPayload::WorkstreamRecorded(work) = decode_search_work(row)? else {
+            return Err(ErrorCode::StoreCorrupt);
+        };
+        validate_search_workstream_links(&work, &index)?;
+    }
+
+    let Some(task) = selected_task.map(|id| id.to_string()) else {
+        return Ok(None);
+    };
+    if root.task_id.as_deref() != Some(task.as_str()) {
+        return Err(ErrorCode::Untrusted);
+    }
+    let payload = decode_search_work(root)?;
+    if !independent_search_member(root, &payload, &index)? {
+        return Ok(None);
+    }
+    let task = task.as_str();
+    let Some([task_row]) = index.get(task).map(Vec::as_slice) else {
+        return Err(ErrorCode::Untrusted);
+    };
+    let JournalPayload::TaskRecorded(task_fact) = decode_search_work(task_row)? else {
+        return Err(ErrorCode::StoreCorrupt);
+    };
+    // The Task row is structural in this selection, but its actual request sources remain dependencies.
+    // The canonical selector has already applied suppression and deletion to the packet.
+    if !task_fact.request_root_refs.iter().all(|reference| {
+        rows.iter().any(|row| {
+            row.object_id.as_ref() == Some(reference)
+                || row.current_revision_id.as_ref() == Some(reference)
+        })
+    }) {
+        return Err(ErrorCode::Untrusted);
+    }
+    let mut scoped = rows.to_vec();
+    for row in &mut scoped {
+        if row.row_id == root.row_id
+            || row.task_id.as_deref() == Some(task)
+                && matches!(row.object_kind.as_deref(), Some("task" | "workstream"))
+                && structural_work_search_fact(task, row, &decode_search_work(row)?, false)
+        {
+            row.task_id = None;
+        }
+    }
+    Ok(Some(scoped))
+}
+
 /// Use the existing bounded exact-read dependencies for scoped search candidates.
 /// A bare index scope is not proof that the source of its text remains readable.
 pub(crate) struct SearchReadAccess<'a> {
     pub writer: &'a WriterHandle,
     pub authority: RepositoryReadAuthority<'a>,
+    /// A verified explicit Task selection, not the caller's ambient Work assignment.
+    pub selected_task: Option<evertrace_domain::ids::TaskId>,
     pub frontier: u64,
     pub config_hash: [u8; 32],
     pub deadline: Instant,
@@ -2215,10 +2446,19 @@ impl SearchReadAccess<'_> {
             if context.source_suppressed {
                 return Err(ErrorCode::Untrusted);
             }
-            // For an exact source, the Task row supplies association metadata,
-            // not the Task body or an authored dependency of the source.
-            let refs = context
-                .rows
+            let scoped = if kind.is_some_and(is_work_search_member_kind) {
+                work_search_authorization_rows(
+                    context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?,
+                    &context.rows,
+                    self.selected_task,
+                )?
+            } else {
+                None
+            };
+            // An exact source uses the Task row for association metadata only.
+            let refs = scoped
+                .as_deref()
+                .unwrap_or(&context.rows)
                 .iter()
                 .filter(|row| {
                     kind != Some("source_observation") || row.object_kind.as_deref() != Some("task")

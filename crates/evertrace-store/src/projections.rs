@@ -4045,6 +4045,13 @@ fn read_dependencies_with_support(
         }
         JournalPayload::WorkstreamRecorded(value) => {
             refs.extend(value.worktree_lineage_refs.iter().cloned());
+            refs.extend(
+                value
+                    .parent_workstream_id
+                    .iter()
+                    .chain(&value.dependency_workstream_ids)
+                    .map(ToString::to_string),
+            );
         }
         JournalPayload::WorkEpisodeRecorded(value) => {
             refs.insert(value.workstream_id.to_string());
@@ -6504,6 +6511,17 @@ impl JournalAdmissionState {
 
     /// Exact typed facts in the existing authority graph, without building derived views or a global row index.
     fn stored_reference_rows(&self, reference: &str) -> Result<Vec<ObjectRow>, StoreError> {
+        if let Ok(id) = reference.parse::<WorkstreamId>() {
+            let Some((work, seq)) = self.workstreams.get(&id) else {
+                return Ok(Vec::new());
+            };
+            return self
+                .scope_fact_row(
+                    &JournalPayload::WorkstreamRecorded(Box::new(work.clone())),
+                    *seq,
+                )
+                .map(|row| row.into_iter().collect());
+        }
         // Source coordinates are typed map keys, never a reason to walk unrelated Work/Semantic families.
         if let Ok(id) = reference.parse::<SourceReceiptId>() {
             return self

@@ -2,7 +2,9 @@ use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 use evertrace_domain::query::{ScopeBoundary, TemporalOrdering, TemporalQualifier};
 
-use crate::search::read_context::{RelationArchiveBudget, SearchReadAccess};
+use crate::search::read_context::{
+    RelationArchiveBudget, SearchReadAccess, is_work_search_member_kind,
+};
 
 use super::*;
 
@@ -419,6 +421,10 @@ impl McpActionService {
         let read_access = SearchReadAccess {
             writer: &self.writer,
             authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
+            selected_task: match filters.scope {
+                Some(ScopeBoundary::Task { task_id }) => Some(task_id),
+                _ => None,
+            },
             frontier: scope.context.frontier,
             config_hash: self.runtime_snapshot.effective_config_hash,
             deadline: method_deadline,
@@ -641,6 +647,24 @@ impl McpActionService {
                 })
                 .take(65)
                 .collect::<Vec<_>>();
+            let task_selection = read_access.selected_task.is_some();
+            // These Work candidates use their canonical closure in the fresh exact check below.
+            // Applying the coarse whole-Task gate first would withhold physically independent members.
+            let coarse;
+            let rows_for_coarse_check = if task_selection {
+                coarse = selected
+                    .iter()
+                    .copied()
+                    .filter(|row| {
+                        !row.object_kind
+                            .as_deref()
+                            .is_some_and(is_work_search_member_kind)
+                    })
+                    .collect::<Vec<_>>();
+                &coarse
+            } else {
+                &selected
+            };
             let blocked = self
                 .blocked_read_rows_from_rows(
                     scope
@@ -649,15 +673,8 @@ impl McpActionService {
                         .as_deref()
                         .or(report.as_ref()),
                     &candidate_context.rows,
-                    &selected,
-                    // A Task selection checks each candidate's own scopes. The
-                    // active Workstream's repository is not a gate on its peers.
-                    scope.anchor.repository_id.filter(|_| {
-                        !matches!(
-                            context.query_facets.scope_boundary,
-                            Some(ScopeBoundary::Task { .. })
-                        )
-                    }),
+                    rows_for_coarse_check,
+                    scope.anchor.repository_id.filter(|_| !task_selection),
                     Some(method_deadline),
                 )
                 .await?;
@@ -2034,6 +2051,7 @@ impl McpActionService {
         let read_access = SearchReadAccess {
             writer: &self.writer,
             authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
+            selected_task: None,
             frontier: scope.snapshot.frontier,
             config_hash: self.runtime_snapshot.effective_config_hash,
             deadline,

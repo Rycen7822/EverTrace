@@ -315,8 +315,13 @@ impl HumanGovernanceService {
         charge_metadata(row, &mut charged, &mut remaining, deadline)?;
         let payload = decode(row)?;
         let mut root = row.clone();
+        use crate::search::read_context::{
+            independent_search_member, structural_work_search_fact,
+            validate_search_workstream_links,
+        };
         let member_task = if for_search
-            && (live_episode.is_some() || independent_search_member(row, &payload, index)?)
+            && (live_episode.is_some()
+                || independent_search_member(row, &payload, index).map_err(|_| Failure::Corrupt)?)
         {
             // Only authorization coordinates change; the original Task and all its roots stay in the closure.
             root.task_id.take()
@@ -324,27 +329,10 @@ impl HumanGovernanceService {
             None
         };
         let references = |row: &ObjectRow, payload: &JournalPayload| {
-            let mut refs = dependencies_for(row, payload);
             if for_search && let JournalPayload::WorkstreamRecorded(work) = payload {
-                for id in work
-                    .parent_workstream_id
-                    .iter()
-                    .chain(&work.dependency_workstream_ids)
-                {
-                    let reference = id.to_string();
-                    let Some([linked]) = index.get(reference.as_str()).map(Vec::as_slice) else {
-                        return Err(Failure::Denied);
-                    };
-                    if linked.object_kind.as_deref() != Some("workstream")
-                        || linked.object_id.as_deref() != Some(reference.as_str())
-                        || linked.task_id.as_deref() != Some(work.task_id.to_string().as_str())
-                    {
-                        return Err(Failure::Denied);
-                    }
-                    refs.insert(reference);
-                }
+                validate_search_workstream_links(work, index).map_err(|_| Failure::Denied)?;
             }
-            Ok(refs)
+            Ok(dependencies_for(row, payload))
         };
         let mut pending = references(row, &payload)?;
         if let Some(live) = live_episode {
@@ -364,20 +352,14 @@ impl HumanGovernanceService {
             deadline,
             references,
             |row, payload| {
-                member_task
-                    .as_deref()
-                    .is_some_and(|task| row.task_id.as_deref() == Some(task))
-                    && match payload {
-                        JournalPayload::TaskRecorded(task) => {
-                            row.object_id.as_deref() == Some(task.task_id.to_string().as_str())
-                        }
-                        JournalPayload::WorkstreamRecorded(work) => {
-                            independently_scoped_workstream(row, work)
-                                || live_episode
-                                    .is_some_and(|live| row.row_id == live.workstream_row)
-                        }
-                        _ => false,
-                    }
+                member_task.as_deref().is_some_and(|task| {
+                    structural_work_search_fact(
+                        task,
+                        row,
+                        payload,
+                        live_episode.is_some_and(|live| row.row_id == live.workstream_row),
+                    )
+                })
             },
         )?;
         self.selected_access(
@@ -392,119 +374,6 @@ impl HumanGovernanceService {
         )
         .await
     }
-}
-
-fn independent_search_member(
-    row: &ObjectRow,
-    payload: &JournalPayload,
-    index: &BTreeMap<&str, Vec<&ObjectRow>>,
-) -> ExportResult<bool> {
-    use evertrace_domain::work::{AttemptExecutionStatus, EpisodeLifecycle};
-    // Only shapes whose actual dependencies are covered by the canonical read closure.
-    let (task, stream, repository) = match payload {
-        JournalPayload::WorkstreamRecorded(value) => {
-            // The indexed goal text can use exact lineage observations without reading the shared lane
-            // or interpreting its active Episode. Other Work candidates still need their own closure.
-            return Ok(independently_scoped_workstream(row, value)
-                || workstream_scope_identity(row, value)
-                    && !value.worktree_lineage_refs.is_empty()
-                    && value.worktree_lineage_refs.iter().all(|reference| {
-                        let mut observations = index
-                            .get(reference.as_str())
-                            .into_iter()
-                            .flatten()
-                            .filter(|row| {
-                                row.row_class == Some(ObjectRowClass::Object)
-                                    && row.object_kind.as_deref() == Some("source_observation")
-                                    && row.object_id.as_ref() == Some(reference)
-                            });
-                        reference
-                            .parse::<evertrace_domain::ids::SourceObservationId>()
-                            .is_ok()
-                            && observations.next().is_some()
-                            && observations.next().is_none()
-                    }));
-        }
-        JournalPayload::WorkEpisodeRecorded(value)
-            if value.lifecycle_status == EpisodeLifecycle::Closed
-                && value.execution_lane_ids.is_empty()
-                && value.attempt_ids.is_empty()
-                && value.competing_attempt_group_ids.is_empty()
-                && value.worktree_transition_refs.is_empty()
-                && value.interruption_refs.is_empty()
-                && value.completed_outcome_refs.is_empty()
-                && value.selected_outcome_refs.is_empty()
-                && value.checkpoint_refs.is_empty()
-                && value.capture_gap_refs.is_empty()
-                && value.capture_outage_refs.is_empty()
-                && value.work_artifact_refs.is_empty()
-                && value.segmentation_correction_refs.is_empty() =>
-        {
-            (
-                value.task_id,
-                value.workstream_id,
-                value.repository_instance_id,
-            )
-        }
-        JournalPayload::AttemptRecorded(value)
-            if value.execution_status == AttemptExecutionStatus::Proposed
-                && value.revision_generation == 1
-                && value.resume_state_assessment.is_none()
-                && value.composed_from_attempt_ids.is_empty()
-                && value.competing_group_ids.is_empty()
-                && value.worktree_transition_refs.is_empty()
-                && value.work_binding_revision_refs.is_empty()
-                && value.strategy_contract.search_policy_ref.is_none()
-                && value.strategy_contract.objective_ref.is_none()
-                && value.strategy_contract.target_refs.as_slice()
-                    == [value.workstream_id.to_string()] =>
-        {
-            (
-                value.task_id,
-                value.workstream_id,
-                value.repository_instance_id,
-            )
-        }
-        _ => return Ok(false),
-    };
-    let Some(repository) = repository else {
-        return Ok(false);
-    };
-    let stream_key = stream.to_string();
-    if row.repository_id.as_deref() != Some(repository.to_string().as_str())
-        || row.task_id.as_deref() != Some(task.to_string().as_str())
-        || row.workstream_id.as_deref() != Some(stream_key.as_str())
-    {
-        return Ok(false);
-    }
-    let Some([parent]) = index.get(stream_key.as_str()).map(Vec::as_slice) else {
-        return Ok(false);
-    };
-    let JournalPayload::WorkstreamRecorded(work) = decode(parent)? else {
-        return Ok(false);
-    };
-    Ok(work.workstream_id == stream
-        && work.task_id == task
-        && work.repository_instance_id == Some(repository)
-        && independently_scoped_workstream(parent, &work))
-}
-
-fn independently_scoped_workstream(
-    row: &ObjectRow,
-    work: &evertrace_domain::work::Workstream,
-) -> bool {
-    workstream_scope_identity(row, work)
-        && work.worktree_lineage_refs.is_empty()
-        && work.active_episode_id.is_none()
-        && work.execution_lane_ids.is_empty()
-}
-
-fn workstream_scope_identity(row: &ObjectRow, work: &evertrace_domain::work::Workstream) -> bool {
-    work.repository_instance_id
-        .is_some_and(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
-        && row.task_id.as_deref() == Some(work.task_id.to_string().as_str())
-        && row.object_id.as_ref() == row.workstream_id.as_ref()
-        && row.object_id.as_deref() == Some(work.workstream_id.to_string().as_str())
 }
 
 pub(super) fn presentation_index(
