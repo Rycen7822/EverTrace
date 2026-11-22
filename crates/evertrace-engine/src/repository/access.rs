@@ -102,10 +102,21 @@ pub(crate) fn row_repository_contexts_from_scopes<'a, 'b>(
     scope_rows: impl Iterator<Item = &'b evertrace_store::ObjectRow>,
     rows: &[&'a evertrace_store::ObjectRow],
 ) -> Result<std::collections::BTreeMap<&'a str, BTreeSet<RepositoryId>>, crate::WriterActorError> {
+    let scope_refs = |row: &'a evertrace_store::ObjectRow| {
+        // An admitted source's physical coordinate scopes that leaf. The Task
+        // associates it with work; it does not make it depend on sibling shards.
+        let physical_source = matches!(
+            row.object_kind.as_deref(),
+            Some("source_receipt" | "evidence_surface")
+        ) && (row.repository_id.is_some() || row.worktree_id.is_some());
+        [
+            row.task_id.as_deref().filter(|_| !physical_source),
+            row.worktree_id.as_deref(),
+        ]
+    };
     let requested = rows
         .iter()
-        .flat_map(|row| [row.task_id.as_deref(), row.worktree_id.as_deref()])
-        .flatten()
+        .flat_map(|row| scope_refs(row).into_iter().flatten())
         .collect::<BTreeSet<_>>();
     let mut scopes = std::collections::BTreeMap::<&str, BTreeSet<RepositoryId>>::new();
     for row in scope_rows.filter(|row| {
@@ -148,10 +159,7 @@ pub(crate) fn row_repository_contexts_from_scopes<'a, 'b>(
                     .map_err(|_| crate::WriterActorError::StoreCorrupt)?,
             );
         }
-        for reference in [row.task_id.as_deref(), row.worktree_id.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        for reference in scope_refs(row).into_iter().flatten() {
             ids.extend(
                 scopes
                     .get(reference)

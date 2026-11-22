@@ -191,7 +191,9 @@ impl McpActionService {
         // A textual filter is not another workspace selector or an authorization grant.
         let within_workspace = filters.scope.is_none_or(|boundary| match boundary {
             ScopeBoundary::Task { task_id } => {
-                !scope.anchor.cwd_only && scope.anchor.task_id == Some(task_id)
+                !scope.anchor.cwd_only
+                    && scope.anchor.task_id == Some(task_id)
+                    && scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active
             }
             ScopeBoundary::Repository { repository_id } => {
                 scope.anchor.repository_id == Some(repository_id)
@@ -439,7 +441,13 @@ impl McpActionService {
             search = search.with_exact_object_kind("atom_revision");
         } else if episode_history {
             search = search.with_exact_object_kind("work_episode");
-        } else if physical.is_none() && !atom_relation && !supersession {
+        } else if physical.is_none()
+            && !atom_relation
+            && !supersession
+            // Methods and Procedures have neither Task coordinates nor a source authority.
+            && filters.source.is_none()
+            && !matches!(filters.scope, Some(ScopeBoundary::Task { .. }))
+        {
             let include_probationary = self.operation_config.as_ref().map_or_else(
                 || evertrace_domain::config::ProcedureConfig::default().include_probationary,
                 |config| config.config().procedure.include_probationary,
@@ -642,7 +650,14 @@ impl McpActionService {
                         .or(report.as_ref()),
                     &candidate_context.rows,
                     &selected,
-                    scope.anchor.repository_id,
+                    // A Task selection checks each candidate's own scopes. The
+                    // active Workstream's repository is not a gate on its peers.
+                    scope.anchor.repository_id.filter(|_| {
+                        !matches!(
+                            context.query_facets.scope_boundary,
+                            Some(ScopeBoundary::Task { .. })
+                        )
+                    }),
                     Some(method_deadline),
                 )
                 .await?;

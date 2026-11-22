@@ -2215,7 +2215,15 @@ impl SearchReadAccess<'_> {
             if context.source_suppressed {
                 return Err(ErrorCode::Untrusted);
             }
-            let refs = context.rows.iter().collect::<Vec<_>>();
+            // For an exact source, the Task row supplies association metadata,
+            // not the Task body or an authored dependency of the source.
+            let refs = context
+                .rows
+                .iter()
+                .filter(|row| {
+                    kind != Some("source_observation") || row.object_kind.as_deref() != Some("task")
+                })
+                .collect::<Vec<_>>();
             check_source_access(
                 self.writer,
                 &self.authority,
