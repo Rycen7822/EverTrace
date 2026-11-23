@@ -1297,17 +1297,37 @@ impl HumanGovernanceService {
         physical: Option<&OperationRead<'_>>,
         deadline: std::time::Instant,
     ) -> bool {
+        let checked_rows = |reference: &String| -> &[&ObjectRow] {
+            index.get(reference.as_str()).map_or(&[], Vec::as_slice)
+        };
+        // These are fresh decisions for the final or continuation boundary, not the admission batch.
+        let report = self.search_report().await;
+        let observations = Box::pin(search_observation_access(
+            &self.writer,
+            &RepositoryReadAuthority::retained(report.as_ref()),
+            snapshot,
+            index,
+            Box::new(
+                checks
+                    .iter()
+                    .flat_map(|key| checked_rows(key).iter().copied()),
+            ),
+            deadline,
+        ))
+        .await;
         let mut verify_relation_archive = false;
         for reference in checks {
-            let rows = index
-                .get(reference.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|row| row.row_class == Some(ObjectRowClass::Object));
             let mut found = false;
-            for row in rows {
+            for &row in checked_rows(reference) {
+                if row.row_class != Some(ObjectRowClass::Object) {
+                    continue;
+                }
                 found = true;
-                if self
+                if let Some(allowed) = observations.get(row.row_id.as_str()) {
+                    if !allowed {
+                        return false;
+                    }
+                } else if self
                     .readable_search_row(snapshot, row, index, None, deadline)
                     .await
                     .is_err()
@@ -2133,6 +2153,7 @@ impl HumanGovernanceService {
                     &RepositoryReadAuthority::retained(report.as_ref()),
                     &snapshot,
                     &index,
+                    Box::new(snapshot.data_rows()),
                     deadline,
                 ))
                 .await

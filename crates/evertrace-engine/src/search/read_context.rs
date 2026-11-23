@@ -1770,13 +1770,14 @@ pub(crate) async fn search_observation_access<'a>(
     authority: &RepositoryReadAuthority<'_>,
     snapshot: &'a evertrace_store::ProjectionSnapshot,
     index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
+    rows: Box<dyn Iterator<Item = &'a ObjectRow> + Send + 'a>,
     deadline: Instant,
 ) -> BTreeMap<&'a str, bool> {
     use evertrace_domain::query::METADATA_READ_LIMIT;
     use evertrace_store::projections::ObjectDeletionCandidateAdmissionView;
-    let mut sources = snapshot
-        .data_rows()
-        .filter(|row| row.object_kind.as_deref() == Some("source_observation"));
+    let mut sources = rows.filter(|row| row.object_kind.as_deref() == Some("source_observation"));
+    // This batch offers only observation and receipt rows, never a surface that needs a reverse join.
+    let empty_lookup = BTreeMap::new();
     let mut decisions = BTreeMap::new();
     loop {
         let pairs: Vec<_> = sources
@@ -1797,7 +1798,7 @@ pub(crate) async fn search_observation_access<'a>(
             authority,
             &snapshot.rows,
             &rows,
-            None,
+            Some(&empty_lookup),
             Some(deadline),
         )
         .await
