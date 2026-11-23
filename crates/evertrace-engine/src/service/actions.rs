@@ -11,9 +11,9 @@ use evertrace_domain::{
     },
     ids::{AtomId, CommandId, CoreMembershipId, ProcedureId, RequestId},
     query::{
-        FacetParseStatus, LifecycleBoundary, Polarity, QuantityConstraint, QueryFacetSet,
-        RetrievalBudget, RetrievalCompleteness, SearchContext, SearchIntent, SuppressionSnapshot,
-        TemporalMode,
+        CountUnit, FacetParseStatus, LifecycleBoundary, Polarity, QuantityConstraint,
+        QueryFacetSet, RetrievalBudget, RetrievalCompleteness, SearchContext, SearchIntent,
+        SuppressionSnapshot, TemporalMode,
     },
     recall::{
         RecallAgentResponse, RecallLedgerEvent, RecallObligationState, RetrievalOutcomeState,
@@ -36,7 +36,7 @@ use thiserror::Error;
 
 use crate::{
     EvidenceIngestor, WriterActorError, WriterHandle,
-    search::ProductionSearch,
+    search::{ExplicitTemporalQuery, ProductionSearch},
     semantic::{
         DeletionAwareProposalResolution, ProposalCommandContext, ProposalResolution,
         RevisionProposalService, SubmitProposalRequest,
@@ -67,6 +67,8 @@ struct NormalSearchScope {
     context: evertrace_store::NormalSearchReadContext,
     target_anchors: Vec<String>,
     work_relation: Option<crate::search::WorkRelation>,
+    temporal: Option<ExplicitTemporalQuery>,
+    count_unit: Option<CountUnit>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -322,14 +324,38 @@ impl McpActionService {
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
-        let work_relation = if action == McpServiceAction::Search {
-            crate::search::explicit_search_filters(&input)
-                .ok()
-                .and_then(|(text, _)| crate::search::WorkRelation::parse(text, &refs))
+        // Select closed search operators before any Work/passive dispatch or
+        // target normalization. Invalid coordinates must not become a different query.
+        let (work_relation, temporal, count_unit) = if action == McpServiceAction::Search
+            && let Ok((text, _)) = crate::search::explicit_search_filters(&input)
+        {
+            let invalid = |warning| {
+                empty_result(
+                    request_id,
+                    McpServiceStatus::InvalidInput,
+                    &scope_label_for_binding(&binding),
+                    "unknown",
+                    [warning],
+                )
+            };
+            let Ok(temporal) = crate::search::explicit_temporal_query(text, &refs) else {
+                return Ok(invalid("invalid_temporal_query"));
+            };
+            let Ok(count_unit) = crate::search::explicit_count_unit(text, &refs) else {
+                return Ok(invalid("invalid_count_query"));
+            };
+            (
+                crate::search::WorkRelation::parse(text, &refs),
+                temporal,
+                count_unit,
+            )
         } else {
-            None
+            (None, None, None)
         };
-        let work_search = work::has_work_refs(action, &input, &refs) && work_relation.is_none();
+        let exact_operator = temporal.is_some() || count_unit.is_some();
+        let work_search = work_relation.is_none()
+            && !exact_operator
+            && work::has_work_refs(action, &input, &refs);
         if filtered_search && work_search {
             // The explicit Work reader is not the ordinary QueryFacetSet pipeline.
             return Ok(empty_result(
@@ -362,6 +388,7 @@ impl McpActionService {
                     && !refs.is_empty())
             {
                 if filtered_search
+                    || exact_operator
                     || matches!(
                         work_relation,
                         Some(
@@ -396,6 +423,8 @@ impl McpActionService {
                 context,
                 target_anchors,
                 work_relation,
+                temporal,
+                count_unit,
             };
             return self.normal_search(request_id, scope, input).await;
         }

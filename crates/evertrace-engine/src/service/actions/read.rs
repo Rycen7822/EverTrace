@@ -271,16 +271,7 @@ impl McpActionService {
                 ["unsupported_filtered_relation"],
             ));
         }
-        let Ok(temporal) = crate::search::explicit_temporal_query(query, &scope.target_anchors)
-        else {
-            return ready(empty_result(
-                request_id,
-                McpServiceStatus::InvalidInput,
-                &label,
-                "unknown",
-                ["invalid_temporal_query"],
-            ));
-        };
+        let temporal = scope.temporal;
         let atom_time = temporal.is_some_and(|(_, _, qualifier)| {
             crate::search::mcp_atom_temporal(&[qualifier], &scope.target_anchors)
         });
@@ -299,7 +290,7 @@ impl McpActionService {
                 shape == evertrace_domain::query::AnswerShape::TemporalComparison
             });
         let atom_revision_history = atom_history || atom_time;
-        let count_unit = crate::search::explicit_count_unit(query, &scope.target_anchors);
+        let count_unit = scope.count_unit;
         let exact_shape = temporal.is_some() || count_unit.is_some();
         let entity_list = crate::search::entity_list_topic(query).is_some();
         let exact_slots = if entity_list {

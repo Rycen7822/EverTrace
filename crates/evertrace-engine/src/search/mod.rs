@@ -254,11 +254,13 @@ pub(crate) fn mcp_atom_temporal(qualifiers: &[TemporalQualifier], targets: &[Str
             && targets.iter().all(|id| id.parse::<evertrace_domain::revision::RevisionId>().is_ok())))
 }
 
-/// Closed selectors over nominated operands. Date literals describe the query, never source clock evidence.
+pub(crate) type ExplicitTemporalQuery = (AnswerShape, TemporalMode, TemporalQualifier);
+
+/// Closed selectors over raw nominated operands. Date literals describe the query, never source clock evidence.
 pub(crate) fn explicit_temporal_query(
     input: &str,
     targets: &[String],
-) -> Result<Option<(AnswerShape, TemporalMode, TemporalQualifier)>, QueryError> {
+) -> Result<Option<ExplicitTemporalQuery>, QueryError> {
     use evertrace_domain::revision::RevisionId;
 
     let text = input.trim().trim_end_matches('?').trim_end();
@@ -377,18 +379,14 @@ pub(crate) fn explicit_temporal_query(
             (TemporalMode::Current, TemporalOrdering::SourceSequence)
         }
         ("event", "time") if sources() => (TemporalMode::Current, TemporalOrdering::EventTime),
+        ("source", "sequence") | ("event", "time") => return Err(QueryError::Invalid),
         _ => return Ok(None),
     };
     let shape = match form.as_str() {
-        "compare" if targets.len() == 2 => AnswerShape::TemporalComparison,
-        "compare"
-            if matches!(
-                domain,
-                TemporalOrdering::ValidityStart | TemporalOrdering::Supersession
-            ) =>
-        {
-            return Err(QueryError::Invalid);
+        "compare" if matches!(targets, [left, right] if left != right) => {
+            AnswerShape::TemporalComparison
         }
+        "compare" => return Err(QueryError::Invalid),
         "timeline" => AnswerShape::Timeline,
         "latest" => AnswerShape::Latest,
         _ => return Ok(None),
@@ -399,26 +397,28 @@ pub(crate) fn explicit_temporal_query(
 pub(crate) fn explicit_count_unit(
     input: &str,
     targets: &[String],
-) -> Option<evertrace_domain::query::CountUnit> {
+) -> Result<Option<evertrace_domain::query::CountUnit>, QueryError> {
     use evertrace_domain::{ids::AtomId, query::CountUnit, revision::RevisionId};
 
-    if targets.is_empty() {
-        return None;
-    }
     let text = input.trim().trim_end_matches('?').trim_end();
-    if text.eq_ignore_ascii_case("count referenced source observations")
-        && targets.iter().all(|id| source_target(id))
-    {
-        return Some(CountUnit::SourceObservation);
-    }
-    if text.eq_ignore_ascii_case("count referenced atom revisions")
-        && targets
-            .iter()
-            .all(|id| id.parse::<AtomId>().is_ok() || id.parse::<RevisionId>().is_ok())
-    {
-        return Some(CountUnit::ObjectRevision);
-    }
-    None
+    let (unit, valid) = if text.eq_ignore_ascii_case("count referenced source observations") {
+        (
+            CountUnit::SourceObservation,
+            targets.iter().all(|id| source_target(id)),
+        )
+    } else if text.eq_ignore_ascii_case("count referenced atom revisions") {
+        (
+            CountUnit::ObjectRevision,
+            targets
+                .iter()
+                .all(|id| id.parse::<AtomId>().is_ok() || id.parse::<RevisionId>().is_ok()),
+        )
+    } else {
+        return Ok(None);
+    };
+    (valid && !targets.is_empty())
+        .then_some(Some(unit))
+        .ok_or(QueryError::Invalid)
 }
 
 const EXACT_SLOT_SEPARATOR: &str = "; exact ";
