@@ -1749,11 +1749,14 @@ impl ProductionSearch {
             limit.saturating_mul(4).min(32)
         };
         let exact_time_operands = identifier_only_temporal_query(&context);
-        let exact_identifiers = if self.exact_object_kind.is_some() || exact_time_operands {
-            Vec::new()
-        } else {
-            exact_identifiers(&context)
-        };
+        let closed_relation = self.closed_relation_operands(&context);
+        // The anchor lookup already pins a closed path's only exact identifier.
+        let exact_identifiers =
+            if self.exact_object_kind.is_some() || exact_time_operands || closed_relation {
+                Vec::new()
+            } else {
+                exact_identifiers(&context)
+            };
         let mut structured = Vec::new();
         let mut degraded_reasons = BTreeSet::new();
         if context.raw_query != context.protected_query {
@@ -1897,7 +1900,7 @@ impl ProductionSearch {
         let fts_result = if exact_atom_only
             || self.exact_object_kind.is_some()
             || exact_query_reference(&context).is_some()
-            || self.closed_relation_operands(&context)
+            || closed_relation
             || exact_time_operands
         {
             Ok(Vec::new())

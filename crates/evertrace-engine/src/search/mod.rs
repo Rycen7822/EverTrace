@@ -160,12 +160,15 @@ pub(crate) fn explicit_global_support(
 }
 
 pub(crate) const TASK_WORKSTREAM_RELATION: &str = "task_contains_workstream";
+pub(crate) const WORKSTREAM_EPISODE_RELATION: &str = "episode_to_workstream";
+pub(crate) const EPISODE_ATTEMPT_RELATION: &str = "episode_to_attempt";
 
 #[derive(Clone, Copy)]
 pub(crate) enum CurrentWorkRelation {
     TaskWorkstream(evertrace_domain::ids::TaskId),
     WorkstreamEpisode(evertrace_domain::ids::WorkstreamId),
     EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
+    WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
 }
 
 impl CurrentWorkRelation {
@@ -180,13 +183,18 @@ impl CurrentWorkRelation {
                 explicit_relation_target(input, targets, "trace episode attempt")
                     .map(Self::EpisodeAttempt)
             })
+            .or_else(|| {
+                explicit_relation_target(input, targets, "trace workstream attempt")
+                    .map(Self::WorkstreamAttempt)
+            })
     }
 
-    pub(crate) fn kind(self) -> &'static str {
+    pub(crate) fn kinds(self) -> &'static [&'static str] {
         match self {
-            Self::TaskWorkstream(_) => TASK_WORKSTREAM_RELATION,
-            Self::WorkstreamEpisode(_) => "episode_to_workstream",
-            Self::EpisodeAttempt(_) => "episode_to_attempt",
+            Self::TaskWorkstream(_) => &[TASK_WORKSTREAM_RELATION],
+            Self::WorkstreamEpisode(_) => &[WORKSTREAM_EPISODE_RELATION],
+            Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
+            Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
         }
     }
 }

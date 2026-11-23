@@ -244,7 +244,7 @@ impl McpActionService {
             ]);
         }
         if let Some(work_relation) = work_relation {
-            relation_requirements.push(work_relation.kind().into());
+            relation_requirements.extend(work_relation.kinds().iter().map(|kind| (*kind).into()));
         }
         let support = crate::search::explicit_global_support(query, &scope.target_anchors);
         if support.is_some() {
@@ -404,8 +404,8 @@ impl McpActionService {
                 candidates_remaining: 3,
                 tokens_remaining: 1_200,
                 latency_us_remaining: latency_us,
-                hops_remaining: if work_relation.is_some() {
-                    1
+                hops_remaining: if let Some(work_relation) = work_relation {
+                    work_relation.kinds().len() as u8
                 } else if explicit_relation || supersession {
                     2
                 } else {
@@ -1349,11 +1349,28 @@ impl McpActionService {
             ))
             .await
             .map(|proof| (proof.rows, proof.path)),
-            CurrentWorkRelation::WorkstreamEpisode(workstream) => {
-                Box::pin(self.workstream_episode_operands(scope, access, workstream, archive)).await
+            CurrentWorkRelation::WorkstreamEpisode(workstream)
+            | CurrentWorkRelation::WorkstreamAttempt(workstream) => {
+                let attempt_slots = matches!(relation, CurrentWorkRelation::WorkstreamAttempt(_))
+                    .then(|| slots.saturating_sub(2));
+                Box::pin(self.workstream_episode_operands(
+                    scope,
+                    access,
+                    workstream,
+                    attempt_slots,
+                    archive,
+                ))
+                .await
             }
             CurrentWorkRelation::EpisodeAttempt(episode) => {
-                Box::pin(self.episode_attempt_operands(scope, access, episode, archive)).await
+                Box::pin(self.episode_attempt_operands(
+                    scope,
+                    access,
+                    episode,
+                    slots.saturating_sub(1),
+                    archive,
+                ))
+                .await
             }
         }
     }
@@ -1382,9 +1399,13 @@ impl McpActionService {
         scope: &NormalSearchScope,
         access: &SearchReadAccess<'_>,
         workstream: evertrace_domain::ids::WorkstreamId,
+        attempt_slots: Option<usize>,
         archive: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        use crate::search::read_context::{RelationRead, current_workstream_episode};
+        use crate::search::{
+            EPISODE_ATTEMPT_RELATION, WORKSTREAM_EPISODE_RELATION,
+            read_context::{RelationRead, current_workstream_episode},
+        };
         let key = workstream.to_string();
         let (root, work, _) = Box::pin(access.checked_workstream(
             workstream,
@@ -1396,12 +1417,14 @@ impl McpActionService {
         if !Self::work_relation_in_scope(scope, access, &root) {
             return None;
         }
-        let kind = crate::search::CurrentWorkRelation::WorkstreamEpisode(workstream).kind();
+        let kind = WORKSTREAM_EPISODE_RELATION;
         let mut path = RelationRead {
-            rows: Vec::new(),
-            edges: Vec::new(),
             missing: BTreeSet::from([kind]),
+            ..Default::default()
         };
+        if attempt_slots.is_some() {
+            path.missing.insert(EPISODE_ATTEMPT_RELATION);
+        }
         let mut rows = vec![root];
         let Some(episode) = work
             .active_episode_id
@@ -1424,8 +1447,18 @@ impl McpActionService {
             path.rows
                 .push(evertrace_store::query::canonical_work_episode_source(row, true).ok()?);
             path.edges.push((episode_key, key, kind.into()));
-            path.missing.clear();
+            path.missing.remove(kind);
             rows.push(row.clone());
+            if let Some(limit) = attempt_slots {
+                let (attempts, proof) = Box::pin(
+                    self.assigned_attempt_members(scope, access, &episode, limit, archive),
+                )
+                .await?;
+                rows.extend(attempts);
+                path.edges.extend(proof.edges);
+                path.missing.remove(EPISODE_ATTEMPT_RELATION);
+                path.missing.extend(proof.missing);
+            }
         }
         Some((rows, path))
     }
@@ -1435,16 +1468,15 @@ impl McpActionService {
         scope: &NormalSearchScope,
         access: &SearchReadAccess<'_>,
         episode: evertrace_domain::ids::WorkEpisodeId,
+        limit: usize,
         archive: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        use crate::search::read_context::{RelationRead, named_assignment_attempt};
         let key = episode.to_string();
         let closure = Box::pin(access.checked_current_reference(&key, None, "work_episode"))
             .await
             .ok()?;
         let row = closure.selected.as_ref()?;
-        let in_scope = |row: &ObjectRow| Self::work_relation_in_scope(scope, access, row);
-        if !in_scope(row) {
+        if !Self::work_relation_in_scope(scope, access, row) {
             return None;
         }
         let JournalPayload::WorkEpisodeRecorded(episode) =
@@ -1452,15 +1484,31 @@ impl McpActionService {
         else {
             return None;
         };
-        let root = evertrace_store::query::canonical_work_episode_source(row, true).ok()?;
-        let mut rows = vec![row.clone()];
-        let mut path = RelationRead {
-            rows: vec![root],
-            edges: Vec::new(),
-            missing: BTreeSet::new(),
+        let (mut rows, mut path) =
+            Box::pin(self.assigned_attempt_members(scope, access, &episode, limit, archive))
+                .await?;
+        rows.insert(0, row.clone());
+        path.rows
+            .push(evertrace_store::query::canonical_work_episode_source(row, true).ok()?);
+        Some((rows, path))
+    }
+
+    async fn assigned_attempt_members(
+        &self,
+        scope: &NormalSearchScope,
+        access: &SearchReadAccess<'_>,
+        episode: &evertrace_domain::work::WorkEpisode,
+        limit: usize,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
+        use crate::search::{
+            EPISODE_ATTEMPT_RELATION,
+            read_context::{RelationRead, named_assignment_attempt},
         };
-        // One slot belongs to the named root. Never overspend the ordinary three-candidate request.
-        for id in episode.attempt_ids.iter().take(2) {
+        let mut rows = Vec::new();
+        let mut path = RelationRead::default();
+        // Only read the slots this path has left after reserving its root and any intermediate endpoint.
+        for id in episode.attempt_ids.iter().take(limit) {
             if std::time::Instant::now() >= access.deadline {
                 return None;
             }
@@ -1470,7 +1518,11 @@ impl McpActionService {
             else {
                 continue;
             };
-            let Some(row) = member.selected.as_ref().filter(|row| in_scope(row)) else {
+            let Some(row) = member
+                .selected
+                .as_ref()
+                .filter(|row| Self::work_relation_in_scope(scope, access, row))
+            else {
                 continue;
             };
             let JournalPayload::AttemptRecorded(attempt) =
@@ -1484,13 +1536,13 @@ impl McpActionService {
                 path.edges.push((
                     episode.episode_id.to_string(),
                     key,
-                    "episode_to_attempt".into(),
+                    EPISODE_ATTEMPT_RELATION.into(),
                 ));
                 rows.push(row.clone());
             }
         }
-        if path.edges.len() != episode.attempt_ids.len() {
-            path.missing.insert("episode_to_attempt");
+        if path.edges.is_empty() || path.edges.len() != episode.attempt_ids.len() {
+            path.missing.insert(EPISODE_ATTEMPT_RELATION);
         }
         Some((rows, path))
     }
