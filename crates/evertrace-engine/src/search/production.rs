@@ -614,6 +614,19 @@ impl ProductionSearch {
         self
     }
 
+    fn apply_canonical_sources(
+        &self,
+        snapshot: SearchSnapshot,
+    ) -> Result<SearchSnapshot, StoreError> {
+        if let Some((frontier, rows)) = &self.canonical_sources
+            && *frontier == snapshot.frontier()
+            && *frontier == snapshot.authoritative_frontier()
+        {
+            return snapshot.with_canonical_sources(*frontier, rows.clone());
+        }
+        Ok(snapshot)
+    }
+
     pub(crate) fn with_sequence_scope(mut self, scope: Option<SourceSequenceScope>) -> Self {
         self.sequence_scope = scope;
         self
@@ -764,14 +777,7 @@ impl ProductionSearch {
                 ));
             }
         };
-        let snapshot = if let Some((frontier, rows)) = &self.canonical_sources
-            && *frontier == snapshot.frontier()
-            && *frontier == snapshot.authoritative_frontier()
-        {
-            snapshot.with_canonical_sources(*frontier, rows.clone())?
-        } else {
-            snapshot
-        };
+        let snapshot = self.apply_canonical_sources(snapshot)?;
         let mut objects = self.hard_filter(&context, true, time_scope);
         objects.global_only = global_only;
         let evidence = self.evidence_filter(&context, global_only, time_scope);
@@ -851,6 +857,26 @@ impl ProductionSearch {
             && context.query_facets.answer_shape.is_none()
             && context.query_facets.temporal_qualifiers.is_empty()
             && context.budget.follow_ups_remaining == 0;
+        // Open Episodes are not FTS documents. Only the caller's pinned, explicitly
+        // named current Episode can supply a request-local structured row here.
+        let bound_episode = match (&context.query_facets.target_anchors[..], &context.execution) {
+            ([key], Some(work))
+                if self.exact_object_kind == Some("work_episode")
+                    && current_only
+                    && context.query_facets.lifecycle_boundary != LifecycleBoundary::Terminal
+                    && context.query_facets.source_boundary.is_none()
+                    && work.capture_context.is_some()
+                    && !work.episode.capture_receipt_revision_ids.is_empty()
+                    && work.episode.episode_id.to_string() == *key =>
+            {
+                Some(OfferedRead::Object {
+                    key: key.clone(),
+                    revision: work.episode.revision_id.to_string(),
+                    kind: "work_episode".into(),
+                })
+            }
+            _ => None,
+        };
         let discover = async {
             let snapshot = self
                 .index
@@ -881,6 +907,11 @@ impl ProductionSearch {
             identifiers.dedup();
             let mut offered = Vec::new();
             let mut incomplete = false;
+            if frontiers.0 == frontiers.1
+                && let Some(read) = &bound_episode
+            {
+                offered.push(((0, 0, 0, 0), read.clone()));
+            }
             if let Some(semantics) = &self.semantics {
                 let mut filter = objects.clone();
                 filter.inherited_global_constraints =
@@ -989,7 +1020,10 @@ impl ProductionSearch {
         let mut restricted = false;
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
         let exhausted = offered.len() > SEARCH_ACCESS_WINDOW;
+        let mut episode_source = None;
         for read in offered.into_iter().take(SEARCH_ACCESS_WINDOW) {
+            let is_bound_episode =
+                frontiers.0 == frontiers.1 && bound_episode.as_ref() == Some(&read);
             let (verified, reference, target) = match read {
                 OfferedRead::Object {
                     revision,
@@ -1009,7 +1043,17 @@ impl ProductionSearch {
                         access
                             .checked_current(&key, &revision, &kind)
                             .await
-                            .map(|checked| {
+                            .and_then(|checked| {
+                                if is_bound_episode {
+                                    let row =
+                                        checked.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
+                                    episode_source = Some(
+                                        evertrace_store::query::canonical_work_episode_source(
+                                            row, true,
+                                        )
+                                        .map_err(|_| ErrorCode::StoreCorrupt)?,
+                                    );
+                                }
                                 if ordinary_current
                                     && kind == "atom_revision"
                                     && super::resolution::supported_current_atom(
@@ -1018,6 +1062,7 @@ impl ProductionSearch {
                                 {
                                     supported.insert(revision.clone());
                                 }
+                                Ok(())
                             })
                     };
                     (verified, revision, &mut grants.object_revisions)
@@ -1058,6 +1103,9 @@ impl ProductionSearch {
             }
         }
         self.candidate_grants = Some(grants);
+        if let Some(source) = episode_source {
+            self = self.with_canonical_sources(access.frontier, vec![source]);
+        }
         context.budget.latency_us_remaining = access
             .deadline
             .saturating_duration_since(Instant::now())
@@ -1503,6 +1551,7 @@ impl ProductionSearch {
                 ));
             }
         };
+        let snapshot = self.apply_canonical_sources(snapshot)?;
         let evidence = self
             .candidate_grants
             .as_ref()

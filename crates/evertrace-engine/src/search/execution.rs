@@ -57,8 +57,10 @@ async fn checked_phase(
     {
         return None;
     }
+    // The exact current declaration proves Phase only. This is not a capture-backed
+    // Episode search candidate, and does not need to walk its lane receipts.
     let read = access
-        .checked_current(
+        .check_record(
             &episode.episode_id.to_string(),
             &episode.revision_id.to_string(),
             "work_episode",

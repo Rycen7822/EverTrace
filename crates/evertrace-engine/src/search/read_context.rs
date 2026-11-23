@@ -2313,7 +2313,26 @@ impl SearchReadAccess<'_> {
             else {
                 return Err(ErrorCode::StoreCorrupt);
             };
-            if episode.lifecycle_status != evertrace_domain::work::EpisodeLifecycle::Closed {
+            use evertrace_domain::work::EpisodeLifecycle;
+            if episode.lifecycle_status != EpisodeLifecycle::Closed {
+                if episode.lifecycle_status == EpisodeLifecycle::Open {
+                    // Nested receipt rows locate immutable coverage, but only the receipt root
+                    // rechecks the source witnesses and their suppression under the same deadline.
+                    for receipt in &episode.capture_receipt_revision_ids {
+                        let revision = receipt.to_string();
+                        let lane = context
+                            .rows
+                            .iter()
+                            .find(|row| {
+                                row.object_kind.as_deref() == Some("capture_receipt")
+                                    && row.current_revision_id.as_deref() == Some(revision.as_str())
+                            })
+                            .and_then(|row| row.object_id.as_deref())
+                            .ok_or(ErrorCode::Untrusted)?;
+                        Box::pin(self.check_exact_record(lane, &revision, "capture_receipt"))
+                            .await?;
+                    }
+                }
                 return Ok(context);
             }
             let read_payload = |kind: &str, reference: &str| {
