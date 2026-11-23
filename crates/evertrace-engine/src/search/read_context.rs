@@ -1079,7 +1079,7 @@ impl RelationRead {
 }
 
 #[derive(Default, PartialEq)]
-pub(crate) struct TaskWorkstreamRead {
+pub(crate) struct ScopedWorkRead {
     pub rows: Vec<ObjectRow>,
     pub path: RelationRead,
     pub archive_sources: BTreeSet<String>,
@@ -1087,7 +1087,7 @@ pub(crate) struct TaskWorkstreamRead {
     pub access_gap: bool,
 }
 
-impl TaskWorkstreamRead {
+impl ScopedWorkRead {
     pub(crate) fn revisions(&self) -> impl Iterator<Item = &String> {
         self.rows
             .iter()
@@ -2640,7 +2640,7 @@ impl SearchReadAccess<'_> {
         slots: usize,
         cas_dir: &std::path::Path,
         archive: &mut RelationArchiveBudget,
-    ) -> Option<TaskWorkstreamRead> {
+    ) -> Option<ScopedWorkRead> {
         use super::TASK_WORKSTREAM_RELATION as KIND;
         if self.selected_task != Some(task) || !(2..=32).contains(&slots) {
             return None;
@@ -2656,7 +2656,7 @@ impl SearchReadAccess<'_> {
         if fact.task_id != task {
             return None;
         }
-        let mut proof = TaskWorkstreamRead::default();
+        let mut proof = ScopedWorkRead::default();
         match self
             .checked_work_archive(&fact.request_root_refs, &root.rows, cas_dir, archive)
             .await

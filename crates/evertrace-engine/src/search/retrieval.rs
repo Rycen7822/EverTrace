@@ -748,6 +748,8 @@ impl NativeRetrieval<'_> {
             .filter(|kind| {
                 // A closed current proof supplies the entire named slot, not seed nodes for an open expansion.
                 !self.relation_read.is_some_and(|read| read.supplies(kind))
+                    // Indexed membership alone cannot establish current assignment, even in a mixed relation request.
+                    && !(kind.as_str() == super::EPISODE_ATTEMPT_RELATION && self.objects.current_only)
                     && !super::read_context::LINEAGE_RELATIONS.contains(&kind.as_str())
                     && !matches!(
                         kind.as_str(),
