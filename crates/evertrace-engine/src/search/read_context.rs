@@ -1833,9 +1833,23 @@ fn search_observation_pair<'a>(
         row.task_id.is_none() && row.repository_id.is_none() && row.worktree_id.is_none()
     };
     let id = row.object_id.as_deref()?;
-    if !unscoped(row) || !matches!(index.get(id)?.as_slice(), [unique] if unique.row_id==row.row_id)
-    {
+    if row.row_class != Some(ObjectRowClass::Object) || !unscoped(row) {
         return None;
+    }
+    let known_surface = |candidate: &ObjectRow| {
+        candidate.row_class == Some(ObjectRowClass::Projection)
+            && candidate.object_kind.as_deref() == Some("evidence_surface")
+            && candidate.object_id.is_none()
+            && candidate.current_revision_id.as_deref() == Some(id)
+            && unscoped(candidate)
+    };
+    // The canonical unscoped surface shares the observation's revision alias.
+    // It neither creates a second observation nor adds an independent scope.
+    match index.get(id)?.as_slice() {
+        [only] if only.row_id == row.row_id => {}
+        [first, second] if first.row_id == row.row_id && known_surface(second) => {}
+        [first, second] if second.row_id == row.row_id && known_surface(first) => {}
+        _ => return None,
     }
     let JournalPayload::SourceObservationRecorded(observation) =
         serde_json::from_str(row.payload_json.as_deref()?).ok()?
@@ -1846,7 +1860,8 @@ fn search_observation_pair<'a>(
     let [receipt_row] = index.get(receipt_id.as_str())?.as_slice() else {
         return None;
     };
-    if !unscoped(receipt_row)
+    if receipt_row.row_class != Some(ObjectRowClass::Object)
+        || !unscoped(receipt_row)
         || receipt_row.object_kind.as_deref() != Some("source_receipt")
         || receipt_row.object_id.as_ref() != Some(&receipt_id)
     {
