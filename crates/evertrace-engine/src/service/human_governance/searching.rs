@@ -8,14 +8,16 @@ use evertrace_store::search::RelationDirection;
 
 use crate::search::read_context::{
     ATTEMPT_RUN_RELATION, LINEAGE_RELATIONS, LineageQuery, OperationRead, RUN_RESULT_RELATION,
-    RelationArchiveBudget, RelationRead, check_relation_archive, check_research_archive,
-    current_operation_binding, episode_assignment_sources, global_support_path,
-    operation_binding_read, repository_operation_read, search_observation_access,
+    RelationArchiveBudget, RelationRead, TaskWorkstreamRead, check_relation_archive,
+    check_research_archive, current_operation_binding, episode_assignment_sources,
+    global_support_path, operation_binding_read, repository_operation_read,
+    search_observation_access,
 };
 
 use crate::search::TASK_WORKSTREAM_RELATION;
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 23;
+const SEARCH_HIT_ORDER_REVISION: u32 = 24;
+const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
@@ -1404,6 +1406,34 @@ impl HumanGovernanceService {
         Some(lineage)
     }
 
+    async fn read_task_membership(
+        &self,
+        search: &evertrace_store::SearchIndex,
+        task: evertrace_domain::ids::TaskId,
+        frontier: u64,
+        report: Option<&evertrace_codex::HostProbeReport>,
+        archive: &mut RelationArchiveBudget,
+        deadline: std::time::Instant,
+    ) -> Option<TaskWorkstreamRead> {
+        let runtime = self.runtime_snapshot.as_ref()?;
+        let access = crate::search::read_context::SearchReadAccess {
+            writer: &self.writer,
+            authority: RepositoryReadAuthority::retained(report),
+            selected_task: Some(task),
+            frontier,
+            config_hash: self.effective_config_hash,
+            deadline,
+        };
+        Box::pin(access.current_task_workstreams(
+            search,
+            task,
+            NATIVE_SEARCH_CANDIDATES as usize,
+            &runtime.cas_dir,
+            archive,
+        ))
+        .await
+    }
+
     async fn resume_hits(
         &self,
         query: &HumanSearchQuery,
@@ -1482,33 +1512,61 @@ impl HumanGovernanceService {
                     checks.insert(hit.access_reference().to_owned());
                 }
             }
-            checks.extend(cursor.relation_archive_sources.iter().cloned());
-            let physical = repository_operation_read(query.selection, &query.facets, &index);
-            if !self
-                .search_checks_readable(
-                    &snapshot,
-                    &index,
-                    &checks,
-                    &mut cursor.relation_archive_budget,
-                    research_anchor(query.selection, &query.text, &query.facets).is_some(),
-                    physical.as_ref(),
-                    deadline,
+            if let Some(task) = task_membership_anchor(query.selection, &query.text, &query.facets)
+            {
+                let runtime = self
+                    .runtime_snapshot
+                    .as_ref()
+                    .ok_or(HumanGovernanceError::Store)?;
+                let search = evertrace_store::SearchIndex::open_with_read_handle(
+                    runtime
+                        .data_dir()
+                        .map_err(|_| HumanGovernanceError::Store)?,
+                    reader.clone(),
                 )
                 .await
-            {
-                return conflict();
-            }
-            if !cursor.relation_archive_sources.is_empty()
-                && !self
-                    .retained_relation_archive(
-                        &cursor.relation_archive_sources,
+                .map_err(|_| HumanGovernanceError::Store)?;
+                let proof = Box::pin(self.read_task_membership(
+                    &search,
+                    task,
+                    cursor.frontier,
+                    report.as_ref(),
+                    &mut cursor.relation_archive_budget,
+                    deadline,
+                ))
+                .await;
+                if !proof.is_some_and(|proof| {
+                    proof.archive_sources == cursor.relation_archive_sources
+                        && checks.is_subset(&proof.revisions().cloned().collect())
+                }) {
+                    return conflict();
+                }
+            } else {
+                checks.extend(cursor.relation_archive_sources.iter().cloned());
+                let physical = repository_operation_read(query.selection, &query.facets, &index);
+                if !self
+                    .search_checks_readable(
+                        &snapshot,
                         &index,
+                        &checks,
                         &mut cursor.relation_archive_budget,
+                        research_anchor(query.selection, &query.text, &query.facets).is_some(),
+                        physical.as_ref(),
                         deadline,
                     )
                     .await
-            {
-                return conflict();
+                    || !cursor.relation_archive_sources.is_empty()
+                        && !self
+                            .retained_relation_archive(
+                                &cursor.relation_archive_sources,
+                                &index,
+                                &mut cursor.relation_archive_budget,
+                                deadline,
+                            )
+                            .await
+                {
+                    return conflict();
+                }
             }
             if !cursor.wiki_inputs.is_empty() {
                 let readable =
@@ -1697,7 +1755,7 @@ impl HumanGovernanceService {
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
             let budget = || RetrievalBudget {
-                candidates_remaining: 32,
+                candidates_remaining: NATIVE_SEARCH_CANDIDATES,
                 tokens_remaining: 16_384,
                 latency_us_remaining: u64::try_from(
                     deadline
@@ -1831,36 +1889,24 @@ impl HumanGovernanceService {
             let mut relation_archive_budget = RelationArchiveBudget::default();
             let mut relation_archive_gap = false;
             let mut relation_archive_sources = BTreeSet::new();
-            let task_path = if let Some(task) =
-                task_membership_anchor(query.selection, &protected.text, &protected.facets)
-            {
-                let access = crate::search::read_context::SearchReadAccess {
-                    writer: &self.writer,
-                    authority: RepositoryReadAuthority::retained(report.as_ref()),
-                    selected_task: Some(task),
-                    frontier: snapshot.frontier,
-                    config_hash: self.effective_config_hash,
-                    deadline,
-                };
-                let proof = Box::pin(access.current_task_workstreams(
+            let task = task_membership_anchor(query.selection, &protected.text, &protected.facets);
+            let mut task_proof = None;
+            let task_path = if let Some(task) = task {
+                task_proof = Box::pin(self.read_task_membership(
                     &search,
                     task,
-                    budget().candidates_remaining as usize,
-                    &runtime.cas_dir,
+                    snapshot.frontier,
+                    report.as_ref(),
                     &mut relation_archive_budget,
+                    deadline,
                 ))
                 .await;
-                let path = if let Some(proof) = proof {
-                    refs.extend(
-                        proof
-                            .rows
-                            .into_iter()
-                            .filter_map(|row| row.current_revision_id),
-                    );
+                let path = if let Some(proof) = &task_proof {
+                    refs.extend(proof.revisions().cloned());
                     relation_archive_gap = proof.archive_gap;
-                    relation_archive_sources.extend(proof.archive_sources);
+                    relation_archive_sources.extend(proof.archive_sources.iter().cloned());
                     unavailable |= proof.access_gap;
-                    proof.path
+                    proof.path.clone()
                 } else {
                     unavailable = true;
                     RelationRead {
@@ -2625,28 +2671,40 @@ impl HumanGovernanceService {
                     recheck(id);
                 }
             }
-            let mut access_changed = !self
-                .search_checks_readable(
-                    &snapshot,
-                    &index,
-                    &checks,
+            let current_report = self.search_report().await;
+            let mut access_changed = if let Some(task) = task {
+                let current = Box::pin(self.read_task_membership(
+                    &search,
+                    task,
+                    snapshot.frontier,
+                    current_report.as_ref(),
                     &mut relation_archive_budget,
-                    research.is_some(),
-                    physical.as_ref(),
                     deadline,
-                )
+                ))
                 .await;
-            if !relation_archive_sources.is_empty() {
-                access_changed |= !self
-                    .retained_relation_archive(
-                        &relation_archive_sources,
+                current != task_proof
+            } else {
+                !self
+                    .search_checks_readable(
+                        &snapshot,
                         &index,
+                        &checks,
                         &mut relation_archive_budget,
+                        research.is_some(),
+                        physical.as_ref(),
                         deadline,
                     )
-                    .await;
-            }
-            let current_report = self.search_report().await;
+                    .await
+                    || !relation_archive_sources.is_empty()
+                        && !self
+                            .retained_relation_archive(
+                                &relation_archive_sources,
+                                &index,
+                                &mut relation_archive_budget,
+                                deadline,
+                            )
+                            .await
+            };
             if let (Some(lineage), Some(query)) = (&lineage, &pinned_lineage) {
                 access_changed |= Box::pin(self.read_lineage(
                     query,

@@ -1078,13 +1078,21 @@ impl RelationRead {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct TaskWorkstreamRead {
     pub rows: Vec<ObjectRow>,
     pub path: RelationRead,
     pub archive_sources: BTreeSet<String>,
     pub archive_gap: bool,
     pub access_gap: bool,
+}
+
+impl TaskWorkstreamRead {
+    pub(crate) fn revisions(&self) -> impl Iterator<Item = &String> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.current_revision_id.as_ref())
+    }
 }
 
 /// Resolve the frozen contract and current validation for one explicitly selected successor.
@@ -2205,7 +2213,22 @@ fn work_search_authorization_rows(
         return Err(ErrorCode::Untrusted);
     }
     let payload = decode_search_work(root)?;
-    if !independent_search_member(root, &payload, &index)? {
+    let structural = match &payload {
+        JournalPayload::TaskRecorded(_) => {
+            structural_work_search_fact(&task, root, &payload, false)
+        }
+        JournalPayload::WorkstreamRecorded(work) if work.repository_instance_id.is_none() => {
+            // A canonically non-repository member does not inherit unrelated repository shards.
+            root.object_id.as_ref() == root.workstream_id.as_ref()
+                && root.object_id.as_deref() == Some(work.workstream_id.to_string().as_str())
+                && root.repository_id.is_none()
+                && root.worktree_id.is_none()
+                && work.worktree_instance_ids.is_empty()
+                && work.worktree_lineage_refs.is_empty()
+        }
+        _ => false,
+    };
+    if !structural && !independent_search_member(root, &payload, &index)? {
         return Ok(None);
     }
     let task = task.as_str();
@@ -2822,15 +2845,16 @@ impl SearchReadAccess<'_> {
             if context.source_suppressed {
                 return Err(ErrorCode::Untrusted);
             }
-            let scoped = if kind.is_some_and(is_work_search_member_kind) {
-                work_search_authorization_rows(
-                    context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?,
-                    &context.rows,
-                    self.selected_task,
-                )?
-            } else {
-                None
-            };
+            let scoped =
+                if kind.is_some_and(|kind| kind == "task" || is_work_search_member_kind(kind)) {
+                    work_search_authorization_rows(
+                        context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?,
+                        &context.rows,
+                        self.selected_task,
+                    )?
+                } else {
+                    None
+                };
             // An exact source uses the Task row for association metadata only.
             let refs = scoped
                 .as_deref()
