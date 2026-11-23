@@ -844,7 +844,7 @@ impl ProductionSearch {
             return self.search(context).await.map(ungrounded);
         }
         let atom_relation = !context.query_facets.relation_requirements.is_empty();
-        let qualifiers = &context.query_facets.temporal_qualifiers;
+        let qualifiers = context.query_facets.temporal_qualifiers.as_slice();
         let atom_time = super::mcp_atom_temporal(qualifiers, &context.query_facets.target_anchors);
         let ordering = requested_ordering(qualifiers);
         let supersession = ordering == Some(TemporalOrdering::Supersession);
@@ -857,9 +857,10 @@ impl ProductionSearch {
                         | TemporalOrdering::Supersession
                 )
         });
+        let source_time = source_order.is_some()
+            || matches!(qualifiers, [qualifier] if qualifier.is_event_time());
         let count_unit = context.query_facets.count_unit();
-        let source_only =
-            source_order.is_some() || count_unit == Some(CountUnit::SourceObservation);
+        let source_only = source_time || count_unit == Some(CountUnit::SourceObservation);
         let atoms_only =
             atom_time || atom_relation || count_unit == Some(CountUnit::ObjectRevision);
         let current_only = requires_current_objects(&context);
@@ -906,9 +907,19 @@ impl ProductionSearch {
                 objects.object_kind = Some("atom_revision".into());
             }
             // The existing lagging-index path is limited to revalidated current objects.
-            let evidence = (!atoms_only && frontiers.0 == frontiers.1)
-                .then(|| self.evidence_filter(&context, false, None))
-                .flatten();
+            let evidence = if !atoms_only && frontiers.0 == frontiers.1 {
+                self.evidence_filter(&context, false, None)
+                    .map(|mut filter| {
+                        if source_time {
+                            // A scalar index time cannot exclude an exact operand before receipt verification.
+                            filter.event_time_as_of = None;
+                            filter.event_time_interval = None;
+                        }
+                        filter
+                    })
+            } else {
+                None
+            };
             let limit = SEARCH_ACCESS_WINDOW + 1;
             let mut identifiers = context.query_facets.target_anchors.clone();
             if !source_only && count_unit.is_none() && self.exact_object_kind.is_none() {
@@ -1079,7 +1090,7 @@ impl ProductionSearch {
                     (verified, revision, &mut grants.object_revisions)
                 }
                 OfferedRead::Evidence(source) => {
-                    let verified = if source_order.is_some() {
+                    let verified = if source_time {
                         access.checked_source_receipt(&source).await.map(|receipt| {
                             temporal_positions.insert(
                                 source.clone(),
@@ -1202,8 +1213,7 @@ impl ProductionSearch {
                     checks_remaining,
                     dispute: dispute.then_some((now_us, supported)),
                 });
-            let time =
-                (atom_time || source_order.is_some()).then_some((temporal_positions, !atom_time));
+            let time = (atom_time || source_time).then_some((temporal_positions, source_time));
             if let Some(page) = self
                 .finish_mcp_view(&context, result.clone(), access.deadline, read, time)
                 .await

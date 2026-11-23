@@ -222,9 +222,11 @@ pub(crate) fn explicit_temporal_query(
     let text = input.trim().trim_end_matches('?').trim_end();
     let mut words = text.split_ascii_whitespace();
     let form = words.next().unwrap_or_default();
-    if !["compare", "timeline", "latest", "valid", "validity"]
-        .iter()
-        .any(|verb| form.eq_ignore_ascii_case(verb))
+    if ![
+        "compare", "timeline", "latest", "valid", "validity", "event",
+    ]
+    .iter()
+    .any(|verb| form.eq_ignore_ascii_case(verb))
     {
         return Ok(None);
     }
@@ -233,14 +235,53 @@ pub(crate) fn explicit_temporal_query(
     let domain = words.next().unwrap_or_default();
     let domain_word = domain.to_ascii_lowercase();
     let operand = words.next().unwrap_or_default();
-    let trailing = words.next().is_some();
-    let revisions =
-        || !targets.is_empty() && targets.iter().all(|id| id.parse::<RevisionId>().is_ok());
     let timestamp = |value| {
         evertrace_codex::source_time::source_timestamp_us(value)
             .filter(|at| *at >= 0)
             .ok_or(QueryError::Invalid)
     };
+    let source_operands = || !targets.is_empty() && targets.iter().all(|id| source_target(id));
+    if form == "event" && operation == "time" {
+        let (mode, qualifier) = match domain_word.as_str() {
+            "as" if operand.eq_ignore_ascii_case("of") => (
+                TemporalMode::AsOf,
+                TemporalQualifier::EventTimeAsOf {
+                    at_us: timestamp(words.next().unwrap_or_default())?,
+                },
+            ),
+            "before" => (
+                TemporalMode::Before,
+                TemporalQualifier::EventTimeBefore {
+                    at_us: timestamp(operand)?,
+                },
+            ),
+            "after" => (
+                TemporalMode::After,
+                TemporalQualifier::EventTimeAfter {
+                    at_us: timestamp(operand)?,
+                },
+            ),
+            "between" => {
+                let start_us = timestamp(operand)?;
+                let end_us = timestamp(words.next().unwrap_or_default())?;
+                if start_us >= end_us {
+                    return Err(QueryError::Invalid);
+                }
+                (
+                    TemporalMode::Interval,
+                    TemporalQualifier::EventTimeInterval { start_us, end_us },
+                )
+            }
+            "as" => return Err(QueryError::Invalid),
+            _ => return Ok(None),
+        };
+        return (words.next().is_none() && source_operands())
+            .then_some(Some((AnswerShape::SourceSnippet, mode, qualifier)))
+            .ok_or(QueryError::Invalid);
+    }
+    let trailing = words.next().is_some();
+    let revisions =
+        || !targets.is_empty() && targets.iter().all(|id| id.parse::<RevisionId>().is_ok());
     let predicate = match (form.as_str(), operation.as_str(), domain_word.as_str()) {
         ("valid", "as", "of") => Some((
             TemporalMode::AsOf,
@@ -280,7 +321,7 @@ pub(crate) fn explicit_temporal_query(
     if operation != "by" || !matches!(form.as_str(), "compare" | "timeline" | "latest") {
         return Ok(None);
     }
-    let sources = || !trailing && !targets.is_empty() && targets.iter().all(|id| source_target(id));
+    let sources = || !trailing && source_operands();
     let (mode, domain) = match (domain_word.as_str(), operand.to_ascii_lowercase().as_str()) {
         ("validity", "start") if !trailing && revisions() => {
             (TemporalMode::Any, TemporalOrdering::ValidityStart)

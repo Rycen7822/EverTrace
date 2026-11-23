@@ -278,6 +278,7 @@ impl McpActionService {
         let atom_time = temporal.is_some_and(|(_, _, qualifier)| {
             crate::search::mcp_atom_temporal(&[qualifier], &scope.target_anchors)
         });
+        let event_time = temporal.is_some_and(|(_, _, qualifier)| qualifier.is_event_time());
         let supersession = temporal.is_some_and(|(_, _, qualifier)| {
             matches!(
                 qualifier,
@@ -419,7 +420,7 @@ impl McpActionService {
             },
         };
         self.protect_search_context(&mut context)?;
-        if (atom_time && context.raw_query != context.protected_query)
+        if ((atom_time || event_time) && context.raw_query != context.protected_query)
             || (declared_filters.is_some()
                 && !crate::search::explicit_search_filters(&context.protected_query)
                     .is_ok_and(|(_, protected)| protected == declared_filters))
@@ -502,6 +503,7 @@ impl McpActionService {
         } else if physical.is_none()
             && !atom_relation
             && !supersession
+            && !event_time
             && context.query_facets.lifecycle_boundary != LifecycleBoundary::Terminal
             // Methods and Procedures have neither Task coordinates nor a source authority.
             && filters.source.is_none()
