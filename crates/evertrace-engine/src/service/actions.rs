@@ -321,11 +321,14 @@ impl McpActionService {
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
-        let work_search = work::has_work_refs(action, &input, &refs)
-            && !(action == McpServiceAction::Search
-                && crate::search::explicit_search_filters(&input).is_ok_and(|(text, _)| {
-                    crate::search::CurrentWorkRelation::parse(text, &refs).is_some()
-                }));
+        let work_relation = if action == McpServiceAction::Search {
+            crate::search::explicit_search_filters(&input)
+                .ok()
+                .and_then(|(text, _)| crate::search::CurrentWorkRelation::parse(text, &refs))
+        } else {
+            None
+        };
+        let work_search = work::has_work_refs(action, &input, &refs) && work_relation.is_none();
         if filtered_search && work_search {
             // The explicit Work reader is not the ordinary QueryFacetSet pipeline.
             return Ok(empty_result(
@@ -357,7 +360,12 @@ impl McpActionService {
                     && binding.anchor.is_some()
                     && !refs.is_empty())
             {
-                if filtered_search {
+                if filtered_search
+                    || matches!(
+                        work_relation,
+                        Some(crate::search::CurrentWorkRelation::TaskWorkstream(_))
+                    )
+                {
                     return Ok(scope_unresolved(request_id));
                 }
                 return Box::pin(

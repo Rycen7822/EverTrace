@@ -2208,11 +2208,38 @@ fn work_search_authorization_rows(
     };
     // The Task row is structural in this selection, but its actual request sources remain dependencies.
     // The canonical selector has already applied suppression and deletion to the packet.
-    if !task_fact.request_root_refs.iter().all(|reference| {
-        rows.iter().any(|row| {
-            row.object_id.as_ref() == Some(reference)
-                || row.current_revision_id.as_ref() == Some(reference)
+    let physical = physical_read_index(rows);
+    let root_refs = &task_fact.request_root_refs;
+    let goal_aliases = root_refs
+        .iter()
+        .filter_map(|reference| {
+            use evertrace_domain::evidence::{
+                ContentTrust, EvidenceSourceKind, ObservationRole, SourceRole,
+            };
+            let (receipt, observation) =
+                source_archive(reference, |key| match physical.get(key)?.as_slice() {
+                    [row] => Some(*row),
+                    _ => None,
+                })?;
+            (receipt.identity_domain == evertrace_capture::goal_source::IDENTITY_DOMAIN
+                && evertrace_capture::goal_source::is_source_revision(
+                    receipt.source_revision.as_str(),
+                )
+                && receipt.source_kind == EvidenceSourceKind::Other
+                && receipt.observation_role == ObservationRole::StateProbe
+                && observation.source_role == SourceRole::Host
+                && observation.content_trust == ContentTrust::Observed
+                && observation.observation_role == ObservationRole::StateProbe
+                && receipt.source_ref == format!("native-host-goal:{}", receipt.source_session_ref))
+            .then_some(receipt.source_ref)
         })
+        .collect::<BTreeSet<_>>();
+    if !root_refs.iter().all(|reference| {
+        goal_aliases.contains(reference)
+            || rows.iter().any(|row| {
+                row.object_id.as_ref() == Some(reference)
+                    || row.current_revision_id.as_ref() == Some(reference)
+            })
     }) {
         return Err(ErrorCode::Untrusted);
     }
@@ -2512,6 +2539,137 @@ impl SearchReadAccess<'_> {
             }
         }
         Ok(context)
+    }
+
+    async fn checked_work_archive(
+        &self,
+        references: &[String],
+        rows: &[ObjectRow],
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> bool {
+        let observations = references
+            .iter()
+            .filter(|id| id.parse::<SourceObservationId>().is_ok())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        observations.is_empty()
+            || check_relation_archive(
+                &observations,
+                self.writer,
+                cas_dir,
+                &physical_read_index(rows),
+                archive,
+                self.deadline,
+            )
+            .await
+    }
+
+    pub(crate) async fn checked_workstream(
+        &self,
+        id: evertrace_domain::ids::WorkstreamId,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<(ObjectRow, Box<evertrace_domain::work::Workstream>)> {
+        let mut context =
+            Box::pin(self.checked_current_reference(&id.to_string(), None, "workstream"))
+                .await
+                .ok()?;
+        let row = context.selected.take()?;
+        let JournalPayload::WorkstreamRecorded(work) = decode_search_work(&row).ok()? else {
+            return None;
+        };
+        if work.workstream_id != id
+            || !self
+                .checked_work_archive(&work.worktree_lineage_refs, &context.rows, cas_dir, archive)
+                .await
+        {
+            return None;
+        }
+        Some((row, work))
+    }
+
+    pub(crate) async fn current_task_workstreams(
+        &self,
+        search: &evertrace_store::SearchIndex,
+        task: evertrace_domain::ids::TaskId,
+        slots: usize,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        use super::TASK_WORKSTREAM_RELATION as KIND;
+        if self.selected_task != Some(task) || !(2..=32).contains(&slots) {
+            return None;
+        }
+        let key = task.to_string();
+        let mut root = Box::pin(self.checked_current_reference(&key, None, "task"))
+            .await
+            .ok()?;
+        let row = root.selected.take()?;
+        let JournalPayload::TaskRecorded(fact) = decode_search_work(&row).ok()? else {
+            return None;
+        };
+        if fact.task_id != task
+            || !self
+                .checked_work_archive(&fact.request_root_refs, &root.rows, cas_dir, archive)
+                .await
+        {
+            return None;
+        }
+        let read = async {
+            let snapshot = search
+                .snapshot_after_validated_frontier(self.frontier)
+                .await
+                .ok()?;
+            if snapshot.frontier() != self.frontier
+                || snapshot.authoritative_frontier() != self.frontier
+            {
+                return None;
+            }
+            // One child lookahead can name an authorized omitted ref, not expand the answer window.
+            snapshot
+                .adjacent_relations(
+                    std::slice::from_ref(&key),
+                    &[KIND.into()],
+                    RelationDirection::Outgoing,
+                    slots,
+                )
+                .await
+                .ok()?
+        };
+        let neighbours =
+            tokio::time::timeout_at(tokio::time::Instant::from_std(self.deadline), read)
+                .await
+                .ok()??;
+        let mut rows = vec![row];
+        let mut path = RelationRead {
+            rows: Vec::new(),
+            edges: Vec::new(),
+            missing: BTreeSet::new(),
+        };
+        let discovered = neighbours.edges.len();
+        for edge in neighbours.edges {
+            let child = edge.target_id?;
+            if edge.source_id.as_deref() != Some(key.as_str())
+                || edge.relation_kind.as_deref() != Some(KIND)
+            {
+                return None;
+            }
+            let Some((row, stream)) =
+                Box::pin(self.checked_workstream(child.parse().ok()?, cas_dir, archive)).await
+            else {
+                continue;
+            };
+            if stream.task_id != task {
+                return None;
+            }
+            path.edges.push((key.clone(), child, KIND.into()));
+            rows.push(row);
+        }
+        if discovered == 0 || path.edges.len() < discovered || discovered == slots {
+            path.missing.insert(KIND);
+        }
+        Some((rows, path))
     }
 
     pub(crate) async fn check_evidence(&self, source: &str) -> Result<(), ErrorCode> {

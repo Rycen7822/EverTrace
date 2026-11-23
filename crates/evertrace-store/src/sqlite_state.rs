@@ -2092,23 +2092,30 @@ pub(crate) fn read_relation_neighbours(
             format!("(source_id IN ({endpoints}) AND target_id IN ({endpoints}))")
         }
         RelationDirection::Incoming => format!("target_id IN ({endpoints})"),
-        RelationDirection::AtomPredecessors => format!("source_id IN ({endpoints})"),
+        RelationDirection::Outgoing | RelationDirection::AtomPredecessors => {
+            format!("source_id IN ({endpoints})")
+        }
     };
     let kinds_sql = vec!["?"; kinds.len()].join(",");
     // The existing length-prefixed row key is followed by a decimal source length.
     // A single-kind incoming proof need not scan unrelated edge families.
-    let incoming_prefix = match (direction, kinds) {
-        (RelationDirection::Incoming, [kind]) => Some(format!("edge:{}:{kind}", kind.len())),
+    let row_prefix = match (direction, kinds, sources) {
+        (RelationDirection::Incoming, [kind], _) => Some(format!("edge:{}:{kind}", kind.len())),
+        (RelationDirection::Outgoing, [kind], [source]) => Some(format!(
+            "edge:{}:{kind}{}:{source}",
+            kind.len(),
+            source.len()
+        )),
         _ => None,
     };
-    let kind_range = if incoming_prefix.is_some() {
+    let prefix_range = if row_prefix.is_some() {
         " AND row_id >= ? AND row_id < ?"
     } else {
         ""
     };
     let sql = format!(
         "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation \
-         FROM relation_rows WHERE {matching_end} AND relation_kind IN ({kinds_sql}){kind_range} ORDER BY row_id LIMIT ?"
+         FROM relation_rows WHERE {matching_end} AND relation_kind IN ({kinds_sql}){prefix_range} ORDER BY row_id LIMIT ?"
     );
     let mut values = sources
         .iter()
@@ -2116,7 +2123,8 @@ pub(crate) fn read_relation_neighbours(
         .cloned()
         .map(rusqlite::types::Value::Text)
         .collect::<Vec<_>>();
-    if let Some(start) = incoming_prefix {
+    if let Some(start) = row_prefix {
+        // The next byte starts a decimal field length, strictly below ':'.
         let end = format!("{start}:");
         values.extend([start, end].map(rusqlite::types::Value::Text));
     }

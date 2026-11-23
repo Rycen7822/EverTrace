@@ -52,6 +52,8 @@ pub enum RelationDirection {
     Adjacent,
     WithinSources,
     Incoming,
+    /// A single canonical source and kind, read through its existing row-key prefix.
+    Outgoing,
     AtomPredecessors,
 }
 
@@ -328,6 +330,8 @@ impl SearchSnapshot {
             || (matches!(direction, RelationDirection::AtomPredecessors)
                 && kinds != ["atom_supersedes"])
             || (matches!(direction, RelationDirection::Incoming) && kinds.len() != 1)
+            || (matches!(direction, RelationDirection::Outgoing)
+                && (kinds.len() != 1 || sources.len() != 1))
             || kinds
                 .iter()
                 .any(|kind| !crate::relations::is_persisted_relation_kind(kind))
