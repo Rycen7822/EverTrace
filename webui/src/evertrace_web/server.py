@@ -728,7 +728,8 @@ class App:
                     confirmation = "conflict"
                 else:
                     confirmation = "matches" if result["confirmation_digest"] == digest else "unavailable"
-                data = {"confirmation": confirmation}
+                data = {"confirmation": confirmation,
+                        "edit_available": confirmation == "matches" and result.get("web_edit_available", False)}
             elif payload.get("kind") == "proposal_creation_form" and set(payload) == {"kind", "scope", "frontier"}:
                 reference, scope = proposal_creation_scope(payload["scope"])
                 frontier = parse_frontier(payload["frontier"])

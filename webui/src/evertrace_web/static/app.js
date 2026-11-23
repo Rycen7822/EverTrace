@@ -295,10 +295,29 @@ async function detail(item, frontier, controller, scroll = 0) {
   $("detail-body").scrollTop = scroll;
   if (item.surface && !result.selection) state.selected = null;
 }
+function checkProposal(button, signal) {
+  const { proposalId, revision, frontier, reviewDigest } = button.dataset;
+  return api("read", { kind: "proposal_confirmation", proposal_id: proposalId, revision, frontier, review_digest: reviewDigest }, signal);
+}
+async function refreshProposalDraft(controller) {
+  const body = $("detail-body");
+  const editor = body.querySelector("[data-proposal-draft]");
+  if (!editor) return false;
+  const button = editor.querySelector("[data-atom-edit-preview], [data-procedure-edit-preview]");
+  const { confirmation, edit_available } = await checkProposal(button, controller.signal);
+  if (state.controller !== controller || document.hidden) return true;
+  if (confirmation !== "matches" || !edit_available) {
+    state.selected = null;
+    body.textContent = confirmation === "conflict" ? "提案或水位已变化，已清除旧编辑稿；请重新选择。"
+      : "当前提案不再具备编辑条件，已清除旧编辑稿。";
+    $("detail-ref").textContent = "";
+  }
+  return true;
+}
 async function confirmProposal(button) {
   const item = state.selected;
   if (!state.active || document.hidden || item?.surface !== "inbox" || item.kind !== "revision_proposal_revision") return;
-  const { proposalId, revision, frontier, reviewDigest } = button.dataset;
+  const { proposalId, revision } = button.dataset;
   if (proposalId !== item.object || revision !== item.revision) return;
   cancel();
   const controller = new AbortController();
@@ -308,9 +327,7 @@ async function confirmProposal(button) {
   feedback.textContent = "正在复核…";
   let message = "暂时无法复核，已清除旧正文。";
   try {
-    const { confirmation } = await api(
-      "read", { kind: "proposal_confirmation", proposal_id: proposalId, revision, frontier, review_digest: reviewDigest }, controller.signal,
-    );
+    const { confirmation } = await checkProposal(button, controller.signal);
     if (state.controller !== controller || document.hidden) return;
     if (confirmation === "matches") {
       feedback.textContent = "当前提案与所读修订一致；未提交任何操作。";
@@ -1159,6 +1176,8 @@ async function refresh() {
     const health = await api("status", undefined, controller.signal);
     if (state.controller !== controller || document.hidden) return;
     $("connection-status").textContent = "daemon 已连接";
+    // Recheck the exact frozen review without replacing the DOM while the user edits.
+    if (state.route === "review" && await refreshProposalDraft(controller)) return;
     if (state.route === "system" || state.route === "review") {
       await readObservations(controller, health);
       return;
@@ -1337,7 +1356,8 @@ $("detail-body").oninput = (event) => {
   if (!editor) return;
   const kind = editor.hasAttribute("data-atom-edit") ? "atom" : "procedure";
   const button = editor.querySelector(`[data-${kind}-edit-preview]`);
-  if (button.disabled) cancel();
+  if (button.disabled || !editor.hasAttribute("data-proposal-draft")) cancel();
+  editor.dataset.proposalDraft = "";
   button.disabled = false;
   editor.querySelector(`[data-${kind}-edit-content]`).replaceChildren();
   editor.querySelector(`[data-${kind}-edit-status]`).textContent = "";
