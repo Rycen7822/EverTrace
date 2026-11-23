@@ -11,7 +11,12 @@
     <dt>指纹</dt><dd>{{ summary.fingerprint }}</dd>
     <dt>操作 / 目标类型</dt><dd>{{ summary.operation }} / {{ summary.target_kind }}</dd>
     <dt>目标</dt><dd>{{ summary.target_id or '尚无目标对象' }}</dd>
-    <dt>基准修订</dt><dd>{{ summary.base_revision_id or '无基准修订' }}</dd>
+    {% set base_kind = {'atom': 'atom_revision', 'procedure': 'procedure_revision'}.get(summary.target_kind) %}
+    <dt>基准修订</dt><dd>
+      {% if summary.base_revision_id and base_kind and review and not review.get('reauthorization') %}
+        {{ exact_work_link(base_kind, summary.base_revision_id) }}
+      {% else %}{{ summary.base_revision_id or '无基准修订' }}{% endif %}
+    </dd>
     <dt>提案状态 / 资格</dt><dd>{{ summary.status }} / {{ summary.eligibility }}</dd>
   </dl>
   {% if review %}
