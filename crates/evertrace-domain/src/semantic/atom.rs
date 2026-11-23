@@ -537,6 +537,45 @@ pub struct Atom {
     pub created_at_us: i64,
 }
 
+/// Exact comparison key for competing rules. The wording is not part of this key.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct NormativeKey {
+    kind: AtomKind,
+    subject: String,
+    predicate: String,
+    object: Option<String>,
+    qualifiers: Vec<SemanticQualifier>,
+    critical_revision_refs: Vec<RevisionId>,
+}
+
+impl NormativeKey {
+    pub fn from_atom(atom: &Atom) -> Self {
+        Self {
+            kind: atom.kind,
+            subject: atom.value.subject.clone(),
+            predicate: atom.value.predicate.clone(),
+            object: atom.value.object.clone(),
+            qualifiers: atom.value.qualifiers.clone(),
+            critical_revision_refs: atom.value.critical_revision_refs.clone(),
+        }
+    }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+}
+
+impl Atom {
+    pub fn normative_rank(&self) -> (u8, u8) {
+        let authority = match self.authority {
+            AtomAuthority::UserExplicit => 2,
+            AtomAuthority::ProjectPolicy => 1,
+            _ => 0,
+        };
+        (self.scope.specificity(), authority)
+    }
+}
+
 impl From<&Atom> for AtomDraft {
     fn from(atom: &Atom) -> Self {
         Self {

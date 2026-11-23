@@ -15,7 +15,7 @@ mod scenario_core;
 pub(crate) use atom::valid_identifier;
 pub use atom::{
     Atom, AtomAuthority, AtomDraft, AtomKind, AtomLifecycleStatus, AtomProvenance, AtomScope,
-    AtomValue, EpistemicStatus, FutureCueLifecycleExprs, PolicyAuthorityProvenance,
+    AtomValue, EpistemicStatus, FutureCueLifecycleExprs, NormativeKey, PolicyAuthorityProvenance,
     PolicyHostScope, SemanticQualifier, UserAuthorizationMode, UserAuthorizationProvenance,
     ValidityInterval,
 };

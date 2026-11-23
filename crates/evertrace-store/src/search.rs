@@ -5,7 +5,7 @@ use evertrace_domain::evidence::{
 };
 use std::sync::Arc;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -347,6 +347,64 @@ impl SearchSnapshot {
                 )
             })
             .await
+    }
+
+    /// All structurally stronger, same-key current candidates, or no bounded proof.
+    /// The caller still owns source authorization and applicability.
+    pub async fn stronger_rule_peers(
+        &self,
+        scope: (Option<String>, Option<String>, Option<String>),
+        keys: &BTreeMap<evertrace_domain::semantic::NormativeKey, (u8, u8)>,
+    ) -> Result<
+        Option<
+            Vec<(
+                SearchProjectionRow,
+                evertrace_domain::semantic::NormativeKey,
+            )>,
+        >,
+        StoreError,
+    > {
+        if keys.is_empty() || keys.len() > 3 || self.frontier != self.authoritative_frontier {
+            return Ok(None);
+        }
+        let frontier = self.frontier;
+        let keys = keys.clone();
+        let Some(mut peers) = self
+            .readers
+            .lease_read(&self._lease, move |connection, cancel| {
+                crate::sqlite_state::read_stronger_rule_peers(
+                    connection,
+                    frontier,
+                    &scope,
+                    &keys,
+                    || cancel.check(),
+                )
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ids = peers.keys().cloned().collect::<Vec<_>>();
+        let filter = SearchHardFilter {
+            object_only: true,
+            current_only: true,
+            object_kind: Some("atom_revision".into()),
+            lifecycle: Some("active".into()),
+            ..Default::default()
+        };
+        self.structured(&ids, &filter, ids.len() + 1)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let id = row
+                    .candidate_id
+                    .as_deref()
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let key = peers.remove(id).ok_or(StoreError::StoreCorrupt)?;
+                Ok((row, key))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 
     /// Point-read only descriptors for the already nominated source revisions.

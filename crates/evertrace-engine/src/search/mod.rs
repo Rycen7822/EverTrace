@@ -15,7 +15,7 @@ mod retrieval;
 
 pub(crate) use production::{SourceSequenceScope, TemporalPosition, TemporalReadScope};
 pub(crate) use resolution::{
-    SemanticSearchResolution, apply_explicit_rule_updates, current_rule_precondition,
+    CurrentRule, SemanticSearchResolution, current_rule_precondition, resolve_scoped_rules,
 };
 
 pub use diagnostic::{DiagnosticRetrieval, DiagnosticSession};

@@ -2156,6 +2156,82 @@ pub(crate) fn read_relation_neighbours(
     }))
 }
 
+pub(crate) fn read_stronger_rule_peers(
+    connection: &Connection,
+    frontier: u64,
+    (task, repository, worktree): &(Option<String>, Option<String>, Option<String>),
+    keys: &std::collections::BTreeMap<evertrace_domain::semantic::NormativeKey, (u8, u8)>,
+    check: impl Fn() -> Result<(), StoreError>,
+) -> Result<
+    Option<std::collections::BTreeMap<String, evertrace_domain::semantic::NormativeKey>>,
+    StoreError,
+> {
+    use evertrace_domain::semantic::NormativeKey;
+
+    let _transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    if read_persisted_frontier(connection)? != frontier
+        || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
+    {
+        return Ok(None);
+    }
+    // Only Atom rows in the resolved hierarchy; the subject is a coarse structural locator, not a text match.
+    // Historical rows are possible here; the pinned search projection selects current aliases afterwards.
+    let sql = "SELECT current_revision_id, payload_json FROM object_rows \
+        WHERE row_id >= 'object:atom:atom_revision:' AND row_id < 'object:atom:atom_revision;' \
+        AND object_kind = 'atom_revision' AND lifecycle = 'active' AND authority IN ('user_explicit', 'project_policy') \
+        AND (task_id IS NULL OR task_id = ?1) AND (repository_id IS NULL OR repository_id = ?2) \
+        AND (worktree_id IS NULL OR worktree_id = ?3) \
+        AND json_extract(payload_json, '$.value.value.subject') IN (SELECT value FROM json_each(?4)) \
+        ORDER BY row_id LIMIT 257";
+    let subjects = keys
+        .keys()
+        .map(NormativeKey::subject)
+        .collect::<std::collections::BTreeSet<_>>();
+    let subjects = serde_json::to_string(&subjects).map_err(|_| StoreError::Serialization)?;
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = statement
+        .query(params![task, repository, worktree, subjects])
+        .map_err(|_| StoreError::Io)?;
+    let mut examined = 0;
+    let mut peers = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next().map_err(|_| StoreError::Io)? {
+        check()?;
+        examined += 1;
+        if examined > 256 {
+            return Ok(None);
+        }
+        let id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+        let raw = row
+            .get_ref(1)
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .as_str()
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let crate::JournalPayload::AtomRecorded(atom) =
+            serde_json::from_str(raw).map_err(|_| StoreError::StoreCorrupt)?
+        else {
+            return Err(StoreError::StoreCorrupt);
+        };
+        if atom.revision_id.to_string() != id {
+            return Err(StoreError::StoreCorrupt);
+        }
+        let key = NormativeKey::from_atom(&atom);
+        if keys
+            .get(&key)
+            .is_some_and(|minimum| atom.normative_rank() > *minimum)
+        {
+            if peers.len() == 64 {
+                return Ok(None);
+            }
+            peers.insert(id, key);
+        }
+    }
+    Ok(Some(peers))
+}
+
 fn predecessor_edges_missing(
     connection: &Connection,
     sources: &[String],

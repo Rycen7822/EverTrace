@@ -41,7 +41,7 @@ struct SearchCandidateReviewInput<'a> {
     methods: &'a BTreeSet<String>,
     blocked_candidates: &'a BTreeSet<String>,
     unavailable_current: &'a BTreeSet<String>,
-    normative_states: &'a BTreeMap<String, NormativeResolutionState>,
+    normative_states: &'a BTreeMap<String, crate::search::CurrentRule>,
 }
 
 impl McpActionService {
@@ -733,10 +733,8 @@ impl McpActionService {
                 now,
             ))
             .await;
-            if !explicit_view
-                && !entity_list
-                && !episode_history
-                && Box::pin(crate::search::apply_explicit_rule_updates(
+            if !explicit_view && !entity_list && !episode_history {
+                let (peers, explicit) = Box::pin(crate::search::resolve_scoped_rules(
                     &self.search_index,
                     &fresh_access,
                     &context,
@@ -745,13 +743,17 @@ impl McpActionService {
                     &mut normative_states,
                     &mut found.budget,
                 ))
-                .await
-            {
-                found
-                    .degraded_reasons
-                    .insert("normative_supersession_unresolved".into());
-                if found.completeness == RetrievalCompleteness::Complete {
-                    found.completeness = RetrievalCompleteness::Partial;
+                .await;
+                for (missing, reason) in [
+                    (peers, "normative_cohort_unresolved"),
+                    (explicit, "normative_supersession_unresolved"),
+                ] {
+                    if missing {
+                        found.degraded_reasons.insert(reason.into());
+                        if found.completeness == RetrievalCompleteness::Complete {
+                            found.completeness = RetrievalCompleteness::Partial;
+                        }
+                    }
                 }
             }
             if let Some(operation) = physical {
@@ -1301,7 +1303,7 @@ impl McpActionService {
         context: &SearchContext,
         historical_atoms: bool,
         now: i64,
-    ) -> BTreeMap<String, NormativeResolutionState> {
+    ) -> BTreeMap<String, crate::search::CurrentRule> {
         let mut states = BTreeMap::new();
         for candidate in candidates {
             let revision = &candidate.candidate_id;
@@ -1401,8 +1403,11 @@ impl McpActionService {
             }
             match classify_search_candidate_rows(rows, label, candidate, now) {
                 Some(mut item) => {
-                    if let Some(state) = normative_states.get(&candidate.candidate_id) {
-                        if *state != NormativeResolutionState::Active {
+                    if let Some(state) = normative_states
+                        .get(&candidate.candidate_id)
+                        .map(|rule| rule.state)
+                    {
+                        if state != NormativeResolutionState::Active {
                             item.partition = McpItemPartition::Evidence;
                         }
                         item.applicability = Some(
@@ -1567,6 +1572,7 @@ impl McpActionService {
                 "search_relation_unresolved",
                 "descriptive_conflict_unresolved",
                 "normative_supersession_unresolved",
+                "normative_cohort_unresolved",
                 "search_exact_request_partial",
                 "search_entity_list_partial",
                 "search_bounded_operator_partial",

@@ -11,9 +11,9 @@ use evertrace_domain::{
     ids::{RepositoryId, TaskId, WorktreeId},
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, AtomKind, AtomLifecycleStatus, AtomScope, ConstraintState,
-        ConstraintTruth, EpistemicStatus, PolicyAuthorityProvenance, PolicyHostScope,
-        SemanticQualifier, UserAuthorizationMode,
+        Atom, AtomAuthority, AtomLifecycleStatus, AtomScope, ConstraintState, ConstraintTruth,
+        EpistemicStatus, NormativeKey, PolicyAuthorityProvenance, PolicyHostScope,
+        UserAuthorizationMode,
     },
 };
 
@@ -241,24 +241,11 @@ impl NormativeInstructionResolver {
                 .push(atom);
         }
         for group in groups.into_values() {
-            let Some(winner) = group
-                .iter()
-                .map(|atom| {
-                    (
-                        atom.scope.specificity(),
-                        authority_precedence(atom.authority),
-                    )
-                })
-                .max()
-            else {
+            let Some(winner) = group.iter().map(|atom| atom.normative_rank()).max() else {
                 continue;
             };
             for atom in group {
-                if (
-                    atom.scope.specificity(),
-                    authority_precedence(atom.authority),
-                ) < winner
-                {
+                if atom.normative_rank() < winner {
                     states.insert(atom.revision_id, NormativeResolutionState::Shadowed);
                 }
             }
@@ -271,29 +258,6 @@ impl NormativeInstructionResolver {
                 state: states[&atom.revision_id],
             })
             .collect()
-    }
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct NormativeKey {
-    kind: AtomKind,
-    subject: String,
-    predicate: String,
-    object: Option<String>,
-    qualifiers: Vec<SemanticQualifier>,
-    critical_revision_refs: Vec<RevisionId>,
-}
-
-impl NormativeKey {
-    fn from_atom(atom: &Atom) -> Self {
-        Self {
-            kind: atom.kind,
-            subject: atom.value.subject.clone(),
-            predicate: atom.value.predicate.clone(),
-            object: atom.value.object.clone(),
-            qualifiers: atom.value.qualifiers.clone(),
-            critical_revision_refs: atom.value.critical_revision_refs.clone(),
-        }
     }
 }
 
@@ -354,14 +318,6 @@ pub(crate) fn normative_precondition(
         ConstraintTruth::True => NormativeResolutionState::Active,
         ConstraintTruth::False => NormativeResolutionState::Inapplicable,
         ConstraintTruth::Unknown => NormativeResolutionState::ApplicabilityUnknown,
-    }
-}
-
-const fn authority_precedence(authority: AtomAuthority) -> u8 {
-    match authority {
-        AtomAuthority::UserExplicit => 2,
-        AtomAuthority::ProjectPolicy => 1,
-        _ => 0,
     }
 }
 
