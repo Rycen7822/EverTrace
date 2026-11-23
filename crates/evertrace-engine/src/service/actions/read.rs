@@ -3108,7 +3108,8 @@ fn normal_search_candidate_matches_row(
                 && matches!(
                     row.payload_json.as_deref().and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
                     Some(JournalPayload::EvidenceSurfaceRecorded(surface))
-                        if surface.candidate_ref() == candidate.candidate_id && surface.protected_text == candidate.text
+                        if surface.candidate_ref() == candidate.candidate_id
+                            && crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text)
                 )
         }
     }

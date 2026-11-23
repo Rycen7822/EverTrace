@@ -87,6 +87,16 @@ fn snippet_end(text: &str) -> usize {
     text.floor_char_boundary(512 - '…'.len_utf8())
 }
 
+/// Match the exact presentation quote against the protected source, never an arbitrary prefix.
+pub(crate) fn matches_packed_snippet(source: &str, snippet: &str) -> bool {
+    let end = snippet_end(source);
+    if end == source.len() {
+        snippet == source
+    } else {
+        snippet.strip_suffix('…') == Some(&source[..end])
+    }
+}
+
 fn exact_excerpt(text: &str, identifier: &str) -> Option<String> {
     let offset = text.find(identifier)?;
     let capacity = 512 - 2 * '…'.len_utf8();
