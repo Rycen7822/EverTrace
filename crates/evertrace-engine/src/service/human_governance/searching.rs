@@ -13,7 +13,7 @@ use crate::search::read_context::{
     repository_operation_read, search_observation_access,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 19;
+const SEARCH_HIT_ORDER_REVISION: u32 = 20;
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
@@ -1796,6 +1796,13 @@ impl HumanGovernanceService {
                             .parse::<evertrace_domain::revision::RevisionId>()
                             .is_ok()
                 });
+            let exact_episode_assignment = protected.facets.temporal_mode == TemporalMode::Current
+                && protected.facets.relation_requirements.as_slice() == ["episode_to_attempt"]
+                && closed_exact_anchor(&protected.text, &protected.facets).is_some_and(|anchor| {
+                    anchor
+                        .parse::<evertrace_domain::ids::WorkEpisodeId>()
+                        .is_ok()
+                });
             let exact_atom_history = atom_history.is_some();
             let mut refs = BTreeSet::new();
             let mut proposals = BTreeSet::new();
@@ -1848,6 +1855,18 @@ impl HumanGovernanceService {
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err(HumanGovernanceError::Store);
+                }
+                if exact_episode_assignment && kind == "attempt" {
+                    // Episode membership alone does not establish execution assignment.
+                    let has_assignment_inputs = row.payload_json.as_deref().is_some_and(|raw| {
+                        matches!(serde_json::from_str::<JournalPayload>(raw),
+                            Ok(JournalPayload::AttemptRecorded(attempt))
+                            if attempt.execution_status != evertrace_domain::work::AttemptExecutionStatus::Proposed
+                                && !attempt.work_binding_revision_refs.is_empty())
+                    });
+                    if !has_assignment_inputs {
+                        continue;
+                    }
                 }
                 if let Some(allowed) = observation_access.get(row.row_id.as_str()) {
                     if *allowed && let Some(id) = &row.object_id {

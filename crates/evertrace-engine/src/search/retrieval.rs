@@ -922,7 +922,10 @@ impl NativeRetrieval<'_> {
                     }
                 } else if let Some(kind) = &edge.relation_kind {
                     if access.is_some()
-                        || matches!(kind.as_str(), ATTEMPT_RUN_RELATION | RUN_RESULT_RELATION)
+                        || matches!(
+                            kind.as_str(),
+                            "episode_to_attempt" | ATTEMPT_RUN_RELATION | RUN_RESULT_RELATION
+                        )
                     {
                         incomplete.insert(kind.clone());
                     }
