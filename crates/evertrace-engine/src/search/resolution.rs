@@ -323,21 +323,19 @@ pub(crate) struct CurrentRule {
 pub(crate) fn current_rule_precondition(
     selected: &StoredFieldsContext,
     report: Option<&HostProbeReport>,
-    query: &SearchContext,
-    now_us: i64,
+    context: &ResolverContext,
 ) -> Option<CurrentRule> {
     let JournalPayload::AtomRecorded(atom) = decode(selected.selected.as_ref()?).ok()? else {
         return None;
     };
-    rule_precondition(&atom, selected, report, query, now_us, false)
+    rule_precondition(&atom, selected, report, context, false)
 }
 
 fn rule_precondition(
     atom: &Atom,
     selected: &StoredFieldsContext,
     report: Option<&HostProbeReport>,
-    query: &SearchContext,
-    now_us: i64,
+    context: &ResolverContext,
     core: bool,
 ) -> Option<CurrentRule> {
     if !atom.kind.is_normative()
@@ -348,13 +346,7 @@ fn rule_precondition(
     {
         return None;
     }
-    let mut context = ResolverContext {
-        task_id: query.task_id,
-        repository_instance_id: query.repository_id,
-        worktree_instance_id: query.worktree_id,
-        now_us,
-        ..ResolverContext::default()
-    };
+    let mut context = context.clone();
     if core && atom.scope == evertrace_domain::semantic::AtomScope::Global {
         context
             .globally_supported_revisions
@@ -391,9 +383,8 @@ fn rule_precondition(
 pub(crate) async fn scoped_rule_semantics(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
-    query: &mut SearchContext,
-    inherit_task: bool,
-    now: i64,
+    context: &ResolverContext,
+    budget: &mut RetrievalBudget,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
 ) -> SemanticSearchResolution {
     let mut semantics = SemanticSearchResolution {
@@ -403,17 +394,7 @@ pub(crate) async fn scoped_rule_semantics(
         core_members: BTreeMap::new(),
         incomplete: false,
     };
-    let mut current = query.clone();
-    if !inherit_task
-        || !matches!(
-            query.query_anchor.binding_strength,
-            evertrace_domain::query::QueryBindingStrength::Exact
-                | evertrace_domain::query::QueryBindingStrength::ConnectionScoped
-        )
-    {
-        current.task_id = None;
-    }
-    let cap = query.budget.candidates_remaining as usize;
+    let cap = budget.candidates_remaining as usize;
     let discovery = async {
         let snapshot = index
             .snapshot_after_validated_frontier(access.frontier)
@@ -425,11 +406,11 @@ pub(crate) async fn scoped_rule_semantics(
             return None;
         }
         let rows = snapshot
-            .scoped_rule_rows(current.task_id, current.worktree_id, cap + 1)
+            .scoped_rule_rows(context.task_id, context.worktree_instance_id, cap + 1)
             .await
             .ok()?;
         let projections = snapshot
-            .core_projections(current.repository_id)
+            .core_projections(context.repository_instance_id)
             .await
             .ok()??;
         Some((rows, projections))
@@ -461,7 +442,7 @@ pub(crate) async fn scoped_rule_semantics(
                 .checked_current(&key, &id, "atom_revision")
                 .await
                 .ok()?;
-            read_rule_precondition(&selected, report, &current, now).await
+            read_rule_precondition(&selected, report, context).await
         };
         match tokio::time::timeout_at(expires, proof).await {
             Ok(Some(rule)) => {
@@ -493,7 +474,7 @@ pub(crate) async fn scoped_rule_semantics(
             let scope = &projection.scope_identity;
             let proof = tokio::time::timeout_at(
                 expires,
-                checked_core_rule(access, scope, revision, report, &current, now),
+                checked_core_rule(access, scope, revision, report, context),
             )
             .await;
             match proof {
@@ -514,14 +495,7 @@ pub(crate) async fn scoped_rule_semantics(
     }
     let admitted = semantics.core_members.keys().cloned().collect();
     let (cohort, explicit) = resolve_scoped_rules(
-        index,
-        access,
-        &current,
-        now,
-        report,
-        &mut rules,
-        &admitted,
-        &mut query.budget,
+        index, access, context, report, &mut rules, &admitted, budget,
     )
     .await;
     semantics.incomplete |= cohort || explicit;
@@ -564,8 +538,7 @@ pub(crate) async fn checked_core_rule(
     scope: &CoreScopeIdentity,
     revision: RevisionId,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
-    query: &SearchContext,
-    now: i64,
+    context: &ResolverContext,
 ) -> Result<(RevisionId, CurrentRule), ErrorCode> {
     let read = access.checked_core_membership(revision).await?;
     let object = || -> Option<_> {
@@ -630,8 +603,7 @@ pub(crate) async fn checked_core_rule(
         &atom,
         &read,
         live.as_deref().and_then(Option::as_ref),
-        query,
-        now,
+        context,
         true,
     )
     .ok_or(ErrorCode::Untrusted)?;
@@ -642,8 +614,7 @@ pub(crate) async fn checked_core_rule(
 pub(crate) async fn resolve_scoped_rules(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
-    query: &SearchContext,
-    now: i64,
+    context: &ResolverContext,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
     rules: &mut BTreeMap<String, CurrentRule>,
     proved_core: &BTreeSet<String>,
@@ -672,9 +643,9 @@ pub(crate) async fn resolve_scoped_rules(
             return None;
         }
         let scope = (
-            query.task_id.map(|id| id.to_string()),
-            query.repository_id.map(|id| id.to_string()),
-            query.worktree_id.map(|id| id.to_string()),
+            context.task_id.map(|id| id.to_string()),
+            context.repository_instance_id.map(|id| id.to_string()),
+            context.worktree_instance_id.map(|id| id.to_string()),
         );
         let peers = snapshot.stronger_rule_peers(scope, &keys).await.ok()??;
         let ids = visible_ids
@@ -710,7 +681,7 @@ pub(crate) async fn resolve_scoped_rules(
                 .checked_current(row.source_ref.as_deref()?, id, "atom_revision")
                 .await
             {
-                Ok(selected) => read_rule_precondition(&selected, report, query, now).await?,
+                Ok(selected) => read_rule_precondition(&selected, report, context).await?,
                 Err(ErrorCode::Untrusted) => continue,
                 Err(_) => {
                     incomplete.insert(key);
@@ -736,17 +707,9 @@ pub(crate) async fn resolve_scoped_rules(
         .iter()
         .filter_map(|(id, rule)| (rule.state == Active).then_some(id.clone()))
         .collect();
-    let explicit = apply_explicit_rule_updates(
-        index,
-        access,
-        query,
-        now,
-        report,
-        rules,
-        proved_core,
-        budget,
-    )
-    .await;
+    let explicit =
+        apply_explicit_rule_updates(index, access, context, report, rules, proved_core, budget)
+            .await;
     let mut incomplete = checked.unwrap_or_else(|| keys.into_keys().collect());
     let mut unresolved = !incomplete.is_empty();
     // An explicitly unresolved stronger peer cannot prove same-key dominance or its absence.
@@ -797,19 +760,13 @@ async fn core_candidates(
 async fn read_rule_precondition(
     selected: &StoredFieldsContext,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
-    query: &SearchContext,
-    now: i64,
+    context: &ResolverContext,
 ) -> Option<CurrentRule> {
     let live = match report {
         Some(report) => Some(report.read().await),
         None => None,
     };
-    current_rule_precondition(
-        selected,
-        live.as_deref().and_then(Option::as_ref),
-        query,
-        now,
-    )
+    current_rule_precondition(selected, live.as_deref().and_then(Option::as_ref), context)
 }
 
 /// Positive incoming supersession is conclusive even before proving same-key precedence:
@@ -817,8 +774,7 @@ async fn read_rule_precondition(
 async fn apply_explicit_rule_updates(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
-    query: &SearchContext,
-    now: i64,
+    context: &ResolverContext,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
     states: &mut BTreeMap<String, CurrentRule>,
     proved_core: &BTreeSet<String>,
@@ -882,9 +838,9 @@ async fn apply_explicit_rule_updates(
         if rows.len() > ids.len() {
             return None;
         }
-        let task = query.task_id.map(|id| id.to_string());
-        let repository = query.repository_id.map(|id| id.to_string());
-        let worktree = query.worktree_id.map(|id| id.to_string());
+        let task = context.task_id.map(|id| id.to_string());
+        let repository = context.repository_instance_id.map(|id| id.to_string());
+        let worktree = context.worktree_instance_id.map(|id| id.to_string());
         rows.retain(|row| {
             matches!(
                 row.authority.as_deref(),
@@ -916,7 +872,7 @@ async fn apply_explicit_rule_updates(
                 continue;
             } else {
                 match access.checked_current(key, id, "atom_revision").await {
-                    Ok(checked) => read_rule_precondition(&checked, report, query, now)
+                    Ok(checked) => read_rule_precondition(&checked, report, context)
                         .await
                         .map(|rule| rule.state),
                     Err(ErrorCode::Untrusted) => continue,

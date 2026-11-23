@@ -492,6 +492,15 @@ impl McpActionService {
                 .with_method_proposals(methods)
                 .with_procedure_revisions(procedures);
         }
+        let active_workspace =
+            scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active;
+        let rule_context = Box::pin(crate::search::execution::current_rule_context(
+            &read_access,
+            &context,
+            active_workspace,
+            now,
+        ))
+        .await;
         let mut scoped_rules = None;
         let mut rules_incomplete = false;
         if physical.is_none()
@@ -502,14 +511,11 @@ impl McpActionService {
             && context.query_facets.target_anchors.is_empty()
             && !evertrace_domain::query::valid_target_reference(query.trim())
         {
-            let inherit_task =
-                scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active;
             let semantics = Box::pin(crate::search::scoped_rule_semantics(
                 &self.search_index,
                 &read_access,
-                &mut context,
-                inherit_task,
-                now,
+                &rule_context,
+                &mut context.budget,
                 self.session_report.as_deref(),
             ))
             .await;
@@ -769,14 +775,28 @@ impl McpActionService {
                 frontier: candidate_context.frontier,
                 ..read_access
             };
+            let mut reviewed_context = rule_context.clone();
+            if !rule_context.current_fields.bindings.is_empty() {
+                reviewed_context = Box::pin(crate::search::execution::current_rule_context(
+                    &fresh_access,
+                    &context,
+                    active_workspace,
+                    now,
+                ))
+                .await;
+                if reviewed_context.current_fields != rule_context.current_fields
+                    && let Some(semantics) = &scoped_rules
+                {
+                    blocked_candidates.extend(semantics.states.keys().cloned());
+                }
+            }
             // Keep the bounded exact-read futures out of the retrieval/assembly stack frame.
             normative_states = Box::pin(self.authorize_search_candidates(
                 &fresh_access,
                 &selected_candidates,
                 &mut blocked_candidates,
-                &context,
+                &reviewed_context,
                 atom_revision_history,
-                now,
                 scoped_rules.as_deref(),
             ))
             .await;
@@ -792,8 +812,7 @@ impl McpActionService {
                 let (peers, explicit) = Box::pin(crate::search::resolve_scoped_rules(
                     &self.search_index,
                     &fresh_access,
-                    &context,
-                    now,
+                    &reviewed_context,
                     self.session_report.as_deref(),
                     &mut normative_states,
                     &BTreeSet::new(),
@@ -1364,9 +1383,8 @@ impl McpActionService {
         access: &SearchReadAccess<'_>,
         candidates: &[&SearchCandidate],
         blocked: &mut BTreeSet<String>,
-        context: &SearchContext,
+        context: &crate::semantic::ResolverContext,
         historical_atoms: bool,
-        now: i64,
         scoped_rules: Option<&crate::search::SemanticSearchResolution>,
     ) -> BTreeMap<String, crate::search::CurrentRule> {
         let mut states = BTreeMap::new();
@@ -1396,7 +1414,6 @@ impl McpActionService {
                         *member,
                         self.session_report.as_deref(),
                         context,
-                        now,
                     ))
                     .await
                     .ok()
@@ -1435,7 +1452,6 @@ impl McpActionService {
                                 &checked,
                                 live.as_deref().and_then(Option::as_ref),
                                 context,
-                                now,
                             ) {
                                 states.insert(revision.clone(), state);
                             }
