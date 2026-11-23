@@ -1378,22 +1378,35 @@ impl SearchReadAccess<'_> {
         })
     }
 
-    pub(crate) async fn current_lineage(
+    pub(crate) async fn selected_lineage(
         &self,
         id: evertrace_domain::ids::WorktreeTransitionId,
+        version: Option<u32>,
         repository: evertrace_domain::ids::RepositoryId,
     ) -> Option<(Vec<ObjectRow>, RelationRead)> {
-        let context = self
-            .checked_current_reference(&id.to_string(), None, "worktree_transition")
+        let key = id.to_string();
+        let head = self
+            .checked_current_reference(&key, None, "worktree_transition")
             .await
             .ok()?;
+        let head_revision = head.selected.as_ref()?.current_revision_id.as_ref()?;
+        let revision =
+            version.map_or_else(|| head_revision.clone(), |number| format!("{key}@{number}"));
+        let current = &revision == head_revision;
+        let context = if current {
+            head
+        } else {
+            self.check_exact_record(&key, &revision, "worktree_transition")
+                .await
+                .ok()?
+        };
         let query = LineageQuery {
             repository,
-            revision: context.selected.as_ref()?.current_revision_id.clone()?,
-            current: true,
+            revision,
+            current,
             requested: [true; 2],
             verification: false,
-            current_only: true,
+            current_only: version.is_none(),
         };
         self.lineage_operands(&query, context).await
     }

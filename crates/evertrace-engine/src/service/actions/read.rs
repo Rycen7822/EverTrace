@@ -219,26 +219,26 @@ impl McpActionService {
         let atom_relation = relation.is_some();
         let atom_history = relation.is_some_and(|(_, kind)| kind == crate::search::ATOM_SUPERSEDES);
         let physical = crate::search::explicit_operation_binding(query, &scope.target_anchors);
-        use crate::search::CurrentWorkRelation;
-        let work_relation = CurrentWorkRelation::parse(query, &scope.target_anchors);
-        let transition = matches!(
+        use crate::search::WorkRelation;
+        let work_relation = scope.work_relation;
+        let transition = matches!(work_relation, Some(WorkRelation::TransitionSnapshots(..)));
+        let transition_exact = matches!(
             work_relation,
-            Some(CurrentWorkRelation::TransitionSnapshots(_))
+            Some(WorkRelation::TransitionSnapshots(_, Some(_)))
         );
-        let scope_boundary =
-            if let Some(CurrentWorkRelation::TaskWorkstream(task_id)) = work_relation {
-                let requested = ScopeBoundary::Task { task_id };
-                if scope.anchor.task_id != Some(task_id)
-                    || scope.anchor.cwd_only
-                    || scope.binding.workspace != evertrace_codex::binding::PublicWorkspace::Active
-                    || filters.scope.is_some_and(|boundary| boundary != requested)
-                {
-                    return ready(scope_unresolved(request_id));
-                }
-                Some(requested)
-            } else {
-                filters.scope
-            };
+        let scope_boundary = if let Some(WorkRelation::TaskWorkstream(task_id)) = work_relation {
+            let requested = ScopeBoundary::Task { task_id };
+            if scope.anchor.task_id != Some(task_id)
+                || scope.anchor.cwd_only
+                || scope.binding.workspace != evertrace_codex::binding::PublicWorkspace::Active
+                || filters.scope.is_some_and(|boundary| boundary != requested)
+            {
+                return ready(scope_unresolved(request_id));
+            }
+            Some(requested)
+        } else {
+            filters.scope
+        };
         let mut relation_requirements: Vec<String> =
             relation.map(|(_, kind)| kind.into()).into_iter().collect();
         if physical.is_some() {
@@ -326,7 +326,7 @@ impl McpActionService {
         }
         let mut context = SearchContext {
             query_anchor: scope.anchor.search_anchor(),
-            intent: if episode_history || atom_revision_history {
+            intent: if episode_history || atom_revision_history || transition_exact {
                 SearchIntent::HistoryLookup
             } else {
                 SearchIntent::StageAssistance
@@ -370,7 +370,7 @@ impl McpActionService {
                 polarity: Polarity::Positive,
                 explicit_exclusions: Vec::new(),
                 temporal_mode: temporal.map_or(
-                    if atom_history {
+                    if atom_history || transition_exact {
                         TemporalMode::Any
                     } else {
                         TemporalMode::Current
@@ -393,13 +393,15 @@ impl McpActionService {
                 } else {
                     explicit_relation.then_some(evertrace_domain::query::AnswerShape::SourceSnippet)
                 },
-                lifecycle_boundary: filters.lifecycle.unwrap_or(if atom_revision_history {
-                    LifecycleBoundary::Any
-                } else if episode_history {
-                    LifecycleBoundary::Terminal
-                } else {
-                    LifecycleBoundary::Active
-                }),
+                lifecycle_boundary: filters.lifecycle.unwrap_or(
+                    if atom_revision_history || transition_exact {
+                        LifecycleBoundary::Any
+                    } else if episode_history {
+                        LifecycleBoundary::Terminal
+                    } else {
+                        LifecycleBoundary::Active
+                    },
+                ),
             },
             task_id: scope.anchor.task_id,
             repository_id: scope.anchor.repository_id,
@@ -490,7 +492,7 @@ impl McpActionService {
             .map(NormalSearchAttempt::Done);
         }
         if let Some(work_relation) = work_relation {
-            return Box::pin(self.current_work_relation_search(
+            return Box::pin(self.work_relation_search(
                 request_id,
                 &scope,
                 &read_access,
@@ -1228,12 +1230,12 @@ impl McpActionService {
         Ok(reply)
     }
 
-    async fn current_work_relation_search(
+    async fn work_relation_search(
         &self,
         request_id: RequestId,
         scope: &NormalSearchScope,
         access: &SearchReadAccess<'_>,
-        relation: crate::search::CurrentWorkRelation,
+        relation: crate::search::WorkRelation,
         search: ProductionSearch,
         mut context: SearchContext,
     ) -> Result<McpServiceResult, McpServiceError> {
@@ -1249,14 +1251,9 @@ impl McpActionService {
         };
         let mut archive = RelationArchiveBudget::default();
         let slots = context.budget.candidates_remaining as usize;
-        let Some((rows, trace)) = Box::pin(self.current_work_relation_operands(
-            scope,
-            access,
-            relation,
-            slots,
-            &mut archive,
-        ))
-        .await
+        let Some((rows, trace)) =
+            Box::pin(self.work_relation_operands(scope, access, relation, slots, &mut archive))
+                .await
         else {
             return Ok(unavailable("search_relation_unresolved"));
         };
@@ -1284,15 +1281,9 @@ impl McpActionService {
                 .map_err(|_| McpServiceError::Store)?;
         if page.result.authoritative_frontier != access.frontier
             || page.result.projection_frontier != access.frontier
-            || !Box::pin(self.current_work_relation_operands(
-                scope,
-                access,
-                relation,
-                slots,
-                &mut archive,
-            ))
-            .await
-            .is_some_and(|(fresh, proof)| fresh == rows && proof == *trace)
+            || !Box::pin(self.work_relation_operands(scope, access, relation, slots, &mut archive))
+                .await
+                .is_some_and(|(fresh, proof)| fresh == rows && proof == *trace)
         {
             return Ok(unavailable("search_relation_unresolved"));
         }
@@ -1337,17 +1328,17 @@ impl McpActionService {
         Ok(reply)
     }
 
-    async fn current_work_relation_operands(
+    async fn work_relation_operands(
         &self,
         scope: &NormalSearchScope,
         access: &SearchReadAccess<'_>,
-        relation: crate::search::CurrentWorkRelation,
+        relation: crate::search::WorkRelation,
         slots: usize,
         archive: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        use crate::search::CurrentWorkRelation;
+        use crate::search::WorkRelation;
         match relation {
-            CurrentWorkRelation::TransitionSnapshots(transition) => {
+            WorkRelation::TransitionSnapshots(transition, version) => {
                 let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
                     scope.binding.workspace
                 else {
@@ -1360,9 +1351,9 @@ impl McpActionService {
                 {
                     return None;
                 }
-                Box::pin(access.current_lineage(transition, repository)).await
+                Box::pin(access.selected_lineage(transition, version, repository)).await
             }
-            CurrentWorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
+            WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,
                 task,
                 slots,
@@ -1371,9 +1362,9 @@ impl McpActionService {
             ))
             .await
             .map(|proof| (proof.rows, proof.path)),
-            CurrentWorkRelation::WorkstreamEpisode(workstream)
-            | CurrentWorkRelation::WorkstreamAttempt(workstream) => {
-                let attempt_slots = matches!(relation, CurrentWorkRelation::WorkstreamAttempt(_))
+            WorkRelation::WorkstreamEpisode(workstream)
+            | WorkRelation::WorkstreamAttempt(workstream) => {
+                let attempt_slots = matches!(relation, WorkRelation::WorkstreamAttempt(_))
                     .then(|| slots.saturating_sub(2));
                 Box::pin(self.workstream_episode_operands(
                     scope,
@@ -1384,7 +1375,7 @@ impl McpActionService {
                 ))
                 .await
             }
-            CurrentWorkRelation::EpisodeAttempt(episode) => {
+            WorkRelation::EpisodeAttempt(episode) => {
                 Box::pin(self.episode_attempt_operands(
                     scope,
                     access,

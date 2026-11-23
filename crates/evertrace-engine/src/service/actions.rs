@@ -66,6 +66,7 @@ struct NormalSearchScope {
     request: evertrace_store::ScopeCurrentRequest,
     context: evertrace_store::NormalSearchReadContext,
     target_anchors: Vec<String>,
+    work_relation: Option<crate::search::WorkRelation>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -324,7 +325,7 @@ impl McpActionService {
         let work_relation = if action == McpServiceAction::Search {
             crate::search::explicit_search_filters(&input)
                 .ok()
-                .and_then(|(text, _)| crate::search::CurrentWorkRelation::parse(text, &refs))
+                .and_then(|(text, _)| crate::search::WorkRelation::parse(text, &refs))
         } else {
             None
         };
@@ -364,8 +365,8 @@ impl McpActionService {
                     || matches!(
                         work_relation,
                         Some(
-                            crate::search::CurrentWorkRelation::TaskWorkstream(_)
-                                | crate::search::CurrentWorkRelation::TransitionSnapshots(_)
+                            crate::search::WorkRelation::TaskWorkstream(_)
+                                | crate::search::WorkRelation::TransitionSnapshots(..)
                         )
                     )
                 {
@@ -392,6 +393,7 @@ impl McpActionService {
                 request,
                 context,
                 target_anchors,
+                work_relation,
             };
             return self.normal_search(request_id, scope, input).await;
         }

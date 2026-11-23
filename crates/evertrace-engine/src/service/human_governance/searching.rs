@@ -15,8 +15,7 @@ use crate::search::read_context::{
 };
 
 use crate::search::{
-    CurrentWorkRelation, EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION,
-    WORKSTREAM_EPISODE_RELATION,
+    EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
 const SEARCH_HIT_ORDER_REVISION: u32 = 26;
@@ -136,9 +135,9 @@ fn scoped_work_anchor(
     selection: MemoryScopeSelection,
     text: &str,
     facets: &QueryFacetSet,
-) -> Option<CurrentWorkRelation> {
+) -> Option<WorkRelation> {
     if let Some(task) = task_membership_anchor(selection, text, facets) {
-        return Some(CurrentWorkRelation::TaskWorkstream(task));
+        return Some(WorkRelation::TaskWorkstream(task));
     }
     let anchor = closed_exact_anchor(text, facets)?;
     if facets.temporal_mode != TemporalMode::Current {
@@ -146,14 +145,11 @@ fn scoped_work_anchor(
     }
     let kinds = facets.relation_requirements.as_slice();
     if kinds == [EPISODE_ATTEMPT_RELATION] {
-        anchor.parse().ok().map(CurrentWorkRelation::EpisodeAttempt)
+        anchor.parse().ok().map(WorkRelation::EpisodeAttempt)
     } else if kinds == [WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION]
         || kinds == [EPISODE_ATTEMPT_RELATION, WORKSTREAM_EPISODE_RELATION]
     {
-        anchor
-            .parse()
-            .ok()
-            .map(CurrentWorkRelation::WorkstreamAttempt)
+        anchor.parse().ok().map(WorkRelation::WorkstreamAttempt)
     } else {
         None
     }
@@ -1472,7 +1468,7 @@ impl HumanGovernanceService {
     async fn read_scoped_work(
         &self,
         search: &evertrace_store::SearchIndex,
-        relation: CurrentWorkRelation,
+        relation: WorkRelation,
         selection: MemoryScopeSelection,
         snapshot: &ProjectionSnapshot,
         index: &export::SearchReadIndex<'_>,
@@ -1480,7 +1476,7 @@ impl HumanGovernanceService {
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<ScopedWorkRead> {
-        if let CurrentWorkRelation::TaskWorkstream(task) = relation {
+        if let WorkRelation::TaskWorkstream(task) = relation {
             return Box::pin(self.read_task_membership(
                 search,
                 task,
@@ -1507,8 +1503,8 @@ impl HumanGovernanceService {
         proof.path.missing.extend(relation.kinds());
         let (episode_id, workstream) =
             match relation {
-                CurrentWorkRelation::EpisodeAttempt(id) => (id, None),
-                CurrentWorkRelation::WorkstreamAttempt(id) => {
+                WorkRelation::EpisodeAttempt(id) => (id, None),
+                WorkRelation::WorkstreamAttempt(id) => {
                     let (row, stream, sources) =
                         match Box::pin(access.checked_workstream(id, &runtime.cas_dir, archive))
                             .await

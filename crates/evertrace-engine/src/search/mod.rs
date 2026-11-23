@@ -132,17 +132,26 @@ pub(crate) fn explicit_atom_relation<'a>(
 }
 
 /// Exact phrase with one existing `refs` operand, never inferred from general prose.
+fn explicit_relation_operand<'a>(
+    input: &str,
+    targets: &'a [String],
+    phrase: &str,
+) -> Option<&'a str> {
+    let [target] = targets else { return None };
+    let request = input.trim().trim_end_matches('?').trim_end();
+    request
+        .eq_ignore_ascii_case(phrase)
+        .then_some(target.as_str())
+}
+
 fn explicit_relation_target<T: std::str::FromStr>(
     input: &str,
     targets: &[String],
     phrase: &str,
 ) -> Option<T> {
-    let [target] = targets else { return None };
-    let request = input.trim().trim_end_matches('?').trim_end();
-    request
-        .eq_ignore_ascii_case(phrase)
-        .then(|| target.parse().ok())
-        .flatten()
+    explicit_relation_operand(input, targets, phrase)?
+        .parse()
+        .ok()
 }
 
 pub(crate) fn explicit_operation_binding(
@@ -164,15 +173,15 @@ pub(crate) const WORKSTREAM_EPISODE_RELATION: &str = "episode_to_workstream";
 pub(crate) const EPISODE_ATTEMPT_RELATION: &str = "episode_to_attempt";
 
 #[derive(Clone, Copy)]
-pub(crate) enum CurrentWorkRelation {
+pub(crate) enum WorkRelation {
     TaskWorkstream(evertrace_domain::ids::TaskId),
     WorkstreamEpisode(evertrace_domain::ids::WorkstreamId),
     EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
     WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
-    TransitionSnapshots(evertrace_domain::ids::WorktreeTransitionId),
+    TransitionSnapshots(evertrace_domain::ids::WorktreeTransitionId, Option<u32>),
 }
 
-impl CurrentWorkRelation {
+impl WorkRelation {
     pub(crate) fn parse(input: &str, targets: &[String]) -> Option<Self> {
         explicit_relation_target(input, targets, "trace task workstreams")
             .map(Self::TaskWorkstream)
@@ -189,8 +198,21 @@ impl CurrentWorkRelation {
                     .map(Self::WorkstreamAttempt)
             })
             .or_else(|| {
-                explicit_relation_target(input, targets, "trace worktree transition snapshots")
-                    .map(Self::TransitionSnapshots)
+                let target = explicit_relation_operand(
+                    input,
+                    targets,
+                    "trace worktree transition snapshots",
+                )?;
+                if let Some((id, revision)) =
+                    evertrace_domain::query::parse_transition_revision(target)
+                {
+                    Some(Self::TransitionSnapshots(id, Some(revision)))
+                } else {
+                    target
+                        .parse()
+                        .ok()
+                        .map(|id| Self::TransitionSnapshots(id, None))
+                }
             })
     }
 
@@ -200,7 +222,7 @@ impl CurrentWorkRelation {
             Self::WorkstreamEpisode(_) => &[WORKSTREAM_EPISODE_RELATION],
             Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
             Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
-            Self::TransitionSnapshots(_) => &read_context::LINEAGE_RELATIONS,
+            Self::TransitionSnapshots(..) => &read_context::LINEAGE_RELATIONS,
         }
     }
 
