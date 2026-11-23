@@ -134,10 +134,13 @@ async function api(path, body, signal) {
   if (!response.ok) throw new Error("read unavailable");
   return response.json();
 }
-function fragmentInto(target, html) {
+function htmlFragment(html) {
   const template = document.createElement("template");
   template.innerHTML = html;
-  target.replaceChildren(template.content);
+  return template.content;
+}
+function fragmentInto(target, html) {
+  target.replaceChildren(htmlFragment(html));
 }
 function navigationControls() {
   for (const button of $("detail-body").querySelectorAll("[data-result-compare]"))
@@ -265,7 +268,35 @@ function readComparisonSide(side) {
   );
 }
 
-async function detail(item, frontier, controller, scroll = 0) {
+const supportForms = ["[data-support-replacement]", "[data-support-deprecation]"];
+function renderSupportDraft(body, html) {
+  const fresh = htmlFragment(html);
+  let restoreFocus;
+  for (const selector of supportForms) {
+    const current = body.querySelector(selector), next = fresh.querySelector(selector);
+    if (!current || !next) continue;
+    const oldAction = current.querySelector("button[data-validation-revision]").dataset;
+    const action = next.querySelector("button[data-validation-revision]").dataset;
+    if (oldAction.validationRevision !== action.validationRevision || oldAction.frontier !== action.frontier) continue;
+    action.requestId = oldAction.requestId;
+    next.open = current.open;
+    const previous = current.querySelector("textarea"), input = next.querySelector("textarea");
+    input.value = previous.value;
+    if (previous === document.activeElement) {
+      const { selectionStart, selectionEnd, selectionDirection } = previous;
+      restoreFocus = () => {
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+      };
+    }
+  }
+  // Identical fresh evidence need not interrupt focus or an active text composition.
+  if (body.childNodes.length === fresh.childNodes.length &&
+    [...body.childNodes].every((node, index) => node.isEqualNode(fresh.childNodes[index]))) return;
+  body.replaceChildren(fresh);
+  restoreFocus?.();
+}
+async function detail(item, frontier, controller, scroll = 0, preserveSupportDraft = false) {
   const result = await api(
     "read",
     {
@@ -281,9 +312,11 @@ async function detail(item, frontier, controller, scroll = 0) {
   if (state.controller !== controller || document.hidden) return;
   if (result.conflict) {
     $("detail-body").textContent = "记录已变化，请重新选择；没有改用当前版本。";
+    $("detail-ref").textContent = "";
     return;
   }
-  fragmentInto($("detail-body"), result.html);
+  if (preserveSupportDraft) renderSupportDraft($("detail-body"), result.html);
+  else fragmentInto($("detail-body"), result.html);
   // Native resolves exact public-ID aliases; keep its identity for subsequent navigation.
   if (result.selection) state.selected = { ...state.selected, ...result.selection };
   const source = $("detail-body").querySelector(".source-presentation");
@@ -1178,6 +1211,11 @@ async function refresh() {
     $("connection-status").textContent = "daemon 已连接";
     // Recheck the exact frozen review without replacing the DOM while the user edits.
     if (state.route === "review" && await refreshProposalDraft(controller)) return;
+    const detailBody = $("detail-body");
+    if (state.selected?.kind === "global_support_validation" && supportForms.some((form) => detailBody.querySelector(form + "[open]"))) {
+      await detail(state.selected, state.frontier, controller, detailBody.scrollTop, true);
+      return;
+    }
     if (state.route === "system" || state.route === "review") {
       await readObservations(controller, health);
       return;
