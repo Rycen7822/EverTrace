@@ -780,7 +780,12 @@ impl NativeRetrieval<'_> {
             frontier.retain(|id| self.context.query_facets.target_anchors.contains(id));
         }
         self.result.layer = RetrievalLayer::D;
-        for _ in 0..self.result.budget.hops_remaining {
+        let hops = if ordinary_dispute {
+            self.result.budget.hops_remaining.min(1)
+        } else {
+            self.result.budget.hops_remaining
+        };
+        for _ in 0..hops {
             if kinds.is_empty() || frontier.is_empty() {
                 break;
             }

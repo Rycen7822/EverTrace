@@ -41,7 +41,7 @@ struct SearchCandidateReviewInput<'a> {
     methods: &'a BTreeSet<String>,
     blocked_candidates: &'a BTreeSet<String>,
     unavailable_current: &'a BTreeSet<String>,
-    policy_states: &'a BTreeMap<String, NormativeResolutionState>,
+    normative_states: &'a BTreeMap<String, NormativeResolutionState>,
 }
 
 impl McpActionService {
@@ -381,7 +381,11 @@ impl McpActionService {
                 hops_remaining: if explicit_relation || supersession {
                     2
                 } else {
-                    u8::from(!explicit_view && !entity_list && !episode_history)
+                    if !explicit_view && !entity_list && !episode_history {
+                        2
+                    } else {
+                        0
+                    }
                 },
                 follow_ups_remaining: u8::from(explicit_exact || source_bridge),
             },
@@ -639,7 +643,7 @@ impl McpActionService {
         let mut blocked_candidates = BTreeSet::new();
         let mut methods = BTreeSet::new();
         let mut unavailable_current = BTreeSet::new();
-        let mut policy_states = BTreeMap::new();
+        let mut normative_states = BTreeMap::new();
         if let Some(candidate_context) = &candidate_context {
             let selected = candidate_context
                 .rows
@@ -720,7 +724,7 @@ impl McpActionService {
                 ..read_access
             };
             // Keep the bounded exact-read futures out of the retrieval/assembly stack frame.
-            policy_states = Box::pin(self.authorize_search_candidates(
+            normative_states = Box::pin(self.authorize_search_candidates(
                 &fresh_access,
                 &selected_candidates,
                 &mut blocked_candidates,
@@ -729,6 +733,27 @@ impl McpActionService {
                 now,
             ))
             .await;
+            if !explicit_view
+                && !entity_list
+                && !episode_history
+                && Box::pin(crate::search::apply_explicit_rule_updates(
+                    &self.search_index,
+                    &fresh_access,
+                    &context,
+                    now,
+                    self.session_report.as_deref(),
+                    &mut normative_states,
+                    &mut found.budget,
+                ))
+                .await
+            {
+                found
+                    .degraded_reasons
+                    .insert("normative_supersession_unresolved".into());
+                if found.completeness == RetrievalCompleteness::Complete {
+                    found.completeness = RetrievalCompleteness::Partial;
+                }
+            }
             if let Some(operation) = physical {
                 let rechecked = if fresh_access.frontier == read_access.frontier {
                     Box::pin(self.physical_binding_operands(
@@ -807,7 +832,7 @@ impl McpActionService {
                 methods: &methods,
                 blocked_candidates: &blocked_candidates,
                 unavailable_current: &unavailable_current,
-                policy_states: &policy_states,
+                normative_states: &normative_states,
             })
             .await?;
         // The original normal path reports an unreadable method proposal as
@@ -1277,7 +1302,7 @@ impl McpActionService {
         historical_atoms: bool,
         now: i64,
     ) -> BTreeMap<String, NormativeResolutionState> {
-        let mut policy = BTreeMap::new();
+        let mut states = BTreeMap::new();
         for candidate in candidates {
             let revision = &candidate.candidate_id;
             if blocked.contains(revision) {
@@ -1298,18 +1323,20 @@ impl McpActionService {
                         .checked_current(&candidate.source_ref, revision, kind)
                         .await
                     {
-                        // A workspace's repository report grants read access, not current policy authority.
-                        if checked
-                            .selected
-                            .as_ref()
-                            .is_some_and(|row| row.authority.as_deref() == Some("project_policy"))
-                            && let Some(report) = &self.session_report
-                            && let Some(report) = report.read().await.as_ref()
-                            && let Some(state) = crate::search::project_policy_precondition(
-                                &checked, report, context, now,
-                            )
-                        {
-                            policy.insert(revision.clone(), state);
+                        if kind == "atom_revision" {
+                            // A workspace's repository report alone does not confer policy authority.
+                            let live = match &self.session_report {
+                                Some(report) => Some(report.read().await),
+                                None => None,
+                            };
+                            if let Some(state) = crate::search::current_rule_precondition(
+                                &checked,
+                                live.as_deref().and_then(Option::as_ref),
+                                context,
+                                now,
+                            ) {
+                                states.insert(revision.clone(), state);
+                            }
                         }
                         true
                     } else {
@@ -1320,7 +1347,7 @@ impl McpActionService {
                 blocked.insert(revision.clone());
             }
         }
-        policy
+        states
     }
 
     async fn classify_search_candidates(
@@ -1339,7 +1366,7 @@ impl McpActionService {
             methods,
             blocked_candidates,
             unavailable_current,
-            policy_states,
+            normative_states,
         } = input;
         let facets = &context.query_facets;
         let atom_time =
@@ -1374,7 +1401,10 @@ impl McpActionService {
             }
             match classify_search_candidate_rows(rows, label, candidate, now) {
                 Some(mut item) => {
-                    if let Some(state) = policy_states.get(&candidate.candidate_id) {
+                    if let Some(state) = normative_states.get(&candidate.candidate_id) {
+                        if *state != NormativeResolutionState::Active {
+                            item.partition = McpItemPartition::Evidence;
+                        }
                         item.applicability = Some(
                             match state {
                                 NormativeResolutionState::Active => "true",
@@ -1536,6 +1566,7 @@ impl McpActionService {
                 "search_target_unresolved",
                 "search_relation_unresolved",
                 "descriptive_conflict_unresolved",
+                "normative_supersession_unresolved",
                 "search_exact_request_partial",
                 "search_entity_list_partial",
                 "search_bounded_operator_partial",
@@ -1808,7 +1839,7 @@ impl McpActionService {
                 methods: &methods,
                 blocked_candidates: &blocked_candidates,
                 unavailable_current: &unavailable_current,
-                policy_states: &BTreeMap::new(),
+                normative_states: &BTreeMap::new(),
             })
             .await?;
         Ok(Self::search_result_from_review(

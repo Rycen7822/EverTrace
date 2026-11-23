@@ -6,21 +6,25 @@ use std::{
 
 use evertrace_codex::HostProbeReport;
 use evertrace_domain::{
-    query::SearchContext,
+    error::ErrorCode,
+    query::{RetrievalBudget, SearchContext},
     revision::RevisionId,
     semantic::{
         Atom, AtomAuthority, DescriptiveResolutionState, EpistemicStatus, NormativeResolutionState,
         ProposalAcceptanceAuthority, SemanticResolution,
     },
 };
-use evertrace_store::{JournalPayload, ObjectRow, ProjectionSnapshot, SemanticCurrentView};
+use evertrace_store::{
+    JournalPayload, ObjectRow, ProjectionSnapshot, SearchHardFilter, SearchIndex,
+    SemanticCurrentView, projections::StoredFieldsContext, search::RelationDirection,
+};
 
 use crate::semantic::{
     CurrentPolicyBinding, DescriptiveFactResolver, NormativeInstructionResolver, ResolverContext,
     descriptive_applicable, normative_precondition, scope_applies,
 };
 
-use super::SearchError;
+use super::{ATOM_SUPERSEDES, SearchError, read_context::SearchReadAccess};
 
 pub(crate) struct SemanticSearchResolution {
     pub frontier: u64,
@@ -301,18 +305,22 @@ fn current_policy_binding<'a>(
     })
 }
 
-/// The exact read already authorized this closure. Individual preconditions do not prove
-/// dominance over unreturned rules, so ordinary MCP must not use them to grant guidance.
-pub(crate) fn project_policy_precondition(
-    selected: &evertrace_store::projections::StoredFieldsContext,
-    report: &HostProbeReport,
+/// A read-authorized current Atom, evaluated without inferring a winner from the returned set.
+pub(crate) fn current_rule_precondition(
+    selected: &StoredFieldsContext,
+    report: Option<&HostProbeReport>,
     query: &SearchContext,
     now_us: i64,
 ) -> Option<NormativeResolutionState> {
     let JournalPayload::AtomRecorded(atom) = decode(selected.selected.as_ref()?).ok()? else {
         return None;
     };
-    if atom.authority != AtomAuthority::ProjectPolicy {
+    if !atom.kind.is_normative()
+        || !matches!(
+            atom.authority,
+            AtomAuthority::UserExplicit | AtomAuthority::ProjectPolicy
+        )
+    {
         return None;
     }
     let mut context = ResolverContext {
@@ -322,7 +330,10 @@ pub(crate) fn project_policy_precondition(
         now_us,
         ..ResolverContext::default()
     };
-    if let Some(evidence) = report.current_project_policy_evidence() {
+    if atom.authority == AtomAuthority::ProjectPolicy
+        && let Some(report) = report
+        && let Some(evidence) = report.current_project_policy_evidence()
+    {
         context
             .current_policy_bindings
             .extend(current_policy_binding(
@@ -340,6 +351,182 @@ pub(crate) fn project_policy_precondition(
             ));
     }
     Some(normative_precondition(&atom, &context))
+}
+
+/// Positive incoming supersession is conclusive even before proving same-key precedence:
+/// the resolver applies explicit updates before removing superseded rules from its precedence groups.
+pub(crate) async fn apply_explicit_rule_updates(
+    index: &SearchIndex,
+    access: &SearchReadAccess<'_>,
+    query: &SearchContext,
+    now: i64,
+    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+    states: &mut BTreeMap<String, NormativeResolutionState>,
+    budget: &mut RetrievalBudget,
+) -> bool {
+    let roots = states
+        .iter()
+        .filter_map(|(id, state)| {
+            (*state == NormativeResolutionState::Active).then_some(id.clone())
+        })
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return false;
+    }
+    let evaluated = async {
+        budget.hops_remaining = budget.hops_remaining.checked_sub(1)?;
+        let snapshot = index
+            .snapshot_after_validated_frontier(access.frontier)
+            .await
+            .ok()?;
+        if snapshot.frontier() != access.frontier
+            || snapshot.authoritative_frontier() != access.frontier
+        {
+            return None;
+        }
+        let edges = snapshot
+            .adjacent_relations(
+                &roots,
+                &[ATOM_SUPERSEDES.into()],
+                RelationDirection::Incoming,
+                65,
+            )
+            .await
+            .ok()??
+            .edges;
+        if edges.len() == 65 {
+            return None;
+        }
+        let mut targets = BTreeMap::<String, BTreeSet<String>>::new();
+        for edge in edges {
+            targets
+                .entry(edge.source_id?)
+                .or_default()
+                .insert(edge.target_id?);
+        }
+        if targets.is_empty() {
+            return Some((BTreeSet::new(), BTreeSet::new()));
+        }
+        let filter = SearchHardFilter {
+            object_only: true,
+            current_only: true,
+            object_kind: Some("atom_revision".into()),
+            lifecycle: Some("active".into()),
+            ..Default::default()
+        };
+        let ids = targets.keys().cloned().collect::<Vec<_>>();
+        let mut rows = snapshot
+            .structured(&ids, &filter, ids.len() + 1)
+            .await
+            .ok()?;
+        if rows.len() > ids.len() {
+            return None;
+        }
+        let task = query.task_id.map(|id| id.to_string());
+        let repository = query.repository_id.map(|id| id.to_string());
+        let worktree = query.worktree_id.map(|id| id.to_string());
+        rows.retain(|row| {
+            matches!(
+                row.authority.as_deref(),
+                Some("user_explicit" | "project_policy")
+            ) && row.epistemic.as_deref() == Some("not_applicable")
+                && (row.task_id.is_none() || row.task_id == task)
+                && (row.repository_id.is_none() || row.repository_id == repository)
+                && (row.worktree_id.is_none() || row.worktree_id == worktree)
+        });
+        let ids = rows
+            .iter()
+            .filter_map(|row| row.candidate_id.clone())
+            .collect::<Vec<_>>();
+        let core_edges = snapshot
+            .adjacent_relations(
+                &ids,
+                &["core_membership_to_atom_revision".into()],
+                RelationDirection::Incoming,
+                65,
+            )
+            .await
+            .ok()??
+            .edges;
+        if core_edges.len() == 65 {
+            return None;
+        }
+        let core: BTreeSet<_> = core_edges
+            .into_iter()
+            .filter_map(|edge| edge.target_id)
+            .collect();
+        drop(snapshot); // The exact source authorization needs its own reader lease.
+        let mut shadowed = BTreeSet::new();
+        let mut unresolved = BTreeSet::new();
+        for row in rows {
+            let id = row.candidate_id.as_deref()?;
+            let key = row.source_ref.as_deref()?;
+            let roots = targets.get(id)?;
+            if roots.is_subset(&shadowed) {
+                continue;
+            }
+            let state = if let Some(state) = states.get(id) {
+                Some(*state) // A returned candidate has already passed the exact read in this request.
+            } else if budget.consume_candidate_text(row.text.len()).is_err() {
+                unresolved.extend(roots.iter().cloned());
+                continue;
+            } else {
+                match access.checked_current(key, id, "atom_revision").await {
+                    Ok(checked) => {
+                        let live = match report {
+                            Some(report) => Some(report.read().await),
+                            None => None,
+                        };
+                        current_rule_precondition(
+                            &checked,
+                            live.as_deref().and_then(Option::as_ref),
+                            query,
+                            now,
+                        )
+                    }
+                    Err(ErrorCode::Untrusted) => continue,
+                    Err(_) => {
+                        unresolved.extend(roots.iter().cloned());
+                        continue;
+                    }
+                }
+            };
+            match state {
+                Some(NormativeResolutionState::Active) if !core.contains(id) => {
+                    shadowed.extend(roots.iter().cloned());
+                }
+                Some(
+                    NormativeResolutionState::Inapplicable | NormativeResolutionState::Shadowed,
+                )
+                | None => {}
+                _ => unresolved.extend(roots.iter().cloned()),
+            }
+        }
+        Some((shadowed, unresolved))
+    };
+    let verified = async {
+        let proof = evaluated.await?;
+        (access.writer.read_handle().state().await.ok()?.0 == access.frontier).then_some(proof)
+    };
+    let (shadowed, unresolved) = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(access.deadline),
+        Box::pin(verified),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| (BTreeSet::new(), roots.into_iter().collect()));
+    for root in shadowed {
+        states.insert(root, NormativeResolutionState::Shadowed);
+    }
+    let mut incomplete = false;
+    for root in unresolved {
+        if let Some(state @ NormativeResolutionState::Active) = states.get_mut(&root) {
+            *state = NormativeResolutionState::SupportUnavailable;
+            incomplete = true;
+        }
+    }
+    incomplete
 }
 
 pub(super) fn supported_current_atom(

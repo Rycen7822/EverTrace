@@ -2091,12 +2091,24 @@ pub(crate) fn read_relation_neighbours(
         RelationDirection::WithinSources => {
             format!("(source_id IN ({endpoints}) AND target_id IN ({endpoints}))")
         }
+        RelationDirection::Incoming => format!("target_id IN ({endpoints})"),
         RelationDirection::AtomPredecessors => format!("source_id IN ({endpoints})"),
     };
     let kinds_sql = vec!["?"; kinds.len()].join(",");
+    // The existing length-prefixed row key is followed by a decimal source length.
+    // A single-kind incoming proof need not scan unrelated edge families.
+    let incoming_prefix = match (direction, kinds) {
+        (RelationDirection::Incoming, [kind]) => Some(format!("edge:{}:{kind}", kind.len())),
+        _ => None,
+    };
+    let kind_range = if incoming_prefix.is_some() {
+        " AND row_id >= ? AND row_id < ?"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation \
-         FROM relation_rows WHERE {matching_end} AND relation_kind IN ({kinds_sql}) ORDER BY row_id LIMIT ?"
+         FROM relation_rows WHERE {matching_end} AND relation_kind IN ({kinds_sql}){kind_range} ORDER BY row_id LIMIT ?"
     );
     let mut values = sources
         .iter()
@@ -2104,6 +2116,10 @@ pub(crate) fn read_relation_neighbours(
         .cloned()
         .map(rusqlite::types::Value::Text)
         .collect::<Vec<_>>();
+    if let Some(start) = incoming_prefix {
+        let end = format!("{start}:");
+        values.extend([start, end].map(rusqlite::types::Value::Text));
+    }
     values.push(rusqlite::types::Value::Integer(
         i64::try_from(limit).map_err(|_| StoreError::InvalidInput)?,
     ));

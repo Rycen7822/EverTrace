@@ -51,6 +51,7 @@ pub struct SearchSnapshot {
 pub enum RelationDirection {
     Adjacent,
     WithinSources,
+    Incoming,
     AtomPredecessors,
 }
 
@@ -326,6 +327,7 @@ impl SearchSnapshot {
             || !(1..=65).contains(&limit)
             || (matches!(direction, RelationDirection::AtomPredecessors)
                 && kinds != ["atom_supersedes"])
+            || (matches!(direction, RelationDirection::Incoming) && kinds.len() != 1)
             || kinds
                 .iter()
                 .any(|kind| !crate::relations::is_persisted_relation_kind(kind))
