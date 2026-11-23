@@ -367,6 +367,7 @@ impl McpActionService {
                         Some(
                             crate::search::WorkRelation::TaskWorkstream(_)
                                 | crate::search::WorkRelation::TransitionSnapshots(..)
+                                | crate::search::WorkRelation::OperationEffects(_)
                         )
                     )
                 {

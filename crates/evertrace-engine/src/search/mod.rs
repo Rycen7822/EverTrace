@@ -171,6 +171,7 @@ pub(crate) fn explicit_global_support(
 pub(crate) const TASK_WORKSTREAM_RELATION: &str = "task_contains_workstream";
 pub(crate) const WORKSTREAM_EPISODE_RELATION: &str = "episode_to_workstream";
 pub(crate) const EPISODE_ATTEMPT_RELATION: &str = "episode_to_attempt";
+pub(crate) const OPERATION_EFFECT_RELATION: &str = "operation_to_scope_effect";
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkRelation {
@@ -179,6 +180,7 @@ pub(crate) enum WorkRelation {
     EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
     WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
     TransitionSnapshots(evertrace_domain::ids::WorktreeTransitionId, Option<u32>),
+    OperationEffects(evertrace_domain::ids::OperationId),
 }
 
 impl WorkRelation {
@@ -196,6 +198,10 @@ impl WorkRelation {
             .or_else(|| {
                 explicit_relation_target(input, targets, "trace workstream attempt")
                     .map(Self::WorkstreamAttempt)
+            })
+            .or_else(|| {
+                explicit_relation_target(input, targets, "trace operation effects")
+                    .map(Self::OperationEffects)
             })
             .or_else(|| {
                 let target = explicit_relation_operand(
@@ -223,6 +229,7 @@ impl WorkRelation {
             Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
             Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
             Self::TransitionSnapshots(..) => &read_context::LINEAGE_RELATIONS,
+            Self::OperationEffects(_) => &[OPERATION_EFFECT_RELATION],
         }
     }
 

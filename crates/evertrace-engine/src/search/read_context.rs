@@ -572,11 +572,7 @@ pub(crate) fn current_assignment_witness(
     binding: &evertrace_domain::work::WorkBindingRevision,
     deadline: Instant,
 ) -> Option<BTreeSet<String>> {
-    use evertrace_domain::{
-        evidence::{CorrelationStrength, NormalizationState, PairingState},
-        query::METADATA_READ_LIMIT,
-        work::AssignmentStatus,
-    };
+    use evertrace_domain::{query::METADATA_READ_LIMIT, work::AssignmentStatus};
     let owner = &binding.primary_binding;
     if binding.assignment_status != AssignmentStatus::Resolved
         || owner.episode_id != attempt.episode_id
@@ -586,25 +582,7 @@ pub(crate) fn current_assignment_witness(
     {
         return None;
     }
-    let (_, JournalPayload::OperationDerived(operation)) =
-        current_search_fact(index, &binding.operation_id.to_string(), "operation")?
-    else {
-        return None;
-    };
-    let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) = current_search_fact(
-        index,
-        &operation.host_occurrence_id.to_string(),
-        "host_occurrence",
-    )?
-    else {
-        return None;
-    };
-    if operation.pairing_state != PairingState::Paired
-        || occurrence.correlation_strength != CorrelationStrength::Exact
-        || occurrence.normalization_state == NormalizationState::NormalizationConflicted
-    {
-        return None;
-    }
+    let (_, operation) = current_paired_execution(binding.operation_id, index)?;
     let mut sources = BTreeSet::new();
     for source in binding
         .evidence_refs
@@ -776,6 +754,21 @@ impl OperationRead<'_> {
         .then_some(key)
     }
 
+    fn matches_physical_scope(
+        &self,
+        selection: evertrace_domain::query::MemoryScopeSelection,
+    ) -> bool {
+        use evertrace_domain::query::MemoryScopeSelection as Scope;
+        let Some((Some(repo), tree)) = self.shard() else {
+            return false;
+        };
+        match selection {
+            Scope::Repository { repository_id } => repository_id == repo,
+            Scope::Worktree { worktree_id } => Some(worktree_id) == tree,
+            _ => false,
+        }
+    }
+
     fn rows(&self) -> impl Iterator<Item = &ObjectRow> {
         std::iter::once(self.operation).chain(self.effects.iter().map(|(row, _)| *row))
     }
@@ -888,7 +881,7 @@ pub(crate) fn repository_operation_read<'a>(
         || !facets
             .relation_requirements
             .iter()
-            .any(|kind| kind == "operation_to_scope_effect")
+            .any(|kind| kind == super::OPERATION_EFFECT_RELATION)
     {
         return None;
     }
@@ -904,14 +897,34 @@ pub(crate) fn repository_operation_read<'a>(
     if exact && read.operation.current_revision_id.as_ref() != Some(anchor) {
         return None;
     }
-    let (Some(repo), tree) = read.shard()? else {
+    read.matches_physical_scope(selection).then_some(read)
+}
+
+fn current_paired_execution<'a>(
+    operation_id: evertrace_domain::ids::OperationId,
+    index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
+) -> Option<(&'a ObjectRow, Box<evertrace_domain::evidence::Operation>)> {
+    use evertrace_domain::evidence::{CorrelationStrength, NormalizationState, PairingState};
+    let (row, JournalPayload::OperationDerived(operation)) =
+        current_search_fact(index, &operation_id.to_string(), "operation")?
+    else {
         return None;
     };
-    match selection {
-        Scope::Repository { repository_id } if repository_id == repo => Some(read),
-        Scope::Worktree { worktree_id } if Some(worktree_id) == tree => Some(read),
-        _ => None,
-    }
+    let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) = current_search_fact(
+        index,
+        &operation.host_occurrence_id.to_string(),
+        "host_occurrence",
+    )?
+    else {
+        return None;
+    };
+    (operation.operation_id == operation_id
+        && operation.pairing_state == PairingState::Paired
+        && occurrence.host_occurrence_id == operation.host_occurrence_id
+        && occurrence.correlation_strength == CorrelationStrength::Exact
+        && occurrence.normalization_state != NormalizationState::NormalizationConflicted
+        && occurrence.possible_duplicate_group_id.is_none())
+    .then_some((row, operation))
 }
 
 fn operation_read<'a>(
@@ -919,24 +932,7 @@ fn operation_read<'a>(
     selected: Option<&[evertrace_domain::ids::ScopeEffectId]>,
     index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
 ) -> Option<OperationRead<'a>> {
-    use evertrace_domain::evidence::PairingState;
-    let key = operation_id.to_string();
-    let operation_row = *index
-        .get(key.as_str())?
-        .iter()
-        .filter(|row| row.object_kind.as_deref() == Some("operation"))
-        .max_by_key(|row| row.source_event_seq)?;
-    let JournalPayload::OperationDerived(operation) =
-        serde_json::from_str(operation_row.payload_json.as_deref()?).ok()?
-    else {
-        return None;
-    };
-    if operation.operation_id != operation_id
-        || operation.pairing_state != PairingState::Paired
-        || operation.validate().is_err()
-    {
-        return None;
-    }
+    let (operation_row, operation) = current_paired_execution(operation_id, index)?;
     let selected = selected.unwrap_or(&operation.scope_effect_ids);
     if selected.is_empty()
         || selected.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT)
@@ -1376,6 +1372,56 @@ impl SearchReadAccess<'_> {
             omitted,
             archive_gap,
         })
+    }
+
+    /// Read the current reciprocal physical prefix without selecting a WorkBinding.
+    pub(crate) async fn current_operation_effects(
+        &self,
+        operation: evertrace_domain::ids::OperationId,
+        selection: evertrace_domain::query::MemoryScopeSelection,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        let context = self
+            .checked_current_reference(&operation.to_string(), None, "operation")
+            .await
+            .ok()?;
+        let index = physical_read_index(&context.rows);
+        let proof = operation_read(operation, None, &index)?;
+        if !proof.matches_physical_scope(selection)
+            || context.selected.as_ref()? != proof.operation
+            || !check_relation_archive(
+                &proof.physical_sources,
+                self.writer,
+                cas_dir,
+                &index,
+                archive,
+                self.deadline,
+            )
+            .await
+        {
+            return None;
+        }
+        let root = proof.operation.current_revision_id.as_ref()?;
+        let rows = proof.repository_operands()?;
+        let edges = rows[1..]
+            .iter()
+            .map(|row| {
+                Some((
+                    root.clone(),
+                    row.candidate_id.clone()?,
+                    super::OPERATION_EFFECT_RELATION.to_owned(),
+                ))
+            })
+            .collect::<Option<_>>()?;
+        Some((
+            proof.rows().cloned().collect(),
+            RelationRead {
+                rows,
+                edges,
+                missing: BTreeSet::new(),
+            },
+        ))
     }
 
     pub(crate) async fn selected_lineage(

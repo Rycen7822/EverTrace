@@ -224,7 +224,10 @@ impl McpActionService {
         let physical = crate::search::explicit_operation_binding(query, &scope.target_anchors);
         use crate::search::WorkRelation;
         let work_relation = scope.work_relation;
-        let transition = matches!(work_relation, Some(WorkRelation::TransitionSnapshots(..)));
+        let physical_scope_relation = matches!(
+            work_relation,
+            Some(WorkRelation::TransitionSnapshots(..) | WorkRelation::OperationEffects(_))
+        );
         let transition_exact = matches!(
             work_relation,
             Some(WorkRelation::TransitionSnapshots(_, Some(_)))
@@ -263,7 +266,9 @@ impl McpActionService {
         }
         let explicit_relation =
             atom_relation || physical.is_some() || support.is_some() || work_relation.is_some();
-        if declared_filters.is_some() && (physical.is_some() || support.is_some() || transition) {
+        if declared_filters.is_some()
+            && (physical.is_some() || support.is_some() || physical_scope_relation)
+        {
             return ready(empty_result(
                 request_id,
                 McpServiceStatus::InvalidInput,
@@ -430,7 +435,7 @@ impl McpActionService {
         };
         self.protect_search_context(&mut context)?;
         if ((atom_time || event_time) && context.raw_query != context.protected_query)
-            || (transition && !context.protected_facets.is_empty())
+            || (physical_scope_relation && !context.protected_facets.is_empty())
             || (declared_filters.is_some()
                 && !crate::search::explicit_search_filters(&context.protected_query)
                     .is_ok_and(|(_, protected)| protected == declared_filters))
@@ -1341,6 +1346,34 @@ impl McpActionService {
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::WorkRelation;
         match relation {
+            WorkRelation::OperationEffects(operation) => {
+                use evertrace_codex::binding::PublicWorkspace;
+                use evertrace_domain::query::MemoryScopeSelection as Scope;
+                if slots < 2 || access.selected_task.is_some() || scope.anchor.task_id.is_some() {
+                    return None;
+                }
+                let selection = match scope.binding.workspace {
+                    PublicWorkspace::Repository(repository_id)
+                        if scope.anchor.repository_id == Some(repository_id)
+                            && scope.anchor.worktree_id.is_none() =>
+                    {
+                        Scope::Repository { repository_id }
+                    }
+                    PublicWorkspace::Worktree(worktree_id)
+                        if scope.anchor.worktree_id == Some(worktree_id) =>
+                    {
+                        Scope::Worktree { worktree_id }
+                    }
+                    _ => return None,
+                };
+                Box::pin(access.current_operation_effects(
+                    operation,
+                    selection,
+                    &self.runtime_snapshot.cas_dir,
+                    archive,
+                ))
+                .await
+            }
             WorkRelation::TransitionSnapshots(transition, version) => {
                 let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
                     scope.binding.workspace
