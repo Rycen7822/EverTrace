@@ -344,11 +344,10 @@ impl McpActionService {
             let Ok(count_unit) = crate::search::explicit_count_unit(text, &refs) else {
                 return Ok(invalid("invalid_count_query"));
             };
-            (
-                crate::search::WorkRelation::parse(text, &refs),
-                temporal,
-                count_unit,
-            )
+            let Ok(work_relation) = crate::search::WorkRelation::parse(text, &refs) else {
+                return Ok(invalid("invalid_relation_query"));
+            };
+            (work_relation, temporal, count_unit)
         } else {
             (None, None, None)
         };
@@ -394,7 +393,7 @@ impl McpActionService {
                         Some(
                             crate::search::WorkRelation::TaskWorkstream(_)
                                 | crate::search::WorkRelation::TransitionSnapshots(..)
-                                | crate::search::WorkRelation::OperationEffects(_)
+                                | crate::search::WorkRelation::OperationEffects(..)
                                 | crate::search::WorkRelation::OperationBinding(_)
                         )
                     )

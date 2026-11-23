@@ -174,13 +174,26 @@ pub(crate) enum WorkRelation {
     EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
     WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
     TransitionSnapshots(evertrace_domain::ids::WorktreeTransitionId, Option<u32>),
-    OperationEffects(evertrace_domain::ids::OperationId),
+    OperationEffects(evertrace_domain::ids::OperationId, Option<u32>),
     OperationBinding(evertrace_domain::ids::OperationId),
 }
 
 impl WorkRelation {
-    pub(crate) fn parse(input: &str, targets: &[String]) -> Option<Self> {
-        explicit_relation_target(input, targets, "trace task workstreams")
+    pub(crate) fn parse(input: &str, targets: &[String]) -> Result<Option<Self>, ()> {
+        if input
+            .trim()
+            .trim_end_matches('?')
+            .trim_end()
+            .eq_ignore_ascii_case("trace operation effects")
+        {
+            let [operand] = targets else { return Err(()) };
+            return evertrace_domain::query::parse_operation_revision(operand)
+                .map(|(id, revision)| Self::OperationEffects(id, Some(revision)))
+                .or_else(|| operand.parse().ok().map(|id| Self::OperationEffects(id, None)))
+                .map(Some)
+                .ok_or(());
+        }
+        let relation = explicit_relation_target(input, targets, "trace task workstreams")
             .map(Self::TaskWorkstream)
             .or_else(|| {
                 explicit_relation_target(input, targets, "trace workstream episode")
@@ -193,10 +206,6 @@ impl WorkRelation {
             .or_else(|| {
                 explicit_relation_target(input, targets, "trace workstream attempt")
                     .map(Self::WorkstreamAttempt)
-            })
-            .or_else(|| {
-                explicit_relation_target(input, targets, "trace operation effects")
-                    .map(Self::OperationEffects)
             })
             .or_else(|| {
                 explicit_relation_target(input, targets, "trace operation binding")
@@ -218,7 +227,8 @@ impl WorkRelation {
                         .ok()
                         .map(|id| Self::TransitionSnapshots(id, None))
                 }
-            })
+            });
+        Ok(relation)
     }
 
     pub(crate) fn kinds(self) -> &'static [&'static str] {
@@ -228,7 +238,7 @@ impl WorkRelation {
             Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
             Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
             Self::TransitionSnapshots(..) => &read_context::LINEAGE_RELATIONS,
-            Self::OperationEffects(_) => &[OPERATION_EFFECT_RELATION],
+            Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
         }
     }

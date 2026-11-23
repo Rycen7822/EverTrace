@@ -227,13 +227,13 @@ impl McpActionService {
             work_relation,
             Some(
                 WorkRelation::TransitionSnapshots(..)
-                    | WorkRelation::OperationEffects(_)
+                    | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
             )
         );
-        let transition_exact = matches!(
+        let exact_work_relation = matches!(
             work_relation,
-            Some(WorkRelation::TransitionSnapshots(_, Some(_)))
+            Some(WorkRelation::TransitionSnapshots(_, Some(_)) | WorkRelation::OperationEffects(_, Some(_)))
         );
         let scope_boundary = if let Some(WorkRelation::TaskWorkstream(task_id)) = work_relation {
             let requested = ScopeBoundary::Task { task_id };
@@ -319,7 +319,7 @@ impl McpActionService {
         }
         let mut context = SearchContext {
             query_anchor: scope.anchor.search_anchor(),
-            intent: if episode_history || atom_revision_history || transition_exact {
+            intent: if episode_history || atom_revision_history || exact_work_relation {
                 SearchIntent::HistoryLookup
             } else {
                 SearchIntent::StageAssistance
@@ -363,7 +363,7 @@ impl McpActionService {
                 polarity: Polarity::Positive,
                 explicit_exclusions: Vec::new(),
                 temporal_mode: temporal.map_or(
-                    if atom_history || transition_exact {
+                    if atom_history || exact_work_relation {
                         TemporalMode::Any
                     } else {
                         TemporalMode::Current
@@ -387,7 +387,7 @@ impl McpActionService {
                     explicit_relation.then_some(evertrace_domain::query::AnswerShape::SourceSnippet)
                 },
                 lifecycle_boundary: filters.lifecycle.unwrap_or(
-                    if atom_revision_history || transition_exact {
+                    if atom_revision_history || exact_work_relation {
                         LifecycleBoundary::Any
                     } else if episode_history {
                         LifecycleBoundary::Terminal
@@ -1276,9 +1276,11 @@ impl McpActionService {
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::WorkRelation;
         match relation {
-            WorkRelation::OperationEffects(operation)
-            | WorkRelation::OperationBinding(operation) => {
-                let wants_binding = matches!(relation, WorkRelation::OperationBinding(_));
+            WorkRelation::OperationEffects(operation, _) | WorkRelation::OperationBinding(operation) => {
+                let (wants_binding, revision) = match relation {
+                    WorkRelation::OperationEffects(_, revision) => (false, revision),
+                    _ => (true, None),
+                };
                 if wants_binding
                     && slots >= 3
                     && let Some(path) =
@@ -1308,6 +1310,7 @@ impl McpActionService {
                 };
                 let (rows, mut path) = Box::pin(access.current_operation_effects(
                     operation,
+                    revision,
                     selection,
                     &self.runtime_snapshot.cas_dir,
                     archive,

@@ -1400,16 +1400,19 @@ impl SearchReadAccess<'_> {
         })
     }
 
-    /// Read the current reciprocal physical prefix without selecting a WorkBinding.
+    /// An exact pin must still match the current physical prefix. Never substitute a successor.
     pub(crate) async fn current_operation_effects(
         &self,
         operation: evertrace_domain::ids::OperationId,
+        revision: Option<u32>,
         selection: evertrace_domain::query::MemoryScopeSelection,
         cas_dir: &std::path::Path,
         archive: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        let key = operation.to_string();
+        let revision = revision.map(|version| format!("{key}@{version}"));
         let context = self
-            .checked_current_reference(&operation.to_string(), None, "operation")
+            .checked_current_reference(&key, revision.as_deref(), "operation")
             .await
             .ok()?;
         let index = physical_read_index(&context.rows);
