@@ -1439,7 +1439,8 @@ impl SearchReadAccess<'_> {
         id: evertrace_domain::ids::WorktreeTransitionId,
         version: Option<u32>,
         repository: evertrace_domain::ids::RepositoryId,
-    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        verification: bool,
+    ) -> Option<(LineageQuery, Vec<ObjectRow>, RelationRead)> {
         let key = id.to_string();
         let head = self
             .checked_current_reference(&key, None, "worktree_transition")
@@ -1460,11 +1461,12 @@ impl SearchReadAccess<'_> {
             repository,
             revision,
             current,
-            requested: [true; 2],
-            verification: false,
+            requested: [!verification, true],
+            verification,
             current_only: version.is_none(),
         };
-        self.lineage_operands(&query, context).await
+        let (rows, path) = self.lineage_operands(&query, context).await?;
+        Some((query, rows, path))
     }
 
     /// Read only the nominated Transition and its immutable snapshot coordinates, not Worktree current pointers.
@@ -1588,139 +1590,107 @@ impl SearchReadAccess<'_> {
         &self,
         query: &LineageQuery,
         lineage: &mut RelationRead,
-        index: &BTreeMap<&str, Vec<&ObjectRow>>,
+        slots: usize,
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
-    ) {
-        use evertrace_domain::{query::SNAPSHOT_VERIFICATION_RESULT, semantic::ResultScope};
-        const ROW_PREFIX: &str = "object:work:result_evidence:";
-        const CANDIDATE_LIMIT: usize = 32;
-        let snapshots: BTreeMap<_, _> = lineage
+    ) -> Vec<ObjectRow> {
+        use evertrace_domain::query::SNAPSHOT_VERIFICATION_RESULT as KIND;
+        let snapshots: BTreeMap<evertrace_domain::ids::WorktreeSnapshotId, _> = lineage
             .rows
             .iter()
             .filter(|row| row.object_kind.as_deref() == Some("worktree_snapshot"))
-            .filter_map(|row| Some((row.source_ref.clone()?, row.worktree_id.clone()?)))
+            .filter_map(|row| {
+                Some((
+                    row.source_ref.as_deref()?.parse().ok()?,
+                    row.worktree_id.clone()?,
+                ))
+            })
             .collect();
         if snapshots.is_empty() {
-            return;
+            return Vec::new();
+        }
+        let remaining = slots.saturating_sub(lineage.rows.len());
+        let readers = self.writer.read_handle();
+        let results = readers.snapshot_result_revisions(
+            snapshots.keys().copied().collect(),
+            self.frontier,
+            query.current_only,
+            remaining + 1,
+        );
+        let deadline = tokio::time::Instant::from_std(self.deadline);
+        let Ok(Ok(Some(results))) = tokio::time::timeout_at(deadline, results).await else {
+            lineage.missing.insert(KIND);
+            return Vec::new();
+        };
+        if results.len() > remaining {
+            // The extra nominee is not authorized and must never surface as an omitted reference.
+            lineage.missing.insert(KIND);
         }
         let mut verified = BTreeSet::new();
-        let mut checks_remaining = CANDIDATE_LIMIT.saturating_sub(lineage.rows.len());
-        let mut metadata_bytes = evertrace_store::projections::READ_DEPENDENCY_BYTES;
-        for (count, (_, rows)) in index
-            .range(ROW_PREFIX..)
-            .take_while(|(key, _)| key.starts_with(ROW_PREFIX))
-            .enumerate()
-        {
-            if count == evertrace_store::projections::READ_DEPENDENCY_LIMIT
-                || Instant::now() >= self.deadline
-            {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                break;
-            }
-            let [row] = rows.as_slice() else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
+        let mut operands = Vec::new();
+        for (key, revision, current) in results.into_iter().take(remaining) {
+            let result = self.verified_result(&key, &revision, &snapshots, cas_dir, budget);
+            let Ok(Some((row, snapshot))) = tokio::time::timeout_at(deadline, result).await else {
+                lineage.missing.insert(KIND);
                 continue;
             };
-            let Some(raw) = row.payload_json.as_deref() else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                continue;
-            };
-            let Some(remaining) = metadata_bytes.checked_sub(raw.len() as u64) else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                break;
-            };
-            metadata_bytes = remaining;
-            let Ok(JournalPayload::ResultEvidenceRecorded(result)) = serde_json::from_str(raw)
-            else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                continue;
-            };
-            let run_revision = result.experiment_run_revision_id.to_string();
-            let Some(run_row) =
-                index
-                    .get(run_revision.as_str())
-                    .into_iter()
-                    .flatten()
-                    .find(|row| {
-                        row.object_kind.as_deref() == Some("experiment_run")
-                            && row.current_revision_id.as_deref() == Some(run_revision.as_str())
-                    })
-            else {
-                continue;
-            };
-            let Some(run_json) = run_row.payload_json.as_deref() else {
-                continue;
-            };
-            let Some(remaining) = metadata_bytes.checked_sub(run_json.len() as u64) else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                break;
-            };
-            metadata_bytes = remaining;
-            let Ok(JournalPayload::ExperimentRunRecorded(run)) = serde_json::from_str(run_json)
-            else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                continue;
-            };
-            let snapshot = run.code_snapshot_id.to_string();
-            let Some(tree) = snapshots.get(&snapshot) else {
-                continue;
-            };
-            // Denied or incomplete nominees also spend a check; they cannot make the access window unbounded.
-            let Some(remaining) = checks_remaining.checked_sub(1) else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                break;
-            };
-            checks_remaining = remaining;
-            let key = result.result_evidence_id.to_string();
-            let revision = result.revision_id.to_string();
-            let current = index
-                .get(key.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|row| row.object_kind.as_deref() == Some("result_evidence"))
-                .max_by_key(|row| row.source_event_seq)
-                .is_some_and(|row| row.current_revision_id.as_ref() == Some(&revision));
-            if query.current_only && !current {
-                continue;
-            }
-            if result.result_scope != ResultScope::Complete
-                || self
-                    .check_exact_record(&key, &revision, "result_evidence")
-                    .await
-                    .is_err()
-                || !check_research_archive(
-                    run_row,
-                    self.writer,
-                    cas_dir,
-                    index,
-                    budget,
-                    self.deadline,
-                )
-                .await
-                || !self
-                    .reparse_snapshot_result(result, run, cas_dir, budget)
-                    .await
-            {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
-                continue;
-            }
             let Ok(mut source) =
-                evertrace_store::query::canonical_lineage_source(row, query.repository, current)
+                evertrace_store::query::canonical_lineage_source(&row, query.repository, current)
             else {
-                lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
+                lineage.missing.insert(KIND);
                 continue;
             };
-            source.worktree_id = Some(tree.clone());
+            source.worktree_id = snapshots.get(&snapshot).cloned();
             lineage.rows.push(source);
-            verified.insert(snapshot.clone());
+            operands.push(row);
+            verified.insert(snapshot);
             lineage
                 .edges
-                .push((snapshot, revision, SNAPSHOT_VERIFICATION_RESULT.into()));
+                .push((snapshot.to_string(), revision, KIND.into()));
         }
         if verified.len() != snapshots.len() {
-            lineage.missing.insert(SNAPSHOT_VERIFICATION_RESULT);
+            lineage.missing.insert(KIND);
         }
+        operands
+    }
+
+    async fn verified_result(
+        &self,
+        key: &str,
+        revision: &str,
+        snapshots: &BTreeMap<evertrace_domain::ids::WorktreeSnapshotId, String>,
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<(ObjectRow, evertrace_domain::ids::WorktreeSnapshotId)> {
+        let mut context = self
+            .check_exact_record(key, revision, "result_evidence")
+            .await
+            .ok()?;
+        let row = context.selected.take()?;
+        let JournalPayload::ResultEvidenceRecorded(result) = decode_search_work(&row).ok()? else {
+            return None;
+        };
+        let run_revision = result.experiment_run_revision_id.to_string();
+        let index = physical_read_index(&context.rows);
+        let run_row = index.get(run_revision.as_str())?.iter().find(|row| {
+            row.object_kind.as_deref() == Some("experiment_run")
+                && row.current_revision_id.as_deref() == Some(run_revision.as_str())
+        })?;
+        let JournalPayload::ExperimentRunRecorded(run) = decode_search_work(run_row).ok()? else {
+            return None;
+        };
+        let snapshot = run.code_snapshot_id;
+        if !snapshots.contains_key(&snapshot)
+            || result.result_scope != evertrace_domain::semantic::ResultScope::Complete
+            || !check_research_archive(run_row, self.writer, cas_dir, &index, budget, self.deadline)
+                .await
+            || !self
+                .reparse_snapshot_result(result, run, cas_dir, budget)
+                .await
+        {
+            return None;
+        }
+        Some((row, snapshot))
     }
 
     async fn reparse_snapshot_result(

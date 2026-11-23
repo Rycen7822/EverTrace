@@ -210,23 +210,41 @@ pub(crate) enum WorkRelation {
     WorkstreamEpisode(evertrace_domain::ids::WorkstreamId),
     EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
     WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
-    TransitionSnapshots(evertrace_domain::ids::WorktreeTransitionId, Option<u32>),
+    Transition {
+        id: evertrace_domain::ids::WorktreeTransitionId,
+        version: Option<u32>,
+        verification: bool,
+    },
     OperationEffects(evertrace_domain::ids::OperationId, Option<u32>),
     OperationBinding(evertrace_domain::ids::OperationId),
 }
 
 impl WorkRelation {
     pub(crate) fn parse(input: &str, targets: &[String]) -> Result<Option<Self>, ()> {
-        if input
-            .trim()
-            .trim_end_matches('?')
-            .trim_end()
-            .eq_ignore_ascii_case("trace operation effects")
-        {
+        let phrase = input.trim().trim_end_matches('?').trim_end();
+        let verification = phrase.eq_ignore_ascii_case("trace worktree transition verification");
+        if verification || phrase.eq_ignore_ascii_case("trace worktree transition snapshots") {
+            let [operand] = targets else { return Err(()) };
+            let (id, version) = evertrace_domain::query::parse_transition_revision(operand)
+                .map(|(id, revision)| (id, Some(revision)))
+                .or_else(|| operand.parse().ok().map(|id| (id, None)))
+                .ok_or(())?;
+            return Ok(Some(Self::Transition {
+                id,
+                version,
+                verification,
+            }));
+        }
+        if phrase.eq_ignore_ascii_case("trace operation effects") {
             let [operand] = targets else { return Err(()) };
             return evertrace_domain::query::parse_operation_revision(operand)
                 .map(|(id, revision)| Self::OperationEffects(id, Some(revision)))
-                .or_else(|| operand.parse().ok().map(|id| Self::OperationEffects(id, None)))
+                .or_else(|| {
+                    operand
+                        .parse()
+                        .ok()
+                        .map(|id| Self::OperationEffects(id, None))
+                })
                 .map(Some)
                 .ok_or(());
         }
@@ -247,23 +265,6 @@ impl WorkRelation {
             .or_else(|| {
                 explicit_relation_target(input, targets, "trace operation binding")
                     .map(Self::OperationBinding)
-            })
-            .or_else(|| {
-                let target = explicit_relation_operand(
-                    input,
-                    targets,
-                    "trace worktree transition snapshots",
-                )?;
-                if let Some((id, revision)) =
-                    evertrace_domain::query::parse_transition_revision(target)
-                {
-                    Some(Self::TransitionSnapshots(id, Some(revision)))
-                } else {
-                    target
-                        .parse()
-                        .ok()
-                        .map(|id| Self::TransitionSnapshots(id, None))
-                }
             });
         Ok(relation)
     }
@@ -274,7 +275,13 @@ impl WorkRelation {
             Self::WorkstreamEpisode(_) => &[WORKSTREAM_EPISODE_RELATION],
             Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
             Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
-            Self::TransitionSnapshots(..) => &read_context::LINEAGE_RELATIONS,
+            Self::Transition {
+                verification: true, ..
+            } => &[
+                evertrace_domain::query::TRANSITION_TO_SNAPSHOT,
+                evertrace_domain::query::SNAPSHOT_VERIFICATION_RESULT,
+            ],
+            Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
             Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
         }
@@ -282,7 +289,11 @@ impl WorkRelation {
 
     pub(crate) fn hops(self) -> u8 {
         match self {
-            Self::WorkstreamAttempt(_) | Self::OperationBinding(_) => 2,
+            Self::WorkstreamAttempt(_)
+            | Self::OperationBinding(_)
+            | Self::Transition {
+                verification: true, ..
+            } => 2,
             _ => 1,
         }
     }

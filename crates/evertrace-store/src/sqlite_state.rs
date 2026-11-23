@@ -2164,6 +2164,60 @@ pub(crate) fn read_relation_neighbours(
     }))
 }
 
+impl crate::StoreReadHandle {
+    /// Nominate exact Result revisions for at most two pinned Snapshot operands.
+    pub async fn snapshot_result_revisions(
+        &self,
+        snapshots: Vec<evertrace_domain::ids::WorktreeSnapshotId>,
+        frontier: u64,
+        current_only: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<(String, String, bool)>>, StoreError> {
+        if !(1..=2).contains(&snapshots.len()) || !(1..=33).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        self.read(move |connection, cancel| {
+            let _transaction = connection.unchecked_transaction().map_err(|_| StoreError::Io)?;
+            if read_persisted_frontier(connection)? != frontier
+                || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
+            {
+                return Ok(None);
+            }
+            // The Result's sealed Run revision is a primary-key lookup, not a join on a display ID.
+            let sql = "SELECT r.object_id, r.current_revision_id, NOT EXISTS (
+                    SELECT 1 FROM object_rows n WHERE n.row_id >= 'object:work:result_evidence:'
+                    AND n.row_id < 'object:work:result_evidence;' AND n.object_id = r.object_id
+                    AND n.source_event_seq > r.source_event_seq
+                ) AS current FROM object_rows r CROSS JOIN object_rows run
+                ON run.row_id = 'object:work:experiment_run:' || json_extract(r.payload_json, '$.value.experiment_run_revision_id')
+                WHERE r.row_id >= 'object:work:result_evidence:' AND r.row_id < 'object:work:result_evidence;'
+                AND r.object_kind = 'result_evidence' AND run.object_kind = 'experiment_run'
+                AND json_extract(r.payload_json, '$.value.result_scope') = 'complete'
+                AND json_extract(run.payload_json, '$.value.code_snapshot_id') IN (?1, ?2)
+                AND (NOT ?3 OR current) ORDER BY r.row_id LIMIT ?4";
+            let mut statement = connection.prepare(sql).map_err(|_| StoreError::StoreCorrupt)?;
+            let params = rusqlite::params![
+                snapshots[0].to_string(),
+                snapshots.get(1).map(ToString::to_string),
+                current_only,
+                limit as u16,
+            ];
+            let mut rows = statement.query(params).map_err(|_| StoreError::StoreCorrupt)?;
+            let mut revisions = Vec::new();
+            while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                cancel.check()?;
+                revisions.push((
+                    row.get(0).map_err(|_| StoreError::StoreCorrupt)?,
+                    row.get(1).map_err(|_| StoreError::StoreCorrupt)?,
+                    row.get(2).map_err(|_| StoreError::StoreCorrupt)?,
+                ));
+            }
+            Ok(Some(revisions))
+        })
+        .await
+    }
+}
+
 pub(crate) fn read_stronger_rule_peers(
     connection: &Connection,
     frontier: u64,

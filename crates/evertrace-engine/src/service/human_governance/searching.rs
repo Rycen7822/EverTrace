@@ -18,7 +18,7 @@ use crate::search::{
     EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 27;
+const SEARCH_HIT_ORDER_REVISION: u32 = 28;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lineage_anchor(
@@ -1435,7 +1435,6 @@ impl HumanGovernanceService {
         &self,
         query: &LineageQuery,
         frontier: u64,
-        index: &export::SearchReadIndex<'_>,
         report: Option<&evertrace_codex::HostProbeReport>,
         budget: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
@@ -1451,8 +1450,14 @@ impl HumanGovernanceService {
         let mut lineage = Box::pin(access.lineage(query)).await?;
         if query.verification {
             let runtime = self.runtime_snapshot.as_ref()?;
-            Box::pin(access.verify_lineage(query, &mut lineage, index, &runtime.cas_dir, budget))
-                .await;
+            Box::pin(access.verify_lineage(
+                query,
+                &mut lineage,
+                NATIVE_SEARCH_CANDIDATES as usize,
+                &runtime.cas_dir,
+                budget,
+            ))
+            .await;
         }
         Some(lineage)
     }
@@ -1808,7 +1813,6 @@ impl HumanGovernanceService {
                 let Some(lineage) = Box::pin(self.read_lineage(
                     query,
                     cursor.frontier,
-                    &index,
                     current_report.as_ref(),
                     &mut cursor.relation_archive_budget,
                     deadline,
@@ -2363,7 +2367,6 @@ impl HumanGovernanceService {
                 Box::pin(self.read_lineage(
                     query,
                     snapshot.frontier,
-                    &index,
                     report.as_ref(),
                     &mut relation_archive_budget,
                     deadline,
@@ -2863,7 +2866,6 @@ impl HumanGovernanceService {
                 access_changed |= Box::pin(self.read_lineage(
                     query,
                     snapshot.frontier,
-                    &index,
                     current_report.as_ref(),
                     &mut relation_archive_budget,
                     deadline,

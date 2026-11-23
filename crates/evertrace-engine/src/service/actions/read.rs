@@ -226,14 +226,19 @@ impl McpActionService {
         let physical_scope_relation = matches!(
             work_relation,
             Some(
-                WorkRelation::TransitionSnapshots(..)
+                WorkRelation::Transition { .. }
                     | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
             )
         );
         let exact_work_relation = matches!(
             work_relation,
-            Some(WorkRelation::TransitionSnapshots(_, Some(_)) | WorkRelation::OperationEffects(_, Some(_)))
+            Some(
+                WorkRelation::Transition {
+                    version: Some(_),
+                    ..
+                } | WorkRelation::OperationEffects(_, Some(_))
+            )
         );
         let scope_boundary = if let Some(WorkRelation::TaskWorkstream(task_id)) = work_relation {
             let requested = ScopeBoundary::Task { task_id };
@@ -1285,7 +1290,8 @@ impl McpActionService {
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::WorkRelation;
         match relation {
-            WorkRelation::OperationEffects(operation, _) | WorkRelation::OperationBinding(operation) => {
+            WorkRelation::OperationEffects(operation, _)
+            | WorkRelation::OperationBinding(operation) => {
                 let (wants_binding, revision) = match relation {
                     WorkRelation::OperationEffects(_, revision) => (false, revision),
                     _ => (true, None),
@@ -1330,7 +1336,11 @@ impl McpActionService {
                 }
                 Some((rows, path))
             }
-            WorkRelation::TransitionSnapshots(transition, version) => {
+            WorkRelation::Transition {
+                id,
+                version,
+                verification,
+            } => {
                 let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
                     scope.binding.workspace
                 else {
@@ -1343,7 +1353,22 @@ impl McpActionService {
                 {
                     return None;
                 }
-                Box::pin(access.selected_lineage(transition, version, repository)).await
+                let (query, mut rows, mut path) =
+                    Box::pin(access.selected_lineage(id, version, repository, verification))
+                        .await?;
+                if verification {
+                    rows.extend(
+                        Box::pin(access.verify_lineage(
+                            &query,
+                            &mut path,
+                            slots,
+                            &self.runtime_snapshot.cas_dir,
+                            archive,
+                        ))
+                        .await,
+                    );
+                }
+                Some((rows, path))
             }
             WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,
