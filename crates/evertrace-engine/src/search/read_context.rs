@@ -2227,14 +2227,8 @@ impl SearchReadAccess<'_> {
         revision: evertrace_domain::revision::RevisionId,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
         let revision = revision.to_string();
-        self.check(
-            ExactReadQuery::Fields(ExactFieldsQuery {
-                revision_ref: revision.clone(),
-            }),
-            &revision,
-            Some("core_membership"),
-        )
-        .await
+        self.check_exact_record(&revision, &revision, "core_membership")
+            .await
     }
 
     /// A lagging index may offer an immutable revision; only its current alias can grant Search access.

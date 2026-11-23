@@ -7538,7 +7538,27 @@ impl JournalAdmissionState {
                 .map(|event| event.validation_revision_id);
             // Only summary/search reads consume the current cohort. Full fields still bind frozen provenance.
             if current_support_summary {
-                cohort = contract
+                // A Core contract authorizes membership of one Atom. It does not replace that
+                // Atom's own validated support cohort when following the authorized current reference.
+                let atom_contract = match &payload {
+                    JournalPayload::CoreMembershipRecorded(member)
+                        if member.active
+                            && member.scope_identity == CoreScopeIdentity::Global
+                            && self
+                                .scenario_core
+                                .current_membership(member.core_membership_id)
+                                == Some(member.as_ref()) =>
+                    {
+                        self.scenario_core.exact_successor_support_contract(
+                            member.atom_revision_id,
+                            cancelled,
+                            deadline,
+                        )
+                    }
+                    _ => None,
+                };
+                cohort = atom_contract
+                    .or(contract)
                     .or(context.support_contract_ref)
                     .and_then(|id| self.scenario_core.degraded_support(id))
                     .filter(|(contract, validation)| {
