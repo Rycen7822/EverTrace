@@ -19,7 +19,7 @@ use crate::search::{
     WORKSTREAM_EPISODE_RELATION,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 25;
+const SEARCH_HIT_ORDER_REVISION: u32 = 26;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lineage_anchor(
@@ -2380,7 +2380,7 @@ impl HumanGovernanceService {
                 },
                 budget,
             };
-            let (mut semantics, mut checks) =
+            let (mut semantics, mut checks, active_repository) =
                 crate::search::SemanticSearchResolution::for_human_read(
                     &snapshot,
                     &refs,
@@ -2451,7 +2451,7 @@ impl HumanGovernanceService {
                 None
             };
             checks.extend(relation_archive_sources.iter().cloned());
-            let mut inherited_repository = repository_id.filter(|_| {
+            let mut inherited_repository = active_repository.filter(|_| {
                 !semantics.inherited_global_constraints.is_empty()
                     && !context.query_facets.temporal_mode.has_temporal_predicate()
             });

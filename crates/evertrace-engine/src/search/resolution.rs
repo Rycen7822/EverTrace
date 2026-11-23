@@ -7,6 +7,7 @@ use std::{
 use evertrace_codex::HostProbeReport;
 use evertrace_domain::{
     error::ErrorCode,
+    ids::RepositoryId,
     query::{RetrievalBudget, SearchContext},
     revision::RevisionId,
     semantic::{
@@ -43,7 +44,7 @@ impl SemanticSearchResolution {
         report: Option<&HostProbeReport>,
         now_us: i64,
         deadline: Instant,
-    ) -> Result<(Self, BTreeSet<String>), SearchError> {
+    ) -> Result<(Self, BTreeSet<String>, Option<RepositoryId>), SearchError> {
         let view = SemanticCurrentView::from_snapshot(snapshot)?;
         let CoreReadState {
             unavailable: unavailable_core_revisions,
@@ -160,6 +161,7 @@ impl SemanticSearchResolution {
                 incomplete,
             },
             dependencies,
+            context.repository_instance_id,
         ))
     }
 
