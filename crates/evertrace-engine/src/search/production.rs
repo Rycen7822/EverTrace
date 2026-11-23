@@ -15,6 +15,7 @@ use evertrace_domain::query::{
 use evertrace_domain::{
     error::ErrorCode,
     evidence::{SourceInstanceId, SourceRevision},
+    ids::SourceObservationId,
 };
 use evertrace_store::{
     SearchHardFilter, SearchIndex, SearchProjectionRow, StoreError,
@@ -652,8 +653,14 @@ impl ProductionSearch {
         SearchHardFilter {
             readable_refs: time_scope
                 .and_then(|scope| scope.readable_refs)
-                .cloned()
-                .or_else(|| self.readable_refs.as_ref().map(|(_, refs)| refs.clone())),
+                .or_else(|| self.readable_refs.as_ref().map(|(_, refs)| refs))
+                .map(|refs| {
+                    // Evidence is granted by observation ID; searchable objects use their own revisions.
+                    refs.iter()
+                        .filter(|id| id.parse::<SourceObservationId>().is_ok() != object_only)
+                        .cloned()
+                        .collect()
+                }),
             // A is a candidate channel; C owns positive facet compatibility.
             condition_literals: Vec::new(),
             excluded_identifiers: context.query_facets.explicit_exclusions.clone(),
