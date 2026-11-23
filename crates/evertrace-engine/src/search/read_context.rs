@@ -1378,16 +1378,46 @@ impl SearchReadAccess<'_> {
         })
     }
 
-    /// Read only the nominated Transition and its immutable snapshot coordinates, not Worktree current pointers.
-    pub(crate) async fn lineage(&self, query: &LineageQuery) -> Option<RelationRead> {
-        use evertrace_domain::repository::{LineageAssessment, SnapshotCaptureStatus};
-        let (id, version) = evertrace_domain::query::parse_transition_revision(&query.revision)?;
-        let key = id.to_string();
+    pub(crate) async fn current_lineage(
+        &self,
+        id: evertrace_domain::ids::WorktreeTransitionId,
+        repository: evertrace_domain::ids::RepositoryId,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
         let context = self
-            .check_exact_record(&key, &query.revision, "worktree_transition")
+            .checked_current_reference(&id.to_string(), None, "worktree_transition")
             .await
             .ok()?;
-        let row = context.selected.as_ref()?;
+        let query = LineageQuery {
+            repository,
+            revision: context.selected.as_ref()?.current_revision_id.clone()?,
+            current: true,
+            requested: [true; 2],
+            verification: false,
+            current_only: true,
+        };
+        self.lineage_operands(&query, context).await
+    }
+
+    /// Read only the nominated Transition and its immutable snapshot coordinates, not Worktree current pointers.
+    pub(crate) async fn lineage(&self, query: &LineageQuery) -> Option<RelationRead> {
+        let (id, _) = evertrace_domain::query::parse_transition_revision(&query.revision)?;
+        let context = self
+            .check_exact_record(&id.to_string(), &query.revision, "worktree_transition")
+            .await
+            .ok()?;
+        self.lineage_operands(query, context)
+            .await
+            .map(|(_, path)| path)
+    }
+
+    async fn lineage_operands(
+        &self,
+        query: &LineageQuery,
+        mut context: Box<StoredFieldsContext>,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        use evertrace_domain::repository::{LineageAssessment, SnapshotCaptureStatus};
+        let (id, version) = evertrace_domain::query::parse_transition_revision(&query.revision)?;
+        let row = context.selected.take()?;
         let JournalPayload::WorktreeTransitionRecorded(transition) =
             serde_json::from_str(row.payload_json.as_deref()?).ok()?
         else {
@@ -1414,7 +1444,7 @@ impl SearchReadAccess<'_> {
         let mut result = RelationRead {
             rows: vec![
                 evertrace_store::query::canonical_lineage_source(
-                    row,
+                    &row,
                     query.repository,
                     query.current,
                 )
@@ -1423,8 +1453,9 @@ impl SearchReadAccess<'_> {
             edges: Vec::new(),
             missing: BTreeSet::new(),
         };
+        let mut operands = vec![row];
         if transition.lineage_assessment != LineageAssessment::Proven {
-            return Some(result);
+            return Some((operands, result));
         }
         let endpoints = [
             (
@@ -1445,13 +1476,13 @@ impl SearchReadAccess<'_> {
                 continue;
             };
             let reference = snapshot.to_string();
-            let Ok(endpoint) = self
+            let Ok(mut endpoint) = self
                 .check_record(&reference, &reference, "worktree_snapshot")
                 .await
             else {
                 continue;
             };
-            let Some(row) = endpoint.selected.as_ref() else {
+            let Some(row) = endpoint.selected.take() else {
                 continue;
             };
             let JournalPayload::WorktreeSnapshotRecorded(value) =
@@ -1471,15 +1502,16 @@ impl SearchReadAccess<'_> {
                 .any(|row| row.candidate_id.as_ref() == Some(&reference))
             {
                 result.rows.push(
-                    evertrace_store::query::canonical_lineage_source(row, query.repository, true)
+                    evertrace_store::query::canonical_lineage_source(&row, query.repository, true)
                         .ok()?,
                 );
+                operands.push(row);
             }
             result
                 .edges
                 .push((query.revision.clone(), reference, kind.to_owned()));
         }
-        Some(result)
+        Some((operands, result))
     }
 
     /// Select frozen scorer outputs only for the exact snapshots already admitted at hop one.

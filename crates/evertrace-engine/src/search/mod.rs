@@ -169,6 +169,7 @@ pub(crate) enum CurrentWorkRelation {
     WorkstreamEpisode(evertrace_domain::ids::WorkstreamId),
     EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
     WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
+    TransitionSnapshots(evertrace_domain::ids::WorktreeTransitionId),
 }
 
 impl CurrentWorkRelation {
@@ -187,6 +188,10 @@ impl CurrentWorkRelation {
                 explicit_relation_target(input, targets, "trace workstream attempt")
                     .map(Self::WorkstreamAttempt)
             })
+            .or_else(|| {
+                explicit_relation_target(input, targets, "trace worktree transition snapshots")
+                    .map(Self::TransitionSnapshots)
+            })
     }
 
     pub(crate) fn kinds(self) -> &'static [&'static str] {
@@ -195,6 +200,14 @@ impl CurrentWorkRelation {
             Self::WorkstreamEpisode(_) => &[WORKSTREAM_EPISODE_RELATION],
             Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
             Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
+            Self::TransitionSnapshots(_) => &read_context::LINEAGE_RELATIONS,
+        }
+    }
+
+    pub(crate) fn hops(self) -> u8 {
+        match self {
+            Self::WorkstreamAttempt(_) => 2,
+            _ => 1,
         }
     }
 }

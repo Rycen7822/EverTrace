@@ -221,6 +221,10 @@ impl McpActionService {
         let physical = crate::search::explicit_operation_binding(query, &scope.target_anchors);
         use crate::search::CurrentWorkRelation;
         let work_relation = CurrentWorkRelation::parse(query, &scope.target_anchors);
+        let transition = matches!(
+            work_relation,
+            Some(CurrentWorkRelation::TransitionSnapshots(_))
+        );
         let scope_boundary =
             if let Some(CurrentWorkRelation::TaskWorkstream(task_id)) = work_relation {
                 let requested = ScopeBoundary::Task { task_id };
@@ -256,7 +260,7 @@ impl McpActionService {
         }
         let explicit_relation =
             atom_relation || physical.is_some() || support.is_some() || work_relation.is_some();
-        if declared_filters.is_some() && (physical.is_some() || support.is_some()) {
+        if declared_filters.is_some() && (physical.is_some() || support.is_some() || transition) {
             return ready(empty_result(
                 request_id,
                 McpServiceStatus::InvalidInput,
@@ -406,7 +410,7 @@ impl McpActionService {
                 tokens_remaining: 1_200,
                 latency_us_remaining: latency_us,
                 hops_remaining: if let Some(work_relation) = work_relation {
-                    work_relation.kinds().len() as u8
+                    work_relation.hops()
                 } else if explicit_relation || supersession {
                     2
                 } else {
@@ -421,6 +425,7 @@ impl McpActionService {
         };
         self.protect_search_context(&mut context)?;
         if ((atom_time || event_time) && context.raw_query != context.protected_query)
+            || (transition && !context.protected_facets.is_empty())
             || (declared_filters.is_some()
                 && !crate::search::explicit_search_filters(&context.protected_query)
                     .is_ok_and(|(_, protected)| protected == declared_filters))
@@ -1342,6 +1347,21 @@ impl McpActionService {
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::CurrentWorkRelation;
         match relation {
+            CurrentWorkRelation::TransitionSnapshots(transition) => {
+                let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
+                    scope.binding.workspace
+                else {
+                    return None;
+                };
+                if scope.anchor.repository_id != Some(repository)
+                    || scope.anchor.worktree_id.is_some()
+                    || access.selected_task.is_some()
+                    || slots < 3
+                {
+                    return None;
+                }
+                Box::pin(access.current_lineage(transition, repository)).await
+            }
             CurrentWorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,
                 task,

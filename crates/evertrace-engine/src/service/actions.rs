@@ -363,7 +363,10 @@ impl McpActionService {
                 if filtered_search
                     || matches!(
                         work_relation,
-                        Some(crate::search::CurrentWorkRelation::TaskWorkstream(_))
+                        Some(
+                            crate::search::CurrentWorkRelation::TaskWorkstream(_)
+                                | crate::search::CurrentWorkRelation::TransitionSnapshots(_)
+                        )
                     )
                 {
                     return Ok(scope_unresolved(request_id));
