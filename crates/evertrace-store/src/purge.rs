@@ -22,7 +22,7 @@ use crate::{
     projections::{EvidenceSurfaceFacts, SourceObservationFacts, SourceReceiptFacts},
 };
 
-pub(crate) const OBJECT_DELETION_LEDGER_KIND: &str = "object_deletion_ledger";
+pub const OBJECT_DELETION_LEDGER_KIND: &str = "object_deletion_ledger";
 pub(crate) const SCOPE_PURGE_PROGRESS_KIND: &str = "scope_purge_progress";
 const PROJECTION_GENERATION: u64 = 1;
 pub(crate) const OBJECT_DELETION_JOB_KIND: &str = "object_forget_v1";

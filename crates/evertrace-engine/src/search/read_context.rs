@@ -1774,11 +1774,14 @@ pub(crate) async fn search_observation_access<'a>(
     deadline: Instant,
 ) -> BTreeMap<&'a str, bool> {
     use evertrace_domain::query::METADATA_READ_LIMIT;
-    use evertrace_store::projections::ObjectDeletionCandidateAdmissionView;
+    use evertrace_store::{
+        projections::ObjectDeletionCandidateAdmissionView, purge::OBJECT_DELETION_LEDGER_KIND,
+    };
     let mut sources = rows.filter(|row| row.object_kind.as_deref() == Some("source_observation"));
-    // This batch offers only observation and receipt rows, never a surface that needs a reverse join.
+    // The batch offers only observation and receipt rows to the live authority check.
     let empty_lookup = BTreeMap::new();
     let mut decisions = BTreeMap::new();
+    let mut ledger_rows = None;
     loop {
         let pairs: Vec<_> = sources
             .by_ref()
@@ -1791,7 +1794,7 @@ pub(crate) async fn search_observation_access<'a>(
         }
         let rows: Vec<_> = pairs
             .iter()
-            .flat_map(|(observation, receipt, _)| [*observation, *receipt])
+            .flat_map(|pair| [pair.observation, pair.receipt])
             .collect();
         let Ok((denied, _)) = crate::session_import::source_rows_read_assessment(
             writer,
@@ -1805,31 +1808,59 @@ pub(crate) async fn search_observation_access<'a>(
         else {
             continue;
         };
-        let mut references: Vec<_> = pairs.iter().map(|(_, _, id)| (*id).to_owned()).collect();
-        references.sort_unstable();
-        references.dedup();
-        let Ok(deletion) =
-            ObjectDeletionCandidateAdmissionView::for_source_refs(snapshot, &references)
-        else {
+        // The ledger is from the complete pinned snapshot. For each batch the index
+        // already identifies the reciprocal source rows used by the canonical reducer.
+        let ledger_rows = ledger_rows.get_or_insert_with(|| {
+            snapshot
+                .rows
+                .iter()
+                .filter(|row| row.object_kind.as_deref() == Some(OBJECT_DELETION_LEDGER_KIND))
+                .collect::<Vec<_>>()
+        });
+        let selection = if ledger_rows.is_empty() {
+            BTreeMap::new()
+        } else {
+            pairs
+                .iter()
+                .flat_map(|pair| {
+                    [pair.observation, pair.receipt]
+                        .into_iter()
+                        .chain(pair.surface)
+                })
+                .map(|row| (row.row_id.as_str(), row))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let inputs = ledger_rows
+            .iter()
+            .copied()
+            .chain(selection.values().copied());
+        let Ok(deletion) = ObjectDeletionCandidateAdmissionView::from_source_rows(inputs) else {
             continue;
         };
-        for (observation, receipt, reference) in pairs {
-            if let Ok(suppressed) = deletion.source_refs_suppressed(&[reference.to_owned()]) {
+        for pair in pairs {
+            if let Ok(suppressed) = deletion.source_refs_suppressed(&[pair.reference.to_owned()]) {
                 let allowed = !suppressed
-                    && !denied.contains(&observation.row_id)
-                    && !denied.contains(&receipt.row_id);
-                decisions.insert(observation.row_id.as_str(), allowed);
-                decisions.insert(receipt.row_id.as_str(), allowed);
+                    && !denied.contains(&pair.observation.row_id)
+                    && !denied.contains(&pair.receipt.row_id);
+                decisions.insert(pair.observation.row_id.as_str(), allowed);
+                decisions.insert(pair.receipt.row_id.as_str(), allowed);
             }
         }
     }
     decisions
 }
 
+struct SearchObservationPair<'a> {
+    observation: &'a ObjectRow,
+    receipt: &'a ObjectRow,
+    surface: Option<&'a ObjectRow>,
+    reference: &'a str,
+}
+
 fn search_observation_pair<'a>(
     row: &'a ObjectRow,
     index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
-) -> Option<(&'a ObjectRow, &'a ObjectRow, &'a str)> {
+) -> Option<SearchObservationPair<'a>> {
     let unscoped = |row: &ObjectRow| {
         row.task_id.is_none() && row.repository_id.is_none() && row.worktree_id.is_none()
     };
@@ -1846,12 +1877,12 @@ fn search_observation_pair<'a>(
     };
     // The canonical unscoped surface shares the observation's revision alias.
     // It neither creates a second observation nor adds an independent scope.
-    match index.get(id)?.as_slice() {
-        [only] if only.row_id == row.row_id => {}
-        [first, second] if first.row_id == row.row_id && known_surface(second) => {}
-        [first, second] if second.row_id == row.row_id && known_surface(first) => {}
+    let surface = match index.get(id)?.as_slice() {
+        [only] if only.row_id == row.row_id => None,
+        [first, second] if first.row_id == row.row_id && known_surface(second) => Some(*second),
+        [first, second] if second.row_id == row.row_id && known_surface(first) => Some(*first),
         _ => return None,
-    }
+    };
     let JournalPayload::SourceObservationRecorded(observation) =
         serde_json::from_str(row.payload_json.as_deref()?).ok()?
     else {
@@ -1880,7 +1911,12 @@ fn search_observation_pair<'a>(
         && receipt.source_revision == observation.source_revision
         && observation.validate().is_ok()
         && receipt.validate().is_ok())
-    .then_some((row, *receipt_row, id))
+    .then_some(SearchObservationPair {
+        observation: row,
+        receipt: *receipt_row,
+        surface,
+        reference: id,
+    })
 }
 
 /// Assess only the canonical source and repository closure; observation recording belongs to callers.

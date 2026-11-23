@@ -4578,6 +4578,13 @@ impl ObjectDeletionCandidateAdmissionView {
     /// checks as the projection wrapper without presenting the selection as a
     /// complete `ProjectionSnapshot`.
     pub fn from_rows(rows: &[ObjectRow]) -> Result<Self, StoreError> {
+        Self::from_source_rows(rows.iter())
+    }
+
+    /// Reduce a complete deletion ledger and only the source rows selected by the caller.
+    pub fn from_source_rows<'a>(
+        rows: impl Iterator<Item = &'a ObjectRow> + Clone,
+    ) -> Result<Self, StoreError> {
         Self::from_selected_rows(rows, None)
     }
 
@@ -4592,7 +4599,7 @@ impl ObjectDeletionCandidateAdmissionView {
 
     pub fn for_source_refs_rows(rows: &[ObjectRow], refs: &[String]) -> Result<Self, StoreError> {
         validate_source_admission_refs(refs)?;
-        Self::from_selected_rows(rows, Some(refs))
+        Self::from_selected_rows(rows.iter(), Some(refs))
     }
 
     /// The same bounded source join over typed current facts. Only selected
@@ -4717,11 +4724,11 @@ impl ObjectDeletionCandidateAdmissionView {
         )
     }
 
-    fn from_selected_rows(
-        rows: &[ObjectRow],
+    fn from_selected_rows<'a>(
+        rows: impl Iterator<Item = &'a ObjectRow> + Clone,
         selected: Option<&[String]>,
     ) -> Result<Self, StoreError> {
-        let ledger = crate::purge::ObjectDeletionCurrentView::from_rows(0, rows.iter())?;
+        let ledger = crate::purge::ObjectDeletionCurrentView::from_rows(0, rows.clone())?;
         let deletions = ledger.events.into_values().collect::<Vec<_>>();
         if deletions.is_empty() {
             return Ok(Self::empty(deletions));
@@ -4730,7 +4737,7 @@ impl ObjectDeletionCandidateAdmissionView {
         let mut source_receipts = BTreeMap::new();
         let mut selected_receipts = BTreeSet::new();
         for kind in ["source_observation", "source_receipt"] {
-            for row in rows.iter().filter(|row| {
+            for row in rows.clone().filter(|row| {
                 row.object_kind.as_deref() == Some(kind)
                     && selected.is_none_or(|refs| {
                         row.object_id.as_ref().is_some_and(|id| {
@@ -4780,7 +4787,7 @@ impl ObjectDeletionCandidateAdmissionView {
         }
         let mut surfaces = BTreeMap::new();
         let mut seen_surfaces = BTreeSet::new();
-        for row in rows.iter().filter(|row| {
+        for row in rows.filter(|row| {
             row.object_kind.as_deref() == Some("evidence_surface")
                 && selected.is_none_or(|refs| {
                     row.current_revision_id
