@@ -112,15 +112,28 @@ impl SearchIndex {
         let readers = StoreReadHandle::open_read_only(data_dir).await?;
         let connection = crate::connection::connect_native(data_dir).await?;
         readers.bind_read_only_search(connection)?;
-        Self::from_read_handle(data_dir, readers, true).await
+        Self::from_read_handle(data_dir, readers, true)
+            .await
+            .map(|(index, _)| index)
     }
 
-    /// Share the writer's validated binding. Opening it checks search metadata;
-    /// each retrieval still pins the latest version and validates selected rows.
+    /// Share the writer's validated binding. Each retrieval still pins the
+    /// latest version and validates the selected rows.
     pub async fn open_with_read_handle(
         data_dir: &Path,
         readers: StoreReadHandle,
     ) -> Result<Self, StoreError> {
+        Self::open_with_checkpoint(data_dir, readers)
+            .await
+            .map(|(index, _)| index)
+    }
+
+    /// Return the validated opening checkpoint, without retaining a read lease.
+    /// It can rule out a ready projection, but cannot authorize later reads.
+    pub async fn open_with_checkpoint(
+        data_dir: &Path,
+        readers: StoreReadHandle,
+    ) -> Result<(Self, u64), StoreError> {
         Self::from_read_handle(data_dir, readers, false).await
     }
 
@@ -128,7 +141,7 @@ impl SearchIndex {
         data_dir: &Path,
         readers: StoreReadHandle,
         standalone: bool,
-    ) -> Result<Self, StoreError> {
+    ) -> Result<(Self, u64), StoreError> {
         let lease = readers.search_lease().await?;
         let table = lease
             .lance()
@@ -136,11 +149,16 @@ impl SearchIndex {
             .execute()
             .await
             .map_err(|_| StoreError::LanceDb)?;
-        if standalone {
-            read_search_rows(&table).await?;
+        let frontier = if standalone {
+            read_search_rows(&table)
+                .await?
+                .iter()
+                .find(|row| row.row_variant == "checkpoint")
+                .ok_or(StoreError::StoreCorrupt)?
+                .source_event_seq
         } else {
-            read_search_checkpoint(&table).await?;
-        }
+            read_search_checkpoint(&table).await?
+        };
         let indices = table
             .list_indices()
             .await
@@ -150,10 +168,13 @@ impl SearchIndex {
         }
         drop(table);
         drop(lease);
-        Ok(Self {
-            data_dir: data_dir.to_path_buf(),
-            readers,
-        })
+        Ok((
+            Self {
+                data_dir: data_dir.to_path_buf(),
+                readers,
+            },
+            frontier,
+        ))
     }
 
     /// Read the pinned search stamp without scanning or decoding search documents.

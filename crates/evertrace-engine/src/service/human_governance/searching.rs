@@ -1920,30 +1920,35 @@ impl HumanGovernanceService {
         let protected = crate::search::protection::prepare(&query.text, &query.facets, &key)
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let future = async {
-            let start_state = if binding.is_some() {
-                Some(
-                    self.writer
-                        .read_handle()
-                        .state()
-                        .await
-                        .map_err(|_| HumanGovernanceError::Store)?,
-                )
-            } else {
-                None
-            };
+            let readers = self.writer.read_handle();
+            let (search, projection_frontier) = evertrace_store::SearchIndex::open_with_checkpoint(
+                runtime
+                    .data_dir()
+                    .map_err(|_| HumanGovernanceError::Store)?,
+                readers.clone(),
+            )
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+            let state = readers
+                .state()
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?;
+            if projection_frontier != state.0 {
+                // This search only publishes at a common frontier. A lagging index cannot
+                // answer, so don't queue for the writer or start candidate authorization.
+                if projection_frontier > state.0 {
+                    return Err(HumanGovernanceError::Store);
+                }
+                let mut page = cursor_unavailable(state.0, "search_projection_stale");
+                page.result.projection_frontier = projection_frontier;
+                return Ok(page);
+            }
+            let start_state = binding.is_some().then_some(state);
             let snapshot = self
                 .writer
                 .current_objects_for_read()
                 .await
                 .map_err(|_| HumanGovernanceError::Store)?;
-            let search = evertrace_store::SearchIndex::open_with_read_handle(
-                runtime
-                    .data_dir()
-                    .map_err(|_| HumanGovernanceError::Store)?,
-                self.writer.read_handle(),
-            )
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
             let budget = || RetrievalBudget {
                 candidates_remaining: NATIVE_SEARCH_CANDIDATES,
                 tokens_remaining: 16_384,
