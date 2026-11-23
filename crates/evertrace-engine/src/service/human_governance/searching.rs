@@ -9,11 +9,11 @@ use evertrace_store::search::RelationDirection;
 use crate::search::read_context::{
     ATTEMPT_RUN_RELATION, LINEAGE_RELATIONS, LineageQuery, OperationRead, RUN_RESULT_RELATION,
     RelationArchiveBudget, RelationRead, check_relation_archive, check_research_archive,
-    current_operation_binding, global_support_path, operation_binding_read,
-    repository_operation_read, search_observation_access,
+    current_operation_binding, episode_assignment_sources, global_support_path,
+    operation_binding_read, repository_operation_read, search_observation_access,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 20;
+const SEARCH_HIT_ORDER_REVISION: u32 = 21;
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
@@ -109,6 +109,16 @@ fn support_anchor<'a>(
                 SUCCESSOR_SUPPORT_CONTRACT | SUPPORT_CONTRACT_EVIDENCE
             )
         }))
+    .then_some(anchor)
+}
+
+fn episode_assignment_anchor<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a str> {
+    let anchor = closed_exact_anchor(text, facets)?;
+    (facets.temporal_mode == TemporalMode::Current
+        && facets.relation_requirements.as_slice() == ["episode_to_attempt"]
+        && anchor
+            .parse::<evertrace_domain::ids::WorkEpisodeId>()
+            .is_ok())
     .then_some(anchor)
 }
 
@@ -271,7 +281,7 @@ struct SearchHitCursor {
     inherited_repository: Option<RepositoryId>,
     blocked_task_shards: Option<BTreeSet<RepositoryId>>,
     relation_archive_budget: RelationArchiveBudget,
-    support_sources: BTreeSet<String>,
+    relation_archive_sources: BTreeSet<String>,
     wiki_inputs: std::collections::BTreeMap<String, BTreeSet<String>>,
     after: Option<HumanSearchHit>,
     remaining: Vec<HumanSearchHit>,
@@ -1457,7 +1467,7 @@ impl HumanGovernanceService {
                     checks.insert(hit.access_reference().to_owned());
                 }
             }
-            checks.extend(cursor.support_sources.iter().cloned());
+            checks.extend(cursor.relation_archive_sources.iter().cloned());
             let physical = repository_operation_read(query.selection, &query.facets, &index);
             if !self
                 .search_checks_readable(
@@ -1473,10 +1483,10 @@ impl HumanGovernanceService {
             {
                 return conflict();
             }
-            if !cursor.support_sources.is_empty()
+            if !cursor.relation_archive_sources.is_empty()
                 && !self
                     .retained_relation_archive(
-                        &cursor.support_sources,
+                        &cursor.relation_archive_sources,
                         &index,
                         &mut cursor.relation_archive_budget,
                         deadline,
@@ -1796,13 +1806,7 @@ impl HumanGovernanceService {
                             .parse::<evertrace_domain::revision::RevisionId>()
                             .is_ok()
                 });
-            let exact_episode_assignment = protected.facets.temporal_mode == TemporalMode::Current
-                && protected.facets.relation_requirements.as_slice() == ["episode_to_attempt"]
-                && closed_exact_anchor(&protected.text, &protected.facets).is_some_and(|anchor| {
-                    anchor
-                        .parse::<evertrace_domain::ids::WorkEpisodeId>()
-                        .is_ok()
-                });
+            let episode_assignment = episode_assignment_anchor(&protected.text, &protected.facets);
             let exact_atom_history = atom_history.is_some();
             let mut refs = BTreeSet::new();
             let mut proposals = BTreeSet::new();
@@ -1811,7 +1815,11 @@ impl HumanGovernanceService {
                 .is_some_and(|(_, _, truncated)| *truncated);
             let mut relation_archive_budget = RelationArchiveBudget::default();
             let mut relation_archive_gap = false;
-            let observation_access = if research.is_none() && !exact_lineage && !exact_atom_history
+            let mut relation_archive_sources = BTreeSet::new();
+            let observation_access = if research.is_none()
+                && episode_assignment.is_none()
+                && !exact_lineage
+                && !exact_atom_history
             {
                 Box::pin(search_observation_access(
                     &self.writer,
@@ -1840,6 +1848,42 @@ impl HumanGovernanceService {
                 )
             } else if let Some((_, keys, _)) = &research {
                 Box::new(keys.iter().filter_map(|key| research_head(&index, key)))
+            } else if let Some(anchor) = episode_assignment {
+                let root = research_head(&index, anchor).filter(|row| match query.selection {
+                    MemoryScopeSelection::All => true,
+                    MemoryScopeSelection::Task { task_id } => {
+                        row.task_id.as_deref() == Some(task_id.to_string().as_str())
+                    }
+                    MemoryScopeSelection::Repository { repository_id } => {
+                        row.repository_id.as_deref() == Some(repository_id.to_string().as_str())
+                    }
+                    MemoryScopeSelection::Worktree { worktree_id } => {
+                        row.worktree_id.as_deref() == Some(worktree_id.to_string().as_str())
+                    }
+                    MemoryScopeSelection::Global | MemoryScopeSelection::Unassigned => false,
+                });
+                let members = root
+                    .and_then(|row| {
+                        serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()
+                    })
+                    .and_then(|payload| match payload {
+                        JournalPayload::WorkEpisodeRecorded(episode)
+                            if episode.episode_id.to_string() == anchor =>
+                        {
+                            Some(episode.attempt_ids)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                unavailable |= members.len() > usize::from(METADATA_READ_LIMIT);
+                Box::new(
+                    root.into_iter().chain(
+                        members
+                            .into_iter()
+                            .take(usize::from(METADATA_READ_LIMIT))
+                            .filter_map(|id| research_head(&index, &id.to_string())),
+                    ),
+                )
             } else if exact_lineage {
                 Box::new(std::iter::empty())
             } else {
@@ -1856,17 +1900,60 @@ impl HumanGovernanceService {
                 if std::time::Instant::now() >= deadline {
                     return Err(HumanGovernanceError::Store);
                 }
-                if exact_episode_assignment && kind == "attempt" {
-                    // Episode membership alone does not establish execution assignment.
-                    let has_assignment_inputs = row.payload_json.as_deref().is_some_and(|raw| {
-                        matches!(serde_json::from_str::<JournalPayload>(raw),
-                            Ok(JournalPayload::AttemptRecorded(attempt))
-                            if attempt.execution_status != evertrace_domain::work::AttemptExecutionStatus::Proposed
-                                && !attempt.work_binding_revision_refs.is_empty())
-                    });
-                    if !has_assignment_inputs {
+                if let Some(anchor) = episode_assignment
+                    && kind == "attempt"
+                {
+                    if !research_head(&index, anchor)
+                        .and_then(|head| head.current_revision_id.as_ref())
+                        .is_some_and(|revision| refs.contains(revision))
+                    {
                         continue;
                     }
+                    let Some(sources) = Box::pin(episode_assignment_sources(
+                        &search,
+                        &index,
+                        row,
+                        anchor,
+                        snapshot.frontier,
+                        deadline,
+                    ))
+                    .await
+                    else {
+                        continue;
+                    };
+                    let pending: BTreeSet<_> = sources
+                        .difference(&relation_archive_sources)
+                        .cloned()
+                        .collect();
+                    let has_new_archive = pending.iter().any(|id| {
+                        id.parse::<evertrace_domain::ids::SourceObservationId>()
+                            .is_ok()
+                    });
+                    if !pending.is_empty()
+                        && (!Box::pin(self.search_checks_readable(
+                            &snapshot,
+                            &index,
+                            &pending,
+                            &mut relation_archive_budget,
+                            false,
+                            None,
+                            deadline,
+                        ))
+                        .await
+                            || has_new_archive
+                                && !self
+                                    .retained_relation_archive(
+                                        &pending,
+                                        &index,
+                                        &mut relation_archive_budget,
+                                        deadline,
+                                    )
+                                    .await)
+                    {
+                        relation_archive_gap = true;
+                        continue;
+                    }
+                    relation_archive_sources.extend(pending);
                 }
                 if let Some(allowed) = observation_access.get(row.row_id.as_str()) {
                     if *allowed && let Some(id) = &row.object_id {
@@ -2126,11 +2213,12 @@ impl HumanGovernanceService {
             } else {
                 None
             };
-            let mut support_sources = BTreeSet::new();
             let support = if let Some((mut path, archives)) = support_read {
                 for (reference, sources) in archives {
-                    let pending: BTreeSet<_> =
-                        sources.difference(&support_sources).cloned().collect();
+                    let pending: BTreeSet<_> = sources
+                        .difference(&relation_archive_sources)
+                        .cloned()
+                        .collect();
                     if pending.is_empty()
                         || self
                             .retained_relation_archive(
@@ -2141,7 +2229,7 @@ impl HumanGovernanceService {
                             )
                             .await
                     {
-                        support_sources.extend(pending);
+                        relation_archive_sources.extend(pending);
                     } else {
                         path.edges.retain(|(_, target, kind)| {
                             kind != SUPPORT_CONTRACT_EVIDENCE || target != &reference
@@ -2150,11 +2238,11 @@ impl HumanGovernanceService {
                         relation_archive_gap = true;
                     }
                 }
-                checks.extend(support_sources.iter().cloned());
                 Some(std::sync::Arc::new(path))
             } else {
                 None
             };
+            checks.extend(relation_archive_sources.iter().cloned());
             let mut inherited_repository = repository_id.filter(|_| {
                 !semantics.inherited_global_constraints.is_empty()
                     && !context.query_facets.temporal_mode.has_temporal_predicate()
@@ -2490,10 +2578,10 @@ impl HumanGovernanceService {
                     deadline,
                 )
                 .await;
-            if !support_sources.is_empty() {
+            if !relation_archive_sources.is_empty() {
                 access_changed |= !self
                     .retained_relation_archive(
-                        &support_sources,
+                        &relation_archive_sources,
                         &index,
                         &mut relation_archive_budget,
                         deadline,
@@ -2647,7 +2735,7 @@ impl HumanGovernanceService {
                     inherited_repository,
                     blocked_task_shards,
                     relation_archive_budget,
-                    support_sources,
+                    relation_archive_sources,
                     wiki_inputs,
                     after: None,
                     remaining,

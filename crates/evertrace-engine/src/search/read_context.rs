@@ -212,6 +212,29 @@ async fn read_relation_archive(
     }
 }
 
+fn current_search_fact<'a>(
+    index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
+    reference: &str,
+    kind: &str,
+) -> Option<(&'a ObjectRow, JournalPayload)> {
+    let rows = index.get(reference)?;
+    if rows.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
+        return None;
+    }
+    let head = rows
+        .iter()
+        .copied()
+        .filter(|row| {
+            row.row_class == Some(ObjectRowClass::Object)
+                && row.object_kind.as_deref() == Some(kind)
+                && row.object_id.as_deref() == Some(reference)
+        })
+        .max_by_key(|row| row.source_event_seq)?;
+    let payload: JournalPayload = serde_json::from_str(head.payload_json.as_deref()?).ok()?;
+    payload.validate().ok()?;
+    Some((head, payload))
+}
+
 impl LiveEpisodeRead {
     pub(crate) fn for_relation(
         snapshot: &evertrace_store::ProjectionSnapshot,
@@ -241,25 +264,7 @@ impl LiveEpisodeRead {
             return None;
         };
         let stream_id = anchor.parse::<WorkstreamId>().ok()?;
-        let current = |reference: &str, kind: &str| {
-            let candidates = index.get(reference)?;
-            if candidates.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
-                return None;
-            }
-            let head = candidates
-                .iter()
-                .copied()
-                .filter(|row| {
-                    row.row_class == Some(evertrace_store::ObjectRowClass::Object)
-                        && row.object_kind.as_deref() == Some(kind)
-                        && row.object_id.as_deref() == Some(reference)
-                })
-                .max_by_key(|row| row.source_event_seq)?;
-            let payload: JournalPayload =
-                serde_json::from_str(head.payload_json.as_deref()?).ok()?;
-            payload.validate().ok()?;
-            Some((head, payload))
-        };
+        let current = |reference: &str, kind: &str| current_search_fact(index, reference, kind);
         let (stream_row, JournalPayload::WorkstreamRecorded(work)) = current(anchor, "workstream")?
         else {
             return None;
@@ -495,6 +500,100 @@ impl LiveEpisodeRead {
             sources,
         })
     }
+}
+
+/// Explicit Episode membership is not an execution grant. Resolve a currently assigned physical witness.
+pub(crate) async fn episode_assignment_sources(
+    search: &evertrace_store::SearchIndex,
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+    attempt_row: &ObjectRow,
+    episode_key: &str,
+    frontier: u64,
+    deadline: Instant,
+) -> Option<BTreeSet<String>> {
+    use evertrace_domain::{
+        evidence::{CorrelationStrength, NormalizationState, PairingState},
+        query::METADATA_READ_LIMIT,
+        work::{AssignmentStatus, AttemptExecutionStatus},
+    };
+    let fact = |reference: &str, kind: &str| current_search_fact(index, reference, kind);
+    let (head, JournalPayload::AttemptRecorded(attempt)) =
+        fact(attempt_row.object_id.as_deref()?, "attempt")?
+    else {
+        return None;
+    };
+    let limit = usize::from(METADATA_READ_LIMIT);
+    let episode = episode_key.parse().ok()?;
+    if head.row_id != attempt_row.row_id
+        || attempt.episode_id != Some(episode)
+        || attempt.execution_status == AttemptExecutionStatus::Proposed
+        || attempt.work_binding_revision_refs.len() > limit
+    {
+        return None;
+    }
+    for reference in &attempt.work_binding_revision_refs {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let key = reference.to_string();
+        let (_, JournalPayload::WorkBindingRecorded(binding)) = fact(&key, "work_binding")? else {
+            return None;
+        };
+        let operation_key = binding.operation_id.to_string();
+        let revisions = operation_binding_references(search, &operation_key, frontier).await?;
+        let Some(current) =
+            select_operation_binding(binding.operation_id, &revisions, index, frontier, deadline)
+        else {
+            continue;
+        };
+        let owner = &binding.primary_binding;
+        if current.object_id.as_deref() != Some(key.as_str())
+            || binding.assignment_status != AssignmentStatus::Resolved
+            || owner.episode_id != Some(episode)
+            || owner.attempt_id != Some(attempt.attempt_id)
+            || owner.task_id != Some(attempt.task_id)
+            || owner.workstream_id != Some(attempt.workstream_id)
+        {
+            continue;
+        }
+        let (_, JournalPayload::OperationDerived(operation)) = fact(&operation_key, "operation")?
+        else {
+            return None;
+        };
+        let occurrence_key = operation.host_occurrence_id.to_string();
+        let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) =
+            fact(&occurrence_key, "host_occurrence")?
+        else {
+            return None;
+        };
+        if operation.pairing_state != PairingState::Paired
+            || occurrence.correlation_strength != CorrelationStrength::Exact
+            || occurrence.normalization_state == NormalizationState::NormalizationConflicted
+        {
+            continue;
+        }
+        let mut sources = BTreeSet::new();
+        for source in binding
+            .evidence_refs
+            .iter()
+            .cloned()
+            .chain(binding.scope_effect_refs.iter().map(ToString::to_string))
+            .chain(
+                operation
+                    .input_source_observation_refs
+                    .iter()
+                    .chain(&operation.result_source_observation_refs)
+                    .map(ToString::to_string),
+            )
+        {
+            sources.insert(source);
+            if sources.len() > limit || Instant::now() >= deadline {
+                return None;
+            }
+        }
+        return Some(sources);
+    }
+    None
 }
 
 /// Only admit the current assignment of the named Operation, not the newest one mentioning a given effect.
