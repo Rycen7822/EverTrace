@@ -297,7 +297,10 @@ impl NormativeKey {
     }
 }
 
-fn normative_precondition(atom: &Atom, context: &ResolverContext) -> NormativeResolutionState {
+pub(crate) fn normative_precondition(
+    atom: &Atom,
+    context: &ResolverContext,
+) -> NormativeResolutionState {
     if atom.validate().is_err() || !atom.kind.is_normative() {
         return NormativeResolutionState::Inapplicable;
     }

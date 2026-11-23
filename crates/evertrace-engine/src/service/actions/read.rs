@@ -1,6 +1,11 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
-use evertrace_domain::query::{ScopeBoundary, TemporalOrdering, TemporalQualifier};
+use evertrace_domain::{
+    query::{
+        ScopeBoundary, SearchCandidate, SearchCandidateVariant, TemporalOrdering, TemporalQualifier,
+    },
+    semantic::NormativeResolutionState,
+};
 
 use crate::search::read_context::{
     RelationArchiveBudget, SearchReadAccess, is_work_search_member_kind,
@@ -35,6 +40,7 @@ struct SearchCandidateReviewInput<'a> {
     methods: &'a BTreeSet<String>,
     blocked_candidates: &'a BTreeSet<String>,
     unavailable_current: &'a BTreeSet<String>,
+    policy_states: &'a BTreeMap<String, NormativeResolutionState>,
 }
 
 impl McpActionService {
@@ -631,6 +637,7 @@ impl McpActionService {
         let mut blocked_candidates = BTreeSet::new();
         let mut methods = BTreeSet::new();
         let mut unavailable_current = BTreeSet::new();
+        let mut policy_states = BTreeMap::new();
         if let Some(candidate_context) = &candidate_context {
             let selected = candidate_context
                 .rows
@@ -710,33 +717,15 @@ impl McpActionService {
                 frontier: candidate_context.frontier,
                 ..read_access
             };
-            for candidate in &selected_candidates {
-                if blocked_candidates.contains(&candidate.candidate_id) {
-                    continue;
-                }
-                let proof = match candidate.row_variant {
-                    evertrace_domain::query::SearchCandidateVariant::EvidenceSurface => {
-                        fresh_access.check_evidence(&candidate.source_ref).await
-                    }
-                    _ => {
-                        let Some(kind) = candidate.object_kind.as_deref().filter(|kind| {
-                            crate::search::read_context::SCOPED_OBJECT_KINDS.contains(kind)
-                        }) else {
-                            continue;
-                        };
-                        if atom_revision_history && kind == "atom_revision" {
-                            fresh_access.check_revision(&candidate.candidate_id).await
-                        } else {
-                            fresh_access
-                                .check_current(&candidate.source_ref, &candidate.candidate_id, kind)
-                                .await
-                        }
-                    }
-                };
-                if proof.is_err() {
-                    blocked_candidates.insert(candidate.candidate_id.clone());
-                }
-            }
+            // Keep the bounded exact-read futures out of the retrieval/assembly stack frame.
+            policy_states = Box::pin(self.authorize_search_candidates(
+                &fresh_access,
+                &selected_candidates,
+                &mut blocked_candidates,
+                &context,
+                atom_revision_history,
+            ))
+            .await;
             if let Some(operation) = physical {
                 let rechecked = if fresh_access.frontier == read_access.frontier {
                     Box::pin(self.physical_binding_operands(
@@ -814,6 +803,7 @@ impl McpActionService {
                 methods: &methods,
                 blocked_candidates: &blocked_candidates,
                 unavailable_current: &unavailable_current,
+                policy_states: &policy_states,
             })
             .await?;
         // The original normal path reports an unreadable method proposal as
@@ -1266,6 +1256,61 @@ impl McpActionService {
             .flatten()
     }
 
+    async fn authorize_search_candidates(
+        &self,
+        access: &SearchReadAccess<'_>,
+        candidates: &[&SearchCandidate],
+        blocked: &mut BTreeSet<String>,
+        context: &SearchContext,
+        historical_atoms: bool,
+    ) -> BTreeMap<String, NormativeResolutionState> {
+        let mut policy = BTreeMap::new();
+        let now = unix_time_us_for_mcp();
+        for candidate in candidates {
+            let revision = &candidate.candidate_id;
+            if blocked.contains(revision) {
+                continue;
+            }
+            let readable =
+                if candidate.row_variant == SearchCandidateVariant::EvidenceSurface {
+                    access.check_evidence(&candidate.source_ref).await.is_ok()
+                } else {
+                    let Some(kind) = candidate.object_kind.as_deref().filter(|kind| {
+                        crate::search::read_context::SCOPED_OBJECT_KINDS.contains(kind)
+                    }) else {
+                        continue;
+                    };
+                    if historical_atoms && kind == "atom_revision" {
+                        access.check_revision(revision).await.is_ok()
+                    } else if let Ok(checked) = access
+                        .checked_current(&candidate.source_ref, revision, kind)
+                        .await
+                    {
+                        // A workspace's repository report grants read access, not current policy authority.
+                        if checked
+                            .selected
+                            .as_ref()
+                            .is_some_and(|row| row.authority.as_deref() == Some("project_policy"))
+                            && let Some(report) = &self.session_report
+                            && let Some(report) = report.read().await.as_ref()
+                            && let Some(state) = crate::search::project_policy_precondition(
+                                &checked, report, context, now,
+                            )
+                        {
+                            policy.insert(revision.clone(), state);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+            if !readable {
+                blocked.insert(revision.clone());
+            }
+        }
+        policy
+    }
+
     async fn classify_search_candidates(
         &self,
         input: SearchCandidateReviewInput<'_>,
@@ -1281,6 +1326,7 @@ impl McpActionService {
             methods,
             blocked_candidates,
             unavailable_current,
+            policy_states,
         } = input;
         let now = unix_time_us_for_mcp();
         let facets = &context.query_facets;
@@ -1316,6 +1362,20 @@ impl McpActionService {
             }
             match classify_search_candidate_rows(rows, label, candidate, now) {
                 Some(mut item) => {
+                    if let Some(state) = policy_states.get(&candidate.candidate_id) {
+                        item.applicability = Some(
+                            match state {
+                                NormativeResolutionState::Active => "true",
+                                NormativeResolutionState::Inapplicable => "false",
+                                NormativeResolutionState::ApplicabilityUnknown => "unknown",
+                                NormativeResolutionState::SupportUnavailable => {
+                                    "support_unavailable"
+                                }
+                                NormativeResolutionState::Shadowed => "shadowed",
+                            }
+                            .into(),
+                        );
+                    }
                     // Historical readings quote revisions; even a current root is not guidance.
                     if item.kind == "atom_revision" && explicit_atom_history {
                         item.partition = McpItemPartition::Evidence;
@@ -1431,11 +1491,19 @@ impl McpActionService {
         request_id: RequestId,
         label: String,
         cwd_only: bool,
-        found: evertrace_domain::query::SearchResult,
+        mut found: evertrace_domain::query::SearchResult,
         items: Vec<McpServiceItem>,
         classification_omitted: BTreeSet<String>,
         blocked_candidates: BTreeSet<String>,
     ) -> McpServiceResult {
+        if items.iter().any(|item| {
+            item.authority.as_deref() == Some("project_policy")
+                && item.applicability.as_deref() == Some("support_unavailable")
+        }) {
+            found
+                .degraded_reasons
+                .insert("project_policy_support_unavailable".into());
+        }
         let mut completeness = match found.completeness {
             RetrievalCompleteness::Complete => "complete",
             RetrievalCompleteness::Partial => "partial",
@@ -1462,6 +1530,7 @@ impl McpActionService {
                 "grounded_view_unavailable",
                 "search_access_unavailable",
                 "source_read_restricted",
+                "project_policy_support_unavailable",
             ]
             .iter()
             .any(|reason| found.degraded_reasons.contains(*reason))
@@ -1723,6 +1792,7 @@ impl McpActionService {
                 methods: &methods,
                 blocked_candidates: &blocked_candidates,
                 unavailable_current: &unavailable_current,
+                policy_states: &BTreeMap::new(),
             })
             .await?;
         Ok(Self::search_result_from_review(

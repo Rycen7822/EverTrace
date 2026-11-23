@@ -6,11 +6,10 @@ use std::{
 
 use evertrace_codex::HostProbeReport;
 use evertrace_domain::{
-    ids::SourceObservationId,
     query::SearchContext,
     revision::RevisionId,
     semantic::{
-        AtomAuthority, DescriptiveResolutionState, NormativeResolutionState,
+        Atom, AtomAuthority, DescriptiveResolutionState, NormativeResolutionState,
         ProposalAcceptanceAuthority, SemanticResolution,
     },
 };
@@ -18,7 +17,7 @@ use evertrace_store::{JournalPayload, ObjectRow, ProjectionSnapshot, SemanticCur
 
 use crate::semantic::{
     CurrentPolicyBinding, DescriptiveFactResolver, NormativeInstructionResolver, ResolverContext,
-    scope_applies,
+    normative_precondition, scope_applies,
 };
 
 use super::SearchError;
@@ -78,19 +77,17 @@ impl SemanticSearchResolution {
             && let Some(evidence) = report.current_project_policy_evidence()
         {
             for atom in &atoms {
-                if atom.authority != AtomAuthority::ProjectPolicy {
-                    continue;
-                }
-                let Some(provenance) = &atom.policy_authority_provenance else {
-                    continue;
-                };
-                for id in &atom.source_observation_refs {
-                    if let Some(binding) =
-                        policy_binding(index, *id, report, &evidence, provenance.clone())
-                    {
-                        context.current_policy_bindings.insert(binding);
-                    }
-                }
+                context
+                    .current_policy_bindings
+                    .extend(current_policy_binding(
+                        atom,
+                        report,
+                        &evidence,
+                        |reference| match index.get(reference)?.as_slice() {
+                            [row] => Some(*row),
+                            _ => None,
+                        },
+                    ));
             }
         }
         // An unreturned rule can still shadow a returned one. Its source
@@ -275,39 +272,74 @@ fn decode(row: &ObjectRow) -> Result<JournalPayload, SearchError> {
         .map_err(|_| SearchError::Corrupt)
 }
 
-fn policy_binding(
-    index: &BTreeMap<&str, Vec<&ObjectRow>>,
-    observation_id: SourceObservationId,
+fn current_policy_binding<'a>(
+    atom: &Atom,
     report: &HostProbeReport,
     evidence: &evertrace_codex::policy::PolicyEvidence,
-    provenance: evertrace_domain::semantic::PolicyAuthorityProvenance,
+    lookup: impl Fn(&str) -> Option<&'a ObjectRow>,
 ) -> Option<CurrentPolicyBinding> {
-    let observation_ref = observation_id.to_string();
-    let [row] = index.get(observation_ref.as_str())?.as_slice() else {
+    let provenance = atom.policy_authority_provenance.as_ref()?;
+    atom.source_observation_refs.iter().find_map(|id| {
+        let JournalPayload::SourceObservationRecorded(observation) =
+            decode(lookup(&id.to_string())?).ok()?
+        else {
+            return None;
+        };
+        let JournalPayload::SourceReceiptRecorded(receipt) =
+            decode(lookup(&observation.source_receipt_ref.to_string())?).ok()?
+        else {
+            return None;
+        };
+        CurrentPolicyBinding::from_verified_host_probe(
+            report,
+            evidence,
+            provenance.clone(),
+            &observation,
+            &receipt,
+        )
+        .ok()
+    })
+}
+
+/// The exact read already authorized this closure. Individual preconditions do not prove
+/// dominance over unreturned rules, so ordinary MCP must not use them to grant guidance.
+pub(crate) fn project_policy_precondition(
+    selected: &evertrace_store::projections::StoredFieldsContext,
+    report: &HostProbeReport,
+    query: &SearchContext,
+    now_us: i64,
+) -> Option<NormativeResolutionState> {
+    let JournalPayload::AtomRecorded(atom) = decode(selected.selected.as_ref()?).ok()? else {
         return None;
     };
-    let JournalPayload::SourceObservationRecorded(observation) =
-        serde_json::from_str(row.payload_json.as_deref()?).ok()?
-    else {
+    if atom.authority != AtomAuthority::ProjectPolicy {
         return None;
+    }
+    let mut context = ResolverContext {
+        task_id: query.task_id,
+        repository_instance_id: query.repository_id,
+        worktree_instance_id: query.worktree_id,
+        now_us,
+        ..ResolverContext::default()
     };
-    let receipt_ref = observation.source_receipt_ref.to_string();
-    let [row] = index.get(receipt_ref.as_str())?.as_slice() else {
-        return None;
-    };
-    let JournalPayload::SourceReceiptRecorded(receipt) =
-        serde_json::from_str(row.payload_json.as_deref()?).ok()?
-    else {
-        return None;
-    };
-    CurrentPolicyBinding::from_verified_host_probe(
-        report,
-        evidence,
-        provenance,
-        &observation,
-        &receipt,
-    )
-    .ok()
+    if let Some(evidence) = report.current_project_policy_evidence() {
+        context
+            .current_policy_bindings
+            .extend(current_policy_binding(
+                &atom,
+                report,
+                &evidence,
+                |reference| {
+                    let mut matches = selected
+                        .rows
+                        .iter()
+                        .filter(|row| row.object_id.as_deref() == Some(reference));
+                    let row = matches.next()?;
+                    matches.next().is_none().then_some(row)
+                },
+            ));
+    }
+    Some(normative_precondition(&atom, &context))
 }
 
 pub(super) fn active_rule(candidate: &evertrace_domain::query::SearchCandidate) -> bool {

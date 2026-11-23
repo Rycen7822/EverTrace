@@ -14,7 +14,7 @@ mod resolution;
 mod retrieval;
 
 pub(crate) use production::{SourceSequenceScope, TemporalPosition, TemporalReadScope};
-pub(crate) use resolution::SemanticSearchResolution;
+pub(crate) use resolution::{SemanticSearchResolution, project_policy_precondition};
 
 pub use diagnostic::{DiagnosticRetrieval, DiagnosticSession};
 pub use production::{DiagnosticFtsFailure, ProductionSearch, SearchError};

@@ -2229,6 +2229,15 @@ impl SearchReadAccess<'_> {
         revision: &str,
         kind: &str,
     ) -> Result<(), ErrorCode> {
+        self.checked_current(key, revision, kind).await.map(drop)
+    }
+
+    pub(crate) async fn checked_current(
+        &self,
+        key: &str,
+        revision: &str,
+        kind: &str,
+    ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
         let context = self.check_record(key, revision, kind).await?;
         let row = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
         if row.object_id.as_deref() != Some(key) {
@@ -2272,7 +2281,7 @@ impl SearchReadAccess<'_> {
                             .episode_revision_id
                             .is_none_or(|id| present(&id.to_string()))
                     {
-                        Ok(())
+                        Ok(context)
                     } else {
                         Err(ErrorCode::Untrusted)
                     };
@@ -2296,7 +2305,7 @@ impl SearchReadAccess<'_> {
                 return Err(ErrorCode::StoreCorrupt);
             };
             if episode.lifecycle_status != evertrace_domain::work::EpisodeLifecycle::Closed {
-                return Ok(());
+                return Ok(context);
             }
             let read_payload = |kind: &str, reference: &str| {
                 context
@@ -2330,7 +2339,7 @@ impl SearchReadAccess<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(context)
     }
 
     pub(crate) async fn check_evidence(&self, source: &str) -> Result<(), ErrorCode> {

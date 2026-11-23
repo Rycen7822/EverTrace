@@ -586,10 +586,19 @@ fn classify_object_row(
     let (partition, content_trust, applicability, authority) = match payload.as_ref() {
         Some(JournalPayload::AtomRecorded(atom)) => {
             let interval_current = atom.validity_interval.contains(now);
-            let applicability = match atom.applicability_expr {
-                evertrace_domain::semantic::ApplicabilityExpr::Always if interval_current => "true",
-                evertrace_domain::semantic::ApplicabilityExpr::Always => "false",
-                _ => "unknown",
+            let applicability = if atom.authority
+                == evertrace_domain::semantic::AtomAuthority::ProjectPolicy
+            {
+                // The stored authority is provenance, not current Host readback.
+                "support_unavailable"
+            } else {
+                match atom.applicability_expr {
+                    evertrace_domain::semantic::ApplicabilityExpr::Always if interval_current => {
+                        "true"
+                    }
+                    evertrace_domain::semantic::ApplicabilityExpr::Always => "false",
+                    _ => "unknown",
+                }
             };
             let normative = is_current && normative_eligible(atom, now);
             let trust = match atom.authority {
