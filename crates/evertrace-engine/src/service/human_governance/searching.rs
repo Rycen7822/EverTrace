@@ -13,7 +13,9 @@ use crate::search::read_context::{
     operation_binding_read, repository_operation_read, search_observation_access,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 22;
+use crate::search::TASK_WORKSTREAM_RELATION;
+
+const SEARCH_HIT_ORDER_REVISION: u32 = 23;
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
@@ -110,6 +112,19 @@ fn support_anchor<'a>(
             )
         }))
     .then_some(anchor)
+}
+
+fn task_membership_anchor(
+    selection: MemoryScopeSelection,
+    text: &str,
+    facets: &QueryFacetSet,
+) -> Option<evertrace_domain::ids::TaskId> {
+    let task = closed_exact_anchor(text, facets)?.parse().ok()?;
+    (facets.temporal_mode == TemporalMode::Current
+        && facets.relation_requirements.as_slice() == [TASK_WORKSTREAM_RELATION]
+        && (selection == MemoryScopeSelection::All
+            || selection == MemoryScopeSelection::Task { task_id: task }))
+    .then_some(task)
 }
 
 fn episode_assignment_anchor<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a str> {
@@ -1816,7 +1831,49 @@ impl HumanGovernanceService {
             let mut relation_archive_budget = RelationArchiveBudget::default();
             let mut relation_archive_gap = false;
             let mut relation_archive_sources = BTreeSet::new();
+            let task_path = if let Some(task) =
+                task_membership_anchor(query.selection, &protected.text, &protected.facets)
+            {
+                let access = crate::search::read_context::SearchReadAccess {
+                    writer: &self.writer,
+                    authority: RepositoryReadAuthority::retained(report.as_ref()),
+                    selected_task: Some(task),
+                    frontier: snapshot.frontier,
+                    config_hash: self.effective_config_hash,
+                    deadline,
+                };
+                let proof = Box::pin(access.current_task_workstreams(
+                    &search,
+                    task,
+                    budget().candidates_remaining as usize,
+                    &runtime.cas_dir,
+                    &mut relation_archive_budget,
+                ))
+                .await;
+                let path = if let Some(proof) = proof {
+                    refs.extend(
+                        proof
+                            .rows
+                            .into_iter()
+                            .filter_map(|row| row.current_revision_id),
+                    );
+                    relation_archive_gap = proof.archive_gap;
+                    relation_archive_sources.extend(proof.archive_sources);
+                    unavailable |= proof.access_gap;
+                    proof.path
+                } else {
+                    unavailable = true;
+                    RelationRead {
+                        missing: BTreeSet::from([TASK_WORKSTREAM_RELATION]),
+                        ..Default::default()
+                    }
+                };
+                Some(std::sync::Arc::new(path))
+            } else {
+                None
+            };
             let observation_access = if research.is_none()
+                && task_path.is_none()
                 && episode_assignment.is_none()
                 && !exact_lineage
                 && !exact_atom_history
@@ -1884,7 +1941,7 @@ impl HumanGovernanceService {
                             .filter_map(|id| research_head(&index, &id.to_string())),
                     ),
                 )
-            } else if exact_lineage {
+            } else if exact_lineage || task_path.is_some() {
                 Box::new(std::iter::empty())
             } else {
                 Box::new(snapshot.data_rows())
@@ -2283,20 +2340,21 @@ impl HumanGovernanceService {
                     checks.extend(scope.positions.keys().cloned());
                 }
             }
-            let (recall_sources, recall_incomplete, matched) = if exact_atom_history {
-                // An explicitly nominated immutable predecessor path does not ask for live Recall or cue matches.
-                Default::default()
-            } else {
-                let (sources, recall_checks, incomplete) = self
-                    .recall_source_refs(&snapshot, &index, &refs, deadline)
-                    .await?;
-                let matched = self
-                    .matched_cue_sources(&snapshot, &index, &refs, &context, deadline)
-                    .await?;
-                checks.extend(recall_checks);
-                checks.extend(matched.checks.iter().cloned());
-                (sources, incomplete, matched)
-            };
+            let (recall_sources, recall_incomplete, matched) =
+                if exact_atom_history || task_path.is_some() {
+                    // A closed operand path does not ask for live Recall or cue matches.
+                    Default::default()
+                } else {
+                    let (sources, recall_checks, incomplete) = self
+                        .recall_source_refs(&snapshot, &index, &refs, deadline)
+                        .await?;
+                    let matched = self
+                        .matched_cue_sources(&snapshot, &index, &refs, &context, deadline)
+                        .await?;
+                    checks.extend(recall_checks);
+                    checks.extend(matched.checks.iter().cloned());
+                    (sources, incomplete, matched)
+                };
             let mut source_references = context.query_facets.target_anchors.clone();
             source_references.extend(context.query_facets.exact_identifiers.iter().cloned());
             if index.contains_key(context.protected_query.as_str()) {
@@ -2492,7 +2550,7 @@ impl HumanGovernanceService {
                 });
             let mut production = crate::search::ProductionSearch::new(search.clone())
                 .with_canonical_sources(snapshot.frontier, canonical_sources)
-                .with_relation_read(lineage.clone().or(support))
+                .with_relation_read(lineage.clone().or(support).or(task_path))
                 .with_recall_sources(recall_sources)
                 .with_matched_sources(matched.references, matched.contexts)
                 .with_sequence_scope(sequence_scope)

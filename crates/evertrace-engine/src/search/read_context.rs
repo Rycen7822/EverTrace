@@ -1059,7 +1059,7 @@ pub(crate) struct LineageQuery {
     pub current_only: bool,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct RelationRead {
     pub rows: Vec<evertrace_store::SearchProjectionRow>,
     pub edges: Vec<(String, String, String)>,
@@ -1076,6 +1076,15 @@ impl RelationRead {
             .iter()
             .any(|row| row.candidate_id.as_deref() == Some(reference))
     }
+}
+
+#[derive(Default)]
+pub(crate) struct TaskWorkstreamRead {
+    pub rows: Vec<ObjectRow>,
+    pub path: RelationRead,
+    pub archive_sources: BTreeSet<String>,
+    pub archive_gap: bool,
+    pub access_gap: bool,
 }
 
 /// Resolve the frozen contract and current validation for one explicitly selected successor.
@@ -2547,13 +2556,13 @@ impl SearchReadAccess<'_> {
         rows: &[ObjectRow],
         cas_dir: &std::path::Path,
         archive: &mut RelationArchiveBudget,
-    ) -> bool {
+    ) -> Result<BTreeSet<String>, ErrorCode> {
         let observations = references
             .iter()
             .filter(|id| id.parse::<SourceObservationId>().is_ok())
             .cloned()
             .collect::<BTreeSet<_>>();
-        observations.is_empty()
+        if observations.is_empty()
             || check_relation_archive(
                 &observations,
                 self.writer,
@@ -2563,6 +2572,14 @@ impl SearchReadAccess<'_> {
                 self.deadline,
             )
             .await
+        {
+            return Ok(observations);
+        }
+        Err(if Instant::now() >= self.deadline {
+            ErrorCode::ResourceExhausted
+        } else {
+            ErrorCode::NotFound
+        })
     }
 
     pub(crate) async fn checked_workstream(
@@ -2570,23 +2587,27 @@ impl SearchReadAccess<'_> {
         id: evertrace_domain::ids::WorkstreamId,
         cas_dir: &std::path::Path,
         archive: &mut RelationArchiveBudget,
-    ) -> Option<(ObjectRow, Box<evertrace_domain::work::Workstream>)> {
+    ) -> Result<
+        (
+            ObjectRow,
+            Box<evertrace_domain::work::Workstream>,
+            BTreeSet<String>,
+        ),
+        ErrorCode,
+    > {
         let mut context =
-            Box::pin(self.checked_current_reference(&id.to_string(), None, "workstream"))
-                .await
-                .ok()?;
-        let row = context.selected.take()?;
-        let JournalPayload::WorkstreamRecorded(work) = decode_search_work(&row).ok()? else {
-            return None;
+            Box::pin(self.checked_current_reference(&id.to_string(), None, "workstream")).await?;
+        let row = context.selected.take().ok_or(ErrorCode::StoreCorrupt)?;
+        let JournalPayload::WorkstreamRecorded(work) = decode_search_work(&row)? else {
+            return Err(ErrorCode::StoreCorrupt);
         };
-        if work.workstream_id != id
-            || !self
-                .checked_work_archive(&work.worktree_lineage_refs, &context.rows, cas_dir, archive)
-                .await
-        {
-            return None;
+        if work.workstream_id != id {
+            return Err(ErrorCode::StoreCorrupt);
         }
-        Some((row, work))
+        let sources = self
+            .checked_work_archive(&work.worktree_lineage_refs, &context.rows, cas_dir, archive)
+            .await?;
+        Ok((row, work, sources))
     }
 
     pub(crate) async fn current_task_workstreams(
@@ -2596,7 +2617,7 @@ impl SearchReadAccess<'_> {
         slots: usize,
         cas_dir: &std::path::Path,
         archive: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+    ) -> Option<TaskWorkstreamRead> {
         use super::TASK_WORKSTREAM_RELATION as KIND;
         if self.selected_task != Some(task) || !(2..=32).contains(&slots) {
             return None;
@@ -2609,12 +2630,21 @@ impl SearchReadAccess<'_> {
         let JournalPayload::TaskRecorded(fact) = decode_search_work(&row).ok()? else {
             return None;
         };
-        if fact.task_id != task
-            || !self
-                .checked_work_archive(&fact.request_root_refs, &root.rows, cas_dir, archive)
-                .await
-        {
+        if fact.task_id != task {
             return None;
+        }
+        let mut proof = TaskWorkstreamRead::default();
+        match self
+            .checked_work_archive(&fact.request_root_refs, &root.rows, cas_dir, archive)
+            .await
+        {
+            Ok(sources) => proof.archive_sources = sources,
+            Err(ErrorCode::NotFound) => {
+                proof.archive_gap = true;
+                proof.path.missing.insert(KIND);
+                return Some(proof);
+            }
+            Err(_) => return None,
         }
         let read = async {
             let snapshot = search
@@ -2641,12 +2671,7 @@ impl SearchReadAccess<'_> {
             tokio::time::timeout_at(tokio::time::Instant::from_std(self.deadline), read)
                 .await
                 .ok()??;
-        let mut rows = vec![row];
-        let mut path = RelationRead {
-            rows: Vec::new(),
-            edges: Vec::new(),
-            missing: BTreeSet::new(),
-        };
+        proof.rows.push(row);
         let discovered = neighbours.edges.len();
         for edge in neighbours.edges {
             let child = edge.target_id?;
@@ -2655,21 +2680,21 @@ impl SearchReadAccess<'_> {
             {
                 return None;
             }
-            let Some((row, stream)) =
-                Box::pin(self.checked_workstream(child.parse().ok()?, cas_dir, archive)).await
-            else {
-                continue;
-            };
-            if stream.task_id != task {
-                return None;
+            match Box::pin(self.checked_workstream(child.parse().ok()?, cas_dir, archive)).await {
+                Ok((row, stream, sources)) if stream.task_id == task => {
+                    proof.path.edges.push((key.clone(), child, KIND.into()));
+                    proof.rows.push(row);
+                    proof.archive_sources.extend(sources);
+                }
+                Err(ErrorCode::NotFound) => proof.archive_gap = true,
+                Err(ErrorCode::Untrusted) => proof.access_gap = true,
+                _ => return None,
             }
-            path.edges.push((key.clone(), child, KIND.into()));
-            rows.push(row);
         }
-        if discovered == 0 || path.edges.len() < discovered || discovered == slots {
-            path.missing.insert(KIND);
+        if discovered == 0 || proof.path.edges.len() < discovered || discovered == slots {
+            proof.path.missing.insert(KIND);
         }
-        Some((rows, path))
+        Some(proof)
     }
 
     pub(crate) async fn check_evidence(&self, source: &str) -> Result<(), ErrorCode> {

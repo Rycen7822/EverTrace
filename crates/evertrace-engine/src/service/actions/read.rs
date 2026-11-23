@@ -1340,16 +1340,15 @@ impl McpActionService {
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::CurrentWorkRelation;
         match relation {
-            CurrentWorkRelation::TaskWorkstream(task) => {
-                Box::pin(access.current_task_workstreams(
-                    &self.search_index,
-                    task,
-                    slots,
-                    &self.runtime_snapshot.cas_dir,
-                    archive,
-                ))
-                .await
-            }
+            CurrentWorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
+                &self.search_index,
+                task,
+                slots,
+                &self.runtime_snapshot.cas_dir,
+                archive,
+            ))
+            .await
+            .map(|proof| (proof.rows, proof.path)),
             CurrentWorkRelation::WorkstreamEpisode(workstream) => {
                 Box::pin(self.workstream_episode_operands(scope, access, workstream, archive)).await
             }
@@ -1387,12 +1386,13 @@ impl McpActionService {
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::read_context::{RelationRead, current_workstream_episode};
         let key = workstream.to_string();
-        let (root, work) = Box::pin(access.checked_workstream(
+        let (root, work, _) = Box::pin(access.checked_workstream(
             workstream,
             &self.runtime_snapshot.cas_dir,
             archive,
         ))
-        .await?;
+        .await
+        .ok()?;
         if !Self::work_relation_in_scope(scope, access, &root) {
             return None;
         }

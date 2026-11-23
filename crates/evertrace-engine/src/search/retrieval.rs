@@ -752,6 +752,7 @@ impl NativeRetrieval<'_> {
                     && !matches!(
                         kind.as_str(),
                         SNAPSHOT_VERIFICATION_RESULT
+                            | super::TASK_WORKSTREAM_RELATION
                             | evertrace_domain::query::SUCCESSOR_SUPPORT_CONTRACT
                             | evertrace_domain::query::SUPPORT_CONTRACT_EVIDENCE
                     )
@@ -764,20 +765,7 @@ impl NativeRetrieval<'_> {
             && !self.objects.current_only
             && !self.context.query_facets.target_anchors.is_empty()
             && kinds.as_slice() == [super::ATOM_SUPERSEDES];
-        let task_root = match facets.target_anchors.as_slice() {
-            [root]
-                if facets.temporal_mode == TemporalMode::Current
-                    && facets.target_anchors == facets.exact_identifiers
-                    && persisted_kinds == [super::TASK_WORKSTREAM_RELATION]
-                    && root.parse::<evertrace_domain::ids::TaskId>().is_ok() =>
-            {
-                Some(root)
-            }
-            _ => None,
-        };
-        let direction = if task_root.is_some() {
-            RelationDirection::Outgoing
-        } else if fixed_revision_operands {
+        let direction = if fixed_revision_operands {
             // Unnominated neighbours must not spend the relation lookahead of a closed operand set.
             RelationDirection::WithinSources
         } else if predecessors {
@@ -795,7 +783,7 @@ impl NativeRetrieval<'_> {
             frontier.retain(|id| self.context.query_facets.target_anchors.contains(id));
         }
         self.result.layer = RetrievalLayer::D;
-        let hops = if ordinary_dispute || task_root.is_some() {
+        let hops = if ordinary_dispute || kinds.as_slice() == [super::TASK_WORKSTREAM_RELATION] {
             self.result.budget.hops_remaining.min(1)
         } else {
             self.result.budget.hops_remaining
@@ -809,29 +797,11 @@ impl NativeRetrieval<'_> {
                 break;
             }
             self.result.budget.hops_remaining -= 1;
-            let sources: Vec<_> = frontier
-                .difference(&visited)
-                .filter(|id| task_root.is_none_or(|root| *id == root))
-                .take(64)
-                .cloned()
-                .collect();
-            if sources.is_empty() {
-                break;
-            }
+            let sources: Vec<_> = frontier.difference(&visited).take(64).cloned().collect();
             visited.extend(sources.iter().cloned());
-            let relation_limit = if task_root.is_some() {
-                self.remaining().min(64)
-            } else {
-                64
-            };
             let mut edges = match self
                 .deadline
-                .run(snapshot.adjacent_relations(
-                    &sources,
-                    &persisted_kinds,
-                    direction,
-                    relation_limit + 1,
-                ))
+                .run(snapshot.adjacent_relations(&sources, &persisted_kinds, direction, 65))
                 .await
             {
                 Ok(Ok(Some(neighbours))) => {
@@ -874,14 +844,10 @@ impl NativeRetrieval<'_> {
                         }),
                 );
             }
-            if edges.len() > relation_limit {
+            if edges.len() > 64 {
                 self.degraded("relation_fanout_truncated");
-                if task_root.is_some() {
-                    incomplete.insert(super::TASK_WORKSTREAM_RELATION.into());
-                } else {
-                    edges.truncate(relation_limit);
-                }
             }
+            edges.truncate(64);
             let targets = edges
                 .iter()
                 .filter_map(|edge| {
