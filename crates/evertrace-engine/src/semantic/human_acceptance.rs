@@ -348,7 +348,8 @@ impl HumanAcceptanceService {
                     .map_err(|_| HumanGovernanceError::Store)?;
                 continue;
             }
-            if inactive_unchanged_procedure(&snapshot, proposal)?
+            if !global_atom_creation_support_current(&snapshot, &view, proposal)?
+                || inactive_unchanged_procedure(&snapshot, proposal)?
                 || !self
                     .replacement_supports_accessible(&snapshot, &view, proposal)
                     .await?
@@ -435,9 +436,7 @@ impl HumanAcceptanceService {
         };
         if !accessible
             || (intent.reauthorization.is_some()
-                && !crate::HumanGovernanceService::web_reauthorization_support_current_at(
-                    snapshot, view, reviewed,
-                )?)
+                && !global_atom_creation_support_current(snapshot, view, reviewed)?)
             || !Box::pin(authored_creation_scope_current(
                 &service, snapshot, reviewed,
             ))
@@ -671,9 +670,7 @@ impl HumanAcceptanceService {
             || ((intent.edit().is_some() || intent.reauthorization.is_some())
                 && !service.proposal_accessible(&snapshot, proposal).await?)
             || (intent.reauthorization.is_some()
-                && !crate::HumanGovernanceService::web_reauthorization_support_current_at(
-                    &snapshot, &view, proposal,
-                )?)
+                && !global_atom_creation_support_current(&snapshot, &view, proposal)?)
         {
             return Ok(conflict());
         }
@@ -1675,6 +1672,11 @@ impl HumanAcceptanceService {
                 reason: "atomic_tui_acceptance_source_unavailable",
             });
         };
+        if !global_atom_creation_support_current(snapshot, view, proposal)? {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "global_atom_creation_support_unavailable",
+            });
+        }
         if inactive_unchanged_procedure(snapshot, proposal)? {
             return Ok(HumanActionOutcome::Unavailable {
                 reason: "existing_procedure_not_active",
@@ -1952,6 +1954,35 @@ fn deletion_admission(
     ObjectDeletionCandidateAdmissionView::from_snapshot(snapshot)
         .and_then(|admission| admission.classify_proposal(proposal, base))
         .map_err(|_| HumanGovernanceError::Store)
+}
+
+pub(crate) fn global_atom_creation_support_current(
+    snapshot: &ProjectionSnapshot,
+    view: &SemanticCurrentView,
+    proposal: &RevisionProposal,
+) -> Result<bool, HumanGovernanceError> {
+    use evertrace_domain::{purge::ObjectDeletionTarget, semantic::AtomLifecycleStatus};
+
+    let Some(draft) = proposal.global_atom_creation_draft() else {
+        return Ok(true);
+    };
+    if draft.supports_revision_refs.is_empty() {
+        return Ok(false);
+    }
+    let deletions = ObjectDeletionCurrentView::from_snapshot(snapshot)
+        .map_err(|_| HumanGovernanceError::Store)?;
+    Ok(draft.supports_revision_refs.iter().all(|revision| {
+        view.atom_revisions.get(revision).is_some_and(|atom| {
+            atom.lifecycle_status == AtomLifecycleStatus::Active
+                && view
+                    .atoms
+                    .get(&atom.atom_id)
+                    .is_some_and(|current| current.revision_id == *revision)
+                && !deletions.events.contains_key(&ObjectDeletionTarget::Atom {
+                    atom_id: atom.atom_id,
+                })
+        })
+    }))
 }
 
 pub(crate) fn proposal_acceptance_eligibility(

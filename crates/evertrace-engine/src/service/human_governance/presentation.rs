@@ -1,4 +1,5 @@
 use super::*;
+use crate::semantic::human_acceptance::global_atom_creation_support_current;
 
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(
@@ -217,33 +218,7 @@ impl HumanGovernanceService {
         }
         let view = SemanticCurrentView::from_snapshot(&snapshot)
             .map_err(|_| HumanGovernanceError::Store)?;
-        Self::web_reauthorization_support_current_at(&snapshot, &view, proposal)
-    }
-
-    pub(crate) fn web_reauthorization_support_current_at(
-        snapshot: &ProjectionSnapshot,
-        view: &SemanticCurrentView,
-        proposal: &RevisionProposal,
-    ) -> Result<bool, HumanGovernanceError> {
-        use evertrace_domain::semantic::AtomLifecycleStatus;
-        let Some(draft) = proposal.global_atom_creation_draft() else {
-            return Ok(true);
-        };
-        let deletions = ObjectDeletionCurrentView::from_snapshot(snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        Ok(!draft.supports_revision_refs.is_empty()
-            && draft.supports_revision_refs.iter().all(|revision| {
-                view.atom_revisions.get(revision).is_some_and(|atom| {
-                    atom.lifecycle_status == AtomLifecycleStatus::Active
-                        && view
-                            .atoms
-                            .get(&atom.atom_id)
-                            .is_some_and(|current| current.revision_id == *revision)
-                        && !deletions.events.contains_key(&ObjectDeletionTarget::Atom {
-                            atom_id: atom.atom_id,
-                        })
-                })
-            }))
+        global_atom_creation_support_current(&snapshot, &view, proposal)
     }
 
     pub async fn web_procedure_edit_coverage(
