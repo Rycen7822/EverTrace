@@ -1702,7 +1702,7 @@ impl McpActionService {
             let mut binding = evertrace_store::query::canonical_work_binding_source(row).ok()?;
             let reference = binding.candidate_id.as_deref()?;
             let closure = access
-                .check_record(reference, reference, "work_binding")
+                .check_binding_in_scope(reference, selected_scope)
                 .await
                 .ok()?;
             let row = closure.selected.as_ref()?;

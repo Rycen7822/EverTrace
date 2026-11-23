@@ -2336,12 +2336,30 @@ fn work_search_authorization_rows(
     let Some([task_row]) = index.get(task).map(Vec::as_slice) else {
         return Err(ErrorCode::Untrusted);
     };
-    let JournalPayload::TaskRecorded(task_fact) = decode_search_work(task_row)? else {
+    let physical = physical_read_index(rows);
+    verify_task_request_roots(task_row, rows, &physical)?;
+    let mut scoped = rows.to_vec();
+    for row in &mut scoped {
+        if row.row_id == root.row_id
+            || row.task_id.as_deref() == Some(task)
+                && matches!(row.object_kind.as_deref(), Some("task" | "workstream"))
+                && structural_work_search_fact(task, row, &decode_search_work(row)?, false)
+        {
+            row.task_id = None;
+        }
+    }
+    Ok(Some(scoped))
+}
+
+// A structural Task reference still requires its real request sources, not every repository membership.
+fn verify_task_request_roots(
+    task: &ObjectRow,
+    rows: &[ObjectRow],
+    physical: &BTreeMap<&str, Vec<&ObjectRow>>,
+) -> Result<(), ErrorCode> {
+    let JournalPayload::TaskRecorded(task_fact) = decode_search_work(task)? else {
         return Err(ErrorCode::StoreCorrupt);
     };
-    // The Task row is structural in this selection, but its actual request sources remain dependencies.
-    // The canonical selector has already applied suppression and deletion to the packet.
-    let physical = physical_read_index(rows);
     let root_refs = &task_fact.request_root_refs;
     let goal_aliases = root_refs
         .iter()
@@ -2376,12 +2394,60 @@ fn work_search_authorization_rows(
     }) {
         return Err(ErrorCode::Untrusted);
     }
+    Ok(())
+}
+
+fn binding_shard_authorization_rows(
+    root: &ObjectRow,
+    rows: &[ObjectRow],
+    scope: evertrace_domain::query::MemoryScopeSelection,
+) -> Result<Option<Vec<ObjectRow>>, ErrorCode> {
+    let JournalPayload::WorkBindingRecorded(binding) = decode_search_work(root)? else {
+        return Err(ErrorCode::StoreCorrupt);
+    };
+    let primary = &binding.primary_binding;
+    if !binding.secondary_bindings.is_empty()
+        || primary.attempt_id.is_some()
+        || primary.experiment_run_id.is_some()
+        || primary.competing_group_id.is_some()
+    {
+        return Ok(None);
+    }
+    let index = physical_read_index(rows);
+    let Some(repository) = operation_binding_read(root, &index)
+        .filter(|proof| proof.matches_physical_scope(scope))
+        .and_then(|proof| proof.shard()?.0)
+        .map(|id| id.to_string())
+    else {
+        return Ok(None);
+    };
+    let (Some(task), Some(stream)) = (primary.task_id, primary.workstream_id) else {
+        return Ok(None);
+    };
+    let (task, stream) = (task.to_string(), stream.to_string());
+    let episode = primary.episode_id.map(|id| id.to_string());
+    let Some([task_row]) = index.get(task.as_str()).map(Vec::as_slice) else {
+        return Err(ErrorCode::Untrusted);
+    };
+    verify_task_request_roots(task_row, rows, &index)?;
     let mut scoped = rows.to_vec();
     for row in &mut scoped {
-        if row.row_id == root.row_id
-            || row.task_id.as_deref() == Some(task)
-                && matches!(row.object_kind.as_deref(), Some("task" | "workstream"))
-                && structural_work_search_fact(task, row, &decode_search_work(row)?, false)
+        // Only the selected assignment's structural chain. All its sources and named scopes still
+        // go through the ordinary closure; other Work in that closure does not inherit this rule.
+        let primary_member = row.repository_id.as_ref() == Some(&repository)
+            && match row.object_kind.as_deref() {
+                Some("workstream") => row.object_id.as_ref() == Some(&stream),
+                Some("work_episode") => {
+                    episode.is_some()
+                        && row.object_id == episode
+                        && row.workstream_id.as_ref() == Some(&stream)
+                }
+                _ => false,
+            };
+        if row.task_id.as_ref() == Some(&task)
+            && (row.row_id == task_row.row_id
+                || primary_member
+                || (row.row_id == root.row_id && row.repository_id.as_ref() == Some(&repository)))
         {
             row.task_id = None;
         }
@@ -2512,6 +2578,7 @@ impl SearchReadAccess<'_> {
             }),
             Some(revision),
             Some("atom_revision"),
+            None,
         )
         .await
     }
@@ -2551,7 +2618,7 @@ impl SearchReadAccess<'_> {
         revision: Option<&str>,
         kind: &str,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
-        let context = self.check_current_record(key, revision, kind).await?;
+        let context = self.check_current_record(key, revision, kind, None).await?;
         let row = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
         if row.object_id.as_deref() != Some(key) {
             return Err(ErrorCode::StoreCorrupt);
@@ -2846,7 +2913,20 @@ impl SearchReadAccess<'_> {
         revision: &str,
         kind: &str,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
-        self.check_current_record(key, Some(revision), kind).await
+        self.check_current_record(key, Some(revision), kind, None)
+            .await
+    }
+
+    pub(crate) async fn check_binding_in_scope(
+        &self,
+        reference: &str,
+        scope: evertrace_domain::query::MemoryScopeSelection,
+    ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
+        use evertrace_domain::query::MemoryScopeSelection as Scope;
+        let shard =
+            matches!(scope, Scope::Repository { .. } | Scope::Worktree { .. }).then_some(scope);
+        self.check_current_record(reference, Some(reference), "work_binding", shard)
+            .await
     }
 
     async fn check_current_record(
@@ -2854,6 +2934,7 @@ impl SearchReadAccess<'_> {
         key: &str,
         revision: Option<&str>,
         kind: &str,
+        binding_scope: Option<evertrace_domain::query::MemoryScopeSelection>,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
         let query = ExactReadQuery::Record(ExactRecordQuery {
             reference: ExactRecordRef {
@@ -2865,7 +2946,7 @@ impl SearchReadAccess<'_> {
             expected_data_identity: None,
             expected_selection: None,
         });
-        self.check(query, revision, Some(kind)).await
+        self.check(query, revision, Some(kind), binding_scope).await
     }
 
     async fn checked_support_root(
@@ -2906,6 +2987,7 @@ impl SearchReadAccess<'_> {
             }),
             Some(revision),
             kind,
+            None,
         )
         .await
     }
@@ -2915,6 +2997,7 @@ impl SearchReadAccess<'_> {
         query: ExactReadQuery,
         revision: Option<&str>,
         kind: Option<&str>,
+        binding_scope: Option<evertrace_domain::query::MemoryScopeSelection>,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
         let read = async {
             let (cancelled, _cancel_on_drop) =
@@ -2946,16 +3029,14 @@ impl SearchReadAccess<'_> {
             if context.source_suppressed {
                 return Err(ErrorCode::Untrusted);
             }
-            let scoped =
-                if kind.is_some_and(|kind| kind == "task" || is_work_search_member_kind(kind)) {
-                    work_search_authorization_rows(
-                        context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?,
-                        &context.rows,
-                        self.selected_task,
-                    )?
-                } else {
-                    None
-                };
+            let root = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
+            let scoped = if let Some(scope) = binding_scope {
+                binding_shard_authorization_rows(root, &context.rows, scope)?
+            } else if kind.is_some_and(|kind| kind == "task" || is_work_search_member_kind(kind)) {
+                work_search_authorization_rows(root, &context.rows, self.selected_task)?
+            } else {
+                None
+            };
             // An exact source uses the Task row for association metadata only.
             let refs = scoped
                 .as_deref()
