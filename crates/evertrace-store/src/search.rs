@@ -349,6 +349,35 @@ impl SearchSnapshot {
             .await
     }
 
+    /// Current normative metadata for only the named Task and Worktree. No lexical channel is used.
+    pub async fn scoped_rule_rows(
+        &self,
+        task: Option<evertrace_domain::ids::TaskId>,
+        worktree: Option<evertrace_domain::ids::WorktreeId>,
+        limit: usize,
+    ) -> Result<Vec<SearchProjectionRow>, StoreError> {
+        if !(1..=33).contains(&limit) || self.frontier != self.authoritative_frontier {
+            return Err(StoreError::InvalidInput);
+        }
+        if task.is_none() && worktree.is_none() {
+            return Ok(Vec::new());
+        }
+        let scope = SearchHardFilter {
+            task_id: task.map(|id| id.to_string()),
+            worktree_id: worktree.map(|id| id.to_string()),
+            object_only: true,
+            current_only: true,
+            object_kind: Some("atom_revision".into()),
+            lifecycle: Some("active".into()),
+            ..Default::default()
+        };
+        let predicate = append_filter(
+            filter_sql(&scope),
+            "epistemic = 'not_applicable' AND (authority = 'user_explicit' OR authority = 'project_policy')".into(),
+        );
+        query_rows(&self.table, predicate, limit, None).await
+    }
+
     /// Exact compiled Core for the resolved repository and global scope, at this search pin.
     pub async fn core_projections(
         &self,

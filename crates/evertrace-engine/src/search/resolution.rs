@@ -387,11 +387,12 @@ fn rule_precondition(
     })
 }
 
-/// Compile only authorized, applicable rules from the existing active L3 projections.
-pub(crate) async fn scoped_core_semantics(
+/// Resolve the verified scope's rules and existing active L3 as one structured channel.
+pub(crate) async fn scoped_rule_semantics(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
     query: &mut SearchContext,
+    inherit_task: bool,
     now: i64,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
 ) -> SemanticSearchResolution {
@@ -402,6 +403,17 @@ pub(crate) async fn scoped_core_semantics(
         core_members: BTreeMap::new(),
         incomplete: false,
     };
+    let mut current = query.clone();
+    if !inherit_task
+        || !matches!(
+            query.query_anchor.binding_strength,
+            evertrace_domain::query::QueryBindingStrength::Exact
+                | evertrace_domain::query::QueryBindingStrength::ConnectionScoped
+        )
+    {
+        current.task_id = None;
+    }
+    let cap = query.budget.candidates_remaining as usize;
     let discovery = async {
         let snapshot = index
             .snapshot_after_validated_frontier(access.frontier)
@@ -412,10 +424,18 @@ pub(crate) async fn scoped_core_semantics(
         {
             return None;
         }
-        snapshot.core_projections(query.repository_id).await.ok()?
+        let rows = snapshot
+            .scoped_rule_rows(current.task_id, current.worktree_id, cap + 1)
+            .await
+            .ok()?;
+        let projections = snapshot
+            .core_projections(current.repository_id)
+            .await
+            .ok()??;
+        Some((rows, projections))
     };
     let expires = tokio::time::Instant::from_std(access.deadline);
-    let Some(projections) = tokio::time::timeout_at(expires, discovery)
+    let Some((scoped, mut projections)) = tokio::time::timeout_at(expires, discovery)
         .await
         .ok()
         .flatten()
@@ -423,22 +443,57 @@ pub(crate) async fn scoped_core_semantics(
         semantics.incomplete = true;
         return semantics;
     };
-    // Do not activate an arbitrary prefix, and do not spend exact reads when the cohort cannot fit.
-    let count = projections
-        .iter()
-        .map(|core| core.active_membership_revision_ids.len())
-        .sum::<usize>();
-    if count > query.budget.candidates_remaining as usize {
+    // Do not activate an arbitrary prefix. Lower-scoped Core can be skipped, but not
+    // used as proof against an unexamined explicit replacement.
+    if scoped.len() > cap {
         semantics.incomplete = true;
         return semantics;
     }
     let mut rules = BTreeMap::new();
+    let mut roots = BTreeSet::new();
+    for row in scoped {
+        let (Some(id), Some(key)) = (row.candidate_id, row.source_ref) else {
+            semantics.incomplete = true;
+            continue;
+        };
+        let proof = async {
+            let selected = access
+                .checked_current(&key, &id, "atom_revision")
+                .await
+                .ok()?;
+            read_rule_precondition(&selected, report, &current, now).await
+        };
+        match tokio::time::timeout_at(expires, proof).await {
+            Ok(Some(rule)) => {
+                semantics.incomplete |= unproved_rule(&rule);
+                roots.insert(id.clone());
+                rules.insert(id, rule);
+            }
+            Ok(None) => semantics.incomplete = true,
+            Err(_) => {
+                semantics.incomplete = true;
+                return semantics;
+            }
+        }
+    }
+    let local = rules
+        .values()
+        .filter(|rule| rule.state == NormativeResolutionState::Active)
+        .count();
+    let core = projections
+        .iter()
+        .map(|core| core.active_membership_revision_ids.len())
+        .sum::<usize>();
+    if local + core > cap {
+        semantics.incomplete = true;
+        projections.clear();
+    }
     for projection in projections {
         for revision in projection.active_membership_revision_ids {
             let scope = &projection.scope_identity;
             let proof = tokio::time::timeout_at(
                 expires,
-                checked_core_rule(access, scope, revision, report, query, now),
+                checked_core_rule(access, scope, revision, report, &current, now),
             )
             .await;
             match proof {
@@ -449,13 +504,8 @@ pub(crate) async fn scoped_core_semantics(
                     semantics
                         .core_members
                         .insert(id.clone(), (scope.clone(), revision));
-                    if matches!(
-                        rule.state,
-                        NormativeResolutionState::ApplicabilityUnknown
-                            | NormativeResolutionState::SupportUnavailable
-                    ) {
-                        semantics.incomplete = true;
-                    }
+                    semantics.incomplete |= unproved_rule(&rule);
+                    roots.insert(id.clone());
                     rules.insert(id, rule);
                 }
                 _ => semantics.incomplete = true,
@@ -463,11 +513,10 @@ pub(crate) async fn scoped_core_semantics(
         }
     }
     let admitted = semantics.core_members.keys().cloned().collect();
-    let context = query.clone();
     let (cohort, explicit) = resolve_scoped_rules(
         index,
         access,
-        &context,
+        &current,
         now,
         report,
         &mut rules,
@@ -481,16 +530,33 @@ pub(crate) async fn scoped_core_semantics(
             .get(id)
             .is_some_and(|rule| rule.state == NormativeResolutionState::Active)
     });
-    for (id, (scope, _)) in &semantics.core_members {
-        semantics.states.insert(
-            id.clone(),
-            SemanticResolution::Normative(NormativeResolutionState::Active),
-        );
-        if *scope == CoreScopeIdentity::Global {
-            semantics.inherited_global_constraints.insert(id.clone());
+    for id in roots {
+        if rules
+            .get(&id)
+            .is_some_and(|rule| rule.state == NormativeResolutionState::Active)
+        {
+            if semantics
+                .core_members
+                .get(&id)
+                .is_some_and(|(scope, _)| *scope == CoreScopeIdentity::Global)
+            {
+                semantics.inherited_global_constraints.insert(id.clone());
+            }
+            semantics.states.insert(
+                id,
+                SemanticResolution::Normative(NormativeResolutionState::Active),
+            );
         }
     }
     semantics
+}
+
+fn unproved_rule(rule: &CurrentRule) -> bool {
+    matches!(
+        rule.state,
+        NormativeResolutionState::ApplicabilityUnknown
+            | NormativeResolutionState::SupportUnavailable
+    )
 }
 
 pub(crate) async fn checked_core_rule(

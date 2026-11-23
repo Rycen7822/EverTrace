@@ -492,8 +492,8 @@ impl McpActionService {
                 .with_method_proposals(methods)
                 .with_procedure_revisions(procedures);
         }
-        let mut core = None;
-        let mut core_incomplete = false;
+        let mut scoped_rules = None;
+        let mut rules_incomplete = false;
         if physical.is_none()
             && !explicit_view
             && !episode_history
@@ -502,10 +502,13 @@ impl McpActionService {
             && context.query_facets.target_anchors.is_empty()
             && !evertrace_domain::query::valid_target_reference(query.trim())
         {
-            let semantics = Box::pin(crate::search::scoped_core_semantics(
+            let inherit_task =
+                scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active;
+            let semantics = Box::pin(crate::search::scoped_rule_semantics(
                 &self.search_index,
                 &read_access,
                 &mut context,
+                inherit_task,
                 now,
                 self.session_report.as_deref(),
             ))
@@ -519,11 +522,11 @@ impl McpActionService {
                     ["normative_resolution_incomplete"],
                 ));
             }
-            core_incomplete = semantics.incomplete;
-            if !semantics.core_members.is_empty() {
+            rules_incomplete = semantics.incomplete;
+            if !semantics.states.is_empty() {
                 let semantics = std::sync::Arc::new(semantics);
                 search = search.with_semantic_resolution(std::sync::Arc::clone(&semantics));
-                core = Some(semantics);
+                scoped_rules = Some(semantics);
             }
         }
         let mut archive_budget = RelationArchiveBudget::default();
@@ -556,7 +559,7 @@ impl McpActionService {
         };
         let mut found = page.result;
         // No proof at a lagging projection is not a stale grant; preserve the ordinary revalidated read.
-        if core_incomplete {
+        if rules_incomplete {
             found
                 .degraded_reasons
                 .insert("normative_resolution_incomplete".into());
@@ -774,15 +777,15 @@ impl McpActionService {
                 &context,
                 atom_revision_history,
                 now,
-                core.as_deref(),
+                scoped_rules.as_deref(),
             ))
             .await;
             if !explicit_view && !entity_list && !episode_history {
-                let mut checked_core = BTreeMap::new();
-                if let Some(semantics) = &core {
-                    for id in semantics.core_members.keys() {
+                let mut resolved_rules = BTreeMap::new();
+                if let Some(semantics) = &scoped_rules {
+                    for id in semantics.states.keys() {
                         if let Some(rule) = normative_states.remove(id) {
-                            checked_core.insert(id.clone(), rule);
+                            resolved_rules.insert(id.clone(), rule);
                         }
                     }
                 }
@@ -797,8 +800,15 @@ impl McpActionService {
                     &mut found.budget,
                 ))
                 .await;
-                normative_states.extend(checked_core);
+                normative_states.extend(resolved_rules);
+                let stale_rules = scoped_rules.as_ref().is_some_and(|semantics| {
+                    semantics
+                        .states
+                        .keys()
+                        .any(|id| blocked_candidates.contains(id))
+                });
                 for (missing, reason) in [
+                    (stale_rules, "normative_resolution_incomplete"),
                     (peers, "normative_cohort_unresolved"),
                     (explicit, "normative_supersession_unresolved"),
                 ] {
@@ -1357,7 +1367,7 @@ impl McpActionService {
         context: &SearchContext,
         historical_atoms: bool,
         now: i64,
-        core: Option<&crate::search::SemanticSearchResolution>,
+        scoped_rules: Option<&crate::search::SemanticSearchResolution>,
     ) -> BTreeMap<String, crate::search::CurrentRule> {
         let mut states = BTreeMap::new();
         for candidate in candidates {
@@ -1365,14 +1375,20 @@ impl McpActionService {
             if blocked.contains(revision) {
                 continue;
             }
-            if let Some((semantics, (scope, member))) =
-                core.and_then(|semantics| Some((semantics, semantics.core_members.get(revision)?)))
+            if let Some(semantics) = scoped_rules
+                && semantics.states.contains_key(revision)
+                && semantics.frontier != access.frontier
             {
-                let proof = if semantics.frontier == access.frontier
-                    && access
-                        .check_current(&candidate.source_ref, revision, "atom_revision")
-                        .await
-                        .is_ok()
+                blocked.insert(revision.clone());
+                continue;
+            }
+            if let Some((scope, member)) =
+                scoped_rules.and_then(|rules| rules.core_members.get(revision))
+            {
+                let proof = if access
+                    .check_current(&candidate.source_ref, revision, "atom_revision")
+                    .await
+                    .is_ok()
                 {
                     Box::pin(crate::search::checked_core_rule(
                         access,
