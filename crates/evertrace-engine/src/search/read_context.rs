@@ -2222,6 +2222,21 @@ impl SearchReadAccess<'_> {
         .await
     }
 
+    pub(super) async fn checked_core_membership(
+        &self,
+        revision: evertrace_domain::revision::RevisionId,
+    ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
+        let revision = revision.to_string();
+        self.check(
+            ExactReadQuery::Fields(ExactFieldsQuery {
+                revision_ref: revision.clone(),
+            }),
+            &revision,
+            Some("core_membership"),
+        )
+        .await
+    }
+
     /// A lagging index may offer an immutable revision; only its current alias can grant Search access.
     pub(crate) async fn check_current(
         &self,

@@ -349,6 +349,60 @@ impl SearchSnapshot {
             .await
     }
 
+    /// Exact compiled Core for the resolved repository and global scope, at this search pin.
+    pub async fn core_projections(
+        &self,
+        repository: Option<evertrace_domain::ids::RepositoryId>,
+    ) -> Result<Option<Vec<evertrace_domain::semantic::L3CoreProjection>>, StoreError> {
+        use evertrace_domain::semantic::CoreScopeIdentity;
+
+        if self.frontier != self.authoritative_frontier {
+            return Ok(None);
+        }
+        let frontier = self.frontier;
+        self.readers
+            .lease_read(&self._lease, move |connection, cancel| {
+                use crate::sqlite_state::{
+                    read_object_checkpoint, read_object_row, read_persisted_frontier,
+                };
+                let _transaction = connection
+                    .unchecked_transaction()
+                    .map_err(|_| StoreError::Io)?;
+                if read_persisted_frontier(connection)? != frontier
+                    || read_object_checkpoint(connection)?
+                        .is_none_or(|(current, _)| current != frontier)
+                {
+                    return Ok(None);
+                }
+                let mut projections = Vec::new();
+                let scopes = repository
+                    .map(CoreScopeIdentity::Repository)
+                    .into_iter()
+                    .chain([CoreScopeIdentity::Global]);
+                for scope in scopes {
+                    cancel.check()?;
+                    let id = scope
+                        .projection_id()
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                    if let Some(row) =
+                        read_object_row(connection, &format!("projection:core:{id}"))?
+                    {
+                        let projection = crate::projections::l3_core_projection(&row)?
+                            .ok_or(StoreError::StoreCorrupt)?;
+                        if projection.core_projection_id != id
+                            || projection.scope_identity != scope
+                            || projection.source_watermark > frontier
+                        {
+                            return Err(StoreError::StoreCorrupt);
+                        }
+                        projections.push(projection);
+                    }
+                }
+                Ok(Some(projections))
+            })
+            .await
+    }
+
     /// All structurally stronger, same-key current candidates, or no bounded proof.
     /// The caller still owns source authorization and applicability.
     pub async fn stronger_rule_peers(

@@ -881,6 +881,24 @@ impl ProductionSearch {
             identifiers.dedup();
             let mut offered = Vec::new();
             let mut incomplete = false;
+            if let Some(semantics) = &self.semantics {
+                let mut filter = objects.clone();
+                filter.inherited_global_constraints =
+                    semantics.inherited_global_constraints.clone();
+                let references = semantics.active_references();
+                let rows = snapshot
+                    .structured(&references, &filter, references.len() + 1)
+                    .await?;
+                incomplete |= rows.len() != references.len();
+                for (rank, row) in rows.into_iter().enumerate() {
+                    let read = OfferedRead::Object {
+                        key: row.source_ref.ok_or(StoreError::StoreCorrupt)?,
+                        revision: row.candidate_id.ok_or(StoreError::StoreCorrupt)?,
+                        kind: row.object_kind.ok_or(StoreError::StoreCorrupt)?,
+                    };
+                    offered.push(((0, rank, 0, 0), read));
+                }
+            }
             let channels = std::iter::once((0, objects))
                 .filter(|_| !source_only)
                 .chain(evidence.map(|filter| (1, filter)));

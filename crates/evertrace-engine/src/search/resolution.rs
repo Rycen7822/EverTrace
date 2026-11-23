@@ -10,8 +10,8 @@ use evertrace_domain::{
     query::{RetrievalBudget, SearchContext},
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, DescriptiveResolutionState, EpistemicStatus, NormativeKey,
-        NormativeResolutionState, ProposalAcceptanceAuthority, SemanticResolution,
+        Atom, AtomAuthority, CoreScopeIdentity, DescriptiveResolutionState, EpistemicStatus,
+        NormativeKey, NormativeResolutionState, ProposalAcceptanceAuthority, SemanticResolution,
     },
 };
 use evertrace_store::{
@@ -30,6 +30,7 @@ pub(crate) struct SemanticSearchResolution {
     pub frontier: u64,
     pub states: BTreeMap<String, SemanticResolution>,
     pub(crate) inherited_global_constraints: BTreeSet<String>,
+    pub(crate) core_members: BTreeMap<String, (CoreScopeIdentity, RevisionId)>,
     pub incomplete: bool,
 }
 
@@ -155,6 +156,7 @@ impl SemanticSearchResolution {
                 frontier: snapshot.frontier,
                 states,
                 inherited_global_constraints,
+                core_members: BTreeMap::new(),
                 incomplete,
             },
             dependencies,
@@ -241,34 +243,40 @@ fn core_read_state(
                 let Some(acceptance) = proposal.acceptance else {
                     continue 'candidates;
                 };
-                let source = match acceptance.authority_basis {
-                    ProposalAcceptanceAuthority::CurrentTaskExactMessage {
-                        user_source_observation_ref,
-                    }
-                    | ProposalAcceptanceAuthority::TuiAcceptance {
-                        user_source_observation_ref,
-                        ..
-                    }
-                    | ProposalAcceptanceAuthority::WebAcceptance {
-                        user_source_observation_ref,
-                        ..
-                    }
-                    | ProposalAcceptanceAuthority::ObjectiveEvidence {
-                        user_source_observation_ref,
-                    } => user_source_observation_ref,
-                };
+                let source = acceptance_source(acceptance.authority_basis);
                 required.extend([authorization, source.to_string()]);
             }
             if required.iter().all(|id| readable.contains(id)) {
                 state.unavailable.remove(&member.atom_revision_id);
                 state.checks.extend(required);
-                if member.scope_identity == evertrace_domain::semantic::CoreScopeIdentity::Global {
+                if member.scope_identity == CoreScopeIdentity::Global {
                     state.global.insert(member.atom_revision_id.to_string());
                 }
             }
         }
     }
     Ok(state)
+}
+
+fn acceptance_source(
+    authority: ProposalAcceptanceAuthority,
+) -> evertrace_domain::ids::SourceObservationId {
+    match authority {
+        ProposalAcceptanceAuthority::CurrentTaskExactMessage {
+            user_source_observation_ref,
+        }
+        | ProposalAcceptanceAuthority::TuiAcceptance {
+            user_source_observation_ref,
+            ..
+        }
+        | ProposalAcceptanceAuthority::WebAcceptance {
+            user_source_observation_ref,
+            ..
+        }
+        | ProposalAcceptanceAuthority::ObjectiveEvidence {
+            user_source_observation_ref,
+        } => user_source_observation_ref,
+    }
 }
 
 fn decode(row: &ObjectRow) -> Result<JournalPayload, SearchError> {
@@ -321,6 +329,17 @@ pub(crate) fn current_rule_precondition(
     let JournalPayload::AtomRecorded(atom) = decode(selected.selected.as_ref()?).ok()? else {
         return None;
     };
+    rule_precondition(&atom, selected, report, query, now_us, false)
+}
+
+fn rule_precondition(
+    atom: &Atom,
+    selected: &StoredFieldsContext,
+    report: Option<&HostProbeReport>,
+    query: &SearchContext,
+    now_us: i64,
+    core: bool,
+) -> Option<CurrentRule> {
     if !atom.kind.is_normative()
         || !matches!(
             atom.authority,
@@ -336,6 +355,11 @@ pub(crate) fn current_rule_precondition(
         now_us,
         ..ResolverContext::default()
     };
+    if core && atom.scope == evertrace_domain::semantic::AtomScope::Global {
+        context
+            .globally_supported_revisions
+            .insert(atom.revision_id);
+    }
     if atom.authority == AtomAuthority::ProjectPolicy
         && let Some(report) = report
         && let Some(evidence) = report.current_project_policy_evidence()
@@ -357,10 +381,195 @@ pub(crate) fn current_rule_precondition(
             ));
     }
     Some(CurrentRule {
-        key: NormativeKey::from_atom(&atom),
+        key: NormativeKey::from_atom(atom),
         rank: atom.normative_rank(),
-        state: normative_precondition(&atom, &context),
+        state: normative_precondition(atom, &context),
     })
+}
+
+/// Compile only authorized, applicable rules from the existing active L3 projections.
+pub(crate) async fn scoped_core_semantics(
+    index: &SearchIndex,
+    access: &SearchReadAccess<'_>,
+    query: &mut SearchContext,
+    now: i64,
+    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+) -> SemanticSearchResolution {
+    let mut semantics = SemanticSearchResolution {
+        frontier: access.frontier,
+        states: BTreeMap::new(),
+        inherited_global_constraints: BTreeSet::new(),
+        core_members: BTreeMap::new(),
+        incomplete: false,
+    };
+    let discovery = async {
+        let snapshot = index
+            .snapshot_after_validated_frontier(access.frontier)
+            .await
+            .ok()?;
+        if snapshot.frontier() != access.frontier
+            || snapshot.authoritative_frontier() != access.frontier
+        {
+            return None;
+        }
+        snapshot.core_projections(query.repository_id).await.ok()?
+    };
+    let expires = tokio::time::Instant::from_std(access.deadline);
+    let Some(projections) = tokio::time::timeout_at(expires, discovery)
+        .await
+        .ok()
+        .flatten()
+    else {
+        semantics.incomplete = true;
+        return semantics;
+    };
+    // Do not activate an arbitrary prefix, and do not spend exact reads when the cohort cannot fit.
+    let count = projections
+        .iter()
+        .map(|core| core.active_membership_revision_ids.len())
+        .sum::<usize>();
+    if count > query.budget.candidates_remaining as usize {
+        semantics.incomplete = true;
+        return semantics;
+    }
+    let mut rules = BTreeMap::new();
+    for projection in projections {
+        for revision in projection.active_membership_revision_ids {
+            let scope = &projection.scope_identity;
+            let proof = tokio::time::timeout_at(
+                expires,
+                checked_core_rule(access, scope, revision, report, query, now),
+            )
+            .await;
+            match proof {
+                Ok(Ok((atom, rule)))
+                    if projection.atom_revision_ids.binary_search(&atom).is_ok() =>
+                {
+                    let id = atom.to_string();
+                    semantics
+                        .core_members
+                        .insert(id.clone(), (scope.clone(), revision));
+                    if matches!(
+                        rule.state,
+                        NormativeResolutionState::ApplicabilityUnknown
+                            | NormativeResolutionState::SupportUnavailable
+                    ) {
+                        semantics.incomplete = true;
+                    }
+                    rules.insert(id, rule);
+                }
+                _ => semantics.incomplete = true,
+            }
+        }
+    }
+    let admitted = semantics.core_members.keys().cloned().collect();
+    let context = query.clone();
+    let (cohort, explicit) = resolve_scoped_rules(
+        index,
+        access,
+        &context,
+        now,
+        report,
+        &mut rules,
+        &admitted,
+        &mut query.budget,
+    )
+    .await;
+    semantics.incomplete |= cohort || explicit;
+    semantics.core_members.retain(|id, _| {
+        rules
+            .get(id)
+            .is_some_and(|rule| rule.state == NormativeResolutionState::Active)
+    });
+    for (id, (scope, _)) in &semantics.core_members {
+        semantics.states.insert(
+            id.clone(),
+            SemanticResolution::Normative(NormativeResolutionState::Active),
+        );
+        if *scope == CoreScopeIdentity::Global {
+            semantics.inherited_global_constraints.insert(id.clone());
+        }
+    }
+    semantics
+}
+
+pub(crate) async fn checked_core_rule(
+    access: &SearchReadAccess<'_>,
+    scope: &CoreScopeIdentity,
+    revision: RevisionId,
+    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+    query: &SearchContext,
+    now: i64,
+) -> Result<(RevisionId, CurrentRule), ErrorCode> {
+    let read = access.checked_core_membership(revision).await?;
+    let object = || -> Option<_> {
+        let find = |reference: &str| {
+            let mut matches = read.rows.iter().filter(|row| {
+                row.object_id.as_deref() == Some(reference)
+                    || row.current_revision_id.as_deref() == Some(reference)
+            });
+            let row = matches.next()?;
+            matches.next().is_none().then_some(row)
+        };
+        let JournalPayload::CoreMembershipRecorded(member) =
+            decode(read.selected.as_ref()?).ok()?
+        else {
+            return None;
+        };
+        if !member.active
+            || &member.scope_identity != scope
+            || member.membership_revision_id != revision
+        {
+            return None;
+        }
+        let JournalPayload::AtomRecorded(atom) =
+            decode(find(&member.atom_revision_id.to_string())?).ok()?
+        else {
+            return None;
+        };
+        if !scope.permits_atom(&atom) || atom.revision_id != member.atom_revision_id {
+            return None;
+        }
+        let JournalPayload::GlobalSupportContractRecorded(contract) =
+            decode(find(&member.support_contract_ref.to_string())?).ok()?
+        else {
+            return None;
+        };
+        if contract.support_contract_revision_id != member.support_contract_ref {
+            return None;
+        }
+        let mut approvals = BTreeSet::new();
+        for id in &member.authorization_revision_refs {
+            let JournalPayload::RevisionProposalRecorded(proposal) =
+                decode(find(&id.to_string())?).ok()?
+            else {
+                return None;
+            };
+            approvals.insert(acceptance_source(proposal.acceptance?.authority_basis));
+        }
+        for id in &contract.support_revision_refs {
+            find(&id.to_string())?;
+        }
+        Some((atom, approvals))
+    };
+    let (atom, approvals) = object().ok_or(ErrorCode::Untrusted)?;
+    for source in approvals {
+        access.check_evidence(&source.to_string()).await?;
+    }
+    let live = match report {
+        Some(report) => Some(report.read().await),
+        None => None,
+    };
+    let rule = rule_precondition(
+        &atom,
+        &read,
+        live.as_deref().and_then(Option::as_ref),
+        query,
+        now,
+        true,
+    )
+    .ok_or(ErrorCode::Untrusted)?;
+    Ok((atom.revision_id, rule))
 }
 
 /// Review the strictly stronger peers for returned rules, then run explicit updates before ranking keys.
@@ -371,6 +580,7 @@ pub(crate) async fn resolve_scoped_rules(
     now: i64,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
     rules: &mut BTreeMap<String, CurrentRule>,
+    proved_core: &BTreeSet<String>,
     budget: &mut RetrievalBudget,
 ) -> (bool, bool) {
     use NormativeResolutionState::{Active, ApplicabilityUnknown, Shadowed, SupportUnavailable};
@@ -413,7 +623,7 @@ pub(crate) async fn resolve_scoped_rules(
         let (peers, core) = get_peers.await?;
         let mut incomplete = BTreeSet::new();
         for (id, rule) in rules.iter_mut() {
-            if rule.state == Active && core.contains(id) {
+            if rule.state == Active && core.contains(id) && !proved_core.contains(id) {
                 rule.state = SupportUnavailable;
                 incomplete.insert(rule.key.clone());
             }
@@ -460,8 +670,17 @@ pub(crate) async fn resolve_scoped_rules(
         .iter()
         .filter_map(|(id, rule)| (rule.state == Active).then_some(id.clone()))
         .collect();
-    let explicit =
-        apply_explicit_rule_updates(index, access, query, now, report, rules, budget).await;
+    let explicit = apply_explicit_rule_updates(
+        index,
+        access,
+        query,
+        now,
+        report,
+        rules,
+        proved_core,
+        budget,
+    )
+    .await;
     let mut incomplete = checked.unwrap_or_else(|| keys.into_keys().collect());
     let mut unresolved = !incomplete.is_empty();
     // An explicitly unresolved stronger peer cannot prove same-key dominance or its absence.
@@ -536,6 +755,7 @@ async fn apply_explicit_rule_updates(
     now: i64,
     report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
     states: &mut BTreeMap<String, CurrentRule>,
+    proved_core: &BTreeSet<String>,
     budget: &mut RetrievalBudget,
 ) -> bool {
     let roots = states
@@ -641,7 +861,9 @@ async fn apply_explicit_rule_updates(
                 }
             };
             match state {
-                Some(NormativeResolutionState::Active) if !core.contains(id) => {
+                Some(NormativeResolutionState::Active)
+                    if !core.contains(id) || proved_core.contains(id) =>
+                {
                     shadowed.extend(roots.iter().cloned());
                 }
                 Some(

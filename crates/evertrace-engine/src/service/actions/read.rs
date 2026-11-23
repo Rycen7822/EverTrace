@@ -492,6 +492,40 @@ impl McpActionService {
                 .with_method_proposals(methods)
                 .with_procedure_revisions(procedures);
         }
+        let mut core = None;
+        let mut core_incomplete = false;
+        if physical.is_none()
+            && !explicit_view
+            && !episode_history
+            && !entity_list
+            && declared_filters.is_none()
+            && context.query_facets.target_anchors.is_empty()
+            && !evertrace_domain::query::valid_target_reference(query.trim())
+        {
+            let semantics = Box::pin(crate::search::scoped_core_semantics(
+                &self.search_index,
+                &read_access,
+                &mut context,
+                now,
+                self.session_report.as_deref(),
+            ))
+            .await;
+            if context.budget.candidates_remaining == 0 || context.budget.tokens_remaining == 0 {
+                return ready(empty_result(
+                    request_id,
+                    McpServiceStatus::Partial,
+                    &label,
+                    "partial",
+                    ["normative_resolution_incomplete"],
+                ));
+            }
+            core_incomplete = semantics.incomplete;
+            if !semantics.core_members.is_empty() {
+                let semantics = std::sync::Arc::new(semantics);
+                search = search.with_semantic_resolution(std::sync::Arc::clone(&semantics));
+                core = Some(semantics);
+            }
+        }
         let mut archive_budget = RelationArchiveBudget::default();
         let page = if let Some(operation) = physical {
             let Some(page) = self
@@ -515,12 +549,21 @@ impl McpActionService {
             };
             page
         } else {
-            search
-                .search_with_access(context.clone(), &read_access, now)
+            // Retrieval contains nested bounded archive and relation readers; keep it off the dispatch stack.
+            Box::pin(search.search_with_access(context.clone(), &read_access, now))
                 .await
                 .map_err(|_| McpServiceError::Store)?
         };
         let mut found = page.result;
+        // No proof at a lagging projection is not a stale grant; preserve the ordinary revalidated read.
+        if core_incomplete {
+            found
+                .degraded_reasons
+                .insert("normative_resolution_incomplete".into());
+            if found.completeness == RetrievalCompleteness::Complete {
+                found.completeness = RetrievalCompleteness::Partial;
+            }
+        }
         let selected_candidates = found.candidates.iter().take(3).collect::<Vec<_>>();
         let candidate_ids = selected_candidates
             .iter()
@@ -731,9 +774,18 @@ impl McpActionService {
                 &context,
                 atom_revision_history,
                 now,
+                core.as_deref(),
             ))
             .await;
             if !explicit_view && !entity_list && !episode_history {
+                let mut checked_core = BTreeMap::new();
+                if let Some(semantics) = &core {
+                    for id in semantics.core_members.keys() {
+                        if let Some(rule) = normative_states.remove(id) {
+                            checked_core.insert(id.clone(), rule);
+                        }
+                    }
+                }
                 let (peers, explicit) = Box::pin(crate::search::resolve_scoped_rules(
                     &self.search_index,
                     &fresh_access,
@@ -741,9 +793,11 @@ impl McpActionService {
                     now,
                     self.session_report.as_deref(),
                     &mut normative_states,
+                    &BTreeSet::new(),
                     &mut found.budget,
                 ))
                 .await;
+                normative_states.extend(checked_core);
                 for (missing, reason) in [
                     (peers, "normative_cohort_unresolved"),
                     (explicit, "normative_supersession_unresolved"),
@@ -1303,11 +1357,41 @@ impl McpActionService {
         context: &SearchContext,
         historical_atoms: bool,
         now: i64,
+        core: Option<&crate::search::SemanticSearchResolution>,
     ) -> BTreeMap<String, crate::search::CurrentRule> {
         let mut states = BTreeMap::new();
         for candidate in candidates {
             let revision = &candidate.candidate_id;
             if blocked.contains(revision) {
+                continue;
+            }
+            if let Some((semantics, (scope, member))) =
+                core.and_then(|semantics| Some((semantics, semantics.core_members.get(revision)?)))
+            {
+                let proof = if semantics.frontier == access.frontier
+                    && access
+                        .check_current(&candidate.source_ref, revision, "atom_revision")
+                        .await
+                        .is_ok()
+                {
+                    Box::pin(crate::search::checked_core_rule(
+                        access,
+                        scope,
+                        *member,
+                        self.session_report.as_deref(),
+                        context,
+                        now,
+                    ))
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
+                if let Some((_, rule)) = proof.filter(|(atom, _)| atom.to_string() == *revision) {
+                    states.insert(revision.clone(), rule);
+                } else {
+                    blocked.insert(revision.clone());
+                }
                 continue;
             }
             let readable =
@@ -1409,6 +1493,13 @@ impl McpActionService {
                     {
                         if state != NormativeResolutionState::Active {
                             item.partition = McpItemPartition::Evidence;
+                        } else if candidate.retrieval_origins.contains("normative")
+                            && candidate.semantic_resolution
+                                == Some(evertrace_domain::semantic::SemanticResolution::Normative(
+                                    state,
+                                ))
+                        {
+                            item.partition = McpItemPartition::NormativeConstraint;
                         }
                         item.applicability = Some(
                             match state {
@@ -1573,6 +1664,7 @@ impl McpActionService {
                 "descriptive_conflict_unresolved",
                 "normative_supersession_unresolved",
                 "normative_cohort_unresolved",
+                "normative_resolution_incomplete",
                 "search_exact_request_partial",
                 "search_entity_list_partial",
                 "search_bounded_operator_partial",
