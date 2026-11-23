@@ -580,6 +580,15 @@ impl McpActionService {
             .await
             .map_err(|_| McpServiceError::Store)?;
         let mut found = page.result;
+        // Only the sole admitted exact-gap delta may quote a different span of its protected source.
+        let follow_up = page.grounded_view.as_ref().and_then(|view| {
+            let gap = view.follow_up_gap.as_ref()?;
+            let added = &view.candidate_set.added_candidate_refs;
+            (view.candidate_set.generation == 2
+                && added.len() == 1
+                && gap.kind == evertrace_domain::query::NamedGapKind::ExactIdentifier)
+                .then_some((added.first()?.as_str(), gap.identifier.as_str()))
+        });
         // No proof at a lagging projection is not a stale grant; preserve the ordinary revalidated read.
         if rules_incomplete {
             found
@@ -765,7 +774,7 @@ impl McpActionService {
                 .filter(|candidate| {
                     selected
                         .iter()
-                        .any(|row| normal_search_candidate_matches_row(candidate, row))
+                        .any(|row| normal_search_candidate_matches_row(candidate, row, follow_up))
                 })
                 .map(|candidate| candidate.candidate_id.clone())
                 .collect::<BTreeSet<_>>();
@@ -773,7 +782,7 @@ impl McpActionService {
                 .iter()
                 .filter(|candidate| {
                     selected.iter().any(|row| {
-                        normal_search_candidate_matches_row(candidate, row)
+                        normal_search_candidate_matches_row(candidate, row, follow_up)
                             && blocked.contains(&row.row_id)
                     })
                 })
@@ -2964,7 +2973,7 @@ impl McpActionService {
                     let mut matching = scope
                         .snapshot
                         .data_rows()
-                        .filter(|row| normal_search_candidate_matches_row(candidate, row));
+                        .filter(|row| normal_search_candidate_matches_row(candidate, row, None));
                     if let Some(row) = matching.next()
                         && matching.next().is_none()
                     {
@@ -3095,6 +3104,7 @@ fn recall_ledger_command(
 fn normal_search_candidate_matches_row(
     candidate: &evertrace_domain::query::SearchCandidate,
     row: &ObjectRow,
+    follow_up: Option<(&str, &str)>,
 ) -> bool {
     match candidate.row_variant {
         evertrace_domain::query::SearchCandidateVariant::Object => {
@@ -3103,13 +3113,16 @@ fn normal_search_candidate_matches_row(
                 || row.current_revision_id.as_deref() == Some(candidate.candidate_id.as_str())
         }
         evertrace_domain::query::SearchCandidateVariant::EvidenceSurface => {
+            let excerpt = follow_up
+                .filter(|(added, _)| *added == candidate.candidate_id)
+                .map(|(_, identifier)| identifier);
             row.object_kind.as_deref() == Some("evidence_surface")
                 && row.current_revision_id.as_deref() == Some(candidate.source_ref.as_str())
                 && matches!(
                     row.payload_json.as_deref().and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
                     Some(JournalPayload::EvidenceSurfaceRecorded(surface))
                         if surface.candidate_ref() == candidate.candidate_id
-                            && crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text)
+                            && crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text, excerpt)
                 )
         }
     }

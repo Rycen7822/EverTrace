@@ -88,13 +88,17 @@ fn snippet_end(text: &str) -> usize {
 }
 
 /// Match the exact presentation quote against the protected source, never an arbitrary prefix.
-pub(crate) fn matches_packed_snippet(source: &str, snippet: &str) -> bool {
+pub(crate) fn matches_packed_snippet(source: &str, snippet: &str, follow_up: Option<&str>) -> bool {
     let end = snippet_end(source);
     if end == source.len() {
-        snippet == source
-    } else {
-        snippet.strip_suffix('…') == Some(&source[..end])
+        return snippet == source;
     }
+    snippet.strip_suffix('…') == Some(&source[..end])
+        || follow_up
+            .filter(|identifier| !source[..end].contains(*identifier))
+            .and_then(|identifier| exact_excerpt(source, identifier))
+            .as_deref()
+            == Some(snippet)
 }
 
 fn exact_excerpt(text: &str, identifier: &str) -> Option<String> {
