@@ -221,12 +221,15 @@ impl McpActionService {
             kind == crate::search::ATOM_SUPERSEDES
                 || (kind == "atom_contradicts" && operand.parse::<RevisionId>().is_ok())
         });
-        let physical = crate::search::explicit_operation_binding(query, &scope.target_anchors);
         use crate::search::WorkRelation;
         let work_relation = scope.work_relation;
         let physical_scope_relation = matches!(
             work_relation,
-            Some(WorkRelation::TransitionSnapshots(..) | WorkRelation::OperationEffects(_))
+            Some(
+                WorkRelation::TransitionSnapshots(..)
+                    | WorkRelation::OperationEffects(_)
+                    | WorkRelation::OperationBinding(_)
+            )
         );
         let transition_exact = matches!(
             work_relation,
@@ -247,12 +250,6 @@ impl McpActionService {
         };
         let mut relation_requirements: Vec<String> =
             relation.map(|(_, kind)| kind.into()).into_iter().collect();
-        if physical.is_some() {
-            relation_requirements.extend([
-                "operation_to_scope_effect".into(),
-                "binding_to_scope_effect".into(),
-            ]);
-        }
         if let Some(work_relation) = work_relation {
             relation_requirements.extend(work_relation.kinds().iter().map(|kind| (*kind).into()));
         }
@@ -264,11 +261,8 @@ impl McpActionService {
                 SUPPORT_CONTRACT_EVIDENCE.into(),
             ]);
         }
-        let explicit_relation =
-            atom_relation || physical.is_some() || support.is_some() || work_relation.is_some();
-        if declared_filters.is_some()
-            && (physical.is_some() || support.is_some() || physical_scope_relation)
-        {
+        let explicit_relation = atom_relation || support.is_some() || work_relation.is_some();
+        if declared_filters.is_some() && (support.is_some() || physical_scope_relation) {
             return ready(empty_result(
                 request_id,
                 McpServiceStatus::InvalidInput,
@@ -515,8 +509,7 @@ impl McpActionService {
             search = search.with_exact_object_kind("atom_revision");
         } else if episode_history {
             search = search.with_exact_object_kind("work_episode");
-        } else if physical.is_none()
-            && !atom_relation
+        } else if !atom_relation
             && !supersession
             && !event_time
             && context.query_facets.lifecycle_boundary != LifecycleBoundary::Terminal
@@ -560,8 +553,7 @@ impl McpActionService {
         .await;
         let mut scoped_rules = None;
         let mut rules_incomplete = false;
-        if physical.is_none()
-            && !explicit_view
+        if !explicit_view
             && !episode_history
             && !entity_list
             && declared_filters.is_none()
@@ -592,34 +584,10 @@ impl McpActionService {
                 scoped_rules = Some(semantics);
             }
         }
-        let mut archive_budget = RelationArchiveBudget::default();
-        let page = if let Some(operation) = physical {
-            let Some(page) = self
-                .physical_binding_page(
-                    &scope,
-                    &read_access,
-                    operation,
-                    &mut archive_budget,
-                    search,
-                    context.clone(),
-                )
-                .await?
-            else {
-                return ready(empty_result(
-                    request_id,
-                    McpServiceStatus::Partial,
-                    &label,
-                    "partial",
-                    ["search_relation_unresolved"],
-                ));
-            };
-            page
-        } else {
-            // Retrieval contains nested bounded archive and relation readers; keep it off the dispatch stack.
-            Box::pin(search.search_with_access(context.clone(), &read_access, now))
-                .await
-                .map_err(|_| McpServiceError::Store)?
-        };
+        // Keep nested archive and relation readers off the dispatch stack.
+        let page = Box::pin(search.search_with_access(context.clone(), &read_access, now))
+            .await
+            .map_err(|_| McpServiceError::Store)?;
         let mut found = page.result;
         // No proof at a lagging projection is not a stale grant; preserve the ordinary revalidated read.
         if rules_incomplete {
@@ -896,27 +864,6 @@ impl McpActionService {
                     }
                 }
             }
-            if let Some(operation) = physical {
-                let rechecked = if fresh_access.frontier == read_access.frontier {
-                    Box::pin(self.physical_binding_operands(
-                        &scope,
-                        &fresh_access,
-                        operation,
-                        &mut archive_budget,
-                    ))
-                    .await
-                } else {
-                    None
-                };
-                if rechecked.as_ref().is_none_or(|(_, binding)| {
-                    binding.is_none()
-                        && selected_candidates.iter().any(|candidate| {
-                            candidate.object_kind.as_deref() == Some("work_binding")
-                        })
-                }) {
-                    blocked_candidates.extend(candidate_ids.iter().cloned());
-                }
-            }
             let method_hits = found
                 .candidates
                 .iter()
@@ -1026,12 +973,7 @@ impl McpActionService {
                 .iter()
                 .filter(|item| {
                     item.partition == McpItemPartition::Evidence
-                        && (matches!(item.kind.as_str(), "atom_revision" | "evidence_surface")
-                            || physical.is_some()
-                                && matches!(
-                                    item.kind.as_str(),
-                                    "operation" | "scope_effect" | "work_binding"
-                                ))
+                        && matches!(item.kind.as_str(), "atom_revision" | "evidence_surface")
                 })
                 .filter_map(|item| item.object_revision_ref.as_deref())
                 .collect::<BTreeSet<_>>();
@@ -1049,10 +991,7 @@ impl McpActionService {
                             .degraded_reasons
                             .insert("search_bounded_operator_partial".into());
                     }
-                    if explicit_exact
-                        || ((atom_relation || physical.is_some())
-                            && !grounded.unresolved_gaps.is_empty())
-                    {
+                    if explicit_exact || (atom_relation && !grounded.unresolved_gaps.is_empty()) {
                         let reason = if explicit_exact {
                             "search_exact_request_partial"
                         } else {
@@ -1346,7 +1285,17 @@ impl McpActionService {
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::WorkRelation;
         match relation {
-            WorkRelation::OperationEffects(operation) => {
+            WorkRelation::OperationEffects(operation)
+            | WorkRelation::OperationBinding(operation) => {
+                let wants_binding = matches!(relation, WorkRelation::OperationBinding(_));
+                if wants_binding
+                    && slots >= 3
+                    && let Some(path) =
+                        Box::pin(self.physical_binding_operands(scope, access, operation, archive))
+                            .await
+                {
+                    return Some(path);
+                }
                 use evertrace_codex::binding::PublicWorkspace;
                 use evertrace_domain::query::MemoryScopeSelection as Scope;
                 if slots < 2 || access.selected_task.is_some() || scope.anchor.task_id.is_some() {
@@ -1366,13 +1315,17 @@ impl McpActionService {
                     }
                     _ => return None,
                 };
-                Box::pin(access.current_operation_effects(
+                let (rows, mut path) = Box::pin(access.current_operation_effects(
                     operation,
                     selection,
                     &self.runtime_snapshot.cas_dir,
                     archive,
                 ))
-                .await
+                .await?;
+                if wants_binding {
+                    path.missing.insert(crate::search::BINDING_EFFECT_RELATION);
+                }
+                Some((rows, path))
             }
             WorkRelation::TransitionSnapshots(transition, version) => {
                 let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
@@ -1685,74 +1638,13 @@ impl McpActionService {
             .is_some()
     }
 
-    // Keep the explicit relation retrieval future off the common Search stack.
-    fn physical_binding_page<'a>(
-        &'a self,
-        scope: &'a NormalSearchScope,
-        access: &'a SearchReadAccess<'_>,
-        operation: evertrace_domain::ids::OperationId,
-        archive_budget: &'a mut RelationArchiveBudget,
-        search: ProductionSearch,
-        context: SearchContext,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<
-                        Option<evertrace_domain::query::HumanSearchPage>,
-                        McpServiceError,
-                    >,
-                > + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async move {
-            let Some((operands, binding)) = self
-                .physical_binding_operands(scope, access, operation, archive_budget)
-                .await
-            else {
-                return Ok(None);
-            };
-            let refs = operands
-                .iter()
-                .chain(binding.iter())
-                .filter_map(|row| row.candidate_id.clone())
-                .collect();
-            let sources = |targets: &[String], readable: &BTreeSet<String>| {
-                Ok(binding
-                    .iter()
-                    .filter(|row| {
-                        row.candidate_id
-                            .as_ref()
-                            .is_some_and(|id| targets.contains(id) && readable.contains(id))
-                    })
-                    .cloned()
-                    .collect())
-            };
-            let (mut page, _) = search
-                .with_readable_refs(access.frontier, refs)
-                .with_canonical_sources(access.frontier, operands)
-                .retrieve(context, false, None, &sources, None)
-                .await
-                .map_err(|_| McpServiceError::Store)?;
-            if binding.is_none() {
-                page.result
-                    .degraded_reasons
-                    .insert("search_relation_source_unavailable".into());
-            }
-            Ok(Some(page))
-        })
-    }
-
     async fn physical_binding_operands(
         &self,
         scope: &NormalSearchScope,
         access: &SearchReadAccess<'_>,
         operation: evertrace_domain::ids::OperationId,
         archive_budget: &mut RelationArchiveBudget,
-    ) -> Option<(
-        Vec<evertrace_store::SearchProjectionRow>,
-        Option<evertrace_store::SearchProjectionRow>,
-    )> {
+    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::read_context::{
             check_relation_archive, operation_binding_read, operation_binding_references,
             physical_read_index, select_operation_binding,
@@ -1813,7 +1705,7 @@ impl McpActionService {
             let row = closure.selected.as_ref()?;
             let index = physical_read_index(&closure.rows);
             let proof = operation_binding_read(row, &index)?;
-            let mut operands = proof.scoped_operands(selected_scope, &mut binding)?;
+            let operands = proof.scoped_operands(selected_scope, &mut binding)?;
             if operands.len() != 2 {
                 return None;
             }
@@ -1853,8 +1745,8 @@ impl McpActionService {
                 .difference(&proof.physical_sources)
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            if assignment_sources.is_empty()
-                || check_relation_archive(
+            if !assignment_sources.is_empty()
+                && !check_relation_archive(
                     &assignment_sources,
                     &self.writer,
                     &self.runtime_snapshot.cas_dir,
@@ -1864,17 +1756,17 @@ impl McpActionService {
                 )
                 .await
             {
-                return Some((operands, Some(binding)));
-            }
-            // Only the physical effect establishes the repository/worktree. Do not use missing assignment
-            // evidence to ascribe the independently verifiable prefix to a Task, even when a repository is selected.
-            if anchor.task_id.is_some() || anchor.repository_id.is_none() {
                 return None;
             }
-            for operand in &mut operands {
-                operand.task_id = None;
-            }
-            Some((operands, None))
+            let (mut rows, mut path) = proof.effect_path(operands)?;
+            path.edges.push((
+                binding.candidate_id.clone()?,
+                path.rows.get(1)?.candidate_id.clone()?,
+                crate::search::BINDING_EFFECT_RELATION.into(),
+            ));
+            rows.push(row.clone());
+            path.rows.push(binding);
+            Some((rows, path))
         };
         tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), read)
             .await

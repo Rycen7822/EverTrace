@@ -619,7 +619,7 @@ pub(crate) async fn current_operation_binding<'a>(
         || !facets
             .relation_requirements
             .iter()
-            .any(|kind| kind == "binding_to_scope_effect")
+            .any(|kind| kind == super::BINDING_EFFECT_RELATION)
     {
         return None;
     }
@@ -776,6 +776,32 @@ impl OperationRead<'_> {
     pub(crate) fn contains(&self, reference: &str) -> bool {
         self.rows()
             .any(|row| row.current_revision_id.as_deref() == Some(reference))
+    }
+
+    pub(crate) fn effect_path(
+        &self,
+        rows: Vec<evertrace_store::SearchProjectionRow>,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        let root = self.operation.current_revision_id.as_ref()?;
+        let edges = rows
+            .iter()
+            .skip(1)
+            .map(|row| {
+                Some((
+                    root.clone(),
+                    row.candidate_id.clone()?,
+                    super::OPERATION_EFFECT_RELATION.to_owned(),
+                ))
+            })
+            .collect::<Option<_>>()?;
+        Some((
+            self.rows().cloned().collect(),
+            RelationRead {
+                rows,
+                edges,
+                missing: BTreeSet::new(),
+            },
+        ))
     }
 
     pub(crate) fn repository_operands(&self) -> Option<Vec<evertrace_store::SearchProjectionRow>> {
@@ -1402,26 +1428,7 @@ impl SearchReadAccess<'_> {
         {
             return None;
         }
-        let root = proof.operation.current_revision_id.as_ref()?;
-        let rows = proof.repository_operands()?;
-        let edges = rows[1..]
-            .iter()
-            .map(|row| {
-                Some((
-                    root.clone(),
-                    row.candidate_id.clone()?,
-                    super::OPERATION_EFFECT_RELATION.to_owned(),
-                ))
-            })
-            .collect::<Option<_>>()?;
-        Some((
-            proof.rows().cloned().collect(),
-            RelationRead {
-                rows,
-                edges,
-                missing: BTreeSet::new(),
-            },
-        ))
+        proof.effect_path(proof.repository_operands()?)
     }
 
     pub(crate) async fn selected_lineage(

@@ -154,13 +154,6 @@ fn explicit_relation_target<T: std::str::FromStr>(
         .ok()
 }
 
-pub(crate) fn explicit_operation_binding(
-    input: &str,
-    targets: &[String],
-) -> Option<evertrace_domain::ids::OperationId> {
-    explicit_relation_target(input, targets, "trace operation binding")
-}
-
 pub(crate) fn explicit_global_support(
     input: &str,
     targets: &[String],
@@ -172,6 +165,7 @@ pub(crate) const TASK_WORKSTREAM_RELATION: &str = "task_contains_workstream";
 pub(crate) const WORKSTREAM_EPISODE_RELATION: &str = "episode_to_workstream";
 pub(crate) const EPISODE_ATTEMPT_RELATION: &str = "episode_to_attempt";
 pub(crate) const OPERATION_EFFECT_RELATION: &str = "operation_to_scope_effect";
+pub(crate) const BINDING_EFFECT_RELATION: &str = "binding_to_scope_effect";
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkRelation {
@@ -181,6 +175,7 @@ pub(crate) enum WorkRelation {
     WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
     TransitionSnapshots(evertrace_domain::ids::WorktreeTransitionId, Option<u32>),
     OperationEffects(evertrace_domain::ids::OperationId),
+    OperationBinding(evertrace_domain::ids::OperationId),
 }
 
 impl WorkRelation {
@@ -202,6 +197,10 @@ impl WorkRelation {
             .or_else(|| {
                 explicit_relation_target(input, targets, "trace operation effects")
                     .map(Self::OperationEffects)
+            })
+            .or_else(|| {
+                explicit_relation_target(input, targets, "trace operation binding")
+                    .map(Self::OperationBinding)
             })
             .or_else(|| {
                 let target = explicit_relation_operand(
@@ -230,12 +229,13 @@ impl WorkRelation {
             Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
             Self::TransitionSnapshots(..) => &read_context::LINEAGE_RELATIONS,
             Self::OperationEffects(_) => &[OPERATION_EFFECT_RELATION],
+            Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
         }
     }
 
     pub(crate) fn hops(self) -> u8 {
         match self {
-            Self::WorkstreamAttempt(_) => 2,
+            Self::WorkstreamAttempt(_) | Self::OperationBinding(_) => 2,
             _ => 1,
         }
     }
