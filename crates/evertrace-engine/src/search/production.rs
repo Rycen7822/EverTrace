@@ -1719,13 +1719,22 @@ impl ProductionSearch {
                 budget: context.budget,
             });
         }
-        if self
-            .sequence_scope
-            .as_ref()
-            .is_some_and(|scope| scope.source_prefix_ranges.is_some())
+        let closed_source_count = self.readable_refs.is_some()
+            && super::exact_source_count_refs(
+                &context.raw_query,
+                &context.protected_query,
+                &context.query_facets,
+                &context.protected_facets,
+            )
+            .is_some();
+        if closed_source_count
+            || self
+                .sequence_scope
+                .as_ref()
+                .is_some_and(|scope| scope.source_prefix_ranges.is_some())
         {
-            // The exact metadata operand set was admitted from canonical receipts at this frontier.
-            // Do not make its count depend on unrelated lexical or presentation candidates.
+            // The canonical prefix or exact evidence channel owns the operands.
+            // Unrelated lexical or object candidates cannot answer these counts.
             return Ok(SearchResult {
                 layer: RetrievalLayer::A,
                 projection_frontier: frontiers.0,

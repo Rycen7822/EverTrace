@@ -1,8 +1,9 @@
 //! Bounded production retrieval and separate request-local diagnostics.
 
 use evertrace_domain::query::{
-    AnswerShape, LifecycleBoundary, QueryError, ScopeBoundary, SourceBoundary, StatementRole,
-    TemporalMode, TemporalOrdering, TemporalQualifier,
+    AnswerShape, CountUnit, FacetParseStatus, LifecycleBoundary, Polarity, ProtectedFacet,
+    QueryError, QueryFacetSet, ScopeBoundary, SourceBoundary, StatementRole, TemporalMode,
+    TemporalOrdering, TemporalQualifier,
 };
 
 mod diagnostic;
@@ -26,6 +27,41 @@ pub use production::{DiagnosticFtsFailure, ProductionSearch, SearchError};
 pub(crate) const ATOM_SUPERSEDES: &str = "atom_supersedes";
 
 const FILTER_SEPARATOR: &str = "; filter ";
+
+/// A Count of explicit source coordinates is closed only when nothing requires a wider retrieval.
+pub(crate) fn exact_source_count_refs<'a>(
+    raw: &str,
+    text: &str,
+    facets: &'a QueryFacetSet,
+    protected: &std::collections::BTreeSet<ProtectedFacet>,
+) -> Option<&'a [String]> {
+    let targets = &facets.target_anchors;
+    (facets.answer_shape == Some(AnswerShape::Count)
+        && facets.count_unit() == Some(CountUnit::SourceObservation)
+        && facets.parse_status == FacetParseStatus::Complete
+        && facets.statement_role == StatementRole::Unknown
+        && facets.polarity == Polarity::Positive
+        && facets.temporal_qualifiers.is_empty()
+        && !facets.temporal_mode.has_temporal_predicate()
+        && facets.condition_literals.is_empty()
+        && facets.relation_requirements.is_empty()
+        && facets.explicit_exclusions.is_empty()
+        && protected.is_empty()
+        && raw == text
+        && !targets.is_empty()
+        && targets.iter().all(|id| {
+            id.parse::<evertrace_domain::ids::SourceObservationId>()
+                .is_ok()
+        })
+        && facets
+            .exact_identifiers
+            .iter()
+            .all(|id| targets.contains(id))
+        && text
+            .split_whitespace()
+            .eq(targets.iter().map(String::as_str)))
+    .then_some(targets.as_slice())
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ExplicitSearchFilters {

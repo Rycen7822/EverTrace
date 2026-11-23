@@ -18,7 +18,7 @@ use crate::search::{
     EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 26;
+const SEARCH_HIT_ORDER_REVISION: u32 = 27;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lineage_anchor(
@@ -2115,10 +2115,18 @@ impl HumanGovernanceService {
             } else {
                 None
             };
+            let exact_sources = crate::search::exact_source_count_refs(
+                &query.text,
+                &protected.text,
+                &protected.facets,
+                &protected.protected_facets,
+            );
+            let exact_source_count = exact_sources.is_some();
             let observation_access = if research.is_none()
                 && work_path.is_none()
                 && !exact_lineage
                 && !exact_atom_history
+                && !exact_source_count
             {
                 Box::pin(search_observation_access(
                     &self.writer,
@@ -2131,27 +2139,40 @@ impl HumanGovernanceService {
             } else {
                 Default::default()
             };
-            let rows: Box<dyn Iterator<Item = &ObjectRow> + Send> = if let Some(root) = atom_history
-            {
-                // The shared relation stage authorizes each newly found predecessor.
-                Box::new(
-                    index
-                        .get(root)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(move |row| {
-                            row.object_kind.as_deref() == Some("atom_revision")
-                                && row.current_revision_id.as_deref() == Some(root)
-                        }),
-                )
-            } else if let Some((_, keys, _)) = &research {
-                Box::new(keys.iter().filter_map(|key| research_head(&index, key)))
-            } else if exact_lineage || work_path.is_some() {
-                Box::new(std::iter::empty())
-            } else {
-                Box::new(snapshot.data_rows())
-            };
+            let rows: Box<dyn Iterator<Item = &ObjectRow> + Send> =
+                if let Some(sources) = exact_sources {
+                    // Admit only the nominated observation roots; readable_search_row still checks each full dependency closure.
+                    Box::new(sources.iter().flat_map(|id| {
+                        index
+                            .get(id.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(move |row| {
+                                row.object_kind.as_deref() == Some("source_observation")
+                                    && row.object_id.as_ref() == Some(id)
+                            })
+                    }))
+                } else if let Some(root) = atom_history {
+                    // The shared relation stage authorizes each newly found predecessor.
+                    Box::new(
+                        index
+                            .get(root)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(move |row| {
+                                row.object_kind.as_deref() == Some("atom_revision")
+                                    && row.current_revision_id.as_deref() == Some(root)
+                            }),
+                    )
+                } else if let Some((_, keys, _)) = &research {
+                    Box::new(keys.iter().filter_map(|key| research_head(&index, key)))
+                } else if exact_lineage || work_path.is_some() {
+                    Box::new(std::iter::empty())
+                } else {
+                    Box::new(snapshot.data_rows())
+                };
             for row in rows {
                 let kind = row.object_kind.as_deref().unwrap_or_default();
                 if kind == "wiki_projection"
@@ -2493,7 +2514,7 @@ impl HumanGovernanceService {
                 }
             }
             let (recall_sources, recall_incomplete, matched) =
-                if exact_atom_history || work_path.is_some() {
+                if exact_atom_history || work_path.is_some() || exact_source_count {
                     // A closed operand path does not ask for live Recall or cue matches.
                     Default::default()
                 } else {

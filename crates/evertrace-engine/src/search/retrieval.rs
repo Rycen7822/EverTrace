@@ -116,7 +116,7 @@ fn exact_excerpt(text: &str, identifier: &str) -> Option<String> {
     Some(format!("{leading}{slice}{trailing}"))
 }
 
-impl NativeRetrieval<'_> {
+impl<'a> NativeRetrieval<'a> {
     fn degraded(&mut self, reason: &str) {
         self.result.degraded_reasons.insert(reason.into());
     }
@@ -631,6 +631,11 @@ impl NativeRetrieval<'_> {
         identifiers: &[String],
     ) -> Result<(), SearchError> {
         // B: original EvidenceSurface, not object metadata relabelled as evidence.
+        if let Some(refs) = self.exact_source_count_refs() {
+            return self
+                .read_exact_evidence(snapshot, refs, ExactEvidence::Counted)
+                .await;
+        }
         if identifier_only_temporal_query(self.context) {
             return self
                 .read_exact_evidence(
@@ -1583,34 +1588,13 @@ impl NativeRetrieval<'_> {
         }
     }
 
-    fn counts_exact_source_references(&self) -> bool {
-        let facets = &self.context.query_facets;
-        let targets = &facets.target_anchors;
-        facets.count_unit() == Some(CountUnit::SourceObservation)
-            && facets.parse_status == FacetParseStatus::Complete
-            && facets.statement_role == StatementRole::Unknown
-            && facets.polarity == Polarity::Positive
-            && facets.temporal_qualifiers.is_empty()
-            && !facets.temporal_mode.has_temporal_predicate()
-            && facets.condition_literals.is_empty()
-            && facets.relation_requirements.is_empty()
-            && facets.explicit_exclusions.is_empty()
-            && self.context.protected_facets.is_empty()
-            && self.context.raw_query == self.context.protected_query
-            && !targets.is_empty()
-            && targets.iter().all(|id| {
-                id.parse::<evertrace_domain::ids::SourceObservationId>()
-                    .is_ok()
-            })
-            && facets
-                .exact_identifiers
-                .iter()
-                .all(|id| targets.contains(id))
-            && self
-                .context
-                .protected_query
-                .split_whitespace()
-                .eq(targets.iter().map(String::as_str))
+    fn exact_source_count_refs(&self) -> Option<&'a [String]> {
+        super::exact_source_count_refs(
+            &self.context.raw_query,
+            &self.context.protected_query,
+            &self.context.query_facets,
+            &self.context.protected_facets,
+        )
     }
 
     fn pack(
@@ -1643,7 +1627,7 @@ impl NativeRetrieval<'_> {
         let text_limit = self.answer_text_limit();
         // An explicit identity count needs each admitted witness, not its full quote.
         // Omitted operands, unresolved targets, and access failures still invalidate the count.
-        let count_by_reference = self.counts_exact_source_references();
+        let count_by_reference = self.exact_source_count_refs().is_some();
         let mut bytes: usize = 0;
         let mut kept = Vec::new();
         for mut candidate in std::mem::take(&mut self.result.candidates) {
