@@ -887,8 +887,9 @@ impl NativeRetrieval<'_> {
             };
             if !fixed_revision_operands {
                 if let Some(access) = access.as_mut() {
+                    // The scoped index lookup nests the SQL planner under the relation reader.
                     let Some(reopened) =
-                        self.admit_scoped_targets(snapshot, access, targets).await?
+                        Box::pin(self.admit_scoped_targets(snapshot, access, targets)).await?
                     else {
                         return Ok(self.invalidated("canonical_frontier_changed"));
                     };

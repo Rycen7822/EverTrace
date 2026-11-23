@@ -217,7 +217,10 @@ impl McpActionService {
         }
         let relation = crate::search::explicit_atom_relation(query, &scope.target_anchors);
         let atom_relation = relation.is_some();
-        let atom_history = relation.is_some_and(|(_, kind)| kind == crate::search::ATOM_SUPERSEDES);
+        let atom_history = relation.is_some_and(|(operand, kind)| {
+            kind == crate::search::ATOM_SUPERSEDES
+                || (kind == "atom_contradicts" && operand.parse::<RevisionId>().is_ok())
+        });
         let physical = crate::search::explicit_operation_binding(query, &scope.target_anchors);
         use crate::search::WorkRelation;
         let work_relation = scope.work_relation;
@@ -1959,7 +1962,8 @@ impl McpActionService {
             crate::search::mcp_atom_temporal(&facets.temporal_qualifiers, &facets.target_anchors);
         let explicit_atom_history = context.intent == SearchIntent::HistoryLookup
             && (atom_time
-                || facets.relation_requirements.as_slice() == [crate::search::ATOM_SUPERSEDES]);
+                || (facets.temporal_mode == TemporalMode::Any
+                    && !facets.relation_requirements.is_empty()));
         let mut items = Vec::new();
         let mut omitted = BTreeSet::new();
         let mut unreadable_methods = BTreeSet::new();
