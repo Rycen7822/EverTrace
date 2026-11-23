@@ -705,6 +705,14 @@ impl ProductionSearch {
         }
     }
 
+    fn closed_relation_operands(&self, context: &SearchContext) -> bool {
+        let facets = &context.query_facets;
+        self.relation_read.is_some()
+            && facets.target_anchors.len() == 1
+            && facets.target_anchors == facets.exact_identifiers
+            && !facets.relation_requirements.is_empty()
+    }
+
     fn evidence_filter(
         &self,
         context: &SearchContext,
@@ -712,7 +720,10 @@ impl ProductionSearch {
         time_scope: Option<&TemporalReadScope<'_>>,
     ) -> Option<SearchHardFilter> {
         use evertrace_domain::query::SourceBoundary;
-        if self.exact_object_kind.is_some() || !allows_raw_sources(context) {
+        if self.exact_object_kind.is_some()
+            || self.closed_relation_operands(context)
+            || !allows_raw_sources(context)
+        {
             return None;
         }
         match context.query_facets.source_boundary {
@@ -1883,18 +1894,10 @@ impl ProductionSearch {
                 }
             }
         }
-        let exact_support = self.relation_read.is_some()
-            && context.query_facets.target_anchors.len() == 1
-            && context.query_facets.target_anchors == context.query_facets.exact_identifiers
-            && context
-                .query_facets
-                .relation_requirements
-                .iter()
-                .any(|kind| kind == evertrace_domain::query::SUCCESSOR_SUPPORT_CONTRACT);
         let fts_result = if exact_atom_only
             || self.exact_object_kind.is_some()
             || exact_query_reference(&context).is_some()
-            || exact_support
+            || self.closed_relation_operands(&context)
             || exact_time_operands
         {
             Ok(Vec::new())

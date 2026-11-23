@@ -219,6 +219,7 @@ impl McpActionService {
         let atom_relation = relation.is_some();
         let atom_history = relation.is_some_and(|(_, kind)| kind == crate::search::ATOM_SUPERSEDES);
         let physical = crate::search::explicit_operation_binding(query, &scope.target_anchors);
+        let episode_attempt = crate::search::explicit_episode_attempt(query, &scope.target_anchors);
         let mut relation_requirements: Vec<String> =
             relation.map(|(_, kind)| kind.into()).into_iter().collect();
         if physical.is_some() {
@@ -226,6 +227,9 @@ impl McpActionService {
                 "operation_to_scope_effect".into(),
                 "binding_to_scope_effect".into(),
             ]);
+        }
+        if episode_attempt.is_some() {
+            relation_requirements.push("episode_to_attempt".into());
         }
         let support = crate::search::explicit_global_support(query, &scope.target_anchors);
         if support.is_some() {
@@ -235,7 +239,8 @@ impl McpActionService {
                 SUPPORT_CONTRACT_EVIDENCE.into(),
             ]);
         }
-        let explicit_relation = atom_relation || physical.is_some() || support.is_some();
+        let explicit_relation =
+            atom_relation || physical.is_some() || support.is_some() || episode_attempt.is_some();
         if declared_filters.is_some() && (physical.is_some() || support.is_some()) {
             return ready(empty_result(
                 request_id,
@@ -331,7 +336,12 @@ impl McpActionService {
                     |(target, _)| vec![target.into()],
                 ),
                 exact_identifiers: support.map_or_else(
-                    || exact_slots.unwrap_or_default(),
+                    || {
+                        episode_attempt.map_or_else(
+                            || exact_slots.unwrap_or_default(),
+                            |id| vec![id.to_string()],
+                        )
+                    },
                     |id| vec![id.to_string()],
                 ),
                 condition_literals: Vec::new(),
@@ -378,7 +388,9 @@ impl McpActionService {
                 candidates_remaining: 3,
                 tokens_remaining: 1_200,
                 latency_us_remaining: latency_us,
-                hops_remaining: if explicit_relation || supersession {
+                hops_remaining: if episode_attempt.is_some() {
+                    1
+                } else if explicit_relation || supersession {
                     2
                 } else {
                     if !explicit_view && !entity_list && !episode_history {
@@ -449,6 +461,18 @@ impl McpActionService {
                 &scope,
                 &read_access,
                 successor,
+                search,
+                context,
+            ))
+            .await
+            .map(NormalSearchAttempt::Done);
+        }
+        if let Some(episode) = episode_attempt {
+            return Box::pin(self.episode_attempt_search(
+                request_id,
+                &scope,
+                &read_access,
+                episode,
                 search,
                 context,
             ))
@@ -1179,6 +1203,271 @@ impl McpActionService {
         );
         reply.grounded_view = view.map(Box::new);
         Ok(reply)
+    }
+
+    async fn episode_attempt_search(
+        &self,
+        request_id: RequestId,
+        scope: &NormalSearchScope,
+        access: &SearchReadAccess<'_>,
+        episode: evertrace_domain::ids::WorkEpisodeId,
+        search: ProductionSearch,
+        mut context: SearchContext,
+    ) -> Result<McpServiceResult, McpServiceError> {
+        let label = scope_label_for_binding(&scope.binding);
+        let unavailable = |reason| {
+            empty_result(
+                request_id,
+                McpServiceStatus::Partial,
+                &label,
+                "partial",
+                [reason],
+            )
+        };
+        let mut archive = RelationArchiveBudget::default();
+        let Some((rows, trace)) =
+            Box::pin(self.episode_attempt_operands(scope, access, episode, &mut archive)).await
+        else {
+            return Ok(unavailable("search_relation_unresolved"));
+        };
+        context.budget.latency_us_remaining = access
+            .deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_micros()
+            .try_into()
+            .unwrap_or_default();
+        if context.budget.latency_us_remaining == 0 {
+            return Ok(unavailable("search_deadline_exhausted"));
+        }
+        let refs = rows
+            .iter()
+            .filter_map(|row| row.current_revision_id.clone())
+            .collect();
+        let trace = std::sync::Arc::new(trace);
+        let search = search
+            .with_readable_refs(access.frontier, refs)
+            .with_canonical_sources(access.frontier, trace.rows.clone())
+            .with_relation_read(Some(std::sync::Arc::clone(&trace)));
+        let (page, _) =
+            Box::pin(search.retrieve(context, false, None, &|_, _| Ok(Vec::new()), None))
+                .await
+                .map_err(|_| McpServiceError::Store)?;
+        if page.result.authoritative_frontier != access.frontier
+            || page.result.projection_frontier != access.frontier
+            || !Box::pin(self.episode_attempt_operands(scope, access, episode, &mut archive))
+                .await
+                .is_some_and(|(fresh, proof)| fresh == rows && proof == *trace)
+        {
+            return Ok(unavailable("search_relation_unresolved"));
+        }
+        let items = page
+            .result
+            .candidates
+            .iter()
+            .filter_map(|candidate| {
+                let row = rows.iter().find(|row| {
+                    row.current_revision_id.as_ref() == Some(&candidate.candidate_id)
+                })?;
+                let mut item = classify_object_row(
+                    row,
+                    Some(candidate.text.clone()),
+                    true,
+                    unix_time_us_for_mcp(),
+                );
+                item.partition = McpItemPartition::Evidence;
+                Some(item)
+            })
+            .collect();
+        let mut found = page.result;
+        if page
+            .grounded_view
+            .as_ref()
+            .is_none_or(|view| !view.unresolved_gaps.is_empty())
+        {
+            found
+                .degraded_reasons
+                .insert("search_relation_unresolved".into());
+        }
+        let mut reply = Self::search_result_from_review(
+            request_id,
+            label,
+            scope.anchor.cwd_only,
+            found,
+            items,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        reply.grounded_view = page.grounded_view.map(Box::new);
+        Ok(reply)
+    }
+
+    async fn episode_attempt_operands(
+        &self,
+        scope: &NormalSearchScope,
+        access: &SearchReadAccess<'_>,
+        episode: evertrace_domain::ids::WorkEpisodeId,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
+        use crate::search::read_context::{RelationRead, named_assignment_attempt};
+        let key = episode.to_string();
+        let closure = Box::pin(access.checked_current_reference(&key, None, "work_episode"))
+            .await
+            .ok()?;
+        let row = closure.selected.as_ref()?;
+        let in_scope = |row: &ObjectRow| {
+            let anchor = &scope.anchor;
+            anchor
+                .repository_id
+                .is_none_or(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
+                && anchor
+                    .worktree_id
+                    .is_none_or(|id| row.worktree_id.as_deref() == Some(id.to_string().as_str()))
+                && (anchor.repository_id.is_some()
+                    || anchor
+                        .task_id
+                        .is_some_and(|id| row.task_id.as_deref() == Some(id.to_string().as_str())))
+                && access
+                    .selected_task
+                    .is_none_or(|id| row.task_id.as_deref() == Some(id.to_string().as_str()))
+        };
+        if !in_scope(row) {
+            return None;
+        }
+        let JournalPayload::WorkEpisodeRecorded(episode) =
+            serde_json::from_str(row.payload_json.as_deref()?).ok()?
+        else {
+            return None;
+        };
+        let root = evertrace_store::query::canonical_work_episode_source(row, true).ok()?;
+        let mut rows = vec![row.clone()];
+        let mut path = RelationRead {
+            rows: vec![root],
+            edges: Vec::new(),
+            missing: BTreeSet::new(),
+        };
+        // One slot belongs to the named root. Never overspend the ordinary three-candidate request.
+        for id in episode.attempt_ids.iter().take(2) {
+            if std::time::Instant::now() >= access.deadline {
+                return None;
+            }
+            let key = id.to_string();
+            let Ok(member) =
+                Box::pin(access.checked_current_reference(&key, None, "attempt")).await
+            else {
+                continue;
+            };
+            let Some(row) = member.selected.as_ref().filter(|row| in_scope(row)) else {
+                continue;
+            };
+            let JournalPayload::AttemptRecorded(attempt) =
+                serde_json::from_str(row.payload_json.as_deref()?).ok()?
+            else {
+                return None;
+            };
+            if named_assignment_attempt(&attempt, episode.episode_id)
+                && Box::pin(self.episode_assignment_read(scope, access, &attempt, archive)).await
+            {
+                path.edges.push((
+                    episode.episode_id.to_string(),
+                    key,
+                    "episode_to_attempt".into(),
+                ));
+                rows.push(row.clone());
+            }
+        }
+        if path.edges.len() != episode.attempt_ids.len() {
+            path.missing.insert("episode_to_attempt");
+        }
+        Some((rows, path))
+    }
+
+    async fn episode_assignment_read(
+        &self,
+        scope: &NormalSearchScope,
+        access: &SearchReadAccess<'_>,
+        attempt: &evertrace_domain::work::Attempt,
+        archive: &mut RelationArchiveBudget,
+    ) -> bool {
+        use crate::search::read_context::{
+            check_relation_archive, current_assignment_witness, operation_binding_references,
+            physical_read_index, select_operation_binding,
+        };
+        let read = async {
+            for id in &attempt.work_binding_revision_refs {
+                let reference = id.to_string();
+                let Ok(closure) =
+                    Box::pin(access.check_record(&reference, &reference, "work_binding")).await
+                else {
+                    continue;
+                };
+                let JournalPayload::WorkBindingRecorded(binding) =
+                    serde_json::from_str(closure.selected.as_ref()?.payload_json.as_deref()?)
+                        .ok()?
+                else {
+                    return None;
+                };
+                let index = physical_read_index(&closure.rows);
+                let Some(sources) =
+                    current_assignment_witness(&index, attempt, &binding, access.deadline)
+                else {
+                    continue;
+                };
+                let operation = binding.operation_id;
+                let identifiers = operation_binding_references(
+                    &self.search_index,
+                    &operation.to_string(),
+                    access.frontier,
+                )
+                .await?;
+                if identifiers.is_empty() {
+                    continue;
+                }
+                let candidate = evertrace_store::NormalSearchCandidateRequest {
+                    identifiers: identifiers.clone(),
+                    task_id: scope.anchor.task_id,
+                    repository_id: scope.anchor.repository_id,
+                    worktree_id: scope.anchor.worktree_id,
+                    include_procedure_route: false,
+                    include_derived_candidate_rows: false,
+                };
+                let loaded = self
+                    .writer
+                    .normal_search_candidate_context(scope.request.clone(), candidate)
+                    .await
+                    .ok()?;
+                if loaded.frontier != access.frontier {
+                    return None;
+                }
+                let current = select_operation_binding(
+                    operation,
+                    &identifiers,
+                    &physical_read_index(&loaded.rows),
+                    access.frontier,
+                    access.deadline,
+                );
+                if current.and_then(|row| row.object_id.as_deref()) != Some(reference.as_str()) {
+                    continue;
+                }
+                if check_relation_archive(
+                    &sources,
+                    &self.writer,
+                    &self.runtime_snapshot.cas_dir,
+                    &index,
+                    archive,
+                    access.deadline,
+                )
+                .await
+                {
+                    return Some(());
+                }
+            }
+            None
+        };
+        tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), read)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     // Keep the explicit relation retrieval future off the common Search stack.

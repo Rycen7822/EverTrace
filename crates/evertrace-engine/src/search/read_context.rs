@@ -511,23 +511,14 @@ pub(crate) async fn episode_assignment_sources(
     frontier: u64,
     deadline: Instant,
 ) -> Option<BTreeSet<String>> {
-    use evertrace_domain::{
-        evidence::{CorrelationStrength, NormalizationState, PairingState},
-        query::METADATA_READ_LIMIT,
-        work::{AssignmentStatus, AttemptExecutionStatus},
-    };
     let fact = |reference: &str, kind: &str| current_search_fact(index, reference, kind);
     let (head, JournalPayload::AttemptRecorded(attempt)) =
         fact(attempt_row.object_id.as_deref()?, "attempt")?
     else {
         return None;
     };
-    let limit = usize::from(METADATA_READ_LIMIT);
-    let episode = episode_key.parse().ok()?;
     if head.row_id != attempt_row.row_id
-        || attempt.episode_id != Some(episode)
-        || attempt.execution_status == AttemptExecutionStatus::Proposed
-        || attempt.work_binding_revision_refs.len() > limit
+        || !named_assignment_attempt(&attempt, episode_key.parse().ok()?)
     {
         return None;
     }
@@ -546,54 +537,85 @@ pub(crate) async fn episode_assignment_sources(
         else {
             continue;
         };
-        let owner = &binding.primary_binding;
-        if current.object_id.as_deref() != Some(key.as_str())
-            || binding.assignment_status != AssignmentStatus::Resolved
-            || owner.episode_id != Some(episode)
-            || owner.attempt_id != Some(attempt.attempt_id)
-            || owner.task_id != Some(attempt.task_id)
-            || owner.workstream_id != Some(attempt.workstream_id)
+        if current.object_id.as_deref() == Some(key.as_str())
+            && let Some(sources) = current_assignment_witness(index, &attempt, &binding, deadline)
         {
-            continue;
+            return Some(sources);
         }
-        let (_, JournalPayload::OperationDerived(operation)) = fact(&operation_key, "operation")?
-        else {
-            return None;
-        };
-        let occurrence_key = operation.host_occurrence_id.to_string();
-        let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) =
-            fact(&occurrence_key, "host_occurrence")?
-        else {
-            return None;
-        };
-        if operation.pairing_state != PairingState::Paired
-            || occurrence.correlation_strength != CorrelationStrength::Exact
-            || occurrence.normalization_state == NormalizationState::NormalizationConflicted
-        {
-            continue;
-        }
-        let mut sources = BTreeSet::new();
-        for source in binding
-            .evidence_refs
-            .iter()
-            .cloned()
-            .chain(binding.scope_effect_refs.iter().map(ToString::to_string))
-            .chain(
-                operation
-                    .input_source_observation_refs
-                    .iter()
-                    .chain(&operation.result_source_observation_refs)
-                    .map(ToString::to_string),
-            )
-        {
-            sources.insert(source);
-            if sources.len() > limit || Instant::now() >= deadline {
-                return None;
-            }
-        }
-        return Some(sources);
     }
     None
+}
+
+pub(crate) fn named_assignment_attempt(
+    attempt: &evertrace_domain::work::Attempt,
+    episode: evertrace_domain::ids::WorkEpisodeId,
+) -> bool {
+    attempt.episode_id == Some(episode)
+        && attempt.execution_status != evertrace_domain::work::AttemptExecutionStatus::Proposed
+        && attempt.work_binding_revision_refs.len()
+            <= usize::from(evertrace_domain::query::METADATA_READ_LIMIT)
+}
+
+/// Check the shared physical witness after the reader has identified the current binding for its Operation.
+pub(crate) fn current_assignment_witness(
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+    attempt: &evertrace_domain::work::Attempt,
+    binding: &evertrace_domain::work::WorkBindingRevision,
+    deadline: Instant,
+) -> Option<BTreeSet<String>> {
+    use evertrace_domain::{
+        evidence::{CorrelationStrength, NormalizationState, PairingState},
+        query::METADATA_READ_LIMIT,
+        work::AssignmentStatus,
+    };
+    let owner = &binding.primary_binding;
+    if binding.assignment_status != AssignmentStatus::Resolved
+        || owner.episode_id != attempt.episode_id
+        || owner.attempt_id != Some(attempt.attempt_id)
+        || owner.task_id != Some(attempt.task_id)
+        || owner.workstream_id != Some(attempt.workstream_id)
+    {
+        return None;
+    }
+    let (_, JournalPayload::OperationDerived(operation)) =
+        current_search_fact(index, &binding.operation_id.to_string(), "operation")?
+    else {
+        return None;
+    };
+    let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) = current_search_fact(
+        index,
+        &operation.host_occurrence_id.to_string(),
+        "host_occurrence",
+    )?
+    else {
+        return None;
+    };
+    if operation.pairing_state != PairingState::Paired
+        || occurrence.correlation_strength != CorrelationStrength::Exact
+        || occurrence.normalization_state == NormalizationState::NormalizationConflicted
+    {
+        return None;
+    }
+    let mut sources = BTreeSet::new();
+    for source in binding
+        .evidence_refs
+        .iter()
+        .cloned()
+        .chain(binding.scope_effect_refs.iter().map(ToString::to_string))
+        .chain(
+            operation
+                .input_source_observation_refs
+                .iter()
+                .chain(&operation.result_source_observation_refs)
+                .map(ToString::to_string),
+        )
+    {
+        sources.insert(source);
+        if sources.len() > usize::from(METADATA_READ_LIMIT) || Instant::now() >= deadline {
+            return None;
+        }
+    }
+    Some(sources)
 }
 
 /// Only admit the current assignment of the named Operation, not the newest one mentioning a given effect.
@@ -2315,7 +2337,7 @@ impl SearchReadAccess<'_> {
             ExactReadQuery::Fields(ExactFieldsQuery {
                 revision_ref: revision.to_owned(),
             }),
-            revision,
+            Some(revision),
             Some("atom_revision"),
         )
         .await
@@ -2346,7 +2368,17 @@ impl SearchReadAccess<'_> {
         revision: &str,
         kind: &str,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
-        let context = self.check_record(key, revision, kind).await?;
+        self.checked_current_reference(key, Some(revision), kind)
+            .await
+    }
+
+    pub(crate) async fn checked_current_reference(
+        &self,
+        key: &str,
+        revision: Option<&str>,
+        kind: &str,
+    ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
+        let context = self.check_current_record(key, revision, kind).await?;
         let row = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
         if row.object_id.as_deref() != Some(key) {
             return Err(ErrorCode::StoreCorrupt);
@@ -2494,6 +2526,15 @@ impl SearchReadAccess<'_> {
         revision: &str,
         kind: &str,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
+        self.check_current_record(key, Some(revision), kind).await
+    }
+
+    async fn check_current_record(
+        &self,
+        key: &str,
+        revision: Option<&str>,
+        kind: &str,
+    ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
         let query = ExactReadQuery::Record(ExactRecordQuery {
             reference: ExactRecordRef {
                 stable_key: key.to_owned(),
@@ -2543,7 +2584,7 @@ impl SearchReadAccess<'_> {
                 expected_data_identity: None,
                 expected_selection: None,
             }),
-            revision,
+            Some(revision),
             kind,
         )
         .await
@@ -2552,7 +2593,7 @@ impl SearchReadAccess<'_> {
     async fn check(
         &self,
         query: ExactReadQuery,
-        revision: &str,
+        revision: Option<&str>,
         kind: Option<&str>,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {
         let read = async {
@@ -2573,7 +2614,10 @@ impl SearchReadAccess<'_> {
             };
             if context.state.frontier != self.frontier
                 || context.selected.as_ref().is_none_or(|row| {
-                    row.current_revision_id.as_deref() != Some(revision)
+                    row.current_revision_id.is_none()
+                        || revision.is_some_and(|expected| {
+                            row.current_revision_id.as_deref() != Some(expected)
+                        })
                         || kind.is_some_and(|kind| row.object_kind.as_deref() != Some(kind))
                 })
             {

@@ -132,35 +132,38 @@ pub(crate) fn explicit_atom_relation<'a>(
 }
 
 /// Exact phrase with one existing `refs` operand, never inferred from general prose.
+fn explicit_relation_target<T: std::str::FromStr>(
+    input: &str,
+    targets: &[String],
+    phrase: &str,
+) -> Option<T> {
+    let [target] = targets else { return None };
+    let request = input.trim().trim_end_matches('?').trim_end();
+    request
+        .eq_ignore_ascii_case(phrase)
+        .then(|| target.parse().ok())
+        .flatten()
+}
+
 pub(crate) fn explicit_operation_binding(
     input: &str,
     targets: &[String],
 ) -> Option<evertrace_domain::ids::OperationId> {
-    let [target] = targets else {
-        return None;
-    };
-    if !input
-        .trim()
-        .trim_end_matches('?')
-        .trim_end()
-        .eq_ignore_ascii_case("trace operation binding")
-    {
-        return None;
-    }
-    target.parse().ok()
+    explicit_relation_target(input, targets, "trace operation binding")
 }
 
-/// Exact phrase and one revision; a UUID in prose does not open a Global relation.
 pub(crate) fn explicit_global_support(
     input: &str,
     targets: &[String],
 ) -> Option<evertrace_domain::revision::RevisionId> {
-    let [target] = targets else { return None };
-    let request = input.trim().trim_end_matches('?').trim_end();
-    request
-        .eq_ignore_ascii_case("trace global support")
-        .then(|| target.parse().ok())
-        .flatten()
+    explicit_relation_target(input, targets, "trace global support")
+}
+
+pub(crate) fn explicit_episode_attempt(
+    input: &str,
+    targets: &[String],
+) -> Option<evertrace_domain::ids::WorkEpisodeId> {
+    explicit_relation_target(input, targets, "trace episode attempt")
 }
 
 fn source_target(reference: &str) -> bool {
