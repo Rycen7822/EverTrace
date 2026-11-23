@@ -9,7 +9,7 @@ use evertrace_domain::{
     query::SearchContext,
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, DescriptiveResolutionState, NormativeResolutionState,
+        Atom, AtomAuthority, DescriptiveResolutionState, EpistemicStatus, NormativeResolutionState,
         ProposalAcceptanceAuthority, SemanticResolution,
     },
 };
@@ -17,7 +17,7 @@ use evertrace_store::{JournalPayload, ObjectRow, ProjectionSnapshot, SemanticCur
 
 use crate::semantic::{
     CurrentPolicyBinding, DescriptiveFactResolver, NormativeInstructionResolver, ResolverContext,
-    normative_precondition, scope_applies,
+    descriptive_applicable, normative_precondition, scope_applies,
 };
 
 use super::SearchError;
@@ -340,6 +340,37 @@ pub(crate) fn project_policy_precondition(
             ));
     }
     Some(normative_precondition(&atom, &context))
+}
+
+pub(super) fn supported_current_atom(
+    checked: &evertrace_store::projections::StoredFieldsContext,
+    query: &SearchContext,
+    now_us: i64,
+) -> bool {
+    let Some(row) = checked
+        .selected
+        .as_ref()
+        .filter(|row| row.epistemic.as_deref() == Some("supported"))
+    else {
+        return false;
+    };
+    let Ok(JournalPayload::AtomRecorded(atom)) = decode(row) else {
+        return false;
+    };
+    let mut context = ResolverContext {
+        task_id: query.task_id,
+        repository_instance_id: query.repository_id,
+        worktree_instance_id: query.worktree_id,
+        now_us,
+        ..ResolverContext::default()
+    };
+    if row.support_state.as_deref() == Some("valid") && checked.current_support_validation.is_some()
+    {
+        context
+            .globally_supported_revisions
+            .insert(atom.revision_id);
+    }
+    atom.epistemic_status == EpistemicStatus::Supported && descriptive_applicable(&atom, &context)
 }
 
 pub(super) fn active_rule(candidate: &evertrace_domain::query::SearchCandidate) -> bool {

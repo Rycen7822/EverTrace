@@ -26,7 +26,7 @@ pub use resolver::{
     DescriptiveResolutionState, NormativeInstructionResolver, NormativeResolution,
     NormativeResolutionState, ResolverContext,
 };
-pub(crate) use resolver::{normative_precondition, scope_applies};
+pub(crate) use resolver::{descriptive_applicable, normative_precondition, scope_applies};
 pub use scenario_core::{
     AcceptedCoreMembershipCommand, CoreGovernanceDecision, CoreMembershipAcceptanceContext,
     ScenarioCompiler, accept_core_membership, mark_support_pending, submit_core_conflict_proposal,

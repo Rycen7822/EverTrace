@@ -425,7 +425,7 @@ impl DescriptiveFactResolver {
     }
 }
 
-fn descriptive_applicable(atom: &Atom, context: &ResolverContext) -> bool {
+pub(crate) fn descriptive_applicable(atom: &Atom, context: &ResolverContext) -> bool {
     atom.validate().is_ok()
         && atom.kind.is_descriptive()
         && atom.lifecycle_status == AtomLifecycleStatus::Active

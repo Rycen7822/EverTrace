@@ -791,6 +791,7 @@ impl ProductionSearch {
             access,
             checks_remaining: (context.budget.candidates_remaining as usize)
                 .saturating_sub(result.candidates.len()),
+            dispute: None,
         });
         let retrieval = super::retrieval::NativeRetrieval {
             context: &context,
@@ -819,6 +820,7 @@ impl ProductionSearch {
         mut self,
         mut context: SearchContext,
         access: &super::read_context::SearchReadAccess<'_>,
+        now_us: i64,
     ) -> Result<HumanSearchPage, SearchError> {
         context.validate()?;
         if matches!(context.suppression, SuppressionSnapshot::Unavailable) {
@@ -844,6 +846,11 @@ impl ProductionSearch {
         let atoms_only =
             atom_time || atom_relation || count_unit == Some(CountUnit::ObjectRevision);
         let current_only = requires_current_objects(&context);
+        let ordinary_current = current_only
+            && !atom_relation
+            && context.query_facets.answer_shape.is_none()
+            && context.query_facets.temporal_qualifiers.is_empty()
+            && context.budget.follow_ups_remaining == 0;
         let discover = async {
             let snapshot = self
                 .index
@@ -960,6 +967,7 @@ impl ProductionSearch {
             evidence_sources: BTreeSet::new(),
         };
         let mut temporal_positions = BTreeMap::new();
+        let mut supported = BTreeSet::new();
         let mut restricted = false;
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
         let exhausted = offered.len() > SEARCH_ACCESS_WINDOW;
@@ -980,7 +988,19 @@ impl ProductionSearch {
                     } else if !current_only && kind == "atom_revision" {
                         access.check_revision(&revision).await
                     } else {
-                        access.check_current(&key, &revision, &kind).await
+                        access
+                            .checked_current(&key, &revision, &kind)
+                            .await
+                            .map(|checked| {
+                                if ordinary_current
+                                    && kind == "atom_revision"
+                                    && super::resolution::supported_current_atom(
+                                        &checked, &context, now_us,
+                                    )
+                                {
+                                    supported.insert(revision.clone());
+                                }
+                            })
                     };
                     (verified, revision, &mut grants.object_revisions)
                 }
@@ -1035,9 +1055,9 @@ impl ProductionSearch {
             )));
         }
         let exact_followup = context.budget.follow_ups_remaining > 0;
-        let view_context =
-            (atom_time || atom_relation || source_only || exact_followup || count_unit.is_some())
-                .then(|| context.clone());
+        let explicit_view =
+            atom_time || atom_relation || source_only || exact_followup || count_unit.is_some();
+        let view_context = (explicit_view || !supported.is_empty()).then(|| context.clone());
         let mut result = if source_only || atom_time {
             SearchResult {
                 layer: RetrievalLayer::B,
@@ -1088,12 +1108,23 @@ impl ProductionSearch {
                 }
             }
         }
-        if let Some(context) = view_context {
-            let read = (atom_relation || exact_followup).then_some(ScopedCandidateRead {
-                index: &self.index,
-                access,
-                checks_remaining,
-            });
+        supported.retain(|id| {
+            result
+                .candidates
+                .iter()
+                .any(|candidate| candidate.candidate_id == *id)
+        });
+        let dispute = !supported.is_empty();
+        if let Some(context) = view_context
+            && (explicit_view || dispute)
+        {
+            let read =
+                (atom_relation || exact_followup || dispute).then_some(ScopedCandidateRead {
+                    index: &self.index,
+                    access,
+                    checks_remaining,
+                    dispute: dispute.then_some((now_us, supported)),
+                });
             let time =
                 (atom_time || source_order.is_some()).then_some((temporal_positions, !atom_time));
             if let Some(page) = self
@@ -1101,6 +1132,12 @@ impl ProductionSearch {
                 .await
             {
                 return Ok(page);
+            }
+            if dispute {
+                result
+                    .degraded_reasons
+                    .insert("descriptive_conflict_unresolved".into());
+                result.completeness = RetrievalCompleteness::Partial;
             }
         }
         Ok(ungrounded(result))

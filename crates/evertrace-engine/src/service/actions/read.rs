@@ -34,6 +34,7 @@ struct SearchCandidateReviewInput<'a> {
     label: &'a str,
     anchor: &'a McpQueryAnchor,
     frontier: u64,
+    now: i64,
     rows: &'a [ObjectRow],
     context: &'a SearchContext,
     candidates: &'a [evertrace_domain::query::SearchCandidate],
@@ -162,6 +163,7 @@ impl McpActionService {
         retried_anchor: bool,
     ) -> Result<NormalSearchAttempt, McpServiceError> {
         let ready = |result| Ok(NormalSearchAttempt::Done(result));
+        let now = unix_time_us_for_mcp();
         let label = scope_label_for_binding(&scope.binding);
         let remaining = scope
             .deadline
@@ -379,7 +381,7 @@ impl McpActionService {
                 hops_remaining: if explicit_relation || supersession {
                     2
                 } else {
-                    0
+                    u8::from(!explicit_view && !entity_list && !episode_history)
                 },
                 follow_ups_remaining: u8::from(explicit_exact || source_bridge),
             },
@@ -510,7 +512,7 @@ impl McpActionService {
             page
         } else {
             search
-                .search_with_access(context.clone(), &read_access)
+                .search_with_access(context.clone(), &read_access, now)
                 .await
                 .map_err(|_| McpServiceError::Store)?
         };
@@ -724,6 +726,7 @@ impl McpActionService {
                 &mut blocked_candidates,
                 &context,
                 atom_revision_history,
+                now,
             ))
             .await;
             if let Some(operation) = physical {
@@ -797,6 +800,7 @@ impl McpActionService {
                 label: &label,
                 anchor: &scope.anchor,
                 frontier: review_frontier,
+                now,
                 rows: review_rows,
                 context: &context,
                 candidates: &found.candidates,
@@ -837,10 +841,18 @@ impl McpActionService {
         ]
         .iter()
         .any(|reason| found.degraded_reasons.contains(*reason));
+        let resolved_dispute = page.grounded_view.as_ref().is_some_and(|view| {
+            !view.conflicts.is_empty()
+                && view
+                    .trace
+                    .iter()
+                    .any(|step| step.relation.as_deref() == Some("atom_contradicts"))
+        });
+        let relation_view = explicit_view || resolved_dispute;
         let mut view = None;
         if targets_resolved
             && found.authoritative_frontier == review_frontier
-            && (explicit_view || overflowed || entity_list)
+            && (relation_view || overflowed || entity_list)
         {
             let reviewed = review
                 .items
@@ -856,7 +868,7 @@ impl McpActionService {
                 })
                 .filter_map(|item| item.object_revision_ref.as_deref())
                 .collect::<BTreeSet<_>>();
-            if explicit_view {
+            if relation_view {
                 if let Some(mut grounded) = page.grounded_view
                     && !grounded.candidate_set.candidate_refs.is_empty()
                     && grounded
@@ -901,7 +913,7 @@ impl McpActionService {
                 found.completeness = RetrievalCompleteness::Partial;
             }
         }
-        if (explicit_view || (entity_list && !review.items.is_empty())) && view.is_none() {
+        if (relation_view || (entity_list && !review.items.is_empty())) && view.is_none() {
             found
                 .degraded_reasons
                 .insert("grounded_view_unavailable".into());
@@ -1263,9 +1275,9 @@ impl McpActionService {
         blocked: &mut BTreeSet<String>,
         context: &SearchContext,
         historical_atoms: bool,
+        now: i64,
     ) -> BTreeMap<String, NormativeResolutionState> {
         let mut policy = BTreeMap::new();
-        let now = unix_time_us_for_mcp();
         for candidate in candidates {
             let revision = &candidate.candidate_id;
             if blocked.contains(revision) {
@@ -1320,6 +1332,7 @@ impl McpActionService {
             label,
             anchor,
             frontier,
+            now,
             rows,
             context,
             candidates,
@@ -1328,7 +1341,6 @@ impl McpActionService {
             unavailable_current,
             policy_states,
         } = input;
-        let now = unix_time_us_for_mcp();
         let facets = &context.query_facets;
         let atom_time =
             crate::search::mcp_atom_temporal(&facets.temporal_qualifiers, &facets.target_anchors);
@@ -1523,6 +1535,7 @@ impl McpActionService {
             || [
                 "search_target_unresolved",
                 "search_relation_unresolved",
+                "descriptive_conflict_unresolved",
                 "search_exact_request_partial",
                 "search_entity_list_partial",
                 "search_bounded_operator_partial",
@@ -1542,6 +1555,8 @@ impl McpActionService {
             McpServiceStatus::Partial
         } else if found.candidates.is_empty() {
             McpServiceStatus::NoMatch
+        } else if found.completeness == RetrievalCompleteness::Conflicted {
+            McpServiceStatus::Conflict
         } else if found.degraded_reasons.is_empty() {
             McpServiceStatus::Ok
         } else {
@@ -1786,6 +1801,7 @@ impl McpActionService {
                 label: &label,
                 anchor: &scope.anchor,
                 frontier: scope.snapshot.frontier,
+                now: unix_time_us_for_mcp(),
                 rows: &scope.snapshot.rows,
                 context: &context,
                 candidates: &found.candidates,

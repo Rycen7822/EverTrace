@@ -20,6 +20,8 @@ pub(super) struct ScopedCandidateRead<'a> {
     pub index: &'a SearchIndex,
     pub access: &'a SearchReadAccess<'a>,
     pub checks_remaining: usize,
+    /// Current supported descriptive roots and admitted endpoints, evaluated at one clock.
+    pub dispute: Option<(i64, BTreeSet<String>)>,
 }
 
 // Only the evidence FTS tier uses this preference; it is neither a grant nor
@@ -323,6 +325,10 @@ impl NativeRetrieval<'_> {
         if targets.is_empty() {
             return Ok(Some(snapshot));
         }
+        if access.dispute.is_some() && self.remaining() == 0 {
+            self.degraded("relation_candidate_budget_exhausted");
+            return Ok(Some(snapshot));
+        }
         let mut filter = self.objects.clone();
         filter.object_kind = Some("atom_revision".into());
         // These exact neighbours need their own live grant, not the admitted root set.
@@ -381,7 +387,26 @@ impl NativeRetrieval<'_> {
                 access.access.check_evidence(source).await
             } else if row.object_kind.as_deref() == Some("atom_revision") {
                 let revision = row.candidate_id.as_deref().ok_or(SearchError::Corrupt)?;
-                if self.objects.current_only {
+                if let Some((now_us, supported)) = &mut access.dispute {
+                    match access
+                        .access
+                        .checked_current(source, revision, "atom_revision")
+                        .await
+                    {
+                        Ok(checked)
+                            if super::resolution::supported_current_atom(
+                                &checked,
+                                self.context,
+                                *now_us,
+                            ) =>
+                        {
+                            supported.insert(revision.to_owned());
+                            Ok(())
+                        }
+                        Ok(_) => continue,
+                        Err(error) => Err(error),
+                    }
+                } else if self.objects.current_only {
                     access
                         .access
                         .check_current(source, revision, "atom_revision")
@@ -678,7 +703,12 @@ impl NativeRetrieval<'_> {
                 .candidates
                 .iter()
                 .all(|candidate| candidate.row_variant == SearchCandidateVariant::Object);
+        let dispute = access.as_ref().and_then(|access| access.dispute.as_ref());
+        let ordinary_dispute = dispute.is_some();
         let mut kinds = facets.relation_requirements.clone();
+        if ordinary_dispute {
+            kinds.push("atom_contradicts".into());
+        }
         if matches!(
             self.context.query_facets.answer_shape,
             Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
@@ -743,7 +773,8 @@ impl NativeRetrieval<'_> {
         let mut relation_links = BTreeSet::new();
         let mut incomplete = BTreeSet::new();
         let mut visited = BTreeSet::new();
-        let mut frontier = self.references();
+        let mut frontier =
+            dispute.map_or_else(|| self.references(), |(_, supported)| supported.clone());
         if predecessors {
             // Independent constraints may be displayed but are not roots of this history.
             frontier.retain(|id| self.context.query_facets.target_anchors.contains(id));
@@ -753,7 +784,7 @@ impl NativeRetrieval<'_> {
             if kinds.is_empty() || frontier.is_empty() {
                 break;
             }
-            if self.remaining() == 0 && !fixed_revision_operands {
+            if self.remaining() == 0 && !fixed_revision_operands && !ordinary_dispute {
                 self.degraded("relation_candidate_budget_exhausted");
                 break;
             }
@@ -853,9 +884,16 @@ impl NativeRetrieval<'_> {
                 }
             }
             let refs = self.references();
+            let proved = |id: &String| {
+                refs.contains(id)
+                    && access
+                        .as_ref()
+                        .and_then(|read| read.dispute.as_ref())
+                        .is_none_or(|(_, supported)| supported.contains(id))
+            };
             for edge in &edges {
-                if edge.source_id.as_ref().is_some_and(|id| refs.contains(id))
-                    && edge.target_id.as_ref().is_some_and(|id| refs.contains(id))
+                if edge.source_id.as_ref().is_some_and(proved)
+                    && edge.target_id.as_ref().is_some_and(proved)
                 {
                     if let Some(kind) = &edge.relation_kind {
                         relation_links.insert((
@@ -984,6 +1022,18 @@ impl NativeRetrieval<'_> {
             && kinds.iter().any(|kind| kind == RUN_RESULT_RELATION)
         {
             incomplete.insert(RUN_RESULT_RELATION.into());
+        }
+        if ordinary_dispute
+            && (incomplete.contains("atom_contradicts")
+                || [
+                    "relation_channel_unavailable",
+                    "relation_fanout_truncated",
+                    "retrieval_deadline_exhausted",
+                ]
+                .iter()
+                .any(|reason| self.result.degraded_reasons.contains(*reason)))
+        {
+            self.degraded("descriptive_conflict_unresolved");
         }
         witnessed.retain(|kind| !incomplete.contains(kind));
         let pending_gaps = self.gaps(&witnessed, &clipped_exact);
@@ -1294,13 +1344,15 @@ impl NativeRetrieval<'_> {
                     .time_scope
                     .and_then(|scope| scope.revision_bridge)
                     .is_some_and(|(_, witnesses)| witnesses.contains(&candidate.source_ref));
-            if !rule && !compatible && !revision_bridge {
+            let dispute_witness = ordinary_dispute && candidate.conflicted;
+            if !rule && !compatible && !revision_bridge && !dispute_witness {
                 continue;
             }
             let role = if rule {
                 EvidenceRole::ConstraintSupport
-            } else if candidate.temporal_match(&self.context.query_facets.temporal_qualifiers)
-                == Some(false)
+            } else if dispute_witness
+                || candidate.temporal_match(&self.context.query_facets.temporal_qualifiers)
+                    == Some(false)
             {
                 EvidenceRole::Contrast
             } else if revision_bridge
