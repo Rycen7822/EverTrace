@@ -746,7 +746,9 @@ impl NativeRetrieval<'_> {
         let persisted_kinds = kinds
             .iter()
             .filter(|kind| {
-                !super::read_context::LINEAGE_RELATIONS.contains(&kind.as_str())
+                // A closed current proof supplies the entire named slot, not seed nodes for an open expansion.
+                !self.relation_read.is_some_and(|read| read.supplies(kind))
+                    && !super::read_context::LINEAGE_RELATIONS.contains(&kind.as_str())
                     && !matches!(
                         kind.as_str(),
                         SNAPSHOT_VERIFICATION_RESULT
@@ -822,9 +824,14 @@ impl NativeRetrieval<'_> {
                     read.edges
                         .iter()
                         .filter(|(source, target, kind)| {
-                            sources.contains(source)
-                                && kinds.contains(kind)
-                                && (!fixed_revision_operands || sources.contains(target))
+                            let from = sources.contains(source);
+                            let to = sources.contains(target);
+                            kinds.contains(kind)
+                                && if fixed_revision_operands {
+                                    from && to
+                                } else {
+                                    from || (!predecessors && to)
+                                }
                         })
                         .map(|(source, target, kind)| {
                             evertrace_store::relations::RelationProjectionRow::edge(

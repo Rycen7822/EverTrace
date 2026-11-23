@@ -219,7 +219,7 @@ impl McpActionService {
         let atom_relation = relation.is_some();
         let atom_history = relation.is_some_and(|(_, kind)| kind == crate::search::ATOM_SUPERSEDES);
         let physical = crate::search::explicit_operation_binding(query, &scope.target_anchors);
-        let episode_attempt = crate::search::explicit_episode_attempt(query, &scope.target_anchors);
+        let work_relation = crate::search::CurrentWorkRelation::parse(query, &scope.target_anchors);
         let mut relation_requirements: Vec<String> =
             relation.map(|(_, kind)| kind.into()).into_iter().collect();
         if physical.is_some() {
@@ -228,8 +228,8 @@ impl McpActionService {
                 "binding_to_scope_effect".into(),
             ]);
         }
-        if episode_attempt.is_some() {
-            relation_requirements.push("episode_to_attempt".into());
+        if let Some(work_relation) = work_relation {
+            relation_requirements.push(work_relation.kind().into());
         }
         let support = crate::search::explicit_global_support(query, &scope.target_anchors);
         if support.is_some() {
@@ -240,7 +240,7 @@ impl McpActionService {
             ]);
         }
         let explicit_relation =
-            atom_relation || physical.is_some() || support.is_some() || episode_attempt.is_some();
+            atom_relation || physical.is_some() || support.is_some() || work_relation.is_some();
         if declared_filters.is_some() && (physical.is_some() || support.is_some()) {
             return ready(empty_result(
                 request_id,
@@ -337,10 +337,11 @@ impl McpActionService {
                 ),
                 exact_identifiers: support.map_or_else(
                     || {
-                        episode_attempt.map_or_else(
-                            || exact_slots.unwrap_or_default(),
-                            |id| vec![id.to_string()],
-                        )
+                        if work_relation.is_some() {
+                            scope.target_anchors.clone()
+                        } else {
+                            exact_slots.unwrap_or_default()
+                        }
                     },
                     |id| vec![id.to_string()],
                 ),
@@ -388,7 +389,7 @@ impl McpActionService {
                 candidates_remaining: 3,
                 tokens_remaining: 1_200,
                 latency_us_remaining: latency_us,
-                hops_remaining: if episode_attempt.is_some() {
+                hops_remaining: if work_relation.is_some() {
                     1
                 } else if explicit_relation || supersession {
                     2
@@ -467,12 +468,12 @@ impl McpActionService {
             .await
             .map(NormalSearchAttempt::Done);
         }
-        if let Some(episode) = episode_attempt {
-            return Box::pin(self.episode_attempt_search(
+        if let Some(work_relation) = work_relation {
+            return Box::pin(self.current_work_relation_search(
                 request_id,
                 &scope,
                 &read_access,
-                episode,
+                work_relation,
                 search,
                 context,
             ))
@@ -1205,12 +1206,12 @@ impl McpActionService {
         Ok(reply)
     }
 
-    async fn episode_attempt_search(
+    async fn current_work_relation_search(
         &self,
         request_id: RequestId,
         scope: &NormalSearchScope,
         access: &SearchReadAccess<'_>,
-        episode: evertrace_domain::ids::WorkEpisodeId,
+        relation: crate::search::CurrentWorkRelation,
         search: ProductionSearch,
         mut context: SearchContext,
     ) -> Result<McpServiceResult, McpServiceError> {
@@ -1226,7 +1227,8 @@ impl McpActionService {
         };
         let mut archive = RelationArchiveBudget::default();
         let Some((rows, trace)) =
-            Box::pin(self.episode_attempt_operands(scope, access, episode, &mut archive)).await
+            Box::pin(self.current_work_relation_operands(scope, access, relation, &mut archive))
+                .await
         else {
             return Ok(unavailable("search_relation_unresolved"));
         };
@@ -1254,7 +1256,7 @@ impl McpActionService {
                 .map_err(|_| McpServiceError::Store)?;
         if page.result.authoritative_frontier != access.frontier
             || page.result.projection_frontier != access.frontier
-            || !Box::pin(self.episode_attempt_operands(scope, access, episode, &mut archive))
+            || !Box::pin(self.current_work_relation_operands(scope, access, relation, &mut archive))
                 .await
                 .is_some_and(|(fresh, proof)| fresh == rows && proof == *trace)
         {
@@ -1301,6 +1303,122 @@ impl McpActionService {
         Ok(reply)
     }
 
+    async fn current_work_relation_operands(
+        &self,
+        scope: &NormalSearchScope,
+        access: &SearchReadAccess<'_>,
+        relation: crate::search::CurrentWorkRelation,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
+        use crate::search::CurrentWorkRelation;
+        match relation {
+            CurrentWorkRelation::WorkstreamEpisode(workstream) => {
+                Box::pin(self.workstream_episode_operands(scope, access, workstream, archive)).await
+            }
+            CurrentWorkRelation::EpisodeAttempt(episode) => {
+                Box::pin(self.episode_attempt_operands(scope, access, episode, archive)).await
+            }
+        }
+    }
+
+    fn work_relation_in_scope(
+        scope: &NormalSearchScope,
+        access: &SearchReadAccess<'_>,
+        row: &ObjectRow,
+    ) -> bool {
+        let anchor = &scope.anchor;
+        let has_task = |id: evertrace_domain::ids::TaskId| {
+            row.task_id.as_deref() == Some(id.to_string().as_str())
+        };
+        anchor
+            .repository_id
+            .is_none_or(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
+            && anchor
+                .worktree_id
+                .is_none_or(|id| row.worktree_id.as_deref() == Some(id.to_string().as_str()))
+            && (anchor.repository_id.is_some() || anchor.task_id.is_some_and(has_task))
+            && access.selected_task.is_none_or(has_task)
+    }
+
+    async fn workstream_episode_operands(
+        &self,
+        scope: &NormalSearchScope,
+        access: &SearchReadAccess<'_>,
+        workstream: evertrace_domain::ids::WorkstreamId,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
+        use crate::search::read_context::{
+            RelationRead, check_relation_archive, current_workstream_episode, physical_read_index,
+        };
+        let key = workstream.to_string();
+        let closure = Box::pin(access.checked_current_reference(&key, None, "workstream"))
+            .await
+            .ok()?;
+        let root = closure.selected.as_ref()?;
+        if !Self::work_relation_in_scope(scope, access, root) {
+            return None;
+        }
+        let JournalPayload::WorkstreamRecorded(work) =
+            serde_json::from_str(root.payload_json.as_deref()?).ok()?
+        else {
+            return None;
+        };
+        let assignment_sources = work
+            .worktree_lineage_refs
+            .iter()
+            .filter(|id| {
+                id.parse::<evertrace_domain::ids::SourceObservationId>()
+                    .is_ok()
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !assignment_sources.is_empty()
+            && !check_relation_archive(
+                &assignment_sources,
+                &self.writer,
+                &self.runtime_snapshot.cas_dir,
+                &physical_read_index(&closure.rows),
+                archive,
+                access.deadline,
+            )
+            .await
+        {
+            return None;
+        }
+        let kind = crate::search::CurrentWorkRelation::WorkstreamEpisode(workstream).kind();
+        let mut path = RelationRead {
+            rows: Vec::new(),
+            edges: Vec::new(),
+            missing: BTreeSet::from([kind]),
+        };
+        let mut rows = vec![root.clone()];
+        let Some(episode) = work
+            .active_episode_id
+            .filter(|_| !work.status.is_terminal())
+        else {
+            return Some((rows, path));
+        };
+        let episode_key = episode.to_string();
+        let member = Box::pin(access.checked_current_reference(&episode_key, None, "work_episode"))
+            .await
+            .ok();
+        if let Some(row) = member
+            .as_ref()
+            .and_then(|context| context.selected.as_ref())
+            && Self::work_relation_in_scope(scope, access, row)
+            && let JournalPayload::WorkEpisodeRecorded(episode) =
+                serde_json::from_str(row.payload_json.as_deref()?).ok()?
+            && current_workstream_episode(&work, &episode)
+        {
+            path.rows
+                .push(evertrace_store::query::canonical_work_episode_source(row, true).ok()?);
+            path.edges.push((episode_key, key, kind.into()));
+            path.missing.clear();
+            rows.push(row.clone());
+        }
+        Some((rows, path))
+    }
+
     async fn episode_attempt_operands(
         &self,
         scope: &NormalSearchScope,
@@ -1314,22 +1432,7 @@ impl McpActionService {
             .await
             .ok()?;
         let row = closure.selected.as_ref()?;
-        let in_scope = |row: &ObjectRow| {
-            let anchor = &scope.anchor;
-            anchor
-                .repository_id
-                .is_none_or(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
-                && anchor
-                    .worktree_id
-                    .is_none_or(|id| row.worktree_id.as_deref() == Some(id.to_string().as_str()))
-                && (anchor.repository_id.is_some()
-                    || anchor
-                        .task_id
-                        .is_some_and(|id| row.task_id.as_deref() == Some(id.to_string().as_str())))
-                && access
-                    .selected_task
-                    .is_none_or(|id| row.task_id.as_deref() == Some(id.to_string().as_str()))
-        };
+        let in_scope = |row: &ObjectRow| Self::work_relation_in_scope(scope, access, row);
         if !in_scope(row) {
             return None;
         }

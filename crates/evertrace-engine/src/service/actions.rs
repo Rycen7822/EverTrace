@@ -321,7 +321,11 @@ impl McpActionService {
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
-        let work_search = work::has_work_refs(action, &input, &refs);
+        let work_search = work::has_work_refs(action, &input, &refs)
+            && !(action == McpServiceAction::Search
+                && crate::search::explicit_search_filters(&input).is_ok_and(|(text, _)| {
+                    crate::search::CurrentWorkRelation::parse(text, &refs).is_some()
+                }));
         if filtered_search && work_search {
             // The explicit Work reader is not the ordinary QueryFacetSet pipeline.
             return Ok(empty_result(

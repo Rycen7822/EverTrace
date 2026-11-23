@@ -159,11 +159,28 @@ pub(crate) fn explicit_global_support(
     explicit_relation_target(input, targets, "trace global support")
 }
 
-pub(crate) fn explicit_episode_attempt(
-    input: &str,
-    targets: &[String],
-) -> Option<evertrace_domain::ids::WorkEpisodeId> {
-    explicit_relation_target(input, targets, "trace episode attempt")
+#[derive(Clone, Copy)]
+pub(crate) enum CurrentWorkRelation {
+    WorkstreamEpisode(evertrace_domain::ids::WorkstreamId),
+    EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
+}
+
+impl CurrentWorkRelation {
+    pub(crate) fn parse(input: &str, targets: &[String]) -> Option<Self> {
+        explicit_relation_target(input, targets, "trace workstream episode")
+            .map(Self::WorkstreamEpisode)
+            .or_else(|| {
+                explicit_relation_target(input, targets, "trace episode attempt")
+                    .map(Self::EpisodeAttempt)
+            })
+    }
+
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::WorkstreamEpisode(_) => "episode_to_workstream",
+            Self::EpisodeAttempt(_) => "episode_to_attempt",
+        }
+    }
 }
 
 fn source_target(reference: &str) -> bool {

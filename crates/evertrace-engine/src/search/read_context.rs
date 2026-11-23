@@ -235,6 +235,23 @@ fn current_search_fact<'a>(
     Some((head, payload))
 }
 
+/// The current pointer and the Episode's parent must agree. This is not evidence of completed work.
+pub(crate) fn current_workstream_episode(
+    work: &evertrace_domain::work::Workstream,
+    episode: &evertrace_domain::work::WorkEpisode,
+) -> bool {
+    work.active_episode_id == Some(episode.episode_id)
+        && work.workstream_id == episode.workstream_id
+        && work.task_id == episode.task_id
+        && work.repository_instance_id == episode.repository_instance_id
+        && work.active_worktree_instance_id == episode.worktree_instance_id
+        && work.phase_contract == episode.phase_contract
+        && episode.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Open
+        && episode.boundary_candidate.is_none()
+        && !episode.capture_receipt_revision_ids.is_empty()
+        && !episode.execution_lane_ids.is_empty()
+}
+
 impl LiveEpisodeRead {
     pub(crate) fn for_relation(
         snapshot: &evertrace_store::ProjectionSnapshot,
@@ -297,21 +314,13 @@ impl LiveEpisodeRead {
         };
         // This path supports an open plan, not completed work, a verifier, a recovered lane or a whole lane read.
         if work.workstream_id != stream_id
-            || episode.episode_id != episode_id
+            || !current_workstream_episode(&work, &episode)
             || attempt.attempt_id != *attempt_id
-            || episode.workstream_id != stream_id
             || attempt.workstream_id != stream_id
-            || episode.task_id != work.task_id
             || attempt.task_id != work.task_id
             || attempt.episode_id != Some(episode_id)
-            || episode.repository_instance_id != Some(repository)
             || attempt.repository_instance_id != Some(repository)
-            || episode.worktree_instance_id != Some(tree)
             || attempt.worktree_instance_ids.as_slice() != [tree]
-            || episode.lifecycle_status != EpisodeLifecycle::Open
-            || episode.boundary_candidate.is_some()
-            || episode.capture_receipt_revision_ids.is_empty()
-            || episode.execution_lane_ids.is_empty()
             || !episode.operation_burst_refs.is_empty()
             || !episode.open_loops.is_empty()
             || !episode.checkpoint_refs.is_empty()
@@ -1058,6 +1067,10 @@ pub(crate) struct RelationRead {
 }
 
 impl RelationRead {
+    pub(super) fn supplies(&self, kind: &str) -> bool {
+        self.missing.contains(kind) || self.edges.iter().any(|(_, _, edge)| edge == kind)
+    }
+
     pub(crate) fn covers(&self, reference: &str) -> bool {
         self.rows
             .iter()
