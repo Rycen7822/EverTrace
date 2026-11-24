@@ -828,6 +828,7 @@ impl ProductionSearch {
             time_scope,
             relation_sources: Some(relation_sources),
             relation_read: self.relation_read.as_deref(),
+            count_nominated_sources: false,
             include_hit_window: true,
         };
         let page = Box::pin(retrieval.run(snapshot, access)).await?;
@@ -1515,6 +1516,7 @@ impl ProductionSearch {
             time_scope,
             relation_sources: None,
             relation_read: None,
+            count_nominated_sources: source_count,
             include_hit_window: false,
         };
         if source_count || source_time {
@@ -1639,6 +1641,7 @@ impl ProductionSearch {
             time_scope: None,
             relation_sources: None,
             relation_read: None,
+            count_nominated_sources: false,
             include_hit_window: false,
         };
         let has_unread_source = self.candidate_grants.as_ref().is_some_and(|grants| {

@@ -77,6 +77,8 @@ pub(super) struct NativeRetrieval<'a> {
     pub time_scope: Option<&'a super::TemporalReadScope<'a>>,
     pub relation_sources: Option<RelationSources<'a>>,
     pub relation_read: Option<&'a super::read_context::RelationRead>,
+    /// The scoped MCP route already parsed and resolved a closed source-count request.
+    pub count_nominated_sources: bool,
     pub include_hit_window: bool,
 }
 
@@ -1632,7 +1634,8 @@ impl<'a> NativeRetrieval<'a> {
         let text_limit = self.answer_text_limit();
         // An explicit identity count needs each admitted witness, not its full quote.
         // Omitted operands, unresolved targets, and access failures still invalidate the count.
-        let count_by_reference = self.exact_source_count_refs().is_some();
+        let count_by_reference =
+            self.count_nominated_sources || self.exact_source_count_refs().is_some();
         let mut bytes: usize = 0;
         let mut kept = Vec::new();
         for mut candidate in std::mem::take(&mut self.result.candidates) {
