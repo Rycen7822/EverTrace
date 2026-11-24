@@ -136,7 +136,11 @@ pub(crate) fn bound_result(
         SEARCH_HARD_BYTES
     };
     while envelope_bytes(envelope) > target_bytes {
-        if !trim_one_item(envelope) {
+        if action == McpAction::Search && omit_lower_source_quote(envelope) {
+            envelope.truncated = true;
+            continue;
+        }
+        if !trim_one_item(envelope, action) {
             break;
         }
         envelope.truncated = true;
@@ -195,16 +199,53 @@ fn envelope_bytes(envelope: &McpResultEnvelope) -> usize {
     serde_json::to_vec(envelope).map_or(usize::MAX, |value| value.len())
 }
 
-fn trim_one_item(envelope: &mut McpResultEnvelope) -> bool {
+/// After proof review, prefer a usable quote and a precise continuation over empty evidence shells.
+fn omit_lower_source_quote(envelope: &mut McpResultEnvelope) -> bool {
+    let mut sources = envelope
+        .items
+        .evidence
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, item)| item.kind == "evidence_surface");
+    let Some((index, item)) = sources.next() else {
+        return false;
+    };
+    let Some(reference) = item
+        .source_revision_ref
+        .clone()
+        .filter(|_| sources.next().is_some())
+    else {
+        return false; // Keep the best reviewed snippet whole, even above the soft target.
+    };
+    envelope.items.evidence.remove(index);
+    envelope.next_refs.retain(|existing| *existing != reference);
+    envelope.next_refs.insert(0, reference);
+    if envelope.completeness == "complete" {
+        envelope.completeness = "partial".into();
+    }
+    if envelope.status == McpStatus::Ok {
+        envelope.status = McpStatus::Partial;
+    }
+    true
+}
+
+fn trim_one_item(envelope: &mut McpResultEnvelope, action: McpAction) -> bool {
+    let trimmable = |item: &McpItem| {
+        item.kind != GROUNDED_KIND
+            && (action != McpAction::Search || item.kind != "evidence_surface")
+    };
     for partition in [
         &mut envelope.items.evidence,
         &mut envelope.items.warnings,
         &mut envelope.items.procedures,
         &mut envelope.items.normative_constraints,
     ] {
-        if let Some(item) = partition.iter_mut().rev().find(|item| {
-            item.kind != GROUNDED_KIND && item.text.as_ref().is_some_and(|text| !text.is_empty())
-        }) && let Some(text) = &mut item.text
+        if let Some(item) = partition
+            .iter_mut()
+            .rev()
+            .find(|item| trimmable(item) && item.text.as_ref().is_some_and(|text| !text.is_empty()))
+            && let Some(text) = &mut item.text
         {
             let mut keep = text.len() / 2;
             while keep > 0 && !text.is_char_boundary(keep) {
@@ -213,10 +254,7 @@ fn trim_one_item(envelope: &mut McpResultEnvelope) -> bool {
             text.truncate(keep);
             return true;
         }
-        if let Some(index) = partition
-            .iter()
-            .rposition(|item| item.kind != GROUNDED_KIND)
-        {
+        if let Some(index) = partition.iter().rposition(trimmable) {
             let removed = partition.remove(index);
             if let Some(reference) = removed.object_ref
                 && envelope.next_refs.len() < 32
