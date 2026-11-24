@@ -796,10 +796,13 @@ class App:
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")
                         if (atom and atom["lifecycle_status"] == "active" and atom["scope"]["kind"] in ("task", "repository")):
-                            alias = await self.backend.read_record_window(item["object_ref"], None)
+                            body_frontier, identity = result["read_boundary"]
+                            alias = await self.backend.read_record_window(item["object_ref"], None, data_identity=identity)
                             page = alias.get("page", {})
-                            if page.get("content_state") == "ready" and page["selection"]["revision_ref"] == item["revision_ref"]:
-                                result["correction_frontier"] = page["state"]["frontier"]
+                            if (page.get("content_state") == "ready"
+                                and page["selection"]["revision_ref"] == item["revision_ref"]
+                                and page["state"]["frontier"] == body_frontier):
+                                result["correction_frontier"] = body_frontier
                 else:
                     result = await self.backend.detail(
                         payload["reference"], frontier, payload["revision"], surface
