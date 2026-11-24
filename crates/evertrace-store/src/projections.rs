@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use evertrace_domain::{
@@ -3050,6 +3050,7 @@ pub(crate) struct JournalAdmissionState {
     proposals: BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
     proposal_revisions: BTreeMap<evertrace_domain::revision::RevisionId, (RevisionProposal, u64)>,
     recall_ledger: recall_ledger::RecallLedgerState,
+    recall_conflicts: OnceLock<Arc<BTreeSet<RevisionId>>>,
     scenario_core: scenario_core::ScenarioCoreState,
     procedure: procedure::ProcedureState,
     synthesis: synthesis::SynthesisState,
@@ -6500,9 +6501,11 @@ impl JournalAdmissionState {
             // suppressed after its CoreMembership/contract inputs establish
             // the owned-support closure; selecting it first would hide those
             // inputs from `filter_product_rows`.
-            let mut derived = self
-                .scenario_core
-                .rows(&self.atom_revisions, PROJECTION_GENERATION)?;
+            let mut derived = self.scenario_core.rows(
+                &self.atom_revisions,
+                &scenario_core::conflicted_revisions(&self.atom_revisions, |_| true),
+                PROJECTION_GENERATION,
+            )?;
             derived.extend(self.synthesis.clone().rows()?);
             derived.extend(synthesis::wiki_rows(
                 &self.atoms,
@@ -12703,22 +12706,27 @@ impl JournalAdmissionState {
                 else {
                     continue;
                 };
-                let mut atoms = self
-                    .atoms
-                    .values()
-                    .filter_map(|(atom, source_event_seq)| {
-                        (source_episode.is_none()
-                            && atom.lifecycle_status
+                let mut atoms = if source_episode.is_some() {
+                    Vec::new()
+                } else {
+                    let conflicts = self.recall_conflicts();
+                    self.atoms
+                        .values()
+                        .filter(|(atom, _)| {
+                            atom.lifecycle_status
                                 == evertrace_domain::semantic::AtomLifecycleStatus::Active
-                            && atom.kind.is_normative()
-                            && self.scenario_core.atom_support_eligible(atom.revision_id)
-                            && recall_scope_matches(&atom.scope, episode))
-                        .then(|| RecallCurrentAtom {
+                                && atom.kind.is_normative()
+                                && self.recall_atom_retained(atom)
+                                && !conflicts.contains(&atom.revision_id)
+                                && self.scenario_core.atom_support_eligible(atom.revision_id)
+                                && recall_scope_matches(&atom.scope, episode)
+                        })
+                        .map(|(atom, source_event_seq)| RecallCurrentAtom {
                             atom: atom.clone(),
                             source_event_seq: *source_event_seq,
                         })
-                    })
-                    .collect::<Vec<_>>();
+                        .collect::<Vec<_>>()
+                };
                 atoms.sort_by_key(|value| value.atom.revision_id);
                 if atoms.len() > 256 {
                     return Err(StoreError::ReconciliationDependencyOverflow);
@@ -12787,6 +12795,24 @@ impl JournalAdmissionState {
             return Err(StoreError::StoreCorrupt);
         }
         Ok(contexts)
+    }
+
+    fn recall_atom_retained(&self, atom: &Atom) -> bool {
+        self.deletions
+            .current(ObjectDeletionTarget::Atom {
+                atom_id: atom.atom_id,
+            })
+            .is_none()
+    }
+
+    fn recall_conflicts(&self) -> &BTreeSet<RevisionId> {
+        // Shared across nonsemantic journal advances; only new Atom or deletion facts invalidate it.
+        self.recall_conflicts.get_or_init(|| {
+            Arc::new(scenario_core::conflicted_revisions(
+                &self.atom_revisions,
+                |atom| self.recall_atom_retained(atom),
+            ))
+        })
     }
 
     pub(crate) fn from_journal_rows(rows: &[JournalRow]) -> Result<Self, StoreError> {
@@ -13335,6 +13361,7 @@ impl JournalAdmissionState {
                 match row.payload()? {
                     JournalPayload::ObjectDeletionLedgerRecorded(value) => {
                         next.deletions.import_restore(*value, row.seq)?;
+                        next.recall_conflicts.take();
                     }
                     JournalPayload::ScopePurgeProgressRecorded(value) => {
                         let repository_id = value.target.repository_id();
@@ -14676,14 +14703,17 @@ impl JournalAdmissionState {
                 seq,
                 StoreError::StoreCorrupt,
             )?,
-            JournalPayload::AtomRecorded(value) => semantic::record_atom_event(
-                &mut self.atoms,
-                &mut self.atom_revisions,
-                &self.deletions,
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
+            JournalPayload::AtomRecorded(value) => {
+                semantic::record_atom_event(
+                    &mut self.atoms,
+                    &mut self.atom_revisions,
+                    &self.deletions,
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?;
+                self.recall_conflicts.take();
+            }
             JournalPayload::RevisionProposalRecorded(value) => semantic::record_proposal(
                 &mut self.proposals,
                 &mut self.proposal_revisions,
@@ -14711,6 +14741,7 @@ impl JournalAdmissionState {
             JournalPayload::ObjectDeletionLedgerRecorded(value) => {
                 self.deletions
                     .apply(*value, seq, StoreError::StoreCorrupt)?;
+                self.recall_conflicts.take();
             }
             JournalPayload::ScopePurgeProgressRecorded(value) => {
                 self.scope_purges
@@ -18595,8 +18626,10 @@ impl ReducerState {
             .cloned()
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
+        let conflicted = scenario_core::conflicted_revisions(&self.atom_revisions, |_| true);
         rows.extend(recall_projection::rows(&self.atoms, |atom| {
-            self.scenario_core.atom_support_eligible(atom.revision_id)
+            !conflicted.contains(&atom.revision_id)
+                && self.scenario_core.atom_support_eligible(atom.revision_id)
         })?);
         rows.extend(self.recall_ledger.clone().rows(PROJECTION_GENERATION)?);
         rows.extend(
@@ -18624,10 +18657,11 @@ impl ReducerState {
             &self.artifact_revisions,
             PROJECTION_GENERATION,
         )?);
-        rows.extend(
-            self.scenario_core
-                .rows(&self.atom_revisions, PROJECTION_GENERATION)?,
-        );
+        rows.extend(self.scenario_core.rows(
+            &self.atom_revisions,
+            &conflicted,
+            PROJECTION_GENERATION,
+        )?);
         rows.extend(self.synthesis.rows()?);
         let mut payload_blocks = crate::objects::RowPayloadBlockBuilder::default();
         let mut payload_scratch = Vec::new();
@@ -19424,6 +19458,7 @@ impl ReducerState {
             proposals: self.proposals.clone(),
             proposal_revisions: self.proposal_revisions.clone(),
             recall_ledger: self.recall_ledger.clone(),
+            recall_conflicts: OnceLock::new(),
             scenario_core: self.scenario_core.clone(),
             procedure: self.procedure.clone(),
             synthesis: self.synthesis.clone(),
@@ -20452,10 +20487,9 @@ impl ProjectionWorker {
             match ReducerState::from_current_rows(&current, checkpoint_frontier) {
                 Ok(state) => state,
                 Err(StoreError::Projection) if !inject_before_commit_failure => {
-                    // A compiler expansion can add triggers to an otherwise exact old checkpoint.
-                    // Only repair missing projections proved by replay, never a mismatch in another row.
+                    // A compiler change can add or remove triggers at an otherwise exact old checkpoint.
                     current = self
-                        .restore_missing_recall_rows(&current, checkpoint_frontier)
+                        .reconcile_recall_rows(&current, checkpoint_frontier)
                         .await?;
                     let epoch = self
                         .sqlite
@@ -20726,28 +20760,37 @@ impl ProjectionWorker {
         }
     }
 
-    async fn restore_missing_recall_rows(
+    async fn reconcile_recall_rows(
         &self,
         current: &[ObjectRow],
         frontier: u64,
     ) -> Result<Vec<ObjectRow>, StoreError> {
         let expected = self.project_at_frontier(frontier).await?;
-        let mut remaining = current.iter().peekable();
-        let mut additions = Vec::new();
-        for row in &expected.rows {
-            if remaining.next_if_eq(&row).is_none() {
-                if row.object_kind.as_deref() != Some(RECALL_TRIGGER_INDEX_KIND) {
-                    return Err(StoreError::Projection);
-                }
-                additions.push(row.clone());
-            }
-        }
-        if remaining.next().is_some() || additions.is_empty() {
+        let trigger =
+            |row: &ObjectRow| row.object_kind.as_deref() == Some(RECALL_TRIGGER_INDEX_KIND);
+        // Only the derived trigger family may differ from the authoritative journal replay.
+        if current == expected.rows
+            || !current
+                .iter()
+                .filter(|row| !trigger(row))
+                .eq(expected.rows.iter().filter(|row| !trigger(row)))
+        {
             return Err(StoreError::Projection);
         }
-        additions.push(ObjectRow::checkpoint(frontier, PROJECTION_GENERATION));
-        additions.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-        self.commit_rows(&additions, ObjectReconcile::default(), None)?;
+        let rows = expected
+            .rows
+            .iter()
+            .filter(|row| trigger(row) || row.row_id == OBJECTS_CHECKPOINT_ID)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.commit_rows(
+            &rows,
+            ObjectReconcile {
+                recall: true,
+                ..ObjectReconcile::default()
+            },
+            None,
+        )?;
         let persisted = self
             .sqlite
             .lock()

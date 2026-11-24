@@ -1124,6 +1124,7 @@ impl ScenarioCoreState {
     pub(super) fn rows(
         &self,
         atoms: &BTreeMap<RevisionId, (Atom, u64)>,
+        conflicted: &BTreeSet<RevisionId>,
         generation: u64,
     ) -> Result<Vec<ObjectRow>, StoreError> {
         // Cross-family proposal validation is performed by the owning reducer before rows.
@@ -1153,16 +1154,16 @@ impl ScenarioCoreState {
         for revision in self.validations.keys() {
             rows.push(self.validation_row(*revision, generation)?);
         }
-        rows.extend(self.core_rows(atoms, generation)?);
+        rows.extend(self.core_rows(atoms, conflicted, generation)?);
         Ok(rows)
     }
 
     fn core_rows(
         &self,
         atoms: &BTreeMap<RevisionId, (Atom, u64)>,
+        conflicted: &BTreeSet<RevisionId>,
         generation: u64,
     ) -> Result<Vec<ObjectRow>, StoreError> {
-        let conflicted = conflicted_revisions(atoms);
         let mut scopes = BTreeMap::<CoreScopeIdentity, Vec<(&CoreMembership, u64)>>::new();
         for (membership, seq) in self.memberships.values() {
             let validation = self
@@ -1341,11 +1342,20 @@ fn validate_validation_successor(
     Ok(())
 }
 
-fn conflicted_revisions(atoms: &BTreeMap<RevisionId, (Atom, u64)>) -> BTreeSet<RevisionId> {
+pub(super) fn conflicted_revisions(
+    atoms: &BTreeMap<RevisionId, (Atom, u64)>,
+    retained: impl Fn(&Atom) -> bool,
+) -> BTreeSet<RevisionId> {
     let mut values = BTreeSet::new();
     for (revision, (atom, _)) in atoms {
+        if atom.contradicts_revision_refs.is_empty() || !retained(atom) {
+            continue;
+        }
         for contradicted in &atom.contradicts_revision_refs {
-            if atoms.contains_key(contradicted) {
+            if atoms
+                .get(contradicted)
+                .is_some_and(|(other, _)| retained(other))
+            {
                 values.insert(*revision);
                 values.insert(*contradicted);
             }
