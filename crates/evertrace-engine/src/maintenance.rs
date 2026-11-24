@@ -2045,9 +2045,8 @@ impl BackgroundScheduler {
         Ok(outcome)
     }
 
-    async fn run_once_inner(&self) -> Result<RunOnceOutcome, BackgroundSchedulerError> {
-        let (capture_state, ordinary_pending) = self
-            .runtime
+    fn capture_admission(&self) -> (CaptureAdmissionState, bool) {
+        self.runtime
             .spool_limits()
             .ok()
             .and_then(|limits| {
@@ -2074,7 +2073,11 @@ impl BackgroundScheduler {
                     spool.has_ordinary_backlog().ok()?,
                 ))
             })
-            .unwrap_or((CaptureAdmissionState::Unavailable, true));
+            .unwrap_or((CaptureAdmissionState::Unavailable, true))
+    }
+
+    async fn run_once_inner(&self) -> Result<RunOnceOutcome, BackgroundSchedulerError> {
+        let (capture_state, ordinary_pending) = self.capture_admission();
         let optional_allowed = capture_state == CaptureAdmissionState::Normal && !ordinary_pending;
         let mut completed = 0;
         completed += self.run_gc_round().await?;
@@ -2124,10 +2127,19 @@ impl BackgroundScheduler {
             }
         }
         if optional_allowed {
-            let controlled = self.resolve_controlled_sources(&snapshot).await?;
-            retryable |= controlled.retryable;
-            completed += controlled.completed;
-            if controlled.completed != 0 {
+            // Source-derived Work and Run successors unblock one another. Continue only
+            // after durable progress, then yield to the other lanes after a bounded turn.
+            for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
+                if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
+                {
+                    break;
+                }
+                let controlled = self.resolve_controlled_sources(&snapshot).await?;
+                retryable |= controlled.retryable;
+                completed += controlled.completed;
+                if controlled.completed == 0 {
+                    break;
+                }
                 snapshot = self
                     .writer
                     .project_current(true)

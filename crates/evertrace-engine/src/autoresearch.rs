@@ -39,6 +39,7 @@ use thiserror::Error;
 const RESULT_PARSER_VERSION: &str = "evertrace.result_metric.v1";
 const RESULT_VERIFIER_VERSION: &str = "evertrace.result_reparse.v1";
 const MAX_COMPARISON_MEMBERS: usize = 256;
+pub(crate) const CONTROLLED_SOURCE_PAGE_LIMIT: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AutoresearchResolution<T> {
@@ -135,7 +136,7 @@ impl ControlledSourceScan {
                 && !source_resolved(current, observation, &envelope)
             {
                 candidates.push(observation.source_observation_id);
-                if candidates.len() == 4 {
+                if candidates.len() == CONTROLLED_SOURCE_PAGE_LIMIT {
                     return (candidates, true);
                 }
             }
