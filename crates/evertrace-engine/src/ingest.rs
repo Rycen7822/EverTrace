@@ -35,6 +35,11 @@ pub struct DrainProgress {
     pub synced_frontier: Option<u64>,
 }
 
+pub(crate) struct CapturePurgeScope {
+    pub repositories: BTreeSet<RepositoryId>,
+    pub controllers: BTreeSet<String>,
+}
+
 // This witness is created only from the sealed L0 row and a live, policy-checked
 // Native descendant. The writer rechecks its read set without fencing unrelated L0.
 pub(crate) struct SourceSnapshotGuard {
@@ -1009,16 +1014,8 @@ impl EvidenceIngestor {
             (u64::MAX, u64::MAX)
         };
         for segment in segments {
-            // Keep the original validation barrier even for source-local input
-            // without repository IDs. The predicate needs only scoped purge
-            // membership, not a transferred full objects snapshot.
-            let purge_frontier = self
-                .writer
-                .sync_objects_frontier()
-                .await
-                .map_err(map_writer_error)?;
             let mut controllers = BTreeSet::new();
-            let repository_ids = segment
+            let repositories = segment
                 .frames()
                 .iter()
                 .filter(|frame| {
@@ -1032,25 +1029,16 @@ impl EvidenceIngestor {
                     }
                     body.repository_instance_id
                 })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            let mut purged = BTreeSet::new();
-            // RepositoryReadContext has a fixed 64-repository request bound.
-            for ids in repository_ids.chunks(64) {
-                let context = self
-                    .writer
-                    .repository_read_context(ids.iter().copied().collect())
-                    .await
-                    .map_err(map_writer_error)?;
-                if context.frontier < purge_frontier {
-                    return Err(IngestError::StoreCorrupt);
-                }
-                purged.extend(context.purged);
-            }
-            let purged_processes = self
+                .collect();
+            let CapturePurgeScope {
+                repositories: purged,
+                controllers: purged_processes,
+            } = self
                 .writer
-                .purged_capture_processes(controllers)
+                .capture_purge_context(CapturePurgeScope {
+                    repositories,
+                    controllers,
+                })
                 .await
                 .map_err(map_writer_error)?;
             let mut committed = 0_usize;
@@ -1070,7 +1058,7 @@ impl EvidenceIngestor {
                     // the single lookup below, including same-page duplicates
                     // committed after prefetch. No payload is trusted from CAS
                     // or spool in place of the validated journal command.
-                    let ids = segment.frames()[frame_index..]
+                    let ids: Vec<_> = segment.frames()[frame_index..]
                         .iter()
                         .take(evertrace_store::MAX_COMMITTED_COMMAND_READ)
                         .filter(|frame| {
@@ -1081,11 +1069,15 @@ impl EvidenceIngestor {
                         .filter(|body| !capture_is_purged(body, &purged, &purged_processes))
                         .map(|body| body.command_id)
                         .collect();
-                    replay_batch = self
-                        .writer
-                        .committed_commands(ids)
-                        .await
-                        .map_err(map_writer_error)?;
+                    if ids.is_empty() {
+                        replay_batch.clear();
+                    } else {
+                        replay_batch = self
+                            .writer
+                            .committed_commands(ids)
+                            .await
+                            .map_err(map_writer_error)?;
+                    }
                 }
                 if selected.is_some_and(|ids| !ids.contains(&frame.record.source_observation_id)) {
                     continue;

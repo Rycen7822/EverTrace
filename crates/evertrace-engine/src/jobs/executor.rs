@@ -16,6 +16,8 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::ingest::CapturePurgeScope;
+
 enum WriterRequest {
     ConfirmProcedureReturn {
         original_request: evertrace_domain::ids::RequestId,
@@ -264,8 +266,11 @@ enum WriterRequest {
             oneshot::Sender<Result<evertrace_store::projections::CurrentFacts, WriterActorError>>,
     },
     SyncFrontier {
-        indexes: bool,
         reply: oneshot::Sender<Result<u64, WriterActorError>>,
+    },
+    CapturePurgeContext {
+        candidates: CapturePurgeScope,
+        reply: oneshot::Sender<Result<CapturePurgeScope, WriterActorError>>,
     },
     CommittedCommand {
         command_id: evertrace_domain::ids::CommandId,
@@ -1310,17 +1315,21 @@ impl WriterHandle {
 
     /// Complete the projection barrier without transferring a full snapshot.
     pub async fn sync_frontier(&self) -> Result<u64, WriterActorError> {
-        self.sync_projection_frontier(true).await
-    }
-
-    pub(crate) async fn sync_objects_frontier(&self) -> Result<u64, WriterActorError> {
-        self.sync_projection_frontier(false).await
-    }
-
-    async fn sync_projection_frontier(&self, indexes: bool) -> Result<u64, WriterActorError> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(WriterRequest::SyncFrontier { indexes, reply })
+            .send(WriterRequest::SyncFrontier { reply })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub(crate) async fn capture_purge_context(
+        &self,
+        candidates: CapturePurgeScope,
+    ) -> Result<CapturePurgeScope, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::CapturePurgeContext { candidates, reply })
             .await
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)?
@@ -2435,16 +2444,43 @@ async fn run_writer(
                         .map_err(map_store_error);
                     let _ = reply.send(result);
                 }
-                WriterRequest::SyncFrontier { indexes, reply } => {
+                WriterRequest::SyncFrontier { reply } => {
                     if reply.is_closed() {
                         continue;
                     }
                     let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = if indexes {
-                        writer.sync_frontier().await
-                    } else {
-                        writer.sync_objects_frontier().await
+                    let result = writer.sync_frontier().await.map_err(map_store_error);
+                    let fatal = result.is_err();
+                    let _ = reply.send(result);
+                    if fatal {
+                        return Err(WriterActorError::Store);
                     }
+                }
+                WriterRequest::CapturePurgeContext { candidates, reply } => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
+                    let result = async {
+                        // Validate projections even for source-local input, then use one committed
+                        // frontier for both deletion predicates before resuming the ingest reader.
+                        let frontier = writer.sync_objects_frontier().await?;
+                        let repositories = candidates.repositories.into_iter().collect::<Vec<_>>();
+                        let mut purged = BTreeSet::new();
+                        for chunk in repositories.chunks(64) {
+                            let context =
+                                writer.repository_read_context(&chunk.iter().copied().collect())?;
+                            if context.frontier != frontier {
+                                return Err(StoreError::StoreCorrupt);
+                            }
+                            purged.extend(context.purged);
+                        }
+                        Ok(CapturePurgeScope {
+                            repositories: purged,
+                            controllers: writer.purged_capture_processes(candidates.controllers),
+                        })
+                    }
+                    .await
                     .map_err(map_store_error);
                     let fatal = result.is_err();
                     let _ = reply.send(result);
