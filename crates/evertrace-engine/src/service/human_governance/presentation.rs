@@ -1,5 +1,6 @@
 use super::*;
 use crate::semantic::human_acceptance::global_atom_creation_support_current;
+use evertrace_domain::semantic::{CoreMembershipProposalPayload, ProposalPayload};
 
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(
@@ -62,7 +63,9 @@ impl HumanGovernanceService {
         proposal: &RevisionProposal,
         frontier: u64,
     ) -> Result<Option<HumanSemanticDetail>, HumanGovernanceError> {
-        if proposal.core_creation().is_none() {
+        if !matches!(&proposal.payload, ProposalPayload::CoreMembership(payload)
+            if !matches!(payload.as_ref(), CoreMembershipProposalPayload::ResolveConflict { .. }))
+        {
             return Ok(None);
         }
         let snapshot = self
@@ -84,13 +87,62 @@ impl HumanGovernanceService {
         view: &SemanticCurrentView,
         proposal: &RevisionProposal,
     ) -> Result<Option<HumanSemanticDetail>, HumanGovernanceError> {
-        let Some((revision, scope)) = proposal.core_creation() else {
+        let ProposalPayload::CoreMembership(payload) = &proposal.payload else {
             return Ok(None);
         };
-        let Some(atom) = scope.reviewable_atom(revision, view.atoms.values()) else {
-            return Ok(None);
+        let deadline = std::time::Instant::now() + READ_DEADLINE;
+        let atom = match payload.as_ref() {
+            CoreMembershipProposalPayload::Create {
+                atom_revision_id,
+                scope_identity,
+            } => scope_identity.reviewable_atom(*atom_revision_id, view.atoms.values()),
+            CoreMembershipProposalPayload::Deprecate {
+                atom_revision_id,
+                scope_identity,
+                ..
+            } => {
+                let (Some(ProposalTargetId::CoreMembership(id)), Some(base)) =
+                    (proposal.target_id, proposal.base_revision_id)
+                else {
+                    return Ok(None);
+                };
+                let Some((row, true)) =
+                    super::super::actions::select_object_row(snapshot, &base.to_string())
+                        .map_err(|_| HumanGovernanceError::Store)?
+                else {
+                    return Ok(None);
+                };
+                let payload = row
+                    .payload_json
+                    .as_deref()
+                    .ok_or(HumanGovernanceError::Store)?;
+                let JournalPayload::CoreMembershipRecorded(member) =
+                    serde_json::from_str(payload).map_err(|_| HumanGovernanceError::Store)?
+                else {
+                    return Ok(None);
+                };
+                if member.core_membership_id != id
+                    || member.membership_revision_id != base
+                    || !member.active
+                    || member.atom_revision_id != *atom_revision_id
+                    || &member.scope_identity != scope_identity
+                {
+                    return Ok(None);
+                }
+                match self.readable_row(snapshot, row, deadline).await {
+                    Ok(()) => (),
+                    Err(export::Failure::Denied) => return Ok(None),
+                    Err(_) => return Err(HumanGovernanceError::Store),
+                }
+                view.atom_revisions.get(atom_revision_id).filter(|atom| {
+                    scope_identity.permits_atom(atom)
+                        && view.atoms.get(&atom.atom_id) == Some(*atom)
+                })
+            }
+            CoreMembershipProposalPayload::ResolveConflict { .. } => None,
         };
-        let reference = revision.to_string();
+        let Some(atom) = atom else { return Ok(None) };
+        let reference = atom.revision_id.to_string();
         let Some((row, _)) = super::super::actions::select_object_row(snapshot, &reference)
             .map_err(|_| HumanGovernanceError::Store)?
         else {
@@ -101,10 +153,7 @@ impl HumanGovernanceService {
         {
             return Err(HumanGovernanceError::Store);
         }
-        match self
-            .readable_row(snapshot, row, std::time::Instant::now() + READ_DEADLINE)
-            .await
-        {
+        match self.readable_row(snapshot, row, deadline).await {
             Ok(()) => {
                 let detail = present(row)?;
                 match detail.content.as_ref() {
