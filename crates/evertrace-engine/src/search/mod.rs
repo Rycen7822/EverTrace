@@ -63,6 +63,24 @@ pub(crate) fn exact_source_count_refs<'a>(
     .then_some(targets.as_slice())
 }
 
+/// Literals are hard constraints on lexical answers, never on connecting witnesses.
+pub(crate) fn lexical_answer_literals(
+    facets: &QueryFacetSet,
+    hard_constraint_unverified: bool,
+) -> &[String] {
+    if hard_constraint_unverified
+        || !facets.relation_requirements.is_empty()
+        || matches!(
+            facets.answer_shape,
+            Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
+        )
+    {
+        &[]
+    } else {
+        &facets.condition_literals
+    }
+}
+
 /// Explicit temporal operands, with no remaining question text to use as lexical terms.
 pub(crate) fn nominated_time_refs<'a>(
     text: &str,

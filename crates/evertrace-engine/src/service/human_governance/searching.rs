@@ -2158,8 +2158,7 @@ impl HumanGovernanceService {
             let facets = &protected.facets;
             // The raw lexical channel has a hard scope. Exact, temporal and
             // relation queries may also need original or out-of-scope witnesses.
-            let scoped_lexical = query.selection != MemoryScopeSelection::All
-                && facets.target_anchors.is_empty()
+            let plain_lexical = facets.target_anchors.is_empty()
                 && facets.exact_identifiers.is_empty()
                 && facets.relation_requirements.is_empty()
                 && facets.temporal_qualifiers.is_empty()
@@ -2169,30 +2168,90 @@ impl HumanGovernanceService {
                     .is_some_and(AnswerShape::uses_temporal_order)
                 && !valid_target_reference(protected.text.trim())
                 && !crate::search::has_search_filter(&protected.text);
+            let literals = if plain_lexical {
+                crate::search::lexical_answer_literals(
+                    facets,
+                    protected
+                        .protected_facets
+                        .iter()
+                        .any(|facet| facet.blocks_ordinary_evidence()),
+                )
+            } else {
+                &[]
+            };
+            let selection = query.selection;
+            let scoped_lexical = plain_lexical && selection != MemoryScopeSelection::All;
             let task = task_id.map(|id| id.to_string());
             let repository = repository_id.map(|id| id.to_string());
             let worktree = worktree_id.map(|id| id.to_string());
-            let offered_source = |row: &ObjectRow| {
-                if !scoped_lexical || row.object_kind.as_deref() != Some("source_observation") {
-                    return true;
-                }
-                let surface = row.object_id.as_deref().and_then(|id| {
-                    index.get(id)?.iter().find(|source| {
-                        source.object_kind.as_deref() == Some("evidence_surface")
-                            && source.current_revision_id.as_deref() == Some(id)
-                    })
-                });
-                surface.is_none_or(|surface| match (&task, &repository, &worktree) {
-                    (Some(task), _, _) => surface.task_id.as_ref() == Some(task),
-                    (_, Some(repository), _) => surface.repository_id.as_ref() == Some(repository),
-                    (_, _, Some(worktree)) => surface.worktree_id.as_ref() == Some(worktree),
-                    _ => {
-                        surface.task_id.is_none()
-                            && surface.repository_id.is_none()
-                            && surface.worktree_id.is_none()
-                    }
+            let surface_for = |row: &ObjectRow| {
+                let id = row.object_id.as_deref()?;
+                index.get(id)?.iter().copied().find(|source| {
+                    source.object_kind.as_deref() == Some("evidence_surface")
+                        && source.current_revision_id.as_deref() == Some(id)
                 })
             };
+            let in_scope = |surface: &ObjectRow| {
+                !scoped_lexical
+                    || match (&task, &repository, &worktree) {
+                        (Some(task), _, _) => surface.task_id.as_ref() == Some(task),
+                        (_, Some(repository), _) => {
+                            surface.repository_id.as_ref() == Some(repository)
+                        }
+                        (_, _, Some(worktree)) => surface.worktree_id.as_ref() == Some(worktree),
+                        _ => {
+                            surface.task_id.is_none()
+                                && surface.repository_id.is_none()
+                                && surface.worktree_id.is_none()
+                        }
+                    }
+            };
+            // Only a complete, small selection can replace the scope-only admission plan.
+            // Stop discovery for broad literals rather than ranking a truncated pre-authorization window.
+            let literal_sources = 'plan: {
+                if literals.is_empty() {
+                    break 'plan None;
+                }
+                let mut offered = BTreeSet::new();
+                for row in snapshot
+                    .data_rows()
+                    .filter(|row| row.object_kind.as_deref() == Some("source_observation"))
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(HumanGovernanceError::Store);
+                    }
+                    let eligible = surface_for(row).is_none_or(|surface| {
+                        in_scope(surface)
+                            && surface.payload_json.as_deref().is_none_or(|raw| {
+                                let Ok(JournalPayload::EvidenceSurfaceRecorded(value)) =
+                                    serde_json::from_str(raw)
+                                else {
+                                    return true;
+                                };
+                                value.source_observation_revision_ref.to_string().as_str()
+                                    != row.object_id.as_deref().unwrap_or_default()
+                                    || literals
+                                        .iter()
+                                        .all(|literal| value.protected_text.contains(literal))
+                            })
+                    });
+                    if eligible {
+                        offered.insert(row.row_id.as_str());
+                        if offered.len() > usize::from(METADATA_READ_LIMIT) {
+                            break 'plan None;
+                        }
+                    }
+                }
+                Some(offered)
+            };
+            let offered_source = |row: &ObjectRow| {
+                row.object_kind.as_deref() != Some("source_observation")
+                    || match &literal_sources {
+                        Some(sources) => sources.contains(row.row_id.as_str()),
+                        None => !scoped_lexical || surface_for(row).is_none_or(in_scope),
+                    }
+            };
+            let candidates = || Box::new(snapshot.data_rows().filter(|row| offered_source(row)));
             let observation_access = if research.is_none()
                 && work_path.is_none()
                 && !exact_lineage
@@ -2204,7 +2263,7 @@ impl HumanGovernanceService {
                     &RepositoryReadAuthority::retained(report.as_ref()),
                     &snapshot,
                     &index,
-                    Box::new(snapshot.data_rows().filter(|row| offered_source(row))),
+                    candidates(),
                     deadline,
                 ))
                 .await
@@ -2243,7 +2302,7 @@ impl HumanGovernanceService {
                 } else if exact_lineage || work_path.is_some() {
                     Box::new(std::iter::empty())
                 } else {
-                    Box::new(snapshot.data_rows().filter(|row| offered_source(row)))
+                    candidates()
                 };
             for row in rows {
                 let kind = row.object_kind.as_deref().unwrap_or_default();

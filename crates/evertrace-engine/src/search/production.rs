@@ -2317,21 +2317,13 @@ pub(super) fn native_lexical_filter(
     context: &SearchContext,
     filter: &SearchHardFilter,
 ) -> Option<SearchHardFilter> {
-    let facets = &context.query_facets;
-    if facets.condition_literals.is_empty()
-        || context.unverified_hard_constraint()
-        || !facets.relation_requirements.is_empty()
-        || matches!(
-            facets.answer_shape,
-            Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
-        )
-    {
-        return None; // Connecting witnesses do not need to satisfy the answer's literals.
+    let literals =
+        super::lexical_answer_literals(&context.query_facets, context.unverified_hard_constraint());
+    if literals.is_empty() {
+        return None;
     }
     let mut filter = filter.clone();
-    filter
-        .condition_literals
-        .clone_from(&facets.condition_literals);
+    filter.condition_literals.extend_from_slice(literals);
     Some(filter)
 }
 
