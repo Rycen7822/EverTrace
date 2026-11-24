@@ -943,6 +943,9 @@ fn run_op(
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // A missing promisor object is not permission to fetch into the repository.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_PAGER", "cat")
         .env("HOME", "/nonexistent")
         .env("PAGER", "cat")
@@ -1639,7 +1642,9 @@ fn probe_repository_impl(
     probe_refs(&command_cwd, limits, &mut evidence);
     probe_continuity(&command_cwd, limits, &mut evidence, known_head_oids);
     probe_remotes(&command_cwd, limits, &mut evidence);
-    probe_git_operation(&evidence.git_dir.clone(), &mut evidence);
+    if !identity_only {
+        probe_git_operation(&command_cwd, limits, &mut evidence);
+    }
     probe_worktree_entries(&command_cwd, pinned.is_none(), limits, &mut evidence);
     Ok(evidence)
 }
@@ -2076,12 +2081,22 @@ fn probe_remotes(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbe
     }
 }
 
-fn probe_git_operation(git_dir: &Option<String>, evidence: &mut GitProbeEvidence) {
-    let Some(git_dir) = git_dir else { return };
-    let git_dir = Path::new(git_dir);
+fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
+    let Some(git_dir) = evidence.git_dir.as_deref().map(Path::new) else {
+        return;
+    };
     let exists = |name: &str| std::fs::metadata(git_dir.join(name)).is_ok();
-    evidence.git_operation = if exists("MERGE_HEAD") {
-        GitOperation::Merge
+    let deadline = Instant::now() + Duration::from_millis(limits.max_duration_ms);
+    let merge = with_probe_deadline(deadline, || {
+        merge_head_state(
+            canonical,
+            &git_dir.join("MERGE_HEAD"),
+            evidence.object_format,
+            limits,
+        )
+    });
+    evidence.git_operation = if let Some(operation) = merge {
+        operation
     } else if exists("rebase-merge") || exists("rebase-apply") {
         GitOperation::Rebase
     } else if exists("CHERRY_PICK_HEAD") {
@@ -2093,6 +2108,79 @@ fn probe_git_operation(git_dir: &Option<String>, evidence: &mut GitProbeEvidence
     } else {
         GitOperation::None
     };
+}
+
+/// This classifies in-progress admin state only, never a completed merge or its actor.
+fn merge_head_state(
+    canonical: &Path,
+    path: &Path,
+    object_format: Option<GitObjectFormat>,
+    limits: &ProbeLimits,
+) -> Option<GitOperation> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let file = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return None,
+        Err(_) => return Some(GitOperation::Other),
+    };
+    let verified = || {
+        let opened = file.metadata().ok()?;
+        let width = match object_format? {
+            GitObjectFormat::Sha1 => 40,
+            GitObjectFormat::Sha256 => 64,
+        };
+        let limit = ((width + 1) * limits.max_records.min(64)).min(limits.max_stdout_bytes) as u64;
+        if !opened.is_file() || opened.len() == 0 || opened.len() > limit {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&file).take(limit + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != opened.len() {
+            return None;
+        }
+        for entry in std::str::from_utf8(&bytes)
+            .ok()?
+            .strip_suffix('\n')?
+            .split('\n')
+        {
+            if entry.len() != width {
+                return None;
+            }
+            let oid = GitOid::parse(entry).ok()?;
+            let output = run_op(
+                canonical,
+                &GitProbeOp::CatFileBatchCheck { oid: oid.clone() },
+                limits,
+            )
+            .ok()?;
+            if !matches!(
+                classify_batch_check_output(&output, &oid),
+                Ok(BatchCheckPresence::Commit)
+            ) {
+                return None;
+            }
+        }
+        let stamp = |meta: &std::fs::Metadata| {
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.mode(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        (stamp(&opened) == stamp(&std::fs::symlink_metadata(path).ok()?))
+            .then_some(GitOperation::Merge)
+    };
+    Some(verified().unwrap_or(GitOperation::Other))
 }
 
 fn probe_worktree_entries(
