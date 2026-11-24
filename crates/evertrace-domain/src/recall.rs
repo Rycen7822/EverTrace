@@ -554,8 +554,8 @@ pub fn compile_atom_future_cue(
     if !atom.kind.is_normative() {
         return Err(FutureCueDiagnostic::SourceNotNormative);
     }
-    // For an active Global Web successor, Store admission and replay require
-    // an exact support repair and its protected acceptance cohort.
+    // Both human acceptance modes have protected proof. Keep the existing
+    // Global Web successor restriction in addition to the support check below.
     match atom.authority {
         AtomAuthority::UserExplicit
             if atom
@@ -564,8 +564,8 @@ pub fn compile_atom_future_cue(
                 .is_some_and(|proof| {
                     proof.mode == UserAuthorizationMode::TuiAcceptance
                         || (proof.mode == UserAuthorizationMode::WebAcceptance
-                            && atom.scope == AtomScope::Global
-                            && atom.parent_revision_id.is_some())
+                            && (atom.scope != AtomScope::Global
+                                || atom.parent_revision_id.is_some()))
                 }) => {}
         AtomAuthority::ProjectPolicy => {
             return Err(FutureCueDiagnostic::ProjectPolicyProofUnavailable);

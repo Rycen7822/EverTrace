@@ -383,10 +383,18 @@ pub(super) fn presentation_index(
     let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
     for candidate in snapshot.data_rows() {
         check_deadline(deadline)?;
+        // The trigger index borrows its source Atom revision; it is not an exact-content owner.
+        let revision = if candidate.object_kind.as_deref()
+            == Some(evertrace_store::projections::RECALL_TRIGGER_INDEX_KIND)
+        {
+            None
+        } else {
+            candidate.current_revision_id.as_deref()
+        };
         for key in [
             Some(candidate.row_id.as_str()),
             candidate.object_id.as_deref(),
-            candidate.current_revision_id.as_deref(),
+            revision,
         ]
         .into_iter()
         .flatten()

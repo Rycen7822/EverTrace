@@ -20356,7 +20356,13 @@ impl ProjectionWorker {
         source_facts: Option<&SourceFactsRef<'_>>,
         return_current_facts: bool,
     ) -> Result<(ProjectionOutput, u64, Option<ProjectionJournalDelta>), StoreError> {
-        let (current, journal_epoch, current_epoch, checkpoint_frontier, committed_frontier) = {
+        let (
+            mut current,
+            journal_epoch,
+            mut current_epoch,
+            checkpoint_frontier,
+            committed_frontier,
+        ) = {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             let stamp = state.stamp()?;
             let rows = if source_facts.is_some() {
@@ -20443,7 +20449,25 @@ impl ProjectionWorker {
             // Delta admission and the resulting snapshot are still validated.
             ReducerState::decode_current_rows(&current, checkpoint_frontier, source_facts)?
         } else {
-            ReducerState::from_current_rows(&current, checkpoint_frontier)?
+            match ReducerState::from_current_rows(&current, checkpoint_frontier) {
+                Ok(state) => state,
+                Err(StoreError::Projection) if !inject_before_commit_failure => {
+                    // A compiler expansion can add triggers to an otherwise exact old checkpoint.
+                    // Only repair missing projections proved by replay, never a mismatch in another row.
+                    current = self
+                        .restore_missing_recall_rows(&current, checkpoint_frontier)
+                        .await?;
+                    let epoch = self
+                        .sqlite
+                        .lock()
+                        .map_err(|_| StoreError::StoreCorrupt)?
+                        .objects_epoch();
+                    validate_ordinary_commit_version(current_epoch, epoch)?;
+                    current_epoch = epoch;
+                    ReducerState::from_current_rows(&current, checkpoint_frontier)?
+                }
+                Err(error) => return Err(error),
+            }
         };
         let delta = if let Some(rows) = appended_rows.filter(|_| validated_frontier.is_some()) {
             // The exact typed delta acknowledged by the physical journal
@@ -20700,6 +20724,39 @@ impl ProjectionWorker {
             ProjectionOutput::Snapshot(snapshot) => Ok(snapshot),
             ProjectionOutput::CurrentFacts(_) => Err(StoreError::StoreCorrupt),
         }
+    }
+
+    async fn restore_missing_recall_rows(
+        &self,
+        current: &[ObjectRow],
+        frontier: u64,
+    ) -> Result<Vec<ObjectRow>, StoreError> {
+        let expected = self.project_at_frontier(frontier).await?;
+        let mut remaining = current.iter().peekable();
+        let mut additions = Vec::new();
+        for row in &expected.rows {
+            if remaining.next_if_eq(&row).is_none() {
+                if row.object_kind.as_deref() != Some(RECALL_TRIGGER_INDEX_KIND) {
+                    return Err(StoreError::Projection);
+                }
+                additions.push(row.clone());
+            }
+        }
+        if remaining.next().is_some() || additions.is_empty() {
+            return Err(StoreError::Projection);
+        }
+        additions.push(ObjectRow::checkpoint(frontier, PROJECTION_GENERATION));
+        additions.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+        self.commit_rows(&additions, ObjectReconcile::default(), None)?;
+        let persisted = self
+            .sqlite
+            .lock()
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .object_rows()?;
+        if persisted != expected.rows {
+            return Err(StoreError::Projection);
+        }
+        Ok(persisted)
     }
 
     pub async fn full_snapshot(&self) -> Result<ProjectionSnapshot, StoreError> {
