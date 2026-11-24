@@ -2110,31 +2110,42 @@ impl HumanGovernanceService {
                 &protected.facets,
                 &protected.protected_facets,
             );
-            // A closed event-time request orders only the nominated sources. Unlike
-            // supersession it cannot take a third source as a canonical bridge.
-            let exact_sources = exact_sources.or_else(|| {
-                let facets = &protected.facets;
-                if facets.parse_status != FacetParseStatus::Complete
-                    || facets.polarity != Polarity::Positive
-                    || !facets.relation_requirements.is_empty()
-                    || !facets.explicit_exclusions.is_empty()
-                    || requested_ordering(&facets.temporal_qualifiers)
-                        != Some(TemporalOrdering::EventTime)
-                {
-                    return None;
-                }
-                crate::search::nominated_time_refs(
-                    &protected.text,
-                    facets,
-                    &protected.protected_facets,
-                )
-                .filter(|refs| {
-                    refs.iter().all(|id| {
-                        id.parse::<evertrace_domain::ids::SourceObservationId>()
-                            .is_ok()
+            // Event time and sequence use only the named operands. Supersession
+            // can still need a third source as a canonical bridge.
+            let exact_sources = exact_sources
+                .map(|refs| refs.iter().cloned().collect::<BTreeSet<_>>())
+                .or_else(|| {
+                    use evertrace_domain::{evidence::EvidenceSurface, ids::SourceObservationId};
+                    let facets = &protected.facets;
+                    if facets.parse_status != FacetParseStatus::Complete
+                        || facets.polarity != Polarity::Positive
+                        || !facets.relation_requirements.is_empty()
+                        || !facets.explicit_exclusions.is_empty()
+                        || !matches!(
+                            requested_ordering(&facets.temporal_qualifiers),
+                            Some(TemporalOrdering::EventTime | TemporalOrdering::SourceSequence)
+                        )
+                    {
+                        return None;
+                    }
+                    crate::search::nominated_time_refs(
+                        &protected.text,
+                        facets,
+                        &protected.protected_facets,
+                    )?
+                    .iter()
+                    .map(|reference| {
+                        reference
+                            .parse::<SourceObservationId>()
+                            .ok()
+                            // Resolve the root for access only. The retrieval operands keep the exact span coordinate.
+                            .or_else(|| {
+                                EvidenceSurface::parse_candidate_ref(reference).map(|(id, _, _)| id)
+                            })
+                            .map(|id| id.to_string())
                     })
-                })
-            });
+                    .collect()
+                });
             let closed_sources = exact_sources.is_some();
             let observation_access = if research.is_none()
                 && work_path.is_none()
@@ -2155,7 +2166,7 @@ impl HumanGovernanceService {
                 Default::default()
             };
             let rows: Box<dyn Iterator<Item = &ObjectRow> + Send> =
-                if let Some(sources) = exact_sources {
+                if let Some(sources) = &exact_sources {
                     // Admit only the nominated observation roots; readable_search_row still checks each full dependency closure.
                     Box::new(sources.iter().flat_map(|id| {
                         index
