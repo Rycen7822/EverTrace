@@ -18,7 +18,7 @@ use crate::search::{
     EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 30;
+const SEARCH_HIT_ORDER_REVISION: u32 = 31;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lineage_anchor(
@@ -2113,9 +2113,7 @@ impl HumanGovernanceService {
             // Event time and sequence use only the named operands. Supersession
             // can still need a third source as a canonical bridge.
             let exact_sources = exact_sources
-                .map(|refs| refs.iter().cloned().collect::<BTreeSet<_>>())
                 .or_else(|| {
-                    use evertrace_domain::{evidence::EvidenceSurface, ids::SourceObservationId};
                     let facets = &protected.facets;
                     if facets.parse_status != FacetParseStatus::Complete
                         || facets.polarity != Polarity::Positive
@@ -2132,19 +2130,17 @@ impl HumanGovernanceService {
                         &protected.text,
                         facets,
                         &protected.protected_facets,
-                    )?
-                    .iter()
-                    .map(|reference| {
-                        reference
-                            .parse::<SourceObservationId>()
-                            .ok()
-                            // Resolve the root for access only. The retrieval operands keep the exact span coordinate.
-                            .or_else(|| {
-                                EvidenceSurface::parse_candidate_ref(reference).map(|(id, _, _)| id)
-                            })
-                            .map(|id| id.to_string())
-                    })
-                    .collect()
+                    )
+                })
+                .and_then(|references| {
+                    // Resolve the root for access only. Retrieval must match the original exact span.
+                    references
+                        .iter()
+                        .map(|reference| {
+                            crate::search::source_target_observation(reference)
+                                .map(|id| id.to_string())
+                        })
+                        .collect::<Option<BTreeSet<_>>>()
                 });
             let closed_sources = exact_sources.is_some();
             let (task_id, repository_id, worktree_id) = match query.selection.boundary() {

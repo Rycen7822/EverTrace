@@ -49,10 +49,7 @@ pub(crate) fn exact_source_count_refs<'a>(
         && protected.is_empty()
         && raw == text
         && !targets.is_empty()
-        && targets.iter().all(|id| {
-            id.parse::<evertrace_domain::ids::SourceObservationId>()
-                .is_ok()
-        })
+        && targets.iter().all(|id| source_target(id))
         && facets
             .exact_identifiers
             .iter()
@@ -345,10 +342,18 @@ impl WorkRelation {
     }
 }
 
+pub(crate) fn source_target_observation(
+    reference: &str,
+) -> Option<evertrace_domain::ids::SourceObservationId> {
+    use evertrace_domain::evidence::EvidenceSurface;
+    reference
+        .parse()
+        .ok()
+        .or_else(|| EvidenceSurface::parse_candidate_ref(reference).map(|(id, _, _)| id))
+}
+
 fn source_target(reference: &str) -> bool {
-    use evertrace_domain::{evidence::EvidenceSurface, ids::SourceObservationId};
-    reference.parse::<SourceObservationId>().is_ok()
-        || EvidenceSurface::parse_candidate_ref(reference).is_some()
+    source_target_observation(reference).is_some()
 }
 
 /// Ordinary MCP uses exact Atom revision operands for these coordinates.
