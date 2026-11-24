@@ -297,6 +297,7 @@ pub(crate) enum WorkRelation {
     ProcedureUsage(
         evertrace_domain::revision::RevisionId,
         evertrace_domain::ids::ProcedureUsageId,
+        Option<evertrace_domain::ids::ProcedureNegativeEvidenceId>,
     ),
     AttemptResult(
         evertrace_domain::ids::AttemptId,
@@ -306,12 +307,17 @@ pub(crate) enum WorkRelation {
 
 impl WorkRelation {
     pub(crate) fn procedure_usage(targets: &[String]) -> Result<Self, ()> {
-        let [procedure, usage] = targets else {
-            return Err(());
+        let (procedure, usage, negative) = match targets {
+            [procedure, usage] => (procedure, usage, None),
+            [procedure, usage, negative] => {
+                (procedure, usage, Some(negative.parse().map_err(|_| ())?))
+            }
+            _ => return Err(()),
         };
         Ok(Self::ProcedureUsage(
             procedure.parse().map_err(|_| ())?,
             usage.parse().map_err(|_| ())?,
+            negative,
         ))
     }
 
@@ -391,6 +397,10 @@ impl WorkRelation {
             Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
             Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
+            Self::ProcedureUsage(_, _, Some(_)) => &[
+                evertrace_domain::query::PROCEDURE_USAGE_RELATION,
+                evertrace_domain::query::USAGE_NEGATIVE_EVIDENCE_RELATION,
+            ],
             Self::ProcedureUsage(..) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
             Self::AttemptResult(..) => &[
                 read_context::ATTEMPT_RUN_RELATION,
@@ -404,6 +414,7 @@ impl WorkRelation {
             Self::WorkstreamAttempt(_)
             | Self::OperationBinding(_)
             | Self::AttemptResult(..)
+            | Self::ProcedureUsage(_, _, Some(_))
             | Self::Transition {
                 verification: true, ..
             } => 2,

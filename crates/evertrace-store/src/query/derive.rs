@@ -223,6 +223,30 @@ pub fn canonical_procedure_usage_source(
     object_identifier_row(row, payload, true, vec![text], 0, row.source_event_seq)
 }
 
+/// Only the recorded classification and current review state; never a freshly established outcome.
+pub fn canonical_procedure_negative_source(
+    row: &crate::ObjectRow,
+    payload: &JournalPayload,
+) -> Result<SearchProjectionRow, StoreError> {
+    let JournalPayload::ProcedureNegativeEvidenceRecorded(negative) = payload else {
+        return Err(StoreError::InvalidInput);
+    };
+    let reference = negative.negative_evidence_id.to_string();
+    let status = row.lifecycle.as_deref();
+    if !negative.validate()
+        || row.object_kind.as_deref() != Some("procedure_negative_evidence")
+        || row.object_id.as_deref() != Some(&reference)
+        || row.current_revision_id.as_deref() != Some(&reference)
+        || !matches!(status, Some("pending" | "upheld"))
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let text =
+        serde_json::json!({"recorded_negative_level": negative.level, "review_status": status})
+            .to_string();
+    object_identifier_row(row, payload, true, vec![text], 0, row.source_event_seq)
+}
+
 /// A contract named by an exact successor is a request-local bridge, not a current alias.
 pub fn canonical_support_contract_source(
     row: &crate::ObjectRow,

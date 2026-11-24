@@ -1627,9 +1627,13 @@ impl SearchReadAccess<'_> {
         repository: evertrace_domain::ids::RepositoryId,
         procedure: evertrace_domain::revision::RevisionId,
         usage: evertrace_domain::ids::ProcedureUsageId,
+        negative: Option<evertrace_domain::ids::ProcedureNegativeEvidenceId>,
     ) -> Option<(Vec<ObjectRow>, RelationRead)> {
         use evertrace_domain::{
-            procedure::ProcedureScope, query::PROCEDURE_USAGE_RELATION as KIND,
+            procedure::ProcedureScope,
+            query::{
+                PROCEDURE_USAGE_RELATION as KIND, USAGE_NEGATIVE_EVIDENCE_RELATION as NEGATIVE,
+            },
         };
         let reference = procedure.to_string();
         let root = self
@@ -1656,6 +1660,9 @@ impl SearchReadAccess<'_> {
             missing: BTreeSet::from([KIND]),
             ..Default::default()
         };
+        if negative.is_some() {
+            path.missing.insert(NEGATIVE);
+        }
         let selected = self
             .checked_current_reference(&usage.to_string(), None, "procedure_usage_revision")
             .await
@@ -1672,15 +1679,61 @@ impl SearchReadAccess<'_> {
             path.rows.push(
                 evertrace_store::query::canonical_procedure_usage_source(&row, &payload).ok()?,
             );
-            path.edges.push((
-                reference,
-                recorded.usage_revision_id.to_string(),
-                KIND.into(),
-            ));
+            let revision = recorded.usage_revision_id.to_string();
+            path.edges.push((reference, revision.clone(), KIND.into()));
             path.missing.remove(KIND);
-            return Some((vec![root, row], path));
+            let mut rows = vec![root, row];
+            if let Some(id) = negative
+                && let Some((row, source)) = self.selected_procedure_negative(recorded, id).await
+            {
+                path.edges.push((revision, id.to_string(), NEGATIVE.into()));
+                path.rows.push(source);
+                path.missing.remove(NEGATIVE);
+                rows.push(row);
+            }
+            return Some((rows, path));
         }
         Some((vec![root], path))
+    }
+
+    async fn selected_procedure_negative(
+        &self,
+        usage: &evertrace_domain::procedure::ProcedureUsageRevision,
+        id: evertrace_domain::ids::ProcedureNegativeEvidenceId,
+    ) -> Option<(ObjectRow, evertrace_store::SearchProjectionRow)> {
+        use evertrace_domain::procedure::{ProcedureCorrelationState, ProcedureTruth};
+        if usage.correlation_state != ProcedureCorrelationState::Resolved
+            || usage.action_aligned != ProcedureTruth::True
+        {
+            return None;
+        }
+        let reference = id.to_string();
+        let mut context = self
+            .check_exact_record(&reference, &reference, "procedure_negative_evidence")
+            .await
+            .ok()?;
+        let row = context.selected.take()?;
+        let payload = decode_search_work(&row).ok()?;
+        let JournalPayload::ProcedureNegativeEvidenceRecorded(negative) = &payload else {
+            return None;
+        };
+        // An unlocalized attribution is not a proof confined to the named repository shard.
+        if negative.procedure_revision_id != usage.procedure_revision_id
+            || negative.procedure_usage_id != usage.procedure_usage_id
+            || negative.task_id != usage.task_id
+            || negative.local_context.as_ref() != Some(&usage.local_context)
+            || negative.evidence_refs.iter().any(|reference| {
+                !context.rows.iter().any(|row| {
+                    row.current_revision_id.as_ref() == Some(reference)
+                        || row.object_id.as_ref() == Some(reference)
+                })
+            })
+        {
+            return None;
+        }
+        let source =
+            evertrace_store::query::canonical_procedure_negative_source(&row, &payload).ok()?;
+        Some((row, source))
     }
 
     /// Follow a named Run under a named current Attempt without opening its other Runs.

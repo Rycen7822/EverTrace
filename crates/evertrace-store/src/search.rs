@@ -1175,6 +1175,7 @@ impl SearchProjectionRow {
                         | "result_evidence"
                         | "global_support_contract"
                         | "procedure_usage_revision"
+                        | "procedure_negative_evidence"
                 )
             )
         {
@@ -1245,6 +1246,7 @@ impl SearchProjectionRow {
                                     | "worktree_transition"
                                     | "worktree_snapshot"
                                     | "procedure_usage_revision"
+                                    | "procedure_negative_evidence"
                             )
                         ))
                 || (self.object_kind.as_deref() == Some("work_episode")

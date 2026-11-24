@@ -139,7 +139,7 @@ fn scoped_work_anchor(
     if let Some(task) = task_membership_anchor(selection, text, facets) {
         return Some(WorkRelation::TaskWorkstream(task));
     }
-    if facets.relation_requirements == [PROCEDURE_USAGE_RELATION] {
+    if facets.relation_requirements.first().map(String::as_str) == Some(PROCEDURE_USAGE_RELATION) {
         return (matches!(selection, MemoryScopeSelection::Repository { .. })
             && facets.temporal_mode == TemporalMode::Any
             && facets.parse_status == FacetParseStatus::Complete
@@ -154,7 +154,8 @@ fn scoped_work_anchor(
             && facets.condition_literals.is_empty()
             && facets.explicit_exclusions.is_empty())
         .then(|| WorkRelation::procedure_usage(&facets.target_anchors).ok())
-        .flatten();
+        .flatten()
+        .filter(|relation| facets.relation_requirements.as_slice() == relation.kinds());
     }
     let anchor = closed_exact_anchor(text, facets)?;
     if facets.temporal_mode != TemporalMode::Current {
@@ -1488,12 +1489,17 @@ impl HumanGovernanceService {
             config_hash: self.effective_config_hash,
             deadline,
         };
-        if let WorkRelation::ProcedureUsage(procedure, usage) = relation {
+        if let WorkRelation::ProcedureUsage(procedure, usage, negative) = relation {
             let MemoryScopeSelection::Repository { repository_id } = selection else {
                 return None;
             };
-            let (rows, path) =
-                Box::pin(access.selected_procedure_usage(repository_id, procedure, usage)).await?;
+            let (rows, path) = Box::pin(access.selected_procedure_usage(
+                repository_id,
+                procedure,
+                usage,
+                negative,
+            ))
+            .await?;
             return Some(ScopedWorkRead {
                 rows,
                 path,

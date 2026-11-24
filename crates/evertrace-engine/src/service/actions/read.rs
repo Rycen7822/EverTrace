@@ -1402,9 +1402,13 @@ impl McpActionService {
                     return None;
                 }
                 match relation {
-                    WorkRelation::ProcedureUsage(procedure, usage) if slots >= 2 => {
-                        Box::pin(access.selected_procedure_usage(repository, procedure, usage))
-                            .await
+                    WorkRelation::ProcedureUsage(procedure, usage, negative)
+                        if slots > usize::from(relation.hops()) =>
+                    {
+                        Box::pin(
+                            access.selected_procedure_usage(repository, procedure, usage, negative),
+                        )
+                        .await
                     }
                     WorkRelation::AttemptResult(attempt, run) if slots >= 3 => {
                         Box::pin(access.current_attempt_result(
