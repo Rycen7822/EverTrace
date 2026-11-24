@@ -1291,6 +1291,11 @@ pub enum CoreMembershipProposalPayload {
         atom_revision_id: RevisionId,
         scope_identity: CoreScopeIdentity,
     },
+    Deprecate {
+        atom_revision_id: RevisionId,
+        scope_identity: CoreScopeIdentity,
+        reason: String,
+    },
     ResolveConflict {
         left_atom_revision_id: RevisionId,
         right_atom_revision_id: RevisionId,
@@ -1305,7 +1310,22 @@ impl CoreMembershipProposalPayload {
                 atom_revision_id,
                 scope_identity,
             } => Some((*atom_revision_id, scope_identity)),
-            Self::ResolveConflict { .. } => None,
+            Self::Deprecate { .. } | Self::ResolveConflict { .. } => None,
+        }
+    }
+
+    pub fn operation(&self) -> ProposalOperation {
+        match self {
+            Self::Create { .. } | Self::ResolveConflict { .. } => ProposalOperation::Create,
+            Self::Deprecate { .. } => ProposalOperation::Deprecate,
+        }
+    }
+
+    pub fn scope_identity(&self) -> &CoreScopeIdentity {
+        match self {
+            Self::Create { scope_identity, .. }
+            | Self::Deprecate { scope_identity, .. }
+            | Self::ResolveConflict { scope_identity, .. } => scope_identity,
         }
     }
 }
@@ -1389,11 +1409,20 @@ impl ProposalPayload {
             (ProposalTargetKind::Atom, Self::Atom(payload)) => payload.validate(),
             (ProposalTargetKind::Procedure, Self::Procedure(payload)) => payload.draft().validate(),
             (ProposalTargetKind::CoreMembership, Self::CoreMembership(payload)) => {
-                if matches!(payload.as_ref(), CoreMembershipProposalPayload::ResolveConflict { left_atom_revision_id, right_atom_revision_id, .. } if left_atom_revision_id == right_atom_revision_id)
-                {
-                    Err(SemanticError::InvalidProposal)
-                } else {
-                    Ok(())
+                match payload.as_ref() {
+                    CoreMembershipProposalPayload::ResolveConflict {
+                        left_atom_revision_id,
+                        right_atom_revision_id,
+                        ..
+                    } if left_atom_revision_id == right_atom_revision_id => {
+                        Err(SemanticError::InvalidProposal)
+                    }
+                    CoreMembershipProposalPayload::Deprecate { reason, .. }
+                        if !valid_review_text(reason) =>
+                    {
+                        Err(SemanticError::InvalidProposal)
+                    }
+                    _ => Ok(()),
                 }
             }
             (
@@ -1808,7 +1837,15 @@ impl RevisionProposal {
             (ProposalPayload::Atom(payload), operation) if payload.operation() == operation => {}
             (ProposalPayload::Procedure(payload), operation)
                 if payload.operation() == operation => {}
-            (ProposalPayload::CoreMembership(_), ProposalOperation::Create) => {}
+            (ProposalPayload::CoreMembership(payload), operation)
+                if payload.operation() == operation =>
+            {
+                if operation == ProposalOperation::Deprecate
+                    && self.eligibility != ProposalEligibility::ManualRequired
+                {
+                    return Err(SemanticError::InvalidProposal);
+                }
+            }
             (ProposalPayload::ReservedTarget { .. }, _) => {}
             _ => return Err(SemanticError::InvalidProposal),
         }
@@ -1850,7 +1887,7 @@ impl RevisionProposal {
             if matches!(
                 self.payload,
                 ProposalPayload::CoreMembership(ref payload)
-                    if matches!(payload.as_ref(), CoreMembershipProposalPayload::ResolveConflict { .. })
+                    if payload.creation().is_none()
             ) {
                 return Err(SemanticError::InvalidProposal);
             }

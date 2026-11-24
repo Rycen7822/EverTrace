@@ -67,6 +67,11 @@
         {% else %}
           <p>未返回完整、当前且符合资格的 Atom，不能接受。</p>
         {% endif %}
+      {% elif change.action == 'deprecate' %}
+        <p>拟移出的成员：{{ exact_work_link('core_membership', proposal.base_revision_id) }}。</p>
+        <p>该成员指向：{{ exact_work_link('atom_revision', change.atom_revision_id) }}。</p>
+        <h4>提案理由</h4><div class="memory-prose">{{ change.reason }}</div>
+        <p>这是待审提案，不是用户撤回授权。当前不能从此提案执行移出。</p>
       {% elif change.action == 'resolve_conflict' %}
         <p>冲突双方：{{ exact_work_link('atom_revision', change.left_atom_revision_id) }}
           {{ exact_work_link('atom_revision', change.right_atom_revision_id) }}</p>

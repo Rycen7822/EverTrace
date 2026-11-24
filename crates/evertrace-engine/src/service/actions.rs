@@ -572,8 +572,19 @@ fn proposal_payload(
     if reason.is_empty() || reason.len() > 4_096 || reason.chars().any(char::is_control) {
         return None;
     }
-    if target == ProposalTargetKind::CoreMembership && operation == ProposalOperation::Create {
+    if target == ProposalTargetKind::CoreMembership {
+        if operation == ProposalOperation::Deprecate
+            && patch
+                .as_object_mut()?
+                .insert("reason".into(), Value::String(reason))
+                .is_some()
+        {
+            return None;
+        }
         let mut core: CoreMembershipProposalPayload = serde_json::from_value(patch).ok()?;
+        if core.operation() != operation {
+            return None;
+        }
         if let CoreMembershipProposalPayload::ResolveConflict {
             left_atom_revision_id,
             right_atom_revision_id,

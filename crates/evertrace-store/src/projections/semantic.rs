@@ -465,6 +465,29 @@ pub(crate) fn validate_command_boundary<'a>(
         JournalPayload::RevisionProposalRecorded(value) => Some(value.as_ref()),
         _ => None,
     }) {
+        if let ProposalPayload::CoreMembership(value) = &proposal.payload
+            && let CoreMembershipProposalPayload::Deprecate {
+                atom_revision_id,
+                scope_identity,
+                ..
+            } = value.as_ref()
+            && proposal.parent_proposal_revision_id.is_none()
+        {
+            let Some(ProposalTargetId::CoreMembership(id)) = proposal.target_id else {
+                return Err(error);
+            };
+            let member = current_support.current_membership(id).ok_or(error)?;
+            if Some(member.membership_revision_id) != proposal.base_revision_id
+                || !member.active
+                || member.atom_revision_id != *atom_revision_id
+                || &member.scope_identity != scope_identity
+                || !current_atoms.values().any(|(atom, _)| {
+                    atom.revision_id == *atom_revision_id && scope_identity.permits_atom(atom)
+                })
+            {
+                return Err(error);
+            }
+        }
         if proposal.target_kind != ProposalTargetKind::Atom {
             continue;
         }
@@ -1730,6 +1753,43 @@ fn validate_proposal_relations(
         }
     }
     if proposal.target_kind == ProposalTargetKind::CoreMembership {
+        if let ProposalPayload::CoreMembership(payload) = &proposal.payload
+            && let CoreMembershipProposalPayload::Deprecate {
+                atom_revision_id,
+                scope_identity,
+                ..
+            } = payload.as_ref()
+        {
+            let Some(ProposalTargetId::CoreMembership(id)) = proposal.target_id else {
+                return Err(StoreError::StoreCorrupt);
+            };
+            let (member, _) = proposal
+                .base_revision_id
+                .and_then(|id| input.scenario_core.membership_revision_entry(id))
+                .ok_or(StoreError::StoreCorrupt)?;
+            let (atom, _) = input
+                .atom_revisions
+                .get(atom_revision_id)
+                .ok_or(StoreError::StoreCorrupt)?;
+            let mut cohort = atom
+                .source_observation_refs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            cohort.sort_unstable();
+            if proposal.status == ProposalStatus::Accepted
+                || id != member.core_membership_id
+                || !member.active
+                || member.atom_revision_id != *atom_revision_id
+                || &member.scope_identity != scope_identity
+                || !scope_identity.permits_atom(atom)
+                || proposal.source_cohort_refs != cohort
+                || proposal.evidence_refs != cohort
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+            return Ok(());
+        }
         if proposal.target_id.is_some()
             || proposal.base_revision_id.is_some()
             || proposal.operation != ProposalOperation::Create

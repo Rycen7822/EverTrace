@@ -403,6 +403,7 @@ impl JournalAdmissionState {
                                     previous.proposal_id == v.proposal_id
                                         && proposal_targets_deleted(
                                             previous,
+                                            &deleted.revision_ids,
                                             &deleted.atom_ids,
                                             &deleted.procedure_ids,
                                             &deleted.membership_ids,
@@ -765,9 +766,7 @@ impl JournalAdmissionState {
         &self,
         candidate: MemoriesCandidate<'_>,
     ) -> Option<Vec<evertrace_domain::semantic::AtomScope>> {
-        use evertrace_domain::semantic::{
-            AtomProposalPayload as A, CoreMembershipProposalPayload as C, ProposalPayload as P,
-        };
+        use evertrace_domain::semantic::{AtomProposalPayload as A, ProposalPayload as P};
         let scopes = match candidate {
             MemoriesCandidate::Atom(value, _) => vec![value.scope.clone()],
             MemoriesCandidate::Membership(value, _) => vec![core_scope(&value.scope_identity)],
@@ -805,12 +804,7 @@ impl JournalAdmissionState {
                     }
                 },
                 P::Procedure(value) => vec![procedure_scope(&value.draft().scope)],
-                P::CoreMembership(value) => match value.as_ref() {
-                    C::Create { scope_identity, .. }
-                    | C::ResolveConflict { scope_identity, .. } => {
-                        vec![core_scope(scope_identity)]
-                    }
-                },
+                P::CoreMembership(value) => vec![core_scope(value.scope_identity())],
                 P::ReservedTarget { .. } => return None,
             },
         };
@@ -933,7 +927,7 @@ impl<'a> MemoriesCandidate<'a> {
             }
             Self::Proposal(v, _) => {
                 revisions.contains(&v.proposal_revision_id)
-                    || proposal_targets_deleted(v, atoms, procedures, memberships)
+                    || proposal_targets_deleted(v, revisions, atoms, procedures, memberships)
             }
             Self::Digest(v, _) => v.selected_direct_refs.iter().any(|r| {
                 r.parse::<RevisionId>()

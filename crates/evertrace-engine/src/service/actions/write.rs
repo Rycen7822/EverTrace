@@ -317,12 +317,22 @@ impl McpActionService {
             SemanticCurrentView::from_snapshot(snapshot).map_err(|_| McpServiceError::Store)?;
         let occurred_at_us = unix_time_us_for_mcp();
         let refs = if let Some(core) = core {
-            let sources = Box::pin(self.core_proposal_sources(&scope, &view, core, &refs)).await?;
+            let membership = match (target_id, base_revision_id) {
+                (Some(ProposalTargetId::CoreMembership(id)), Some(revision)) => {
+                    Some((id, revision))
+                }
+                _ => None,
+            };
+            let sources =
+                Box::pin(self.core_proposal_sources(&scope, &view, core, membership, &refs))
+                    .await?;
             let Some(sources) = sources else {
-                let reason = if core.creation().is_some() {
-                    "core_nomination_unavailable"
-                } else {
-                    "core_conflict_unavailable"
+                let reason = match core {
+                    CoreMembershipProposalPayload::Create { .. } => "core_nomination_unavailable",
+                    CoreMembershipProposalPayload::Deprecate { .. } => "core_removal_unavailable",
+                    CoreMembershipProposalPayload::ResolveConflict { .. } => {
+                        "core_conflict_unavailable"
+                    }
                 };
                 return Ok(invalid_organize(request_id, &scope, reason));
             };
@@ -455,6 +465,7 @@ impl McpActionService {
         scope: &McpRequestScope,
         view: &SemanticCurrentView,
         payload: &CoreMembershipProposalPayload,
+        membership: Option<(CoreMembershipId, RevisionId)>,
         requested: &[String],
     ) -> Result<Option<Vec<String>>, McpServiceError> {
         use crate::{
@@ -465,7 +476,13 @@ impl McpActionService {
         if scope.anchor.task_id.is_none() || scope.anchor.cwd_only {
             return Ok(None);
         }
-        let (identity, first, second) = match payload {
+        let identity = payload.scope_identity();
+        let current = |revision| {
+            let atom = view.atom_revisions.get(revision)?;
+            (identity.permits_atom(atom) && view.atoms.get(&atom.atom_id) == Some(atom))
+                .then_some(atom)
+        };
+        let (first, second) = match payload {
             CoreMembershipProposalPayload::Create {
                 atom_revision_id,
                 scope_identity,
@@ -475,19 +492,21 @@ impl McpActionService {
                 else {
                     return Ok(None);
                 };
-                (scope_identity, atom, None)
+                (atom, None)
+            }
+            CoreMembershipProposalPayload::Deprecate {
+                atom_revision_id, ..
+            } => {
+                let Some(atom) = current(atom_revision_id) else {
+                    return Ok(None);
+                };
+                (atom, None)
             }
             CoreMembershipProposalPayload::ResolveConflict {
                 left_atom_revision_id,
                 right_atom_revision_id,
-                scope_identity,
+                ..
             } => {
-                let current = |revision| {
-                    let atom = view.atom_revisions.get(revision)?;
-                    (scope_identity.permits_atom(atom)
-                        && view.atoms.get(&atom.atom_id) == Some(atom))
-                    .then_some(atom)
-                };
                 let (Some(left), Some(right)) = (
                     current(left_atom_revision_id),
                     current(right_atom_revision_id),
@@ -503,7 +522,7 @@ impl McpActionService {
                 {
                     return Ok(None);
                 }
-                (scope_identity, left, Some(right))
+                (left, Some(right))
             }
         };
         if matches!(identity, CoreScopeIdentity::Repository(repo) if scope.anchor.repository_id != Some(*repo))
@@ -569,6 +588,32 @@ impl McpActionService {
             config_hash: self.runtime_snapshot.effective_config_hash,
             deadline,
         };
+        if matches!(payload, CoreMembershipProposalPayload::Deprecate { .. }) {
+            let Some((id, revision)) = membership else {
+                return Ok(None);
+            };
+            let Ok(selected) = access
+                .checked_current(&id.to_string(), &revision.to_string(), "core_membership")
+                .await
+            else {
+                return Ok(None);
+            };
+            let selected = selected
+                .selected
+                .as_ref()
+                .and_then(|row| row.payload_json.as_deref());
+            let Some(JournalPayload::CoreMembershipRecorded(member)) =
+                selected.and_then(|json| serde_json::from_str(json).ok())
+            else {
+                return Err(McpServiceError::Store);
+            };
+            if !member.active
+                || member.atom_revision_id != first.revision_id
+                || &member.scope_identity != identity
+            {
+                return Ok(None);
+            }
+        }
         for atom in atoms.into_iter().flatten() {
             let Ok(current) = access
                 .checked_current(
@@ -580,8 +625,8 @@ impl McpActionService {
             else {
                 return Ok(None);
             };
-            // Support must be valid for membership, not for reviewing an already recorded conflict.
-            if second.is_none()
+            // Current support is required to nominate a new member, not to review removal or conflict.
+            if payload.creation().is_some()
                 && *identity == CoreScopeIdentity::Global
                 && current
                     .selected

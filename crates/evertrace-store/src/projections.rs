@@ -3275,6 +3275,7 @@ fn proposal_ids_for_deletion<'a>(
         .filter(|value| {
             proposal_targets_deleted(
                 value,
+                &ids.revision_ids,
                 &ids.atom_ids,
                 &ids.procedure_ids,
                 &ids.membership_ids,
@@ -3932,6 +3933,14 @@ fn read_dependencies_with_support(
         JournalPayload::RevisionProposalRecorded(value) => {
             refs.extend(value.evidence_refs.iter().cloned());
             refs.extend(value.source_cohort_refs.iter().cloned());
+            if let ProposalPayload::CoreMembership(payload) = &value.payload
+                && let CoreMembershipProposalPayload::Deprecate {
+                    atom_revision_id, ..
+                } = payload.as_ref()
+            {
+                refs.insert(atom_revision_id.to_string());
+                refs.extend(value.base_revision_id.map(|revision| revision.to_string()));
+            }
             if let ProposalPayload::Procedure(method) = &value.payload {
                 refs.extend(method.draft().evidence_refs.iter().cloned());
                 refs.extend(
@@ -8866,6 +8875,7 @@ impl JournalAdmissionState {
                         previous.proposal_id == value.proposal_id
                             && proposal_targets_deleted(
                                 previous,
+                                &deleted.revision_ids,
                                 &deleted.atom_ids,
                                 &deleted.procedure_ids,
                                 &deleted.membership_ids,
@@ -11448,6 +11458,11 @@ fn proposal_references_repository_closure(
             CoreMembershipProposalPayload::Create {
                 atom_revision_id,
                 scope_identity,
+            }
+            | CoreMembershipProposalPayload::Deprecate {
+                atom_revision_id,
+                scope_identity,
+                ..
             } => {
                 revisions.contains(atom_revision_id)
                     || matches!(
@@ -11506,19 +11521,10 @@ fn proposal_targets_outside_repository(
                 | ProcedureScope::Worktree { repository_id: id, .. }
                 if id == repository_id
         ),
-        ProposalPayload::CoreMembership(payload) => {
-            let scope = match payload.as_ref() {
-                CoreMembershipProposalPayload::Create { scope_identity, .. }
-                | CoreMembershipProposalPayload::ResolveConflict { scope_identity, .. } => {
-                    scope_identity
-                }
-            };
-            !matches!(
-                scope,
-                evertrace_domain::semantic::CoreScopeIdentity::Repository(id)
-                    if *id == repository_id
-            )
-        }
+        ProposalPayload::CoreMembership(payload) => !matches!(
+            payload.scope_identity(),
+            evertrace_domain::semantic::CoreScopeIdentity::Repository(id) if *id == repository_id
+        ),
         ProposalPayload::ReservedTarget { .. } => false,
     })
 }
@@ -12439,6 +12445,7 @@ fn other_live_source_observations(
     for (proposal, _) in inputs.proposals.values() {
         if proposal_targets_deleted(
             proposal,
+            &excluded_revisions,
             &excluded_atoms,
             &excluded_procedures,
             &excluded_memberships,
@@ -14898,6 +14905,7 @@ impl JournalAdmissionState {
 
 pub(crate) fn proposal_targets_deleted(
     proposal: &RevisionProposal,
+    revisions: &BTreeSet<RevisionId>,
     atom_ids: &BTreeSet<AtomId>,
     procedure_ids: &BTreeSet<ProcedureId>,
     membership_ids: &BTreeSet<evertrace_domain::ids::CoreMembershipId>,
@@ -14909,6 +14917,9 @@ pub(crate) fn proposal_targets_deleted(
         None => false,
     };
     direct
+        || matches!(&proposal.payload, ProposalPayload::CoreMembership(payload)
+            if matches!(payload.as_ref(), CoreMembershipProposalPayload::Deprecate { atom_revision_id, .. }
+                if revisions.contains(atom_revision_id)))
         || proposal.acceptance.as_ref().is_some_and(|acceptance| {
             match &acceptance.accepted_target {
                 AcceptedProposalTarget::Atom { atom_id, .. } => atom_ids.contains(atom_id),

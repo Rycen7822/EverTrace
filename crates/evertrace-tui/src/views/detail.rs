@@ -521,10 +521,9 @@ fn proposal_diff(item: &HumanSnapshotItem, language: crate::Language) -> Vec<Str
             };
             let old_atom = old.map(|m| m.atom_revision_id.to_string());
             let old_scope = old.map(|m| format!("{:?}", m.scope_identity));
-            let scope = match payload.as_ref() {
+            match payload.as_ref() {
                 CoreMembershipProposalPayload::Create {
-                    atom_revision_id,
-                    scope_identity,
+                    atom_revision_id, ..
                 } => {
                     changed(
                         language,
@@ -534,12 +533,11 @@ fn proposal_diff(item: &HumanSnapshotItem, language: crate::Language) -> Vec<Str
                         &atom_revision_id.to_string(),
                         create,
                     );
-                    scope_identity
                 }
                 CoreMembershipProposalPayload::ResolveConflict {
                     left_atom_revision_id,
                     right_atom_revision_id,
-                    scope_identity,
+                    ..
                 } => {
                     changed(
                         language,
@@ -558,15 +556,15 @@ fn proposal_diff(item: &HumanSnapshotItem, language: crate::Language) -> Vec<Str
                         create,
                     );
                     lines.push(language.label("Conflict pair is the requested resolution input, not an inferred winning revision").into());
-                    scope_identity
                 }
-            };
+                CoreMembershipProposalPayload::Deprecate { .. } => {}
+            }
             changed(
                 language,
                 &mut lines,
                 language.label("Scope identity"),
                 old_scope.as_deref(),
-                &format!("{scope:?}"),
+                &format!("{:?}", payload.scope_identity()),
                 create,
             );
         }
