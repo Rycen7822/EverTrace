@@ -36,7 +36,7 @@ pub(crate) struct SemanticSearchResolution {
 }
 
 impl SemanticSearchResolution {
-    pub fn for_human_read(
+    pub async fn for_human_read<F>(
         snapshot: &ProjectionSnapshot,
         readable: &BTreeSet<String>,
         index: &BTreeMap<&str, Vec<&ObjectRow>>,
@@ -44,13 +44,17 @@ impl SemanticSearchResolution {
         report: Option<&HostProbeReport>,
         now_us: i64,
         deadline: Instant,
-    ) -> Result<(Self, BTreeSet<String>, Option<RepositoryId>), SearchError> {
+        check_pruned_source: impl Fn(&str) -> F + Send,
+    ) -> Result<(Self, BTreeSet<String>, Option<RepositoryId>), SearchError>
+    where
+        F: Future<Output = bool> + Send,
+    {
         let view = SemanticCurrentView::from_snapshot(snapshot)?;
         let CoreReadState {
             unavailable: unavailable_core_revisions,
             global,
             checks: mut dependencies,
-        } = core_read_state(snapshot, readable, index, deadline)?;
+        } = core_read_state(snapshot, readable, index, deadline, check_pruned_source).await?;
         // A human read has no managed execution binding. Unknown phase/verifier
         // fields stay absent rather than borrowing another session's state.
         let mut context = ResolverContext {
@@ -183,12 +187,16 @@ struct CoreReadState {
     checks: BTreeSet<String>,
 }
 
-fn core_read_state(
+async fn core_read_state<F>(
     snapshot: &ProjectionSnapshot,
     readable: &BTreeSet<String>,
     index: &BTreeMap<&str, Vec<&ObjectRow>>,
     deadline: Instant,
-) -> Result<CoreReadState, SearchError> {
+    check_pruned_source: impl Fn(&str) -> F + Send,
+) -> Result<CoreReadState, SearchError>
+where
+    F: Future<Output = bool> + Send,
+{
     let mut members = BTreeMap::new();
     let mut state = CoreReadState::default();
     for row in snapshot
@@ -234,6 +242,7 @@ fn core_read_state(
                 revision.to_string(),
                 member.support_contract_ref.to_string(),
             ];
+            let mut sources = BTreeSet::new();
             for authorization in &member.authorization_revision_refs {
                 let authorization = authorization.to_string();
                 let Some([row]) = index.get(authorization.as_str()).map(Vec::as_slice) else {
@@ -245,15 +254,22 @@ fn core_read_state(
                 let Some(acceptance) = proposal.acceptance else {
                     continue 'candidates;
                 };
-                let source = acceptance_source(acceptance.authority_basis);
-                required.extend([authorization, source.to_string()]);
+                required.push(authorization);
+                sources.insert(acceptance_source(acceptance.authority_basis).to_string());
             }
-            if required.iter().all(|id| readable.contains(id)) {
-                state.unavailable.remove(&member.atom_revision_id);
-                state.checks.extend(required);
-                if member.scope_identity == CoreScopeIdentity::Global {
-                    state.global.insert(member.atom_revision_id.to_string());
+            if !required.iter().all(|id| readable.contains(id)) {
+                continue;
+            }
+            for source in &sources {
+                if !readable.contains(source) && !check_pruned_source(source).await {
+                    continue 'candidates;
                 }
+            }
+            state.unavailable.remove(&member.atom_revision_id);
+            state.checks.extend(required);
+            state.checks.extend(sources);
+            if member.scope_identity == CoreScopeIdentity::Global {
+                state.global.insert(member.atom_revision_id.to_string());
             }
         }
     }

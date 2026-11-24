@@ -18,7 +18,7 @@ use crate::search::{
     EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 29;
+const SEARCH_HIT_ORDER_REVISION: u32 = 30;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lineage_anchor(
@@ -2147,6 +2147,52 @@ impl HumanGovernanceService {
                     .collect()
                 });
             let closed_sources = exact_sources.is_some();
+            let (task_id, repository_id, worktree_id) = match query.selection.boundary() {
+                Some(ScopeBoundary::Task { task_id }) => (Some(task_id), None, None),
+                Some(ScopeBoundary::Repository { repository_id }) => {
+                    (None, Some(repository_id), None)
+                }
+                Some(ScopeBoundary::Worktree { worktree_id }) => (None, None, Some(worktree_id)),
+                None => (None, None, None),
+            };
+            let facets = &protected.facets;
+            // The raw lexical channel has a hard scope. Exact, temporal and
+            // relation queries may also need original or out-of-scope witnesses.
+            let scoped_lexical = query.selection != MemoryScopeSelection::All
+                && facets.target_anchors.is_empty()
+                && facets.exact_identifiers.is_empty()
+                && facets.relation_requirements.is_empty()
+                && facets.temporal_qualifiers.is_empty()
+                && !facets.temporal_mode.has_temporal_predicate()
+                && !facets
+                    .answer_shape
+                    .is_some_and(AnswerShape::uses_temporal_order)
+                && !valid_target_reference(protected.text.trim())
+                && !crate::search::has_search_filter(&protected.text);
+            let task = task_id.map(|id| id.to_string());
+            let repository = repository_id.map(|id| id.to_string());
+            let worktree = worktree_id.map(|id| id.to_string());
+            let offered_source = |row: &ObjectRow| {
+                if !scoped_lexical || row.object_kind.as_deref() != Some("source_observation") {
+                    return true;
+                }
+                let surface = row.object_id.as_deref().and_then(|id| {
+                    index.get(id)?.iter().find(|source| {
+                        source.object_kind.as_deref() == Some("evidence_surface")
+                            && source.current_revision_id.as_deref() == Some(id)
+                    })
+                });
+                surface.is_none_or(|surface| match (&task, &repository, &worktree) {
+                    (Some(task), _, _) => surface.task_id.as_ref() == Some(task),
+                    (_, Some(repository), _) => surface.repository_id.as_ref() == Some(repository),
+                    (_, _, Some(worktree)) => surface.worktree_id.as_ref() == Some(worktree),
+                    _ => {
+                        surface.task_id.is_none()
+                            && surface.repository_id.is_none()
+                            && surface.worktree_id.is_none()
+                    }
+                })
+            };
             let observation_access = if research.is_none()
                 && work_path.is_none()
                 && !exact_lineage
@@ -2158,7 +2204,7 @@ impl HumanGovernanceService {
                     &RepositoryReadAuthority::retained(report.as_ref()),
                     &snapshot,
                     &index,
-                    Box::new(snapshot.data_rows()),
+                    Box::new(snapshot.data_rows().filter(|row| offered_source(row))),
                     deadline,
                 ))
                 .await
@@ -2197,7 +2243,7 @@ impl HumanGovernanceService {
                 } else if exact_lineage || work_path.is_some() {
                     Box::new(std::iter::empty())
                 } else {
-                    Box::new(snapshot.data_rows())
+                    Box::new(snapshot.data_rows().filter(|row| offered_source(row)))
                 };
             for row in rows {
                 let kind = row.object_kind.as_deref().unwrap_or_default();
@@ -2387,15 +2433,6 @@ impl HumanGovernanceService {
             }
             let suppression = ObjectDeletionCurrentView::from_snapshot(&snapshot)
                 .map_err(|_| HumanGovernanceError::Store)?;
-            let boundary = query.selection.boundary();
-            let (task_id, repository_id, worktree_id) = match boundary {
-                Some(ScopeBoundary::Task { task_id }) => (Some(task_id), None, None),
-                Some(ScopeBoundary::Repository { repository_id }) => {
-                    (None, Some(repository_id), None)
-                }
-                Some(ScopeBoundary::Worktree { worktree_id }) => (None, None, Some(worktree_id)),
-                None => (None, None, None),
-            };
             let blocked_task_shards = self
                 .blocked_task_shards(&index, query.selection, report.as_ref(), deadline)
                 .await?;
@@ -2436,7 +2473,29 @@ impl HumanGovernanceService {
                     report.as_ref(),
                     now_us()?,
                     deadline,
+                    {
+                        let (snapshot, index) = (&snapshot, &index);
+                        move |reference: &str| {
+                            let row = index.get(reference).and_then(|rows| {
+                                rows.iter().copied().find(|row| {
+                                    row.object_id.as_deref() == Some(reference)
+                                        && row.object_kind.as_deref() == Some("source_observation")
+                                        && !offered_source(row)
+                                })
+                            });
+                            async move {
+                                if let Some(row) = row {
+                                    self.readable_search_row(snapshot, row, index, None, deadline)
+                                        .await
+                                        .is_ok()
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    },
                 )
+                .await
                 .map_err(|_| HumanGovernanceError::Store)?;
             let support_request = support_anchor(
                 query.selection,
