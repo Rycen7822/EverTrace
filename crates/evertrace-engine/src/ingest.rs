@@ -320,9 +320,19 @@ impl EvidenceIngestor {
             }
             None => MAX_SEGMENTS_PER_DRAIN,
         };
-        let segments = spool
+        let mut segments = spool
             .sealed_segments(segment_limit)
             .map_err(|_| IngestError::Spool)?;
+        if let Some(ids) = selected {
+            // Release unrelated carrier claims before any writer barrier. Their frames
+            // remain available to the ordinary consumer, not acknowledged by this drain.
+            segments.retain(|segment| {
+                segment
+                    .frames()
+                    .iter()
+                    .any(|frame| ids.contains(&frame.record.source_observation_id))
+            });
+        }
         self.drain_segments(&spool, segments, selected, false, None)
             .await
     }
