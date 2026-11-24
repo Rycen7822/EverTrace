@@ -457,6 +457,34 @@ impl SearchSnapshot {
             .await
     }
 
+    /// Trim the nominated Core set to current indexed Atom revisions before candidate accounting.
+    /// This is a locator only; the caller still verifies membership, source access and applicability.
+    pub async fn current_core_atoms(
+        &self,
+        nominated: BTreeSet<String>,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        if nominated.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.frontier != self.authoritative_frontier || limit == 0 {
+            return Err(StoreError::InvalidInput);
+        }
+        let filter = SearchHardFilter {
+            readable_refs: Some(nominated),
+            object_kind: Some("atom_revision".into()),
+            object_only: true,
+            current_only: true,
+            lifecycle: Some("active".into()),
+            ..Default::default()
+        };
+        query_rows(&self.table, filter_sql(&filter), limit, None)
+            .await?
+            .into_iter()
+            .map(|row| row.candidate_id.ok_or(StoreError::StoreCorrupt))
+            .collect()
+    }
+
     /// All structurally stronger, same-key current candidates, or no bounded proof.
     /// The caller still owns source authorization and applicability.
     pub async fn stronger_rule_peers(

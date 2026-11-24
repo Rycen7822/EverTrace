@@ -12,7 +12,8 @@ use evertrace_domain::{
     revision::RevisionId,
     semantic::{
         Atom, AtomAuthority, CoreScopeIdentity, DescriptiveResolutionState, EpistemicStatus,
-        NormativeKey, NormativeResolutionState, ProposalAcceptanceAuthority, SemanticResolution,
+        L3CoreProjection, NormativeKey, NormativeResolutionState, ProposalAcceptanceAuthority,
+        SemanticResolution,
     },
 };
 use evertrace_store::{
@@ -427,10 +428,20 @@ pub(crate) async fn scoped_rule_semantics(
             .scoped_rule_rows(context.task_id, context.worktree_instance_id, cap + 1)
             .await
             .ok()?;
-        let projections = snapshot
+        let mut projections = snapshot
             .core_projections(context.repository_instance_id)
             .await
             .ok()??;
+        let available = cap.saturating_sub(rows.len());
+        if projections
+            .iter()
+            .map(|view| view.atom_revision_ids.len())
+            .sum::<usize>()
+            > available
+            && let Some(current) = current_projected_core(&snapshot, &projections, available).await
+        {
+            projections = current;
+        }
         Some((rows, projections))
     };
     let expires = tokio::time::Instant::from_std(access.deadline);
@@ -541,6 +552,73 @@ pub(crate) async fn scoped_rule_semantics(
         }
     }
     semantics
+}
+
+// A stale projected revision cannot spend a current candidate slot. Rebind only the known Core
+// operands on the same index pin; a genuinely larger or ambiguous current set still fails closed.
+async fn current_projected_core(
+    snapshot: &evertrace_store::SearchSnapshot,
+    projections: &[L3CoreProjection],
+    available: usize,
+) -> Option<Vec<L3CoreProjection>> {
+    if available == 0 || available > 64 {
+        return None;
+    }
+    let nominated = projections
+        .iter()
+        .flat_map(|view| view.atom_revision_ids.iter().map(ToString::to_string))
+        .collect();
+    let atoms = snapshot
+        .current_core_atoms(nominated, available + 1)
+        .await
+        .ok()?;
+    if atoms.len() > available {
+        return None;
+    }
+    if atoms.is_empty() {
+        return Some(Vec::new());
+    }
+    let edges = snapshot
+        .adjacent_relations(
+            &atoms,
+            &["core_membership_to_atom_revision".into()],
+            RelationDirection::Incoming,
+            65,
+        )
+        .await
+        .ok()??
+        .edges;
+    if edges.len() >= 65 {
+        return None;
+    }
+    let atoms = atoms
+        .iter()
+        .map(|id| id.parse::<RevisionId>().ok())
+        .collect::<Option<BTreeSet<_>>>()?;
+    let mut remaining = atoms.clone();
+    let mut bindings = BTreeMap::new();
+    for edge in edges {
+        let member = edge.source_id?.parse::<RevisionId>().ok()?;
+        let atom = edge.target_id?.parse::<RevisionId>().ok()?;
+        if bindings.insert(member, atom).is_some() {
+            return None;
+        }
+    }
+    let mut current = Vec::new();
+    for projection in projections {
+        let mut view = projection.clone();
+        view.atom_revision_ids.retain(|atom| atoms.contains(atom));
+        view.active_membership_revision_ids.retain(|revision| {
+            bindings.get(revision).is_some_and(|atom| {
+                view.atom_revision_ids.binary_search(atom).is_ok() && remaining.remove(atom)
+            })
+        });
+        view.validate().ok()?;
+        if !view.atom_revision_ids.is_empty() {
+            current.push(view);
+        }
+    }
+    remaining.is_empty().then_some(current)
 }
 
 fn unproved_rule(rule: &CurrentRule) -> bool {
