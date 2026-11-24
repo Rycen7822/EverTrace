@@ -440,6 +440,7 @@ type AuthoringScopes<'a> = (
 );
 
 pub const WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v2";
+pub const WEB_ATOM_SUCCESSOR_SUPPORT_REVISION: &str = "web_atom_successor_support_v1";
 const DIRECT_WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v1";
 
 fn conflict_support_depth(revision: &str, error: StoreError) -> Result<Option<bool>, StoreError> {
@@ -473,6 +474,18 @@ pub fn web_conflict_support_seeds(
         seeds.extend(atom.parent_revision_id);
     }
     seeds
+}
+
+/// An ordinary local successor ends the exact previous revision, not its history.
+pub fn web_atom_support_predecessor(atom: &Atom, base: Option<&Atom>) -> Option<RevisionId> {
+    atom.parent_revision_id.filter(|parent| {
+        base.is_some_and(|base| {
+            base.atom_id == atom.atom_id && base.revision_id == *parent && base.scope == atom.scope
+        }) && matches!(
+            atom.scope,
+            AtomScope::Task { .. } | AtomScope::Repository { .. }
+        )
+    })
 }
 
 pub(crate) fn validate_command_boundary<'a>(
@@ -699,12 +712,24 @@ pub(crate) fn validate_command_boundary<'a>(
         ) && matches!(
             accepted_atom.scope,
             AtomScope::Task { .. } | AtomScope::Repository { .. }
-        ) {
+        ) && withdrawal_atom != Some(accepted_atom_revision_id)
+        {
             let base = current_atoms.get(&accepted_atom_id).map(|(value, _)| value);
-            let seeds = web_conflict_support_seeds(accepted_atom, base, None);
-            if !seeds.is_empty()
-                && let Some(transitive) = conflict_support_depth(algorithm, error)?
-            {
+            let predecessor = web_atom_support_predecessor(accepted_atom, base);
+            let mut seeds = web_conflict_support_seeds(accepted_atom, base, None);
+            let transitive = match (*algorithm, predecessor) {
+                (WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, Some(predecessor)) => {
+                    seeds.insert(predecessor);
+                    Some(true)
+                }
+                (WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, None) => return Err(error),
+                // Replay keeps the exact earlier algorithm: before this marker an ordinary
+                // correction only scheduled work if it introduced a contradiction.
+                (_, Some(_)) if error != StoreError::StoreCorrupt => return Err(error),
+                _ if seeds.is_empty() => None,
+                _ => conflict_support_depth(algorithm, error)?,
+            };
+            if let Some(transitive) = transitive {
                 let impacts = current_support.conflict_support_impacts(&seeds, transitive)?;
                 current_support.validate_deletion_support_fanout(
                     &impacts,

@@ -107,7 +107,8 @@ use segmentation::{
     validate_episode_relations,
 };
 pub use semantic::{
-    SemanticCurrentView, WEB_CONFLICT_SUPPORT_REVISION, web_conflict_support_seeds,
+    SemanticCurrentView, WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, WEB_CONFLICT_SUPPORT_REVISION,
+    web_atom_support_predecessor, web_conflict_support_seeds,
 };
 
 pub const RECALL_TRIGGER_INDEX_KIND: &str = recall_projection::RECALL_TRIGGER_INDEX_KIND;

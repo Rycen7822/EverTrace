@@ -557,8 +557,10 @@ impl HumanAcceptanceService {
             self.web_plain_acceptance(snapshot, view, reviewed, context, authority)?
         };
         use evertrace_store::projections::{
-            WEB_CONFLICT_SUPPORT_REVISION, web_conflict_support_seeds,
+            WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, WEB_CONFLICT_SUPPORT_REVISION,
+            web_atom_support_predecessor, web_conflict_support_seeds,
         };
+        let mut support_revision = WEB_CONFLICT_SUPPORT_REVISION;
         let mut seeds = std::collections::BTreeSet::new();
         if let Some((left, right, _)) = reviewed.core_conflict_declaration() {
             seeds.extend([left, right]);
@@ -576,13 +578,16 @@ impl HumanAcceptanceService {
             {
                 continue;
             }
-            let changed = web_conflict_support_seeds(
-                atom,
-                view.atoms.get(&atom.atom_id),
-                intent.keep_core_atom,
-            );
+            let base = view.atoms.get(&atom.atom_id);
+            let mut changed = web_conflict_support_seeds(atom, base, intent.keep_core_atom);
+            if intent.keep_core_atom.is_none()
+                && let Some(predecessor) = web_atom_support_predecessor(atom, base)
+            {
+                changed.insert(predecessor);
+                support_revision = WEB_ATOM_SUCCESSOR_SUPPORT_REVISION;
+            }
             if !changed.is_empty() {
-                event.algorithm_revision = WEB_CONFLICT_SUPPORT_REVISION.into();
+                event.algorithm_revision = support_revision.into();
                 seeds.extend(changed);
             }
         }
@@ -601,7 +606,7 @@ impl HumanAcceptanceService {
                 evertrace_store::JournalEventDraft::runtime(
                     occurred_at_us,
                     self.effective_config_hash,
-                    WEB_CONFLICT_SUPPORT_REVISION,
+                    support_revision,
                     payload,
                 )
             }));
