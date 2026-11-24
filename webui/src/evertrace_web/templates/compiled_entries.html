@@ -7,8 +7,8 @@
   <p>输入水位：{{ meta.source_watermark }} · 本次读取水位：{{ page.frontier }}
     {% if meta.compiler_version is not none %} · 编译器版本 {{ meta.compiler_version }}{% endif %}</p>
   <p class="muted">这是当前已发布编译视图的收录内容，不是独立资产或执行授权；本次读取不重新编译或生成。</p>
-  <p>编译收录条目总数（非本范围统计）：{{ meta.source_count }}。
-    本范围条目匹配：{{ page.matching_count if page.matching_count is not none else '未完整计算' }}。</p>
+  <p>原编译收录条目总数（非本范围统计）：{{ meta.source_count }}。
+    本范围当前匹配：{{ page.matching_count if page.matching_count is not none else '未完整计算' }}。</p>
   {% if meta.render_identity %}
   <details><summary>编译输出标识</summary><p>{{ meta.render_identity }}</p>
     <p>这是原编译器的 render identity，不声称存在可读取的 CAS 正文。</p>

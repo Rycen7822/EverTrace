@@ -146,11 +146,21 @@ impl JournalAdmissionState {
             return Ok(context);
         }
         let mut count = 0_u64;
-        let mut push = |source| -> Result<(), StoreError> {
-            if count >= offset && context.sources.len() < limit {
-                context.sources.push(source);
+        let mut position = 0_u64;
+        let mut next_offset = None;
+        let mut visit = |source: Option<CompiledSourceReference>| -> Result<(), StoreError> {
+            if let Some(source) = source {
+                count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
+                if position >= offset {
+                    if context.sources.len() < limit {
+                        context.sources.push(source);
+                    } else if next_offset.is_none() {
+                        next_offset = Some(position);
+                    }
+                }
             }
-            count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
+            // Cursors address the published slots, even when a Core Atom is no longer current.
+            position = position.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
             Ok(())
         };
         match data {
@@ -181,12 +191,12 @@ impl JournalAdmissionState {
                         *include_global,
                         Some(std::slice::from_ref(&atom.scope)),
                     ) {
-                        push(CompiledSourceReference {
+                        visit(Some(CompiledSourceReference {
                             revision: atom.revision_id,
                             object_kind: "atom_revision",
                             membership_revision: None,
                             contextual: false,
-                        })?;
+                        }))?;
                     }
                 }
                 for id in v.source_episode_ids {
@@ -204,12 +214,12 @@ impl JournalAdmissionState {
                         episode.worktree_instance_id.as_slice(),
                     );
                     if scope.includes(*selection, false, Some(&scopes)) {
-                        push(CompiledSourceReference {
+                        visit(Some(CompiledSourceReference {
                             revision: episode.revision_id,
                             object_kind: "work_episode",
                             membership_revision: None,
                             contextual: true,
-                        })?;
+                        }))?;
                     }
                 }
             }
@@ -236,23 +246,32 @@ impl JournalAdmissionState {
                             context.complete = false;
                             continue;
                         }
-                        // Membership and Atom vectors are separately sorted, never zip them.
-                        push(CompiledSourceReference {
+                        let Some((atom, _)) = self.atom_revisions.get(&member.atom_revision_id)
+                        else {
+                            context.complete = false;
+                            continue;
+                        };
+                        let Some((current, _)) = self.atoms.get(&atom.atom_id) else {
+                            context.complete = false;
+                            continue;
+                        };
+                        // Do not show the superseded Atom or treat its successor as a member.
+                        let current = current.revision_id == member.atom_revision_id
+                            && current.lifecycle_status == AtomLifecycleStatus::Active;
+                        visit(current.then_some(CompiledSourceReference {
                             revision: member.atom_revision_id,
                             object_kind: "atom_revision",
                             membership_revision: Some(id),
                             contextual: false,
-                        })?;
+                        }))?;
                     }
                 }
             }
         }
-        if offset > count {
+        if offset > position {
             return Err(StoreError::InvalidInput);
         }
-        if count > offset.saturating_add(context.sources.len() as u64) {
-            context.next_offset = Some(offset + context.sources.len() as u64);
-        }
+        context.next_offset = next_offset;
         context.matching_count = context.complete.then_some(count);
         Ok(context)
     }
