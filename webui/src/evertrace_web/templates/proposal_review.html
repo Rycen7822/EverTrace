@@ -75,7 +75,8 @@
           {% for side in core_conflict_sides %}
           <section aria-label="{{ '左侧 Atom' if loop.first else '右侧 Atom' }}">
             <h4>{{ '左侧 Atom' if loop.first else '右侧 Atom' }} · {{ side.value.revision_id }}</h4>
-            <p>该修订记录的权威：{{ side.value.authority }}</p>
+            <p>该修订记录的权威：{{ side.value.authority }}；授权提案修订：
+              <code>{{ side.value.get('accepted_proposal_revision_id') or '未记录' }}</code></p>
             {% with content=side, atom_confirmation=true %}{% include 'semantic_content.html' %}{% endwith %}
           </section>
           {% endfor %}

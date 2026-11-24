@@ -723,13 +723,7 @@ class App:
             }:
                 proposal_id, revision = proposal_coordinates(payload["proposal_id"], payload["revision"])
                 digest = proposal_digest(payload["review_digest"])
-                result = await self.backend.proposal_review(proposal_id, revision, parse_frontier(payload["frontier"]), digest)
-                if result["kind"] == "conflict":
-                    confirmation = "conflict"
-                else:
-                    confirmation = "matches" if result["confirmation_digest"] == digest else "unavailable"
-                data = {"confirmation": confirmation,
-                        "edit_available": confirmation == "matches" and result.get("web_edit_available", False)}
+                data = await read_review_confirmation(self.backend, proposal_id, revision, parse_frontier(payload["frontier"]), digest)
             elif payload.get("kind") == "proposal_creation_form" and set(payload) == {"kind", "scope", "frontier"}:
                 reference, scope = proposal_creation_scope(payload["scope"])
                 frontier = parse_frontier(payload["frontier"])
@@ -903,29 +897,64 @@ def _uuid7(value):
     return str(parsed) == value and parsed.version == 7 and parsed.variant == uuid.RFC_4122
 
 
+def core_conflict_payload(item):
+    review = item.get("proposal_review") if item is not None else None
+    payload = review["proposal"]["payload"] if review else None
+    if payload and payload["kind"] == "core_membership" and payload["value"]["action"] == "resolve_conflict":
+        return payload["value"]
+    return None
+
+
 async def read_review_detail(backend, proposal_id, revision, frontier):
     result = await backend.proposal_review(proposal_id, revision, frontier)
     if result["kind"] != "proposal_review":
         return result
     item = result.pop("item")
     result["items"] = [item] if item is not None else []
-    review = item.get("proposal_review") if item is not None else None
-    payload = review["proposal"]["payload"] if review else None
-    if payload and payload["kind"] == "core_membership" and payload["value"]["action"] == "resolve_conflict":
-        result["core_conflict_sides"] = await read_core_conflict(backend, result["frontier"], payload["value"])
+    conflict = core_conflict_payload(item)
+    if conflict is not None:
+        result["core_conflict_sides"] = await read_core_conflict(backend, item, result["frontier"], conflict)
     return result
 
 
-async def read_core_conflict(backend, frontier, conflict):
+async def read_review_confirmation(backend, proposal_id, revision, frontier, digest):
+    result = await backend.proposal_review(proposal_id, revision, frontier, digest)
+    confirmation = "unavailable"
+    if result["kind"] == "conflict":
+        confirmation = "conflict"
+    elif result["item"] is not None and result["confirmation_digest"] == digest:
+        item = result["item"]
+        conflict = core_conflict_payload(item)
+        if conflict is None or await read_core_conflict(backend, item, result["frontier"], conflict) is not None:
+            confirmation = "matches"
+    return {"confirmation": confirmation, "edit_available": confirmation == "matches" and result.get("web_edit_available", False)}
+
+
+async def read_core_conflict(backend, item, frontier, conflict):
+    # Rebind the exact proposal itself before reading either Atom, rather than using a numeric frontier as store identity.
+    try:
+        anchor = await backend.read_record_window(item["object_ref"], item["revision_ref"])
+    except BackendError:
+        return None
+    if anchor["kind"] != "record_window":
+        return None
+    page = anchor["page"]
+    selection = page["selection"]
+    if (page["content_state"] != "ready" or page["state"]["frontier"] != frontier or selection is None
+        or selection["object_kind"] != "revision_proposal_revision" or selection["object_ref"] != item["object_ref"]
+        or selection["revision_ref"] != item["revision_ref"]):
+        return None
+    identity = page["state"]["data_identity"]
+
     async def read_side(revision):
         try:
-            return await read_record_detail(backend, revision, frontier, revision, "atom_revision")
+            return await read_record_detail(backend, revision, frontier, revision, "atom_revision", data_identity=identity)
         except BackendError:
             return {}
 
     left, right = await asyncio.gather(read_side(conflict["left_atom_revision_id"]), read_side(conflict["right_atom_revision_id"]))
-    boundary = left.get("read_boundary")
-    if boundary is None or boundary[0] != frontier or right.get("read_boundary") != boundary:
+    boundary = (frontier, identity)
+    if left.get("read_boundary") != boundary or right.get("read_boundary") != boundary:
         return None
     sides = []
     for reply in (left, right):
