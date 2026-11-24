@@ -345,17 +345,13 @@ impl L0002ProjectionWorker {
         objects_frontier: u64,
         journal_delta: Option<ProjectionJournalDelta>,
     ) -> Result<L0002Handoff, StoreError> {
-        let (journal_epoch, committed_frontier, relations_epoch, relation_frontier) = {
+        let (stamp, relation_frontier) = {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             let stamp = state.stamp()?;
-            let relations = state.relation_rows()?;
-            let relation_frontier = checkpoint_relation(&relations)?;
-            (
-                stamp.journal_epoch,
-                stamp.frontier,
-                stamp.relations_epoch,
-                relation_frontier,
-            )
+            let (frontier, _) = state
+                .relation_checkpoint_row()?
+                .ok_or(StoreError::StoreCorrupt)?;
+            (stamp, frontier)
         };
         self.search
             .checkout_latest()
@@ -382,8 +378,8 @@ impl L0002ProjectionWorker {
             .find(|row| row.row_id == crate::SEARCH_CHECKPOINT_ID)
             .ok_or(StoreError::StoreCorrupt)?
             .projection_generation;
-        let current_versions = [relations_epoch, search_version];
-        let journal_delta = journal_delta.and_then(|delta| delta.at_epoch(journal_epoch));
+        let current_versions = [stamp.relations_epoch, search_version];
+        let journal_delta = journal_delta.and_then(|delta| delta.at_epoch(stamp.journal_epoch));
         let journal_frontier = if let Some(frontier) = journal_delta
             .as_ref()
             .and_then(ProjectionJournalDelta::frontier)
@@ -392,7 +388,7 @@ impl L0002ProjectionWorker {
             // against this exact journal epoch, not a reserved seq.
             frontier
         } else {
-            committed_frontier
+            stamp.frontier
         };
         if objects_frontier != journal_frontier
             || relation_frontier > journal_frontier
@@ -400,11 +396,14 @@ impl L0002ProjectionWorker {
         {
             return Err(StoreError::StoreCorrupt);
         }
-        let relation_rows = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .relation_rows()?;
+        let relation_rows = {
+            let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            // The point-read checkpoint belongs to the exact persisted base, not merely the same sequence.
+            if state.stamp()? != stamp {
+                return Err(StoreError::StoreCorrupt);
+            }
+            state.relation_rows()?
+        };
         if checkpoint_relation(&relation_rows)? != relation_frontier {
             return Err(StoreError::StoreCorrupt);
         }
