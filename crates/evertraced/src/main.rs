@@ -1947,6 +1947,10 @@ async fn read_proposal_review(
                 reference,
             ))
             .await?;
+        } else if review.proposal.web_global_creation_draft().is_some() {
+            web_accept_available =
+                Box::pin(service.web_global_creation_current(&review.proposal, page.frontier))
+                    .await?;
         } else if review.proposal.support_atom_validation().is_some()
             || review.proposal.procedure_support_replacement().is_some()
         {

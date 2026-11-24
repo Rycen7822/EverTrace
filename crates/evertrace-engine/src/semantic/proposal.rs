@@ -872,7 +872,13 @@ impl RevisionProposalService {
             && matches!(&acceptance_context, AtomAcceptanceContext::Web {
                 authorized_scope_ceiling: AtomScope::Global, intent, ..
             } if intent.reauthorization.is_none() && intent.edit().is_none());
-        let global_manual = global_tui || global_web_reauthorization || global_web_support_change;
+        let global_web_creation = matches!(&acceptance_context, AtomAcceptanceContext::Web {
+            authorized_scope_ceiling: AtomScope::Global, intent, ..
+        } if intent.is_plain_global_creation(current));
+        let global_manual = global_tui
+            || global_web_reauthorization
+            || global_web_support_change
+            || global_web_creation;
         if !matches!(
             requested_scope,
             AtomScope::Task { .. } | AtomScope::Repository { .. }

@@ -26,6 +26,10 @@
     {% set change = payload.value %}
     {% set support_repair = acceptance_request_id and web_support_repair|default(false) %}
     {% set procedure_repair = support_repair and payload.kind == 'procedure' %}
+    {% set global_creation = payload.kind == 'atom' and summary.operation == 'create' and change.draft.scope.kind == 'global' %}
+    {% if global_creation and not review.get('reauthorization') %}
+      <p>范围为 Global。确认只会新建全局 Atom 和支持合同，不会改变来源 Atom 的范围或将其纳入 Core。</p>
+    {% endif %}
     {% if support_repair %}
       <p>按所选校验 {{ exact_work_link('global_support_validation', proposal.evidence_refs[0]) }} 换证。
         {% if procedure_repair %}接受会在同一 Procedure 下发布新修订和新合同；原步骤和直接证据不改，新修订从试用起步。
@@ -50,7 +54,9 @@
           {% with content={'kind': 'atom_draft', 'value': draft} %}{% include 'semantic_content.html' %}{% endwith %}
         {% endfor %}
       {% else %}
-        {% with content={'kind': 'atom_draft', 'value': change.draft} %}{% include 'semantic_content.html' %}{% endwith %}
+        {% with content={'kind': 'atom_draft', 'value': change.draft}, atom_confirmation=global_creation %}
+          {% include 'semantic_content.html' %}
+        {% endwith %}
       {% endif %}
     {% elif payload.kind == 'procedure' %}
       {% with content={'kind': 'procedure_draft', 'value': change} %}{% include 'semantic_content.html' %}{% endwith %}
@@ -124,7 +130,8 @@
       {% if acceptance_request_id %}
         {% set action = 'reauthorize' if review.get('reauthorization') else
           'support_replace' if support_repair else
-          'withdraw_core' if payload.kind == 'core_membership' and change.action == 'deprecate' else summary.operation %}
+          'withdraw_core' if payload.kind == 'core_membership' and change.action == 'deprecate' else
+          'create_global' if global_creation else summary.operation %}
         <button class="button" type="button" data-proposal-accept="{{ action }}" data-proposal-id="{{ summary.proposal_id }}"
           data-request-id="{{ acceptance_request_id }}" data-revision="{{ summary.current_revision_id }}"
           data-frontier="{{ frontier }}" data-review-digest="{{ confirmation_digest }}">

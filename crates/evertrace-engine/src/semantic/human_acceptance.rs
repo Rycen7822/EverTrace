@@ -426,7 +426,11 @@ impl HumanAcceptanceService {
         }
         let service =
             crate::HumanGovernanceService::new(self.writer.clone(), self.effective_config_hash);
-        let accessible = if reviewed.core_withdrawal().is_some() {
+        let accessible = if intent.is_plain_global_creation(reviewed) {
+            service
+                .web_global_creation_current_at(snapshot, view, reviewed)
+                .await?
+        } else if reviewed.core_withdrawal().is_some() {
             service.proposal_accessible(snapshot, reviewed).await?
                 && service
                     .web_core_anchor_at(snapshot, view, reviewed)
@@ -489,6 +493,16 @@ impl HumanAcceptanceService {
         intent: &WebAcceptanceIntent,
         occurred_at_us: i64,
     ) -> Result<JournalCommand, HumanGovernanceError> {
+        if intent.is_plain_global_creation(reviewed)
+            && !crate::HumanGovernanceService::web_global_support_current(
+                snapshot,
+                view,
+                reviewed,
+                occurred_at_us,
+            )?
+        {
+            return Err(HumanGovernanceError::InvalidInput);
+        }
         let context = ProposalCommandContext {
             command_id: verified.body.command_id,
             occurred_at_us,
@@ -717,6 +731,10 @@ impl HumanAcceptanceService {
                 && !service.proposal_accessible(&snapshot, proposal).await?)
             || (intent.reauthorization.is_some()
                 && !global_atom_creation_support_current(&snapshot, &view, proposal)?)
+            || (intent.is_plain_global_creation(proposal)
+                && !service
+                    .web_global_creation_current_at(&snapshot, &view, proposal)
+                    .await?)
         {
             return Ok(conflict());
         }

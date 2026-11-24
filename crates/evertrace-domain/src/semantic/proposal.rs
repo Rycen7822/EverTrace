@@ -665,7 +665,8 @@ impl WebAcceptanceIntent {
                     if proposal.operation == ProposalOperation::Create
                         && proposal.eligibility == ProposalEligibility::ManualRequired
                         && (draft.scope.task_id().is_some()
-                            || HumanAtomAuthoring::creation_for_review(proposal).is_some()) =>
+                            || HumanAtomAuthoring::creation_for_review(proposal).is_some()
+                            || proposal.web_global_creation_draft().is_some()) =>
                 {
                     Some(draft.scope.clone())
                 }
@@ -890,6 +891,13 @@ impl WebAcceptanceIntent {
             ("edit_and_accept", proposal, edited),
             proposal.base_revision_id,
         )
+    }
+
+    pub fn is_plain_global_creation(&self, proposal: &RevisionProposal) -> bool {
+        self.reauthorization.is_none()
+            && self.edit().is_none()
+            && self.procedure_coverage.is_none()
+            && proposal.web_global_creation_draft().is_some()
     }
 
     pub fn reviewed_scope(&self, original: &RevisionProposal) -> Option<AtomScope> {
@@ -1777,6 +1785,17 @@ impl RevisionProposal {
             return None;
         };
         (draft.scope == AtomScope::Global).then_some(draft)
+    }
+
+    pub fn web_global_creation_draft(&self) -> Option<&AtomDraft> {
+        self.global_atom_creation_draft().filter(|draft| {
+            self.eligibility == ProposalEligibility::ManualRequired
+                && !draft.supports_revision_refs.is_empty()
+                && !draft.source_observation_refs.is_empty()
+                && !draft.evidence_refs.is_empty()
+                && draft.supersedes_revision_refs.is_empty()
+                && draft.contradicts_revision_refs.is_empty()
+        })
     }
 
     pub fn atom_merge_inputs(&self) -> Option<&[RevisionId]> {

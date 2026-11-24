@@ -239,6 +239,77 @@ impl HumanGovernanceService {
         global_atom_creation_support_current(&snapshot, &view, proposal)
     }
 
+    pub async fn web_global_creation_current(
+        &self,
+        proposal: &RevisionProposal,
+        frontier: u64,
+    ) -> Result<bool, HumanGovernanceError> {
+        let snapshot = self
+            .writer
+            .project_objects()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        if snapshot.frontier != frontier {
+            return Ok(false);
+        }
+        let view = SemanticCurrentView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        self.web_global_creation_current_at(&snapshot, &view, proposal)
+            .await
+    }
+
+    pub(crate) async fn web_global_creation_current_at(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        view: &SemanticCurrentView,
+        proposal: &RevisionProposal,
+    ) -> Result<bool, HumanGovernanceError> {
+        if !Self::web_global_support_current(snapshot, view, proposal, now_us()?)? {
+            return Ok(false);
+        }
+        self.proposal_accessible(snapshot, proposal).await
+    }
+
+    pub(crate) fn web_global_support_current(
+        snapshot: &ProjectionSnapshot,
+        view: &SemanticCurrentView,
+        proposal: &RevisionProposal,
+        at_us: i64,
+    ) -> Result<bool, HumanGovernanceError> {
+        let Some(draft) = proposal.web_global_creation_draft() else {
+            return Ok(false);
+        };
+        let blocked = snapshot
+            .data_rows()
+            .filter(|row| {
+                row.object_kind.as_deref() == Some("atom_revision")
+                    && row
+                        .support_state
+                        .as_deref()
+                        .is_some_and(|state| state != "valid")
+            })
+            .filter_map(|row| row.current_revision_id.as_deref())
+            .collect::<BTreeSet<_>>();
+        let deletions = ObjectDeletionCurrentView::from_snapshot(snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let retained = |atom: &evertrace_domain::semantic::Atom| {
+            !deletions.events.contains_key(&ObjectDeletionTarget::Atom {
+                atom_id: atom.atom_id,
+            })
+        };
+        Ok(draft.web_global_support_ready(
+            view.atoms.values().filter(|atom| retained(atom)),
+            |revision| {
+                let atom = view.atom_revisions.get(&revision)?;
+                (view.atoms.get(&atom.atom_id) == Some(atom)
+                    && !blocked.contains(revision.to_string().as_str())
+                    && retained(atom))
+                .then_some(atom)
+            },
+            at_us,
+        ))
+    }
+
     pub async fn web_procedure_edit_coverage(
         &self,
         proposal: &RevisionProposal,

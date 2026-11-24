@@ -474,6 +474,36 @@ impl AtomDraft {
         )
     }
 
+    pub fn web_global_support_ready<'a>(
+        &self,
+        current: impl Iterator<Item = &'a Atom>,
+        lookup: impl Fn(RevisionId) -> Option<&'a Atom>,
+        at_us: i64,
+    ) -> bool {
+        let mut contradicted = BTreeSet::new();
+        for atom in current {
+            if self.duplicates_active_global(atom) {
+                return false;
+            }
+            contradicted.extend(atom.contradicts_revision_refs.iter().copied());
+        }
+        Atom::support_closure_available(None, &self.supports_revision_refs, |id| {
+            lookup(id)
+                .filter(|atom| !contradicted.contains(&id) && atom.is_web_global_support(at_us))
+        })
+    }
+
+    fn duplicates_active_global(&self, current: &Atom) -> bool {
+        current.lifecycle_status == AtomLifecycleStatus::Active
+            && current.scope == AtomScope::Global
+            && current.kind == self.kind
+            && current.epistemic_status == self.epistemic_status
+            && current.value == self.value
+            && current.applicability_expr == self.applicability_expr
+            && current.future_cue_lifecycle_exprs == self.future_cue_lifecycle_exprs
+            && current.validity_interval == self.validity_interval
+    }
+
     pub fn semantic_digest(&self) -> Result<[u8; 32], SemanticError> {
         self.validate_unprivileged()?;
         let serialized = toml::to_string(self).map_err(|_| SemanticError::InvalidAtom)?;
@@ -875,6 +905,15 @@ impl Atom {
             return Err(SemanticError::InvalidAtomSuccessor);
         }
         Ok(())
+    }
+
+    fn is_web_global_support(&self, at_us: i64) -> bool {
+        self.lifecycle_status == AtomLifecycleStatus::Active
+            && self.validity_interval.contains(at_us)
+            && self.contradicts_revision_refs.is_empty()
+            && !matches!(self.epistemic_status, EpistemicStatus::Disputed | EpistemicStatus::Refuted)
+            // Policy companions need a separate live adapter proof; trusted custody is not that proof.
+            && self.authority != AtomAuthority::ProjectPolicy
     }
 
     /// Resolve the bounded closure, rejecting missing support and optional self-support.

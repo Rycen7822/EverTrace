@@ -14040,6 +14040,41 @@ impl JournalAdmissionState {
         {
             return Ok(());
         }
+        let eligible = |revision| {
+            let (atom, _) = self.atom_revisions.get(&revision)?;
+            let current = self.atoms.get(&atom.atom_id)?;
+            let target = ObjectDeletionTarget::Atom {
+                atom_id: atom.atom_id,
+            };
+            let changing = payloads.iter().any(|payload| match payload {
+                JournalPayload::AtomRecorded(other) => other.atom_id == atom.atom_id,
+                JournalPayload::ObjectDeletionLedgerRecorded(event) => event.target == target,
+                _ => false,
+            });
+            (atom.lifecycle_status == AtomLifecycleStatus::Active
+                && current.0.revision_id == revision
+                && self.scenario_core.atom_support_eligible(revision)
+                && self.deletions.current(target).is_none()
+                && !changing)
+                .then_some(atom)
+        };
+        if let Some(draft) = proposal.web_global_creation_draft()
+            && let Some(proof) = &proposal.acceptance
+            && matches!(&proof.authority_basis, ProposalAcceptanceAuthority::WebAcceptance { intent, .. }
+                if intent.is_plain_global_creation(proposal))
+        {
+            let current = self.atoms.values().map(|(atom, _)| atom).filter(|atom| {
+                self.deletions
+                    .current(ObjectDeletionTarget::Atom {
+                        atom_id: atom.atom_id,
+                    })
+                    .is_none()
+            });
+            return draft
+                .web_global_support_ready(current, eligible, proof.accepted_at_us)
+                .then_some(())
+                .ok_or(error);
+        }
         let (validation, refs, exclude) =
             if let Some((validation, draft)) = proposal.atom_support_replacement() {
                 let (base, _) = self
@@ -14083,24 +14118,6 @@ impl JournalAdmissionState {
             } else {
                 return Ok(());
             };
-        let eligible = |revision| {
-            let (atom, _) = self.atom_revisions.get(&revision)?;
-            let current = self.atoms.get(&atom.atom_id)?;
-            let target = ObjectDeletionTarget::Atom {
-                atom_id: atom.atom_id,
-            };
-            let changing = payloads.iter().any(|payload| match payload {
-                JournalPayload::AtomRecorded(other) => other.atom_id == atom.atom_id,
-                JournalPayload::ObjectDeletionLedgerRecorded(event) => event.target == target,
-                _ => false,
-            });
-            (atom.lifecycle_status == AtomLifecycleStatus::Active
-                && current.0.revision_id == revision
-                && self.scenario_core.atom_support_eligible(revision)
-                && self.deletions.current(target).is_none()
-                && !changing)
-                .then_some(atom)
-        };
         if self.scenario_core.validation(validation).is_none()
             || !Atom::support_closure_available(exclude, refs, eligible)
         {

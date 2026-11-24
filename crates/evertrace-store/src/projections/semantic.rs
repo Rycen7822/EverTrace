@@ -2240,6 +2240,26 @@ fn validate_proposal_relations(
                 if atom.parent_revision_id.is_some() || proposal.target_id.is_some() {
                     return Err(StoreError::StoreCorrupt);
                 }
+                if let ProposalAcceptanceAuthority::WebAcceptance { intent, .. } =
+                    &acceptance.authority_basis
+                    && intent.is_plain_global_creation(reviewed)
+                {
+                    let mut expected = reviewed
+                        .web_global_creation_draft()
+                        .ok_or(StoreError::StoreCorrupt)?
+                        .clone();
+                    expected
+                        .source_observation_refs
+                        .push(acceptance_observation_id);
+                    expected.source_observation_refs.sort_unstable();
+                    expected.source_observation_refs.dedup();
+                    if atom.lifecycle_status != AtomLifecycleStatus::Active
+                        || atom.created_at_us != acceptance.accepted_at_us
+                        || AtomDraft::from(atom) != expected
+                    {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                }
             }
             ProposalOperation::Replace | ProposalOperation::Reclassify => {
                 let base = input
