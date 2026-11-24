@@ -45,6 +45,14 @@ pub struct SemanticCurrentView {
 }
 
 impl SemanticCurrentView {
+    pub fn unresolved_conflicts(&self) -> BTreeSet<RevisionId> {
+        super::scenario_core::unresolved_conflicts(
+            self.atom_revisions.values(),
+            |id| self.atom_revisions.contains_key(id),
+            self.proposals.values(),
+        )
+    }
+
     pub fn from_snapshot(snapshot: &ProjectionSnapshot) -> Result<Self, StoreError> {
         Self::from_rows(snapshot.frontier, &snapshot.rows)
     }
@@ -431,6 +439,30 @@ type AuthoringScopes<'a> = (
     &'a BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
 );
 
+pub const WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v1";
+
+pub fn web_conflict_support_seeds(
+    atom: &Atom,
+    base: Option<&Atom>,
+    kept: Option<RevisionId>,
+) -> BTreeSet<RevisionId> {
+    if let Some(kept) = kept {
+        return atom.parent_revision_id.into_iter().chain([kept]).collect();
+    }
+    let mut seeds: BTreeSet<_> = atom
+        .contradicts_revision_refs
+        .iter()
+        .copied()
+        .filter(|id| {
+            base.is_none_or(|base| base.contradicts_revision_refs.binary_search(id).is_err())
+        })
+        .collect();
+    if !seeds.is_empty() {
+        seeds.extend(atom.parent_revision_id);
+    }
+    seeds
+}
+
 pub(crate) fn validate_command_boundary<'a>(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
     current_proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
@@ -439,13 +471,13 @@ pub(crate) fn validate_command_boundary<'a>(
     frontier: u64,
     command_id: CommandId,
     authoring_scopes: AuthoringScopes<'_>,
-    events: impl IntoIterator<Item = (&'a JournalPayload, i64, [u8; 32])>,
+    events: impl IntoIterator<Item = (&'a JournalPayload, i64, [u8; 32], &'a str)>,
     error: StoreError,
 ) -> Result<BTreeSet<RevisionProposalId>, StoreError> {
     let events = events.into_iter().collect::<Vec<_>>();
     let payloads = events
         .iter()
-        .map(|(payload, _, _)| *payload)
+        .map(|(payload, _, _, _)| *payload)
         .collect::<Vec<_>>();
     validate_human_authoring_boundary(
         current_atoms,
@@ -463,23 +495,49 @@ pub(crate) fn validate_command_boundary<'a>(
         error,
     )?;
     if let Some(id) = withdrawal_atom {
-        let (base, at, config) = events
+        let (atom, at, config, revision) = events
             .iter()
-            .find_map(|(payload, at, config)| match payload {
+            .find_map(|(payload, at, config, revision)| match payload {
                 JournalPayload::AtomRecorded(atom) if atom.revision_id == id => {
-                    Some((atom.parent_revision_id, *at, *config))
+                    Some((atom.as_ref(), *at, *config, *revision))
                 }
                 _ => None,
             })
             .ok_or(error)?;
-        current_support.validate_successor_fanout(
-            base.ok_or(error)?,
-            None,
-            at,
-            config,
-            &payloads,
-            error,
-        )?;
+        let kept = payloads.iter().find_map(|payload| match payload {
+            JournalPayload::RevisionProposalRecorded(proposal) => {
+                match &proposal.acceptance.as_ref()?.authority_basis {
+                    ProposalAcceptanceAuthority::WebAcceptance { intent, .. } => {
+                        intent.keep_core_atom
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        if let Some(kept) = kept.filter(|_| {
+            revision == WEB_CONFLICT_SUPPORT_REVISION || error == StoreError::InvalidInput
+        }) {
+            if revision != WEB_CONFLICT_SUPPORT_REVISION {
+                return Err(error);
+            }
+            let impacts = current_support.conflict_support_impacts(&web_conflict_support_seeds(
+                atom,
+                None,
+                Some(kept),
+            ))?;
+            current_support
+                .validate_deletion_support_fanout(&impacts, at, config, &payloads, error)?;
+        } else {
+            current_support.validate_successor_fanout(
+                atom.parent_revision_id.ok_or(error)?,
+                None,
+                at,
+                config,
+                &payloads,
+                error,
+            )?;
+        }
     }
     validate_support_proposal_boundaries(
         current_atoms,
@@ -574,7 +632,7 @@ pub(crate) fn validate_command_boundary<'a>(
             else {
                 return Err(error);
             };
-            let Some((_, occurred_at_us, config_hash)) = events.iter().find(|(payload, _, _)| {
+            let Some((_, occurred_at_us, config_hash, _)) = events.iter().find(|(payload, _, _, _)| {
                 matches!(payload, JournalPayload::ProcedureRevisionRecorded(revision)
                     if revision.revision_id == procedure_revision_id && revision.procedure_id == procedure_id
                         && revision.parent_revision_id == Some(base) && revision.draft == *draft)
@@ -598,7 +656,7 @@ pub(crate) fn validate_command_boundary<'a>(
         }
         let accepted_atoms = events
             .iter()
-            .filter(|(payload, _, _)| {
+            .filter(|(payload, _, _, _)| {
                 matches!(
                     payload,
                     JournalPayload::AtomRecorded(atom)
@@ -610,7 +668,7 @@ pub(crate) fn validate_command_boundary<'a>(
                 )
             })
             .collect::<Vec<_>>();
-        let [(accepted_atom_payload, occurred_at_us, effective_config_hash)] =
+        let [(accepted_atom_payload, occurred_at_us, effective_config_hash, algorithm)] =
             accepted_atoms.as_slice()
         else {
             return Err(error);
@@ -618,6 +676,32 @@ pub(crate) fn validate_command_boundary<'a>(
         let JournalPayload::AtomRecorded(accepted_atom) = accepted_atom_payload else {
             return Err(error);
         };
+        if matches!(
+            acceptance.authority_basis,
+            ProposalAcceptanceAuthority::WebAcceptance { .. }
+        ) && matches!(
+            accepted_atom.scope,
+            AtomScope::Task { .. } | AtomScope::Repository { .. }
+        ) {
+            let base = current_atoms.get(&accepted_atom_id).map(|(value, _)| value);
+            let seeds = web_conflict_support_seeds(accepted_atom, base, None);
+            if !seeds.is_empty()
+                && (*algorithm == WEB_CONFLICT_SUPPORT_REVISION
+                    || error == StoreError::InvalidInput)
+            {
+                if *algorithm != WEB_CONFLICT_SUPPORT_REVISION {
+                    return Err(error);
+                }
+                let impacts = current_support.conflict_support_impacts(&seeds)?;
+                current_support.validate_deletion_support_fanout(
+                    &impacts,
+                    *occurred_at_us,
+                    *effective_config_hash,
+                    &payloads,
+                    error,
+                )?;
+            }
+        }
         if support_validation_ref(accepted, current_support, error)?.is_some() {
             let base_revision_id = accepted.base_revision_id.ok_or(error)?;
             let replacement_successor = match accepted.operation {

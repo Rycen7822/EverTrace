@@ -4269,10 +4269,14 @@ impl BackgroundScheduler {
             snapshot.other_rows(),
         )
         .map_err(|_| BackgroundSchedulerError::Store)?;
+        let conflicts = semantic.unresolved_conflicts();
         let current_atom_revisions = semantic
             .atoms
             .values()
-            .filter(|atom| atom.lifecycle_status == AtomLifecycleStatus::Active)
+            .filter(|atom| {
+                atom.lifecycle_status == AtomLifecycleStatus::Active
+                    && !conflicts.contains(&atom.revision_id)
+            })
             .map(|atom| atom.revision_id)
             .collect::<std::collections::BTreeSet<_>>();
         let mut surviving = Vec::new();

@@ -521,7 +521,7 @@ impl HumanAcceptanceService {
                 .ok_or(HumanGovernanceError::Store)?,
             intent: intent.clone(),
         };
-        let accepted_events = if let Some(edit) = intent.edit() {
+        let mut accepted_events = if let Some(edit) = intent.edit() {
             let payload = edit
                 .payload(reviewed)
                 .ok_or(HumanGovernanceError::InvalidInput)?;
@@ -555,6 +555,53 @@ impl HumanAcceptanceService {
         } else {
             self.web_plain_acceptance(snapshot, view, reviewed, context, authority)?
         };
+        use evertrace_store::projections::{
+            WEB_CONFLICT_SUPPORT_REVISION, web_conflict_support_seeds,
+        };
+        let mut seeds = std::collections::BTreeSet::new();
+        for event in &mut accepted_events {
+            let JournalPayload::AtomRecorded(atom) = &event.payload else {
+                continue;
+            };
+            if intent.keep_core_atom.is_none()
+                && (reviewed.core_withdrawal().is_some()
+                    || !matches!(
+                        atom.scope,
+                        AtomScope::Task { .. } | AtomScope::Repository { .. }
+                    ))
+            {
+                continue;
+            }
+            let changed = web_conflict_support_seeds(
+                atom,
+                view.atoms.get(&atom.atom_id),
+                intent.keep_core_atom,
+            );
+            if !changed.is_empty() {
+                event.algorithm_revision = WEB_CONFLICT_SUPPORT_REVISION.into();
+                seeds.extend(changed);
+            }
+        }
+        if !seeds.is_empty() {
+            let fanout = super::scenario_core::conflict_support_payloads(
+                snapshot,
+                &seeds,
+                self.effective_config_hash,
+                occurred_at_us,
+            )
+            .map_err(|error| match error {
+                crate::semantic::SemanticServiceError::Store(_) => HumanGovernanceError::Store,
+                _ => HumanGovernanceError::InvalidInput,
+            })?;
+            accepted_events.extend(fanout.into_iter().map(|payload| {
+                evertrace_store::JournalEventDraft::runtime(
+                    occurred_at_us,
+                    self.effective_config_hash,
+                    WEB_CONFLICT_SUPPORT_REVISION,
+                    payload,
+                )
+            }));
+        }
         let mut events = capture_event_drafts(
             verified,
             None,
@@ -2106,9 +2153,6 @@ fn resolve_web_core_conflict(
             payloads.push(JournalPayload::CoreMembershipRecorded(Box::new(retired)));
         }
     }
-    payloads.extend(super::scenario_core::withdrawal_support_payloads(
-        snapshot, loser, &context,
-    )?);
     payload_command(context, payloads)
 }
 

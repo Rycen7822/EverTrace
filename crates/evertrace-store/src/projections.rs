@@ -97,6 +97,7 @@ pub use inventory::{
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
+pub use scenario_core::conflict_support_impacts;
 pub use segmentation::{
     EpisodeCurrentView, OperationBurstCurrentView, SegmentationCurrentState,
     SegmentationCurrentView, SegmentationReadContext,
@@ -105,7 +106,9 @@ use segmentation::{
     record_checkpoint, record_correction, record_episode, record_operation_burst,
     validate_episode_relations,
 };
-pub use semantic::SemanticCurrentView;
+pub use semantic::{
+    SemanticCurrentView, WEB_CONFLICT_SUPPORT_REVISION, web_conflict_support_seeds,
+};
 
 pub const RECALL_TRIGGER_INDEX_KIND: &str = recall_projection::RECALL_TRIGGER_INDEX_KIND;
 
@@ -13224,6 +13227,7 @@ impl JournalAdmissionState {
                     &event.payload,
                     event.occurred_at_us,
                     event.effective_config_hash,
+                    event.algorithm_revision.as_str(),
                 )
             }),
             StoreError::InvalidInput,
@@ -13487,7 +13491,12 @@ impl JournalAdmissionState {
             rows.iter()
                 .zip(parsed.iter())
                 .map(|(row, (payload, _, _))| {
-                    (payload, row.occurred_at_us, row.effective_config_hash)
+                    (
+                        payload,
+                        row.occurred_at_us,
+                        row.effective_config_hash,
+                        row.algorithm_revision.as_str(),
+                    )
                 }),
             StoreError::StoreCorrupt,
         )?;

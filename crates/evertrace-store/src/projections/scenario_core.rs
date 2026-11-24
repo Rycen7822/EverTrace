@@ -207,6 +207,17 @@ impl ScenarioCoreState {
             .collect()
     }
 
+    pub(super) fn conflict_support_impacts(
+        &self,
+        seeds: &BTreeSet<RevisionId>,
+    ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
+        conflict_support_impacts(
+            self.contracts.values().map(|(value, _)| value),
+            seeds,
+            |id| self.current_validations.get(id).map(|(value, _)| value),
+        )
+    }
+
     pub(super) fn validate_deletion_support_fanout(
         &self,
         impacts: &[crate::purge::ObjectDeletionSupportImpact],
@@ -1437,9 +1448,24 @@ fn validate_validation_successor(
 }
 
 pub(super) fn conflicted_revisions<'a>(
-    atoms: &BTreeMap<RevisionId, (Atom, u64)>,
+    atoms: &'a BTreeMap<RevisionId, (Atom, u64)>,
     proposals: impl Iterator<Item = &'a RevisionProposal>,
     retained: impl Fn(&Atom) -> bool,
+) -> BTreeSet<RevisionId> {
+    unresolved_conflicts(
+        atoms
+            .values()
+            .map(|(atom, _)| atom)
+            .filter(|atom| retained(atom)),
+        |id| atoms.get(id).is_some_and(|(atom, _)| retained(atom)),
+        proposals,
+    )
+}
+
+pub(super) fn unresolved_conflicts<'a>(
+    atoms: impl Iterator<Item = &'a Atom>,
+    retained: impl Fn(&RevisionId) -> bool,
+    proposals: impl Iterator<Item = &'a RevisionProposal>,
 ) -> BTreeSet<RevisionId> {
     use evertrace_domain::semantic::ProposalAcceptanceAuthority;
     let pair = |a, b| (std::cmp::min(a, b), std::cmp::max(a, b));
@@ -1462,22 +1488,45 @@ pub(super) fn conflicted_revisions<'a>(
         }
     }
     let mut values = BTreeSet::new();
-    for (revision, (atom, _)) in atoms {
-        if atom.contradicts_revision_refs.is_empty() || !retained(atom) {
-            continue;
-        }
+    for atom in atoms {
         for contradicted in &atom.contradicts_revision_refs {
-            if !resolved.contains(&pair(*revision, *contradicted))
-                && atoms
-                    .get(contradicted)
-                    .is_some_and(|(other, _)| retained(other))
+            if !resolved.contains(&pair(atom.revision_id, *contradicted)) && retained(contradicted)
             {
-                values.insert(*revision);
+                values.insert(atom.revision_id);
                 values.insert(*contradicted);
             }
         }
     }
     values
+}
+
+pub fn conflict_support_impacts<'a>(
+    contracts: impl Iterator<Item = &'a GlobalSuccessorSupportContract>,
+    seeds: &BTreeSet<RevisionId>,
+    validation: impl Fn(&RevisionId) -> Option<&'a GlobalSupportValidationEvent>,
+) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
+    if seeds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut impacts = Vec::new();
+    for contract in contracts {
+        let refs = contract
+            .support_revision_refs
+            .iter()
+            .chain(&contract.authorization_revision_refs)
+            .filter(|id| seeds.contains(id))
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>();
+        if !refs.is_empty() {
+            impacts.push(crate::purge::ObjectDeletionSupportImpact {
+                current_validation: validation(&contract.support_contract_revision_id)
+                    .ok_or(StoreError::StoreCorrupt)?
+                    .clone(),
+                trigger_refs: refs.into_iter().collect(),
+            });
+        }
+    }
+    Ok(impacts)
 }
 
 fn support_contract_row(

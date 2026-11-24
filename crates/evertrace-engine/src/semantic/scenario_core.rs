@@ -366,6 +366,30 @@ pub(super) fn withdrawal_support_payloads(
     )
 }
 
+pub(super) fn conflict_support_payloads(
+    snapshot: &ProjectionSnapshot,
+    seeds: &BTreeSet<RevisionId>,
+    config_hash: [u8; 32],
+    occurred_at_us: i64,
+) -> Result<Vec<JournalPayload>, SemanticServiceError> {
+    let support = SupportProjectionView::from_snapshot(snapshot)?;
+    let impacts = evertrace_store::projections::conflict_support_impacts(
+        support.contracts.values(),
+        seeds,
+        |id| support.current_validations.get(id),
+    )?;
+    let mut payloads = Vec::new();
+    for impact in impacts {
+        payloads.extend(mark_support_pending(
+            &impact.current_validation,
+            impact.trigger_refs,
+            config_hash,
+            occurred_at_us,
+        )?);
+    }
+    Ok(payloads)
+}
+
 fn support_revalidation_payloads<'a>(
     base: RevisionId,
     downstream: impl IntoIterator<Item = &'a GlobalSupportValidationEvent>,
