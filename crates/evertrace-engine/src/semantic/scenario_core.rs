@@ -376,6 +376,7 @@ pub(super) fn conflict_support_payloads(
     let impacts = evertrace_store::projections::conflict_support_impacts(
         support.contracts.values(),
         seeds,
+        true,
         |id| support.current_validations.get(id),
     )?;
     let mut payloads = Vec::new();

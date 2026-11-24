@@ -210,10 +210,12 @@ impl ScenarioCoreState {
     pub(super) fn conflict_support_impacts(
         &self,
         seeds: &BTreeSet<RevisionId>,
+        follow_successors: bool,
     ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
         conflict_support_impacts(
             self.contracts.values().map(|(value, _)| value),
             seeds,
+            follow_successors,
             |id| self.current_validations.get(id).map(|(value, _)| value),
         )
     }
@@ -1503,30 +1505,50 @@ pub(super) fn unresolved_conflicts<'a>(
 pub fn conflict_support_impacts<'a>(
     contracts: impl Iterator<Item = &'a GlobalSuccessorSupportContract>,
     seeds: &BTreeSet<RevisionId>,
+    follow_successors: bool,
     validation: impl Fn(&RevisionId) -> Option<&'a GlobalSupportValidationEvent>,
 ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
     if seeds.is_empty() {
         return Ok(Vec::new());
     }
-    let mut impacts = Vec::new();
+    let mut dependents = BTreeMap::<RevisionId, Vec<_>>::new();
     for contract in contracts {
-        let refs = contract
+        for dependency in contract
             .support_revision_refs
             .iter()
             .chain(&contract.authorization_revision_refs)
-            .filter(|id| seeds.contains(id))
-            .map(ToString::to_string)
-            .collect::<BTreeSet<_>>();
-        if !refs.is_empty() {
-            impacts.push(crate::purge::ObjectDeletionSupportImpact {
-                current_validation: validation(&contract.support_contract_revision_id)
-                    .ok_or(StoreError::StoreCorrupt)?
-                    .clone(),
-                trigger_refs: refs.into_iter().collect(),
-            });
+        {
+            if follow_successors || seeds.contains(dependency) {
+                dependents.entry(*dependency).or_default().push(contract);
+            }
         }
     }
-    Ok(impacts)
+    let mut visited = seeds.clone();
+    let mut queue: Vec<_> = seeds.iter().copied().collect();
+    let mut triggers = BTreeMap::<RevisionId, BTreeSet<String>>::new();
+    while let Some(revision) = queue.pop() {
+        for contract in dependents.remove(&revision).into_iter().flatten() {
+            triggers
+                .entry(contract.support_contract_revision_id)
+                .or_default()
+                .insert(revision.to_string());
+            if follow_successors
+                && let Ok(successor) = contract.successor_revision_or_membership_ref.parse()
+                && visited.insert(successor)
+            {
+                queue.push(successor);
+            }
+        }
+    }
+    triggers
+        .into_iter()
+        .map(|(id, triggers)| {
+            Ok(crate::purge::ObjectDeletionSupportImpact {
+                current_validation: validation(&id).ok_or(StoreError::StoreCorrupt)?.clone(),
+                trigger_refs: triggers.into_iter().collect(),
+            })
+        })
+        .collect()
 }
 
 fn support_contract_row(

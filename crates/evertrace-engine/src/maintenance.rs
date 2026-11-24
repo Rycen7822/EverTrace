@@ -82,6 +82,7 @@ use evertrace_codex::HostProbeReport;
 use evertrace_domain::{
     config::DreamingConfig,
     ids::{CommandId, JobId, SourceObservationId},
+    revision::RevisionId,
     semantic::{
         AtomLifecycleStatus, GlobalSuccessorSupportContract, GlobalSupportValidationEvent,
         ProposalStatus,
@@ -1519,9 +1520,10 @@ fn job_target_is_current(
                 false
             }
         }
-        "support_closure" => support_context(snapshot, job).is_ok_and(|(contract, current)| {
-            current.support_contract_ref == contract.support_contract_revision_id
-                && current.dependency_generation == job.target_generation
+        "support_closure" => support_context(snapshot, job).is_ok_and(|context| {
+            context.current.dependency_generation == job.target_generation
+                && context.current.state
+                    == evertrace_domain::semantic::GlobalSupportState::RevalidationPending
         }),
         "session_import_v1" => {
             import_job_is_current(job, config_hash) && import_target_is_current(snapshot, job)?
@@ -4263,44 +4265,43 @@ impl BackgroundScheduler {
         snapshot: &CurrentFacts,
         job: &DurableJob,
     ) -> Result<usize, BackgroundSchedulerError> {
-        let (contract, current) = support_context(snapshot, job)?;
+        let closure = support_context(snapshot, job)?;
         let semantic = evertrace_store::SemanticCurrentView::from_rows(
             snapshot.frontier(),
             snapshot.other_rows(),
         )
         .map_err(|_| BackgroundSchedulerError::Store)?;
-        let conflicts = semantic.unresolved_conflicts();
-        let current_atom_revisions = semantic
-            .atoms
+        let knowledge = semantic
+            .proposals
             .values()
-            .filter(|atom| {
-                atom.lifecycle_status == AtomLifecycleStatus::Active
-                    && !conflicts.contains(&atom.revision_id)
-            })
-            .map(|atom| atom.revision_id)
+            .filter(|proposal| proposal.status == ProposalStatus::Accepted)
+            .map(|proposal| proposal.proposal_revision_id)
             .collect::<std::collections::BTreeSet<_>>();
-        let mut surviving = Vec::new();
-        let mut missing = Vec::new();
-        for revision in &contract.support_revision_refs {
-            if current_atom_revisions.contains(revision) {
-                surviving.push(*revision);
-            } else {
-                missing.push(*revision);
-            }
-        }
-        let authorization_current = contract.authorization_revision_refs.iter().all(|revision| {
-            semantic.proposals.values().any(|proposal| {
-                proposal.proposal_revision_id == *revision
-                    && proposal.status == ProposalStatus::Accepted
-            })
-        });
+        let authorized = |contract: &GlobalSuccessorSupportContract| {
+            contract
+                .authorization_revision_refs
+                .iter()
+                .all(|id| knowledge.contains(id))
+        };
+        let contract = &closure.contract;
+        let proven = proven_support_roots(
+            &semantic,
+            &closure.contracts,
+            &contract.support_revision_refs,
+            authorized,
+        );
+        let (surviving, missing) = contract
+            .support_revision_refs
+            .iter()
+            .copied()
+            .partition(|revision| proven.contains(revision));
         let action = support_closure_result(
             job,
-            &contract,
-            &current,
+            contract,
+            &closure.current,
             surviving,
             missing,
-            authorization_current,
+            authorized(contract),
             now_us()?,
         )
         .map_err(|_| BackgroundSchedulerError::Store)?;
@@ -5906,49 +5907,150 @@ fn job_lane(job: &DurableJob) -> BackgroundLane {
     }
 }
 
+struct SupportContext {
+    contract: GlobalSuccessorSupportContract,
+    current: GlobalSupportValidationEvent,
+    contracts: BTreeMap<RevisionId, GlobalSuccessorSupportContract>,
+}
+
 fn support_context(
     snapshot: &CurrentFacts,
     job: &DurableJob,
-) -> Result<(GlobalSuccessorSupportContract, GlobalSupportValidationEvent), BackgroundSchedulerError>
-{
-    let mut contracts = Vec::new();
-    let mut validations = Vec::new();
+) -> Result<SupportContext, BackgroundSchedulerError> {
+    use BackgroundSchedulerError::Store;
+    let successor = job
+        .target_revision
+        .parse::<RevisionId>()
+        .map_err(|_| Store)?;
+    let mut contracts = BTreeMap::new();
+    let mut current = None;
     for row in snapshot.other_data_rows().filter(|row| {
         matches!(
             row.object_kind.as_deref(),
             Some("global_support_contract" | "global_support_validation")
         )
     }) {
-        let Some(json) = row.payload_json.as_deref() else {
-            return Err(BackgroundSchedulerError::Store);
-        };
         let payload: JournalPayload =
-            serde_json::from_str(json).map_err(|_| BackgroundSchedulerError::Store)?;
+            serde_json::from_str(row.payload_json.as_deref().ok_or(Store)?).map_err(|_| Store)?;
         match payload {
-            JournalPayload::GlobalSupportContractRecorded(value)
-                if value.successor_revision_or_membership_ref == job.target_revision =>
-            {
-                contracts.push(*value);
+            JournalPayload::GlobalSupportContractRecorded(value) => {
+                let id = value
+                    .successor_revision_or_membership_ref
+                    .parse()
+                    .map_err(|_| Store)?;
+                if contracts.insert(id, *value).is_some() {
+                    return Err(Store);
+                }
             }
             JournalPayload::GlobalSupportValidationRecorded(value)
                 if value.successor_ref == job.target_revision =>
             {
-                validations.push(*value);
+                let seq = row.source_event_seq;
+                if current.as_ref().is_none_or(|(seen, _)| seq > *seen) {
+                    current = Some((seq, *value));
+                }
             }
             _ => {}
         }
     }
-    let [contract] = contracts.as_slice() else {
-        return Err(BackgroundSchedulerError::Store);
-    };
-    validations.sort_by_key(|value| value.dependency_generation);
-    let current = validations.last().ok_or(BackgroundSchedulerError::Store)?;
-    if validations.len() > 1
-        && validations[validations.len() - 2].dependency_generation == current.dependency_generation
+    let contract = contracts.get(&successor).ok_or(Store)?.clone();
+    let (_, current) = current.ok_or(Store)?;
+    if current.support_contract_ref != contract.support_contract_revision_id
+        || job.idempotency_key
+            != format!(
+                "support:{}:{}",
+                contract.support_contract_revision_id, job.target_generation
+            )
     {
-        return Err(BackgroundSchedulerError::Store);
+        return Err(Store);
     }
-    Ok((contract.clone(), current.clone()))
+    Ok(SupportContext {
+        contract,
+        current,
+        contracts,
+    })
+}
+
+// Compute the least set justified by current exact Atoms and frozen thresholds.
+// Neither a previous validation nor an ungrounded cycle can grant support.
+fn proven_support_roots(
+    semantic: &evertrace_store::SemanticCurrentView,
+    contracts: &BTreeMap<RevisionId, GlobalSuccessorSupportContract>,
+    roots: &[RevisionId],
+    authorized: impl Fn(&GlobalSuccessorSupportContract) -> bool,
+) -> std::collections::BTreeSet<RevisionId> {
+    use evertrace_domain::semantic::{AtomScope, EpistemicStatus};
+    use std::collections::BTreeSet;
+    let conflicts = semantic.unresolved_conflicts();
+    let mut visited = BTreeSet::new();
+    let mut proven = BTreeSet::new();
+    let mut walk = roots.to_vec();
+    let mut ready = Vec::new();
+    let mut depending = BTreeMap::<RevisionId, Vec<RevisionId>>::new();
+    let mut remaining = BTreeMap::<RevisionId, usize>::new();
+    while let Some(id) = walk.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if visited.len() > evertrace_store::projections::READ_DEPENDENCY_LIMIT {
+            return BTreeSet::new();
+        }
+        let Some(atom) = semantic.atom_revisions.get(&id).filter(|atom| {
+            atom.lifecycle_status == AtomLifecycleStatus::Active
+                && !matches!(
+                    atom.epistemic_status,
+                    EpistemicStatus::Disputed | EpistemicStatus::Refuted
+                )
+                && !conflicts.contains(&id)
+                && semantic
+                    .atoms
+                    .get(&atom.atom_id)
+                    .is_some_and(|head| head.revision_id == id)
+        }) else {
+            continue;
+        };
+        let (required, dependencies) = if let Some(contract) = contracts.get(&id) {
+            let threshold = &contract.support_threshold_snapshot;
+            if threshold.require_authorization && !authorized(contract) {
+                continue;
+            }
+            (
+                usize::from(threshold.minimum_surviving_support),
+                &contract.support_revision_refs,
+            )
+        } else if atom.scope == AtomScope::Global {
+            continue;
+        } else {
+            (
+                atom.supports_revision_refs.len(),
+                &atom.supports_revision_refs,
+            )
+        };
+        if required == 0 {
+            proven.insert(id);
+            ready.push(id);
+        } else {
+            remaining.insert(id, required);
+            for dependency in dependencies {
+                depending.entry(*dependency).or_default().push(id);
+                walk.push(*dependency);
+            }
+        }
+    }
+    while let Some(support) = ready.pop() {
+        for owner in depending.remove(&support).into_iter().flatten() {
+            let Some(needed) = remaining.get_mut(&owner) else {
+                continue;
+            };
+            *needed -= 1;
+            if *needed == 0 {
+                remaining.remove(&owner);
+                proven.insert(owner);
+                ready.push(owner);
+            }
+        }
+    }
+    proven
 }
 
 // One scheduling round only. Fresh claims still scan projection metadata, but

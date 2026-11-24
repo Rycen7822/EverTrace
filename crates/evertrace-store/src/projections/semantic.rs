@@ -439,7 +439,19 @@ type AuthoringScopes<'a> = (
     &'a BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
 );
 
-pub const WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v1";
+pub const WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v2";
+const DIRECT_WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v1";
+
+fn conflict_support_depth(revision: &str, error: StoreError) -> Result<Option<bool>, StoreError> {
+    match revision {
+        WEB_CONFLICT_SUPPORT_REVISION => Ok(Some(true)),
+        DIRECT_WEB_CONFLICT_SUPPORT_REVISION if error == StoreError::StoreCorrupt => {
+            Ok(Some(false))
+        }
+        _ if error == StoreError::StoreCorrupt => Ok(None),
+        _ => Err(error),
+    }
+}
 
 pub fn web_conflict_support_seeds(
     atom: &Atom,
@@ -515,17 +527,13 @@ pub(crate) fn validate_command_boundary<'a>(
             }
             _ => None,
         });
-        if let Some(kept) = kept.filter(|_| {
-            revision == WEB_CONFLICT_SUPPORT_REVISION || error == StoreError::InvalidInput
-        }) {
-            if revision != WEB_CONFLICT_SUPPORT_REVISION {
-                return Err(error);
-            }
-            let impacts = current_support.conflict_support_impacts(&web_conflict_support_seeds(
-                atom,
-                None,
-                Some(kept),
-            ))?;
+        if let Some(kept) = kept
+            && let Some(transitive) = conflict_support_depth(revision, error)?
+        {
+            let impacts = current_support.conflict_support_impacts(
+                &web_conflict_support_seeds(atom, None, Some(kept)),
+                transitive,
+            )?;
             current_support
                 .validate_deletion_support_fanout(&impacts, at, config, &payloads, error)?;
         } else {
@@ -686,13 +694,9 @@ pub(crate) fn validate_command_boundary<'a>(
             let base = current_atoms.get(&accepted_atom_id).map(|(value, _)| value);
             let seeds = web_conflict_support_seeds(accepted_atom, base, None);
             if !seeds.is_empty()
-                && (*algorithm == WEB_CONFLICT_SUPPORT_REVISION
-                    || error == StoreError::InvalidInput)
+                && let Some(transitive) = conflict_support_depth(algorithm, error)?
             {
-                if *algorithm != WEB_CONFLICT_SUPPORT_REVISION {
-                    return Err(error);
-                }
-                let impacts = current_support.conflict_support_impacts(&seeds)?;
+                let impacts = current_support.conflict_support_impacts(&seeds, transitive)?;
                 current_support.validate_deletion_support_fanout(
                     &impacts,
                     *occurred_at_us,
