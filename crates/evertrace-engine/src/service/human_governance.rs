@@ -76,6 +76,9 @@ use crate::{
 
 const MAX_PAGE: u16 = 64;
 const MAX_REF: usize = 512;
+const ATTEMPT_ACTION_UNAVAILABLE: HumanActionOutcome = HumanActionOutcome::Unavailable {
+    reason: "attempt_source_unavailable",
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HumanSurface {
@@ -2437,12 +2440,26 @@ impl HumanGovernanceService {
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let command_id = CommandId::from_uuid(request_id.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
-        if let Some(committed) = self
+        // Read the effect first; the authorization snapshot must not predate a known commit.
+        let committed = self
             .writer
             .committed_command(command_id)
             .await
-            .map_err(|_| HumanGovernanceError::Store)?
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let snapshot = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        let source = expected_attempt_revision_id.to_string();
+        if !self
+            .attempt_action_revision_readable(snapshot.frontier, &source, deadline)
+            .await?
         {
+            return Ok(ATTEMPT_ACTION_UNAVAILABLE);
+        }
+        if let Some(committed) = committed {
             if committed.payloads.len() != 1 {
                 return Err(HumanGovernanceError::Store);
             }
@@ -2456,8 +2473,8 @@ impl HumanGovernanceService {
                             && child.predecessor_revision_id.is_none()
                             && child.resume_state_assessment
                                 == Some(evertrace_domain::work::ResumeStateAssessment::Unknown)
-                            && child.resume_event_refs
-                                == [expected_attempt_revision_id.to_string()] =>
+                            && child.resume_event_refs.as_slice()
+                                == std::slice::from_ref(&source) =>
                     {
                         Some((ordinal, child))
                     }
@@ -2469,24 +2486,23 @@ impl HumanGovernanceService {
                 .get(ordinal)
                 .cloned()
                 .ok_or(HumanGovernanceError::Store)?;
+            let revision = child.revision_id.to_string();
+            if !self
+                .attempt_action_revision_readable(snapshot.frontier, &revision, deadline)
+                .await?
+            {
+                return Ok(ATTEMPT_ACTION_UNAVAILABLE);
+            }
             return Ok(HumanActionOutcome::Applied {
-                current_revision_ref: child.revision_id.to_string(),
+                current_revision_ref: revision,
                 audit_event_ref,
             });
         }
 
-        let snapshot = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
         if snapshot.frontier != expected_frontier {
-            return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref: current_attempt_revision(
-                    &snapshot,
-                    expected_attempt_revision_id,
-                ),
-            });
+            return self
+                .attempt_action_conflict(&snapshot, expected_attempt_revision_id, deadline)
+                .await;
         }
         let resolution = mark_new_attempt(
             work_command_context(request_id, self.effective_config_hash)?,
@@ -2503,17 +2519,28 @@ impl HumanGovernanceService {
             MarkNewAttemptResolution::Revision { child, command } => (child, command),
             MarkNewAttemptResolution::Conflict {
                 current_revision_id,
-            } => {
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: Some(current_revision_id.to_string()),
-                });
             }
-            MarkNewAttemptResolution::NoDelta {
+            | MarkNewAttemptResolution::NoDelta {
                 current_revision_id,
             } => {
-                return Ok(HumanActionOutcome::NoDelta {
-                    current_revision_ref: current_revision_id.to_string(),
-                });
+                let revision = current_revision_id.to_string();
+                if !self
+                    .attempt_action_revision_readable(snapshot.frontier, &revision, deadline)
+                    .await?
+                {
+                    return Ok(ATTEMPT_ACTION_UNAVAILABLE);
+                }
+                return Ok(
+                    if matches!(resolution, MarkNewAttemptResolution::Conflict { .. }) {
+                        HumanActionOutcome::Conflict {
+                            current_revision_ref: Some(revision),
+                        }
+                    } else {
+                        HumanActionOutcome::NoDelta {
+                            current_revision_ref: revision,
+                        }
+                    },
+                );
             }
             MarkNewAttemptResolution::Unavailable { reason } => {
                 return Ok(HumanActionOutcome::Unavailable { reason });
@@ -2549,12 +2576,15 @@ impl HumanGovernanceService {
                     .project()
                     .await
                     .map_err(|_| HumanGovernanceError::Store)?;
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: current_attempt_revision(
-                        &latest,
-                        expected_attempt_revision_id,
-                    ),
-                });
+                if !self
+                    .attempt_action_revision_readable(latest.frontier, &source, deadline)
+                    .await?
+                {
+                    return Ok(ATTEMPT_ACTION_UNAVAILABLE);
+                }
+                return self
+                    .attempt_action_conflict(&latest, expected_attempt_revision_id, deadline)
+                    .await;
             }
             Err(_) => return Err(HumanGovernanceError::Store),
         };
@@ -2565,6 +2595,88 @@ impl HumanGovernanceService {
                 .get(audit_ordinal)
                 .cloned()
                 .ok_or(HumanGovernanceError::Store)?,
+        })
+    }
+
+    async fn attempt_action_revision_readable(
+        &self,
+        frontier: u64,
+        revision: &str,
+        deadline: std::time::Instant,
+    ) -> Result<bool, HumanGovernanceError> {
+        use evertrace_domain::query::{
+            ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome,
+        };
+        let query = ExactReadQuery::Record(ExactRecordQuery {
+            reference: ExactRecordRef {
+                stable_key: revision.to_owned(),
+                revision_ref: Some(revision.to_owned()),
+            },
+            field: None,
+            range: None,
+            expected_data_identity: None,
+            expected_selection: None,
+        });
+        let read = async {
+            let (cancelled, _cancel_on_drop) =
+                evertrace_store::StoreReadHandle::cancellation_scope();
+            let outcome = self
+                .writer
+                .read_stored_fields_context(
+                    Box::new(query),
+                    cancelled,
+                    deadline,
+                    self.effective_config_hash,
+                )
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?;
+            let MetadataReadOutcome::Page(context) = outcome else {
+                return Ok(false);
+            };
+            if context.state.frontier != frontier
+                || context.selected.as_ref().is_none_or(|row| {
+                    row.object_kind.as_deref() != Some("attempt")
+                        || row.current_revision_id.as_deref() != Some(revision)
+                })
+            {
+                return Ok(false);
+            }
+            let report = self.session_report.clone().unwrap_or_default();
+            match super::object_read::fields_access(&self.writer, &context, &report, deadline).await
+            {
+                Ok(()) => (),
+                Err(evertrace_domain::error::ErrorCode::Untrusted) => return Ok(false),
+                Err(_) => return Err(HumanGovernanceError::Store),
+            }
+            let state = self
+                .writer
+                .read_handle()
+                .state()
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?;
+            Ok(state == (frontier, context.state.data_identity))
+        };
+        tokio::time::timeout_at(deadline.into(), read)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+    }
+
+    async fn attempt_action_conflict(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        expected: RevisionId,
+        deadline: std::time::Instant,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        let current_revision_ref = current_attempt_revision(snapshot, expected);
+        if let Some(revision) = &current_revision_ref
+            && !self
+                .attempt_action_revision_readable(snapshot.frontier, revision, deadline)
+                .await?
+        {
+            return Ok(ATTEMPT_ACTION_UNAVAILABLE);
+        }
+        Ok(HumanActionOutcome::Conflict {
+            current_revision_ref,
         })
     }
 

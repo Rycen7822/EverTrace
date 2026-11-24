@@ -195,7 +195,7 @@ fn member_scoped_fields(row: &ObjectRow) -> bool {
             )
 }
 
-async fn fields_access(
+pub(super) async fn fields_access(
     writer: &crate::WriterHandle,
     context: &evertrace_store::projections::StoredFieldsContext,
     report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
