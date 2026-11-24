@@ -294,6 +294,10 @@ pub(crate) enum WorkRelation {
     },
     OperationEffects(evertrace_domain::ids::OperationId, Option<u32>),
     OperationBinding(evertrace_domain::ids::OperationId),
+    AttemptResult(
+        evertrace_domain::ids::AttemptId,
+        evertrace_domain::ids::ExperimentRunId,
+    ),
 }
 
 impl WorkRelation {
@@ -324,6 +328,15 @@ impl WorkRelation {
                 })
                 .map(Some)
                 .ok_or(());
+        }
+        if phrase.eq_ignore_ascii_case("trace attempt result") {
+            let [attempt, run] = targets else {
+                return Err(());
+            };
+            return Ok(Some(Self::AttemptResult(
+                attempt.parse().map_err(|_| ())?,
+                run.parse().map_err(|_| ())?,
+            )));
         }
         let relation = explicit_relation_target(input, targets, "trace task workstreams")
             .map(Self::TaskWorkstream)
@@ -361,6 +374,10 @@ impl WorkRelation {
             Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
             Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
+            Self::AttemptResult(..) => &[
+                read_context::ATTEMPT_RUN_RELATION,
+                read_context::RUN_RESULT_RELATION,
+            ],
         }
     }
 
@@ -368,6 +385,7 @@ impl WorkRelation {
         match self {
             Self::WorkstreamAttempt(_)
             | Self::OperationBinding(_)
+            | Self::AttemptResult(..)
             | Self::Transition {
                 verification: true, ..
             } => 2,

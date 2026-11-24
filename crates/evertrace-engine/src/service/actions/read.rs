@@ -229,6 +229,7 @@ impl McpActionService {
                 WorkRelation::Transition { .. }
                     | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
+                    | WorkRelation::AttemptResult(..)
             )
         );
         let exact_work_relation = matches!(
@@ -395,7 +396,10 @@ impl McpActionService {
                     explicit_relation.then_some(evertrace_domain::query::AnswerShape::SourceSnippet)
                 },
                 lifecycle_boundary: filters.lifecycle.unwrap_or(
-                    if atom_revision_history || exact_work_relation {
+                    if atom_revision_history
+                        || exact_work_relation
+                        || matches!(work_relation, Some(WorkRelation::AttemptResult(..)))
+                    {
                         LifecycleBoundary::Any
                     } else if episode_history {
                         LifecycleBoundary::Terminal
@@ -1382,6 +1386,27 @@ impl McpActionService {
                     );
                 }
                 Some((rows, path))
+            }
+            WorkRelation::AttemptResult(attempt, run) => {
+                let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
+                    scope.binding.workspace
+                else {
+                    return None;
+                };
+                if scope.anchor.repository_id != Some(repository)
+                    || scope.anchor.worktree_id.is_some()
+                    || access.selected_task.is_some()
+                    || slots < 3
+                {
+                    return None;
+                }
+                Box::pin(access.current_attempt_result(
+                    &self.search_index,
+                    (repository, attempt, run),
+                    &self.runtime_snapshot.cas_dir,
+                    archive,
+                ))
+                .await
             }
             WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,

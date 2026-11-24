@@ -715,10 +715,16 @@ impl ProductionSearch {
 
     fn closed_relation_operands(&self, context: &SearchContext) -> bool {
         let facets = &context.query_facets;
-        self.relation_read.is_some()
-            && facets.target_anchors.len() == 1
-            && facets.target_anchors == facets.exact_identifiers
-            && !facets.relation_requirements.is_empty()
+        self.relation_read.as_ref().is_some_and(|read| {
+            facets.target_anchors == facets.exact_identifiers
+                && !facets.target_anchors.is_empty()
+                && !facets.relation_requirements.is_empty()
+                && (facets.target_anchors.len() == 1
+                    || facets
+                        .relation_requirements
+                        .iter()
+                        .all(|kind| read.supplies(kind)))
+        })
     }
 
     fn evidence_filter(
@@ -1878,7 +1884,7 @@ impl ProductionSearch {
         };
         let exact_time_operands = identifier_only_temporal_query(&context);
         let closed_relation = self.closed_relation_operands(&context);
-        // The anchor lookup already pins a closed path's only exact identifier.
+        // The anchor lookup already selects every exact identifier of a closed path.
         let exact_identifiers =
             if self.exact_object_kind.is_some() || exact_time_operands || closed_relation {
                 Vec::new()

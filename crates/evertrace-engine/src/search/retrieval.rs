@@ -827,6 +827,9 @@ impl<'a> NativeRetrieval<'a> {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let closed_proof = self
+            .relation_read
+            .is_some_and(|read| !kinds.is_empty() && kinds.iter().all(|kind| read.supplies(kind)));
         // A historical predecessor request follows declared updates backwards in time,
         // not every revision that happens to point to the same operand.
         let predecessors = self.context.intent == SearchIntent::HistoryLookup
@@ -860,7 +863,11 @@ impl<'a> NativeRetrieval<'a> {
             if kinds.is_empty() || frontier.is_empty() {
                 break;
             }
-            if self.remaining() == 0 && !fixed_revision_operands && !ordinary_dispute {
+            if self.remaining() == 0
+                && !fixed_revision_operands
+                && !ordinary_dispute
+                && !closed_proof
+            {
                 self.degraded("relation_candidate_budget_exhausted");
                 break;
             }
@@ -916,7 +923,7 @@ impl<'a> NativeRetrieval<'a> {
                 self.degraded("relation_fanout_truncated");
             }
             edges.truncate(64);
-            let targets = edges
+            let mut targets = edges
                 .iter()
                 .filter_map(|edge| {
                     if edge
@@ -951,7 +958,11 @@ impl<'a> NativeRetrieval<'a> {
             } else {
                 Vec::new()
             };
-            if !fixed_revision_operands {
+            if closed_proof {
+                let admitted = self.references();
+                targets.retain(|target| !admitted.contains(target));
+            }
+            if !fixed_revision_operands && !targets.is_empty() {
                 if let Some(access) = access.as_mut() {
                     // The scoped index lookup nests the SQL planner under the relation reader.
                     let Some(reopened) =

@@ -274,35 +274,20 @@ fn research_endpoint_matches(
     let Some(AttemptRecorded(attempt)) = decode(root) else {
         return false;
     };
-    use evertrace_domain::{
-        semantic::{EvidenceCompleteness, ResultScope},
-        work::{RunContractValidity, RunExecutionStatus, RunObservability},
-    };
+    use crate::search::read_context::{research_result_binds, research_run_binds};
     let binds = |run: &evertrace_domain::work::ExperimentRun| {
-        run.validate().is_ok()
-            && run.attempt_id == Some(attempt.attempt_id)
-            && run.attempt_binding_status == evertrace_domain::work::AttemptBindingStatus::Resolved
-            && run.workstream_id == attempt.workstream_id
-            && run.strategy_contract_fingerprint == attempt.strategy_contract_fingerprint
-            && matches!(research_head(index, &run.code_snapshot_id.to_string()).and_then(decode),
-                Some(WorktreeSnapshotRecorded(snapshot)) if attempt.worktree_instance_ids.contains(&snapshot.worktree_instance_id)
-                    && snapshot.capture_status == evertrace_domain::repository::SnapshotCaptureStatus::Complete)
+        matches!(research_head(index, &run.code_snapshot_id.to_string()).and_then(decode),
+            Some(WorktreeSnapshotRecorded(snapshot)) if research_run_binds(&attempt, run, &snapshot))
     };
     match decode(row) {
         Some(ExperimentRunRecorded(run)) => binds(&run),
-        Some(ResultEvidenceRecorded(result))
-            if result.validate().is_ok()
-                && result.result_scope == ResultScope::Complete
-                && result.completeness == EvidenceCompleteness::Complete =>
-        {
+        Some(ResultEvidenceRecorded(result)) => {
             let Some(parent) = research_head(index, &result.experiment_run_id.to_string()) else {
                 return false;
             };
             parent.current_revision_id.as_ref().is_some_and(|id| {
                 readable.contains(id) && *id == result.experiment_run_revision_id.to_string()
-            }) && matches!(decode(parent), Some(ExperimentRunRecorded(run)) if binds(&run)
-                && run.observability == RunObservability::Full && run.execution_status == RunExecutionStatus::Completed
-                && run.contract_validity == RunContractValidity::Valid)
+            }) && matches!(decode(parent), Some(ExperimentRunRecorded(run)) if binds(&run) && research_result_binds(&result, &run))
         }
         _ => false,
     }
