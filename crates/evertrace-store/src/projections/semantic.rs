@@ -2755,6 +2755,11 @@ fn validate_proposal_relations(
                         .push(acceptance_observation_id);
                     expected.source_observation_refs.sort_unstable();
                     expected.source_observation_refs.dedup();
+                    expected
+                        .evidence_refs
+                        .extend(reviewed.evidence_refs.iter().cloned());
+                    expected.evidence_refs.sort_unstable();
+                    expected.evidence_refs.dedup();
                     if atom.lifecycle_status != AtomLifecycleStatus::Active
                         || atom.created_at_us != acceptance.accepted_at_us
                         || AtomDraft::from(atom) != expected
