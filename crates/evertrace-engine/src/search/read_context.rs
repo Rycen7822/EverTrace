@@ -1080,27 +1080,66 @@ pub(crate) async fn check_research_archive(
             };
             check_relation_archive(&observations, writer, cas_dir, index, budget, deadline).await
         }
-        JournalPayload::ResultEvidenceRecorded(result)
-            if !result.raw_cas_refs.is_empty() && result.raw_cas_refs.len() <= 64 =>
-        {
-            read_relation_archive(
-                writer,
-                cas_dir,
-                budget,
-                deadline,
-                move |cas, remaining, check| {
-                    for id in &result.raw_cas_refs {
-                        let id = id.to_string();
-                        let digest = id[4..].parse()?;
-                        remaining.verify(cas, &digest, check, &mut |_| Ok(()))?;
-                    }
-                    Ok(())
-                },
-            )
-            .await
+        JournalPayload::ResultEvidenceRecorded(result) => {
+            let revision = result.experiment_run_revision_id.to_string();
+            let Some(rows) = index.get(revision.as_str()) else {
+                return false;
+            };
+            let Some(row) = rows.iter().find(|row| {
+                row.object_kind.as_deref() == Some("experiment_run")
+                    && row.current_revision_id.as_ref() == Some(&revision)
+            }) else {
+                return false;
+            };
+            let Ok(JournalPayload::ExperimentRunRecorded(run)) = decode_search_work(row) else {
+                return false;
+            };
+            reparse_research_result(writer, result, run, cas_dir, budget, deadline).await
         }
         _ => false,
     }
+}
+
+// All relation consumers use the exact same protected parser and reserve it from the same archive budget.
+async fn reparse_research_result(
+    writer: &WriterHandle,
+    result: Box<evertrace_domain::semantic::ResultEvidence>,
+    run: Box<evertrace_domain::work::ExperimentRun>,
+    cas_dir: &std::path::Path,
+    budget: &mut RelationArchiveBudget,
+    deadline: Instant,
+) -> bool {
+    use crate::autoresearch::{
+        RESULT_REPARSE_DECODED_BYTES, RESULT_REPARSE_ENCODED_BYTES, read_result_cohort,
+    };
+    if !research_result_binds(&result, &run) {
+        return false;
+    }
+    let Some(encoded) = budget.encoded.checked_sub(RESULT_REPARSE_ENCODED_BYTES) else {
+        return false;
+    };
+    let Some(decoded) = budget.decoded.checked_sub(RESULT_REPARSE_DECODED_BYTES) else {
+        return false;
+    };
+    *budget = RelationArchiveBudget { encoded, decoded };
+    let cas_dir = cas_dir.to_owned();
+    writer
+        .read_handle()
+        .read_blocking(move |cancel| {
+            let verified = read_result_cohort(&cas_dir, &[(&result, &run)], &mut || {
+                cancel
+                    .check()
+                    .map_err(|_| evertrace_capture::CasError::ReadCancelled)?;
+                if Instant::now() >= deadline {
+                    return Err(evertrace_capture::CasError::ReadCancelled);
+                }
+                Ok(())
+            })
+            .is_ok_and(|assessment| assessment.compatible);
+            Ok(verified)
+        })
+        .await
+        .unwrap_or_default()
 }
 
 pub(crate) const LINEAGE_RELATIONS: [&str; 2] = [
@@ -1811,16 +1850,8 @@ impl SearchReadAccess<'_> {
                 .await
             && let Some(row) = closure.selected.take()
             && let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_work(&row)
-            && research_result_binds(&result, &run)
-            && check_research_archive(
-                &row,
-                self.writer,
-                cas_dir,
-                &physical_read_index(&closure.rows),
-                budget,
-                self.deadline,
-            )
-            .await
+            && reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
+                .await
         {
             path.rows
                 .push(evertrace_store::query::scoped_research_source(&row, &rows[0]).ok()?);
@@ -1978,55 +2009,14 @@ impl SearchReadAccess<'_> {
         };
         let snapshot = run.code_snapshot_id;
         if !snapshots.contains_key(&snapshot)
-            || result.result_scope != evertrace_domain::semantic::ResultScope::Complete
             || !check_research_archive(run_row, self.writer, cas_dir, &index, budget, self.deadline)
                 .await
-            || !self
-                .reparse_snapshot_result(result, run, cas_dir, budget)
+            || !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
                 .await
         {
             return None;
         }
         Some((row, snapshot))
-    }
-
-    async fn reparse_snapshot_result(
-        &self,
-        result: Box<evertrace_domain::semantic::ResultEvidence>,
-        run: Box<evertrace_domain::work::ExperimentRun>,
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> bool {
-        use crate::autoresearch::{
-            RESULT_REPARSE_DECODED_BYTES, RESULT_REPARSE_ENCODED_BYTES, read_result_cohort,
-        };
-        let Some(encoded) = budget.encoded.checked_sub(RESULT_REPARSE_ENCODED_BYTES) else {
-            return false;
-        };
-        let Some(decoded) = budget.decoded.checked_sub(RESULT_REPARSE_DECODED_BYTES) else {
-            return false;
-        };
-        *budget = RelationArchiveBudget { encoded, decoded };
-        let cas_dir = cas_dir.to_owned();
-        let deadline = self.deadline;
-        self.writer
-            .read_handle()
-            .read_blocking(move |cancel| {
-                let verified = read_result_cohort(&cas_dir, &[(&result, &run)], &mut || {
-                    cancel
-                        .check()
-                        .map_err(|_| evertrace_capture::CasError::ReadCancelled)?;
-                    if Instant::now() < deadline {
-                        Ok(())
-                    } else {
-                        Err(evertrace_capture::CasError::ReadCancelled)
-                    }
-                })
-                .is_ok_and(|assessment| assessment.compatible);
-                Ok(verified)
-            })
-            .await
-            .unwrap_or_default()
     }
 }
 
