@@ -1155,6 +1155,13 @@ impl ScenarioCoreState {
             .into_iter()
             .map(|(scope, mut members)| {
                 members.sort_by_key(|(value, _)| value.membership_revision_id);
+                // The projection stores two independent sorted revision sets. Acceptance order
+                // does not determine the order of the original Atom revisions.
+                let mut atom_revision_ids = members
+                    .iter()
+                    .map(|(value, _)| value.atom_revision_id)
+                    .collect::<Vec<_>>();
+                atom_revision_ids.sort_unstable();
                 let projection = L3CoreProjection {
                     core_projection_id: scope
                         .projection_id()
@@ -1164,7 +1171,7 @@ impl ScenarioCoreState {
                         .iter()
                         .map(|(v, _)| v.membership_revision_id)
                         .collect(),
-                    atom_revision_ids: members.iter().map(|(v, _)| v.atom_revision_id).collect(),
+                    atom_revision_ids,
                     source_watermark: members.iter().map(|(_, seq)| *seq).max().unwrap_or(0),
                 };
                 projection
