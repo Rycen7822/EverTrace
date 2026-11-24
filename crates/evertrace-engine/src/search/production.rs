@@ -31,9 +31,8 @@ use super::{
 /// One canonical source revision, resolved after the native read gate.
 pub(crate) struct SourceSequenceScope {
     pub source_anchor: evertrace_domain::ids::SourceObservationId,
+    /// Authorized coordinates in the selected domain. Native exact reads also check the out-of-bound operands.
     pub positions: BTreeMap<String, u64>,
-    /// Exact authorized operands outside the selected domain or bound, not missing citations.
-    pub confirmed_nonmatches: BTreeSet<String>,
     pub coverage_complete: bool,
     pub source_prefix_ranges: Option<Vec<[u64; 2]>>,
 }
@@ -827,6 +826,7 @@ impl ProductionSearch {
             deadline: &deadline,
             semantics: self.semantics.as_deref(),
             sequence_scope: self.sequence_scope.as_ref(),
+            sequence_nonmatches: &mut BTreeSet::new(),
             time_scope,
             relation_sources: Some(relation_sources),
             relation_read: self.relation_read.as_deref(),
@@ -1147,6 +1147,7 @@ impl ProductionSearch {
             }
         }
         let mut sequence_domain_mismatch = false;
+        let mut sequence_nonmatches = BTreeSet::new();
         if let Some(qualifier) = sequence_qualifier
             && let Some(source_anchor) = qualifier.source_sequence_ref()
         {
@@ -1164,7 +1165,6 @@ impl ProductionSearch {
             let through = super::source_sequence_coverage_bound(&qualifier);
             let coverage_complete = access.checked_source_coverage(anchor, through).await;
             let mut positions = BTreeMap::new();
-            let mut confirmed_nonmatches = BTreeSet::new();
             for (reference, position) in &temporal_positions {
                 let TemporalPosition::Source { receipt, .. } = position else {
                     continue;
@@ -1176,13 +1176,12 @@ impl ProductionSearch {
                 {
                     positions.insert(reference.clone(), receipt.source_sequence);
                 } else {
-                    confirmed_nonmatches.insert(reference.clone());
+                    sequence_nonmatches.insert(reference.clone());
                 }
             }
             self.sequence_scope = Some(SourceSequenceScope {
                 source_anchor,
                 positions,
-                confirmed_nonmatches,
                 coverage_complete,
                 source_prefix_ranges: None,
             });
@@ -1290,15 +1289,20 @@ impl ProductionSearch {
             let time = (atom_time || (source_time && sequence_qualifier.is_none()))
                 .then_some((temporal_positions, source_time));
             if let Some(page) = self
-                .finish_mcp_view(&context, result.clone(), access.deadline, read, time)
+                .finish_mcp_view(
+                    &context,
+                    result.clone(),
+                    access.deadline,
+                    read,
+                    time,
+                    &mut sequence_nonmatches,
+                )
                 .await
             {
-                let nonmatches = self
-                    .sequence_scope
-                    .take()
-                    .filter(|_| page.grounded_view.is_some())
-                    .map_or_else(BTreeSet::new, |scope| scope.confirmed_nonmatches);
-                return Ok((page, nonmatches));
+                if page.grounded_view.is_none() {
+                    sequence_nonmatches.clear();
+                }
+                return Ok((page, sequence_nonmatches));
             }
             if dispute {
                 result
@@ -1346,7 +1350,7 @@ impl ProductionSearch {
         result.omitted_refs.clear();
         result.budget.hops_remaining = 0;
         result.budget.follow_ups_remaining = 0;
-        self.finish_mcp_view(context, result, expires, None, None)
+        self.finish_mcp_view(context, result, expires, None, None, &mut BTreeSet::new())
             .await?
             .grounded_view
     }
@@ -1412,6 +1416,7 @@ impl ProductionSearch {
         expires: Instant,
         mut access: Option<ScopedCandidateRead<'_>>,
         mut time: Option<(BTreeMap<String, TemporalPosition>, bool)>,
+        sequence_nonmatches: &mut BTreeSet<String>,
     ) -> Option<HumanSearchPage> {
         if result.projection_frontier != result.authoritative_frontier
             || result.completeness == RetrievalCompleteness::Unknown
@@ -1588,6 +1593,7 @@ impl ProductionSearch {
             deadline: &deadline,
             semantics: None,
             sequence_scope: self.sequence_scope.as_ref(),
+            sequence_nonmatches,
             time_scope,
             relation_sources: None,
             relation_read: None,
@@ -1713,6 +1719,7 @@ impl ProductionSearch {
             deadline: &deadline,
             semantics: self.semantics.as_deref(),
             sequence_scope: self.sequence_scope.as_ref(),
+            sequence_nonmatches: &mut BTreeSet::new(),
             time_scope: None,
             relation_sources: None,
             relation_read: None,
@@ -1820,22 +1827,23 @@ impl ProductionSearch {
                 budget: context.budget,
             });
         }
-        let closed_source_count = self.readable_refs.is_some()
-            && super::exact_source_count_refs(
-                &context.raw_query,
-                &context.protected_query,
-                &context.query_facets,
-                &context.protected_facets,
-            )
-            .is_some();
-        if closed_source_count
+        let closed_source_operands = self.readable_refs.is_some()
+            && (exact_sequence_refs(&context).is_some()
+                || super::exact_source_count_refs(
+                    &context.raw_query,
+                    &context.protected_query,
+                    &context.query_facets,
+                    &context.protected_facets,
+                )
+                .is_some());
+        if closed_source_operands
             || self
                 .sequence_scope
                 .as_ref()
                 .is_some_and(|scope| scope.source_prefix_ranges.is_some())
         {
             // The canonical prefix or exact evidence channel owns the operands.
-            // Unrelated lexical or object candidates cannot answer these counts.
+            // Unrelated lexical or object candidates cannot answer these requests.
             return Ok(SearchResult {
                 layer: RetrievalLayer::A,
                 projection_frontier: frontiers.0,
@@ -2437,6 +2445,15 @@ pub(super) fn exact_query_reference(context: &SearchContext) -> Option<&str> {
             .filter_map(TemporalQualifier::source_sequence_ref)
             .any(|anchor| anchor.to_string() == reference))
     .then_some(reference)
+}
+
+pub(super) fn exact_sequence_refs(context: &SearchContext) -> Option<&[String]> {
+    super::exact_source_sequence_refs(
+        &context.raw_query,
+        &context.protected_query,
+        &context.query_facets,
+        &context.protected_facets,
+    )
 }
 
 pub(super) fn identifier_only_temporal_query(context: &SearchContext) -> bool {

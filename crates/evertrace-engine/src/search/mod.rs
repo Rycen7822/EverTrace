@@ -35,14 +35,48 @@ pub(crate) fn exact_source_count_refs<'a>(
     facets: &'a QueryFacetSet,
     protected: &std::collections::BTreeSet<ProtectedFacet>,
 ) -> Option<&'a [String]> {
+    if facets.answer_shape != Some(AnswerShape::Count)
+        || facets.count_unit() != Some(CountUnit::SourceObservation)
+        || !facets.temporal_qualifiers.is_empty()
+        || facets.temporal_mode.has_temporal_predicate()
+    {
+        return None;
+    }
+    exact_source_refs(raw, text, facets, protected)
+}
+
+/// An exact source predicate filters named operands, not the rest of the source's history.
+pub(crate) fn exact_source_sequence_refs<'a>(
+    raw: &str,
+    text: &str,
+    facets: &'a QueryFacetSet,
+    protected: &std::collections::BTreeSet<ProtectedFacet>,
+) -> Option<&'a [String]> {
+    let [qualifier] = facets.temporal_qualifiers.as_slice() else {
+        return None;
+    };
+    qualifier.source_sequence_ref()?;
+    if !matches!(
+        facets.answer_shape,
+        Some(AnswerShape::SourceSnippet | AnswerShape::Timeline | AnswerShape::Latest)
+    ) || facets.source_boundary.is_some()
+        || facets.lifecycle_boundary == LifecycleBoundary::Terminal
+    {
+        return None;
+    }
+    exact_source_refs(raw, text, facets, protected)
+}
+
+fn exact_source_refs<'a>(
+    raw: &str,
+    text: &str,
+    facets: &'a QueryFacetSet,
+    protected: &std::collections::BTreeSet<ProtectedFacet>,
+) -> Option<&'a [String]> {
     let targets = &facets.target_anchors;
-    (facets.answer_shape == Some(AnswerShape::Count)
-        && facets.count_unit() == Some(CountUnit::SourceObservation)
-        && facets.parse_status == FacetParseStatus::Complete
+    (facets.parse_status == FacetParseStatus::Complete
         && facets.statement_role == StatementRole::Unknown
         && facets.polarity == Polarity::Positive
-        && facets.temporal_qualifiers.is_empty()
-        && !facets.temporal_mode.has_temporal_predicate()
         && facets.condition_literals.is_empty()
         && facets.relation_requirements.is_empty()
         && facets.explicit_exclusions.is_empty()

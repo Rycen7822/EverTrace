@@ -64,6 +64,7 @@ pub(super) enum ExactEvidence {
     Lexical,
     Counted,
     Ordered,
+    Sequence,
 }
 
 pub(super) struct NativeRetrieval<'a> {
@@ -74,6 +75,8 @@ pub(super) struct NativeRetrieval<'a> {
     pub deadline: &'a RequestDeadline,
     pub semantics: Option<&'a super::resolution::SemanticSearchResolution>,
     pub sequence_scope: Option<&'a super::SourceSequenceScope>,
+    /// Exact authorized references proved outside the predicate, not missing evidence.
+    pub sequence_nonmatches: &'a mut BTreeSet<String>,
     pub time_scope: Option<&'a super::TemporalReadScope<'a>>,
     pub relation_sources: Option<RelationSources<'a>>,
     pub relation_read: Option<&'a super::read_context::RelationRead>,
@@ -496,10 +499,7 @@ impl<'a> NativeRetrieval<'a> {
             )
             .collect::<BTreeSet<_>>();
         for reference in references {
-            if self
-                .sequence_scope
-                .is_some_and(|scope| scope.confirmed_nonmatches.contains(reference))
-            {
+            if self.sequence_nonmatches.contains(reference) {
                 continue;
             }
             if !self
@@ -610,28 +610,47 @@ impl<'a> NativeRetrieval<'a> {
                             self.degraded("evidence_channel_budget_exhausted");
                             return Ok(()); // A prefix cannot prove that a requested source resolves uniquely.
                         }
-                        if matches!(selection, ExactEvidence::Ordered) {
+                        let matches_ref = |row: &SearchProjectionRow, id: &String| {
+                            row.candidate_id.as_ref() == Some(id)
+                                || row.source_ref.as_ref() == Some(id)
+                        };
+                        if matches!(selection, ExactEvidence::Ordered | ExactEvidence::Sequence) {
                             let ambiguous: Vec<_> = identifiers
                                 .iter()
                                 .filter(|id| {
                                     rows.iter()
-                                        .filter(|row| {
-                                            row.candidate_id.as_ref() == Some(*id)
-                                                || row.source_ref.as_ref() == Some(*id)
-                                        })
+                                        .filter(|row| matches_ref(row, id))
                                         .nth(1)
                                         .is_some()
                                 })
                                 .collect();
                             if !ambiguous.is_empty() {
                                 self.degraded("temporal_operand_ambiguous");
-                                rows.retain(|row| {
-                                    !ambiguous.iter().any(|id| {
-                                        row.candidate_id.as_ref() == Some(*id)
-                                            || row.source_ref.as_ref() == Some(*id)
-                                    })
-                                });
+                                rows.retain(|row| !ambiguous.iter().any(|id| matches_ref(row, id)));
                             }
+                        }
+                        if matches!(selection, ExactEvidence::Sequence) {
+                            let [qualifier] =
+                                self.context.query_facets.temporal_qualifiers.as_slice()
+                            else {
+                                return Err(SearchError::Corrupt);
+                            };
+                            let scope = self.sequence_scope.ok_or(SearchError::Corrupt)?;
+                            for row in &rows {
+                                let position = scope.position(row)?.ok_or(SearchError::Corrupt)?;
+                                if qualifier.matches_sequence(position.sequence) == Some(false) {
+                                    // A failed bound proves only the exact authorized references that resolved.
+                                    self.sequence_nonmatches.extend(
+                                        identifiers
+                                            .iter()
+                                            .filter(|id| matches_ref(row, id))
+                                            .cloned(),
+                                    );
+                                }
+                            }
+                            rows.retain(|row| {
+                                qualifier.matches_sequence(row.source_sequence) == Some(true)
+                            });
                         }
                         self.admit(rows, "evidence_exact")?;
                     }
@@ -704,7 +723,11 @@ impl<'a> NativeRetrieval<'a> {
                 hit_page: None,
             });
         }
-        if self
+        if let Some(refs) = super::production::exact_sequence_refs(self.context) {
+            self.read_exact_evidence(&snapshot, refs, ExactEvidence::Sequence)
+                .await?;
+            self.evidence = None; // Only the proved operands participate, not lexical follow-ups.
+        } else if self
             .sequence_scope
             .is_none_or(|scope| scope.source_prefix_ranges.is_none())
         {

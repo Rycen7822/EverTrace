@@ -18,7 +18,7 @@ use crate::search::{
     EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 31;
+const SEARCH_HIT_ORDER_REVISION: u32 = 32;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lineage_anchor(
@@ -441,6 +441,7 @@ fn source_sequence_scope(
     readable: &BTreeSet<String>,
     facets: &QueryFacetSet,
     prefix_count_limit: Option<u32>,
+    exact_operands: bool,
     deadline: std::time::Instant,
 ) -> Option<crate::search::SourceSequenceScope> {
     let [qualifier] = facets.temporal_qualifiers.as_slice() else {
@@ -461,23 +462,26 @@ fn source_sequence_scope(
         let Some(receipt) = source_receipt(index, reference) else {
             continue;
         };
-        if receipt.source_instance_id == anchor.source_instance_id
-            && receipt.source_revision == anchor.source_revision
-            && qualifier.matches_sequence(receipt.source_sequence) == Some(true)
+        if receipt.source_instance_id != anchor.source_instance_id
+            || receipt.source_revision != anchor.source_revision
         {
+            continue;
+        }
+        let matches = qualifier.matches_sequence(receipt.source_sequence) == Some(true);
+        if exact_operands || matches {
             positions.insert(reference.clone(), receipt.source_sequence);
-            if let Some(ranges) = &mut count_ranges {
-                if receipt.source_kind == anchor.source_kind
-                    && receipt.source_sequence_origin == Some(0)
-                    && let Some(range) = receipt.source_byte_range
-                    && range.start < range.end
-                    && range.end == receipt.source_sequence
-                    && ranges.len() < prefix_count_limit.unwrap_or(0) as usize
-                {
-                    ranges.push([range.start, range.end]);
-                } else {
-                    count_ranges = None;
-                }
+        }
+        if matches && let Some(ranges) = &mut count_ranges {
+            if receipt.source_kind == anchor.source_kind
+                && receipt.source_sequence_origin == Some(0)
+                && let Some(range) = receipt.source_byte_range
+                && range.start < range.end
+                && range.end == receipt.source_sequence
+                && ranges.len() < prefix_count_limit.unwrap_or(0) as usize
+            {
+                ranges.push([range.start, range.end]);
+            } else {
+                count_ranges = None;
             }
         }
     }
@@ -496,7 +500,6 @@ fn source_sequence_scope(
     Some(crate::search::SourceSequenceScope {
         source_anchor: source_ref,
         positions,
-        confirmed_nonmatches: BTreeSet::new(),
         coverage_complete,
         source_prefix_ranges,
     })
@@ -1664,6 +1667,12 @@ impl HumanGovernanceService {
                 export::SearchReadIndex::new(&snapshot, &query.facets, query.selection, deadline)
                     .map_err(|_| HumanGovernanceError::Store)?;
             let mut checks = BTreeSet::new();
+            // A named sequence anchor may never be a hit, but still authorizes the page's basis.
+            if let [qualifier] = query.facets.temporal_qualifiers.as_slice()
+                && let Some(anchor) = qualifier.source_sequence_ref()
+            {
+                checks.insert(anchor.to_string());
+            }
             let lineage_query = lineage_anchor(query.selection, &query.facets, &index);
             let mut lineage_checks = BTreeSet::new();
             for hit in cursor.after.iter().chain(&cursor.remaining) {
@@ -2098,12 +2107,21 @@ impl HumanGovernanceService {
             } else {
                 None
             };
-            let exact_sources = crate::search::exact_source_count_refs(
+            let exact_sequence = crate::search::exact_source_sequence_refs(
                 &query.text,
                 &protected.text,
                 &protected.facets,
                 &protected.protected_facets,
             );
+            let closed_sequence = exact_sequence.is_some();
+            let exact_sources = exact_sequence.or_else(|| {
+                crate::search::exact_source_count_refs(
+                    &query.text,
+                    &protected.text,
+                    &protected.facets,
+                    &protected.protected_facets,
+                )
+            });
             // Event time and sequence use only the named operands. Supersession
             // can still need a third source as a canonical bridge.
             let exact_sources = exact_sources
@@ -2128,13 +2146,20 @@ impl HumanGovernanceService {
                 })
                 .and_then(|references| {
                     // Resolve the root for access only. Retrieval must match the original exact span.
-                    references
+                    let mut roots = references
                         .iter()
                         .map(|reference| {
                             crate::search::source_target_observation(reference)
                                 .map(|id| id.to_string())
                         })
-                        .collect::<Option<BTreeSet<_>>>()
+                        .collect::<Option<BTreeSet<_>>>()?;
+                    if closed_sequence
+                        && let [qualifier] = protected.facets.temporal_qualifiers.as_slice()
+                        && let Some(anchor) = qualifier.source_sequence_ref()
+                    {
+                        roots.insert(anchor.to_string());
+                    }
+                    Some(roots)
                 });
             let closed_sources = exact_sources.is_some();
             let (task_id, repository_id, worktree_id) = match query.selection.boundary() {
@@ -2638,11 +2663,12 @@ impl HumanGovernanceService {
                 &refs,
                 &context.query_facets,
                 prefix_count_limit(query.selection, &context),
+                closed_sequence,
                 deadline,
             );
             if let Some(scope) = &sequence_scope {
                 checks.insert(scope.source_anchor.to_string());
-                if scope.source_prefix_ranges.is_some() {
+                if closed_sequence || scope.source_prefix_ranges.is_some() {
                     checks.extend(scope.positions.keys().cloned());
                 }
             }
