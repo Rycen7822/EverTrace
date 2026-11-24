@@ -821,6 +821,7 @@ impl<'a> NativeRetrieval<'a> {
                         kind.as_str(),
                         SNAPSHOT_VERIFICATION_RESULT
                             | super::TASK_WORKSTREAM_RELATION
+                            | PROCEDURE_USAGE_RELATION
                             | evertrace_domain::query::SUCCESSOR_SUPPORT_CONTRACT
                             | evertrace_domain::query::SUPPORT_CONTRACT_EVIDENCE
                     )

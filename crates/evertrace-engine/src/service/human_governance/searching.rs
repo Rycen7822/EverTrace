@@ -139,6 +139,23 @@ fn scoped_work_anchor(
     if let Some(task) = task_membership_anchor(selection, text, facets) {
         return Some(WorkRelation::TaskWorkstream(task));
     }
+    if facets.relation_requirements == [PROCEDURE_USAGE_RELATION] {
+        return (matches!(selection, MemoryScopeSelection::Repository { .. })
+            && facets.temporal_mode == TemporalMode::Any
+            && facets.parse_status == FacetParseStatus::Complete
+            && facets.target_anchors == facets.exact_identifiers
+            && text == facets.target_anchors.join(" ")
+            && facets.temporal_qualifiers.is_empty()
+            && facets.statement_role == StatementRole::Unknown
+            && facets.answer_shape == Some(AnswerShape::SourceSnippet)
+            && facets.lifecycle_boundary == LifecycleBoundary::Any
+            && facets.polarity == Polarity::Positive
+            && facets.source_boundary.is_none()
+            && facets.condition_literals.is_empty()
+            && facets.explicit_exclusions.is_empty())
+        .then(|| WorkRelation::procedure_usage(&facets.target_anchors).ok())
+        .flatten();
+    }
     let anchor = closed_exact_anchor(text, facets)?;
     if facets.temporal_mode != TemporalMode::Current {
         return None;
@@ -1471,6 +1488,18 @@ impl HumanGovernanceService {
             config_hash: self.effective_config_hash,
             deadline,
         };
+        if let WorkRelation::ProcedureUsage(procedure, usage) = relation {
+            let MemoryScopeSelection::Repository { repository_id } = selection else {
+                return None;
+            };
+            let (rows, path) =
+                Box::pin(access.selected_procedure_usage(repository_id, procedure, usage)).await?;
+            return Some(ScopedWorkRead {
+                rows,
+                path,
+                ..Default::default()
+            });
+        }
         let mut proof = ScopedWorkRead::default();
         proof.path.missing.extend(relation.kinds());
         let (episode_id, workstream) =

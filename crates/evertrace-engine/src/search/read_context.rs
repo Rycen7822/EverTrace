@@ -1621,6 +1621,68 @@ impl SearchReadAccess<'_> {
         Some((operands, result))
     }
 
+    /// A recorded association, not a fresh claim that an action, outcome, or harm was established.
+    pub(crate) async fn selected_procedure_usage(
+        &self,
+        repository: evertrace_domain::ids::RepositoryId,
+        procedure: evertrace_domain::revision::RevisionId,
+        usage: evertrace_domain::ids::ProcedureUsageId,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        use evertrace_domain::{
+            procedure::ProcedureScope, query::PROCEDURE_USAGE_RELATION as KIND,
+        };
+        let reference = procedure.to_string();
+        let root = self
+            .check_exact_record(&reference, &reference, "procedure_revision")
+            .await
+            .ok()?
+            .selected?;
+        let JournalPayload::ProcedureRevisionRecorded(method) = decode_search_work(&root).ok()?
+        else {
+            return None;
+        };
+        let tree = match method.draft.scope {
+            ProcedureScope::Repository { repository_id } if repository_id == repository => None,
+            ProcedureScope::Worktree {
+                repository_id,
+                worktree_id,
+            } if repository_id == repository => Some(worktree_id),
+            _ => return None,
+        };
+        if method.revision_id != procedure || method.validate().is_err() {
+            return None;
+        }
+        let mut path = RelationRead {
+            missing: BTreeSet::from([KIND]),
+            ..Default::default()
+        };
+        let selected = self
+            .checked_current_reference(&usage.to_string(), None, "procedure_usage_revision")
+            .await
+            .ok();
+        if let Some(row) = selected.and_then(|record| record.selected)
+            && let Ok(payload @ JournalPayload::ProcedureUsageRecorded(_)) =
+                decode_search_work(&row)
+            && let JournalPayload::ProcedureUsageRecorded(recorded) = &payload
+            && recorded.procedure_usage_id == usage
+            && recorded.procedure_revision_id == procedure
+            && recorded.local_context.repository_id == Some(repository)
+            && tree.is_none_or(|tree| recorded.local_context.worktree_id == Some(tree))
+        {
+            path.rows.push(
+                evertrace_store::query::canonical_procedure_usage_source(&row, &payload).ok()?,
+            );
+            path.edges.push((
+                reference,
+                recorded.usage_revision_id.to_string(),
+                KIND.into(),
+            ));
+            path.missing.remove(KIND);
+            return Some((vec![root, row], path));
+        }
+        Some((vec![root], path))
+    }
+
     /// Follow a named Run under a named current Attempt without opening its other Runs.
     pub(crate) async fn current_attempt_result(
         &self,

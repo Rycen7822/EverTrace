@@ -202,6 +202,27 @@ pub fn scoped_research_source(
     Ok(source)
 }
 
+/// An exact recorded Usage, never an open procedure recommendation or a result claim.
+pub fn canonical_procedure_usage_source(
+    row: &crate::ObjectRow,
+    payload: &JournalPayload,
+) -> Result<SearchProjectionRow, StoreError> {
+    let JournalPayload::ProcedureUsageRecorded(usage) = payload else {
+        return Err(StoreError::InvalidInput);
+    };
+    if !usage.validate()
+        || row.object_kind.as_deref() != Some("procedure_usage_revision")
+        || row.object_id.as_deref() != Some(usage.procedure_usage_id.to_string().as_str())
+        || row.current_revision_id.as_deref() != Some(usage.usage_revision_id.to_string().as_str())
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let text =
+        serde_json::json!({"recorded_stage": usage.stage, "route_decision": usage.route_decision})
+            .to_string();
+    object_identifier_row(row, payload, true, vec![text], 0, row.source_event_seq)
+}
+
 /// A contract named by an exact successor is a request-local bridge, not a current alias.
 pub fn canonical_support_contract_source(
     row: &crate::ObjectRow,

@@ -230,6 +230,7 @@ impl McpActionService {
                     | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
                     | WorkRelation::AttemptResult(..)
+                    | WorkRelation::ProcedureUsage(..)
             )
         );
         let exact_work_relation = matches!(
@@ -239,6 +240,7 @@ impl McpActionService {
                     version: Some(_),
                     ..
                 } | WorkRelation::OperationEffects(_, Some(_))
+                    | WorkRelation::ProcedureUsage(..)
             )
         );
         let scope_boundary = if let Some(WorkRelation::TaskWorkstream(task_id)) = work_relation {
@@ -1387,7 +1389,7 @@ impl McpActionService {
                 }
                 Some((rows, path))
             }
-            WorkRelation::AttemptResult(attempt, run) => {
+            WorkRelation::AttemptResult(..) | WorkRelation::ProcedureUsage(..) => {
                 let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
                     scope.binding.workspace
                 else {
@@ -1396,17 +1398,25 @@ impl McpActionService {
                 if scope.anchor.repository_id != Some(repository)
                     || scope.anchor.worktree_id.is_some()
                     || access.selected_task.is_some()
-                    || slots < 3
                 {
                     return None;
                 }
-                Box::pin(access.current_attempt_result(
-                    &self.search_index,
-                    (repository, attempt, run),
-                    &self.runtime_snapshot.cas_dir,
-                    archive,
-                ))
-                .await
+                match relation {
+                    WorkRelation::ProcedureUsage(procedure, usage) if slots >= 2 => {
+                        Box::pin(access.selected_procedure_usage(repository, procedure, usage))
+                            .await
+                    }
+                    WorkRelation::AttemptResult(attempt, run) if slots >= 3 => {
+                        Box::pin(access.current_attempt_result(
+                            &self.search_index,
+                            (repository, attempt, run),
+                            &self.runtime_snapshot.cas_dir,
+                            archive,
+                        ))
+                        .await
+                    }
+                    _ => None,
+                }
             }
             WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,

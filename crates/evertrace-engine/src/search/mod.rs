@@ -294,6 +294,10 @@ pub(crate) enum WorkRelation {
     },
     OperationEffects(evertrace_domain::ids::OperationId, Option<u32>),
     OperationBinding(evertrace_domain::ids::OperationId),
+    ProcedureUsage(
+        evertrace_domain::revision::RevisionId,
+        evertrace_domain::ids::ProcedureUsageId,
+    ),
     AttemptResult(
         evertrace_domain::ids::AttemptId,
         evertrace_domain::ids::ExperimentRunId,
@@ -301,6 +305,16 @@ pub(crate) enum WorkRelation {
 }
 
 impl WorkRelation {
+    pub(crate) fn procedure_usage(targets: &[String]) -> Result<Self, ()> {
+        let [procedure, usage] = targets else {
+            return Err(());
+        };
+        Ok(Self::ProcedureUsage(
+            procedure.parse().map_err(|_| ())?,
+            usage.parse().map_err(|_| ())?,
+        ))
+    }
+
     pub(crate) fn parse(input: &str, targets: &[String]) -> Result<Option<Self>, ()> {
         let phrase = input.trim().trim_end_matches('?').trim_end();
         let verification = phrase.eq_ignore_ascii_case("trace worktree transition verification");
@@ -328,6 +342,9 @@ impl WorkRelation {
                 })
                 .map(Some)
                 .ok_or(());
+        }
+        if phrase.eq_ignore_ascii_case("trace procedure usage") {
+            return Self::procedure_usage(targets).map(Some);
         }
         if phrase.eq_ignore_ascii_case("trace attempt result") {
             let [attempt, run] = targets else {
@@ -374,6 +391,7 @@ impl WorkRelation {
             Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
             Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
+            Self::ProcedureUsage(..) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
             Self::AttemptResult(..) => &[
                 read_context::ATTEMPT_RUN_RELATION,
                 read_context::RUN_RESULT_RELATION,

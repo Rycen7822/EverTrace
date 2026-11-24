@@ -1174,6 +1174,7 @@ impl SearchProjectionRow {
                         | "experiment_run"
                         | "result_evidence"
                         | "global_support_contract"
+                        | "procedure_usage_revision"
                 )
             )
         {
@@ -1239,7 +1240,12 @@ impl SearchProjectionRow {
                     || canonical
                         && matches!(
                             self.object_kind.as_deref(),
-                            Some("work_binding" | "worktree_transition" | "worktree_snapshot")
+                            Some(
+                                "work_binding"
+                                    | "worktree_transition"
+                                    | "worktree_snapshot"
+                                    | "procedure_usage_revision"
+                            )
                         ))
                 || (self.object_kind.as_deref() == Some("work_episode")
                     && !canonical

@@ -396,6 +396,7 @@ impl McpActionService {
                                 | crate::search::WorkRelation::OperationEffects(..)
                                 | crate::search::WorkRelation::OperationBinding(_)
                                 | crate::search::WorkRelation::AttemptResult(..)
+                                | crate::search::WorkRelation::ProcedureUsage(..)
                         )
                     )
                 {

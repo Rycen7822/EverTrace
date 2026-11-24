@@ -393,6 +393,7 @@ pub fn parse_transition_revision(value: &str) -> Option<(crate::ids::WorktreeTra
 
 pub fn valid_object_reference(value: &str) -> bool {
     value.parse::<AnyPublicId>().is_ok()
+        || value.parse::<crate::ids::ProcedureUsageId>().is_ok()
         || value.parse::<RevisionId>().is_ok()
         || parse_operation_revision(value).is_some()
         || parse_transition_revision(value).is_some()
@@ -699,6 +700,7 @@ pub enum EvidenceRole {
 pub const TRANSITION_FROM_SNAPSHOT: &str = "worktree_transition_from_snapshot";
 pub const TRANSITION_TO_SNAPSHOT: &str = "worktree_transition_to_snapshot";
 pub const SNAPSHOT_VERIFICATION_RESULT: &str = "snapshot_to_verification_result";
+pub const PROCEDURE_USAGE_RELATION: &str = "procedure_to_usage";
 pub const SUCCESSOR_SUPPORT_CONTRACT: &str = "successor_to_support_contract";
 pub const SUPPORT_CONTRACT_EVIDENCE: &str = "support_contract_supports_revision";
 
@@ -727,6 +729,7 @@ impl EvidenceRole {
             | TRANSITION_FROM_SNAPSHOT
             | TRANSITION_TO_SNAPSHOT
             | SNAPSHOT_VERIFICATION_RESULT
+            | PROCEDURE_USAGE_RELATION
             | SUCCESSOR_SUPPORT_CONTRACT
             | SUPPORT_CONTRACT_EVIDENCE
             | "binding_to_scope_effect"
