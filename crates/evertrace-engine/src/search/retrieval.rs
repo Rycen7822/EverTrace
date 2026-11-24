@@ -89,6 +89,16 @@ fn snippet_end(text: &str) -> usize {
     text.floor_char_boundary(512 - '…'.len_utf8())
 }
 
+pub(super) fn clip_snippet(text: &mut String) -> bool {
+    let end = snippet_end(text);
+    if end == text.len() {
+        return false;
+    }
+    text.truncate(end);
+    text.push('…');
+    true
+}
+
 /// Match the exact presentation quote against the protected source, never an arbitrary prefix.
 pub(crate) fn matches_packed_snippet(source: &str, snippet: &str, follow_up: Option<&str>) -> bool {
     let end = snippet_end(source);
@@ -1664,8 +1674,7 @@ impl<'a> NativeRetrieval<'a> {
                             .insert(candidate.candidate_id.clone());
                     }
                 }
-                candidate.text.truncate(end);
-                candidate.text.push('…');
+                clip_snippet(&mut candidate.text);
             }
             bytes += candidate_bytes;
             kept.push(candidate);

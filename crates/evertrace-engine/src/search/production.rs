@@ -1251,6 +1251,24 @@ impl ProductionSearch {
                 result.completeness = RetrievalCompleteness::Partial;
             }
         }
+        // Without a grounded view, the candidates have not passed through quote packing.
+        // The output review must see the same bounded quotation as on the grounded route.
+        let mut clipped = false;
+        for candidate in &mut result.candidates {
+            if candidate.row_variant
+                == evertrace_domain::query::SearchCandidateVariant::EvidenceSurface
+            {
+                clipped |= super::retrieval::clip_snippet(&mut candidate.text);
+            }
+        }
+        if clipped {
+            result
+                .degraded_reasons
+                .insert("source_snippet_truncated".into());
+            if result.completeness == RetrievalCompleteness::Complete {
+                result.completeness = RetrievalCompleteness::Partial;
+            }
+        }
         Ok(ungrounded(result))
     }
 
