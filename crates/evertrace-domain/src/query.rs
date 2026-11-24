@@ -1181,12 +1181,30 @@ impl GroundedEvidenceView {
     }
 
     pub fn ordering_temporal_gaps(&self, candidates: &[SearchCandidate]) -> BTreeSet<String> {
-        if self
-            .candidate_comparison
-            .as_ref()
-            .is_some_and(|comparison| comparison.relation == TemporalComparisonRelation::Unknown)
-        {
-            return self.evidence_need.target.iter().cloned().collect();
+        if let Some(comparison) = &self.candidate_comparison {
+            if comparison.relation == TemporalComparisonRelation::Unknown {
+                return self.evidence_need.target.iter().cloned().collect();
+            }
+            if comparison.ordering_basis == OrderingBasis::SourceSequence {
+                // Comparable coordinates prove their relative order, not the archive's coverage.
+                return comparison
+                    .operand_indices
+                    .iter()
+                    .zip(&self.evidence_need.target)
+                    .filter_map(|(index, target)| {
+                        let statement = self.active_evidence.get((*index)? as usize)?;
+                        let candidate = candidates.iter().find(|candidate| {
+                            statement.support_refs.contains(&candidate.candidate_id)
+                                && candidate.matches_reference(target)
+                        })?;
+                        (!candidate
+                            .source_sequence
+                            .as_ref()
+                            .is_some_and(|position| position.coverage_complete))
+                        .then(|| target.clone())
+                    })
+                    .collect();
+            }
         }
         let qualifiers = &self.evidence_need.temporal_scope.qualifiers;
         if self.evidence_need.answer_shape == Some(AnswerShape::Timeline)
