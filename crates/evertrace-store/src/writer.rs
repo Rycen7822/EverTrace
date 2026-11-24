@@ -711,6 +711,12 @@ impl JournalWriter {
     }
 
     /// Settle claims from a stopped process before admitting new MCP requests.
+    pub fn missed_web_atom_support_impacts(
+        &self,
+    ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
+        self.admission_state.missed_web_atom_support_impacts()
+    }
+
     pub async fn recover_interrupted_recall_retrievals(
         &mut self,
         config_hash: [u8; 32],

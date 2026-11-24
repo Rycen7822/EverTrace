@@ -236,6 +236,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_signal = wait_for_signal()?;
     tokio::pin!(shutdown_signal);
     let mut writer = open_writer(&data_dir).await?;
+    evertrace_engine::semantic::reconcile_web_atom_support_on_startup(
+        &mut writer,
+        engine.effective_config().hash(),
+    )
+    .await?;
     writer
         .recover_interrupted_recall_retrievals(engine.effective_config().hash())
         .await?;

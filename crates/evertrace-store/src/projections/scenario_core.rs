@@ -220,6 +220,27 @@ impl ScenarioCoreState {
         )
     }
 
+    pub(super) fn missed_atom_support_impacts(
+        &self,
+        predecessors: &BTreeSet<RevisionId>,
+    ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
+        if predecessors.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A pending or terminal contract already has its own validation history.
+        // Only a still-valid validation counting the old exact root triggers repair.
+        let stale = self
+            .current_validations
+            .values()
+            .filter(|(validation, _)| validation.state == GlobalSupportState::Valid)
+            .flat_map(|(validation, _)| validation.surviving_support_refs.iter().copied())
+            .filter(|revision| predecessors.contains(revision))
+            .collect();
+        let mut impacts = self.conflict_support_impacts(&stale, true)?;
+        impacts.retain(|impact| impact.current_validation.state == GlobalSupportState::Valid);
+        Ok(impacts)
+    }
+
     pub(super) fn validate_deletion_support_fanout(
         &self,
         impacts: &[crate::purge::ObjectDeletionSupportImpact],

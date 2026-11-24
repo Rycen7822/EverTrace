@@ -488,6 +488,36 @@ pub fn web_atom_support_predecessor(atom: &Atom, base: Option<&Atom>) -> Option<
     })
 }
 
+impl super::JournalAdmissionState {
+    pub(crate) fn missed_web_atom_support_impacts(
+        &self,
+    ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
+        let predecessors = self
+            .proposal_revisions
+            .values()
+            .filter_map(|(proposal, _)| {
+                let acceptance = proposal.acceptance.as_ref()?;
+                if proposal.core_conflict().is_some()
+                    || !matches!(
+                        acceptance.authority_basis,
+                        ProposalAcceptanceAuthority::WebAcceptance { .. }
+                    )
+                {
+                    return None;
+                }
+                let (_, revision, _) = acceptance.accepted_atom()?;
+                let (atom, _) = self.atom_revisions.get(&revision)?;
+                let base = atom
+                    .parent_revision_id
+                    .and_then(|id| self.atom_revisions.get(&id));
+                web_atom_support_predecessor(atom, base.map(|(value, _)| value))
+            })
+            .collect();
+        self.scenario_core
+            .missed_atom_support_impacts(&predecessors)
+    }
+}
+
 pub(crate) fn validate_command_boundary<'a>(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
     current_proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,

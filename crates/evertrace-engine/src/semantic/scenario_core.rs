@@ -25,8 +25,8 @@ use evertrace_domain::{
 };
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, DurableJob, JobBudget, JobStatus, JournalCommand,
-    JournalEventDraft, JournalPayload, ObjectRowKind, OutboxEntry, ProjectionSnapshot,
-    SemanticCurrentView, StoreError,
+    JournalEventDraft, JournalPayload, JournalWriter, ObjectRowKind, OutboxEntry,
+    ProjectionSnapshot, SemanticCurrentView, StoreError,
 };
 
 use crate::procedure::ProcedureUsageCurrentView;
@@ -1208,6 +1208,45 @@ pub fn accept_core_membership(
         membership: Box::new(membership),
         command,
     })
+}
+
+/// Repair older accepted corrections before opening any request listener.
+pub async fn reconcile_web_atom_support_on_startup(
+    writer: &mut JournalWriter,
+    config_hash: [u8; 32],
+) -> Result<(), SemanticServiceError> {
+    let impacts = writer.missed_web_atom_support_impacts()?;
+    if impacts.is_empty() {
+        return Ok(());
+    }
+    let occurred_at_us =
+        super::human_acceptance::now_us().map_err(|_| SemanticServiceError::InvalidInput)?;
+    let mut events = Vec::with_capacity(4 * impacts.len());
+    for impact in impacts {
+        events.extend(
+            mark_support_pending(
+                &impact.current_validation,
+                impact.trigger_refs,
+                config_hash,
+                occurred_at_us,
+            )?
+            .into_iter()
+            .map(|payload| {
+                JournalEventDraft::runtime(
+                    occurred_at_us,
+                    config_hash,
+                    "startup_atom_support_reconciliation_v1",
+                    payload,
+                )
+            }),
+        );
+    }
+    // Atomically withdraw guidance for the whole affected chain. Individual
+    // workers later publish outcomes against the original contracts.
+    let command = JournalCommand::new(CommandId::new_v7(), events)?;
+    writer.commit(&command, occurred_at_us).await?;
+    writer.project().await?;
+    Ok(())
 }
 
 pub fn mark_support_pending(

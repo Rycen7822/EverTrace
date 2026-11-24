@@ -29,7 +29,8 @@ pub use resolver::{
 pub(crate) use resolver::{descriptive_applicable, normative_precondition, scope_applies};
 pub use scenario_core::{
     AcceptedCoreMembershipCommand, CoreGovernanceDecision, CoreMembershipAcceptanceContext,
-    ScenarioCompiler, accept_core_membership, mark_support_pending, submit_core_conflict_proposal,
+    ScenarioCompiler, accept_core_membership, mark_support_pending,
+    reconcile_web_atom_support_on_startup, submit_core_conflict_proposal,
 };
 pub(crate) use scenario_core::{
     SupportAtomAcceptance, SupportDeprecateLookup, SupportReplacementLookup,
