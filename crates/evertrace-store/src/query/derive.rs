@@ -206,6 +206,7 @@ pub fn scoped_research_source(
 pub fn canonical_procedure_usage_source(
     row: &crate::ObjectRow,
     payload: &JournalPayload,
+    current: bool,
 ) -> Result<SearchProjectionRow, StoreError> {
     let JournalPayload::ProcedureUsageRecorded(usage) = payload else {
         return Err(StoreError::InvalidInput);
@@ -220,7 +221,7 @@ pub fn canonical_procedure_usage_source(
     let text =
         serde_json::json!({"recorded_stage": usage.stage, "route_decision": usage.route_decision})
             .to_string();
-    object_identifier_row(row, payload, true, vec![text], 0, row.source_event_seq)
+    object_identifier_row(row, payload, current, vec![text], 0, row.source_event_seq)
 }
 
 /// Only the recorded classification and current review state; never a freshly established outcome.

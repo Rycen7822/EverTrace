@@ -296,13 +296,19 @@ pub(crate) enum WorkRelation {
     OperationBinding(evertrace_domain::ids::OperationId),
     ProcedureUsage(
         evertrace_domain::revision::RevisionId,
-        evertrace_domain::ids::ProcedureUsageId,
+        ProcedureUsageRef,
         Option<evertrace_domain::ids::ProcedureNegativeEvidenceId>,
     ),
     AttemptResult(
         evertrace_domain::ids::AttemptId,
         evertrace_domain::ids::ExperimentRunId,
     ),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProcedureUsageRef {
+    Current(evertrace_domain::ids::ProcedureUsageId),
+    Exact(evertrace_domain::revision::RevisionId),
 }
 
 impl WorkRelation {
@@ -314,9 +320,18 @@ impl WorkRelation {
             }
             _ => return Err(()),
         };
+        let usage = if let Ok(id) = usage.parse() {
+            ProcedureUsageRef::Current(id)
+        } else if negative.is_none() {
+            // Negative evidence points to a logical usage and has its own current review;
+            // it must not be grafted onto an arbitrary older stage.
+            ProcedureUsageRef::Exact(usage.parse().map_err(|_| ())?)
+        } else {
+            return Err(());
+        };
         Ok(Self::ProcedureUsage(
             procedure.parse().map_err(|_| ())?,
-            usage.parse().map_err(|_| ())?,
+            usage,
             negative,
         ))
     }

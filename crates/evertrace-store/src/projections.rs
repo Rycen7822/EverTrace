@@ -3086,6 +3086,7 @@ pub struct StoredFieldsContext {
     pub rows: Vec<ObjectRow>,
     pub source_suppressed: bool,
     pub(crate) analysis_entry: Option<autoresearch::AnalysisEntry>,
+    pub selected_usage_current: Option<bool>,
     pub support_contract_ref: Option<RevisionId>,
     pub current_support_validation: Option<RevisionId>,
 }
@@ -7474,6 +7475,7 @@ impl JournalAdmissionState {
             rows: Vec::new(),
             source_suppressed: false,
             analysis_entry: None,
+            selected_usage_current: None,
             support_contract_ref: None,
             current_support_validation: None,
         };
@@ -7511,6 +7513,14 @@ impl JournalAdmissionState {
                 procedure::ProcedureScope,
                 semantic::{AtomScope, CoreScopeIdentity},
             };
+            if let JournalPayload::ProcedureUsageRecorded(usage) = &payload {
+                let current = self
+                    .procedure
+                    .usage(usage.procedure_usage_id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                context.selected_usage_current =
+                    Some(current.usage_revision_id == usage.usage_revision_id);
+            }
             context.support_contract_ref = match &payload {
                 JournalPayload::CoreMembershipRecorded(member)
                     if member.scope_identity == CoreScopeIdentity::Global =>

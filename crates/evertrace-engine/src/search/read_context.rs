@@ -1665,7 +1665,7 @@ impl SearchReadAccess<'_> {
         &self,
         repository: evertrace_domain::ids::RepositoryId,
         procedure: evertrace_domain::revision::RevisionId,
-        usage: evertrace_domain::ids::ProcedureUsageId,
+        usage: super::ProcedureUsageRef,
         negative: Option<evertrace_domain::ids::ProcedureNegativeEvidenceId>,
     ) -> Option<(Vec<ObjectRow>, RelationRead)> {
         use evertrace_domain::{
@@ -1702,21 +1702,37 @@ impl SearchReadAccess<'_> {
         if negative.is_some() {
             path.missing.insert(NEGATIVE);
         }
-        let selected = self
-            .checked_current_reference(&usage.to_string(), None, "procedure_usage_revision")
-            .await
-            .ok();
-        if let Some(row) = selected.and_then(|record| record.selected)
+        use super::ProcedureUsageRef;
+        let selected = match usage {
+            ProcedureUsageRef::Current(id) => {
+                self.checked_current_reference(&id.to_string(), None, "procedure_usage_revision")
+                    .await
+            }
+            ProcedureUsageRef::Exact(id) => {
+                let id = id.to_string();
+                self.check_exact_record(&id, &id, "procedure_usage_revision")
+                    .await
+            }
+        };
+        if let Ok(record) = selected
+            && let Some(current) = record.selected_usage_current
+            && let Some(row) = record.selected
             && let Ok(payload @ JournalPayload::ProcedureUsageRecorded(_)) =
                 decode_search_work(&row)
             && let JournalPayload::ProcedureUsageRecorded(recorded) = &payload
-            && recorded.procedure_usage_id == usage
+            && match usage {
+                ProcedureUsageRef::Current(id) => current && recorded.procedure_usage_id == id,
+                ProcedureUsageRef::Exact(id) => {
+                    negative.is_none() && recorded.usage_revision_id == id
+                }
+            }
             && recorded.procedure_revision_id == procedure
             && recorded.local_context.repository_id == Some(repository)
             && tree.is_none_or(|tree| recorded.local_context.worktree_id == Some(tree))
         {
             path.rows.push(
-                evertrace_store::query::canonical_procedure_usage_source(&row, &payload).ok()?,
+                evertrace_store::query::canonical_procedure_usage_source(&row, &payload, current)
+                    .ok()?,
             );
             let revision = recorded.usage_revision_id.to_string();
             path.edges.push((reference, revision.clone(), KIND.into()));
