@@ -541,7 +541,7 @@ pub(crate) fn validate_command_boundary<'a>(
         &payloads,
         error,
     )?;
-    let withdrawal_atom = validate_web_acceptance_boundary(
+    let retirement = validate_web_acceptance_boundary(
         current_atoms,
         current_proposals,
         (current_procedures, current_support),
@@ -549,7 +549,9 @@ pub(crate) fn validate_command_boundary<'a>(
         &payloads,
         error,
     )?;
-    if let Some(id) = withdrawal_atom {
+    let withdrawal_atom = retirement.as_ref().map(|value| value.revision);
+    if let Some(retirement) = retirement {
+        let id = retirement.revision;
         let (atom, at, config, revision) = events
             .iter()
             .find_map(|(payload, at, config, revision)| match payload {
@@ -570,7 +572,61 @@ pub(crate) fn validate_command_boundary<'a>(
             }
             _ => None,
         });
-        if let Some(kept) = kept
+        if let Some((old_member, new_support)) = retirement.replacement {
+            let seeds = BTreeSet::from([atom.parent_revision_id.ok_or(error)?, old_member]);
+            let impacts = current_support.conflict_support_impacts(&seeds, true)?;
+            let new_support_ref = new_support.to_string();
+            for (payload, event_at, event_config, _) in &events {
+                let starts_new_support = match payload {
+                    JournalPayload::GlobalSupportValidationRecorded(value)
+                        if value.support_contract_ref == new_support =>
+                    {
+                        if value.dependency_generation != 1 || value.created_at_us != at {
+                            return Err(error);
+                        }
+                        true
+                    }
+                    JournalPayload::DirtyTarget(value) if value.target_id == new_support_ref => {
+                        if value.target_kind != crate::DirtyTargetKind::RuntimeJob
+                            || value.source_watermark != 1
+                        {
+                            return Err(error);
+                        }
+                        true
+                    }
+                    JournalPayload::OutboxEnqueued(value)
+                        if value.dirty.target_id == new_support_ref =>
+                    {
+                        if value.dirty.target_kind != crate::DirtyTargetKind::RuntimeJob
+                            || value.dirty.source_watermark != 1
+                        {
+                            return Err(error);
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if starts_new_support && (*event_at != at || *event_config != config) {
+                    return Err(error);
+                }
+            }
+            let fanout: Vec<_> = payloads
+                .iter()
+                .copied()
+                .filter(|payload| match payload {
+                    JournalPayload::GlobalSupportValidationRecorded(value) => {
+                        value.support_contract_ref != new_support
+                    }
+                    JournalPayload::DirtyTarget(value) => value.target_id != new_support_ref,
+                    JournalPayload::OutboxEnqueued(value) => {
+                        value.dirty.target_id != new_support_ref
+                    }
+                    _ => true,
+                })
+                .collect();
+            current_support
+                .validate_deletion_support_fanout(&impacts, at, config, &fanout, error)?;
+        } else if let Some(kept) = kept
             && let Some(transitive) = conflict_support_depth(revision, error)?
         {
             let impacts = current_support.conflict_support_impacts(
@@ -1198,6 +1254,11 @@ fn validate_human_authoring_boundary(
     Ok(())
 }
 
+struct CoreRetirement {
+    revision: RevisionId,
+    replacement: Option<(RevisionId, RevisionId)>,
+}
+
 /// A Web capture may enter the journal only with its own permitted accepted successor.
 fn validate_web_acceptance_boundary(
     atoms: &BTreeMap<AtomId, (Atom, u64)>,
@@ -1209,7 +1270,7 @@ fn validate_web_acceptance_boundary(
     frontier: u64,
     payloads: &[&JournalPayload],
     error: StoreError,
-) -> Result<Option<RevisionId>, StoreError> {
+) -> Result<Option<CoreRetirement>, StoreError> {
     let mut captures = payloads.iter().filter_map(|payload| match payload {
         JournalPayload::SourceReceiptRecorded(receipt)
             if [
@@ -1397,9 +1458,14 @@ fn validate_web_acceptance_boundary(
             payloads,
             error,
         )
-        .map(Some);
+        .map(|revision| {
+            Some(CoreRetirement {
+                revision,
+                replacement: None,
+            })
+        });
     }
-    let Some((id, membership, atom, identity)) = reviewed.core_withdrawal() else {
+    let Some((id, membership, atom, identity)) = reviewed.core_member_base() else {
         return Ok(None);
     };
     let base_member = support
@@ -1434,21 +1500,113 @@ fn validate_web_acceptance_boundary(
     else {
         return Err(error);
     };
-    let retired = base_member.withdrawal_successor(
-        membership_revision_id,
-        successor.revision_id,
-        proposal.proposal_revision_id,
-    );
+    let members: Vec<_> = payloads
+        .iter()
+        .filter_map(|payload| match payload {
+            JournalPayload::CoreMembershipRecorded(value) => Some(value.as_ref()),
+            _ => None,
+        })
+        .collect();
+    let [member] = members.as_slice() else {
+        return Err(error);
+    };
     if id != core_membership_id
-        || intent.edit().is_some() || intent.reauthorization.is_some()
-        || **successor != base_atom.core_withdrawal_successor(successor.revision_id, observation_id, acceptance.accepted_at_us)
-            .map_err(|_| error)?
-        || payloads.iter().filter(|payload| matches!(payload, JournalPayload::CoreMembershipRecorded(_))).count() != 1
-        || !payloads.iter().any(|payload| matches!(payload, JournalPayload::CoreMembershipRecorded(value) if **value == retired))
+        || member.membership_revision_id != membership_revision_id
+        || intent.edit().is_some()
+        || intent.reauthorization.is_some()
+        || intent.keep_core_atom.is_some()
+        || **successor
+            != base_atom
+                .core_withdrawal_successor(
+                    successor.revision_id,
+                    observation_id,
+                    acceptance.accepted_at_us,
+                )
+                .map_err(|_| error)?
     {
         return Err(error);
     }
-    Ok(Some(successor.revision_id))
+    let replacement = if let Some(revision) = reviewed.core_replacement_atom() {
+        let current: BTreeMap<_, _> = atoms
+            .values()
+            .map(|(atom, _)| (atom.revision_id, atom))
+            .collect();
+        let candidate = identity
+            .reviewable_atom(revision, current.values().copied())
+            .ok_or(error)?;
+        if !identity.matches_protected_conflict_pair(base_atom, candidate)
+            || !candidate
+                .validity_interval
+                .contains(acceptance.accepted_at_us)
+            || super::scenario_core::unresolved_conflicts(
+                current.values().copied(),
+                |id| current.contains_key(id),
+                proposals.values().map(|(value, _)| value),
+            )
+            .contains(&revision)
+            || (!candidate.supports_revision_refs.is_empty()
+                && !Atom::support_closure_available(
+                    Some(base_atom.atom_id),
+                    &candidate.supports_revision_refs,
+                    |id| current.get(&id).copied(),
+                ))
+            || (candidate.scope == AtomScope::Global
+                && support.atom_support_state(revision) != Some("valid"))
+            || support
+                .active_memberships_for_atom(revision)
+                .next()
+                .is_some()
+            || support
+                .active_memberships_for_atom(base_atom.revision_id)
+                .any(|value| value.core_membership_id != id)
+            || !member.active
+            || member.core_membership_id != id
+            || member.atom_revision_id != revision
+            || &member.scope_identity != identity
+            || member.supersedes_membership_revision_id != Some(membership)
+            || member.created_by_acceptance_ref != proposal.proposal_revision_id
+            || member.authorization_revision_refs != [proposal.proposal_revision_id]
+        {
+            return Err(error);
+        }
+        let threshold = evertrace_domain::semantic::SupportThresholdSnapshot {
+            minimum_surviving_support: 1,
+            require_authorization: true,
+        };
+        let contract = super::scenario_core::core_membership_support_contract(
+            member,
+            candidate,
+            threshold,
+            acceptance.accepted_at_us,
+        )
+        .map_err(|_| error)?;
+        let recorded: Vec<_> = payloads
+            .iter()
+            .filter_map(|payload| match payload {
+                JournalPayload::GlobalSupportContractRecorded(value) => Some(value.as_ref()),
+                _ => None,
+            })
+            .collect();
+        if recorded != [&contract] {
+            return Err(error);
+        }
+        Some((membership, member.support_contract_ref))
+    } else {
+        if **member
+            != base_member.withdrawal_successor(
+                membership_revision_id,
+                successor.revision_id,
+                proposal.proposal_revision_id,
+            )
+        {
+            return Err(error);
+        }
+        None
+    };
+    Ok(Some(CoreRetirement {
+        revision: successor.revision_id,
+        replacement,
+    }))
 }
 
 fn validate_core_conflict_cohort(

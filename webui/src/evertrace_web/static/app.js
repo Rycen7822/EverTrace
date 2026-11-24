@@ -503,6 +503,9 @@ function actOnProposal(button) {
   if (action === "withdraw_core") {
     prompt = "按提案修订 " + revision + " 明确撤回当前授权并移出 Core？历史不会改写。";
   }
+  if (action === "replace_core") {
+    prompt = "按提案修订 " + revision + " 撤回旧规则的现行授权，并以所显示的新规则替换同一个 Core 成员？历史不会改写。";
+  }
   if (action === "create_global") {
     prompt = "确认将提案修订 " + revision + " 的内容授权为 Global Atom，并采用所列支持修订？来源范围不变。";
   }

@@ -1872,7 +1872,7 @@ async fn read_proposal_review(
             None
         };
     if let Some(review) = item.as_mut().and_then(|item| item.proposal_review.as_mut())
-        && review.proposal.core_withdrawal().is_some()
+        && review.proposal.core_member_base().is_some()
     {
         review.plain_accept_eligible = review.proposal.status.is_open()
             && core_anchor.is_some()

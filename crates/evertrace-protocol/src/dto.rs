@@ -1020,7 +1020,7 @@ fn review_intent(
             }
             Some(HumanSemanticContent::CoreMembership(member)) => review
                 .proposal
-                .core_withdrawal()
+                .core_member_base()
                 .is_some_and(|(id, base, atom, scope)| {
                     member.active
                         && member.core_membership_id == id
@@ -1089,7 +1089,7 @@ pub fn web_acceptance_intent(
                 .or_else(|| {
                     review
                         .proposal
-                        .core_withdrawal()
+                        .core_member_base()
                         .map(|(_, _, atom, scope)| (atom, scope))
                 })
                 .is_none_or(|(revision, scope)| {
@@ -1891,7 +1891,7 @@ impl HumanSnapshotItem {
                         || review.plain_accept_eligible
                             && review.reauthorization.is_none()
                             && review.proposal.status.is_open()
-                            && review.proposal.core_withdrawal().is_some())
+                            && review.proposal.core_member_base().is_some())
                     && (!review.merge_and_accept_eligible
                         || (review.proposal.target_kind == ProposalTargetKind::Atom
                             && review.proposal.operation == ProposalOperation::Merge

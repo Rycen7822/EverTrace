@@ -1,6 +1,6 @@
 use super::*;
 use crate::semantic::human_acceptance::{
-    core_withdrawal_base, global_atom_creation_support_current,
+    core_member_base, core_replacement_current, global_atom_creation_support_current, now_us,
 };
 use evertrace_domain::semantic::{CoreMembershipProposalPayload, ProposalPayload};
 
@@ -65,9 +65,7 @@ impl HumanGovernanceService {
         proposal: &RevisionProposal,
         frontier: u64,
     ) -> Result<Option<HumanSemanticDetail>, HumanGovernanceError> {
-        if !matches!(&proposal.payload, ProposalPayload::CoreMembership(payload) if matches!(payload.as_ref(),
-            CoreMembershipProposalPayload::Create { .. } | CoreMembershipProposalPayload::Deprecate { .. }))
-        {
+        if proposal.core_creation().is_none() && proposal.core_member_base().is_none() {
             return Ok(None);
         }
         let snapshot = self
@@ -100,18 +98,42 @@ impl HumanGovernanceService {
             } => scope_identity
                 .reviewable_atom(*atom_revision_id, view.atoms.values())
                 .filter(|_| !view.unresolved_conflicts().contains(atom_revision_id)),
-            CoreMembershipProposalPayload::Deprecate { .. } => {
-                let Some((atom, _, row)) = core_withdrawal_base(snapshot, view, proposal)? else {
+            CoreMembershipProposalPayload::Deprecate { .. }
+            | CoreMembershipProposalPayload::Replace { .. } => {
+                let Some((atom, member, row)) = core_member_base(snapshot, view, proposal)? else {
                     return Ok(None);
                 };
+                if proposal.core_replacement_atom().is_some() {
+                    let Some(candidate) = core_replacement_current(
+                        snapshot,
+                        view,
+                        proposal,
+                        atom,
+                        &member,
+                        now_us()?,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if !self
+                        .web_current_object_accessible(
+                            snapshot,
+                            "atom_revision",
+                            &candidate.atom_id.to_string(),
+                            &candidate.revision_id.to_string(),
+                        )
+                        .await?
+                    {
+                        return Ok(None);
+                    }
+                }
                 match self.readable_row(snapshot, row, deadline).await {
                     Ok(()) => Some(atom),
                     Err(export::Failure::Denied) => None,
                     Err(_) => return Err(HumanGovernanceError::Store),
                 }
             }
-            CoreMembershipProposalPayload::Replace { .. }
-            | CoreMembershipProposalPayload::DeclareConflict { .. }
+            CoreMembershipProposalPayload::DeclareConflict { .. }
             | CoreMembershipProposalPayload::ResolveConflict { .. } => None,
         };
         let Some(atom) = atom else { return Ok(None) };
@@ -400,6 +422,7 @@ impl HumanGovernanceService {
         let (kind, id) = match proposal.target_id {
             Some(ProposalTargetId::Procedure(id)) => ("procedure_revision", id.to_string()),
             Some(ProposalTargetId::Atom(id)) => ("atom_revision", id.to_string()),
+            Some(ProposalTargetId::CoreMembership(id)) => ("core_membership", id.to_string()),
             _ => return Ok(proposal.base_revision_id.is_none()),
         };
         let Some(base) = proposal.base_revision_id else {

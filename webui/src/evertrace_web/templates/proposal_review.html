@@ -93,7 +93,11 @@
           <p>拟替换修订：{{ exact_work_link('atom_revision', change.current_atom_revision_id) }} →
             {{ exact_work_link('atom_revision', change.replacement_atom_revision_id) }}。</p>
           <h4>提案理由</h4><div class="memory-prose">{{ change.reason }}</div>
-          <p>以下是提案冻结的精确修订，不代表当前有效。现阶段只供审核，不能接受或改变成员。</p>
+          {% if acceptance_request_id %}
+            <p>确认将结束旧规则的现行授权，并用新规则替换同一个 Core 成员。历史保留，受影响的支持会重新校验。</p>
+          {% else %}
+            <p>以下是提案冻结的精确修订，不代表当前有效。未通过当前资格核验时不能替换。</p>
+          {% endif %}
         {% else %}
           <p>冲突双方：{{ exact_work_link('atom_revision', change.left_atom_revision_id) }}
             {{ exact_work_link('atom_revision', change.right_atom_revision_id) }}</p>
@@ -154,6 +158,7 @@
         {% set action = 'reauthorize' if review.get('reauthorization') else
           'support_replace' if support_repair else
           'withdraw_core' if payload.kind == 'core_membership' and change.action == 'deprecate' else
+          'replace_core' if payload.kind == 'core_membership' and change.action == 'replace' else
           'declare_core_conflict' if payload.kind == 'core_membership' and change.action == 'declare_conflict' else
           'create_global' if global_creation else summary.operation %}
         <button class="button" type="button" data-proposal-accept="{{ action }}" data-proposal-id="{{ summary.proposal_id }}"
@@ -162,6 +167,7 @@
           {% if action == 'reauthorize' %}确认再授权为新记录
           {% elif action == 'merge' %}确认合并并接受
           {% elif action == 'withdraw_core' %}确认撤回授权并移出 Core
+          {% elif action == 'replace_core' %}确认撤回旧授权并替换 Core 成员
           {% elif action == 'declare_core_conflict' %}确认冲突并送交裁决
           {% elif action == 'deprecate' %}确认弃用此 Atom
           {% elif action == 'support_replace' %}确认替换此 {{ 'Procedure' if procedure_repair else 'Atom' }} 的支持

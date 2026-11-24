@@ -435,7 +435,7 @@ impl HumanAcceptanceService {
                 service
                     .web_global_creation_current_at(snapshot, view, reviewed)
                     .await?
-            } else if reviewed.core_withdrawal().is_some() {
+            } else if reviewed.core_member_base().is_some() {
                 service.proposal_accessible(snapshot, reviewed).await?
                     && service
                         .web_core_anchor_at(snapshot, view, reviewed)
@@ -565,12 +565,17 @@ impl HumanAcceptanceService {
         if let Some((left, right, _)) = reviewed.core_conflict_declaration() {
             seeds.extend([left, right]);
         }
+        if reviewed.core_replacement_atom().is_some()
+            && let Some((_, member, atom, _)) = reviewed.core_member_base()
+        {
+            seeds.extend([member, atom]);
+        }
         for event in &mut accepted_events {
             let JournalPayload::AtomRecorded(atom) = &event.payload else {
                 continue;
             };
             if intent.keep_core_atom.is_none()
-                && (reviewed.core_withdrawal().is_some()
+                && (reviewed.core_member_base().is_some()
                     || !matches!(
                         atom.scope,
                         AtomScope::Task { .. } | AtomScope::Repository { .. }
@@ -668,9 +673,29 @@ impl HumanAcceptanceService {
                 loser,
                 observation.source_observation_id,
             )
+        } else if reviewed.core_replacement_atom().is_some() {
+            let (old, member, _) = core_member_base(snapshot, view, reviewed)?
+                .ok_or(HumanGovernanceError::InvalidInput)?;
+            let candidate = core_replacement_current(
+                snapshot,
+                view,
+                reviewed,
+                old,
+                &member,
+                context.occurred_at_us,
+            )?
+            .ok_or(HumanGovernanceError::InvalidInput)?;
+            super::scenario_core::replace_core_membership(
+                view,
+                reviewed,
+                context,
+                authority,
+                (&member, old),
+                candidate,
+            )
         } else if reviewed.core_withdrawal().is_some() {
             use crate::semantic::proposal::{accepted_proposal_successor, payload_command};
-            let (atom, member, _) = core_withdrawal_base(snapshot, view, reviewed)?
+            let (atom, member, _) = core_member_base(snapshot, view, reviewed)?
                 .ok_or(HumanGovernanceError::InvalidInput)?;
             let AtomAcceptanceContext::Web { observation, .. } = &authority else {
                 return Err(HumanGovernanceError::InvalidInput);
@@ -857,7 +882,7 @@ impl HumanAcceptanceService {
             && !service
                 .web_core_conflict_current_at(&snapshot, &view, proposal)
                 .await?)
-            || (proposal.core_withdrawal().is_some()
+            || (proposal.core_member_base().is_some()
                 && (!service.proposal_accessible(&snapshot, proposal).await?
                     || service
                         .web_core_anchor_at(&snapshot, &view, proposal)
@@ -2186,13 +2211,13 @@ fn resolve_web_core_conflict(
     payload_command(context, payloads)
 }
 
-pub(crate) fn core_withdrawal_base<'a>(
+pub(crate) fn core_member_base<'a>(
     snapshot: &'a ProjectionSnapshot,
     view: &'a SemanticCurrentView,
     proposal: &RevisionProposal,
 ) -> Result<Option<(&'a Atom, CoreMembership, &'a evertrace_store::ObjectRow)>, HumanGovernanceError>
 {
-    let Some((id, base, atom, scope)) = proposal.core_withdrawal() else {
+    let Some((id, base, atom, scope)) = proposal.core_member_base() else {
         return Ok(None);
     };
     let Some(atom) = view.atom_revisions.get(&atom).filter(|atom| {
@@ -2225,14 +2250,66 @@ pub(crate) fn core_withdrawal_base<'a>(
         .then_some((atom, *member, row)))
 }
 
+pub(crate) fn core_replacement_current<'a>(
+    snapshot: &ProjectionSnapshot,
+    view: &'a SemanticCurrentView,
+    proposal: &RevisionProposal,
+    old: &Atom,
+    base: &CoreMembership,
+    at: i64,
+) -> Result<Option<&'a Atom>, HumanGovernanceError> {
+    let Some(revision) = proposal.core_replacement_atom() else {
+        return Ok(None);
+    };
+    let scope = &base.scope_identity;
+    let Some(candidate) = scope
+        .reviewable_atom(revision, view.atoms.values())
+        .filter(|atom| {
+            scope.matches_protected_conflict_pair(old, atom)
+                && atom.validity_interval.contains(at)
+                && !view.unresolved_conflicts().contains(&revision)
+                && (atom.supports_revision_refs.is_empty()
+                    || Atom::support_closure_available(
+                        Some(old.atom_id),
+                        &atom.supports_revision_refs,
+                        |id| {
+                            let support = view.atom_revisions.get(&id)?;
+                            (view.atoms.get(&support.atom_id) == Some(support)).then_some(support)
+                        },
+                    ))
+        })
+    else {
+        return Ok(None);
+    };
+    if (candidate.scope == AtomScope::Global
+        && !snapshot.data_rows().any(|row| {
+            row.object_kind.as_deref() == Some("atom_revision")
+                && row.current_revision_id.as_deref() == Some(revision.to_string().as_str())
+                && row.support_state.as_deref() == Some("valid")
+        }))
+        || any_active_core_member(snapshot, revision, None)?
+        || any_active_core_member(snapshot, old.revision_id, Some(base.core_membership_id))?
+    {
+        return Ok(None);
+    }
+    Ok(Some(candidate))
+}
+
 pub(crate) fn core_membership_already_active(
     snapshot: &ProjectionSnapshot,
     proposal: &RevisionProposal,
 ) -> Result<bool, HumanGovernanceError> {
-    let Some((revision, scope)) = proposal.core_creation() else {
+    let Some((revision, _)) = proposal.core_creation() else {
         return Ok(false);
     };
-    // Proposal fingerprints include the source cohort, but membership identity does not.
+    any_active_core_member(snapshot, revision, None)
+}
+
+fn any_active_core_member(
+    snapshot: &ProjectionSnapshot,
+    revision: RevisionId,
+    except: Option<CoreMembershipId>,
+) -> Result<bool, HumanGovernanceError> {
     for row in snapshot.data_rows().filter(|row| {
         row.object_kind.as_deref() == Some("core_membership")
             && row.lifecycle.as_deref() == Some("active")
@@ -2246,7 +2323,7 @@ pub(crate) fn core_membership_already_active(
         else {
             return Err(HumanGovernanceError::Store);
         };
-        if member.atom_revision_id == revision && &member.scope_identity == scope {
+        if member.atom_revision_id == revision && Some(member.core_membership_id) != except {
             return Ok(true);
         }
     }

@@ -2,14 +2,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
+    canonical::{CanonicalValue, sha256},
     ids::{CoreMembershipId, ScenarioId},
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, AtomLifecycleStatus, AtomScope, CoreMembership,
-        CoreMembershipProposalPayload, CoreScopeIdentity, GlobalSuccessorSupportContract,
-        GlobalSupportState, GlobalSupportValidationEvent, L3CoreProjection,
-        ProposalAcceptanceAuthority, ProposalEligibility, ProposalPayload, ProposalStatus,
-        RevisionProposal, Scenario, UserAuthorizationMode,
+        Atom, AtomAuthority, AtomLifecycleStatus, AtomScope, CoreMembership, CoreScopeIdentity,
+        GlobalSuccessorSupportContract, GlobalSupportState, GlobalSupportValidationEvent,
+        L3CoreProjection, ProposalAcceptanceAuthority, ProposalEligibility, ProposalStatus,
+        RevisionProposal, Scenario, SupportThresholdSnapshot, UserAuthorizationMode,
     },
 };
 
@@ -19,6 +19,45 @@ use crate::{
 };
 
 pub(super) const CORE_PROJECTION_KIND: &str = "l3_core_projection";
+
+/// Canonical first support contract for a newly accepted membership revision.
+pub fn core_membership_support_contract(
+    member: &CoreMembership,
+    atom: &Atom,
+    threshold: SupportThresholdSnapshot,
+    at: i64,
+) -> Result<GlobalSuccessorSupportContract, StoreError> {
+    if !member.active
+        || member.atom_revision_id != atom.revision_id
+        || !member.scope_identity.permits_atom(atom)
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    let digest = |name, value| sha256(name, 1, &value).map_err(|_| StoreError::InvalidInput);
+    let revision = CanonicalValue::String(atom.revision_id.to_string());
+    let applicability =
+        serde_json::to_string(&atom.applicability_expr).map_err(|_| StoreError::InvalidInput)?;
+    let contract = GlobalSuccessorSupportContract {
+        support_contract_revision_id: member.support_contract_ref,
+        successor_revision_or_membership_ref: member.membership_revision_id.to_string(),
+        support_revision_refs: vec![atom.revision_id],
+        authorization_revision_refs: member.authorization_revision_refs.clone(),
+        evidence_cohort_hash: digest(
+            "evertrace.support.cohort",
+            CanonicalValue::Sequence(vec![revision]),
+        )?,
+        support_threshold_snapshot: threshold,
+        promotion_proposal_revision_id: member.created_by_acceptance_ref,
+        promotion_validator_revision: 1,
+        applicability_contract_hash: digest(
+            "evertrace.support.applicability",
+            CanonicalValue::String(applicability),
+        )?,
+        created_at_us: at,
+    };
+    contract.validate().map_err(|_| StoreError::InvalidInput)?;
+    Ok(contract)
+}
 
 #[derive(Clone, Default)]
 pub(super) struct ScenarioCoreState {
@@ -105,19 +144,55 @@ impl ScenarioCoreState {
             .retain(|id, _| !removed_contracts.contains(id));
     }
 
+    /// Forgetting an Atom in a replacement chain closes the membership grant, not the independent Atoms.
+    pub(super) fn close_replaced_memberships(
+        &self,
+        revisions: &mut BTreeSet<RevisionId>,
+        memberships: &mut BTreeSet<CoreMembershipId>,
+    ) {
+        if revisions.is_empty() {
+            return;
+        }
+        let replaced: BTreeSet<_> = self
+            .all_membership_revisions()
+            .filter(|member| member.active && member.supersedes_membership_revision_id.is_some())
+            .map(|member| member.core_membership_id)
+            .collect();
+        if replaced.is_empty() {
+            return;
+        }
+        memberships.extend(self.all_membership_revisions().filter_map(|member| {
+            (replaced.contains(&member.core_membership_id)
+                && revisions.contains(&member.atom_revision_id))
+            .then_some(member.core_membership_id)
+        }));
+        revisions.extend(self.all_membership_revisions().filter_map(|member| {
+            (replaced.contains(&member.core_membership_id)
+                && memberships.contains(&member.core_membership_id))
+            .then_some(member.membership_revision_id)
+        }));
+    }
+
     pub(super) fn deletion_support_impacts(
         &self,
         target: evertrace_domain::purge::ObjectDeletionTarget,
         revision_ids: &BTreeSet<RevisionId>,
     ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
-        let membership_ids = match target {
-            evertrace_domain::purge::ObjectDeletionTarget::CoreMembership {
-                core_membership_id,
-            } => BTreeSet::from([core_membership_id]),
-            evertrace_domain::purge::ObjectDeletionTarget::Atom { .. }
-            | evertrace_domain::purge::ObjectDeletionTarget::Procedure { .. } => BTreeSet::new(),
-        };
-        self.scope_purge_support_impacts(revision_ids, &membership_ids)
+        use evertrace_domain::purge::ObjectDeletionTarget;
+        if let ObjectDeletionTarget::Atom { .. } = target {
+            let mut revisions = revision_ids.clone();
+            let mut memberships = BTreeSet::new();
+            self.close_replaced_memberships(&mut revisions, &mut memberships);
+            self.scope_purge_support_impacts(&revisions, &memberships)
+        } else {
+            let memberships = match target {
+                ObjectDeletionTarget::CoreMembership { core_membership_id } => {
+                    BTreeSet::from([core_membership_id])
+                }
+                _ => BTreeSet::new(),
+            };
+            self.scope_purge_support_impacts(revision_ids, &memberships)
+        }
     }
 
     pub(super) fn repository_membership_revision_ids(
@@ -952,18 +1027,31 @@ impl ScenarioCoreState {
             let proposal = proposal_revisions
                 .get(&membership.created_by_acceptance_ref)
                 .ok_or(StoreError::StoreCorrupt)?;
-            if proposal.0.status != ProposalStatus::Accepted
+            let proposal = &proposal.0;
+            let nomination = proposal.core_creation().is_some_and(|(revision, scope)| {
+                revision == membership.atom_revision_id && scope == &membership.scope_identity
+            });
+            let replacement = proposal.core_replacement_atom() == Some(membership.atom_revision_id)
+                && proposal
+                    .core_member_base()
+                    .is_some_and(|(id, base, old_atom, scope)| {
+                        id == membership.core_membership_id
+                            && Some(base) == membership.supersedes_membership_revision_id
+                            && scope == &membership.scope_identity
+                            && self
+                                .membership_revisions
+                                .get(&base)
+                                .is_some_and(|(previous, _)| {
+                                    previous.active
+                                        && previous.core_membership_id == id
+                                        && previous.atom_revision_id == old_atom
+                                        && &previous.scope_identity == scope
+                                })
+                    });
+            if proposal.status != ProposalStatus::Accepted
+                || !(nomination || replacement)
                 || !matches!(
-                    proposal.0.payload,
-                    ProposalPayload::CoreMembership(ref payload)
-                        if matches!(payload.as_ref(), CoreMembershipProposalPayload::Create {
-                            atom_revision_id,
-                            scope_identity,
-                        } if *atom_revision_id == membership.atom_revision_id
-                            && scope_identity == &membership.scope_identity)
-                )
-                || !matches!(
-                proposal.0.acceptance.as_ref().map(|value| &value.accepted_target),
+                proposal.acceptance.as_ref().map(|value| &value.accepted_target),
                 Some(evertrace_domain::semantic::AcceptedProposalTarget::CoreMembership {
                     core_membership_id,
                     membership_revision_id,
@@ -973,14 +1061,13 @@ impl ScenarioCoreState {
             {
                 return Err(StoreError::StoreCorrupt);
             }
-            if proposal.0.eligibility == ProposalEligibility::AutoEligibleFull {
+            if proposal.eligibility == ProposalEligibility::AutoEligibleFull {
                 let authorization = atom
                     .0
                     .user_authorization_provenance
                     .as_ref()
                     .ok_or(StoreError::StoreCorrupt)?;
                 let acceptance = proposal
-                    .0
                     .acceptance
                     .as_ref()
                     .ok_or(StoreError::StoreCorrupt)?;

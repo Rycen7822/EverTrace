@@ -97,7 +97,7 @@ pub use inventory::{
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
-pub use scenario_core::conflict_support_impacts;
+pub use scenario_core::{conflict_support_impacts, core_membership_support_contract};
 pub use segmentation::{
     EpisodeCurrentView, OperationBurstCurrentView, SegmentationCurrentState,
     SegmentationCurrentView, SegmentationReadContext,
@@ -3147,7 +3147,10 @@ pub(crate) struct ProductDeletionIds {
     pub(crate) membership_ids: BTreeSet<evertrace_domain::ids::CoreMembershipId>,
 }
 
-pub(crate) fn product_deletion_ids(deletions: &ObjectDeletionState) -> ProductDeletionIds {
+fn product_deletion_ids(
+    deletions: &ObjectDeletionState,
+    core: &scenario_core::ScenarioCoreState,
+) -> ProductDeletionIds {
     let mut revision_ids = BTreeSet::new();
     let mut atom_ids = BTreeSet::new();
     let mut procedure_ids = BTreeSet::new();
@@ -3166,6 +3169,7 @@ pub(crate) fn product_deletion_ids(deletions: &ObjectDeletionState) -> ProductDe
             }
         }
     }
+    core.close_replaced_memberships(&mut revision_ids, &mut membership_ids);
     ProductDeletionIds {
         revision_ids,
         atom_ids,
@@ -6266,7 +6270,7 @@ impl JournalAdmissionState {
         rows.extend(self.scope_purges.rows()?);
         filter_product_rows(
             rows,
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             repository_closures.iter(),
         )
@@ -6283,7 +6287,7 @@ impl JournalAdmissionState {
     ) -> Result<Vec<ObjectRow>, StoreError> {
         filter_product_rows(
             self.reference_rows_unfiltered(references, include_derived_candidate_rows)?,
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             self.repository_closures.values(),
         )
@@ -6532,7 +6536,7 @@ impl JournalAdmissionState {
             )?);
             for row in filter_product_rows(
                 derived,
-                &self.deletions,
+                &product_deletion_ids(&self.deletions, &self.scenario_core),
                 &self.scope_purges,
                 self.repository_closures.values(),
             )? {
@@ -6651,7 +6655,7 @@ impl JournalAdmissionState {
             row.row_id = format!("object:work:operation_burst:{}", value.revision_id);
             Ok(row)
         };
-        let deleted = product_deletion_ids(&self.deletions);
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
         let contracts = self
             .scenario_core
             .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids);
@@ -7208,7 +7212,7 @@ impl JournalAdmissionState {
                     return Ok(O::Page(Box::new(page)));
                 }
             };
-        let deleted = product_deletion_ids(&self.deletions);
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
         let contracts = self
             .scenario_core
             .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids);
@@ -7856,7 +7860,7 @@ impl JournalAdmissionState {
         }
         context.rows = filter_product_rows(
             rows.into_values().collect(),
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             self.repository_closures.values(),
         )?;
@@ -8713,7 +8717,7 @@ impl JournalAdmissionState {
     }
 
     fn inbox_deleted_products(&self) -> InboxDeletedProducts {
-        let ids = product_deletion_ids(&self.deletions);
+        let ids = product_deletion_ids(&self.deletions, &self.scenario_core);
         InboxDeletedProducts {
             negatives: self.procedure.deleted_negative_ids(&ids.revision_ids),
             contracts: if ids.revision_ids.is_empty() {
@@ -8839,7 +8843,7 @@ impl JournalAdmissionState {
         if limit == 0 || limit > 64 {
             return Err(StoreError::InvalidInput);
         }
-        let deleted = product_deletion_ids(&self.deletions);
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
         let removed_contracts = self
             .scenario_core
             .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids);
@@ -8906,7 +8910,7 @@ impl JournalAdmissionState {
                 let row = self.memory_candidate_row(candidate, &removed_contracts)?;
                 items.extend(filter_product_rows(
                     vec![row],
-                    &self.deletions,
+                    &deleted,
                     &self.scope_purges,
                     self.repository_closures.values(),
                 )?);
@@ -9194,7 +9198,7 @@ impl JournalAdmissionState {
     fn capture_product_rows(&self, rows: Vec<ObjectRow>) -> Result<Vec<ObjectRow>, StoreError> {
         filter_product_rows(
             rows,
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             self.repository_closures.values(),
         )
@@ -9612,7 +9616,7 @@ impl JournalAdmissionState {
         }
         let rows = filter_product_rows(
             rows,
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             self.repository_closures.values(),
         )?;
@@ -9735,7 +9739,7 @@ impl JournalAdmissionState {
         }
         let rows = filter_product_rows(
             rows,
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             repository_closures.iter(),
         )?;
@@ -14188,6 +14192,15 @@ impl JournalAdmissionState {
         error: StoreError,
     ) -> Result<(), StoreError> {
         let has_tombstone = self.deletions.events().next().is_some();
+        let core_deletions = (has_tombstone
+            && payloads.iter().any(|payload| match payload {
+                JournalPayload::CoreMembershipRecorded(_) => true,
+                JournalPayload::RevisionProposalRecorded(proposal) => {
+                    proposal.core_replacement_atom().is_some()
+                }
+                _ => false,
+            }))
+        .then(|| product_deletion_ids(&self.deletions, &self.scenario_core));
         let accepted_root_creates = if has_tombstone {
             payloads
                 .iter()
@@ -14248,11 +14261,8 @@ impl JournalAdmissionState {
                     }
                 }
                 JournalPayload::CoreMembershipRecorded(membership) => {
-                    if self.deletions.events().any(|deletion| {
-                        deletion.target
-                            == (ObjectDeletionTarget::CoreMembership {
-                                core_membership_id: membership.core_membership_id,
-                            })
+                    if core_deletions.as_ref().is_some_and(|ids| {
+                        ids.membership_ids.contains(&membership.core_membership_id)
                     }) {
                         return Err(error);
                     }
@@ -14275,6 +14285,16 @@ impl JournalAdmissionState {
             JournalPayload::RevisionProposalRecorded(value) => Some(value.as_ref()),
             _ => None,
         }) {
+            if let Some(new_atom) = proposal.core_replacement_atom()
+                && let Some((id, _, old_atom, _)) = proposal.core_member_base()
+                && core_deletions.as_ref().is_some_and(|ids| {
+                    ids.membership_ids.contains(&id)
+                        || ids.revision_ids.contains(&old_atom)
+                        || ids.revision_ids.contains(&new_atom)
+                })
+            {
+                return Err(error);
+            }
             self.validate_changed_supports(proposal, payloads, error)?;
             let admission = self.classify_deletion_proposal(proposal)?;
             if let Some(ProposalAcceptanceAuthority::WebAcceptance { intent, .. }) = proposal
@@ -19207,14 +19227,14 @@ impl ReducerState {
         payload_blocks.finish(&mut rows)?;
         filter_product_rows(
             rows,
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             repository_closures.iter(),
         )
     }
 
     fn close_deleted_product_state(&mut self) {
-        let deleted = product_deletion_ids(&self.deletions);
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
         let deleted_proposal_ids = proposal_ids_for_deletion(
             self.proposal_revisions.values().map(|(value, _)| value),
             &deleted,

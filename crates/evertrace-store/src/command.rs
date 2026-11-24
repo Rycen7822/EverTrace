@@ -1667,7 +1667,8 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                     core_membership_id,
                     membership_revision_id,
                 } => {
-                    let withdrawal = proposal.core_withdrawal();
+                    let base = proposal.core_member_base();
+                    let replacement = proposal.core_replacement_atom();
                     let matching = events
                         .iter()
                         .enumerate()
@@ -1678,11 +1679,19 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                                     && value.membership_revision_id == membership_revision_id
                                     && value.created_by_acceptance_ref
                                         == proposal.proposal_revision_id
-                                    && if let Some((id, base, _, scope)) = withdrawal {
+                                    && if let Some((id, base, _, scope)) = base {
                                         id == core_membership_id
-                                            && !value.active
                                             && &value.scope_identity == scope
                                             && value.supersedes_membership_revision_id == Some(base)
+                                            && match replacement {
+                                                Some(atom) => {
+                                                    value.active
+                                                        && value.atom_revision_id == atom
+                                                        && value.authorization_revision_refs
+                                                            == [proposal.proposal_revision_id]
+                                                }
+                                                None => !value.active,
+                                            }
                                     } else {
                                         value.active
                                             && value.authorization_revision_refs
@@ -1697,7 +1706,7 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                     let [membership] = matching.as_slice() else {
                         return Err(StoreError::InvalidInput);
                     };
-                    if let Some((_, _, base, scope)) = withdrawal {
+                    if let Some((_, _, base_atom, scope)) = base {
                         let ProposalAcceptanceAuthority::WebAcceptance {
                             user_source_observation_ref,
                             ..
@@ -1705,15 +1714,24 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                         else {
                             return Err(StoreError::InvalidInput);
                         };
-                        let atom = membership.atom_revision_id;
-                        if withdrawal_atom.replace(atom).is_some() || !events.iter().skip(proposal_index+1).any(|event| {
-                            matches!(&event.payload, JournalPayload::AtomRecorded(value) if value.revision_id == atom
-                                && value.parent_revision_id == Some(base) && value.scope == scope.atom_scope()
-                                && value.lifecycle_status == evertrace_domain::semantic::AtomLifecycleStatus::Deprecated
-                                && value.source_observation_refs.contains(&user_source_observation_ref))
-                        }) {
+                        let retired = events.iter().skip(proposal_index+1).filter_map(|event| {
+                            match &event.payload {
+                                JournalPayload::AtomRecorded(value) if value.parent_revision_id == Some(base_atom)
+                                    && value.scope == scope.atom_scope()
+                                    && (replacement.is_some() || value.revision_id == membership.atom_revision_id)
+                                    && value.lifecycle_status == evertrace_domain::semantic::AtomLifecycleStatus::Deprecated
+                                    && value.source_observation_refs.contains(&user_source_observation_ref) => Some(value.revision_id),
+                                _ => None,
+                            }
+                        }).collect::<Vec<_>>();
+                        let [atom] = retired.as_slice() else {
+                            return Err(StoreError::InvalidInput);
+                        };
+                        if withdrawal_atom.replace(*atom).is_some() {
                             return Err(StoreError::InvalidInput);
                         }
+                    }
+                    if base.is_some() && replacement.is_none() {
                         (membership_revision_id.to_string(), None, None, true)
                     } else {
                         (

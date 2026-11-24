@@ -919,7 +919,7 @@ impl ScopePurgeState {
 
 pub(crate) fn filter_product_rows<'a>(
     rows: Vec<ObjectRow>,
-    deletions: &ObjectDeletionState,
+    deletions: &crate::projections::ProductDeletionIds,
     scope_purges: &ScopePurgeState,
     repository_closures: impl Iterator<Item = &'a crate::projections::RepositoryClosureKeys> + Clone,
 ) -> Result<Vec<ObjectRow>, StoreError> {
@@ -929,9 +929,9 @@ pub(crate) fn filter_product_rows<'a>(
 
 fn filter_object_product_rows(
     rows: Vec<ObjectRow>,
-    deletions: &ObjectDeletionState,
+    deletions: &crate::projections::ProductDeletionIds,
 ) -> Result<Vec<ObjectRow>, StoreError> {
-    if deletions.events.is_empty() {
+    if deletions.revision_ids.is_empty() {
         return Ok(rows);
     }
     let crate::projections::ProductDeletionIds {
@@ -939,7 +939,7 @@ fn filter_object_product_rows(
         atom_ids,
         procedure_ids,
         membership_ids,
-    } = crate::projections::product_deletion_ids(deletions);
+    } = deletions;
     let mut negative_ids = BTreeSet::<ProcedureNegativeEvidenceId>::new();
     let mut support_contracts = BTreeSet::<RevisionId>::new();
     let mut outboxes = Vec::new();
@@ -998,10 +998,10 @@ fn filter_object_product_rows(
         let deleted = row.object_kind.as_deref() != Some(OBJECT_DELETION_LEDGER_KIND)
             && row_product_deleted(
                 &row,
-                &revision_ids,
-                &atom_ids,
-                &procedure_ids,
-                &membership_ids,
+                revision_ids,
+                atom_ids,
+                procedure_ids,
+                membership_ids,
                 &negative_ids,
                 &owned_support_runtime,
             )?;

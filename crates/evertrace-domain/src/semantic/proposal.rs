@@ -1062,7 +1062,9 @@ impl WebAcceptanceIntent {
                 )?,
             ),
             (None, None, None) => (
-                if proposal.core_withdrawal().is_some() {
+                if proposal.core_replacement_atom().is_some() {
+                    "replace_core"
+                } else if proposal.core_withdrawal().is_some() {
                     "withdraw_core"
                 } else {
                     "accept"
@@ -1106,7 +1108,7 @@ impl WebAcceptanceIntent {
         let revision = source.proposal_revision_id;
         match self
             .core_conflict_loser(source)
-            .or_else(|| source.core_withdrawal().map(|(_, _, atom, _)| atom))
+            .or_else(|| source.core_member_base().map(|(_, _, atom, _)| atom))
         {
             Some(atom) => Self::withdrawal_record_identity(atom, id, revision),
             None => format!("web-accept-{id}-{revision}"),
@@ -2034,15 +2036,15 @@ impl RevisionProposal {
     pub fn core_withdrawal(
         &self,
     ) -> Option<(CoreMembershipId, RevisionId, RevisionId, &CoreScopeIdentity)> {
+        (self.operation == ProposalOperation::Deprecate)
+            .then(|| self.core_member_base())
+            .flatten()
+    }
+
+    pub fn core_member_base(
+        &self,
+    ) -> Option<(CoreMembershipId, RevisionId, RevisionId, &CoreScopeIdentity)> {
         let ProposalPayload::CoreMembership(payload) = &self.payload else {
-            return None;
-        };
-        let CoreMembershipProposalPayload::Deprecate {
-            atom_revision_id,
-            scope_identity,
-            ..
-        } = payload.as_ref()
-        else {
             return None;
         };
         let Some(ProposalTargetId::CoreMembership(id)) = self.target_id else {
@@ -2051,9 +2053,16 @@ impl RevisionProposal {
         Some((
             id,
             self.base_revision_id?,
-            *atom_revision_id,
-            scope_identity,
+            payload.current_member_atom()?,
+            payload.scope_identity(),
         ))
+    }
+
+    pub fn core_replacement_atom(&self) -> Option<RevisionId> {
+        match &self.payload {
+            ProposalPayload::CoreMembership(payload) => payload.replacement_atom(),
+            _ => None,
+        }
     }
 
     pub fn validate_edit_candidate(&self, new_proposal: &Self) -> Result<(), SemanticError> {
@@ -2170,11 +2179,6 @@ impl RevisionProposal {
             return Err(SemanticError::InvalidProposal);
         }
         if let Some(acceptance) = &self.acceptance {
-            if matches!(&self.payload, ProposalPayload::CoreMembership(payload)
-                if matches!(payload.as_ref(), CoreMembershipProposalPayload::Replace { .. }))
-            {
-                return Err(SemanticError::InvalidProposal);
-            }
             let conflict = self.core_conflict().is_some();
             if conflict
                 && !(self.eligibility == ProposalEligibility::ManualRequired
@@ -2184,11 +2188,10 @@ impl RevisionProposal {
             {
                 return Err(SemanticError::InvalidProposal);
             }
-            if let Some((id, _, _, _)) = self.core_withdrawal()
-                && (!matches!(
-                    acceptance.authority_basis,
-                    ProposalAcceptanceAuthority::WebAcceptance { .. }
-                ) || !matches!(acceptance.accepted_target, AcceptedProposalTarget::CoreMembership { core_membership_id, .. }
+            if let Some((id, _, _, _)) = self.core_member_base()
+                && (!matches!(&acceptance.authority_basis, ProposalAcceptanceAuthority::WebAcceptance { intent, .. }
+                    if intent.edit().is_none() && intent.reauthorization.is_none() && intent.keep_core_atom.is_none())
+                    || !matches!(acceptance.accepted_target, AcceptedProposalTarget::CoreMembership { core_membership_id, .. }
                         if core_membership_id == id))
             {
                 return Err(SemanticError::InvalidProposal);

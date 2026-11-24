@@ -30,7 +30,7 @@ impl JournalAdmissionState {
                 current,
                 PROJECTION_GENERATION,
             )?],
-            &self.deletions,
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             self.repository_closures.values(),
         )?

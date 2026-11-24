@@ -349,7 +349,7 @@ impl JournalAdmissionState {
             return Err(StoreError::InvalidInput);
         }
         let scope = self.memory_scope_context(query.selection)?;
-        let deleted = product_deletion_ids(&self.deletions);
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
         let contracts = self
             .scenario_core
             .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids);
@@ -557,7 +557,7 @@ impl JournalAdmissionState {
         // is corruption, not a silently shorter page with overstated counts.
         let items = filter_product_rows(
             items,
-            &self.deletions,
+            &deleted,
             &self.scope_purges,
             self.repository_closures.values(),
         )?;

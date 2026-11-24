@@ -1023,20 +1023,78 @@ pub fn accept_core_membership(
         .proposals
         .get(&proposal_id)
         .ok_or(SemanticServiceError::InvalidInput)?;
-    let ProposalPayload::CoreMembership(payload) = &proposal.payload else {
-        return Err(SemanticServiceError::UnsupportedTarget);
-    };
-    let CoreMembershipProposalPayload::Create {
-        atom_revision_id,
-        scope_identity,
-    } = payload.as_ref()
-    else {
-        return Err(SemanticServiceError::UnsupportedTarget);
+    compile_core_membership(
+        view,
+        proposal,
+        context,
+        acceptance_context,
+        atom,
+        membership_id,
+        threshold,
+        None,
+    )
+}
+
+pub(super) fn replace_core_membership(
+    view: &SemanticCurrentView,
+    proposal: &RevisionProposal,
+    context: ProposalCommandContext,
+    authority: AtomAcceptanceContext,
+    old: (&CoreMembership, &Atom),
+    atom: &Atom,
+) -> Result<JournalCommand, SemanticServiceError> {
+    compile_core_membership(
+        view,
+        proposal,
+        context,
+        CoreMembershipAcceptanceContext::Web(authority),
+        atom,
+        old.0.core_membership_id,
+        SupportThresholdSnapshot {
+            minimum_surviving_support: 1,
+            require_authorization: true,
+        },
+        Some(old),
+    )
+    .map(|value| value.command)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_core_membership(
+    view: &SemanticCurrentView,
+    proposal: &RevisionProposal,
+    context: ProposalCommandContext,
+    acceptance_context: CoreMembershipAcceptanceContext,
+    atom: &Atom,
+    membership_id: CoreMembershipId,
+    threshold: SupportThresholdSnapshot,
+    predecessor: Option<(&CoreMembership, &Atom)>,
+) -> Result<AcceptedCoreMembershipCommand, SemanticServiceError> {
+    let (revision, scope_identity) = match predecessor {
+        None => proposal
+            .core_creation()
+            .ok_or(SemanticServiceError::UnsupportedTarget)?,
+        Some((member, old)) => {
+            let (id, base, revision, scope) = proposal
+                .core_member_base()
+                .ok_or(SemanticServiceError::InvalidInput)?;
+            if id != member.core_membership_id
+                || base != member.membership_revision_id
+                || revision != old.revision_id
+                || !scope.matches_protected_conflict_pair(old, atom)
+            {
+                return Err(SemanticServiceError::InvalidInput);
+            }
+            (
+                proposal
+                    .core_replacement_atom()
+                    .ok_or(SemanticServiceError::InvalidInput)?,
+                scope,
+            )
+        }
     };
     if !proposal.status.is_open()
-        || proposal.target_kind != ProposalTargetKind::CoreMembership
-        || proposal.operation != ProposalOperation::Create
-        || *atom_revision_id != atom.revision_id
+        || revision != atom.revision_id
         || atom.validate().is_err()
         || !matches!(
             atom.authority,
@@ -1081,7 +1139,7 @@ pub fn accept_core_membership(
                     ..
                 } => {
                     authorized_scope_ceiling == atom.scope
-                        && scope_identity.reviewable_atom(*atom_revision_id, view.atoms.values())
+                        && scope_identity.reviewable_atom(revision, view.atoms.values())
                             == Some(atom)
                 }
                 _ => false,
@@ -1127,39 +1185,45 @@ pub fn accept_core_membership(
             )?
         }
     };
-    let support_refs = vec![atom.revision_id];
-    let authorization_refs = vec![accepted.proposal_revision_id];
+    if let Some((_, old)) = predecessor {
+        let Some(audit) = &accepted.acceptance else {
+            return Err(SemanticServiceError::InvalidInput);
+        };
+        let ProposalAcceptanceAuthority::WebAcceptance {
+            user_source_observation_ref,
+            ..
+        } = &audit.authority_basis
+        else {
+            return Err(SemanticServiceError::InvalidInput);
+        };
+        let retired = old
+            .core_withdrawal_successor(
+                RevisionId::new_v7(),
+                *user_source_observation_ref,
+                context.occurred_at_us,
+            )
+            .map_err(|_| SemanticServiceError::InvalidInput)?;
+        payloads.push(JournalPayload::AtomRecorded(Box::new(retired)));
+    }
     let membership = CoreMembership {
         core_membership_id: membership_id,
         membership_revision_id,
         atom_revision_id: atom.revision_id,
         scope_identity: scope,
         support_contract_ref,
-        authorization_revision_refs: authorization_refs.clone(),
-        supersedes_membership_revision_id: None,
+        authorization_revision_refs: vec![accepted.proposal_revision_id],
+        supersedes_membership_revision_id: predecessor
+            .map(|(previous, _)| previous.membership_revision_id),
         created_by_acceptance_ref: accepted.proposal_revision_id,
         active: true,
     };
-    let contract = GlobalSuccessorSupportContract {
-        support_contract_revision_id: support_contract_ref,
-        successor_revision_or_membership_ref: membership_revision_id.to_string(),
-        evidence_cohort_hash: digest_revisions("evertrace.support.cohort", &support_refs)?,
-        applicability_contract_hash: sha256(
-            "evertrace.support.applicability",
-            1,
-            &CanonicalValue::String(
-                serde_json::to_string(&atom.applicability_expr)
-                    .map_err(|_| SemanticServiceError::InvalidInput)?,
-            ),
-        )
-        .map_err(|_| SemanticServiceError::InvalidInput)?,
-        support_revision_refs: support_refs.clone(),
-        authorization_revision_refs: authorization_refs,
-        support_threshold_snapshot: threshold,
-        promotion_proposal_revision_id: accepted.proposal_revision_id,
-        promotion_validator_revision: 1,
-        created_at_us: context.occurred_at_us,
-    };
+    let contract = evertrace_store::projections::core_membership_support_contract(
+        &membership,
+        atom,
+        threshold,
+        context.occurred_at_us,
+    )
+    .map_err(|_| SemanticServiceError::InvalidInput)?;
     let validation = GlobalSupportValidationEvent {
         validation_revision_id: RevisionId::new_v7(),
         support_contract_ref,
@@ -1167,7 +1231,7 @@ pub fn accept_core_membership(
         dependency_generation: 1,
         state: GlobalSupportState::Valid,
         provenance_degraded: false,
-        surviving_support_refs: support_refs,
+        surviving_support_refs: vec![atom.revision_id],
         invalid_or_missing_refs: Vec::new(),
         trigger_refs: Vec::new(),
         validator_revision: 1,
