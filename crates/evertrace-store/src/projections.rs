@@ -3944,7 +3944,10 @@ fn read_dependencies_with_support(
             {
                 refs.insert(atom_revision_id.to_string());
                 refs.extend(value.base_revision_id.map(|revision| revision.to_string()));
-            } else if let Some((left, right, _)) = value.core_conflict() {
+            } else if let Some((left, right, _)) = value
+                .core_conflict()
+                .or_else(|| value.core_conflict_declaration())
+            {
                 refs.extend([left.to_string(), right.to_string()]);
             }
             if let ProposalPayload::Procedure(method) = &value.payload {
@@ -11522,6 +11525,11 @@ fn proposal_references_repository_closure(
                 left_atom_revision_id,
                 right_atom_revision_id,
                 scope_identity,
+            }
+            | CoreMembershipProposalPayload::DeclareConflict {
+                left_atom_revision_id,
+                right_atom_revision_id,
+                scope_identity,
             } => {
                 revisions.contains(left_atom_revision_id)
                     || revisions.contains(right_atom_revision_id)
@@ -14267,13 +14275,21 @@ impl JournalAdmissionState {
                 if !admission.permits_web_acceptance(intent.reauthorization.as_deref()) {
                     return Err(error);
                 }
-                if let Some(keep) = intent.keep_core_atom
-                    && self.atom_revisions.get(&keep).is_none_or(|(atom, _)| {
-                        self.deletions
-                            .current(ObjectDeletionTarget::Atom {
-                                atom_id: atom.atom_id,
-                            })
-                            .is_some()
+                let declared = proposal
+                    .core_conflict_declaration()
+                    .map(|(left, right, _)| [left, right]);
+                if intent
+                    .keep_core_atom
+                    .into_iter()
+                    .chain(declared.into_iter().flatten())
+                    .any(|id| {
+                        self.atom_revisions.get(&id).is_none_or(|(atom, _)| {
+                            self.deletions
+                                .current(ObjectDeletionTarget::Atom {
+                                    atom_id: atom.atom_id,
+                                })
+                                .is_some()
+                        })
                     })
                 {
                     return Err(error);
@@ -14780,13 +14796,20 @@ impl JournalAdmissionState {
                 )?;
                 self.recall_conflicts.take();
             }
-            JournalPayload::RevisionProposalRecorded(value) => semantic::record_proposal(
-                &mut self.proposals,
-                &mut self.proposal_revisions,
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
+            JournalPayload::RevisionProposalRecorded(value) => {
+                if value.status == ProposalStatus::Accepted
+                    && value.core_conflict_declaration().is_some()
+                {
+                    self.recall_conflicts.take();
+                }
+                semantic::record_proposal(
+                    &mut self.proposals,
+                    &mut self.proposal_revisions,
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?;
+            }
             payload @ (JournalPayload::ProcedureRevisionRecorded(_)
             | JournalPayload::ProcedureStateRecorded(_)
             | JournalPayload::ProcedureUsageRecorded(_)
@@ -15035,8 +15058,12 @@ pub(crate) fn proposal_targets_deleted(
         || matches!(&proposal.payload, ProposalPayload::CoreMembership(payload)
             if matches!(payload.as_ref(), CoreMembershipProposalPayload::Deprecate { atom_revision_id, .. }
                 if revisions.contains(atom_revision_id)))
+        || proposal
+            .core_conflict_declaration()
+            .is_some_and(|(left, right, _)| revisions.contains(&left) || revisions.contains(&right))
         || proposal.acceptance.as_ref().is_some_and(|acceptance| {
             match &acceptance.accepted_target {
+                AcceptedProposalTarget::CoreConflict => false,
                 AcceptedProposalTarget::Atom { atom_id, .. } => atom_ids.contains(atom_id),
                 AcceptedProposalTarget::Procedure { procedure_id, .. } => {
                     procedure_ids.contains(procedure_id)
@@ -20610,15 +20637,26 @@ impl ProjectionWorker {
             };
             return Ok((output, current_epoch, None));
         }
-        let reconcile_core = delta.iter().any(|row| {
-            matches!(
-                row.event_type.as_str(),
-                ATOM_RECORDED_EVENT_TYPE
-                    | "core_membership_recorded_v1"
-                    | "global_support_contract_recorded_v1"
-                    | "global_support_validation_recorded_v1"
-            )
-        });
+        let reconcile_core = delta.iter().try_fold(false, |found, row| {
+            if found
+                || matches!(
+                    row.event_type.as_str(),
+                    ATOM_RECORDED_EVENT_TYPE
+                        | "core_membership_recorded_v1"
+                        | "global_support_contract_recorded_v1"
+                        | "global_support_validation_recorded_v1"
+                )
+            {
+                return Ok(true);
+            }
+            if row.event_type == "revision_proposal_recorded_v1"
+                && let JournalPayload::RevisionProposalRecorded(value) = row.payload()?
+            {
+                return Ok(value.status == ProposalStatus::Accepted
+                    && value.core_conflict_declaration().is_some());
+            }
+            Ok::<_, StoreError>(false)
+        })?;
         let reconcile_recall = reconcile_core;
         let reconcile_wiki = reconcile_core;
         let reconcile_procedure_effect = delta.iter().any(|row| {

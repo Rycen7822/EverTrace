@@ -1572,6 +1572,38 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
             .ok_or(StoreError::InvalidInput)?;
         let (successor_ref, expected_support_refs, expected_contract_ref, forbid_support_contract) =
             match acceptance.accepted_target.clone() {
+                evertrace_domain::semantic::AcceptedProposalTarget::CoreConflict => {
+                    let observation = acceptance
+                        .acceptance_event_ref
+                        .parse()
+                        .map_err(|_| StoreError::InvalidInput)?;
+                    if events.iter().any(|event| match &event.payload {
+                        JournalPayload::SourceReceiptRecorded(_)
+                        | JournalPayload::SourceObservationRecorded(_)
+                        | JournalPayload::SourceIngestWatermark(_)
+                        | JournalPayload::RevisionProposalRecorded(_)
+                        | JournalPayload::GlobalSupportValidationRecorded(_) => false,
+                        JournalPayload::EvidenceSurfaceRecorded(value) => {
+                            value.source_observation_revision_ref != observation
+                        }
+                        JournalPayload::DirtyTarget(value) => match value.target_kind {
+                            DirtyTargetKind::RuntimeJob => false,
+                            DirtyTargetKind::EvidenceSurface
+                            | DirtyTargetKind::PhysicalNormalization => {
+                                value.target_id != acceptance.acceptance_event_ref
+                            }
+                            _ => true,
+                        },
+                        JournalPayload::OutboxEnqueued(value) => {
+                            value.dirty.target_kind != DirtyTargetKind::RuntimeJob
+                        }
+                        JournalPayload::JobState(value) => value.kind != "support_closure",
+                        _ => true,
+                    }) {
+                        return Err(StoreError::InvalidInput);
+                    }
+                    continue;
+                }
                 evertrace_domain::semantic::AcceptedProposalTarget::Atom {
                     atom_id,
                     atom_revision_id,

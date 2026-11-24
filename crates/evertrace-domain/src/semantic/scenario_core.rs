@@ -188,7 +188,7 @@ impl CoreScopeIdentity {
             }
     }
 
-    pub fn admits_web_conflict(&self, left: &Atom, right: &Atom) -> bool {
+    pub fn matches_protected_conflict_pair(&self, left: &Atom, right: &Atom) -> bool {
         left.atom_id != right.atom_id
             && [left, right].iter().all(|atom| {
                 self.permits_atom(atom)
@@ -204,6 +204,10 @@ impl CoreScopeIdentity {
                             ) && proof.authorized_scope_ceiling == atom.scope
                         })
             })
+    }
+
+    pub fn admits_web_conflict(&self, left: &Atom, right: &Atom) -> bool {
+        self.matches_protected_conflict_pair(left, right)
             && (left.contradicts_revision_refs.contains(&right.revision_id)
                 || right.contradicts_revision_refs.contains(&left.revision_id))
     }

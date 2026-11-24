@@ -426,30 +426,31 @@ impl HumanAcceptanceService {
         }
         let service =
             crate::HumanGovernanceService::new(self.writer.clone(), self.effective_config_hash);
-        let accessible = if intent.keep_core_atom.is_some() {
-            service
-                .web_core_conflict_current_at(snapshot, view, reviewed)
-                .await?
-        } else if intent.is_plain_global_creation(reviewed) {
-            service
-                .web_global_creation_current_at(snapshot, view, reviewed)
-                .await?
-        } else if reviewed.core_withdrawal().is_some() {
-            service.proposal_accessible(snapshot, reviewed).await?
-                && service
-                    .web_core_anchor_at(snapshot, view, reviewed)
+        let accessible =
+            if intent.keep_core_atom.is_some() || reviewed.core_conflict_declaration().is_some() {
+                service
+                    .web_core_conflict_current_at(snapshot, view, reviewed)
                     .await?
-                    .is_some()
-        } else if reviewed.support_atom_validation().is_some()
-            || reviewed.procedure_support_replacement().is_some()
-            || reviewed.operation == ProposalOperation::Deprecate
-        {
-            service
-                .web_support_proposal_current_at(snapshot, view, reviewed)
-                .await?
-        } else {
-            service.proposal_accessible(snapshot, reviewed).await?
-        };
+            } else if intent.is_plain_global_creation(reviewed) {
+                service
+                    .web_global_creation_current_at(snapshot, view, reviewed)
+                    .await?
+            } else if reviewed.core_withdrawal().is_some() {
+                service.proposal_accessible(snapshot, reviewed).await?
+                    && service
+                        .web_core_anchor_at(snapshot, view, reviewed)
+                        .await?
+                        .is_some()
+            } else if reviewed.support_atom_validation().is_some()
+                || reviewed.procedure_support_replacement().is_some()
+                || reviewed.operation == ProposalOperation::Deprecate
+            {
+                service
+                    .web_support_proposal_current_at(snapshot, view, reviewed)
+                    .await?
+            } else {
+                service.proposal_accessible(snapshot, reviewed).await?
+            };
         if !accessible
             || (intent.reauthorization.is_some()
                 && !global_atom_creation_support_current(snapshot, view, reviewed)?)
@@ -559,6 +560,9 @@ impl HumanAcceptanceService {
             WEB_CONFLICT_SUPPORT_REVISION, web_conflict_support_seeds,
         };
         let mut seeds = std::collections::BTreeSet::new();
+        if let Some((left, right, _)) = reviewed.core_conflict_declaration() {
+            seeds.extend([left, right]);
+        }
         for event in &mut accepted_events {
             let JournalPayload::AtomRecorded(atom) = &event.payload else {
                 continue;
@@ -622,7 +626,28 @@ impl HumanAcceptanceService {
         context: ProposalCommandContext,
         authority: AtomAcceptanceContext,
     ) -> Result<Vec<evertrace_store::JournalEventDraft>, HumanGovernanceError> {
-        let accepted = if let AtomAcceptanceContext::Web {
+        let accepted = if reviewed.core_conflict_declaration().is_some() {
+            use super::proposal::{accepted_proposal_successor, payload_command};
+            accepted_proposal_successor(
+                reviewed,
+                &context,
+                &authority,
+                RevisionId::new_v7(),
+                AcceptedProposalTarget::CoreConflict,
+            )
+            .and_then(|(accepted, mut payloads)| {
+                let resolution = accepted
+                    .resolution_after_declaration(
+                        RevisionProposalId::new_v7(),
+                        RevisionId::new_v7(),
+                    )
+                    .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
+                payloads.push(JournalPayload::RevisionProposalRecorded(Box::new(
+                    resolution,
+                )));
+                payload_command(context, payloads)
+            })
+        } else if let AtomAcceptanceContext::Web {
             intent,
             observation,
             ..
@@ -823,7 +848,7 @@ impl HumanAcceptanceService {
                 reason: "web_acceptance_requires_reauthorization",
             });
         }
-        if (intent.keep_core_atom.is_some()
+        if ((intent.keep_core_atom.is_some() || proposal.core_conflict_declaration().is_some())
             && !service
                 .web_core_conflict_current_at(&snapshot, &view, proposal)
                 .await?)
@@ -2359,7 +2384,12 @@ fn proposal_scope(
                 .core_creation()
                 .map(|(atom, _)| atom)
                 .or_else(|| proposal.core_withdrawal().map(|(_, _, atom, _)| atom))
-                .or_else(|| proposal.core_conflict().map(|(left, _, _)| left))
+                .or_else(|| {
+                    proposal
+                        .core_conflict()
+                        .or_else(|| proposal.core_conflict_declaration())
+                        .map(|(left, _, _)| left)
+                })
                 .ok_or(HumanGovernanceError::InvalidInput)?;
             view.atom_revisions
                 .get(&revision)
@@ -3246,7 +3276,7 @@ fn verify_edit_acceptance_cohort(
                 _ => return Err(HumanGovernanceError::Store),
             }
         }
-        AcceptedProposalTarget::CoreMembership { .. } => {
+        AcceptedProposalTarget::CoreMembership { .. } | AcceptedProposalTarget::CoreConflict => {
             return Err(HumanGovernanceError::Store);
         }
     }

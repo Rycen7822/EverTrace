@@ -1402,6 +1402,11 @@ pub enum CoreMembershipProposalPayload {
         scope_identity: CoreScopeIdentity,
         reason: String,
     },
+    DeclareConflict {
+        left_atom_revision_id: RevisionId,
+        right_atom_revision_id: RevisionId,
+        scope_identity: CoreScopeIdentity,
+    },
     ResolveConflict {
         left_atom_revision_id: RevisionId,
         right_atom_revision_id: RevisionId,
@@ -1416,13 +1421,17 @@ impl CoreMembershipProposalPayload {
                 atom_revision_id,
                 scope_identity,
             } => Some((*atom_revision_id, scope_identity)),
-            Self::Deprecate { .. } | Self::ResolveConflict { .. } => None,
+            Self::Deprecate { .. }
+            | Self::DeclareConflict { .. }
+            | Self::ResolveConflict { .. } => None,
         }
     }
 
     pub fn operation(&self) -> ProposalOperation {
         match self {
-            Self::Create { .. } | Self::ResolveConflict { .. } => ProposalOperation::Create,
+            Self::Create { .. } | Self::DeclareConflict { .. } | Self::ResolveConflict { .. } => {
+                ProposalOperation::Create
+            }
             Self::Deprecate { .. } => ProposalOperation::Deprecate,
         }
     }
@@ -1431,6 +1440,7 @@ impl CoreMembershipProposalPayload {
         match self {
             Self::Create { scope_identity, .. }
             | Self::Deprecate { scope_identity, .. }
+            | Self::DeclareConflict { scope_identity, .. }
             | Self::ResolveConflict { scope_identity, .. } => scope_identity,
         }
     }
@@ -1516,6 +1526,15 @@ impl ProposalPayload {
             (ProposalTargetKind::Procedure, Self::Procedure(payload)) => payload.draft().validate(),
             (ProposalTargetKind::CoreMembership, Self::CoreMembership(payload)) => {
                 match payload.as_ref() {
+                    CoreMembershipProposalPayload::DeclareConflict {
+                        left_atom_revision_id,
+                        right_atom_revision_id,
+                        scope_identity,
+                    } if left_atom_revision_id >= right_atom_revision_id
+                        || *scope_identity != CoreScopeIdentity::Global =>
+                    {
+                        Err(SemanticError::InvalidProposal)
+                    }
                     CoreMembershipProposalPayload::ResolveConflict {
                         left_atom_revision_id,
                         right_atom_revision_id,
@@ -1648,6 +1667,7 @@ pub enum AcceptedProposalTarget {
         core_membership_id: CoreMembershipId,
         membership_revision_id: RevisionId,
     },
+    CoreConflict,
     Procedure {
         procedure_id: ProcedureId,
         procedure_revision_id: RevisionId,
@@ -1665,6 +1685,7 @@ impl ProposalAcceptance {
                 structure_hash,
             } => Some((atom_id, atom_revision_id, structure_hash)),
             AcceptedProposalTarget::CoreMembership { .. }
+            | AcceptedProposalTarget::CoreConflict
             | AcceptedProposalTarget::Procedure { .. } => None,
         }
     }
@@ -1909,6 +1930,69 @@ impl RevisionProposal {
         ))
     }
 
+    pub fn core_conflict_declaration(
+        &self,
+    ) -> Option<(RevisionId, RevisionId, &CoreScopeIdentity)> {
+        let ProposalPayload::CoreMembership(payload) = &self.payload else {
+            return None;
+        };
+        let CoreMembershipProposalPayload::DeclareConflict {
+            left_atom_revision_id,
+            right_atom_revision_id,
+            scope_identity,
+        } = payload.as_ref()
+        else {
+            return None;
+        };
+        Some((
+            *left_atom_revision_id,
+            *right_atom_revision_id,
+            scope_identity,
+        ))
+    }
+
+    pub fn declares_core_conflict(&self, left: RevisionId, right: RevisionId) -> bool {
+        self.status == ProposalStatus::Accepted
+            && self
+                .core_conflict_declaration()
+                .is_some_and(|(a, b, _)| (a, b) == (left.min(right), left.max(right)))
+    }
+
+    pub fn resolution_after_declaration(
+        &self,
+        proposal_id: RevisionProposalId,
+        revision_id: RevisionId,
+    ) -> Result<Self, SemanticError> {
+        let (left, right, scope) = self
+            .core_conflict_declaration()
+            .ok_or(SemanticError::InvalidProposal)?;
+        let audit = self
+            .acceptance
+            .as_ref()
+            .ok_or(SemanticError::InvalidProposal)?;
+        let mut next = self.clone();
+        next.proposal_id = proposal_id;
+        next.proposal_revision_id = revision_id;
+        next.parent_proposal_revision_id = None;
+        next.payload = ProposalPayload::CoreMembership(Box::new(
+            CoreMembershipProposalPayload::ResolveConflict {
+                left_atom_revision_id: left,
+                right_atom_revision_id: right,
+                scope_identity: scope.clone(),
+            },
+        ));
+        next.status = ProposalStatus::Pending;
+        next.waiting_on.clear();
+        next.review_reason = None;
+        next.created_by = ProposalCreatedBy::System;
+        next.acceptance = None;
+        next.created_at_us = audit.accepted_at_us;
+        next.reviewed_at_us = None;
+        next.fingerprint = next.recompute_fingerprint()?;
+        next.validate()?;
+        Ok(next)
+    }
+
     pub fn core_withdrawal(
         &self,
     ) -> Option<(CoreMembershipId, RevisionId, RevisionId, &CoreScopeIdentity)> {
@@ -2001,7 +2085,8 @@ impl RevisionProposal {
             (ProposalPayload::CoreMembership(payload), operation)
                 if payload.operation() == operation =>
             {
-                if operation == ProposalOperation::Deprecate
+                if (operation == ProposalOperation::Deprecate
+                    || self.core_conflict_declaration().is_some())
                     && self.eligibility != ProposalEligibility::ManualRequired
                 {
                     return Err(SemanticError::InvalidProposal);
@@ -2064,20 +2149,29 @@ impl RevisionProposal {
                 return Err(SemanticError::InvalidProposal);
             }
             acceptance.validate()?;
-            let target_matches = conflict
-                || matches!(
-                    (self.target_kind, &acceptance.accepted_target),
-                    (
-                        ProposalTargetKind::Atom,
-                        AcceptedProposalTarget::Atom { .. }
-                    ) | (
-                        ProposalTargetKind::CoreMembership,
-                        AcceptedProposalTarget::CoreMembership { .. }
-                    ) | (
-                        ProposalTargetKind::Procedure,
-                        AcceptedProposalTarget::Procedure { .. }
+            let declaration = self.core_conflict_declaration().is_some();
+            let target_matches = if declaration {
+                matches!(
+                    acceptance.accepted_target,
+                    AcceptedProposalTarget::CoreConflict
+                ) && matches!(&acceptance.authority_basis, ProposalAcceptanceAuthority::WebAcceptance { intent, .. }
+                        if intent.edit().is_none() && intent.reauthorization.is_none() && intent.keep_core_atom.is_none())
+            } else {
+                conflict
+                    || matches!(
+                        (self.target_kind, &acceptance.accepted_target),
+                        (
+                            ProposalTargetKind::Atom,
+                            AcceptedProposalTarget::Atom { .. }
+                        ) | (
+                            ProposalTargetKind::CoreMembership,
+                            AcceptedProposalTarget::CoreMembership { .. }
+                        ) | (
+                            ProposalTargetKind::Procedure,
+                            AcceptedProposalTarget::Procedure { .. }
+                        )
                     )
-                );
+            };
             if !target_matches
                 || acceptance.reviewed_fingerprint != self.fingerprint
                 || acceptance.reviewed_proposal_revision_id == self.proposal_revision_id

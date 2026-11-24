@@ -1939,7 +1939,8 @@ async fn read_proposal_review(
             });
     if edit.is_none()
         && let Some(review) = item.as_ref().and_then(|item| item.proposal_review.as_ref())
-        && WebAcceptanceIntent::core_conflict_digest(&review.proposal, page.frontier).is_some()
+        && (review.proposal.core_conflict_declaration().is_some()
+            || WebAcceptanceIntent::core_conflict_digest(&review.proposal, page.frontier).is_some())
     {
         web_accept_available =
             Box::pin(service.web_core_conflict_current(&review.proposal, page.frontier)).await?;

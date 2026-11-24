@@ -409,6 +409,20 @@ fn semantic_relation_rows(
     }
     for proposal in proposals {
         proposal.validate().map_err(|_| StoreError::InvalidInput)?;
+        if let Some((left, right, _)) = proposal.core_conflict_declaration()
+            && proposal.declares_core_conflict(left, right)
+        {
+            if atom_revisions.contains(&left) && atom_revisions.contains(&right) {
+                insert(
+                    &mut rows,
+                    SemanticRelationKind::AtomContradicts,
+                    left,
+                    right,
+                );
+            } else if !omit_absent_atom_edges {
+                return Err(StoreError::InvalidInput);
+            }
+        }
         if let Some(parent) = proposal.parent_proposal_revision_id {
             require_target(&proposal_revisions, parent)?;
             insert(

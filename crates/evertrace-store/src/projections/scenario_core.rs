@@ -1473,10 +1473,15 @@ pub(super) fn unresolved_conflicts<'a>(
     let pair = |a, b| (std::cmp::min(a, b), std::cmp::max(a, b));
     // An ordinary correction does not clear historical refutation. Only the protected verdict clears these exact edges.
     let mut resolved = BTreeSet::new();
-    for proposal in proposals.filter(|proposal| proposal.core_conflict().is_some()) {
+    let mut declared = Vec::new();
+    for proposal in proposals {
         let Some(acceptance) = &proposal.acceptance else {
             continue;
         };
+        if let Some((left, right, _)) = proposal.core_conflict_declaration() {
+            declared.push((left, right));
+            continue;
+        }
         let ProposalAcceptanceAuthority::WebAcceptance { intent, .. } = &acceptance.authority_basis
         else {
             continue;
@@ -1490,6 +1495,11 @@ pub(super) fn unresolved_conflicts<'a>(
         }
     }
     let mut values = BTreeSet::new();
+    for (left, right) in declared {
+        if retained(&left) && retained(&right) && !resolved.contains(&(left, right)) {
+            values.extend([left, right]);
+        }
+    }
     for atom in atoms {
         for contradicted in &atom.contradicts_revision_refs {
             if !resolved.contains(&pair(atom.revision_id, *contradicted)) && retained(contradicted)

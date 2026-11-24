@@ -330,7 +330,8 @@ impl McpActionService {
                 let reason = match core {
                     CoreMembershipProposalPayload::Create { .. } => "core_nomination_unavailable",
                     CoreMembershipProposalPayload::Deprecate { .. } => "core_removal_unavailable",
-                    CoreMembershipProposalPayload::ResolveConflict { .. } => {
+                    CoreMembershipProposalPayload::DeclareConflict { .. }
+                    | CoreMembershipProposalPayload::ResolveConflict { .. } => {
                         "core_conflict_unavailable"
                     }
                 };
@@ -487,8 +488,9 @@ impl McpActionService {
                 atom_revision_id,
                 scope_identity,
             } => {
-                let Some(atom) =
-                    scope_identity.reviewable_atom(*atom_revision_id, view.atoms.values())
+                let Some(atom) = scope_identity
+                    .reviewable_atom(*atom_revision_id, view.atoms.values())
+                    .filter(|_| !view.unresolved_conflicts().contains(atom_revision_id))
                 else {
                     return Ok(None);
                 };
@@ -506,6 +508,11 @@ impl McpActionService {
                 left_atom_revision_id,
                 right_atom_revision_id,
                 ..
+            }
+            | CoreMembershipProposalPayload::DeclareConflict {
+                left_atom_revision_id,
+                right_atom_revision_id,
+                ..
             } => {
                 let (Some(left), Some(right)) = (
                     current(left_atom_revision_id),
@@ -513,13 +520,15 @@ impl McpActionService {
                 ) else {
                     return Ok(None);
                 };
-                if !left
-                    .contradicts_revision_refs
-                    .contains(right_atom_revision_id)
-                    && !right
-                        .contradicts_revision_refs
-                        .contains(left_atom_revision_id)
-                {
+                let known = identity.admits_web_conflict(left, right)
+                    || view.proposals.values().any(|proposal| {
+                        proposal.declares_core_conflict(left.revision_id, right.revision_id)
+                    });
+                let declare = matches!(
+                    payload,
+                    CoreMembershipProposalPayload::DeclareConflict { .. }
+                );
+                if declare == known || !identity.matches_protected_conflict_pair(left, right) {
                     return Ok(None);
                 }
                 (left, Some(right))

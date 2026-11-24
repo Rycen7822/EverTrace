@@ -65,8 +65,8 @@ impl HumanGovernanceService {
         proposal: &RevisionProposal,
         frontier: u64,
     ) -> Result<Option<HumanSemanticDetail>, HumanGovernanceError> {
-        if !matches!(&proposal.payload, ProposalPayload::CoreMembership(payload)
-            if !matches!(payload.as_ref(), CoreMembershipProposalPayload::ResolveConflict { .. }))
+        if !matches!(&proposal.payload, ProposalPayload::CoreMembership(payload) if matches!(payload.as_ref(),
+            CoreMembershipProposalPayload::Create { .. } | CoreMembershipProposalPayload::Deprecate { .. }))
         {
             return Ok(None);
         }
@@ -97,7 +97,9 @@ impl HumanGovernanceService {
             CoreMembershipProposalPayload::Create {
                 atom_revision_id,
                 scope_identity,
-            } => scope_identity.reviewable_atom(*atom_revision_id, view.atoms.values()),
+            } => scope_identity
+                .reviewable_atom(*atom_revision_id, view.atoms.values())
+                .filter(|_| !view.unresolved_conflicts().contains(atom_revision_id)),
             CoreMembershipProposalPayload::Deprecate { .. } => {
                 let Some((atom, _, row)) = core_withdrawal_base(snapshot, view, proposal)? else {
                     return Ok(None);
@@ -108,7 +110,8 @@ impl HumanGovernanceService {
                     Err(_) => return Err(HumanGovernanceError::Store),
                 }
             }
-            CoreMembershipProposalPayload::ResolveConflict { .. } => None,
+            CoreMembershipProposalPayload::DeclareConflict { .. }
+            | CoreMembershipProposalPayload::ResolveConflict { .. } => None,
         };
         let Some(atom) = atom else { return Ok(None) };
         let reference = atom.revision_id.to_string();
@@ -163,7 +166,8 @@ impl HumanGovernanceService {
         view: &SemanticCurrentView,
         proposal: &RevisionProposal,
     ) -> Result<bool, HumanGovernanceError> {
-        let Some((left, right, scope)) = proposal.core_conflict() else {
+        let declaration = proposal.core_conflict_declaration();
+        let Some((left, right, scope)) = declaration.or_else(|| proposal.core_conflict()) else {
             return Ok(false);
         };
         let current = |revision| {
@@ -173,7 +177,11 @@ impl HumanGovernanceService {
         let (Some(left), Some(right)) = (current(left), current(right)) else {
             return Ok(false);
         };
-        if !scope.admits_web_conflict(left, right) {
+        let known = scope.admits_web_conflict(left, right)
+            || view.proposals.values().any(|proposal| {
+                proposal.declares_core_conflict(left.revision_id, right.revision_id)
+            });
+        if !scope.matches_protected_conflict_pair(left, right) || known == declaration.is_some() {
             return Ok(false);
         }
         self.proposal_accessible(snapshot, proposal).await

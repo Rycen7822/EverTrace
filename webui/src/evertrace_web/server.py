@@ -906,7 +906,7 @@ def _uuid7(value):
 def core_conflict_payload(item):
     review = item.get("proposal_review") if item is not None else None
     payload = review["proposal"]["payload"] if review else None
-    if payload and payload["kind"] == "core_membership" and payload["value"]["action"] == "resolve_conflict":
+    if payload and payload["kind"] == "core_membership" and payload["value"]["action"] in ("declare_conflict", "resolve_conflict"):
         return payload["value"]
     return None
 

@@ -538,6 +538,11 @@ fn proposal_diff(item: &HumanSnapshotItem, language: crate::Language) -> Vec<Str
                     left_atom_revision_id,
                     right_atom_revision_id,
                     ..
+                }
+                | CoreMembershipProposalPayload::DeclareConflict {
+                    left_atom_revision_id,
+                    right_atom_revision_id,
+                    ..
                 } => {
                     changed(
                         language,

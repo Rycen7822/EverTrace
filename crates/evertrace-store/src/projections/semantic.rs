@@ -609,6 +609,15 @@ pub(crate) fn validate_command_boundary<'a>(
         _ => None,
     }) {
         let acceptance = accepted.acceptance.as_ref().ok_or(error)?;
+        if let Some((left, right, _)) = accepted.core_conflict_declaration() {
+            let (_, at, config, _) = events.iter().find(|(payload,_,_,_)| matches!(payload,
+                JournalPayload::RevisionProposalRecorded(value) if value.proposal_revision_id == accepted.proposal_revision_id
+            )).ok_or(error)?;
+            let impacts =
+                current_support.conflict_support_impacts(&BTreeSet::from([left, right]), true)?;
+            current_support
+                .validate_deletion_support_fanout(&impacts, *at, *config, &payloads, error)?;
+        }
         let expected_original_id =
             exact_edit_pairs
                 .iter()
@@ -1210,6 +1219,12 @@ fn validate_web_acceptance_boundary(
             return Err(error);
         };
         if identity.reviewable_atom(revision, atoms.values().map(|(atom, _)| atom)).is_none()
+            || proposals.values().any(|(candidate,_)| candidate.status == ProposalStatus::Accepted
+                && candidate.core_conflict_declaration().is_some_and(|(left,right,_)| {
+                    let other = if revision == left { right } else if revision == right { left } else { return false };
+                    atoms.values().any(|(atom,_)| atom.revision_id == other
+                        && atom.lifecycle_status == AtomLifecycleStatus::Active)
+                }))
             || !payloads.iter().any(|payload| matches!(payload, JournalPayload::CoreMembershipRecorded(membership)
                 if membership.core_membership_id == core_membership_id && membership.membership_revision_id == membership_revision_id
                     && membership.atom_revision_id == revision && &membership.scope_identity == identity
@@ -1246,6 +1261,51 @@ fn validate_web_acceptance_boundary(
     {
         return Err(error);
     }
+    if let Some((left, right, identity)) = reviewed.core_conflict_declaration() {
+        let current = |revision| {
+            atoms
+                .values()
+                .find_map(|(atom, _)| (atom.revision_id == revision).then_some(atom))
+        };
+        let (a, b) = (current(left).ok_or(error)?, current(right).ok_or(error)?);
+        let sources: BTreeSet<_> = a
+            .source_observation_refs
+            .iter()
+            .chain(&b.source_observation_refs)
+            .map(ToString::to_string)
+            .collect();
+        if !sources.iter().eq(&proposal.source_cohort_refs)
+            || proposal.evidence_refs != proposal.source_cohort_refs
+            || !identity.matches_protected_conflict_pair(a, b)
+            || identity.admits_web_conflict(a, b)
+            || proposals
+                .values()
+                .any(|(prior, _)| prior.declares_core_conflict(left, right))
+        {
+            return Err(error);
+        }
+        let mut followups = payloads.iter().filter_map(|payload| match payload {
+            JournalPayload::RevisionProposalRecorded(value)
+                if value.proposal_id != proposal.proposal_id =>
+            {
+                Some(value.as_ref())
+            }
+            _ => None,
+        });
+        let resolution = followups.next().ok_or(error)?;
+        if followups.next().is_some()
+            || proposals.contains_key(&resolution.proposal_id)
+            || *resolution
+                != proposal
+                    .resolution_after_declaration(
+                        resolution.proposal_id,
+                        resolution.proposal_revision_id,
+                    )
+                    .map_err(|_| error)?
+        {
+            return Err(error);
+        }
+    }
     if let Some(loser) = intent.core_conflict_loser(reviewed) {
         let (left, right, identity) = reviewed.core_conflict().ok_or(error)?;
         let current = |revision| {
@@ -1254,7 +1314,12 @@ fn validate_web_acceptance_boundary(
                 .find_map(|(atom, _)| (atom.revision_id == revision).then_some(atom))
         };
         let (left, right) = (current(left).ok_or(error)?, current(right).ok_or(error)?);
-        if !identity.admits_web_conflict(left, right) {
+        if !identity.matches_protected_conflict_pair(left, right)
+            || !(identity.admits_web_conflict(left, right)
+                || proposals.values().any(|(prior, _)| {
+                    prior.declares_core_conflict(left.revision_id, right.revision_id)
+                }))
+        {
             return Err(error);
         }
         let base = if left.revision_id == loser {
@@ -2071,6 +2136,35 @@ fn validate_proposal_relations(
         }
     }
     if proposal.target_kind == ProposalTargetKind::CoreMembership {
+        if let Some((left, right, identity)) = proposal.core_conflict_declaration() {
+            for id in [left, right] {
+                if !input
+                    .atom_revisions
+                    .get(&id)
+                    .is_some_and(|(atom, _)| atom.scope == identity.atom_scope())
+                    && !is_forgotten_atom(input.deletions.events(), &id)
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            }
+            if let Some(audit) = &proposal.acceptance {
+                let ProposalAcceptanceAuthority::WebAcceptance {
+                    user_source_observation_ref,
+                    authorized_scope_ceiling,
+                    intent,
+                } = &audit.authority_basis
+                else {
+                    return Err(StoreError::StoreCorrupt);
+                };
+                let sources = validate_acceptance_sources(proposal, input)?;
+                if *user_source_observation_ref != sources.observation_id
+                    || !validate_web_capture(intent, authorized_scope_ceiling, &sources, input)?
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            }
+            return Ok(());
+        }
         if let ProposalPayload::CoreMembership(payload) = &proposal.payload
             && let CoreMembershipProposalPayload::Deprecate {
                 atom_revision_id,

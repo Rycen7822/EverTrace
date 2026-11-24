@@ -992,6 +992,13 @@ fn review_intent(
             review.capability_coverage.as_ref(),
         );
     }
+    if review.proposal.core_conflict_declaration().is_some() {
+        return evertrace_domain::semantic::WebAcceptanceIntent::for_review(
+            &review.proposal,
+            frontier,
+            None,
+        );
+    }
     let merge = review.proposal.operation == ProposalOperation::Merge;
     if review.plain_accept_eligible == merge || review.merge_and_accept_eligible != merge {
         return None;

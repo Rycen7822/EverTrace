@@ -589,6 +589,11 @@ fn proposal_payload(
             left_atom_revision_id,
             right_atom_revision_id,
             ..
+        }
+        | CoreMembershipProposalPayload::DeclareConflict {
+            left_atom_revision_id,
+            right_atom_revision_id,
+            ..
         } = &mut core
         {
             if left_atom_revision_id == right_atom_revision_id {

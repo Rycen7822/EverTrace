@@ -86,7 +86,7 @@
           <p>未在同一水位核对到可读的当前成员和 Atom；未将历史或后继正文当作本次目标。</p>
         {% endif %}
         <p>这是待审提案，不是用户撤回授权。确认撤回会结束此 Atom 的当前授权并移出 Core；历史不会改写。</p>
-      {% elif change.action == 'resolve_conflict' %}
+      {% elif change.action in ('declare_conflict', 'resolve_conflict') %}
         <p>冲突双方：{{ exact_work_link('atom_revision', change.left_atom_revision_id) }}
           {{ exact_work_link('atom_revision', change.right_atom_revision_id) }}</p>
         <p>当前会话的即时指令只约束当前工作，不等于长期 Core 授权。查看此冲突不会改变任何成员关系。</p>
@@ -97,7 +97,7 @@
             <p>该修订记录的权威：{{ side.value.authority }}；授权提案修订：
               <code>{{ side.value.get('accepted_proposal_revision_id') or '未记录' }}</code></p>
             {% with content=side, atom_confirmation=true %}{% include 'semantic_content.html' %}{% endwith %}
-            {% if acceptance_request_id and confirmation_digest %}
+            {% if change.action == 'resolve_conflict' and acceptance_request_id and confirmation_digest %}
               <button class="button" type="button" data-proposal-accept="resolve_core_conflict"
                 data-keep-core-atom="{{ side.value.revision_id }}" data-proposal-id="{{ summary.proposal_id }}"
                 data-request-id="{{ acceptance_request_id }}" data-revision="{{ summary.current_revision_id }}"
@@ -106,7 +106,9 @@
             {% endif %}
           </section>
           {% endfor %}
-          {% if acceptance_request_id %}
+          {% if change.action == 'declare_conflict' %}
+            <p>确认只记录两份修订的冲突，暂停双方作为长期指导，并生成待裁决提案。不会选择哪一方、改写正文或撤回授权。</p>
+          {% elif acceptance_request_id %}
             <p>裁决结束另一侧的现行授权并移出其 Core 成员关系；保留侧不新增授权或成员关系。历史不改写。</p>
           {% endif %}
         {% else %}
@@ -141,6 +143,7 @@
         {% set action = 'reauthorize' if review.get('reauthorization') else
           'support_replace' if support_repair else
           'withdraw_core' if payload.kind == 'core_membership' and change.action == 'deprecate' else
+          'declare_core_conflict' if payload.kind == 'core_membership' and change.action == 'declare_conflict' else
           'create_global' if global_creation else summary.operation %}
         <button class="button" type="button" data-proposal-accept="{{ action }}" data-proposal-id="{{ summary.proposal_id }}"
           data-request-id="{{ acceptance_request_id }}" data-revision="{{ summary.current_revision_id }}"
@@ -148,6 +151,7 @@
           {% if action == 'reauthorize' %}确认再授权为新记录
           {% elif action == 'merge' %}确认合并并接受
           {% elif action == 'withdraw_core' %}确认撤回授权并移出 Core
+          {% elif action == 'declare_core_conflict' %}确认冲突并送交裁决
           {% elif action == 'deprecate' %}确认弃用此 Atom
           {% elif action == 'support_replace' %}确认替换此 {{ 'Procedure' if procedure_repair else 'Atom' }} 的支持
           {% else %}确认接受这份提案{% endif %}</button>
