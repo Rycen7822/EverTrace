@@ -1098,17 +1098,23 @@ impl ProductionSearch {
                 }
                 OfferedRead::Evidence(source) => {
                     let verified = if source_time {
-                        access.checked_source_receipt(&source).await.map(|receipt| {
+                        async {
+                            let receipt = access.checked_source_receipt(&source).await?;
+                            let coverage_complete = source_order
+                                == Some(TemporalOrdering::SourceSequence)
+                                && access.checked_source_coverage(&receipt).await;
                             temporal_positions.insert(
                                 source.clone(),
                                 TemporalPosition::Source {
                                     receipt,
-                                    coverage_complete: false,
+                                    coverage_complete,
                                     previous_revision: None,
                                     revision_order: None,
                                 },
                             );
-                        })
+                            Ok(())
+                        }
+                        .await
                     } else {
                         access.check_evidence(&source).await
                     };
@@ -1184,7 +1190,17 @@ impl ProductionSearch {
             (exhausted, "search_access_window_exhausted"),
             (unavailable, "search_access_unavailable"),
             (
-                source_order == Some(TemporalOrdering::SourceSequence),
+                source_order == Some(TemporalOrdering::SourceSequence)
+                    && (temporal_positions.is_empty()
+                        || temporal_positions.values().any(|position| {
+                            !matches!(
+                                position,
+                                TemporalPosition::Source {
+                                    coverage_complete: true,
+                                    ..
+                                }
+                            )
+                        })),
                 "source_sequence_coverage_unverified",
             ),
             (

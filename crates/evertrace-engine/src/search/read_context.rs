@@ -1984,6 +1984,48 @@ pub(crate) fn source_receipt<'a>(
     source_archive(reference, find_row).map(|(receipt, _)| receipt)
 }
 
+fn is_native_byte_position(receipt: &SourceReceipt) -> bool {
+    receipt.source_kind == evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl
+        && receipt.source_sequence_origin == Some(0)
+        && receipt
+            .source_byte_range
+            .as_ref()
+            .is_some_and(|range| range.end == receipt.source_sequence)
+}
+
+/// Admission verified each byte/CAS leg. Interpret the same proof on either search surface.
+pub(crate) fn confirmed_source_coverage(
+    receipt: &SourceReceipt,
+    watermark: &evertrace_store::SourceIngestWatermark,
+    through: Option<u64>,
+    current: impl FnOnce() -> Option<evertrace_store::session_import::SessionImportCurrent>,
+) -> bool {
+    use evertrace_domain::source::{MetadataState, SessionBodyState};
+    if !is_native_byte_position(receipt)
+        || watermark.source_instance_id != receipt.source_instance_id
+        || watermark.source_revision != receipt.source_revision
+        || receipt.source_sequence > watermark.source_sequence
+        || watermark.confirmed_prefix_digest.is_none()
+    {
+        return false;
+    }
+    // A confirmed earlier prefix is usable even when a later gap is open.
+    let contiguous = watermark
+        .earlier_prefix
+        .as_ref()
+        .filter(|prefix| prefix.through_byte < prefix.fence_byte)
+        .map_or(watermark.source_sequence, |prefix| prefix.through_byte);
+    through.is_some_and(|bound| bound <= contiguous)
+        || contiguous == watermark.source_sequence
+            && current().is_some_and(|current| {
+                current.source_instance() == receipt.source_instance_id.as_str()
+                    && current.metadata.source_revision == receipt.source_revision
+                    && current.body_state == SessionBodyState::Imported
+                    && current.metadata.metadata_state == MetadataState::Indexed
+                    && watermark.source_sequence == current.metadata.file_size
+            })
+}
+
 pub(crate) fn source_bridge_targets(
     facets: &evertrace_domain::query::QueryFacetSet,
 ) -> Option<[(&str, SourceObservationId); 2]> {
@@ -2927,6 +2969,32 @@ impl SearchReadAccess<'_> {
             context.rows.iter().find(|row| row.row_id == key)
         })
         .ok_or(ErrorCode::StoreCorrupt)
+    }
+
+    /// The caller holds a same-frontier exact source grant; this read supplies coverage, not permission.
+    pub(super) async fn checked_source_coverage(&self, receipt: &SourceReceipt) -> bool {
+        if !is_native_byte_position(receipt) {
+            return false;
+        }
+        let context = async {
+            let source = receipt.source_instance_id.as_str();
+            match self.writer.session_import_context(source).await? {
+                None if source != receipt.source_session_ref => {
+                    self.writer
+                        .session_import_context(&receipt.source_session_ref)
+                        .await
+                }
+                current => Ok(current),
+            }
+        };
+        let Ok(Ok(Some(context))) = tokio::time::timeout_at(self.deadline.into(), context).await
+        else {
+            return false;
+        };
+        context.frontier == self.frontier
+            && context.watermark.as_ref().is_some_and(|watermark| {
+                confirmed_source_coverage(receipt, watermark, None, || Some(context.current))
+            })
     }
 
     pub(crate) async fn check_record(

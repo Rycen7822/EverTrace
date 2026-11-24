@@ -649,19 +649,6 @@ fn source_coverage_complete(
     receipt: &evertrace_domain::evidence::SourceReceipt,
     through: Option<u64>,
 ) -> bool {
-    use evertrace_domain::{
-        evidence::EvidenceSourceKind,
-        source::{MetadataState, SessionBodyState},
-    };
-    if receipt.source_kind != EvidenceSourceKind::CodexSessionJsonl
-        || receipt.source_sequence_origin != Some(0)
-        || receipt
-            .source_byte_range
-            .as_ref()
-            .is_none_or(|range| range.end != receipt.source_sequence)
-    {
-        return false;
-    }
     let key = evertrace_store::SourceIngestWatermark {
         source_instance_id: receipt.source_instance_id.clone(),
         source_revision: receipt.source_revision.clone(),
@@ -681,42 +668,20 @@ fn source_coverage_complete(
     else {
         return false;
     };
-    if watermark.source_instance_id != receipt.source_instance_id
-        || watermark.source_revision != receipt.source_revision
-        || receipt.source_sequence > watermark.source_sequence
-        || watermark.confirmed_prefix_digest.is_none()
-    {
-        return false;
-    }
-    // An admitted earlier prefix remains usable even while a later gap is open.
-    let contiguous_through = watermark
-        .earlier_prefix
-        .as_ref()
-        .filter(|prefix| prefix.through_byte < prefix.fence_byte)
-        .map_or(watermark.source_sequence, |prefix| prefix.through_byte);
-    if through.is_some_and(|bound| bound <= contiguous_through) {
-        return true;
-    }
-    if contiguous_through != watermark.source_sequence {
-        return false;
-    }
-    let key = evertrace_store::session_import_row_id(receipt.source_instance_id.as_str());
-    let fallback = evertrace_store::session_import_row_id(&receipt.source_session_ref);
-    let Some([row]) = index
-        .get(key.as_str())
-        .or_else(|| index.get(fallback.as_str()))
-        .map(Vec::as_slice)
-    else {
-        return false;
-    };
-    let Ok(Some(current)) = evertrace_store::session_import::restore_current(row) else {
-        return false;
-    };
-    current.source_instance() == receipt.source_instance_id.as_str()
-        && current.metadata.source_revision == receipt.source_revision
-        && current.body_state == SessionBodyState::Imported
-        && current.metadata.metadata_state == MetadataState::Indexed
-        && watermark.source_sequence == current.metadata.file_size
+    crate::search::read_context::confirmed_source_coverage(receipt, &watermark, through, || {
+        let key = evertrace_store::session_import_row_id(receipt.source_instance_id.as_str());
+        let fallback = evertrace_store::session_import_row_id(&receipt.source_session_ref);
+        let [row] = index
+            .get(key.as_str())
+            .or_else(|| index.get(fallback.as_str()))?
+            .as_slice()
+        else {
+            return None;
+        };
+        evertrace_store::session_import::restore_current(row)
+            .ok()
+            .flatten()
+    })
 }
 
 fn atom_validity(
