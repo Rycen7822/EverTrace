@@ -6503,15 +6503,15 @@ impl JournalAdmissionState {
             // suppressed after its CoreMembership/contract inputs establish
             // the owned-support closure; selecting it first would hide those
             // inputs from `filter_product_rows`.
-            let mut derived = self.scenario_core.rows(
+            let mut blocked = scenario_core::conflicted_revisions(
                 &self.atom_revisions,
-                &scenario_core::conflicted_revisions(
-                    &self.atom_revisions,
-                    self.proposals.values().map(|(proposal, _)| proposal),
-                    |_| true,
-                ),
-                PROJECTION_GENERATION,
-            )?;
+                self.proposals.values().map(|(proposal, _)| proposal),
+                |_| true,
+            );
+            self.scenario_core.block_conflicted_dependents(&mut blocked);
+            let mut derived =
+                self.scenario_core
+                    .rows(&self.atom_revisions, &blocked, PROJECTION_GENERATION)?;
             derived.extend(self.synthesis.clone().rows()?);
             derived.extend(synthesis::wiki_rows(
                 &self.atoms,
@@ -12832,13 +12832,15 @@ impl JournalAdmissionState {
     }
 
     fn recall_conflicts(&self) -> &BTreeSet<RevisionId> {
-        // Shared across nonsemantic journal advances; only new Atom or deletion facts invalidate it.
+        // Shared across journal advances without changes to Atoms, support or deletion.
         self.recall_conflicts.get_or_init(|| {
-            Arc::new(scenario_core::conflicted_revisions(
+            let mut blocked = scenario_core::conflicted_revisions(
                 &self.atom_revisions,
                 self.proposals.values().map(|(proposal, _)| proposal),
                 |atom| self.recall_atom_retained(atom),
-            ))
+            );
+            self.scenario_core.block_conflicted_dependents(&mut blocked);
+            Arc::new(blocked)
         })
     }
 
@@ -14783,11 +14785,14 @@ impl JournalAdmissionState {
             | JournalPayload::ProcedureNegativeReviewRecorded(_)) => {
                 self.procedure.apply(payload, seq)?;
             }
-            payload @ (JournalPayload::ScenarioRecorded(_)
-            | JournalPayload::CoreMembershipRecorded(_)
+            JournalPayload::ScenarioRecorded(_) => {
+                self.scenario_core.apply(payload, seq)?;
+            }
+            payload @ (JournalPayload::CoreMembershipRecorded(_)
             | JournalPayload::GlobalSupportContractRecorded(_)
             | JournalPayload::GlobalSupportValidationRecorded(_)) => {
                 self.scenario_core.apply(payload, seq)?;
+                self.recall_conflicts.take();
             }
             payload @ (JournalPayload::SemanticDigestRecorded(_)
             | JournalPayload::SemanticDerivationRunRecorded(_)) => {
@@ -18681,11 +18686,13 @@ impl ReducerState {
             .cloned()
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
-        let conflicted = scenario_core::conflicted_revisions(
+        let mut conflicted = scenario_core::conflicted_revisions(
             &self.atom_revisions,
             self.proposals.values().map(|(proposal, _)| proposal),
             |_| true,
         );
+        self.scenario_core
+            .block_conflicted_dependents(&mut conflicted);
         rows.extend(recall_projection::rows(&self.atoms, |atom| {
             !conflicted.contains(&atom.revision_id)
                 && self.scenario_core.atom_support_eligible(atom.revision_id)
@@ -20546,9 +20553,9 @@ impl ProjectionWorker {
             match ReducerState::from_current_rows(&current, checkpoint_frontier) {
                 Ok(state) => state,
                 Err(StoreError::Projection) if !inject_before_commit_failure => {
-                    // A compiler change can add or remove triggers at an otherwise exact old checkpoint.
+                    // Recompile only the known derived changes at an otherwise exact old checkpoint.
                     current = self
-                        .reconcile_recall_rows(&current, checkpoint_frontier)
+                        .reconcile_derived_conflict_rows(&current, checkpoint_frontier)
                         .await?;
                     let epoch = self
                         .sqlite
@@ -20819,33 +20826,59 @@ impl ProjectionWorker {
         }
     }
 
-    async fn reconcile_recall_rows(
+    async fn reconcile_derived_conflict_rows(
         &self,
         current: &[ObjectRow],
         frontier: u64,
     ) -> Result<Vec<ObjectRow>, StoreError> {
         let expected = self.project_at_frontier(frontier).await?;
+        let core = |row: &ObjectRow| row.object_kind.as_deref() == Some(CORE_INDEX_KIND);
         let trigger =
             |row: &ObjectRow| row.object_kind.as_deref() == Some(RECALL_TRIGGER_INDEX_KIND);
-        // Only the derived trigger family may differ from the authoritative journal replay.
+        let derived = |row: &ObjectRow| trigger(row) || core(row);
         if current == expected.rows
             || !current
                 .iter()
-                .filter(|row| !trigger(row))
-                .eq(expected.rows.iter().filter(|row| !trigger(row)))
+                .filter(|row| !derived(row))
+                .eq(expected.rows.iter().filter(|row| !derived(row)))
         {
             return Err(StoreError::Projection);
+        }
+        let core_changed = !current
+            .iter()
+            .filter(|row| core(row))
+            .eq(expected.rows.iter().filter(|row| core(row)));
+        if core_changed {
+            // Do not repair arbitrary Core changes: only accept the exact pre-propagation projection.
+            let state = ReducerState::decode_current_rows(&expected.rows, frontier, None)?;
+            let direct = scenario_core::conflicted_revisions(
+                &state.atom_revisions,
+                state.proposals.values().map(|(proposal, _)| proposal),
+                |_| true,
+            );
+            let mut previous = state.scenario_core.core_rows(
+                &state.atom_revisions,
+                &direct,
+                PROJECTION_GENERATION,
+            )?;
+            previous.sort_by(|a, b| a.row_id.cmp(&b.row_id));
+            if !current.iter().filter(|row| core(row)).eq(&previous) {
+                return Err(StoreError::Projection);
+            }
         }
         let rows = expected
             .rows
             .iter()
-            .filter(|row| trigger(row) || row.row_id == OBJECTS_CHECKPOINT_ID)
+            .filter(|row| {
+                trigger(row) || (core_changed && core(row)) || row.row_id == OBJECTS_CHECKPOINT_ID
+            })
             .cloned()
             .collect::<Vec<_>>();
         self.commit_rows(
             &rows,
             ObjectReconcile {
                 recall: true,
+                core: core_changed,
                 ..ObjectReconcile::default()
             },
             None,

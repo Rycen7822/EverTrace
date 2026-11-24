@@ -1160,6 +1160,61 @@ impl ScenarioCoreState {
         )
     }
 
+    /// A valid contract does not lend authority through an unresolved exact contradiction.
+    /// Use the frozen threshold and the last surviving set, without changing the validation ledger.
+    pub(super) fn block_conflicted_dependents(&self, blocked: &mut BTreeSet<RevisionId>) {
+        if blocked.is_empty() {
+            return;
+        }
+        let mut membership_owners = BTreeMap::new();
+        for (membership, _) in self
+            .memberships
+            .values()
+            .filter(|(member, _)| member.active)
+        {
+            membership_owners.insert(membership.support_contract_ref, membership.atom_revision_id);
+        }
+        let mut dependents = BTreeMap::<RevisionId, Vec<usize>>::new();
+        let mut counts = Vec::new();
+        for (id, (contract, _)) in &self.contracts {
+            let Some((valid, _)) = self.current_validations.get(id) else {
+                continue;
+            };
+            if valid.state != GlobalSupportState::Valid || valid.surviving_support_refs.is_empty() {
+                continue;
+            }
+            let owner = membership_owners.get(id).copied().or_else(|| {
+                let revision = contract.successor_revision_or_membership_ref.parse().ok()?;
+                // An inactive membership's contract is not an Atom contract.
+                (!self.membership_revisions.contains_key(&revision)).then_some(revision)
+            });
+            let Some(owner) = owner else { continue };
+            let min = usize::from(
+                contract
+                    .support_threshold_snapshot
+                    .minimum_surviving_support,
+            );
+            let ordinal = counts.len();
+            counts.push((owner, valid.surviving_support_refs.len(), min));
+            for support in &valid.surviving_support_refs {
+                dependents.entry(*support).or_default().push(ordinal);
+            }
+        }
+        let mut pending: Vec<_> = blocked.iter().copied().collect();
+        while let Some(support) = pending.pop() {
+            let Some(affected) = dependents.remove(&support) else {
+                continue;
+            };
+            for index in affected {
+                let (owner, remaining, minimum) = &mut counts[index];
+                *remaining -= 1;
+                if remaining < minimum && blocked.insert(*owner) {
+                    pending.push(*owner);
+                }
+            }
+        }
+    }
+
     pub(super) fn rows(
         &self,
         atoms: &BTreeMap<RevisionId, (Atom, u64)>,
@@ -1197,7 +1252,7 @@ impl ScenarioCoreState {
         Ok(rows)
     }
 
-    fn core_rows(
+    pub(super) fn core_rows(
         &self,
         atoms: &BTreeMap<RevisionId, (Atom, u64)>,
         conflicted: &BTreeSet<RevisionId>,
