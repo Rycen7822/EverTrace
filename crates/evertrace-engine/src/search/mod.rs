@@ -15,11 +15,11 @@ mod resolution;
 mod retrieval;
 
 pub(crate) use production::{SourceSequenceScope, TemporalPosition, TemporalReadScope};
-pub(crate) use retrieval::matches_packed_snippet;
 pub(crate) use resolution::{
     CurrentRule, SemanticSearchResolution, checked_core_rule, current_rule_precondition,
     resolve_scoped_rules, scoped_rule_semantics,
 };
+pub(crate) use retrieval::matches_packed_snippet;
 
 pub use diagnostic::{DiagnosticRetrieval, DiagnosticSession};
 pub use production::{DiagnosticFtsFailure, ProductionSearch, SearchError};
@@ -53,6 +53,34 @@ pub(crate) fn exact_source_count_refs<'a>(
             id.parse::<evertrace_domain::ids::SourceObservationId>()
                 .is_ok()
         })
+        && facets
+            .exact_identifiers
+            .iter()
+            .all(|id| targets.contains(id))
+        && text
+            .split_whitespace()
+            .eq(targets.iter().map(String::as_str)))
+    .then_some(targets.as_slice())
+}
+
+/// Explicit temporal operands, with no remaining question text to use as lexical terms.
+pub(crate) fn nominated_time_refs<'a>(
+    text: &str,
+    facets: &'a QueryFacetSet,
+    protected: &std::collections::BTreeSet<ProtectedFacet>,
+) -> Option<&'a [String]> {
+    let targets = &facets.target_anchors;
+    let exact = match facets.answer_shape {
+        Some(AnswerShape::TemporalComparison) => targets.len() == 2,
+        Some(AnswerShape::Timeline | AnswerShape::Latest) => {
+            evertrace_domain::query::requested_ordering(&facets.temporal_qualifiers).is_some()
+                && !targets.is_empty()
+        }
+        _ => false,
+    };
+    (exact
+        && protected.is_empty()
+        && facets.condition_literals.is_empty()
         && facets
             .exact_identifiers
             .iter()

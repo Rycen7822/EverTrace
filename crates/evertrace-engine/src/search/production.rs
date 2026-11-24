@@ -2328,26 +2328,12 @@ pub(super) fn exact_query_reference(context: &SearchContext) -> Option<&str> {
 }
 
 pub(super) fn identifier_only_temporal_query(context: &SearchContext) -> bool {
-    let facets = &context.query_facets;
-    // Explicit coordinates, with no remaining question text, are not lexical terms.
-    let exact_operands = match facets.answer_shape {
-        Some(AnswerShape::TemporalComparison) => facets.target_anchors.len() == 2,
-        Some(AnswerShape::Timeline | AnswerShape::Latest) => {
-            requested_ordering(&facets.temporal_qualifiers).is_some()
-                && !facets.target_anchors.is_empty()
-        }
-        _ => false,
-    };
-    exact_operands
-        && context.protected_facets.is_empty()
-        && facets.condition_literals.is_empty()
-        && facets
-            .exact_identifiers
-            .iter()
-            .all(|id| facets.target_anchors.contains(id))
-        && primary_query(context)
-            .split_whitespace()
-            .eq(facets.target_anchors.iter().map(String::as_str))
+    super::nominated_time_refs(
+        primary_query(context),
+        &context.query_facets,
+        &context.protected_facets,
+    )
+    .is_some()
 }
 
 fn exact_identifiers(context: &SearchContext) -> Vec<String> {

@@ -2145,12 +2145,37 @@ impl HumanGovernanceService {
                 &protected.facets,
                 &protected.protected_facets,
             );
-            let exact_source_count = exact_sources.is_some();
+            // A closed event-time request orders only the nominated sources. Unlike
+            // supersession it cannot take a third source as a canonical bridge.
+            let exact_sources = exact_sources.or_else(|| {
+                let facets = &protected.facets;
+                if facets.parse_status != FacetParseStatus::Complete
+                    || facets.polarity != Polarity::Positive
+                    || !facets.relation_requirements.is_empty()
+                    || !facets.explicit_exclusions.is_empty()
+                    || requested_ordering(&facets.temporal_qualifiers)
+                        != Some(TemporalOrdering::EventTime)
+                {
+                    return None;
+                }
+                crate::search::nominated_time_refs(
+                    &protected.text,
+                    facets,
+                    &protected.protected_facets,
+                )
+                .filter(|refs| {
+                    refs.iter().all(|id| {
+                        id.parse::<evertrace_domain::ids::SourceObservationId>()
+                            .is_ok()
+                    })
+                })
+            });
+            let closed_sources = exact_sources.is_some();
             let observation_access = if research.is_none()
                 && work_path.is_none()
                 && !exact_lineage
                 && !exact_atom_history
-                && !exact_source_count
+                && !closed_sources
             {
                 Box::pin(search_observation_access(
                     &self.writer,
@@ -2538,7 +2563,7 @@ impl HumanGovernanceService {
                 }
             }
             let (recall_sources, recall_incomplete, matched) =
-                if exact_atom_history || work_path.is_some() || exact_source_count {
+                if exact_atom_history || work_path.is_some() || closed_sources {
                     // A closed operand path does not ask for live Recall or cue matches.
                     Default::default()
                 } else {
