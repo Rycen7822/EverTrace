@@ -2388,7 +2388,7 @@ fn proposal_scope(
             let revision = proposal
                 .core_creation()
                 .map(|(atom, _)| atom)
-                .or_else(|| proposal.core_withdrawal().map(|(_, _, atom, _)| atom))
+                .or_else(|| payload.current_member_atom())
                 .or_else(|| {
                     proposal
                         .core_conflict()

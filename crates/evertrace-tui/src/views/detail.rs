@@ -562,7 +562,8 @@ fn proposal_diff(item: &HumanSnapshotItem, language: crate::Language) -> Vec<Str
                     );
                     lines.push(language.label("Conflict pair is the requested resolution input, not an inferred winning revision").into());
                 }
-                CoreMembershipProposalPayload::Deprecate { .. } => {}
+                CoreMembershipProposalPayload::Deprecate { .. }
+                | CoreMembershipProposalPayload::Replace { .. } => {}
             }
             changed(
                 language,

@@ -1402,6 +1402,12 @@ pub enum CoreMembershipProposalPayload {
         scope_identity: CoreScopeIdentity,
         reason: String,
     },
+    Replace {
+        current_atom_revision_id: RevisionId,
+        replacement_atom_revision_id: RevisionId,
+        scope_identity: CoreScopeIdentity,
+        reason: String,
+    },
     DeclareConflict {
         left_atom_revision_id: RevisionId,
         right_atom_revision_id: RevisionId,
@@ -1421,9 +1427,7 @@ impl CoreMembershipProposalPayload {
                 atom_revision_id,
                 scope_identity,
             } => Some((*atom_revision_id, scope_identity)),
-            Self::Deprecate { .. }
-            | Self::DeclareConflict { .. }
-            | Self::ResolveConflict { .. } => None,
+            _ => None,
         }
     }
 
@@ -1433,6 +1437,31 @@ impl CoreMembershipProposalPayload {
                 ProposalOperation::Create
             }
             Self::Deprecate { .. } => ProposalOperation::Deprecate,
+            Self::Replace { .. } => ProposalOperation::Replace,
+        }
+    }
+
+    /// The old member's exact Atom; replacement does not retarget a stale member.
+    pub fn current_member_atom(&self) -> Option<RevisionId> {
+        match self {
+            Self::Deprecate {
+                atom_revision_id, ..
+            } => Some(*atom_revision_id),
+            Self::Replace {
+                current_atom_revision_id,
+                ..
+            } => Some(*current_atom_revision_id),
+            _ => None,
+        }
+    }
+
+    pub fn replacement_atom(&self) -> Option<RevisionId> {
+        match self {
+            Self::Replace {
+                replacement_atom_revision_id,
+                ..
+            } => Some(*replacement_atom_revision_id),
+            _ => None,
         }
     }
 
@@ -1440,6 +1469,7 @@ impl CoreMembershipProposalPayload {
         match self {
             Self::Create { scope_identity, .. }
             | Self::Deprecate { scope_identity, .. }
+            | Self::Replace { scope_identity, .. }
             | Self::DeclareConflict { scope_identity, .. }
             | Self::ResolveConflict { scope_identity, .. } => scope_identity,
         }
@@ -1542,7 +1572,15 @@ impl ProposalPayload {
                     } if left_atom_revision_id == right_atom_revision_id => {
                         Err(SemanticError::InvalidProposal)
                     }
+                    CoreMembershipProposalPayload::Replace {
+                        current_atom_revision_id,
+                        replacement_atom_revision_id,
+                        ..
+                    } if current_atom_revision_id == replacement_atom_revision_id => {
+                        Err(SemanticError::InvalidProposal)
+                    }
                     CoreMembershipProposalPayload::Deprecate { reason, .. }
+                    | CoreMembershipProposalPayload::Replace { reason, .. }
                         if !valid_review_text(reason) =>
                     {
                         Err(SemanticError::InvalidProposal)
@@ -2085,8 +2123,10 @@ impl RevisionProposal {
             (ProposalPayload::CoreMembership(payload), operation)
                 if payload.operation() == operation =>
             {
-                if (operation == ProposalOperation::Deprecate
-                    || self.core_conflict_declaration().is_some())
+                if (matches!(
+                    operation,
+                    ProposalOperation::Deprecate | ProposalOperation::Replace
+                ) || self.core_conflict_declaration().is_some())
                     && self.eligibility != ProposalEligibility::ManualRequired
                 {
                     return Err(SemanticError::InvalidProposal);
@@ -2130,6 +2170,11 @@ impl RevisionProposal {
             return Err(SemanticError::InvalidProposal);
         }
         if let Some(acceptance) = &self.acceptance {
+            if matches!(&self.payload, ProposalPayload::CoreMembership(payload)
+                if matches!(payload.as_ref(), CoreMembershipProposalPayload::Replace { .. }))
+            {
+                return Err(SemanticError::InvalidProposal);
+            }
             let conflict = self.core_conflict().is_some();
             if conflict
                 && !(self.eligibility == ProposalEligibility::ManualRequired

@@ -573,11 +573,13 @@ fn proposal_payload(
         return None;
     }
     if target == ProposalTargetKind::CoreMembership {
-        if operation == ProposalOperation::Deprecate
-            && patch
-                .as_object_mut()?
-                .insert("reason".into(), Value::String(reason))
-                .is_some()
+        if matches!(
+            operation,
+            ProposalOperation::Deprecate | ProposalOperation::Replace
+        ) && patch
+            .as_object_mut()?
+            .insert("reason".into(), Value::String(reason))
+            .is_some()
         {
             return None;
         }

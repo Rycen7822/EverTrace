@@ -110,7 +110,8 @@ impl HumanGovernanceService {
                     Err(_) => return Err(HumanGovernanceError::Store),
                 }
             }
-            CoreMembershipProposalPayload::DeclareConflict { .. }
+            CoreMembershipProposalPayload::Replace { .. }
+            | CoreMembershipProposalPayload::DeclareConflict { .. }
             | CoreMembershipProposalPayload::ResolveConflict { .. } => None,
         };
         let Some(atom) = atom else { return Ok(None) };

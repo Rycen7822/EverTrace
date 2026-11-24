@@ -220,6 +220,7 @@ fn stored_preview(
                     C::Deprecate { .. } => "规则移出提案",
                     C::DeclareConflict { .. } => "登记两条全局规则的冲突",
                     C::ResolveConflict { .. } => "规则冲突处理提案",
+                    C::Replace { .. } => "Core 成员替换提案",
                 },
                 None,
                 Origin::TypeFallback,

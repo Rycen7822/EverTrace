@@ -3939,11 +3939,14 @@ fn read_dependencies_with_support(
             refs.extend(value.evidence_refs.iter().cloned());
             refs.extend(value.source_cohort_refs.iter().cloned());
             if let ProposalPayload::CoreMembership(payload) = &value.payload
-                && let CoreMembershipProposalPayload::Deprecate {
-                    atom_revision_id, ..
-                } = payload.as_ref()
+                && let Some(atom_revision_id) = payload.current_member_atom()
             {
                 refs.insert(atom_revision_id.to_string());
+                refs.extend(
+                    payload
+                        .replacement_atom()
+                        .map(|revision| revision.to_string()),
+                );
                 refs.extend(value.base_revision_id.map(|revision| revision.to_string()));
             } else if let Some((left, right, _)) = value
                 .core_conflict()
@@ -11522,7 +11525,13 @@ fn proposal_references_repository_closure(
                             if *id == repository_id
                     )
             }
-            CoreMembershipProposalPayload::ResolveConflict {
+            CoreMembershipProposalPayload::Replace {
+                current_atom_revision_id: left_atom_revision_id,
+                replacement_atom_revision_id: right_atom_revision_id,
+                scope_identity,
+                ..
+            }
+            | CoreMembershipProposalPayload::ResolveConflict {
                 left_atom_revision_id,
                 right_atom_revision_id,
                 scope_identity,
@@ -15057,8 +15066,7 @@ pub(crate) fn proposal_targets_deleted(
     };
     direct
         || matches!(&proposal.payload, ProposalPayload::CoreMembership(payload)
-            if matches!(payload.as_ref(), CoreMembershipProposalPayload::Deprecate { atom_revision_id, .. }
-                if revisions.contains(atom_revision_id)))
+            if payload.current_member_atom().into_iter().chain(payload.replacement_atom()).any(|revision| revisions.contains(&revision)))
         || proposal
             .core_conflict_declaration()
             .is_some_and(|(left, right, _)| revisions.contains(&left) || revisions.contains(&right))

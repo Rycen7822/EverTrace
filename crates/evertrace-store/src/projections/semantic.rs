@@ -15,14 +15,14 @@ use evertrace_domain::{
     revision::RevisionId,
     semantic::{
         AcceptedProposalTarget, Atom, AtomAuthority, AtomDraft, AtomLifecycleStatus,
-        AtomProposalPayload, AtomScope, CoreMembershipProposalPayload, EpistemicStatus,
-        GlobalSupportState, HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAuthoringTarget,
-        HumanCreationScope, ProcedureProposalPayload, ProposalAcceptance,
-        ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
-        ProposalPayload, ProposalStatus, ProposalTargetId, ProposalTargetKind, RevisionProposal,
-        TUI_ACCEPTANCE_EVENT_MANIFEST_REF, UserAuthorizationMode, VerifierStatus,
-        WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent, is_human_authoring_manifest,
-        tui_acceptance_capture_matches, tui_acceptance_event_payload,
+        AtomProposalPayload, AtomScope, EpistemicStatus, GlobalSupportState,
+        HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAuthoringTarget, HumanCreationScope,
+        ProcedureProposalPayload, ProposalAcceptance, ProposalAcceptanceAuthority,
+        ProposalCreatedBy, ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus,
+        ProposalTargetId, ProposalTargetKind, RevisionProposal, TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
+        UserAuthorizationMode, VerifierStatus, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
+        WebAcceptanceIntent, is_human_authoring_manifest, tui_acceptance_capture_matches,
+        tui_acceptance_event_payload,
     },
     work::{ArtifactPayloadStatus, Task, WorkArtifact},
 };
@@ -605,26 +605,32 @@ pub(crate) fn validate_command_boundary<'a>(
         _ => None,
     }) {
         if let ProposalPayload::CoreMembership(value) = &proposal.payload
-            && let CoreMembershipProposalPayload::Deprecate {
-                atom_revision_id,
-                scope_identity,
-                ..
-            } = value.as_ref()
+            && let Some(atom_revision_id) = value.current_member_atom()
             && proposal.parent_proposal_revision_id.is_none()
         {
             let Some(ProposalTargetId::CoreMembership(id)) = proposal.target_id else {
                 return Err(error);
             };
             let member = current_support.current_membership(id).ok_or(error)?;
+            let scope = value.scope_identity();
+            let atoms = current_atoms.values().map(|(atom, _)| atom);
             if Some(member.membership_revision_id) != proposal.base_revision_id
                 || !member.active
-                || member.atom_revision_id != *atom_revision_id
-                || &member.scope_identity != scope_identity
-                || !current_atoms.values().any(|(atom, _)| {
-                    atom.revision_id == *atom_revision_id && scope_identity.permits_atom(atom)
-                })
+                || member.atom_revision_id != atom_revision_id
+                || &member.scope_identity != scope
+                || !atoms
+                    .clone()
+                    .any(|atom| atom.revision_id == atom_revision_id && scope.permits_atom(atom))
             {
                 return Err(error);
+            }
+            if let Some(revision) = value.replacement_atom() {
+                let candidate = scope.reviewable_atom(revision, atoms).ok_or(error)?;
+                if candidate.scope == AtomScope::Global
+                    && current_support.atom_support_state(revision) != Some("valid")
+                {
+                    return Err(error);
+                }
             }
         }
         if proposal.target_kind != ProposalTargetKind::Atom {
@@ -2221,11 +2227,7 @@ fn validate_proposal_relations(
             return Ok(());
         }
         if let ProposalPayload::CoreMembership(payload) = &proposal.payload
-            && let CoreMembershipProposalPayload::Deprecate {
-                atom_revision_id,
-                scope_identity,
-                ..
-            } = payload.as_ref()
+            && let Some(atom_revision_id) = payload.current_member_atom()
         {
             let Some(ProposalTargetId::CoreMembership(id)) = proposal.target_id else {
                 return Err(StoreError::StoreCorrupt);
@@ -2236,19 +2238,32 @@ fn validate_proposal_relations(
                 .ok_or(StoreError::StoreCorrupt)?;
             let (atom, _) = input
                 .atom_revisions
-                .get(atom_revision_id)
+                .get(&atom_revision_id)
                 .ok_or(StoreError::StoreCorrupt)?;
-            let mut cohort = atom
-                .source_observation_refs
-                .iter()
+            let scope = payload.scope_identity();
+            let mut atoms = vec![atom];
+            if let Some(id) = payload.replacement_atom() {
+                let (replacement, _) = input
+                    .atom_revisions
+                    .get(&id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if !scope.matches_protected_conflict_pair(atom, replacement) {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                atoms.push(replacement);
+            }
+            let cohort: Vec<_> = atoms
+                .into_iter()
+                .flat_map(|atom| &atom.source_observation_refs)
                 .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            cohort.sort_unstable();
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
             if id != member.core_membership_id
                 || !member.active
-                || member.atom_revision_id != *atom_revision_id
-                || &member.scope_identity != scope_identity
-                || !scope_identity.permits_atom(atom)
+                || member.atom_revision_id != atom_revision_id
+                || &member.scope_identity != scope
+                || !scope.permits_atom(atom)
                 || proposal.source_cohort_refs != cohort
                 || proposal.evidence_refs != cohort
             {

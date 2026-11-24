@@ -903,11 +903,15 @@ def _uuid7(value):
     return str(parsed) == value and parsed.version == 7 and parsed.variant == uuid.RFC_4122
 
 
-def core_conflict_payload(item):
+def core_review_atom_refs(item):
     review = item.get("proposal_review") if item is not None else None
     payload = review["proposal"]["payload"] if review else None
-    if payload and payload["kind"] == "core_membership" and payload["value"]["action"] in ("declare_conflict", "resolve_conflict"):
-        return payload["value"]
+    if payload and payload["kind"] == "core_membership":
+        change = payload["value"]
+        if change["action"] == "replace":
+            return change["current_atom_revision_id"], change["replacement_atom_revision_id"]
+        if change["action"] in ("declare_conflict", "resolve_conflict"):
+            return change["left_atom_revision_id"], change["right_atom_revision_id"]
     return None
 
 
@@ -917,10 +921,10 @@ async def read_review_detail(backend, proposal_id, revision, frontier):
         return result
     item = result.pop("item")
     result["items"] = [item] if item is not None else []
-    conflict = core_conflict_payload(item)
-    if conflict is not None:
-        result["core_conflict_sides"] = await read_core_conflict(backend, item, result["frontier"], conflict)
-        if result["core_conflict_sides"] is None:
+    atom_refs = core_review_atom_refs(item)
+    if atom_refs is not None:
+        result["core_review_pair"] = await read_core_review_pair(backend, item, result["frontier"], atom_refs)
+        if result["core_review_pair"] is None:
             result["web_accept_available"] = False
     return result
 
@@ -932,13 +936,13 @@ async def read_review_confirmation(backend, proposal_id, revision, frontier, dig
         confirmation = "conflict"
     elif result["item"] is not None and result["confirmation_digest"] == digest:
         item = result["item"]
-        conflict = core_conflict_payload(item)
-        if conflict is None or await read_core_conflict(backend, item, result["frontier"], conflict) is not None:
+        atom_refs = core_review_atom_refs(item)
+        if atom_refs is None or await read_core_review_pair(backend, item, result["frontier"], atom_refs) is not None:
             confirmation = "matches"
     return {"confirmation": confirmation, "edit_available": confirmation == "matches" and result.get("web_edit_available", False)}
 
 
-async def read_core_conflict(backend, item, frontier, conflict):
+async def read_core_review_pair(backend, item, frontier, atom_refs):
     # Rebind the exact proposal itself before reading either Atom, rather than using a numeric frontier as store identity.
     try:
         anchor = await backend.read_record_window(item["object_ref"], item["revision_ref"])
@@ -960,7 +964,7 @@ async def read_core_conflict(backend, item, frontier, conflict):
         except BackendError:
             return {}
 
-    left, right = await asyncio.gather(read_side(conflict["left_atom_revision_id"]), read_side(conflict["right_atom_revision_id"]))
+    left, right = await asyncio.gather(*(read_side(revision) for revision in atom_refs))
     boundary = (frontier, identity)
     if left.get("read_boundary") != boundary or right.get("read_boundary") != boundary:
         return None
@@ -1009,7 +1013,7 @@ def present_detail(templates, result, surface):
     return {
         "html": templates.get_template(template).render(items=result["items"], surface=surface,
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
-            core_anchor=result.get("core_anchor"), core_conflict_sides=result.get("core_conflict_sides"),
+            core_anchor=result.get("core_anchor"), core_review_pair=result.get("core_review_pair"),
             acceptance_request_id=_request_id() if result.get("web_accept_available") else None,
             disposition_request_id=_request_id() if result.get("web_disposition_available") else None,
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),

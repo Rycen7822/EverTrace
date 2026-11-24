@@ -86,14 +86,25 @@
           <p>未在同一水位核对到可读的当前成员和 Atom；未将历史或后继正文当作本次目标。</p>
         {% endif %}
         <p>这是待审提案，不是用户撤回授权。确认撤回会结束此 Atom 的当前授权并移出 Core；历史不会改写。</p>
-      {% elif change.action in ('declare_conflict', 'resolve_conflict') %}
-        <p>冲突双方：{{ exact_work_link('atom_revision', change.left_atom_revision_id) }}
-          {{ exact_work_link('atom_revision', change.right_atom_revision_id) }}</p>
-        <p>当前会话的即时指令只约束当前工作，不等于长期 Core 授权。查看此冲突不会改变任何成员关系。</p>
-        {% if core_conflict_sides %}
-          {% for side in core_conflict_sides %}
-          <section aria-label="{{ '左侧 Atom' if loop.first else '右侧 Atom' }}">
-            <h4>{{ '左侧 Atom' if loop.first else '右侧 Atom' }} · {{ side.value.revision_id }}</h4>
+      {% elif change.action in ('replace', 'declare_conflict', 'resolve_conflict') %}
+        {% set replacement = change.action == 'replace' %}
+        {% if replacement %}
+          <p>成员基准：{{ exact_work_link('core_membership', proposal.base_revision_id) }}。</p>
+          <p>拟替换修订：{{ exact_work_link('atom_revision', change.current_atom_revision_id) }} →
+            {{ exact_work_link('atom_revision', change.replacement_atom_revision_id) }}。</p>
+          <h4>提案理由</h4><div class="memory-prose">{{ change.reason }}</div>
+          <p>以下是提案冻结的精确修订，不代表当前有效。现阶段只供审核，不能接受或改变成员。</p>
+        {% else %}
+          <p>冲突双方：{{ exact_work_link('atom_revision', change.left_atom_revision_id) }}
+            {{ exact_work_link('atom_revision', change.right_atom_revision_id) }}</p>
+          <p>当前会话的即时指令只约束当前工作，不等于长期 Core 授权。查看此冲突不会改变任何成员关系。</p>
+        {% endif %}
+        {% if core_review_pair %}
+          {% for side in core_review_pair %}
+          {% set label = ('原成员绑定的 Atom' if loop.first else '拟加入的 Atom') if replacement
+            else ('左侧 Atom' if loop.first else '右侧 Atom') %}
+          <section aria-label="{{ label }}">
+            <h4>{{ label }} · {{ side.value.revision_id }}</h4>
             <p>该修订记录的权威：{{ side.value.authority }}；授权提案修订：
               <code>{{ side.value.get('accepted_proposal_revision_id') or '未记录' }}</code></p>
             {% with content=side, atom_confirmation=true %}{% include 'semantic_content.html' %}{% endwith %}
@@ -108,7 +119,7 @@
           {% endfor %}
           {% if change.action == 'declare_conflict' %}
             <p>确认只记录两份修订的冲突，暂停双方作为长期指导，并生成待裁决提案。不会选择哪一方、改写正文或撤回授权。</p>
-          {% elif acceptance_request_id %}
+          {% elif change.action == 'resolve_conflict' and acceptance_request_id %}
             <p>裁决结束另一侧的现行授权并移出其 Core 成员关系；保留侧不新增授权或成员关系。历史不改写。</p>
           {% endif %}
         {% else %}

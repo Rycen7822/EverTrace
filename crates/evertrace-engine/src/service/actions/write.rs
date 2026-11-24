@@ -330,6 +330,7 @@ impl McpActionService {
                 let reason = match core {
                     CoreMembershipProposalPayload::Create { .. } => "core_nomination_unavailable",
                     CoreMembershipProposalPayload::Deprecate { .. } => "core_removal_unavailable",
+                    CoreMembershipProposalPayload::Replace { .. } => "core_replacement_unavailable",
                     CoreMembershipProposalPayload::DeclareConflict { .. }
                     | CoreMembershipProposalPayload::ResolveConflict { .. } => {
                         "core_conflict_unavailable"
@@ -483,15 +484,16 @@ impl McpActionService {
             (identity.permits_atom(atom) && view.atoms.get(&atom.atom_id) == Some(atom))
                 .then_some(atom)
         };
+        let reviewable = |revision| {
+            identity
+                .reviewable_atom(revision, view.atoms.values())
+                .filter(|_| !view.unresolved_conflicts().contains(&revision))
+        };
         let (first, second) = match payload {
             CoreMembershipProposalPayload::Create {
-                atom_revision_id,
-                scope_identity,
+                atom_revision_id, ..
             } => {
-                let Some(atom) = scope_identity
-                    .reviewable_atom(*atom_revision_id, view.atoms.values())
-                    .filter(|_| !view.unresolved_conflicts().contains(atom_revision_id))
-                else {
+                let Some(atom) = reviewable(*atom_revision_id) else {
                     return Ok(None);
                 };
                 (atom, None)
@@ -503,6 +505,22 @@ impl McpActionService {
                     return Ok(None);
                 };
                 (atom, None)
+            }
+            CoreMembershipProposalPayload::Replace {
+                current_atom_revision_id,
+                replacement_atom_revision_id,
+                ..
+            } => {
+                let (Some(old), Some(next)) = (
+                    current(current_atom_revision_id),
+                    reviewable(*replacement_atom_revision_id),
+                ) else {
+                    return Ok(None);
+                };
+                if old.atom_id == next.atom_id {
+                    return Ok(None);
+                }
+                (old, Some(next))
             }
             CoreMembershipProposalPayload::ResolveConflict {
                 left_atom_revision_id,
@@ -597,7 +615,7 @@ impl McpActionService {
             config_hash: self.runtime_snapshot.effective_config_hash,
             deadline,
         };
-        if matches!(payload, CoreMembershipProposalPayload::Deprecate { .. }) {
+        if payload.current_member_atom().is_some() {
             let Some((id, revision)) = membership else {
                 return Ok(None);
             };
@@ -635,7 +653,10 @@ impl McpActionService {
                 return Ok(None);
             };
             // Current support is required to nominate a new member, not to review removal or conflict.
-            if payload.creation().is_some()
+            let nomination = payload.creation().is_some()
+                || matches!(payload, CoreMembershipProposalPayload::Replace { replacement_atom_revision_id, .. }
+                    if *replacement_atom_revision_id == atom.revision_id);
+            if nomination
                 && *identity == CoreScopeIdentity::Global
                 && current
                     .selected
