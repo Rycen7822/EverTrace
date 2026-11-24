@@ -275,10 +275,11 @@ impl McpActionService {
                 ));
             }
         };
-        let (target_kind, target_id) = match organize_target(&parsed.target, operation) {
-            Some(value) => value,
-            None => return Ok(invalid_organize(request_id, &scope, "invalid_target")),
-        };
+        let (target_kind, target_id) =
+            match organize_target(&parsed.target, operation, &parsed.patch) {
+                Some(value) => value,
+                None => return Ok(invalid_organize(request_id, &scope, "invalid_target")),
+            };
         let base_revision_id = match parsed.expected_revision.as_deref() {
             Some(value) => match value.parse::<RevisionId>() {
                 Ok(revision) => Some(revision),
@@ -297,17 +298,43 @@ impl McpActionService {
             Some(payload) => payload,
             None => return Ok(invalid_organize(request_id, &scope, "invalid_patch")),
         };
-        let snapshot = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| McpServiceError::Store)?;
-        let view =
-            SemanticCurrentView::from_snapshot(&snapshot).map_err(|_| McpServiceError::Store)?;
-        let deletion_admission =
-            evertrace_store::ObjectDeletionCandidateAdmissionView::from_snapshot(&snapshot)
+        let core = match &payload {
+            ProposalPayload::CoreMembership(core) => core.creation(),
+            _ => None,
+        };
+        let refreshed;
+        let snapshot = if core.is_some() {
+            &scope.snapshot
+        } else {
+            refreshed = self
+                .writer
+                .project()
+                .await
                 .map_err(|_| McpServiceError::Store)?;
+            &refreshed
+        };
+        let view =
+            SemanticCurrentView::from_snapshot(snapshot).map_err(|_| McpServiceError::Store)?;
         let occurred_at_us = unix_time_us_for_mcp();
+        let refs = if let Some((revision, identity)) = core {
+            let sources =
+                Box::pin(self.core_nomination_sources(&scope, &view, revision, identity, &refs))
+                    .await?;
+            let Some(sources) = sources else {
+                return Ok(invalid_organize(
+                    request_id,
+                    &scope,
+                    "core_nomination_unavailable",
+                ));
+            };
+            sources
+        } else {
+            refs
+        };
+        let deletion_admission =
+            evertrace_store::ObjectDeletionCandidateAdmissionView::from_snapshot(snapshot)
+                .map_err(|_| McpServiceError::Store)?;
+        let core_nomination = core.is_some();
         let resolution = RevisionProposalService.submit_with_deletion_admission(
             &view,
             &deletion_admission,
@@ -349,10 +376,26 @@ impl McpActionService {
                 value,
                 command,
             })) => {
-                self.writer
-                    .commit(command, occurred_at_us)
-                    .await
-                    .map_err(|_| McpServiceError::Store)?;
+                let outcome = if core_nomination {
+                    self.writer
+                        .commit_if_frontier(command, occurred_at_us, snapshot.frontier)
+                        .await
+                } else {
+                    self.writer.commit(command, occurred_at_us).await
+                };
+                match outcome {
+                    Ok(_) => (),
+                    Err(WriterActorError::StaleFrontier) if core_nomination => {
+                        return Ok(empty_result(
+                            request_id,
+                            McpServiceStatus::Conflict,
+                            &scope_label(&scope),
+                            "unknown",
+                            ["proposal_conflict"],
+                        ));
+                    }
+                    Err(_) => return Err(McpServiceError::Store),
+                }
                 (
                     value.proposal_id.to_string(),
                     value.proposal_revision_id.to_string(),
@@ -406,5 +449,102 @@ impl McpActionService {
             truncated: false,
             next_refs: Vec::new(),
         })
+    }
+
+    async fn core_nomination_sources(
+        &self,
+        scope: &McpRequestScope,
+        view: &SemanticCurrentView,
+        revision: RevisionId,
+        identity: &evertrace_domain::semantic::CoreScopeIdentity,
+        requested: &[String],
+    ) -> Result<Option<Vec<String>>, McpServiceError> {
+        use evertrace_domain::semantic::{CoreScopeIdentity, UserAuthorizationMode};
+        if scope.anchor.task_id.is_none()
+            || scope.anchor.cwd_only
+            || matches!(identity, CoreScopeIdentity::Repository(repo) if scope.anchor.repository_id != Some(*repo))
+        {
+            return Ok(None);
+        }
+        let Some(atom) = identity.reviewable_atom(revision, view.atoms.values()) else {
+            return Ok(None);
+        };
+        if !atom
+            .user_authorization_provenance
+            .as_ref()
+            .is_some_and(|proof| {
+                matches!(
+                    proof.mode,
+                    UserAuthorizationMode::TuiAcceptance | UserAuthorizationMode::WebAcceptance
+                ) && proof.authorized_scope_ceiling == atom.scope
+            })
+        {
+            return Ok(None);
+        }
+        let sources: Vec<_> = atom
+            .source_observation_refs
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        if sources.is_empty()
+            || !requested
+                .iter()
+                .all(|reference| sources.contains(reference))
+        {
+            return Ok(None);
+        }
+        use crate::{
+            repository::{RepositoryReadAuthority, repository_read_assessment},
+            search::read_context::SearchReadAccess,
+        };
+        let report = match &self.session_report {
+            Some(report) => report.read().await.clone(),
+            None => None,
+        };
+        let authority = RepositoryReadAuthority::observed(
+            scope
+                .binding
+                .repository_report
+                .as_deref()
+                .or(report.as_ref()),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
+        if let Some(repo) = scope.anchor.repository_id
+            && !repository_read_assessment(
+                &self.writer,
+                BTreeSet::from([repo]),
+                &authority,
+                deadline,
+            )
+            .await
+            .map_err(|_| McpServiceError::Store)?
+            .0
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let access = SearchReadAccess {
+            writer: &self.writer,
+            authority,
+            selected_task: scope.anchor.task_id,
+            frontier: scope.snapshot.frontier,
+            config_hash: self.runtime_snapshot.effective_config_hash,
+            deadline,
+        };
+        let Ok(current) = access
+            .checked_current(
+                &atom.atom_id.to_string(),
+                &revision.to_string(),
+                "atom_revision",
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let valid = *identity != CoreScopeIdentity::Global
+            || current
+                .selected
+                .is_some_and(|row| row.support_state.as_deref() == Some("valid"));
+        Ok(valid.then_some(sources))
     }
 }

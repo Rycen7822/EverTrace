@@ -22,8 +22,8 @@ use evertrace_domain::{
 use evertrace_domain::{
     revision::RevisionId,
     semantic::{
-        AtomProposalPayload, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
-        ProposalPayload, ProposalTargetId, ProposalTargetKind,
+        AtomProposalPayload, CoreMembershipProposalPayload, ProposalCreatedBy, ProposalEligibility,
+        ProposalOperation, ProposalPayload, ProposalTargetId, ProposalTargetKind,
     },
 };
 use evertrace_store::{
@@ -525,9 +525,16 @@ struct OrganizeResultDetails<'a> {
 fn organize_target(
     target: &str,
     operation: ProposalOperation,
+    patch: &Value,
 ) -> Option<(ProposalTargetKind, Option<ProposalTargetId>)> {
     if target == "new" && operation == ProposalOperation::Create {
-        return Some((ProposalTargetKind::Atom, None));
+        // A Core patch uses the domain's closed `action` tag; Atom Create uses `draft`.
+        let kind = if patch.get("action").is_some() {
+            ProposalTargetKind::CoreMembership
+        } else {
+            ProposalTargetKind::Atom
+        };
+        return Some((kind, None));
     }
     if operation == ProposalOperation::Create {
         return None;
@@ -562,6 +569,11 @@ fn proposal_payload(
 ) -> Option<ProposalPayload> {
     if reason.is_empty() || reason.len() > 4_096 || reason.chars().any(char::is_control) {
         return None;
+    }
+    if target == ProposalTargetKind::CoreMembership && operation == ProposalOperation::Create {
+        let core: CoreMembershipProposalPayload = serde_json::from_value(patch).ok()?;
+        core.creation()?;
+        return Some(ProposalPayload::CoreMembership(Box::new(core)));
     }
     if target != ProposalTargetKind::Atom {
         let summary = serde_json::to_string(&serde_json::json!({
