@@ -1690,7 +1690,13 @@ fn validate_atom_relations(
             let (accepted_atom_id, accepted_atom_revision_id, accepted_structure_hash) =
                 acceptance.accepted_atom().ok_or(StoreError::StoreCorrupt)?;
             if accepted_atom_revision_id != atom.revision_id
-                && matches_core_withdrawal_source(atom, input)?
+                && core_withdrawal_predecessor(
+                    atom,
+                    input.atom_revisions,
+                    input.source_observations,
+                    input.source_receipts,
+                )?
+                .is_some_and(|base| base.revision_id == accepted_atom_revision_id)
             {
                 return Ok(());
             }
@@ -1713,63 +1719,53 @@ fn validate_atom_relations(
     Ok(())
 }
 
-fn matches_core_withdrawal_source(
+pub(super) fn core_withdrawal_predecessor<'a>(
     atom: &Atom,
-    input: &SemanticRelationInputs<'_>,
-) -> Result<bool, StoreError> {
+    atoms: &'a BTreeMap<RevisionId, (Atom, u64)>,
+    observations: &SourceObservationFacts,
+    receipts: &SourceReceiptFacts,
+) -> Result<Option<&'a Atom>, StoreError> {
     if atom.lifecycle_status != AtomLifecycleStatus::Deprecated {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some((base, _)) = atom
-        .parent_revision_id
-        .and_then(|id| input.atom_revisions.get(&id))
-    else {
-        return Ok(false);
+    let Some((base, _)) = atom.parent_revision_id.and_then(|id| atoms.get(&id)) else {
+        return Ok(None);
     };
-    let added = atom
+    let mut added = atom
         .source_observation_refs
         .iter()
-        .filter(|id| !base.source_observation_refs.contains(id))
-        .copied()
-        .collect::<Vec<_>>();
-    let [source] = added.as_slice() else {
-        return Ok(false);
+        .filter(|id| !base.source_observation_refs.contains(id));
+    let (Some(source), None) = (added.next(), added.next()) else {
+        return Ok(None);
     };
     if !base
         .core_withdrawal_successor(atom.revision_id, *source, atom.created_at_us)
         .is_ok_and(|expected| &expected == atom)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let observation = &input
-        .source_observations
-        .get(source)
-        .ok_or(StoreError::StoreCorrupt)?
-        .0;
-    let receipt = &input
-        .source_receipts
+    let (observation, _) = observations.get(source).ok_or(StoreError::StoreCorrupt)?;
+    let (receipt, _) = receipts
         .get(&observation.source_receipt_ref)
-        .ok_or(StoreError::StoreCorrupt)?
-        .0;
+        .ok_or(StoreError::StoreCorrupt)?;
     let Ok(id) = receipt.source_ref.parse() else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(revision) = receipt.source_revision.as_str().parse() else {
-        return Ok(false);
+        return Ok(None);
     };
-    // The shared protected withdrawal source survives member-only Forget. Live admission and full journal replay bind its exact cohort.
-    Ok(
-        receipt.eligible_event_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
-            && receipt.identity_domain == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
-            && receipt.adapter_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
-            && receipt.source_record_identity.as_str()
-                == WebAcceptanceIntent::withdrawal_record_identity(base.revision_id, id, revision)
-            && receipt.source_observation_id == *source
-            && receipt.repository_instance_id == atom.scope.repository_id()
-            && receipt.recorded_at_us <= atom.created_at_us
-            && observation.source_role == SourceRole::User
-            && observation.content_trust == ContentTrust::UserStatement,
-    )
+    // Member-only Forget may remove the withdrawal proposal, not the shared protected source.
+    let exact = receipt.eligible_event_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
+        && receipt.identity_domain == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
+        && receipt.adapter_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
+        && receipt.source_record_identity.as_str()
+            == WebAcceptanceIntent::withdrawal_record_identity(base.revision_id, id, revision)
+        && receipt.source_observation_id == *source
+        && receipt.repository_instance_id == atom.scope.repository_id()
+        && receipt.recorded_at_us <= atom.created_at_us
+        && observation.source_role == SourceRole::User
+        && observation.content_trust == ContentTrust::UserStatement;
+    Ok(exact.then_some(base))
 }
 
 fn support_acceptance_evidence_exists(

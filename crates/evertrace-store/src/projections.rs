@@ -10039,7 +10039,16 @@ fn derive_object_deletion_preview_from_inputs(
                 .get(&atom_id)
                 .ok_or(StoreError::InvalidInput)?
                 .0;
-            let current_guard_source_refs = atom_guard_source_refs(current_atom, inputs.proposals)?;
+            // Guard against recreating the last granted content, not the same content with closed validity.
+            // The retired revision still supplies the exact target and all its source references to Forget.
+            let guard_atom = semantic::core_withdrawal_predecessor(
+                current_atom,
+                inputs.atom_revisions,
+                inputs.source_observations,
+                inputs.source_receipts,
+            )?
+            .unwrap_or(current_atom);
+            let current_guard_source_refs = atom_guard_source_refs(guard_atom, inputs.proposals)?;
             (
                 inputs
                     .atom_revisions
@@ -10048,9 +10057,15 @@ fn derive_object_deletion_preview_from_inputs(
                     .map(|(atom, _)| {
                         Ok(ObjectDeletionRevisionFact {
                             revision_id: atom.revision_id,
-                            canonical_payload: hex(&atom
+                            canonical_payload: hex(
+                                &if atom.revision_id == current_atom.revision_id {
+                                    guard_atom
+                                } else {
+                                    atom
+                                }
                                 .semantic_structure_hash()
-                                .map_err(|_| StoreError::StoreCorrupt)?),
+                                .map_err(|_| StoreError::StoreCorrupt)?,
+                            ),
                             semantic_kind: serde_json::to_string(&atom.kind)
                                 .map_err(|_| StoreError::Serialization)?,
                             scope_identity: serde_json::to_string(&atom.scope)
