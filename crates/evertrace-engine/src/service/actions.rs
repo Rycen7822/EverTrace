@@ -571,8 +571,21 @@ fn proposal_payload(
         return None;
     }
     if target == ProposalTargetKind::CoreMembership && operation == ProposalOperation::Create {
-        let core: CoreMembershipProposalPayload = serde_json::from_value(patch).ok()?;
-        core.creation()?;
+        let mut core: CoreMembershipProposalPayload = serde_json::from_value(patch).ok()?;
+        if let CoreMembershipProposalPayload::ResolveConflict {
+            left_atom_revision_id,
+            right_atom_revision_id,
+            ..
+        } = &mut core
+        {
+            if left_atom_revision_id == right_atom_revision_id {
+                return None;
+            }
+            // A conflict has no preferred side; the same pair has one proposal fingerprint.
+            if left_atom_revision_id > right_atom_revision_id {
+                std::mem::swap(left_atom_revision_id, right_atom_revision_id);
+            }
+        }
         return Some(ProposalPayload::CoreMembership(Box::new(core)));
     }
     if target != ProposalTargetKind::Atom {

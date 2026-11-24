@@ -299,7 +299,7 @@ impl McpActionService {
             None => return Ok(invalid_organize(request_id, &scope, "invalid_patch")),
         };
         let core = match &payload {
-            ProposalPayload::CoreMembership(core) => core.creation(),
+            ProposalPayload::CoreMembership(core) => Some(core.as_ref()),
             _ => None,
         };
         let refreshed;
@@ -316,16 +316,15 @@ impl McpActionService {
         let view =
             SemanticCurrentView::from_snapshot(snapshot).map_err(|_| McpServiceError::Store)?;
         let occurred_at_us = unix_time_us_for_mcp();
-        let refs = if let Some((revision, identity)) = core {
-            let sources =
-                Box::pin(self.core_nomination_sources(&scope, &view, revision, identity, &refs))
-                    .await?;
+        let refs = if let Some(core) = core {
+            let sources = Box::pin(self.core_proposal_sources(&scope, &view, core, &refs)).await?;
             let Some(sources) = sources else {
-                return Ok(invalid_organize(
-                    request_id,
-                    &scope,
-                    "core_nomination_unavailable",
-                ));
+                let reason = if core.creation().is_some() {
+                    "core_nomination_unavailable"
+                } else {
+                    "core_conflict_unavailable"
+                };
+                return Ok(invalid_organize(request_id, &scope, reason));
             };
             sources
         } else {
@@ -334,7 +333,7 @@ impl McpActionService {
         let deletion_admission =
             evertrace_store::ObjectDeletionCandidateAdmissionView::from_snapshot(snapshot)
                 .map_err(|_| McpServiceError::Store)?;
-        let core_nomination = core.is_some();
+        let core_proposal = core.is_some();
         let resolution = RevisionProposalService.submit_with_deletion_admission(
             &view,
             &deletion_admission,
@@ -376,7 +375,7 @@ impl McpActionService {
                 value,
                 command,
             })) => {
-                let outcome = if core_nomination {
+                let outcome = if core_proposal {
                     self.writer
                         .commit_if_frontier(command, occurred_at_us, snapshot.frontier)
                         .await
@@ -385,7 +384,7 @@ impl McpActionService {
                 };
                 match outcome {
                     Ok(_) => (),
-                    Err(WriterActorError::StaleFrontier) if core_nomination => {
+                    Err(WriterActorError::StaleFrontier) if core_proposal => {
                         return Ok(empty_result(
                             request_id,
                             McpServiceStatus::Conflict,
@@ -451,52 +450,91 @@ impl McpActionService {
         })
     }
 
-    async fn core_nomination_sources(
+    async fn core_proposal_sources(
         &self,
         scope: &McpRequestScope,
         view: &SemanticCurrentView,
-        revision: RevisionId,
-        identity: &evertrace_domain::semantic::CoreScopeIdentity,
+        payload: &CoreMembershipProposalPayload,
         requested: &[String],
     ) -> Result<Option<Vec<String>>, McpServiceError> {
-        use evertrace_domain::semantic::{CoreScopeIdentity, UserAuthorizationMode};
-        if scope.anchor.task_id.is_none()
-            || scope.anchor.cwd_only
-            || matches!(identity, CoreScopeIdentity::Repository(repo) if scope.anchor.repository_id != Some(*repo))
-        {
-            return Ok(None);
-        }
-        let Some(atom) = identity.reviewable_atom(revision, view.atoms.values()) else {
-            return Ok(None);
-        };
-        if !atom
-            .user_authorization_provenance
-            .as_ref()
-            .is_some_and(|proof| {
-                matches!(
-                    proof.mode,
-                    UserAuthorizationMode::TuiAcceptance | UserAuthorizationMode::WebAcceptance
-                ) && proof.authorized_scope_ceiling == atom.scope
-            })
-        {
-            return Ok(None);
-        }
-        let sources: Vec<_> = atom
-            .source_observation_refs
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        if sources.is_empty()
-            || !requested
-                .iter()
-                .all(|reference| sources.contains(reference))
-        {
-            return Ok(None);
-        }
         use crate::{
             repository::{RepositoryReadAuthority, repository_read_assessment},
             search::read_context::SearchReadAccess,
         };
+        use evertrace_domain::semantic::{CoreScopeIdentity, UserAuthorizationMode};
+        if scope.anchor.task_id.is_none() || scope.anchor.cwd_only {
+            return Ok(None);
+        }
+        let (identity, first, second) = match payload {
+            CoreMembershipProposalPayload::Create {
+                atom_revision_id,
+                scope_identity,
+            } => {
+                let Some(atom) =
+                    scope_identity.reviewable_atom(*atom_revision_id, view.atoms.values())
+                else {
+                    return Ok(None);
+                };
+                (scope_identity, atom, None)
+            }
+            CoreMembershipProposalPayload::ResolveConflict {
+                left_atom_revision_id,
+                right_atom_revision_id,
+                scope_identity,
+            } => {
+                let current = |revision| {
+                    let atom = view.atom_revisions.get(revision)?;
+                    (scope_identity.permits_atom(atom)
+                        && view.atoms.get(&atom.atom_id) == Some(atom))
+                    .then_some(atom)
+                };
+                let (Some(left), Some(right)) = (
+                    current(left_atom_revision_id),
+                    current(right_atom_revision_id),
+                ) else {
+                    return Ok(None);
+                };
+                if !left
+                    .contradicts_revision_refs
+                    .contains(right_atom_revision_id)
+                    && !right
+                        .contradicts_revision_refs
+                        .contains(left_atom_revision_id)
+                {
+                    return Ok(None);
+                }
+                (scope_identity, left, Some(right))
+            }
+        };
+        if matches!(identity, CoreScopeIdentity::Repository(repo) if scope.anchor.repository_id != Some(*repo))
+        {
+            return Ok(None);
+        }
+        let atoms = [Some(first), second];
+        let mut sources = BTreeSet::new();
+        for atom in atoms.into_iter().flatten() {
+            if atom.source_observation_refs.is_empty()
+                || !atom
+                    .user_authorization_provenance
+                    .as_ref()
+                    .is_some_and(|proof| {
+                        matches!(
+                            proof.mode,
+                            UserAuthorizationMode::TuiAcceptance
+                                | UserAuthorizationMode::WebAcceptance
+                        ) && proof.authorized_scope_ceiling == atom.scope
+                    })
+            {
+                return Ok(None);
+            }
+            sources.extend(atom.source_observation_refs.iter().map(ToString::to_string));
+        }
+        if !requested
+            .iter()
+            .all(|reference| sources.contains(reference))
+        {
+            return Ok(None);
+        }
         let report = match &self.session_report {
             Some(report) => report.read().await.clone(),
             None => None,
@@ -531,20 +569,27 @@ impl McpActionService {
             config_hash: self.runtime_snapshot.effective_config_hash,
             deadline,
         };
-        let Ok(current) = access
-            .checked_current(
-                &atom.atom_id.to_string(),
-                &revision.to_string(),
-                "atom_revision",
-            )
-            .await
-        else {
-            return Ok(None);
-        };
-        let valid = *identity != CoreScopeIdentity::Global
-            || current
-                .selected
-                .is_some_and(|row| row.support_state.as_deref() == Some("valid"));
-        Ok(valid.then_some(sources))
+        for atom in atoms.into_iter().flatten() {
+            let Ok(current) = access
+                .checked_current(
+                    &atom.atom_id.to_string(),
+                    &atom.revision_id.to_string(),
+                    "atom_revision",
+                )
+                .await
+            else {
+                return Ok(None);
+            };
+            // Support must be valid for membership, not for reviewing an already recorded conflict.
+            if second.is_none()
+                && *identity == CoreScopeIdentity::Global
+                && current
+                    .selected
+                    .is_none_or(|row| row.support_state.as_deref() != Some("valid"))
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(sources.into_iter().collect()))
     }
 }
