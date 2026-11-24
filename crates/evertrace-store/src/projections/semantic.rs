@@ -17,12 +17,12 @@ use evertrace_domain::{
         AcceptedProposalTarget, Atom, AtomAuthority, AtomDraft, AtomLifecycleStatus,
         AtomProposalPayload, AtomScope, CoreMembershipProposalPayload, EpistemicStatus,
         GlobalSupportState, HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAuthoringTarget,
-        HumanCreationScope, ProcedureProposalPayload, ProposalAcceptanceAuthority,
-        ProposalCreatedBy, ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus,
-        ProposalTargetId, ProposalTargetKind, RevisionProposal, TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
-        UserAuthorizationMode, VerifierStatus, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
-        WebAcceptanceIntent, is_human_authoring_manifest, tui_acceptance_capture_matches,
-        tui_acceptance_event_payload,
+        HumanCreationScope, ProcedureProposalPayload, ProposalAcceptance,
+        ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
+        ProposalPayload, ProposalStatus, ProposalTargetId, ProposalTargetKind, RevisionProposal,
+        TUI_ACCEPTANCE_EVENT_MANIFEST_REF, UserAuthorizationMode, VerifierStatus,
+        WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent, is_human_authoring_manifest,
+        tui_acceptance_capture_matches, tui_acceptance_event_payload,
     },
     work::{ArtifactPayloadStatus, Task, WorkArtifact},
 };
@@ -172,21 +172,27 @@ pub(super) fn proposal_introduces_forgotten_predecessor(
     let ProposalPayload::Atom(payload) = &proposal.payload else {
         return false;
     };
-    let inherited = base
-        .filter(|atom| {
-            Some(atom.revision_id) == proposal.base_revision_id
-                && Some(ProposalTargetId::Atom(atom.atom_id)) == proposal.target_id
-        })
-        .map_or(&[][..], |atom| atom.supersedes_revision_refs.as_slice());
-    let introduces = |draft: &AtomDraft, inherited: &[RevisionId]| {
-        introduces_forgotten_predecessor(&draft.supersedes_revision_refs, inherited, &forgotten)
+    let base = base.filter(|atom| {
+        Some(atom.revision_id) == proposal.base_revision_id
+            && Some(ProposalTargetId::Atom(atom.atom_id)) == proposal.target_id
+    });
+    let introduces = |draft: &AtomDraft, base: Option<&Atom>| {
+        introduces_forgotten_predecessor(
+            &draft.supersedes_revision_refs,
+            base.map_or(&[], |a| a.supersedes_revision_refs.as_slice()),
+            &forgotten,
+        ) || introduces_forgotten_predecessor(
+            &draft.contradicts_revision_refs,
+            base.map_or(&[], |a| a.contradicts_revision_refs.as_slice()),
+            &forgotten,
+        )
     };
     match payload.as_ref() {
-        AtomProposalPayload::Create { draft } => introduces(draft, &[]),
+        AtomProposalPayload::Create { draft } => introduces(draft, None),
         AtomProposalPayload::Replace { draft }
         | AtomProposalPayload::Merge { draft, .. }
-        | AtomProposalPayload::Reclassify { draft } => introduces(draft, inherited),
-        AtomProposalPayload::Split { drafts } => drafts.iter().any(|draft| introduces(draft, &[])),
+        | AtomProposalPayload::Reclassify { draft } => introduces(draft, base),
+        AtomProposalPayload::Split { drafts } => drafts.iter().any(|draft| introduces(draft, None)),
         AtomProposalPayload::Deprecate { .. } => false,
     }
 }
@@ -200,15 +206,20 @@ pub(crate) fn record_atom_event(
     error: StoreError,
 ) -> Result<(), StoreError> {
     // A successor can keep an immutable declaration, not introduce a link to a forgotten Atom.
-    let inherited = value
+    let base = value
         .parent_revision_id
         .and_then(|id| revisions.get(&id))
-        .map_or(&[][..], |(atom, _)| {
-            atom.supersedes_revision_refs.as_slice()
-        });
-    if introduces_forgotten_predecessor(&value.supersedes_revision_refs, inherited, &|id| {
-        is_forgotten_atom(deletions.events(), id)
-    }) {
+        .map(|(atom, _)| atom);
+    let forgotten = |id: &RevisionId| is_forgotten_atom(deletions.events(), id);
+    if introduces_forgotten_predecessor(
+        &value.supersedes_revision_refs,
+        base.map_or(&[], |a| a.supersedes_revision_refs.as_slice()),
+        &forgotten,
+    ) || introduces_forgotten_predecessor(
+        &value.contradicts_revision_refs,
+        base.map_or(&[], |a| a.contradicts_revision_refs.as_slice()),
+        &forgotten,
+    ) {
         return Err(error);
     }
     record_atom(current, revisions, value, seq, error)
@@ -581,6 +592,10 @@ pub(crate) fn validate_command_boundary<'a>(
         else {
             continue;
         };
+        if accepted.core_conflict().is_some() && withdrawal_atom == Some(accepted_atom_revision_id)
+        {
+            continue; // The pair, exact retired Atom and all member/support successors were checked above.
+        }
         let accepted_atoms = events
             .iter()
             .filter(|(payload, _, _)| {
@@ -1143,6 +1158,33 @@ fn validate_web_acceptance_boundary(
     {
         return Err(error);
     }
+    if let Some(loser) = intent.core_conflict_loser(reviewed) {
+        let (left, right, identity) = reviewed.core_conflict().ok_or(error)?;
+        let current = |revision| {
+            atoms
+                .values()
+                .find_map(|(atom, _)| (atom.revision_id == revision).then_some(atom))
+        };
+        let (left, right) = (current(left).ok_or(error)?, current(right).ok_or(error)?);
+        if !identity.admits_web_conflict(left, right) {
+            return Err(error);
+        }
+        let base = if left.revision_id == loser {
+            left
+        } else {
+            right
+        };
+        return validate_core_conflict_cohort(
+            base,
+            proposal,
+            acceptance,
+            observation_id,
+            support,
+            payloads,
+            error,
+        )
+        .map(Some);
+    }
     let Some((id, membership, atom, identity)) = reviewed.core_withdrawal() else {
         return Ok(None);
     };
@@ -1193,6 +1235,57 @@ fn validate_web_acceptance_boundary(
         return Err(error);
     }
     Ok(Some(successor.revision_id))
+}
+
+fn validate_core_conflict_cohort(
+    base: &Atom,
+    proposal: &RevisionProposal,
+    acceptance: &ProposalAcceptance,
+    observation: SourceObservationId,
+    support: &super::scenario_core::ScenarioCoreState,
+    payloads: &[&JournalPayload],
+    error: StoreError,
+) -> Result<RevisionId, StoreError> {
+    let (atom_id, revision, hash) = acceptance.accepted_atom().ok_or(error)?;
+    let expected = base
+        .core_withdrawal_successor(revision, observation, acceptance.accepted_at_us)
+        .map_err(|_| error)?;
+    let mut retiring = support
+        .active_memberships_for_atom(base.revision_id)
+        .map(|member| (member.core_membership_id, member))
+        .collect::<BTreeMap<_, _>>();
+    let mut changed = false;
+    for payload in payloads {
+        match payload {
+            JournalPayload::AtomRecorded(atom) => {
+                if changed || **atom != expected {
+                    return Err(error);
+                }
+                changed = true;
+            }
+            JournalPayload::CoreMembershipRecorded(member) => {
+                let prior = retiring.remove(&member.core_membership_id).ok_or(error)?;
+                if **member
+                    != prior.withdrawal_successor(
+                        member.membership_revision_id,
+                        revision,
+                        proposal.proposal_revision_id,
+                    )
+                {
+                    return Err(error);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !changed
+        || !retiring.is_empty()
+        || atom_id != base.atom_id
+        || hash != expected.semantic_structure_hash().map_err(|_| error)?
+    {
+        return Err(error);
+    }
+    Ok(revision)
 }
 
 fn validate_accepted_edit_boundary(
@@ -1520,12 +1613,15 @@ fn validate_atom_relations(
         .map(|(base, _)| base);
     // A retained supersession declaration is history, not an active support grant.
     // A canonical tombstone removes the edge without invalidating the immutable Atom.
-    let predecessors = atom.supersedes_revision_refs.iter().filter(|revision| {
-        input.atom_revisions.contains_key(*revision)
-            || !is_forgotten_atom(input.deletions.events(), revision)
-    });
-    let labelled = predecessors
+    let predecessors = atom
+        .supersedes_revision_refs
+        .iter()
         .chain(&atom.contradicts_revision_refs)
+        .filter(|revision| {
+            input.atom_revisions.contains_key(*revision)
+                || !is_forgotten_atom(input.deletions.events(), revision)
+        });
+    let labelled = predecessors
         .map(|id| (id, false))
         .chain(atom.supports_revision_refs.iter().map(|id| (id, true)));
     for (revision, is_support) in labelled {
@@ -1951,11 +2047,7 @@ fn validate_proposal_relations(
             return Err(StoreError::StoreCorrupt);
         }
         if proposal.status == ProposalStatus::Accepted {
-            if !matches!(
-                proposal.payload,
-                evertrace_domain::semantic::ProposalPayload::CoreMembership(ref payload)
-                    if matches!(payload.as_ref(), CoreMembershipProposalPayload::Create { .. })
-            ) {
+            if proposal.core_creation().is_none() && proposal.core_conflict().is_none() {
                 return Err(StoreError::StoreCorrupt);
             }
             let sources = validate_acceptance_sources(proposal, input)?;

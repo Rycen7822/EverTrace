@@ -13,7 +13,7 @@ use crate::{
 
 use super::{
     Atom, AtomAuthority, AtomKind, AtomLifecycleStatus, AtomScope, EpistemicStatus, SemanticError,
-    valid_identifier,
+    UserAuthorizationMode, valid_identifier,
 };
 
 const MAX_REFS: usize = 256;
@@ -186,6 +186,26 @@ impl CoreScopeIdentity {
                     AtomAuthority::UserExplicit | AtomAuthority::ProjectPolicy
                 ),
             }
+    }
+
+    pub fn admits_web_conflict(&self, left: &Atom, right: &Atom) -> bool {
+        left.atom_id != right.atom_id
+            && [left, right].iter().all(|atom| {
+                self.permits_atom(atom)
+                    && atom.authority == AtomAuthority::UserExplicit
+                    && atom
+                        .user_authorization_provenance
+                        .as_ref()
+                        .is_some_and(|proof| {
+                            matches!(
+                                proof.mode,
+                                UserAuthorizationMode::WebAcceptance
+                                    | UserAuthorizationMode::TuiAcceptance
+                            ) && proof.authorized_scope_ceiling == atom.scope
+                        })
+            })
+            && (left.contradicts_revision_refs.contains(&right.revision_id)
+                || right.contradicts_revision_refs.contains(&left.revision_id))
     }
 
     pub fn reviewable_atom<'a>(

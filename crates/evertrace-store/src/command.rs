@@ -1577,6 +1577,12 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                     atom_revision_id,
                     ..
                 } => {
+                    let conflict_loser = match &acceptance.authority_basis {
+                        ProposalAcceptanceAuthority::WebAcceptance { intent, .. } => {
+                            intent.core_conflict_loser(proposal)
+                        }
+                        _ => None,
+                    };
                     let matching_atoms = events
                         .iter()
                         .enumerate()
@@ -1585,9 +1591,14 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                                 && let JournalPayload::AtomRecorded(atom) = &event.payload
                                 && atom.atom_id == atom_id
                                 && atom.revision_id == atom_revision_id
-                                && atom.accepted_proposal_id == Some(proposal.proposal_id)
-                                && atom.accepted_proposal_revision_id
-                                    == Some(proposal.proposal_revision_id)
+                                && match conflict_loser {
+                                    Some(base) => atom.parent_revision_id == Some(base),
+                                    None => {
+                                        atom.accepted_proposal_id == Some(proposal.proposal_id)
+                                            && atom.accepted_proposal_revision_id
+                                                == Some(proposal.proposal_revision_id)
+                                    }
+                                }
                             {
                                 Some(atom.as_ref())
                             } else {
@@ -1602,7 +1613,11 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                         matches!(atom.scope, evertrace_domain::semantic::AtomScope::Global);
                     let deprecated = atom.lifecycle_status
                         == evertrace_domain::semantic::AtomLifecycleStatus::Deprecated;
-                    if global
+                    if conflict_loser.is_some() {
+                        if !deprecated || withdrawal_atom.replace(atom.revision_id).is_some() {
+                            return Err(StoreError::InvalidInput);
+                        }
+                    } else if global
                         && deprecated
                         && proposal.operation
                             != evertrace_domain::semantic::ProposalOperation::Deprecate

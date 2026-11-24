@@ -1267,9 +1267,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             &human_governance, request_id, expected_frontier, intent,
                                         )).await
                                     }
-                                    HumanActionRequest::WebAccept { review, atom_edit, procedure_edit, reauthorize } => Box::pin(
+                                    HumanActionRequest::WebAccept { review, atom_edit, procedure_edit, reauthorize, keep_core_atom } => Box::pin(
                                         accept_web_review(&human_governance, request_id, expected_frontier, review,
-                                            web_edit_input(atom_edit.as_deref(), procedure_edit.as_deref()), reauthorize,
+                                            web_edit_input(atom_edit.as_deref(), procedure_edit.as_deref()), reauthorize, keep_core_atom,
                                         )
                                     ).await,
                                     HumanActionRequest::WebProposalDisposition { review, decision } => Box::pin(dispose_web_review(
@@ -1937,6 +1937,13 @@ async fn read_proposal_review(
                 )
                 .is_some()
             });
+    if edit.is_none()
+        && let Some(review) = item.as_ref().and_then(|item| item.proposal_review.as_ref())
+        && WebAcceptanceIntent::core_conflict_digest(&review.proposal, page.frontier).is_some()
+    {
+        web_accept_available =
+            Box::pin(service.web_core_conflict_current(&review.proposal, page.frontier)).await?;
+    }
     if web_accept_available
         && let Some(review) = item.as_ref().and_then(|item| item.proposal_review.as_ref())
     {
@@ -1991,6 +1998,7 @@ async fn accept_web_review(
     review: evertrace_protocol::dto::ProposalConfirmation,
     edit: Option<WebProposalEdit<'_>>,
     reauthorize: bool,
+    keep_core_atom: Option<evertrace_protocol::dto::RevisionId>,
 ) -> Result<EngineHumanActionOutcome, HumanGovernanceError> {
     let acceptance = service.acceptance();
     let (id, revision, digest) = (
@@ -2006,7 +2014,7 @@ async fn accept_web_review(
         request_id,
         frontier,
         (id, revision, &digest),
-        Some((edit, reauthorize)),
+        Some((edit, reauthorize, keep_core_atom)),
     ))
     .await?
     {
@@ -2053,18 +2061,29 @@ async fn accept_web_review(
             },
             None,
         ) => {
-            let intent = evertrace_protocol::dto::web_acceptance_intent(
-                &item,
-                frontier,
-                &digest,
-                core_anchor.as_deref(),
-            )
-            .ok_or(HumanGovernanceError::Store)?;
-            if intent.reauthorization.is_some() != reauthorize {
+            let proposal = &item
+                .proposal_review
+                .as_ref()
+                .ok_or(HumanGovernanceError::Store)?
+                .proposal;
+            let intent = if let Some(keep) = keep_core_atom {
+                WebAcceptanceIntent::for_core_conflict(proposal, frontier, keep)
+                    .filter(|intent| intent.digest_hex() == digest)
+            } else {
+                evertrace_protocol::dto::web_acceptance_intent(
+                    &item,
+                    frontier,
+                    &digest,
+                    core_anchor.as_deref(),
+                )
+            };
+            let Some(intent) =
+                intent.filter(|intent| intent.reauthorization.is_some() == reauthorize)
+            else {
                 return Ok(EngineHumanActionOutcome::Unavailable {
                     reason: "web_acceptance_action_does_not_match_review",
                 });
-            }
+            };
             intent
         }
         (HumanGovernanceResponse::Conflict { .. }, _) => {

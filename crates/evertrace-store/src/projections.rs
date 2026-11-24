@@ -3941,6 +3941,8 @@ fn read_dependencies_with_support(
             {
                 refs.insert(atom_revision_id.to_string());
                 refs.extend(value.base_revision_id.map(|revision| revision.to_string()));
+            } else if let Some((left, right, _)) = value.core_conflict() {
+                refs.extend([left.to_string(), right.to_string()]);
             }
             if let ProposalPayload::Procedure(method) = &value.payload {
                 refs.extend(method.draft().evidence_refs.iter().cloned());
@@ -6503,7 +6505,11 @@ impl JournalAdmissionState {
             // inputs from `filter_product_rows`.
             let mut derived = self.scenario_core.rows(
                 &self.atom_revisions,
-                &scenario_core::conflicted_revisions(&self.atom_revisions, |_| true),
+                &scenario_core::conflicted_revisions(
+                    &self.atom_revisions,
+                    self.proposals.values().map(|(proposal, _)| proposal),
+                    |_| true,
+                ),
                 PROJECTION_GENERATION,
             )?;
             derived.extend(self.synthesis.clone().rows()?);
@@ -10114,11 +10120,31 @@ fn derive_object_deletion_preview_from_inputs(
                 .scenario_core
                 .current_membership(core_membership_id)
                 .ok_or(StoreError::InvalidInput)?;
-            let proposal = exact_accepted_proposal_for_target(
-                inputs.proposals,
-                target,
-                current.membership_revision_id,
-            )?;
+            let verdict = inputs.proposals.values().find_map(|(proposal, _)| {
+                let accepted = proposal.acceptance.as_ref()?;
+                let ProposalAcceptanceAuthority::WebAcceptance { intent, .. } =
+                    &accepted.authority_basis
+                else {
+                    return None;
+                };
+                (!current.active
+                    && proposal.proposal_revision_id == current.created_by_acceptance_ref
+                    && intent.core_conflict_loser(proposal).is_some()
+                    && accepted
+                        .accepted_atom()
+                        .is_some_and(|(_, revision, _)| revision == current.atom_revision_id))
+                .then_some(())
+            });
+            let grant_revision = if verdict.is_some() {
+                // The opposing side is context for retirement, not part of the original membership grant.
+                current
+                    .supersedes_membership_revision_id
+                    .ok_or(StoreError::StoreCorrupt)?
+            } else {
+                current.membership_revision_id
+            };
+            let proposal =
+                exact_accepted_proposal_for_target(inputs.proposals, target, grant_revision)?;
             (
                 inputs
                     .scenario_core
@@ -12810,6 +12836,7 @@ impl JournalAdmissionState {
         self.recall_conflicts.get_or_init(|| {
             Arc::new(scenario_core::conflicted_revisions(
                 &self.atom_revisions,
+                self.proposals.values().map(|(proposal, _)| proposal),
                 |atom| self.recall_atom_retained(atom),
             ))
         })
@@ -14227,6 +14254,17 @@ impl JournalAdmissionState {
                 .map(|audit| &audit.authority_basis)
             {
                 if !admission.permits_web_acceptance(intent.reauthorization.as_deref()) {
+                    return Err(error);
+                }
+                if let Some(keep) = intent.keep_core_atom
+                    && self.atom_revisions.get(&keep).is_none_or(|(atom, _)| {
+                        self.deletions
+                            .current(ObjectDeletionTarget::Atom {
+                                atom_id: atom.atom_id,
+                            })
+                            .is_some()
+                    })
+                {
                     return Err(error);
                 }
                 if intent.reauthorization.is_some()
@@ -18643,7 +18681,11 @@ impl ReducerState {
             .cloned()
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
-        let conflicted = scenario_core::conflicted_revisions(&self.atom_revisions, |_| true);
+        let conflicted = scenario_core::conflicted_revisions(
+            &self.atom_revisions,
+            self.proposals.values().map(|(proposal, _)| proposal),
+            |_| true,
+        );
         rows.extend(recall_projection::rows(&self.atoms, |atom| {
             !conflicted.contains(&atom.revision_id)
                 && self.scenario_core.atom_support_eligible(atom.revision_id)

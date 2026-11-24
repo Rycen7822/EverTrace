@@ -5,7 +5,6 @@ use evertrace_domain::{
     },
     procedure::{ProcedureDraft, ProcedureNegativeReviewStatus},
     purge::{ObjectDeletionTarget, ObjectReauthorizationRef},
-    revision::RevisionId,
     semantic::{
         AtomDraft, AtomProposalPayload, CoreMembershipProposalPayload, GlobalSupportState,
         ProcedureProposalPayload, ProposalEligibility, ProposalOperation, ProposalPayload,
@@ -22,7 +21,7 @@ pub use evertrace_domain::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use evertrace_domain::{ids::RequestId, query::MetadataReadOutcome};
+pub use evertrace_domain::{ids::RequestId, query::MetadataReadOutcome, revision::RevisionId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_SIZE: usize = 1_048_576;
@@ -276,6 +275,8 @@ pub enum HumanActionRequest {
         procedure_edit: Option<Box<WebProcedureEdit>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reauthorize: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_core_atom: Option<RevisionId>,
     },
     WebProposalDisposition {
         review: ProposalConfirmation,
@@ -959,6 +960,7 @@ pub fn proposal_confirmation_digest(item: &HumanSnapshotItem, frontier: u64) -> 
         .filter(|review| review.proposal.status.is_open())?;
     let digest = review_intent(item, frontier)
         .map(|intent| intent.review_digest)
+        .or_else(|| WebAcceptanceIntent::core_conflict_digest(&review.proposal, frontier))
         .or_else(|| {
             evertrace_domain::semantic::proposal_review_digest(
                 frontier,
@@ -1260,9 +1262,12 @@ impl HumanActionRequest {
                 atom_edit,
                 procedure_edit,
                 reauthorize,
+                keep_core_atom,
             } => {
                 (atom_edit.is_none() || procedure_edit.is_none())
-                    && (!reauthorize || (atom_edit.is_none() && procedure_edit.is_none()))
+                    && ((!reauthorize && keep_core_atom.is_none())
+                        || (atom_edit.is_none() && procedure_edit.is_none()))
+                    && (!reauthorize || keep_core_atom.is_none())
                     && valid_hex(&review.expected_digest)
             }
             Self::WebProposalDisposition { review, .. } => valid_hex(&review.expected_digest),
@@ -1614,8 +1619,10 @@ impl HumanGovernanceResponse {
                                     *frontier,
                                     digest,
                                     core_anchor.as_deref(),
-                                )
-                                .is_some()
+                                ).is_some()
+                                || item.proposal_review.as_ref().and_then(|review| {
+                                    WebAcceptanceIntent::core_conflict_digest(&review.proposal, *frontier)
+                                }).is_some_and(|expected| evertrace_domain::evidence::hex(&expected) == digest)
                             }))
                         && confirmation_digest.as_deref().is_none_or(valid_hex)
                         && (confirmation_digest.is_some()

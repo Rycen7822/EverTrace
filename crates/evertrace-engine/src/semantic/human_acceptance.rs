@@ -14,7 +14,7 @@ use evertrace_domain::{
         HostCorrelationEvidence, IdentityStrength, ObservationRole, SourceRevisionMode, SourceRole,
         hex, payload_fingerprint,
     },
-    ids::{CommandId, CoreMembershipId, RequestId, RevisionProposalId},
+    ids::{CommandId, CoreMembershipId, RequestId, RevisionProposalId, SourceObservationId},
     procedure::{ProcedurePublicationState, ProcedureScope},
     purge::{ObjectDeletionLedgerEvent, ObjectReauthorizationIntent},
     revision::RevisionId,
@@ -426,7 +426,11 @@ impl HumanAcceptanceService {
         }
         let service =
             crate::HumanGovernanceService::new(self.writer.clone(), self.effective_config_hash);
-        let accessible = if intent.is_plain_global_creation(reviewed) {
+        let accessible = if intent.keep_core_atom.is_some() {
+            service
+                .web_core_conflict_current_at(snapshot, view, reviewed)
+                .await?
+        } else if intent.is_plain_global_creation(reviewed) {
             service
                 .web_global_creation_current_at(snapshot, view, reviewed)
                 .await?
@@ -571,7 +575,23 @@ impl HumanAcceptanceService {
         context: ProposalCommandContext,
         authority: AtomAcceptanceContext,
     ) -> Result<Vec<evertrace_store::JournalEventDraft>, HumanGovernanceError> {
-        let accepted = if reviewed.core_withdrawal().is_some() {
+        let accepted = if let AtomAcceptanceContext::Web {
+            intent,
+            observation,
+            ..
+        } = &authority
+            && let Some(loser) = intent.core_conflict_loser(reviewed)
+        {
+            resolve_web_core_conflict(
+                snapshot,
+                view,
+                reviewed,
+                context,
+                &authority,
+                loser,
+                observation.source_observation_id,
+            )
+        } else if reviewed.core_withdrawal().is_some() {
             use crate::semantic::proposal::{accepted_proposal_successor, payload_command};
             let (atom, member, _) = core_withdrawal_base(snapshot, view, reviewed)?
                 .ok_or(HumanGovernanceError::InvalidInput)?;
@@ -756,12 +776,16 @@ impl HumanAcceptanceService {
                 reason: "web_acceptance_requires_reauthorization",
             });
         }
-        if (proposal.core_withdrawal().is_some()
-            && (!service.proposal_accessible(&snapshot, proposal).await?
-                || service
-                    .web_core_anchor_at(&snapshot, &view, proposal)
-                    .await?
-                    .is_none()))
+        if (intent.keep_core_atom.is_some()
+            && !service
+                .web_core_conflict_current_at(&snapshot, &view, proposal)
+                .await?)
+            || (proposal.core_withdrawal().is_some()
+                && (!service.proposal_accessible(&snapshot, proposal).await?
+                    || service
+                        .web_core_anchor_at(&snapshot, &view, proposal)
+                        .await?
+                        .is_none()))
             || core_membership_already_active(&snapshot, proposal)?
             || proposal.core_creation().is_some_and(|(revision, scope)| {
                 scope
@@ -774,7 +798,7 @@ impl HumanAcceptanceService {
         let canonical = intent
             .canonical(proposal)
             .ok_or(HumanGovernanceError::Store)?;
-        let record_id = WebAcceptanceIntent::record_identity(proposal);
+        let record_id = intent.record_identity(proposal);
         let scope = acceptance_capture_scope(proposal, &view)?;
         let spool = DurableSpool::open_read_only(
             runtime.spool_dir.clone(),
@@ -843,7 +867,7 @@ impl HumanAcceptanceService {
         request_id: RequestId,
         frontier: u64,
         (id, revision, digest): (RevisionProposalId, RevisionId, &str),
-        submitted_action: Option<(Option<WebProposalEdit<'_>>, bool)>,
+        submitted_action: Option<(Option<WebProposalEdit<'_>>, bool, Option<RevisionId>)>,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let command = CommandId::from_uuid(request_id.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
@@ -872,8 +896,10 @@ impl HumanAcceptanceService {
         let Some(outcome) = web_acceptance_outcome(&committed, proposal, |saved| {
             saved.reviewed_frontier == frontier
                 && hex(&saved.review_digest) == digest
-                && submitted_action.is_none_or(|(edit, reauthorize)| {
-                    saved.edit() == edit && saved.reauthorization.is_some() == reauthorize
+                && submitted_action.is_none_or(|(edit, reauthorize, keep)| {
+                    saved.edit() == edit
+                        && saved.reauthorization.is_some() == reauthorize
+                        && saved.keep_core_atom == keep
                 })
                 && saved.canonical(proposal).is_some()
         }) else {
@@ -2033,6 +2059,59 @@ fn deletion_admission(
         .map_err(|_| HumanGovernanceError::Store)
 }
 
+fn resolve_web_core_conflict(
+    snapshot: &ProjectionSnapshot,
+    view: &SemanticCurrentView,
+    reviewed: &RevisionProposal,
+    context: ProposalCommandContext,
+    authority: &AtomAcceptanceContext,
+    loser: RevisionId,
+    observation: SourceObservationId,
+) -> Result<JournalCommand, crate::semantic::SemanticServiceError> {
+    use crate::semantic::SemanticServiceError::{InvalidInput, Store};
+    use crate::semantic::proposal::{accepted_proposal_successor, payload_command};
+
+    let atom = view.atom_revisions.get(&loser).ok_or(InvalidInput)?;
+    let successor = atom
+        .core_withdrawal_successor(RevisionId::new_v7(), observation, context.occurred_at_us)
+        .map_err(|_| InvalidInput)?;
+    let target = AcceptedProposalTarget::Atom {
+        atom_id: atom.atom_id,
+        atom_revision_id: successor.revision_id,
+        structure_hash: successor
+            .semantic_structure_hash()
+            .map_err(|_| InvalidInput)?,
+    };
+    let accepted_id = RevisionId::new_v7();
+    let (_, mut payloads) =
+        accepted_proposal_successor(reviewed, &context, authority, accepted_id, target)?;
+    payloads.push(JournalPayload::AtomRecorded(Box::new(successor.clone())));
+    for row in snapshot.data_rows().filter(|row| {
+        row.object_kind.as_deref() == Some("core_membership")
+            && row.lifecycle.as_deref() == Some("active")
+    }) {
+        let Some(JournalPayload::CoreMembershipRecorded(member)) = row
+            .payload_json
+            .as_deref()
+            .and_then(|bytes| serde_json::from_str(bytes).ok())
+        else {
+            return Err(Store(evertrace_store::StoreError::StoreCorrupt));
+        };
+        if member.active && member.atom_revision_id == loser {
+            let retired = member.withdrawal_successor(
+                RevisionId::new_v7(),
+                successor.revision_id,
+                accepted_id,
+            );
+            payloads.push(JournalPayload::CoreMembershipRecorded(Box::new(retired)));
+        }
+    }
+    payloads.extend(super::scenario_core::withdrawal_support_payloads(
+        snapshot, loser, &context,
+    )?);
+    payload_command(context, payloads)
+}
+
 pub(crate) fn core_withdrawal_base<'a>(
     snapshot: &'a ProjectionSnapshot,
     view: &'a SemanticCurrentView,
@@ -2236,6 +2315,7 @@ fn proposal_scope(
                 .core_creation()
                 .map(|(atom, _)| atom)
                 .or_else(|| proposal.core_withdrawal().map(|(_, _, atom, _)| atom))
+                .or_else(|| proposal.core_conflict().map(|(left, _, _)| left))
                 .ok_or(HumanGovernanceError::InvalidInput)?;
             view.atom_revisions
                 .get(&revision)

@@ -470,6 +470,7 @@ async function resolveAcceptance(receipt, lookup) {
     delete receipt.input.atom_edit;
     delete receipt.input.procedure_edit;
     delete receipt.input.reauthorize;
+    delete receipt.input.keep_core_atom;
     delete receipt.input.reason;
     if (receipt.authoring) {
       delete receipt.input.content;
@@ -492,6 +493,10 @@ function actOnProposal(button) {
   const action = button.dataset.proposalAccept;
   let prompt = ({ merge: "合并并接受", edit: "编辑并接受" }[action] || "接受")
     + "刚才显示的提案修订 " + revision + "？";
+  if (action === "resolve_core_conflict") {
+    input.keep_core_atom = button.dataset.keepCoreAtom;
+    prompt = "保留修订 " + input.keep_core_atom + "，并撤回另一侧的现行授权及 Core 成员关系？不会授予新权限。";
+  }
   if (action === "withdraw_core") {
     prompt = "按提案修订 " + revision + " 明确撤回当前授权并移出 Core？历史不会改写。";
   }

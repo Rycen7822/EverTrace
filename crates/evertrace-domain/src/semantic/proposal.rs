@@ -78,6 +78,8 @@ pub struct WebAcceptanceIntent {
     pub procedure_edit: Option<Box<WebProcedureEdit>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reauthorization: Option<Box<ObjectReauthorizationRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_core_atom: Option<RevisionId>,
 }
 
 /// Content-only edit; identity, authority, conditions and provenance stay with the reviewed proposal.
@@ -727,7 +729,50 @@ impl WebAcceptanceIntent {
             atom_edit: None,
             procedure_edit: None,
             reauthorization: None,
+            keep_core_atom: None,
         })
+    }
+
+    pub fn core_conflict_digest(proposal: &RevisionProposal, frontier: u64) -> Option<[u8; 32]> {
+        proposal.core_conflict()?;
+        if frontier == 0
+            || !proposal.status.is_open()
+            || proposal.eligibility != ProposalEligibility::ManualRequired
+        {
+            return None;
+        }
+        proposal_review_digest(
+            frontier,
+            ("resolve_core_conflict", proposal),
+            proposal.base_revision_id,
+        )
+    }
+
+    pub fn for_core_conflict(
+        proposal: &RevisionProposal,
+        frontier: u64,
+        keep: RevisionId,
+    ) -> Option<Self> {
+        let intent = Self {
+            reviewed_frontier: frontier,
+            review_digest: Self::core_conflict_digest(proposal, frontier)?,
+            procedure_coverage: None,
+            atom_edit: None,
+            procedure_edit: None,
+            reauthorization: None,
+            keep_core_atom: Some(keep),
+        };
+        intent.core_conflict_loser(proposal)?;
+        Some(intent)
+    }
+
+    pub fn core_conflict_loser(&self, proposal: &RevisionProposal) -> Option<RevisionId> {
+        let (left, right, _) = proposal.core_conflict()?;
+        match self.keep_core_atom? {
+            keep if keep == left => Some(right),
+            keep if keep == right => Some(left),
+            _ => None,
+        }
     }
 
     pub fn for_reauthorization(
@@ -746,6 +791,7 @@ impl WebAcceptanceIntent {
             atom_edit: None,
             procedure_edit: None,
             reauthorization: Some(Box::new(reference.clone())),
+            keep_core_atom: None,
         };
         intent.review_digest = intent.reauthorization_digest(proposal, reference)?;
         Some(intent)
@@ -825,6 +871,7 @@ impl WebAcceptanceIntent {
             atom_edit: Some(edit),
             procedure_edit: None,
             reauthorization: None,
+            keep_core_atom: None,
         })
     }
 
@@ -842,6 +889,7 @@ impl WebAcceptanceIntent {
             atom_edit: None,
             procedure_edit: Some(edit),
             reauthorization: None,
+            keep_core_atom: None,
         })
     }
 
@@ -901,7 +949,12 @@ impl WebAcceptanceIntent {
     }
 
     pub fn reviewed_scope(&self, original: &RevisionProposal) -> Option<AtomScope> {
-        if let Some(reference) = &self.reauthorization {
+        if self.keep_core_atom.is_some() {
+            self.core_conflict_loser(original)?;
+            original
+                .core_conflict()
+                .map(|(_, _, scope)| scope.atom_scope())
+        } else if let Some(reference) = &self.reauthorization {
             Self::reauthorization_scope(original, reference.target)
         } else if self.atom_edit.is_some() {
             WebAtomEdit::draft(original).map(|draft| draft.scope.clone())
@@ -972,18 +1025,34 @@ impl WebAcceptanceIntent {
         if self.atom_edit.is_some() && self.procedure_edit.is_some() {
             return None;
         }
-        let (action, digest) = match (self.reauthorization.as_deref(), self.edit()) {
-            (Some(reference), None) => (
+        let (action, digest) = match (
+            self.keep_core_atom,
+            self.reauthorization.as_deref(),
+            self.edit(),
+        ) {
+            (Some(_), None, None) if self.procedure_coverage.is_none() => {
+                self.core_conflict_loser(proposal)?;
+                (
+                    "resolve_core_conflict",
+                    Self::core_conflict_digest(proposal, self.reviewed_frontier)?,
+                )
+            }
+            (Some(_), _, _) => return None,
+            (None, Some(reference), None) => (
                 "reauthorize",
                 self.reauthorization_digest(proposal, reference)?,
             ),
-            (Some(_), Some(_)) => return None,
-            (None, Some(WebProposalEdit::Atom(edit))) if self.procedure_coverage.is_none() => (
-                "edit_and_accept",
-                Self::edit_digest(proposal, self.reviewed_frontier, edit)?,
-            ),
-            (None, Some(WebProposalEdit::Atom(_))) => return None,
-            (None, Some(WebProposalEdit::Procedure(edit))) => (
+            (None, Some(_), Some(_)) => return None,
+            (None, None, Some(WebProposalEdit::Atom(edit)))
+                if self.procedure_coverage.is_none() =>
+            {
+                (
+                    "edit_and_accept",
+                    Self::edit_digest(proposal, self.reviewed_frontier, edit)?,
+                )
+            }
+            (None, None, Some(WebProposalEdit::Atom(_))) => return None,
+            (None, None, Some(WebProposalEdit::Procedure(edit))) => (
                 "edit_and_accept",
                 Self::procedure_edit_digest(
                     proposal,
@@ -992,7 +1061,7 @@ impl WebAcceptanceIntent {
                     self.procedure_coverage.as_deref()?,
                 )?,
             ),
-            (None, None) => (
+            (None, None, None) => (
                 if proposal.core_withdrawal().is_some() {
                     "withdraw_core"
                 } else {
@@ -1032,11 +1101,14 @@ impl WebAcceptanceIntent {
         (intent.canonical(proposal)?.as_bytes() == bytes).then_some(intent)
     }
 
-    pub fn record_identity(source: &RevisionProposal) -> String {
+    pub fn record_identity(&self, source: &RevisionProposal) -> String {
         let id = source.proposal_id;
         let revision = source.proposal_revision_id;
-        match source.core_withdrawal() {
-            Some((_, _, atom, _)) => Self::withdrawal_record_identity(atom, id, revision),
+        match self
+            .core_conflict_loser(source)
+            .or_else(|| source.core_withdrawal().map(|(_, _, atom, _)| atom))
+        {
+            Some(atom) => Self::withdrawal_record_identity(atom, id, revision),
             None => format!("web-accept-{id}-{revision}"),
         }
     }
@@ -1070,7 +1142,7 @@ impl WebAcceptanceIntent {
             human_capture_matches(
                 (source.proposal_id, source.proposal_revision_id),
                 &canonical,
-                &Self::record_identity(source),
+                &self.record_identity(source),
                 "web-acceptance",
                 WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
                 receipt,
@@ -1818,6 +1890,25 @@ impl RevisionProposal {
         payload.creation()
     }
 
+    pub fn core_conflict(&self) -> Option<(RevisionId, RevisionId, &CoreScopeIdentity)> {
+        let ProposalPayload::CoreMembership(payload) = &self.payload else {
+            return None;
+        };
+        let CoreMembershipProposalPayload::ResolveConflict {
+            left_atom_revision_id,
+            right_atom_revision_id,
+            scope_identity,
+        } = payload.as_ref()
+        else {
+            return None;
+        };
+        Some((
+            *left_atom_revision_id,
+            *right_atom_revision_id,
+            scope_identity,
+        ))
+    }
+
     pub fn core_withdrawal(
         &self,
     ) -> Option<(CoreMembershipId, RevisionId, RevisionId, &CoreScopeIdentity)> {
@@ -1954,8 +2045,12 @@ impl RevisionProposal {
             return Err(SemanticError::InvalidProposal);
         }
         if let Some(acceptance) = &self.acceptance {
-            if matches!(&self.payload, ProposalPayload::CoreMembership(payload)
-                if matches!(payload.as_ref(), CoreMembershipProposalPayload::ResolveConflict { .. }))
+            let conflict = self.core_conflict().is_some();
+            if conflict
+                && !(self.eligibility == ProposalEligibility::ManualRequired
+                    && matches!(&acceptance.authority_basis, ProposalAcceptanceAuthority::WebAcceptance { intent, .. }
+                        if intent.core_conflict_loser(self).is_some())
+                    && acceptance.accepted_atom().is_some())
             {
                 return Err(SemanticError::InvalidProposal);
             }
@@ -1969,19 +2064,20 @@ impl RevisionProposal {
                 return Err(SemanticError::InvalidProposal);
             }
             acceptance.validate()?;
-            let target_matches = matches!(
-                (self.target_kind, &acceptance.accepted_target),
-                (
-                    ProposalTargetKind::Atom,
-                    AcceptedProposalTarget::Atom { .. }
-                ) | (
-                    ProposalTargetKind::CoreMembership,
-                    AcceptedProposalTarget::CoreMembership { .. }
-                ) | (
-                    ProposalTargetKind::Procedure,
-                    AcceptedProposalTarget::Procedure { .. }
-                )
-            );
+            let target_matches = conflict
+                || matches!(
+                    (self.target_kind, &acceptance.accepted_target),
+                    (
+                        ProposalTargetKind::Atom,
+                        AcceptedProposalTarget::Atom { .. }
+                    ) | (
+                        ProposalTargetKind::CoreMembership,
+                        AcceptedProposalTarget::CoreMembership { .. }
+                    ) | (
+                        ProposalTargetKind::Procedure,
+                        AcceptedProposalTarget::Procedure { .. }
+                    )
+                );
             if !target_matches
                 || acceptance.reviewed_fingerprint != self.fingerprint
                 || acceptance.reviewed_proposal_revision_id == self.proposal_revision_id

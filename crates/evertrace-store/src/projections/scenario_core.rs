@@ -329,6 +329,16 @@ impl ScenarioCoreState {
         self.memberships.get(&membership_id).map(|(value, _)| value)
     }
 
+    pub(super) fn active_memberships_for_atom(
+        &self,
+        revision: RevisionId,
+    ) -> impl Iterator<Item = &CoreMembership> {
+        self.memberships
+            .values()
+            .map(|(member, _)| member)
+            .filter(move |member| member.active && member.atom_revision_id == revision)
+    }
+
     pub(super) fn memberships_for_deletion(
         &self,
         membership_id: CoreMembershipId,
@@ -832,8 +842,13 @@ impl ScenarioCoreState {
                 let (proposal, _) = proposal_revisions
                     .get(&membership.created_by_acceptance_ref)
                     .ok_or(StoreError::StoreCorrupt)?;
-                let (id, base, atom, scope) =
-                    proposal.core_withdrawal().ok_or(StoreError::StoreCorrupt)?;
+                let acceptance = proposal
+                    .acceptance
+                    .as_ref()
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let base = membership
+                    .supersedes_membership_revision_id
+                    .ok_or(StoreError::StoreCorrupt)?;
                 let (previous, _) = self
                     .membership_revisions
                     .get(&base)
@@ -841,11 +856,39 @@ impl ScenarioCoreState {
                 let (successor, _) = atom_revisions
                     .get(&membership.atom_revision_id)
                     .ok_or(StoreError::StoreCorrupt)?;
-                if proposal.status != ProposalStatus::Accepted
-                    || previous.core_membership_id != id
-                    || previous.atom_revision_id != atom
-                    || &previous.scope_identity != scope
-                    || successor.parent_revision_id != Some(atom)
+                use evertrace_domain::semantic::{
+                    AcceptedProposalTarget, ProposalAcceptanceAuthority,
+                };
+                let bound = match &acceptance.accepted_target {
+                    AcceptedProposalTarget::CoreMembership {
+                        core_membership_id,
+                        membership_revision_id,
+                    } => proposal
+                        .core_withdrawal()
+                        .is_some_and(|(id, revision, atom, scope)| {
+                            id == *core_membership_id
+                                && id == previous.core_membership_id
+                                && revision == base
+                                && atom == previous.atom_revision_id
+                                && scope == &previous.scope_identity
+                                && *membership_revision_id == membership.membership_revision_id
+                        }),
+                    AcceptedProposalTarget::Atom {
+                        atom_id,
+                        atom_revision_id,
+                        ..
+                    } => {
+                        matches!(&acceptance.authority_basis, ProposalAcceptanceAuthority::WebAcceptance { intent, .. }
+                            if intent.core_conflict_loser(proposal) == Some(previous.atom_revision_id))
+                            && *atom_id == successor.atom_id
+                            && *atom_revision_id == successor.revision_id
+                            && successor.scope == previous.scope_identity.atom_scope()
+                    }
+                    _ => false,
+                };
+                if !bound
+                    || proposal.status != ProposalStatus::Accepted
+                    || successor.parent_revision_id != Some(previous.atom_revision_id)
                     || successor.lifecycle_status != AtomLifecycleStatus::Deprecated
                     || *membership
                         != previous.withdrawal_successor(
@@ -853,10 +896,6 @@ impl ScenarioCoreState {
                             successor.revision_id,
                             proposal.proposal_revision_id,
                         )
-                    || !matches!(proposal.acceptance.as_ref().map(|value| &value.accepted_target),
-                        Some(evertrace_domain::semantic::AcceptedProposalTarget::CoreMembership {
-                            core_membership_id, membership_revision_id,
-                        }) if *core_membership_id == id && *membership_revision_id == membership.membership_revision_id)
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
@@ -1342,19 +1381,41 @@ fn validate_validation_successor(
     Ok(())
 }
 
-pub(super) fn conflicted_revisions(
+pub(super) fn conflicted_revisions<'a>(
     atoms: &BTreeMap<RevisionId, (Atom, u64)>,
+    proposals: impl Iterator<Item = &'a RevisionProposal>,
     retained: impl Fn(&Atom) -> bool,
 ) -> BTreeSet<RevisionId> {
+    use evertrace_domain::semantic::ProposalAcceptanceAuthority;
+    let pair = |a, b| (std::cmp::min(a, b), std::cmp::max(a, b));
+    // An ordinary correction does not clear historical refutation. Only the protected verdict clears these exact edges.
+    let mut resolved = BTreeSet::new();
+    for proposal in proposals.filter(|proposal| proposal.core_conflict().is_some()) {
+        let Some(acceptance) = &proposal.acceptance else {
+            continue;
+        };
+        let ProposalAcceptanceAuthority::WebAcceptance { intent, .. } = &acceptance.authority_basis
+        else {
+            continue;
+        };
+        if let (Some(keep), Some(loser), Some((_, retired, _))) = (
+            intent.keep_core_atom,
+            intent.core_conflict_loser(proposal),
+            acceptance.accepted_atom(),
+        ) {
+            resolved.extend([pair(keep, loser), pair(keep, retired)]);
+        }
+    }
     let mut values = BTreeSet::new();
     for (revision, (atom, _)) in atoms {
         if atom.contradicts_revision_refs.is_empty() || !retained(atom) {
             continue;
         }
         for contradicted in &atom.contradicts_revision_refs {
-            if atoms
-                .get(contradicted)
-                .is_some_and(|(other, _)| retained(other))
+            if !resolved.contains(&pair(*revision, *contradicted))
+                && atoms
+                    .get(contradicted)
+                    .is_some_and(|(other, _)| retained(other))
             {
                 values.insert(*revision);
                 values.insert(*contradicted);

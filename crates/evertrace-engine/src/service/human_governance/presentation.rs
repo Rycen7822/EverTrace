@@ -138,6 +138,47 @@ impl HumanGovernanceService {
         }
     }
 
+    pub async fn web_core_conflict_current(
+        &self,
+        proposal: &RevisionProposal,
+        frontier: u64,
+    ) -> Result<bool, HumanGovernanceError> {
+        let snapshot = self
+            .writer
+            .project_objects()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        if snapshot.frontier != frontier {
+            return Ok(false);
+        }
+        let view = SemanticCurrentView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        self.web_core_conflict_current_at(&snapshot, &view, proposal)
+            .await
+    }
+
+    pub(crate) async fn web_core_conflict_current_at(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        view: &SemanticCurrentView,
+        proposal: &RevisionProposal,
+    ) -> Result<bool, HumanGovernanceError> {
+        let Some((left, right, scope)) = proposal.core_conflict() else {
+            return Ok(false);
+        };
+        let current = |revision| {
+            let atom = view.atom_revisions.get(&revision)?;
+            (view.atoms.get(&atom.atom_id) == Some(atom)).then_some(atom)
+        };
+        let (Some(left), Some(right)) = (current(left), current(right)) else {
+            return Ok(false);
+        };
+        if !scope.admits_web_conflict(left, right) {
+            return Ok(false);
+        }
+        self.proposal_accessible(snapshot, proposal).await
+    }
+
     pub async fn web_merge_accessible(
         &self,
         proposal: &RevisionProposal,

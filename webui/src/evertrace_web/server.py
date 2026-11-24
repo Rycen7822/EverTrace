@@ -352,6 +352,9 @@ class App:
                 reauthorize = path == "/api/proposal-accept" and payload.get("reauthorize") is True
                 if reauthorize and not edit_fields:
                     fields.add("reauthorize")
+                keep = payload.get("keep_core_atom")
+                if path == "/api/proposal-accept" and not edit_fields and not reauthorize and _uuid7(keep):
+                    fields.add("keep_core_atom")
                 if len(edit_fields) > 1 or set(payload) != fields | edit_fields or not _uuid7(payload["request_id"]):
                     raise BackendError("invalid_input")
                 proposal, revision = proposal_coordinates(payload["proposal_id"], payload["revision"])
@@ -364,7 +367,7 @@ class App:
                 try:
                     data = await self.backend.web_proposal_action(
                         payload["request_id"], proposal, revision, frontier, digest,
-                        lookup=path.endswith("-result"), decision=decision, edit=edit, reauthorize=reauthorize,
+                        lookup=path.endswith("-result"), decision=decision, edit=edit, reauthorize=reauthorize, keep_core_atom=keep,
                     )
                 except BackendError:
                     # No reply is not evidence of rollback, and must not trigger another write.
@@ -917,6 +920,8 @@ async def read_review_detail(backend, proposal_id, revision, frontier):
     conflict = core_conflict_payload(item)
     if conflict is not None:
         result["core_conflict_sides"] = await read_core_conflict(backend, item, result["frontier"], conflict)
+        if result["core_conflict_sides"] is None:
+            result["web_accept_available"] = False
     return result
 
 

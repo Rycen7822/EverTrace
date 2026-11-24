@@ -97,8 +97,18 @@
             <p>该修订记录的权威：{{ side.value.authority }}；授权提案修订：
               <code>{{ side.value.get('accepted_proposal_revision_id') or '未记录' }}</code></p>
             {% with content=side, atom_confirmation=true %}{% include 'semantic_content.html' %}{% endwith %}
+            {% if acceptance_request_id and confirmation_digest %}
+              <button class="button" type="button" data-proposal-accept="resolve_core_conflict"
+                data-keep-core-atom="{{ side.value.revision_id }}" data-proposal-id="{{ summary.proposal_id }}"
+                data-request-id="{{ acceptance_request_id }}" data-revision="{{ summary.current_revision_id }}"
+                data-frontier="{{ frontier }}" data-review-digest="{{ confirmation_digest }}">
+                确认保留{{ '左侧' if loop.first else '右侧' }}，撤回另一侧</button>
+            {% endif %}
           </section>
           {% endfor %}
+          {% if acceptance_request_id %}
+            <p>裁决结束另一侧的现行授权并移出其 Core 成员关系；保留侧不新增授权或成员关系。历史不改写。</p>
+          {% endif %}
         {% else %}
           <p>未在同一水位读到双方完整修订，不展示单侧正文或以当前版本代替。可重读此提案。</p>
         {% endif %}
@@ -127,7 +137,7 @@
         data-revision="{{ summary.current_revision_id }}" data-frontier="{{ frontier }}"
         data-review-digest="{{ confirmation_digest }}">复核当前提案</button>
       <p data-proposal-confirmation-result role="status">只核对这份提案；不会提交审核决定。</p>
-      {% if acceptance_request_id %}
+      {% if acceptance_request_id and not (payload.kind == 'core_membership' and change.action == 'resolve_conflict') %}
         {% set action = 'reauthorize' if review.get('reauthorization') else
           'support_replace' if support_repair else
           'withdraw_core' if payload.kind == 'core_membership' and change.action == 'deprecate' else
