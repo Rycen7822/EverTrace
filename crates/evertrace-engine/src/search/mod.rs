@@ -14,7 +14,9 @@ pub(crate) mod read_context;
 mod resolution;
 mod retrieval;
 
-pub(crate) use production::{SourceSequenceScope, TemporalPosition, TemporalReadScope};
+pub(crate) use production::{
+    SourceSequenceScope, TemporalPosition, TemporalReadScope, evidence_source_role,
+};
 pub(crate) use resolution::{
     CurrentRule, SemanticSearchResolution, checked_core_rule, current_rule_precondition,
     resolve_scoped_rules, scoped_rule_semantics,

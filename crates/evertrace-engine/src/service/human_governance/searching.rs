@@ -1,6 +1,7 @@
 use super::*;
 use crate::repository::RepositoryReadAuthority;
 use evertrace_domain::{
+    evidence::SourceRole,
     query::*,
     semantic::{NormativeResolutionState, SemanticResolution},
 };
@@ -20,6 +21,23 @@ use crate::search::{
 
 const SEARCH_HIT_ORDER_REVISION: u32 = 33;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
+
+fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
+    // A role-only predicate does not need the protected text or a second copy of the surface.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+    enum SurfaceRole<'a> {
+        EvidenceSurfaceRecorded {
+            source_observation_revision_ref: &'a str,
+            source_role: SourceRole,
+        },
+    }
+    let SurfaceRole::EvidenceSurfaceRecorded {
+        source_observation_revision_ref,
+        source_role,
+    } = serde_json::from_str(raw).ok()?;
+    (source_observation_revision_ref == observation).then_some(source_role)
+}
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
@@ -2203,6 +2221,14 @@ impl HumanGovernanceService {
                     .is_some_and(AnswerShape::uses_temporal_order)
                 && !valid_target_reference(protected.text.trim())
                 && !crate::search::has_search_filter(&protected.text);
+            let source_role = if plain_lexical {
+                facets
+                    .source_boundary
+                    .and_then(crate::search::evidence_source_role)
+                    .map(|(role, _)| role)
+            } else {
+                None
+            };
             let literals = if plain_lexical {
                 crate::search::lexical_answer_literals(
                     facets,
@@ -2242,9 +2268,9 @@ impl HumanGovernanceService {
                     }
             };
             // Only a complete, small selection can replace the scope-only admission plan.
-            // Stop discovery for broad literals rather than ranking a truncated pre-authorization window.
-            let literal_sources = 'plan: {
-                if literals.is_empty() {
+            // Source role and answer literals are raw-channel predicates, not grants for other channels.
+            let lexical_sources = 'plan: {
+                if source_role.is_none() && literals.is_empty() {
                     break 'plan None;
                 }
                 let mut offered = BTreeSet::new();
@@ -2258,16 +2284,22 @@ impl HumanGovernanceService {
                     let eligible = surface_for(row).is_none_or(|surface| {
                         in_scope(surface)
                             && surface.payload_json.as_deref().is_none_or(|raw| {
+                                let observation = row.object_id.as_deref().unwrap_or_default();
+                                if literals.is_empty() {
+                                    return lexical_surface_role(raw, observation)
+                                        .is_none_or(|actual| source_role == Some(actual));
+                                }
                                 let Ok(JournalPayload::EvidenceSurfaceRecorded(value)) =
                                     serde_json::from_str(raw)
                                 else {
                                     return true;
                                 };
                                 value.source_observation_revision_ref.to_string().as_str()
-                                    != row.object_id.as_deref().unwrap_or_default()
-                                    || literals
-                                        .iter()
-                                        .all(|literal| value.protected_text.contains(literal))
+                                    != observation
+                                    || (source_role.is_none_or(|role| value.source_role == role)
+                                        && literals
+                                            .iter()
+                                            .all(|literal| value.protected_text.contains(literal)))
                             })
                     });
                     if eligible {
@@ -2281,7 +2313,7 @@ impl HumanGovernanceService {
             };
             let offered_source = |row: &ObjectRow| {
                 row.object_kind.as_deref() != Some("source_observation")
-                    || match &literal_sources {
+                    || match &lexical_sources {
                         Some(sources) => sources.contains(row.row_id.as_str()),
                         None => !scoped_lexical || surface_for(row).is_none_or(in_scope),
                     }

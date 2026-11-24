@@ -14,7 +14,7 @@ use evertrace_domain::query::{
 };
 use evertrace_domain::{
     error::ErrorCode,
-    evidence::{SourceInstanceId, SourceRevision},
+    evidence::{SourceInstanceId, SourceRevision, SourceRole},
     ids::SourceObservationId,
 };
 use evertrace_store::{
@@ -749,7 +749,9 @@ impl ProductionSearch {
                 filter.lifecycle = None;
                 filter.authority = None;
                 filter.source_kind = Some("evidence_surface".into());
-                filter.source_role = role.and_then(evidence_source_role).map(str::to_owned);
+                filter.source_role = role
+                    .and_then(evidence_source_role)
+                    .map(|(_, label)| label.to_owned());
                 if let Some(grants) = &self.candidate_grants {
                     filter.readable_refs = Some(grants.evidence_sources.clone());
                 }
@@ -2551,13 +2553,15 @@ impl DiagnosticFtsFailure {
     }
 }
 
-fn evidence_source_role(boundary: SourceBoundary) -> Option<&'static str> {
+pub(crate) fn evidence_source_role(boundary: SourceBoundary) -> Option<(SourceRole, &'static str)> {
     Some(match boundary {
-        SourceBoundary::User => "user",
-        SourceBoundary::Assistant | SourceBoundary::AgentInferred => "assistant",
-        SourceBoundary::Tool => "tool",
-        SourceBoundary::Host => "host",
-        SourceBoundary::Imported => "imported",
+        SourceBoundary::User => (SourceRole::User, "user"),
+        SourceBoundary::Assistant | SourceBoundary::AgentInferred => {
+            (SourceRole::Assistant, "assistant")
+        }
+        SourceBoundary::Tool => (SourceRole::Tool, "tool"),
+        SourceBoundary::Host => (SourceRole::Host, "host"),
+        SourceBoundary::Imported => (SourceRole::Imported, "imported"),
         SourceBoundary::ProjectPolicy | SourceBoundary::ObjectiveEvidence => return None,
     })
 }
@@ -2573,9 +2577,10 @@ fn source_filter(boundary: Option<SourceBoundary>) -> (Option<String>, Option<St
         Some(SourceBoundary::ProjectPolicy) => (None, Some("project_policy".into())),
         Some(SourceBoundary::ObjectiveEvidence) => (None, Some("objective_evidence".into())),
         // An objectively supported object does not identify which raw source role produced it.
-        Some(boundary @ (SourceBoundary::Tool | SourceBoundary::Host)) => {
-            (evidence_source_role(boundary).map(str::to_owned), None)
-        }
+        Some(boundary @ (SourceBoundary::Tool | SourceBoundary::Host)) => (
+            evidence_source_role(boundary).map(|(_, label)| label.to_owned()),
+            None,
+        ),
     }
 }
 
@@ -2673,7 +2678,7 @@ fn source_compatible(row: &SearchProjectionRow, boundary: Option<SourceBoundary>
     match row.row_variant.as_str() {
         "evidence_surface" => boundary.is_none_or(|boundary| {
             evidence_source_role(boundary)
-                .is_some_and(|role| row.source_role.as_deref() == Some(role))
+                .is_some_and(|(_, label)| row.source_role.as_deref() == Some(label))
         }),
         "object" => {
             let (role, authority) = source_filter(boundary);
