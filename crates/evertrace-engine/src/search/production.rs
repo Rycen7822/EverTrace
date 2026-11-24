@@ -1949,6 +1949,9 @@ impl ProductionSearch {
         } else if force_fts_failure {
             Err(StoreError::LanceDb)
         } else {
+            let lexical = human_window
+                .then(|| native_lexical_filter(&context, &filter))
+                .flatten();
             match deadline
                 .run(snapshot.fts(
                     if self.candidate_grants.is_some() {
@@ -1958,7 +1961,7 @@ impl ProductionSearch {
                     } else {
                         &context.protected_query
                     },
-                    &filter,
+                    lexical.as_ref().unwrap_or(&filter),
                     fetch_limit + usize::from(human_window),
                 ))
                 .await
@@ -2307,6 +2310,29 @@ fn scoped_lexical_query(context: &SearchContext) -> &str {
         return topic;
     }
     exact_slot_primary(context)
+}
+
+/// Apply answer literals before taking lexical top-k, but never to exact or mandatory lookups.
+pub(super) fn native_lexical_filter(
+    context: &SearchContext,
+    filter: &SearchHardFilter,
+) -> Option<SearchHardFilter> {
+    let facets = &context.query_facets;
+    if facets.condition_literals.is_empty()
+        || context.unverified_hard_constraint()
+        || !facets.relation_requirements.is_empty()
+        || matches!(
+            facets.answer_shape,
+            Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
+        )
+    {
+        return None; // Connecting witnesses do not need to satisfy the answer's literals.
+    }
+    let mut filter = filter.clone();
+    filter
+        .condition_literals
+        .clone_from(&facets.condition_literals);
+    Some(filter)
 }
 
 pub(super) fn exact_slot_primary(context: &SearchContext) -> &str {

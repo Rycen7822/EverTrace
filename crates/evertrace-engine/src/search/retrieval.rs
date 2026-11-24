@@ -662,7 +662,12 @@ impl<'a> NativeRetrieval<'a> {
                 preferred.capture_completeness = None;
                 self.evidence_fts(snapshot, text, &preferred).await?;
             }
-            self.evidence_fts(snapshot, text, &filter).await?;
+            let lexical = self
+                .include_hit_window
+                .then(|| super::production::native_lexical_filter(self.context, &filter))
+                .flatten();
+            self.evidence_fts(snapshot, text, lexical.as_ref().unwrap_or(&filter))
+                .await?;
         }
         Ok(())
     }
