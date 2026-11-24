@@ -780,10 +780,7 @@ class App:
                         payload["revision"], payload["object_kind"])
                 elif surface == "inbox" and payload["object_kind"] == "revision_proposal_revision":
                     proposal_id, revision = proposal_coordinates(payload["reference"], payload["revision"])
-                    result = await self.backend.proposal_review(proposal_id, revision, frontier)
-                    if result["kind"] == "proposal_review":
-                        item = result.pop("item")
-                        result["items"] = [item] if item is not None else []
+                    result = await read_review_detail(self.backend, proposal_id, revision, frontier)
                 elif payload["object_kind"] in DETAIL_KINDS and (
                     surface == "explorer" or payload["object_kind"] in NATIVE_DETAIL_KINDS
                 ):
@@ -906,6 +903,39 @@ def _uuid7(value):
     return str(parsed) == value and parsed.version == 7 and parsed.variant == uuid.RFC_4122
 
 
+async def read_review_detail(backend, proposal_id, revision, frontier):
+    result = await backend.proposal_review(proposal_id, revision, frontier)
+    if result["kind"] != "proposal_review":
+        return result
+    item = result.pop("item")
+    result["items"] = [item] if item is not None else []
+    review = item.get("proposal_review") if item is not None else None
+    payload = review["proposal"]["payload"] if review else None
+    if payload and payload["kind"] == "core_membership" and payload["value"]["action"] == "resolve_conflict":
+        result["core_conflict_sides"] = await read_core_conflict(backend, result["frontier"], payload["value"])
+    return result
+
+
+async def read_core_conflict(backend, frontier, conflict):
+    async def read_side(revision):
+        try:
+            return await read_record_detail(backend, revision, frontier, revision, "atom_revision")
+        except BackendError:
+            return {}
+
+    left, right = await asyncio.gather(read_side(conflict["left_atom_revision_id"]), read_side(conflict["right_atom_revision_id"]))
+    boundary = left.get("read_boundary")
+    if boundary is None or boundary[0] != frontier or right.get("read_boundary") != boundary:
+        return None
+    sides = []
+    for reply in (left, right):
+        detail = reply["items"][0]["semantic_detail"]
+        if detail["state"] != "ready" or detail["content"] is None:
+            return None
+        sides.append(detail["content"])
+    return sides
+
+
 def present_detail(templates, result, surface):
     if result["kind"] == "conflict":
         return {"conflict": True}
@@ -942,7 +972,8 @@ def present_detail(templates, result, surface):
     return {
         "html": templates.get_template(template).render(items=result["items"], surface=surface,
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
-            core_anchor=result.get("core_anchor"), acceptance_request_id=_request_id() if result.get("web_accept_available") else None,
+            core_anchor=result.get("core_anchor"), core_conflict_sides=result.get("core_conflict_sides"),
+            acceptance_request_id=_request_id() if result.get("web_accept_available") else None,
             disposition_request_id=_request_id() if result.get("web_disposition_available") else None,
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),
             correction_frontier=correction_frontier, correction_request_id=_request_id() if correction_frontier else None,

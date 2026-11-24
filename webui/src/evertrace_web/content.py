@@ -212,7 +212,7 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
         detail["payload_source"] = final["info"]["source"]
     item = {**row, "stable_key": row["row_id"], "object_ref": row["object_id"], "revision_ref": revision,
             "semantic_detail": detail, "proposal": None}
-    return {"kind": "detail", "items": [item]}
+    return {"kind": "detail", "items": [item], "read_boundary": (final["state"]["frontier"], identity)}
 
 
 _RECORD_ALGORITHM = "exact_record_utf8_v1"

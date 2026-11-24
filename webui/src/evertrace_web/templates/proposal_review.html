@@ -67,9 +67,21 @@
         {% else %}
           <p>未返回完整、当前且符合资格的 Atom，不能接受。</p>
         {% endif %}
-      {% else %}
+      {% elif change.action == 'resolve_conflict' %}
         <p>冲突双方：{{ exact_work_link('atom_revision', change.left_atom_revision_id) }}
           {{ exact_work_link('atom_revision', change.right_atom_revision_id) }}</p>
+        <p>当前会话的即时指令只约束当前工作，不等于长期 Core 授权。查看此冲突不会改变任何成员关系。</p>
+        {% if core_conflict_sides %}
+          {% for side in core_conflict_sides %}
+          <section aria-label="{{ '左侧 Atom' if loop.first else '右侧 Atom' }}">
+            <h4>{{ '左侧 Atom' if loop.first else '右侧 Atom' }} · {{ side.value.revision_id }}</h4>
+            <p>该修订记录的权威：{{ side.value.authority }}</p>
+            {% with content=side, atom_confirmation=true %}{% include 'semantic_content.html' %}{% endwith %}
+          </section>
+          {% endfor %}
+        {% else %}
+          <p>未在同一水位读到双方完整修订，不展示单侧正文或以当前版本代替。可重读此提案。</p>
+        {% endif %}
       {% endif %}
     {% else %}
       <p>此目标未开放审核操作。</p>
