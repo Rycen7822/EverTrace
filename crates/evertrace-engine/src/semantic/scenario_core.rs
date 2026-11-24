@@ -333,9 +333,48 @@ pub(crate) fn support_successor_fanout_payloads(
     config_hash: [u8; 32],
     occurred_at_us: i64,
 ) -> Result<Vec<JournalPayload>, SemanticServiceError> {
+    support_revalidation_payloads(
+        selection.base_revision_id,
+        &selection.downstream_validations,
+        config_hash,
+        occurred_at_us,
+    )
+}
+
+pub(super) fn withdrawal_support_payloads(
+    snapshot: &ProjectionSnapshot,
+    base: RevisionId,
+    context: &ProposalCommandContext,
+) -> Result<Vec<JournalPayload>, SemanticServiceError> {
+    let support = SupportProjectionView::from_snapshot(snapshot)?;
+    let targets = support
+        .contracts
+        .iter()
+        .filter(|(_, contract)| contract.support_revision_refs.binary_search(&base).is_ok())
+        .map(|(id, _)| {
+            support
+                .current_validations
+                .get(id)
+                .ok_or(SemanticServiceError::InvalidInput)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    support_revalidation_payloads(
+        base,
+        targets,
+        context.effective_config_hash,
+        context.occurred_at_us,
+    )
+}
+
+fn support_revalidation_payloads<'a>(
+    base: RevisionId,
+    downstream: impl IntoIterator<Item = &'a GlobalSupportValidationEvent>,
+    config_hash: [u8; 32],
+    occurred_at_us: i64,
+) -> Result<Vec<JournalPayload>, SemanticServiceError> {
     let mut payloads = Vec::new();
-    let trigger_refs = vec![selection.base_revision_id.to_string()];
-    for validation in &selection.downstream_validations {
+    let trigger_refs = vec![base.to_string()];
+    for validation in downstream {
         payloads.extend(mark_support_pending(
             validation,
             trigger_refs.clone(),

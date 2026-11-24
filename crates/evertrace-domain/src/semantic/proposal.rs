@@ -580,7 +580,7 @@ impl HumanAtomAuthoring {
                     human_capture_matches(
                         (proposal_id, revision),
                         &canonical,
-                        record,
+                        &format!("{record}-{proposal_id}-{revision}"),
                         instance,
                         manifest,
                         receipt,
@@ -696,9 +696,12 @@ impl WebAcceptanceIntent {
                 _ => None,
             },
             ProposalPayload::CoreMembership(payload)
-                if proposal.operation == ProposalOperation::Create =>
+                if !matches!(
+                    payload.as_ref(),
+                    CoreMembershipProposalPayload::ResolveConflict { .. }
+                ) =>
             {
-                payload.creation().map(|(_, scope)| scope.atom_scope())
+                Some(payload.scope_identity().atom_scope())
             }
             ProposalPayload::Procedure(payload) if proposal.operation == payload.operation() => {
                 Some(payload.draft().scope.into())
@@ -982,7 +985,11 @@ impl WebAcceptanceIntent {
                 )?,
             ),
             (None, None) => (
-                "accept",
+                if proposal.core_withdrawal().is_some() {
+                    "withdraw_core"
+                } else {
+                    "accept"
+                },
                 Self::digest(
                     proposal,
                     self.reviewed_frontier,
@@ -1017,6 +1024,23 @@ impl WebAcceptanceIntent {
         (intent.canonical(proposal)?.as_bytes() == bytes).then_some(intent)
     }
 
+    pub fn record_identity(source: &RevisionProposal) -> String {
+        let id = source.proposal_id;
+        let revision = source.proposal_revision_id;
+        match source.core_withdrawal() {
+            Some((_, _, atom, _)) => Self::withdrawal_record_identity(atom, id, revision),
+            None => format!("web-accept-{id}-{revision}"),
+        }
+    }
+
+    pub fn withdrawal_record_identity(
+        atom: RevisionId,
+        id: RevisionProposalId,
+        revision: RevisionId,
+    ) -> String {
+        format!("web-withdraw-core-{atom}-{id}-{revision}")
+    }
+
     pub fn capture_matches(
         &self,
         source: &RevisionProposal,
@@ -1038,7 +1062,7 @@ impl WebAcceptanceIntent {
             human_capture_matches(
                 (source.proposal_id, source.proposal_revision_id),
                 &canonical,
-                "web-accept",
+                &Self::record_identity(source),
                 "web-acceptance",
                 WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
                 receipt,
@@ -1059,7 +1083,10 @@ pub fn tui_acceptance_capture_matches(
     human_capture_matches(
         (source.proposal_id, source.proposal_revision_id),
         canonical,
-        record_prefix,
+        &format!(
+            "{record_prefix}-{}-{}",
+            source.proposal_id, source.proposal_revision_id
+        ),
         "tui-acceptance",
         TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
         receipt,
@@ -1070,7 +1097,7 @@ pub fn tui_acceptance_capture_matches(
 fn human_capture_matches(
     (proposal_id, revision): (RevisionProposalId, RevisionId),
     canonical: &str,
-    record_prefix: &str,
+    record_identity: &str,
     instance_prefix: &str,
     manifest: &str,
     receipt: &SourceReceipt,
@@ -1081,8 +1108,7 @@ fn human_capture_matches(
         && receipt.adapter_manifest_ref == manifest
         && receipt.source_instance_id.as_str() == format!("{instance_prefix}:{proposal_id}")
         && receipt.source_revision.as_str() == revision.to_string()
-        && receipt.source_record_identity.as_str()
-            == format!("{record_prefix}-{proposal_id}-{revision}")
+        && receipt.source_record_identity.as_str() == record_identity
         && receipt.source_ref == proposal_id.to_string()
         && receipt.source_session_ref == "human-governance"
         && receipt.source_sequence == 1
@@ -1773,6 +1799,31 @@ impl RevisionProposal {
         payload.creation()
     }
 
+    pub fn core_withdrawal(
+        &self,
+    ) -> Option<(CoreMembershipId, RevisionId, RevisionId, &CoreScopeIdentity)> {
+        let ProposalPayload::CoreMembership(payload) = &self.payload else {
+            return None;
+        };
+        let CoreMembershipProposalPayload::Deprecate {
+            atom_revision_id,
+            scope_identity,
+            ..
+        } = payload.as_ref()
+        else {
+            return None;
+        };
+        let Some(ProposalTargetId::CoreMembership(id)) = self.target_id else {
+            return None;
+        };
+        Some((
+            id,
+            self.base_revision_id?,
+            *atom_revision_id,
+            scope_identity,
+        ))
+    }
+
     pub fn validate_edit_candidate(&self, new_proposal: &Self) -> Result<(), SemanticError> {
         ClosedProposalEditIntent::new(self, new_proposal.clone()).validate(self)
     }
@@ -1884,11 +1935,18 @@ impl RevisionProposal {
             return Err(SemanticError::InvalidProposal);
         }
         if let Some(acceptance) = &self.acceptance {
-            if matches!(
-                self.payload,
-                ProposalPayload::CoreMembership(ref payload)
-                    if payload.creation().is_none()
-            ) {
+            if matches!(&self.payload, ProposalPayload::CoreMembership(payload)
+                if matches!(payload.as_ref(), CoreMembershipProposalPayload::ResolveConflict { .. }))
+            {
+                return Err(SemanticError::InvalidProposal);
+            }
+            if let Some((id, _, _, _)) = self.core_withdrawal()
+                && (!matches!(
+                    acceptance.authority_basis,
+                    ProposalAcceptanceAuthority::WebAcceptance { .. }
+                ) || !matches!(acceptance.accepted_target, AcceptedProposalTarget::CoreMembership { core_membership_id, .. }
+                        if core_membership_id == id))
+            {
                 return Err(SemanticError::InvalidProposal);
             }
             acceptance.validate()?;

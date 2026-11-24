@@ -5,11 +5,11 @@ use evertrace_domain::{
     ids::{CoreMembershipId, ScenarioId},
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, AtomScope, CoreMembership, CoreMembershipProposalPayload,
-        CoreScopeIdentity, GlobalSuccessorSupportContract, GlobalSupportState,
-        GlobalSupportValidationEvent, L3CoreProjection, ProposalAcceptanceAuthority,
-        ProposalEligibility, ProposalPayload, ProposalStatus, RevisionProposal, Scenario,
-        UserAuthorizationMode,
+        Atom, AtomAuthority, AtomLifecycleStatus, AtomScope, CoreMembership,
+        CoreMembershipProposalPayload, CoreScopeIdentity, GlobalSuccessorSupportContract,
+        GlobalSupportState, GlobalSupportValidationEvent, L3CoreProjection,
+        ProposalAcceptanceAuthority, ProposalEligibility, ProposalPayload, ProposalStatus,
+        RevisionProposal, Scenario, UserAuthorizationMode,
     },
 };
 
@@ -828,6 +828,40 @@ impl ScenarioCoreState {
         procedures: &super::procedure::ProcedureState,
     ) -> Result<(), StoreError> {
         for (membership, _) in self.memberships.values() {
+            if !membership.active {
+                let (proposal, _) = proposal_revisions
+                    .get(&membership.created_by_acceptance_ref)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let (id, base, atom, scope) =
+                    proposal.core_withdrawal().ok_or(StoreError::StoreCorrupt)?;
+                let (previous, _) = self
+                    .membership_revisions
+                    .get(&base)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let (successor, _) = atom_revisions
+                    .get(&membership.atom_revision_id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if proposal.status != ProposalStatus::Accepted
+                    || previous.core_membership_id != id
+                    || previous.atom_revision_id != atom
+                    || &previous.scope_identity != scope
+                    || successor.parent_revision_id != Some(atom)
+                    || successor.lifecycle_status != AtomLifecycleStatus::Deprecated
+                    || *membership
+                        != previous.withdrawal_successor(
+                            membership.membership_revision_id,
+                            successor.revision_id,
+                            proposal.proposal_revision_id,
+                        )
+                    || !matches!(proposal.acceptance.as_ref().map(|value| &value.accepted_target),
+                        Some(evertrace_domain::semantic::AcceptedProposalTarget::CoreMembership {
+                            core_membership_id, membership_revision_id,
+                        }) if *core_membership_id == id && *membership_revision_id == membership.membership_revision_id)
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                continue;
+            }
             let atom = atom_revisions
                 .get(&membership.atom_revision_id)
                 .ok_or(StoreError::StoreCorrupt)?;

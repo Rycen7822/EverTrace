@@ -22,7 +22,8 @@ use evertrace_domain::{
     },
     semantic::{
         Atom, CoreMembership, GlobalSuccessorSupportContract, GlobalSupportValidationEvent,
-        ResultEvidence, RevisionProposal, Scenario, SemanticDerivationRun, SemanticDigest,
+        ProposalAcceptanceAuthority, ResultEvidence, RevisionProposal, Scenario,
+        SemanticDerivationRun, SemanticDigest,
     },
     work::{
         AdmissionFailureObservability, Attempt, CaptureReceipt, CompetingAttemptGroup,
@@ -1551,6 +1552,7 @@ fn validate_recovery_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
 }
 
 fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreError> {
+    let mut withdrawal_atom = None;
     for (proposal_index, proposal) in
         events
             .iter()
@@ -1618,6 +1620,7 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                     core_membership_id,
                     membership_revision_id,
                 } => {
+                    let withdrawal = proposal.core_withdrawal();
                     let matching = events
                         .iter()
                         .enumerate()
@@ -1628,8 +1631,16 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                                     && value.membership_revision_id == membership_revision_id
                                     && value.created_by_acceptance_ref
                                         == proposal.proposal_revision_id
-                                    && value.authorization_revision_refs
-                                        == vec![proposal.proposal_revision_id] =>
+                                    && if let Some((id, base, _, scope)) = withdrawal {
+                                        id == core_membership_id
+                                            && !value.active
+                                            && &value.scope_identity == scope
+                                            && value.supersedes_membership_revision_id == Some(base)
+                                    } else {
+                                        value.active
+                                            && value.authorization_revision_refs
+                                                == vec![proposal.proposal_revision_id]
+                                    } =>
                             {
                                 Some(value.as_ref())
                             }
@@ -1639,12 +1650,32 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                     let [membership] = matching.as_slice() else {
                         return Err(StoreError::InvalidInput);
                     };
-                    (
-                        membership_revision_id.to_string(),
-                        Some(vec![membership.atom_revision_id]),
-                        Some(membership.support_contract_ref),
-                        false,
-                    )
+                    if let Some((_, _, base, scope)) = withdrawal {
+                        let ProposalAcceptanceAuthority::WebAcceptance {
+                            user_source_observation_ref,
+                            ..
+                        } = acceptance.authority_basis
+                        else {
+                            return Err(StoreError::InvalidInput);
+                        };
+                        let atom = membership.atom_revision_id;
+                        if withdrawal_atom.replace(atom).is_some() || !events.iter().skip(proposal_index+1).any(|event| {
+                            matches!(&event.payload, JournalPayload::AtomRecorded(value) if value.revision_id == atom
+                                && value.parent_revision_id == Some(base) && value.scope == scope.atom_scope()
+                                && value.lifecycle_status == evertrace_domain::semantic::AtomLifecycleStatus::Deprecated
+                                && value.source_observation_refs.contains(&user_source_observation_ref))
+                        }) {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        (membership_revision_id.to_string(), None, None, true)
+                    } else {
+                        (
+                            membership_revision_id.to_string(),
+                            Some(vec![membership.atom_revision_id]),
+                            Some(membership.support_contract_ref),
+                            false,
+                        )
+                    }
                 }
                 evertrace_domain::semantic::AcceptedProposalTarget::Procedure {
                     procedure_id,
@@ -1925,6 +1956,9 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
         }
         _ => None,
     }) {
+        if withdrawal_atom == Some(atom.revision_id) {
+            continue;
+        }
         let (Some(proposal_id), Some(proposal_revision_id)) = (
             atom.accepted_proposal_id,
             atom.accepted_proposal_revision_id,

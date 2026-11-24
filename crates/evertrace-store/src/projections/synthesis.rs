@@ -73,6 +73,10 @@ pub(super) fn wiki_rows(
         )>,
     >::new();
     for (atom, seq) in atoms.values() {
+        // Inactive history has no published Wiki contribution or current acceptance grant to check.
+        if atom.lifecycle_status != AtomLifecycleStatus::Active {
+            continue;
+        }
         let Some(reviewed_proposal) = reviewed_proposal(atom, proposals)? else {
             continue;
         };
@@ -81,8 +85,7 @@ pub(super) fn wiki_rows(
             AtomScope::Repository { .. } => Some(0),
             _ => None,
         };
-        if atom.lifecycle_status != AtomLifecycleStatus::Active
-            || !matches!(atom.scope, AtomScope::Repository { .. } | AtomScope::Global)
+        if !matches!(atom.scope, AtomScope::Repository { .. } | AtomScope::Global)
             || !matches!(
                 atom.kind,
                 AtomKind::Fact

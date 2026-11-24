@@ -791,6 +791,37 @@ impl Atom {
         successor
     }
 
+    /// A withdrawal ends the user's grant without replacing its original authorization audit.
+    pub fn core_withdrawal_successor(
+        &self,
+        revision: RevisionId,
+        observation: SourceObservationId,
+        at: i64,
+    ) -> Result<Self, SemanticError> {
+        if self.authority != AtomAuthority::UserExplicit
+            || self.kind != AtomKind::Constraint
+            || self.source_observation_refs.contains(&observation)
+        {
+            return Err(SemanticError::InvalidAtomSuccessor);
+        }
+        let mut successor = self.clone();
+        successor.revision_id = revision;
+        successor.parent_revision_id = Some(self.revision_id);
+        successor.lifecycle_status = AtomLifecycleStatus::Deprecated;
+        successor.created_at_us = at;
+        if at > self.validity_interval.valid_from_us {
+            successor.validity_interval.valid_until_us = Some(
+                self.validity_interval
+                    .valid_until_us
+                    .map_or(at, |end| end.min(at)),
+            );
+        }
+        successor.source_observation_refs.push(observation);
+        successor.source_observation_refs.sort_unstable();
+        self.validate_successor(&successor)?;
+        Ok(successor)
+    }
+
     pub fn validate_successor(&self, next: &Self) -> Result<(), SemanticError> {
         next.validate()?;
         let authority_same = self.authority == next.authority;

@@ -1261,7 +1261,7 @@ fn acceptance_basis(
     }
 }
 
-fn payload_command(
+pub(crate) fn payload_command(
     context: ProposalCommandContext,
     payloads: Vec<JournalPayload>,
 ) -> Result<JournalCommand, SemanticServiceError> {

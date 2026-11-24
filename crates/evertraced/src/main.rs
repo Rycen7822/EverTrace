@@ -1857,14 +1857,6 @@ async fn read_proposal_review(
     {
         review.merge_and_accept_eligible = false;
     }
-    let mut digest = item.as_ref().and_then(|item| {
-        evertrace_protocol::dto::proposal_confirmation_digest(item, page.frontier)
-    });
-    if let Some(expected) = expected_digest
-        && (page.frontier != frontier || digest.as_deref().is_some_and(|value| value != expected))
-    {
-        return Ok(conflict(page.frontier));
-    }
     let core_anchor =
         if let Some(review) = item.as_ref().and_then(|item| item.proposal_review.as_ref()) {
             Box::pin(service.web_core_anchor(&review.proposal, page.frontier))
@@ -1874,6 +1866,21 @@ async fn read_proposal_review(
         } else {
             None
         };
+    if let Some(review) = item.as_mut().and_then(|item| item.proposal_review.as_mut())
+        && review.proposal.core_withdrawal().is_some()
+    {
+        review.plain_accept_eligible = review.proposal.status.is_open()
+            && core_anchor.is_some()
+            && review.reauthorization.is_none();
+    }
+    let mut digest = item.as_ref().and_then(|item| {
+        evertrace_protocol::dto::proposal_confirmation_digest(item, page.frontier)
+    });
+    if let Some(expected) = expected_digest
+        && (page.frontier != frontier || digest.as_deref().is_some_and(|value| value != expected))
+    {
+        return Ok(conflict(page.frontier));
+    }
     let editable = item
         .as_ref()
         .and_then(|item| item.proposal_review.as_ref())

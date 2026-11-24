@@ -231,13 +231,29 @@ pub struct CoreMembership {
 
 impl CoreMembership {
     pub fn validate(&self) -> Result<(), SemanticError> {
-        if self.authorization_revision_refs.is_empty()
+        if !self.active && self.supersedes_membership_revision_id.is_none()
+            || self.authorization_revision_refs.is_empty()
             || !bounded_sorted(&self.authorization_revision_refs)
             || self.supersedes_membership_revision_id == Some(self.membership_revision_id)
         {
             return Err(SemanticError::InvalidCoreMembership);
         }
         Ok(())
+    }
+
+    pub fn withdrawal_successor(
+        &self,
+        revision: RevisionId,
+        atom: RevisionId,
+        accepted: RevisionId,
+    ) -> Self {
+        let mut successor = self.clone();
+        successor.membership_revision_id = revision;
+        successor.atom_revision_id = atom;
+        successor.supersedes_membership_revision_id = Some(self.membership_revision_id);
+        successor.created_by_acceptance_ref = accepted;
+        successor.active = false;
+        successor
     }
 
     pub fn validate_successor(&self, next: &Self) -> Result<(), SemanticError> {

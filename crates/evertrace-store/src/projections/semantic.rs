@@ -443,14 +443,33 @@ pub(crate) fn validate_command_boundary<'a>(
         &payloads,
         error,
     )?;
-    validate_web_acceptance_boundary(
+    let withdrawal_atom = validate_web_acceptance_boundary(
         current_atoms,
         current_proposals,
-        current_procedures,
+        (current_procedures, current_support),
         frontier,
         &payloads,
         error,
     )?;
+    if let Some(id) = withdrawal_atom {
+        let (base, at, config) = events
+            .iter()
+            .find_map(|(payload, at, config)| match payload {
+                JournalPayload::AtomRecorded(atom) if atom.revision_id == id => {
+                    Some((atom.parent_revision_id, *at, *config))
+                }
+                _ => None,
+            })
+            .ok_or(error)?;
+        current_support.validate_successor_fanout(
+            base.ok_or(error)?,
+            None,
+            at,
+            config,
+            &payloads,
+            error,
+        )?;
+    }
     validate_support_proposal_boundaries(
         current_atoms,
         current_procedures,
@@ -610,6 +629,9 @@ pub(crate) fn validate_command_boundary<'a>(
         }
         _ => None,
     }) {
+        if withdrawal_atom == Some(atom.revision_id) {
+            continue;
+        }
         if payloads
             .iter()
             .filter(|payload| {
@@ -1007,11 +1029,14 @@ fn validate_human_authoring_boundary(
 fn validate_web_acceptance_boundary(
     atoms: &BTreeMap<AtomId, (Atom, u64)>,
     proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
-    procedures: &super::procedure::ProcedureState,
+    (procedures, support): (
+        &super::procedure::ProcedureState,
+        &super::scenario_core::ScenarioCoreState,
+    ),
     frontier: u64,
     payloads: &[&JournalPayload],
     error: StoreError,
-) -> Result<(), StoreError> {
+) -> Result<Option<RevisionId>, StoreError> {
     let mut captures = payloads.iter().filter_map(|payload| match payload {
         JournalPayload::SourceReceiptRecorded(receipt)
             if [
@@ -1047,7 +1072,7 @@ fn validate_web_acceptance_boundary(
     });
     let (receipt, (proposal, acceptance, observation_id, scope, intent)) =
         match (captures.next(), acceptances.next()) {
-            (None, None) => return Ok(()),
+            (None, None) => return Ok(None),
             (Some(receipt), Some(acceptance))
                 if captures.next().is_none() && acceptances.next().is_none() =>
             {
@@ -1118,7 +1143,56 @@ fn validate_web_acceptance_boundary(
     {
         return Err(error);
     }
-    Ok(())
+    let Some((id, membership, atom, identity)) = reviewed.core_withdrawal() else {
+        return Ok(None);
+    };
+    let base_member = support
+        .current_membership(id)
+        .filter(|value| {
+            value.active
+                && value.membership_revision_id == membership
+                && value.atom_revision_id == atom
+                && &value.scope_identity == identity
+        })
+        .ok_or(error)?;
+    let base_atom = atoms
+        .values()
+        .find_map(|(value, _)| {
+            (value.revision_id == atom && identity.permits_atom(value)).then_some(value)
+        })
+        .ok_or(error)?;
+    let cohort = payloads
+        .iter()
+        .filter_map(|payload| match payload {
+            JournalPayload::AtomRecorded(atom) => Some(atom.as_ref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [successor] = cohort.as_slice() else {
+        return Err(error);
+    };
+    let AcceptedProposalTarget::CoreMembership {
+        core_membership_id,
+        membership_revision_id,
+    } = acceptance.accepted_target
+    else {
+        return Err(error);
+    };
+    let retired = base_member.withdrawal_successor(
+        membership_revision_id,
+        successor.revision_id,
+        proposal.proposal_revision_id,
+    );
+    if id != core_membership_id
+        || intent.edit().is_some() || intent.reauthorization.is_some()
+        || **successor != base_atom.core_withdrawal_successor(successor.revision_id, observation_id, acceptance.accepted_at_us)
+            .map_err(|_| error)?
+        || payloads.iter().filter(|payload| matches!(payload, JournalPayload::CoreMembershipRecorded(_))).count() != 1
+        || !payloads.iter().any(|payload| matches!(payload, JournalPayload::CoreMembershipRecorded(value) if **value == retired))
+    {
+        return Err(error);
+    }
+    Ok(Some(successor.revision_id))
 }
 
 fn validate_accepted_edit_boundary(
@@ -1615,6 +1689,11 @@ fn validate_atom_relations(
                 .ok_or(StoreError::StoreCorrupt)?;
             let (accepted_atom_id, accepted_atom_revision_id, accepted_structure_hash) =
                 acceptance.accepted_atom().ok_or(StoreError::StoreCorrupt)?;
+            if accepted_atom_revision_id != atom.revision_id
+                && matches_core_withdrawal_source(atom, input)?
+            {
+                return Ok(());
+            }
             if proposal.proposal_id != proposal_id
                 || proposal.status != ProposalStatus::Accepted
                 || accepted_atom_id != atom.atom_id
@@ -1632,6 +1711,65 @@ fn validate_atom_relations(
         _ => return Err(StoreError::StoreCorrupt),
     }
     Ok(())
+}
+
+fn matches_core_withdrawal_source(
+    atom: &Atom,
+    input: &SemanticRelationInputs<'_>,
+) -> Result<bool, StoreError> {
+    if atom.lifecycle_status != AtomLifecycleStatus::Deprecated {
+        return Ok(false);
+    }
+    let Some((base, _)) = atom
+        .parent_revision_id
+        .and_then(|id| input.atom_revisions.get(&id))
+    else {
+        return Ok(false);
+    };
+    let added = atom
+        .source_observation_refs
+        .iter()
+        .filter(|id| !base.source_observation_refs.contains(id))
+        .copied()
+        .collect::<Vec<_>>();
+    let [source] = added.as_slice() else {
+        return Ok(false);
+    };
+    if !base
+        .core_withdrawal_successor(atom.revision_id, *source, atom.created_at_us)
+        .is_ok_and(|expected| &expected == atom)
+    {
+        return Ok(false);
+    }
+    let observation = &input
+        .source_observations
+        .get(source)
+        .ok_or(StoreError::StoreCorrupt)?
+        .0;
+    let receipt = &input
+        .source_receipts
+        .get(&observation.source_receipt_ref)
+        .ok_or(StoreError::StoreCorrupt)?
+        .0;
+    let Ok(id) = receipt.source_ref.parse() else {
+        return Ok(false);
+    };
+    let Ok(revision) = receipt.source_revision.as_str().parse() else {
+        return Ok(false);
+    };
+    // The shared protected withdrawal source survives member-only Forget. Live admission and full journal replay bind its exact cohort.
+    Ok(
+        receipt.eligible_event_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
+            && receipt.identity_domain == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
+            && receipt.adapter_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
+            && receipt.source_record_identity.as_str()
+                == WebAcceptanceIntent::withdrawal_record_identity(base.revision_id, id, revision)
+            && receipt.source_observation_id == *source
+            && receipt.repository_instance_id == atom.scope.repository_id()
+            && receipt.recorded_at_us <= atom.created_at_us
+            && observation.source_role == SourceRole::User
+            && observation.content_trust == ContentTrust::UserStatement,
+    )
 }
 
 fn support_acceptance_evidence_exists(
@@ -1777,8 +1915,7 @@ fn validate_proposal_relations(
                 .map(ToString::to_string)
                 .collect::<Vec<_>>();
             cohort.sort_unstable();
-            if proposal.status == ProposalStatus::Accepted
-                || id != member.core_membership_id
+            if id != member.core_membership_id
                 || !member.active
                 || member.atom_revision_id != *atom_revision_id
                 || &member.scope_identity != scope_identity
@@ -1787,6 +1924,27 @@ fn validate_proposal_relations(
                 || proposal.evidence_refs != cohort
             {
                 return Err(StoreError::StoreCorrupt);
+            }
+            if let Some(acceptance) = &proposal.acceptance {
+                let sources = validate_acceptance_sources(proposal, input)?;
+                let ProposalAcceptanceAuthority::WebAcceptance {
+                    user_source_observation_ref,
+                    authorized_scope_ceiling,
+                    intent,
+                } = &acceptance.authority_basis
+                else {
+                    return Err(StoreError::StoreCorrupt);
+                };
+                if *user_source_observation_ref != sources.observation_id
+                    || authorized_scope_ceiling != &atom.scope
+                    || !intent.capture_matches(
+                        sources.reviewed,
+                        sources.receipt,
+                        sources.observation,
+                    )
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
             }
             return Ok(());
         }

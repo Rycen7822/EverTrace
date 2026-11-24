@@ -1009,6 +1009,16 @@ fn review_intent(
                 base.revision_id == revision
                     && review.proposal.target_id == Some(ProposalTargetId::Atom(base.atom_id))
             }
+            Some(HumanSemanticContent::CoreMembership(member)) => review
+                .proposal
+                .core_withdrawal()
+                .is_some_and(|(id, base, atom, scope)| {
+                    member.active
+                        && member.core_membership_id == id
+                        && member.membership_revision_id == base
+                        && member.atom_revision_id == atom
+                        && &member.scope_identity == scope
+                }),
             _ => false,
         };
         if !matches_base {
@@ -1067,6 +1077,12 @@ pub fn web_acceptance_intent(
             review
                 .proposal
                 .core_creation()
+                .or_else(|| {
+                    review
+                        .proposal
+                        .core_withdrawal()
+                        .map(|(_, _, atom, scope)| (atom, scope))
+                })
                 .is_none_or(|(revision, scope)| {
                     core_anchor.is_some_and(|detail| {
                         matches!(&detail.content, Some(HumanSemanticContent::Atom(atom))
@@ -1855,9 +1871,13 @@ impl HumanSnapshotItem {
                     && review.proposal.source_cohort_refs == summary.source_cohort_refs
                     && review.proposal.eligibility == summary.eligibility
                     && review.proposal.status == summary.status
-                    && review.plain_accept_eligible
+                    && (review.plain_accept_eligible
                         == (review.reauthorization.is_none()
                             && plain_accept_eligible(review.proposal.as_ref()))
+                        || review.plain_accept_eligible
+                            && review.reauthorization.is_none()
+                            && review.proposal.status.is_open()
+                            && review.proposal.core_withdrawal().is_some())
                     && (!review.merge_and_accept_eligible
                         || (review.proposal.target_kind == ProposalTargetKind::Atom
                             && review.proposal.operation == ProposalOperation::Merge

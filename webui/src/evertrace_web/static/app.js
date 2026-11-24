@@ -492,6 +492,9 @@ function actOnProposal(button) {
   const action = button.dataset.proposalAccept;
   let prompt = ({ merge: "合并并接受", edit: "编辑并接受" }[action] || "接受")
     + "刚才显示的提案修订 " + revision + "？";
+  if (action === "withdraw_core") {
+    prompt = "按提案修订 " + revision + " 明确撤回当前授权并移出 Core？历史不会改写。";
+  }
   if (action === "deprecate") {
     prompt = "按提案修订 " + revision + " 弃用这份 Atom？原正文与授权保留，依赖将重新校验。";
   }
