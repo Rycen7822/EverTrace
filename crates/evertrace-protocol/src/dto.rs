@@ -2563,6 +2563,22 @@ pub struct CanaryGateQualification {
 }
 
 impl HostCanaryQualification {
+    // Native source canaries prove normalization independently of an installed Hook/MCP round trip.
+    fn observed_normalization_only(&self) -> bool {
+        self.hook_activation == CanaryHookActivation::Missing
+            && self.mcp_binding == CanaryMcpBinding::Unavailable
+            && self.mcp_mechanism == CanaryMcpMechanism::None
+            && self.strong_normalization.result == CanaryGateResult::Enabled
+            && [
+                &self.capture,
+                &self.recovery,
+                &self.active_search_due,
+                &self.project_policy,
+            ]
+            .into_iter()
+            .all(|gate| gate.result == CanaryGateResult::Disabled)
+    }
+
     fn validate(&self) -> bool {
         [
             &self.capture,
@@ -2615,7 +2631,13 @@ impl HostCanaryDiagnostic {
             && (!self.capture_receipt_observed || self.native_delivery_observed)
             && match self.status {
                 HostCanaryStatus::Observed => {
-                    self.native_delivery_observed && self.mcp_claim_consumed
+                    self.native_delivery_observed
+                        && (self.mcp_claim_consumed
+                            || matches!(self.scope, HostCanaryScope::Installed)
+                                && !self.capture_receipt_observed
+                                && self.qualification.as_ref().is_some_and(
+                                    HostCanaryQualification::observed_normalization_only,
+                                ))
                 }
                 HostCanaryStatus::EvidenceMissing => true,
                 _ => {
