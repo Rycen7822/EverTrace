@@ -1,5 +1,6 @@
 use crate::semantic::human_acceptance::{
-    ALGORITHM_REVISION, command_context, now_us, proposal_acceptance_eligibility,
+    ALGORITHM_REVISION, command_context, core_membership_already_active, now_us,
+    proposal_acceptance_eligibility,
 };
 pub use crate::semantic::human_acceptance::{
     HumanActionOutcome, HumanGovernanceError, HumanProposalDecision,
@@ -4580,7 +4581,9 @@ fn summary(
                 };
                 Ok(HumanProposalReview {
                     proposal: Box::new(value.clone()),
-                    plain_accept_eligible: plain_accept_eligible && admission_clear,
+                    plain_accept_eligible: plain_accept_eligible
+                        && admission_clear
+                        && !core_membership_already_active(snapshot, value)?,
                     merge_and_accept_eligible: merge_and_accept_eligible && admission_clear,
                     reauthorization,
                     capability_coverage: None,

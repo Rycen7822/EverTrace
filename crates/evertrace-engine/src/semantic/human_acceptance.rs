@@ -419,6 +419,7 @@ impl HumanAcceptanceService {
         if view.proposals.get(&reviewed.proposal_id) != Some(reviewed)
             || !deletion_admission(snapshot, view, reviewed)?
                 .permits_web_acceptance(intent.reauthorization.as_deref())
+            || core_membership_already_active(snapshot, reviewed)?
         {
             return Ok(());
         }
@@ -692,11 +693,13 @@ impl HumanAcceptanceService {
                 reason: "web_acceptance_requires_reauthorization",
             });
         }
-        if proposal.core_creation().is_some_and(|(revision, scope)| {
-            scope
-                .reviewable_atom(revision, view.atoms.values())
-                .is_none()
-        }) {
+        if core_membership_already_active(&snapshot, proposal)?
+            || proposal.core_creation().is_some_and(|(revision, scope)| {
+                scope
+                    .reviewable_atom(revision, view.atoms.values())
+                    .is_none()
+            })
+        {
             return Ok(conflict());
         }
         let canonical = intent
@@ -1667,6 +1670,11 @@ impl HumanAcceptanceService {
         view: &SemanticCurrentView,
         proposal: &RevisionProposal,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        if core_membership_already_active(snapshot, proposal)? {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "core_membership_already_active",
+            });
+        }
         let Some(runtime_snapshot) = self.runtime_snapshot.as_ref() else {
             return Ok(HumanActionOutcome::Unavailable {
                 reason: "atomic_tui_acceptance_source_unavailable",
@@ -1954,6 +1962,34 @@ fn deletion_admission(
     ObjectDeletionCandidateAdmissionView::from_snapshot(snapshot)
         .and_then(|admission| admission.classify_proposal(proposal, base))
         .map_err(|_| HumanGovernanceError::Store)
+}
+
+pub(crate) fn core_membership_already_active(
+    snapshot: &ProjectionSnapshot,
+    proposal: &RevisionProposal,
+) -> Result<bool, HumanGovernanceError> {
+    let Some((revision, scope)) = proposal.core_creation() else {
+        return Ok(false);
+    };
+    // Proposal fingerprints include the source cohort, but membership identity does not.
+    for row in snapshot.data_rows().filter(|row| {
+        row.object_kind.as_deref() == Some("core_membership")
+            && row.lifecycle.as_deref() == Some("active")
+    }) {
+        let payload = row
+            .payload_json
+            .as_deref()
+            .ok_or(HumanGovernanceError::Store)?;
+        let JournalPayload::CoreMembershipRecorded(member) =
+            serde_json::from_str(payload).map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Err(HumanGovernanceError::Store);
+        };
+        if member.atom_revision_id == revision && &member.scope_identity == scope {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn global_atom_creation_support_current(
