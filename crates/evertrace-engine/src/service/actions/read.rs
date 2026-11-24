@@ -280,7 +280,10 @@ impl McpActionService {
         let atom_time = temporal.is_some_and(|(_, _, qualifier)| {
             crate::search::mcp_atom_temporal(&[qualifier], &scope.target_anchors)
         });
-        let event_time = temporal.is_some_and(|(_, _, qualifier)| qualifier.is_event_time());
+        let source_sequence =
+            temporal.is_some_and(|(_, _, qualifier)| qualifier.source_sequence_ref().is_some());
+        let source_predicate =
+            source_sequence || temporal.is_some_and(|(_, _, qualifier)| qualifier.is_event_time());
         let supersession = temporal.is_some_and(|(_, _, qualifier)| {
             matches!(
                 qualifier,
@@ -424,7 +427,7 @@ impl McpActionService {
             },
         };
         self.protect_search_context(&mut context)?;
-        if ((atom_time || event_time) && context.raw_query != context.protected_query)
+        if ((atom_time || source_predicate) && context.raw_query != context.protected_query)
             || (physical_scope_relation && !context.protected_facets.is_empty())
             || (declared_filters.is_some()
                 && !crate::search::explicit_search_filters(&context.protected_query)
@@ -507,7 +510,7 @@ impl McpActionService {
             search = search.with_exact_object_kind("work_episode");
         } else if !atom_relation
             && !supersession
-            && !event_time
+            && !source_predicate
             && context.query_facets.lifecycle_boundary != LifecycleBoundary::Terminal
             // Methods and Procedures have neither Task coordinates nor a source authority.
             && filters.source.is_none()
@@ -581,9 +584,10 @@ impl McpActionService {
             }
         }
         // Keep nested archive and relation readers off the dispatch stack.
-        let page = Box::pin(search.search_with_access(context.clone(), &read_access, now))
-            .await
-            .map_err(|_| McpServiceError::Store)?;
+        let (page, nonmatches) =
+            Box::pin(search.search_with_access(context.clone(), &read_access, now))
+                .await
+                .map_err(|_| McpServiceError::Store)?;
         let mut found = page.result;
         // Only the sole admitted exact-gap delta may quote a different span of its protected source.
         let follow_up = page.grounded_view.as_ref().and_then(|view| {
@@ -674,7 +678,7 @@ impl McpActionService {
                 &scope.client_cwd,
             );
             let changed_frontier = changed_frontier.or_else(|| {
-                (atom_time && fresh.frontier != read_access.frontier)
+                ((atom_time || source_sequence) && fresh.frontier != read_access.frontier)
                     .then_some("read_access_frontier_changed")
             });
             if fresh_anchor.as_ref() != Some(&scope.anchor) || changed_frontier.is_some() {
@@ -933,18 +937,20 @@ impl McpActionService {
         // truncated rather than presenting it; keep that output contract
         // while sharing the selection and route implementation above.
         review.omitted.extend(review.unreadable_methods);
-        // Only references in the final, authorized answer can close an explicit target.
+        // Proved nonmatches do not need a citation. Every other operand still
+        // needs to survive the final authorized output review.
         let targets_resolved = context.query_facets.target_anchors.iter().all(|target| {
-            review.items.iter().any(|item| {
-                [
-                    item.object_ref.as_ref(),
-                    item.object_revision_ref.as_ref(),
-                    item.source_revision_ref.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|reference| reference == target)
-            })
+            nonmatches.contains(target)
+                || review.items.iter().any(|item| {
+                    [
+                        item.object_ref.as_ref(),
+                        item.object_revision_ref.as_ref(),
+                        item.source_revision_ref.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|reference| reference == target)
+                })
         });
         if !targets_resolved {
             found
@@ -1024,7 +1030,14 @@ impl McpActionService {
                 found.completeness = RetrievalCompleteness::Partial;
             }
         }
-        if (relation_view || (entity_list && !review.items.is_empty())) && view.is_none() {
+        let complete_empty_sequence = source_sequence
+            && targets_resolved
+            && found.candidates.is_empty()
+            && found.completeness == RetrievalCompleteness::Complete;
+        if (relation_view || (entity_list && !review.items.is_empty()))
+            && view.is_none()
+            && !complete_empty_sequence
+        {
             found
                 .degraded_reasons
                 .insert("grounded_view_unavailable".into());

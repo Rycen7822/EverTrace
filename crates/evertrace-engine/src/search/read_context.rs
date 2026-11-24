@@ -2972,7 +2972,11 @@ impl SearchReadAccess<'_> {
     }
 
     /// The caller holds a same-frontier exact source grant; this read supplies coverage, not permission.
-    pub(super) async fn checked_source_coverage(&self, receipt: &SourceReceipt) -> bool {
+    pub(super) async fn checked_source_coverage(
+        &self,
+        receipt: &SourceReceipt,
+        through: Option<u64>,
+    ) -> bool {
         if !is_native_byte_position(receipt) {
             return false;
         }
@@ -2993,7 +2997,7 @@ impl SearchReadAccess<'_> {
         };
         context.frontier == self.frontier
             && context.watermark.as_ref().is_some_and(|watermark| {
-                confirmed_source_coverage(receipt, watermark, None, || Some(context.current))
+                confirmed_source_coverage(receipt, watermark, through, || Some(context.current))
             })
     }
 

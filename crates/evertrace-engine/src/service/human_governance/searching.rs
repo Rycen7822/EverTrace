@@ -481,14 +481,7 @@ fn source_sequence_scope(
             }
         }
     }
-    let through = match qualifier {
-        TemporalQualifier::SourceSequenceAtMost { sequence, .. } => Some(*sequence),
-        TemporalQualifier::SourceSequenceBefore { sequence, .. } => {
-            Some(sequence.saturating_sub(1))
-        }
-        TemporalQualifier::SourceSequenceAfter { .. } => None,
-        _ => return None,
-    };
+    let through = crate::search::source_sequence_coverage_bound(qualifier);
     let coverage_complete = source_coverage_complete(index, &anchor, through);
     let source_prefix_ranges = count_ranges
         .filter(|_| coverage_complete)
@@ -503,6 +496,7 @@ fn source_sequence_scope(
     Some(crate::search::SourceSequenceScope {
         source_anchor: source_ref,
         positions,
+        confirmed_nonmatches: BTreeSet::new(),
         coverage_complete,
         source_prefix_ranges,
     })

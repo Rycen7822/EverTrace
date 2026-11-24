@@ -32,6 +32,8 @@ use super::{
 pub(crate) struct SourceSequenceScope {
     pub source_anchor: evertrace_domain::ids::SourceObservationId,
     pub positions: BTreeMap<String, u64>,
+    /// Exact authorized operands outside the selected domain or bound, not missing citations.
+    pub confirmed_nonmatches: BTreeSet<String>,
     pub coverage_complete: bool,
     pub source_prefix_ranges: Option<Vec<[u64; 2]>>,
 }
@@ -846,10 +848,11 @@ impl ProductionSearch {
         mut context: SearchContext,
         access: &super::read_context::SearchReadAccess<'_>,
         now_us: i64,
-    ) -> Result<HumanSearchPage, SearchError> {
+    ) -> Result<(HumanSearchPage, BTreeSet<String>), SearchError> {
+        let without_scope = |result| (ungrounded(result), BTreeSet::new());
         context.validate()?;
         if matches!(context.suppression, SuppressionSnapshot::Unavailable) {
-            return self.search(context).await.map(ungrounded);
+            return self.search(context).await.map(without_scope);
         }
         let atom_relation = !context.query_facets.relation_requirements.is_empty();
         let qualifiers = context.query_facets.temporal_qualifiers.as_slice();
@@ -865,7 +868,12 @@ impl ProductionSearch {
                         | TemporalOrdering::Supersession
                 )
         });
+        let sequence_qualifier = qualifiers
+            .first()
+            .copied()
+            .filter(|qualifier| qualifier.source_sequence_ref().is_some());
         let source_time = source_order.is_some()
+            || sequence_qualifier.is_some()
             || matches!(qualifiers, [qualifier] if qualifier.is_event_time());
         let count_unit = context.query_facets.count_unit();
         let source_only = source_time || count_unit == Some(CountUnit::SourceObservation);
@@ -1024,7 +1032,7 @@ impl ProductionSearch {
             tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), discover)
                 .await
         else {
-            return Ok(ungrounded(deadline_result(
+            return Ok(without_scope(deadline_result(
                 context,
                 "search_access_window_exhausted",
                 0,
@@ -1033,7 +1041,7 @@ impl ProductionSearch {
         };
         let (frontiers, offered, mut unavailable) = discovered?;
         if frontiers.1 != access.frontier {
-            return Ok(ungrounded(deadline_result(
+            return Ok(without_scope(deadline_result(
                 context,
                 "execution_context_frontier_changed",
                 frontiers.0,
@@ -1103,7 +1111,7 @@ impl ProductionSearch {
                             let receipt = access.checked_source_receipt(&source).await?;
                             let coverage_complete = source_order
                                 == Some(TemporalOrdering::SourceSequence)
-                                && access.checked_source_coverage(&receipt).await;
+                                && access.checked_source_coverage(&receipt, None).await;
                             temporal_positions.insert(
                                 source.clone(),
                                 TemporalPosition::Source {
@@ -1130,13 +1138,54 @@ impl ProductionSearch {
                 Err(_) => unavailable = true,
             }
             if Instant::now() >= access.deadline {
-                return Ok(ungrounded(deadline_result(
+                return Ok(without_scope(deadline_result(
                     context,
                     "search_access_window_exhausted",
                     frontiers.0,
                     frontiers.1,
                 )));
             }
+        }
+        let mut sequence_domain_mismatch = false;
+        if let Some(qualifier) = sequence_qualifier
+            && let Some(source_anchor) = qualifier.source_sequence_ref()
+        {
+            let Some(TemporalPosition::Source {
+                receipt: anchor, ..
+            }) = temporal_positions.get(&source_anchor.to_string())
+            else {
+                return Ok(without_scope(deadline_result(
+                    context,
+                    "source_sequence_scope_unresolved",
+                    frontiers.0,
+                    frontiers.1,
+                )));
+            };
+            let through = super::source_sequence_coverage_bound(&qualifier);
+            let coverage_complete = access.checked_source_coverage(anchor, through).await;
+            let mut positions = BTreeMap::new();
+            let mut confirmed_nonmatches = BTreeSet::new();
+            for (reference, position) in &temporal_positions {
+                let TemporalPosition::Source { receipt, .. } = position else {
+                    continue;
+                };
+                let same_domain = receipt.source_instance_id == anchor.source_instance_id
+                    && receipt.source_revision == anchor.source_revision;
+                sequence_domain_mismatch |= !same_domain;
+                if same_domain && qualifier.matches_sequence(receipt.source_sequence) == Some(true)
+                {
+                    positions.insert(reference.clone(), receipt.source_sequence);
+                } else {
+                    confirmed_nonmatches.insert(reference.clone());
+                }
+            }
+            self.sequence_scope = Some(SourceSequenceScope {
+                source_anchor,
+                positions,
+                confirmed_nonmatches,
+                coverage_complete,
+                source_prefix_ranges: None,
+            });
         }
         self.candidate_grants = Some(grants);
         if let Some(source) = episode_source {
@@ -1149,7 +1198,7 @@ impl ProductionSearch {
             .try_into()
             .unwrap_or(u64::MAX);
         if (atom_time || source_only || count_unit.is_some()) && frontiers.0 != frontiers.1 {
-            return Ok(ungrounded(deadline_result(
+            return Ok(without_scope(deadline_result(
                 context,
                 "search_projection_stale",
                 frontiers.0,
@@ -1190,6 +1239,7 @@ impl ProductionSearch {
             (restricted, "source_read_restricted"),
             (exhausted, "search_access_window_exhausted"),
             (unavailable, "search_access_unavailable"),
+            (sequence_domain_mismatch, "source_sequence_domain_mismatch"),
             (
                 source_order == Some(TemporalOrdering::SourceSequence)
                     && (temporal_positions.is_empty()
@@ -1237,12 +1287,18 @@ impl ProductionSearch {
                     checks_remaining,
                     dispute: dispute.then_some((now_us, supported)),
                 });
-            let time = (atom_time || source_time).then_some((temporal_positions, source_time));
+            let time = (atom_time || (source_time && sequence_qualifier.is_none()))
+                .then_some((temporal_positions, source_time));
             if let Some(page) = self
                 .finish_mcp_view(&context, result.clone(), access.deadline, read, time)
                 .await
             {
-                return Ok(page);
+                let nonmatches = self
+                    .sequence_scope
+                    .take()
+                    .filter(|_| page.grounded_view.is_some())
+                    .map_or_else(BTreeSet::new, |scope| scope.confirmed_nonmatches);
+                return Ok((page, nonmatches));
             }
             if dispute {
                 result
@@ -1269,7 +1325,7 @@ impl ProductionSearch {
                 result.completeness = RetrievalCompleteness::Partial;
             }
         }
-        Ok(ungrounded(result))
+        Ok(without_scope(result))
     }
 
     /// Ordinary MCP can group already reviewed evidence without reopening the candidate pool.
@@ -1519,7 +1575,8 @@ impl ProductionSearch {
             result = selected;
         }
         let source_count = context.query_facets.count_unit() == Some(CountUnit::SourceObservation);
-        let source_time = time_scope.is_some_and(|scope| scope.source_domain);
+        let source_time =
+            self.sequence_scope.is_some() || time_scope.is_some_and(|scope| scope.source_domain);
         let evidence = (source_count || source_time || result.budget.follow_ups_remaining > 0)
             .then(|| self.evidence_filter(context, false, time_scope))
             .flatten();
@@ -1530,7 +1587,7 @@ impl ProductionSearch {
             evidence,
             deadline: &deadline,
             semantics: None,
-            sequence_scope: None,
+            sequence_scope: self.sequence_scope.as_ref(),
             time_scope,
             relation_sources: None,
             relation_read: None,

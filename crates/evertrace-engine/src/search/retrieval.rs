@@ -243,6 +243,7 @@ impl<'a> NativeRetrieval<'a> {
                 self.context.query_facets.temporal_mode,
                 TemporalMode::Any | TemporalMode::Current
             ) && row.time_domain == "none"
+                && self.sequence_scope.is_none()
             {
                 self.degraded("temporal_provenance_unknown");
             }
@@ -495,6 +496,12 @@ impl<'a> NativeRetrieval<'a> {
             )
             .collect::<BTreeSet<_>>();
         for reference in references {
+            if self
+                .sequence_scope
+                .is_some_and(|scope| scope.confirmed_nonmatches.contains(reference))
+            {
+                continue;
+            }
             if !self
                 .result
                 .candidates

@@ -365,6 +365,16 @@ pub(crate) fn mcp_atom_temporal(qualifiers: &[TemporalQualifier], targets: &[Str
 
 pub(crate) type ExplicitTemporalQuery = (AnswerShape, TemporalMode, TemporalQualifier);
 
+pub(crate) fn source_sequence_coverage_bound(qualifier: &TemporalQualifier) -> Option<u64> {
+    match qualifier {
+        TemporalQualifier::SourceSequenceAtMost { sequence, .. } => Some(*sequence),
+        TemporalQualifier::SourceSequenceBefore { sequence, .. } => {
+            Some(sequence.saturating_sub(1))
+        }
+        _ => None,
+    }
+}
+
 /// Closed selectors over raw nominated operands. Date literals describe the query, never source clock evidence.
 pub(crate) fn explicit_temporal_query(
     input: &str,
@@ -376,7 +386,7 @@ pub(crate) fn explicit_temporal_query(
     let mut words = text.split_ascii_whitespace();
     let form = words.next().unwrap_or_default();
     if ![
-        "compare", "timeline", "latest", "valid", "validity", "event",
+        "compare", "timeline", "latest", "valid", "validity", "event", "source",
     ]
     .iter()
     .any(|verb| form.eq_ignore_ascii_case(verb))
@@ -394,6 +404,48 @@ pub(crate) fn explicit_temporal_query(
             .ok_or(QueryError::Invalid)
     };
     let source_operands = || !targets.is_empty() && targets.iter().all(|id| source_target(id));
+    if form == "source" && operation == "sequence" {
+        // The first exact observation names the domain, not a clock or a second source.
+        let [anchor, rest @ ..] = targets else {
+            return Err(QueryError::Invalid);
+        };
+        let source_ref = anchor.parse().map_err(|_| QueryError::Invalid)?;
+        if !rest.iter().all(|id| {
+            id.parse::<evertrace_domain::ids::SourceObservationId>()
+                .is_ok()
+        }) {
+            return Err(QueryError::Invalid);
+        }
+        let (mode, qualifier) = match domain_word.as_str() {
+            "at" if operand.eq_ignore_ascii_case("most") => (
+                TemporalMode::Sequence,
+                TemporalQualifier::SourceSequenceAtMost {
+                    source_ref,
+                    sequence: sequence_number(words.next().unwrap_or_default())?,
+                },
+            ),
+            "before" => (
+                TemporalMode::Before,
+                TemporalQualifier::SourceSequenceBefore {
+                    source_ref,
+                    sequence: sequence_number(operand)?,
+                },
+            ),
+            "after" => (
+                TemporalMode::After,
+                TemporalQualifier::SourceSequenceAfter {
+                    source_ref,
+                    sequence: sequence_number(operand)?,
+                },
+            ),
+            _ => return Err(QueryError::Invalid),
+        };
+        return words
+            .next()
+            .is_none()
+            .then_some(Some((AnswerShape::SourceSnippet, mode, qualifier)))
+            .ok_or(QueryError::Invalid);
+    }
     if form == "event" && operation == "time" {
         let (mode, qualifier) = match domain_word.as_str() {
             "as" if operand.eq_ignore_ascii_case("of") => (
@@ -501,6 +553,13 @@ pub(crate) fn explicit_temporal_query(
         _ => return Ok(None),
     };
     Ok(Some((shape, mode, TemporalQualifier::OrderBy { domain })))
+}
+
+fn sequence_number(value: &str) -> Result<u64, QueryError> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(QueryError::Invalid);
+    }
+    value.parse().map_err(|_| QueryError::Invalid)
 }
 
 pub(crate) fn explicit_count_unit(
