@@ -155,6 +155,12 @@
                 <button class="text-button" type="submit">按 ID 打开记录</button>
                 <p class="muted">只读这个精确 ID，不改目录筛选，也不扫描原文件。</p>
               </form>
+              <form id="proposal-history-lookup" class="time-filter" hidden>
+                <label>提案修订 ID<input id="proposal-history-revision" type="text" maxlength="36"
+                  autocomplete="off" spellcheck="false" required /></label>
+                <button class="text-button" type="submit">读取指定提案修订</button>
+                <p class="muted">包括已终止的提案；只读指定修订，不会重新打开审核。</p>
+              </form>
               <form id="work-record-lookup" class="time-filter" hidden>
                 <label><span id="work-record-label">工作记录 ID</span><input id="work-record-id" type="text" maxlength="512"
                   autocomplete="off" spellcheck="false" required aria-label="工作记录 ID" /></label>

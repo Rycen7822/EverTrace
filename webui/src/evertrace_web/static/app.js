@@ -728,6 +728,7 @@ function followRecord(item, restore = null) {
       object: current.object,
       kind: current.kind,
       surface: current.surface,
+      direct: current.direct,
       compiled: current.compiled ? { ...current.compiled } : null,
     },
     scroll: $("detail-body").scrollTop,
@@ -744,7 +745,7 @@ function followRecord(item, restore = null) {
         }
       : null,
   };
-  select({ ...item, path: [...path, parent] }, restore);
+  select({ ...item, direct: current.direct, path: [...path, parent] }, restore);
 }
 function followSource(button) {
   followRecord({
@@ -1074,6 +1075,12 @@ $("source-record-lookup").onsubmit = (event) => {
   archive = null;
   select({ key, kind: $("source-record-kind").value, revision: null, object: null, path: [] });
 };
+$("proposal-history-lookup").onsubmit = (event) => {
+  event.preventDefault();
+  const revision = $("proposal-history-revision").value.trim();
+  if (!revision) return;
+  select({ key: revision, kind: "revision_proposal_revision", revision, surface: "explorer", direct: true });
+};
 $("work-record-lookup").onsubmit = (event) => {
   event.preventDefault();
   const key = $("work-record-id").value.trim();
@@ -1395,6 +1402,7 @@ function route(name) {
       review: "待处理条目", system: "后台任务" }[name] || "记忆记录";
   $("source-filter").hidden = name !== "sources";
   $("source-record-lookup").hidden = name !== "sources";
+  $("proposal-history-lookup").hidden = name !== "review";
   $("work-record-lookup").hidden = !["work", "research", "usage"].includes(name);
   $("work-record-label").textContent = name === "usage" ? "记录 ID（精确）"
     : name === "research" ? "研究记录 ID" : "工作记录 ID";

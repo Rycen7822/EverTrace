@@ -103,7 +103,7 @@ async def read_source_content(backend, reference, frontier, revision, after=None
 
 
 DETAIL_KINDS = {"atom_revision": "atom", "procedure_revision": "procedure", "core_membership": "core_membership",
-                "semantic_digest": "digest", "revision_proposal_revision": None,
+                "semantic_digest": "digest", "revision_proposal_revision": "proposal",
                 "work_episode": "work_episode", "work_checkpoint": "work_checkpoint",
                 "execution_lane": "execution_lane", "capture_receipt": "capture_receipt",
                 "segmentation_correction": "segmentation_correction",
@@ -151,7 +151,7 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
     revision = row["current_revision_id"]
     identity, selection = meta["state"]["data_identity"], meta["selection"]
     state, record, total = meta["content_state"], None, None
-    if state == "ready" and DETAIL_KINDS[object_kind] is not None:
+    if state == "ready":
         maximum = {"recovery_bundle": 65536, "recovery_application_revision": 65536, "experiment_run": 524288}.get(object_kind, _LIMIT)
         deadline, encoded = time.monotonic()+2, bytearray()
         while True:
@@ -196,7 +196,7 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
         state, record, total = final["content_state"], None, None
     elif final["info"] != meta["info"] or final["state"]["data_identity"] != identity:
         return {"kind": "conflict"}
-    detail = None if object_kind == "revision_proposal_revision" and state == "ready" else {
+    detail = {
         "object_ref": row["object_id"], "revision_ref": revision, "state": state,
         "preview": None, "original_bytes": total,
         "content": {"kind": DETAIL_KINDS[object_kind], "value": record} if record is not None else None}
