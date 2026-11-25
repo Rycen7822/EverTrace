@@ -3625,6 +3625,7 @@ pub enum MetadataReadQuery {
     },
     ProcedureUsages {
         procedure_revision_id: crate::revision::RevisionId,
+        after: Option<String>,
         limit: u16,
     },
     References {
@@ -3700,8 +3701,9 @@ impl MetadataReadQuery {
                             && batch.expected_data_identity.is_some()))
                     && batch.items.len() == 1
             }
-            Self::ProcedureUsages { limit, .. } => {
+            Self::ProcedureUsages { after, limit, .. } => {
                 (1..=8).contains(limit)
+                    && after.as_deref().is_none_or(valid_procedure_usage_cursor)
                     && batch.items.len() == 1
                     && batch.expected_frontier.is_some()
                     && batch.expected_data_identity.is_some()
@@ -4030,6 +4032,14 @@ pub struct ProcedureUsageMetadataPage {
     pub content_state: HumanContentState,
     pub partial: bool,
     pub records: Vec<ProcedureUsageMetadataRecord>,
+    pub next_cursor: Option<String>,
+}
+
+pub fn valid_procedure_usage_cursor(token: &str) -> bool {
+    token.len() == 128
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -4151,8 +4161,14 @@ impl ObjectReadBatch {
                 MetadataReadPage::ProcedureUsages { page } => {
                     count += page.records.len();
                     page.records.len() <= 8
+                        && page
+                            .next_cursor
+                            .as_deref()
+                            .is_none_or(valid_procedure_usage_cursor)
                         && (page.content_state == HumanContentState::Ready
-                            || (page.records.is_empty() && !page.partial))
+                            || (page.records.is_empty()
+                                && !page.partial
+                                && page.next_cursor.is_none()))
                 }
                 MetadataReadPage::References { page } => {
                     count += page.records.len();

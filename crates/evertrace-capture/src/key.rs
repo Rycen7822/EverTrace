@@ -132,6 +132,14 @@ impl DeviceKeyStore {
         self.load_unlocked()
     }
 
+    /// Read an existing key without waiting for a concurrent rotation or creating files.
+    pub fn try_load(&self) -> Result<DeviceKey, DeviceKeyError> {
+        self.validate_directory()?;
+        let directory = File::open(&self.directory).map_err(map_io)?;
+        FileExt::try_lock_shared(&directory).map_err(map_io)?;
+        self.load_unlocked()
+    }
+
     pub fn rotate(&self) -> Result<DeviceKey, DeviceKeyError> {
         self.validate_directory()?;
         let directory = self.lock_directory()?;

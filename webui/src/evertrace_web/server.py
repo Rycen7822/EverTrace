@@ -15,7 +15,7 @@ import uvicorn
 import orjson
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from .backend import Backend, BackendError, _decode, _request_id, verify_peer
+from .backend import Backend, BackendError, _decode, _request_id, valid_procedure_usage_cursor, verify_peer
 from .jobs import read_jobs
 from .comparison import read_comparison
 from .research import read_research_comparison
@@ -759,7 +759,7 @@ class App:
                     )}
                 else:
                     data = {"unavailable": True}
-            elif payload.get("kind") == "detail" and set(payload) == {
+            elif payload.get("kind") == "detail" and set(payload) - {"usage_after"} == {
                 "kind",
                 "reference",
                 "frontier",
@@ -769,6 +769,10 @@ class App:
             }:
                 frontier = parse_frontier(payload["frontier"])
                 surface = payload["surface"]
+                usage_after = payload.get("usage_after")
+                if "usage_after" in payload and (surface != "inbox" or payload["object_kind"] != "revision_proposal_revision"
+                    or not valid_procedure_usage_cursor(usage_after)):
+                    raise BackendError("invalid_input")
                 if (
                     surface not in ("explorer", "inbox", "system")
                     or not isinstance(payload["object_kind"], str)
@@ -782,7 +786,7 @@ class App:
                         payload["revision"], payload["object_kind"])
                 elif surface == "inbox" and payload["object_kind"] == "revision_proposal_revision":
                     proposal_id, revision = proposal_coordinates(payload["reference"], payload["revision"])
-                    result = await read_review_detail(self.backend, proposal_id, revision, frontier)
+                    result = await read_review_detail(self.backend, proposal_id, revision, frontier, usage_after)
                 elif payload["object_kind"] in DETAIL_KINDS and (
                     surface == "explorer" or payload["object_kind"] in NATIVE_DETAIL_KINDS
                 ):
@@ -920,7 +924,7 @@ def core_review_atom_refs(item):
     return None
 
 
-async def read_review_detail(backend, proposal_id, revision, frontier):
+async def read_review_detail(backend, proposal_id, revision, frontier, usage_after=None):
     result = await backend.proposal_review(proposal_id, revision, frontier)
     if result["kind"] != "proposal_review":
         return result
@@ -932,7 +936,8 @@ async def read_review_detail(backend, proposal_id, revision, frontier):
         if result["core_review_pair"] is None:
             result["web_accept_available"] = False
     else:
-        result["base_comparison"] = await read_base_comparison(backend, item, result["frontier"])
+        result["base_comparison"] = await read_base_comparison(backend, item, result["frontier"], usage_after)
+        result["usage_continuing"] = usage_after is not None
     return result
 
 
@@ -1011,7 +1016,7 @@ def present_detail(templates, result, surface):
         "html": templates.get_template(template).render(items=result["items"], surface=surface,
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
             core_anchor=result.get("core_anchor"), core_review_pair=result.get("core_review_pair"),
-            base_comparison=result.get("base_comparison"),
+            base_comparison=result.get("base_comparison"), usage_continuing=result.get("usage_continuing", False),
             acceptance_request_id=_request_id() if result.get("web_accept_available") else None,
             disposition_request_id=_request_id() if result.get("web_disposition_available") else None,
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),

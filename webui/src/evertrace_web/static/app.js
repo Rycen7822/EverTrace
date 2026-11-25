@@ -311,6 +311,7 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
       revision: item.revision || null,
       surface: item.surface || "explorer",
       object_kind: item.kind,
+      ...(item.usageAfter ? { usage_after: item.usageAfter } : {}),
     },
     controller.signal,
   );
@@ -332,6 +333,27 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
   $("detail-ref").textContent = item.surface && !result.selection ? "" : result.selection?.revision || item.revision || item.key;
   $("detail-body").scrollTop = scroll;
   if (item.surface && !result.selection) state.selected = null;
+}
+async function showProposalUsagePage(button) {
+  const item = state.selected, panel = button.closest("[data-proposal-usage]");
+  if (!state.active || document.hidden || item?.surface !== "inbox" || item.kind !== "revision_proposal_revision" || !panel) return;
+  const usageAfter = button.dataset.cursor || null;
+  const frontier = usageAfter ? button.dataset.frontier : state.frontier;
+  cancel();
+  const controller = new AbortController();
+  state.controller = controller;
+  state.selected = { ...item, usageAfter };
+  panel.textContent = "正在复核使用台账…";
+  try {
+    await detail(state.selected, frontier, controller, $("detail-body").scrollTop);
+    if (state.controller === controller && !document.hidden) {
+      $("detail-body").querySelector("[data-proposal-usage]")?.focus({ preventScroll: true });
+    }
+  } catch {
+    if (state.controller === controller && !controller.signal.aborted) panel.textContent = "无法继续读取使用台账；请重新选择提案。";
+  } finally {
+    if (state.controller === controller) state.controller = null;
+  }
 }
 function checkProposal(button, signal) {
   const { proposalId, revision, frontier, reviewDigest } = button.dataset;
@@ -1418,6 +1440,8 @@ $("detail-body").oninput = (event) => {
   const button = editor.querySelector(`[data-${kind}-edit-preview]`);
   if (button.disabled || !editor.hasAttribute("data-proposal-draft")) cancel();
   editor.dataset.proposalDraft = "";
+  // Draft polling checks the proposal, not each Usage endpoint; do not retain that separately gated page.
+  editor.closest("[data-proposal-review]")?.querySelector("[data-proposal-usage]")?.remove();
   button.disabled = false;
   editor.querySelector(`[data-${kind}-edit-content]`).replaceChildren();
   editor.querySelector(`[data-${kind}-edit-status]`).textContent = "";
@@ -1428,7 +1452,7 @@ $("detail-body").onclick = (event) => {
     [data-archive-next], [data-archive-first], [data-archive-up], [data-content-open],
     [data-content-nav], [data-revisions-open], [data-revisions-next], [data-detail-open],
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
-    [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview],
+    [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-proposal-usage-page],
     [data-nav-back], [data-compare-base], [data-compare-key], [data-compare-side],
     [data-result-base], [data-result-compare], [data-submit-atom-correction], [data-submit-support-deprecate], [data-submit-support-replace],
     [data-compare-first], [data-compare-next], [data-compiled-first], [data-compiled-next], [data-compiled-refresh]`,
@@ -1494,6 +1518,10 @@ $("detail-body").onclick = (event) => {
       kind: button.dataset.kind,
       path: [parent],
     });
+    return;
+  }
+  if (button.hasAttribute("data-proposal-usage-page")) {
+    void showProposalUsagePage(button);
     return;
   }
   if (button.hasAttribute("data-proposal-confirm")) confirmProposal(button);

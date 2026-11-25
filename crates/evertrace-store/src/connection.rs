@@ -10,8 +10,14 @@ use std::{
 };
 
 use arrow_array::RecordBatch;
+use evertrace_domain::revision::RevisionId;
 use lancedb::{Connection, query::ExecutableQuery};
 use rusqlite::{Connection as SqliteConnection, OpenFlags};
+
+pub struct ProcedureUsageRefs {
+    pub references: Vec<RevisionId>,
+    pub next: Option<RevisionId>,
+}
 
 /// The state root owns locks, CAS and spool; only this child is a normal native store.
 pub fn native_root(data_dir: &Path) -> std::path::PathBuf {
@@ -548,10 +554,11 @@ impl StoreReadHandle {
     /// Bounded incoming edge candidates for one exact Procedure revision. Endpoints are not authorized here.
     pub async fn procedure_usage_refs(
         &self,
-        revision: evertrace_domain::revision::RevisionId,
+        revision: RevisionId,
+        after: Option<RevisionId>,
         limit: u16,
         state: evertrace_domain::query::ObjectReadState,
-    ) -> Result<Option<Vec<evertrace_domain::revision::RevisionId>>, crate::StoreError> {
+    ) -> Result<Option<ProcedureUsageRefs>, crate::StoreError> {
         if !(1..=8).contains(&limit) {
             return Err(crate::StoreError::InvalidInput);
         }
@@ -563,27 +570,15 @@ impl StoreReadHandle {
             {
                 return Ok(None);
             }
-            let Some(page) = crate::sqlite_state::read_relation_neighbours(
+            let page = crate::sqlite_state::read_procedure_usage_refs(
                 connection,
                 state.frontier,
-                &[revision.to_string()],
-                &["procedure_usage_to_revision".into()],
-                crate::search::RelationDirection::Incoming,
-                usize::from(limit) + 1,
-            )?
-            else {
-                return Ok(None);
-            };
+                revision,
+                after,
+                usize::from(limit),
+            )?;
             cancel.check()?;
-            page.edges
-                .into_iter()
-                .map(|row| {
-                    row.source_id
-                        .and_then(|source| source.parse().ok())
-                        .ok_or(crate::StoreError::StoreCorrupt)
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some)
+            Ok(page)
         })
         .await
     }

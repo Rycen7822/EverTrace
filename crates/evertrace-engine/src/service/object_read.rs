@@ -1928,12 +1928,14 @@ impl EngineService {
                         }
                     } else if let Q::ProcedureUsages {
                         procedure_revision_id,
+                        after,
                         limit,
                     } = item
                     {
                         match Self::read_procedure_usages(
                             &writer,
                             *procedure_revision_id,
+                            after.as_deref(),
                             *limit,
                             &state,
                             effective_config_hash,
@@ -2020,6 +2022,7 @@ impl EngineService {
     async fn read_procedure_usages(
         writer: &crate::WriterHandle,
         procedure_revision_id: RevisionId,
+        after: Option<&str>,
         limit: u16,
         state: &evertrace_domain::query::ObjectReadState,
         config_hash: [u8; 32],
@@ -2058,6 +2061,7 @@ impl EngineService {
             content_state: S::Missing,
             partial: false,
             records: Vec::new(),
+            next_cursor: None,
         };
         let Some(root) = &procedure.selected else {
             return Ok(O::Page(Box::new(page)));
@@ -2074,17 +2078,49 @@ impl EngineService {
             };
             return Ok(O::Page(Box::new(page)));
         }
-        let Some(candidates) = writer
-            .read_handle()
-            .procedure_usage_refs(procedure_revision_id, limit, state.clone())
+        use crate::WriterActorError as E;
+        let reader = writer.read_handle();
+        // RuntimeSnapshot already binds the existing key directory to data_dir/keys. Reads never create a key.
+        let read_key = || {
+            evertrace_capture::DeviceKeyStore::new(reader.data_dir().join("keys"))
+                .try_load()
+                .map_err(|_| E::Store)
+        };
+        let binding = serde_json::to_vec(&(
+            "evertrace.procedure_usage_page.v1",
+            procedure_revision_id,
+            state,
+            limit,
+        ))
+        .map_err(|_| E::InvalidInput)?;
+        let (key, position) = if let Some(token) = after {
+            let key = read_key()?;
+            // The batch validator already checked the exact lowercase hex envelope.
+            let mut bytes = (0..token.len())
+                .step_by(2)
+                .map(|start| u8::from_str_radix(&token[start..start + 2], 16))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| E::InvalidInput)?;
+            let plain = key
+                .open_search_continuation(&binding, &mut bytes)
+                .map_err(|_| E::InvalidInput)?;
+            let position = std::str::from_utf8(plain)
+                .ok()
+                .and_then(|value| value.parse::<RevisionId>().ok())
+                .ok_or(E::InvalidInput)?;
+            (Some(key), Some(position))
+        } else {
+            (None, None)
+        };
+        let Some(candidates) = reader
+            .procedure_usage_refs(procedure_revision_id, position, limit, state.clone())
             .await
-            .map_err(|_| crate::WriterActorError::Store)?
+            .map_err(|_| E::Store)?
         else {
             return Ok(O::Conflict(state.frontier));
         };
         page.content_state = S::Ready;
-        page.partial = candidates.len() > usize::from(limit);
-        for revision in candidates.into_iter().take(usize::from(limit)) {
+        for revision in candidates.references {
             let usage = match read_exact(revision).await? {
                 O::Page(context) if context.state == *state => context,
                 O::Page(context) => return Ok(O::Conflict(context.state.frontier)),
@@ -2131,6 +2167,20 @@ impl EngineService {
             };
             page.records.clear();
             page.partial = false;
+        } else if let Some(next) = candidates.next {
+            let key = match key {
+                Some(key) => key,
+                None => read_key()?,
+            };
+            let sealed = key
+                .seal_search_continuation(&binding, next.to_string().as_bytes())
+                .map_err(|_| E::Store)?;
+            use std::fmt::Write as _;
+            let mut token = String::with_capacity(sealed.len() * 2);
+            for byte in sealed {
+                write!(token, "{byte:02x}").map_err(|_| E::Store)?;
+            }
+            page.next_cursor = Some(token);
         }
         Ok(O::Page(Box::new(page)))
     }

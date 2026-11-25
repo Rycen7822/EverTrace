@@ -2056,19 +2056,9 @@ pub(crate) fn object_checkpoint_from_rows(rows: &[ObjectRow]) -> Result<(u64, u6
 
 /// One bounded read transaction, tied to the same frontier as a pinned search.
 /// None is version drift, not an empty neighbourhood or corrupt relation data.
-pub(crate) fn read_relation_neighbours(
-    connection: &Connection,
-    frontier: u64,
-    sources: &[String],
-    kinds: &[String],
-    direction: RelationDirection,
-    limit: usize,
-) -> Result<Option<RelationNeighbourhood>, StoreError> {
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(|_| StoreError::Io)?;
+fn relations_at_frontier(connection: &Connection, frontier: u64) -> Result<bool, StoreError> {
     if read_persisted_frontier(connection)? != frontier {
-        return Ok(None);
+        return Ok(false);
     }
     let mut statement = connection
         .prepare(SELECT_RELATION_CHECKPOINT)
@@ -2089,11 +2079,85 @@ pub(crate) fn read_relation_neighbours(
     {
         return Err(StoreError::StoreCorrupt);
     }
-    if row.source_event_seq != frontier {
+    Ok(row.source_event_seq == frontier)
+}
+
+pub(crate) fn read_procedure_usage_refs(
+    connection: &Connection,
+    frontier: u64,
+    target: evertrace_domain::revision::RevisionId,
+    after: Option<evertrace_domain::revision::RevisionId>,
+    limit: usize,
+) -> Result<Option<crate::connection::ProcedureUsageRefs>, StoreError> {
+    const KIND: &str = "procedure_usage_to_revision";
+    const SCAN_LIMIT: usize = 128;
+    let _transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    if !relations_at_frontier(connection, frontier)? {
         return Ok(None);
     }
-    drop(checkpoint);
-    drop(statement);
+    let prefix = format!("edge:{}:{KIND}", KIND.len());
+    let start = after.map_or_else(|| prefix.clone(), |id| format!("{prefix}36:{id}:"));
+    let end = format!("{prefix}:");
+    // Apply LIMIT to the primary-key range before testing targets, including non-matching edges.
+    let sql = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation \
+               FROM relation_rows WHERE row_id > ?1 AND row_id < ?2 ORDER BY row_id LIMIT ?3";
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = statement
+        .query(params![start, end, SCAN_LIMIT as i64 + 1])
+        .map_err(|_| StoreError::Io)?;
+    let target = target.to_string();
+    let mut references = Vec::with_capacity(limit);
+    let mut last = None;
+    for examined in 0..=SCAN_LIMIT {
+        let Some(row) = rows.next().map_err(|_| StoreError::Io)? else {
+            return Ok(Some(crate::connection::ProcedureUsageRefs {
+                references,
+                next: None,
+            }));
+        };
+        let row = relation_row_from_sql(row)?;
+        row.validate()?;
+        if row.source_event_seq > frontier || row.relation_kind.as_deref() != Some(KIND) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        let matches = row.target_id.as_deref() == Some(target.as_str());
+        if examined == SCAN_LIMIT || (matches && references.len() == limit) {
+            return Ok(Some(crate::connection::ProcedureUsageRefs {
+                references,
+                next: last,
+            }));
+        }
+        let source = row
+            .source_id
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .ok_or(StoreError::StoreCorrupt)?;
+        if matches {
+            references.push(source);
+        }
+        last = Some(source);
+    }
+    unreachable!("the bounded scan always returns at its lookahead")
+}
+
+pub(crate) fn read_relation_neighbours(
+    connection: &Connection,
+    frontier: u64,
+    sources: &[String],
+    kinds: &[String],
+    direction: RelationDirection,
+    limit: usize,
+) -> Result<Option<RelationNeighbourhood>, StoreError> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    if !relations_at_frontier(connection, frontier)? {
+        return Ok(None);
+    }
     let endpoints = (1..=sources.len())
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()

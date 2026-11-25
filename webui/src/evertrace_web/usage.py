@@ -3,6 +3,7 @@ import asyncio
 import json
 
 from . import BackendError
+from .backend import valid_procedure_usage_cursor
 from .content import _decode_cursor, read_record_detail
 
 SUPPORT_DETAIL_KINDS = {"global_support_contract", "global_support_validation"}
@@ -121,8 +122,8 @@ def _same_page(before, after):
         and all(before[key] == after[key] for key in ("metadata", "selection", "content_state", "info")))
 
 
-async def read_procedure_usages(backend, revision, frontier, identity):
-    query = {"kind": "procedure_usages", "procedure_revision_id": revision, "limit": 8}
+async def read_procedure_usages(backend, revision, frontier, identity, after=None):
+    query = {"kind": "procedure_usages", "procedure_revision_id": revision, "after": after, "limit": 8}
     result = await backend.read_batch([query], frontier, identity)
     if result["kind"] == "conflict":
         return None
@@ -131,7 +132,9 @@ async def read_procedure_usages(backend, revision, frontier, identity):
         or batch["state"]["frontier"] != frontier or batch["state"]["data_identity"] != identity):
         raise BackendError("invalid_read_response")
     page = batch["items"][0]["page"]
-    if page["procedure_revision_id"] != revision or len(page["records"]) > query["limit"]:
+    next_cursor = page["next_cursor"]
+    if (page["procedure_revision_id"] != revision or len(page["records"]) > query["limit"]
+        or (next_cursor is not None and not valid_procedure_usage_cursor(next_cursor))):
         raise BackendError("invalid_read_response")
     for record in page["records"]:
         record.update(_recorded_delivery(record["stage"]))

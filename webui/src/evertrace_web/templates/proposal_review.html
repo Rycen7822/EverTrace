@@ -77,7 +77,7 @@
       {{ procedure_coverage(review.get('capability_coverage')) }}
       {% if summary.base_revision_id %}
       {% set usage = base_comparison.get('usage') if base_comparison else none %}
-      <section aria-label="精确基准的使用台账">
+      <section aria-label="精确基准的使用台账" data-proposal-usage tabindex="-1">
         <h4>精确基准的使用台账</h4>
         <p>仅对应基准修订，不是候选稿的使用记录，也不是能力覆盖。</p>
         {% if usage and usage.content_state == 'ready' %}
@@ -94,8 +94,16 @@
               <dt>outcome_supported</dt><dd>{{ row.outcome_supported }}</dd>
             </dl>
           </section>
-          {% else %}<p>{{ '本批没有可展示的记录。' if usage.partial else '该基准没有已记录的使用。' }}</p>{% endfor %}
+          {% else %}
+          <p>{{ '本页没有可展示的记录。' if usage.partial or usage.next_cursor or usage_continuing
+            else '该基准没有已记录的使用。' }}</p>
+          {% endfor %}
+          {% if usage.next_cursor %}
+          <button class="button" type="button" data-proposal-usage-page data-cursor="{{ usage.next_cursor }}"
+            data-frontier="{{ frontier }}">继续读取使用记录</button>
+          {% endif %}
         {% else %}<p>未取得此精确基准的使用台账；不是零次使用。</p>{% endif %}
+        {% if usage_continuing %}<button class="button" type="button" data-proposal-usage-page>从头读取台账</button>{% endif %}
       </section>
       {% endif %}
     {% elif payload.kind == 'core_membership' %}

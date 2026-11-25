@@ -37,7 +37,7 @@ async def read_proposal_anchor(backend, item, frontier):
     return page["state"]["data_identity"], selection
 
 
-async def read_base_comparison(backend, item, frontier):
+async def read_base_comparison(backend, item, frontier, usage_after=None):
     review = item.get("proposal_review") if item is not None else None
     if not review:
         return None
@@ -67,7 +67,7 @@ async def read_base_comparison(backend, item, frontier):
         return unavailable
     if kind == "procedure":
         try:
-            comparison["usage"] = await read_procedure_usages(backend, revision, frontier, identity)
+            comparison["usage"] = await read_procedure_usages(backend, revision, frontier, identity, usage_after)
         except BackendError:
             comparison["usage"] = None
     return comparison if await read_proposal_anchor(backend, item, frontier) == anchor else unavailable

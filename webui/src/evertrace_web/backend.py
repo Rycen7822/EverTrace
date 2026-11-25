@@ -158,6 +158,10 @@ def _private_socket(path):
     return info.st_dev, info.st_ino, info.st_uid
 
 
+def valid_procedure_usage_cursor(value):
+    return isinstance(value, str) and len(value) == 128 and all(char in "0123456789abcdef" for char in value)
+
+
 def _read_boundary(frontier, identity):
     if frontier is not None and (type(frontier) is not int or not 0 <= frontier < 2**64):
         raise BackendError("invalid_input")
@@ -454,8 +458,9 @@ class Backend:
                 value = {"kind":kind, "reference":{"stable_key":reference["stable_key"], "revision_ref":None},
                          "after":after, "limit":item["limit"]}
             elif kind == "procedure_usages":
-                if (set(item) != {"kind", "procedure_revision_id", "limit"} or len(items) != 1
-                    or frontier is None or identity is None or type(item["limit"]) is not int or not 1 <= item["limit"] <= 8):
+                if (set(item) != {"kind", "procedure_revision_id", "after", "limit"} or len(items) != 1
+                    or frontier is None or identity is None or type(item["limit"]) is not int or not 1 <= item["limit"] <= 8
+                    or (item["after"] is not None and not valid_procedure_usage_cursor(item["after"]))):
                     raise BackendError("invalid_input")
                 revision = item["procedure_revision_id"]
                 try:
