@@ -159,6 +159,16 @@ async def _previous_usage(backend, value, frontier, identity, seals):
         "time": old["created_at_us"]}
 
 
+_USAGE_STAGES = ("eligible", "routed", "returned", "claimed", "adopted", "stage_aligned", "action", "completion", "outcome")
+
+
+def _recorded_delivery(stage):
+    if stage not in _USAGE_STAGES:
+        return {"routed": None, "exposed": None}
+    position = _USAGE_STAGES.index(stage)
+    return {"routed": position >= 1, "exposed": position >= 2}
+
+
 async def _read_usage(backend, reference, frontier, revision, object_kind):
     # A review is one immutable event ID, not a logical object with a current revision.
     if object_kind == "procedure_negative_review" and revision is None:
@@ -178,13 +188,14 @@ async def _read_usage(backend, reference, frontier, revision, object_kind):
     content = detail["content"]
     value = content["value"]
     procedure_revision = value.get("procedure_revision_id")
-    context = {"state":"missing", "recorded_revision":procedure_revision}
+    context = {"state": "not_checked", "recorded_revision": procedure_revision, "recorded_state": "missing"}
     seals = [(reference, revision, origin)]
     if object_kind == "procedure_usage_revision":
         previous = await _previous_usage(backend, value, frontier, identity, seals)
         if previous is None:
             return {"kind":"conflict"}
         content["previous_usage"] = previous
+        content["recorded_delivery"] = _recorded_delivery(value["stage"])
     if object_kind == "procedure_negative_review":
         key = value["negative_evidence_id"]
         reply = await backend.read_record_window(key, key, data_identity=identity)
@@ -194,10 +205,8 @@ async def _read_usage(backend, reference, frontier, revision, object_kind):
         negative = await read_record_detail(backend, key, frontier, key, "procedure_negative_evidence", data_identity=identity)
         if negative["kind"] == "conflict":
             return negative
-        context["state"] = reply["page"]["content_state"]
         if negative["items"]:
             parent = negative["items"][0]["semantic_detail"]
-            context["state"] = parent["state"]
             if parent["state"] == "ready":
                 procedure_revision = parent["content"]["value"]["procedure_revision_id"]
                 context["recorded_revision"] = procedure_revision
@@ -207,11 +216,13 @@ async def _read_usage(backend, reference, frontier, revision, object_kind):
             return reply
         pinned = reply["page"]
         seals.append((procedure_revision, procedure_revision, pinned))
-        context["state"] = pinned["content_state"]
+        context["recorded_state"] = pinned["content_state"]
         if pinned["content_state"] == "ready":
-            if pinned["metadata"]["object_kind"] != "procedure_revision":
+            selected = pinned["selection"]
+            if (selected is None or selected["object_kind"] != "procedure_revision"
+                or selected["revision_ref"] != procedure_revision):
                 raise BackendError("invalid_read_response")
-            procedure_id = pinned["metadata"]["object_id"]
+            procedure_id = selected["object_ref"]
             reply = await backend.read_record_window(procedure_id, None, data_identity=identity)
             if reply["kind"] == "conflict":
                 return reply
