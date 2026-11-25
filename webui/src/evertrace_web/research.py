@@ -3,6 +3,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 
 from . import BackendError
 from .comparison import _selection
+from .content import read_record_detail
 
 _REASON_LABELS = {
     "invalid_run": "Run 合同校验未通过", "invalid_result": "结果记录校验未通过",
@@ -63,6 +64,23 @@ def _page(pair):
     return page
 
 
+async def _run_conditions(backend, result, frontier, identity):
+    if result is None:
+        return None
+    run_id, revision = result["experiment_run_id"], result["experiment_run_revision_id"]
+    detail = await read_record_detail(backend, run_id, frontier, revision, "experiment_run", data_identity=identity)
+    if detail["kind"] != "detail" or len(detail["items"]) != 1:
+        return None
+    item = detail["items"][0]
+    record = item["semantic_detail"]
+    if record["state"] != "ready" or record["content"] is None:
+        return None
+    value = record["content"]["value"]
+    if (item["object_ref"], item["revision_ref"], value["run_id"], value["revision_id"]) != (run_id, revision, run_id, revision):
+        raise BackendError("invalid_read_response")
+    return value
+
+
 async def read_research_comparison(backend, query, frontier):
     query = backend._comparison_query(query)
     pair = await backend.read_pair(query)
@@ -72,16 +90,21 @@ async def read_research_comparison(backend, query, frontier):
         raise BackendError("invalid_input")
     page = _page(pair)
     identity, selection = pair["left"]["state"]["data_identity"], _selection(pair)
-    # No Native fence or cached result survives the Python decimal calculation.
+    sides = ("left", "right")
+    conditions = {
+        name: await _run_conditions(backend, page[name]["result"], page["frontier"], identity) for name in sides
+    }
+    # This rechecks the results and the exact Run dependencies after collecting both condition sets.
     current = await backend.read_pair(query)
     if current["left"]["state"]["data_identity"] != identity:
         return {"kind": "conflict"}
-    if any(current[name]["content_state"] != "ready" for name in ("left", "right")):
-        page = _page(current)
-    elif (_selection(current) != selection
-        or any(current[name]["fields"] != pair[name]["fields"] for name in ("left", "right"))):
+    if any(pair[name]["content_state"] != current[name]["content_state"] for name in sides):
+        page = _page(current)  # Never attach conditions read before a change in access.
+    elif (_selection(current) != selection or current.get("result_assessment") != pair.get("result_assessment")
+        or any(current[name][key] != pair[name][key] for name in sides for key in ("fields", "fields_complete"))):
         return {"kind": "conflict"}
-    elif current.get("result_assessment") != pair.get("result_assessment"):
-        return {"kind": "conflict"}
+    else:
+        for name, run in conditions.items():
+            page[name]["conditions"] = run
     page["frontier"] = current["left"]["state"]["frontier"]
     return {"kind": "research_comparison", "comparison": page}

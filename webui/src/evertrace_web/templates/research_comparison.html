@@ -1,3 +1,4 @@
+{% from 'research_conditions.html' import run_conditions %}
 <button class="button" type="button" data-nav-back hidden>返回上一条记录</button>
 <h2>结果对照</h2>
 {% set assessment = comparison.assessment %}
@@ -32,6 +33,9 @@
 <p>Decimal：<span data-pair-decimal>{{ result.parsed_metric.decimal }}</span> · 单位：{{ result.parsed_metric.unit }}</p>
 <p>不确定度：{{ result.parsed_metric.uncertainty_decimal if result.parsed_metric.uncertainty_decimal is not none else '未记录' }}</p>
 {% else %}<p>未记录指标。</p>{% endif %}
+{% if result.failure %}<p>失败：{{ result.failure.kind }} · {{ result.failure.code }}</p>{% endif %}
+{% if side.conditions %}{{ run_conditions(side.conditions, collapsed=true) }}
+{% else %}<p class="muted">精确 Run 条件暂不可读。</p>{% endif %}
 <button class="text-button" type="button" data-link-key="{{ comparison.query[name].stable_key }}"
   data-revision="{{ result.revision_id }}" data-object="{{ result.result_evidence_id }}"
   data-kind="result_evidence">读取{{ label }}原始结果</button>

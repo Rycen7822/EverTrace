@@ -1,0 +1,27 @@
+{% from 'semantic_content.html' import text_list %}
+{% macro fingerprint(bytes) -%}
+  {%- for byte in bytes %}{{ '%02x'|format(byte) }}{% endfor -%}
+{%- endmacro %}
+{% macro run_conditions(value, collapsed=false) %}
+{% if collapsed %}<details class="semantic-section" data-run-conditions><summary>实验条件 · {{ value.revision_id }}</summary>
+{% else %}<section class="semantic-section" data-run-conditions><h3>实验条件</h3>{% endif %}
+  <p>策略合同指纹：{{ fingerprint(value.strategy_contract_fingerprint) }}</p>
+  <p>实验合同指纹：{{ fingerprint(value.experiment_contract_fingerprint) }}</p>
+  <p>比较键：{{ fingerprint(value.comparison_key) }}</p>
+  <p class="memory-prose">数据指纹：{{ value.data_fingerprint }}</p>
+  <p class="memory-prose">环境指纹：{{ value.environment_fingerprint }}</p>
+  <p class="memory-prose">指标定义：{{ value.metric_definition }}</p>
+  <p>提取器版本：{{ value.metric_extractor_version }} · 多份输入策略：{{ value.multi_cas_metric_policy }}</p>
+  <p>Seed 策略：{{ value.seed_policy }} · 非确定性：{{ '是' if value.nondeterministic else '否' }}</p>
+  {{ text_list('Seed 值', value.seed_values) }}
+  {{ text_list('允许变化的变量', value.variable_declaration.varied) }}
+  {{ text_list('固定变量', value.variable_declaration.fixed) }}
+  {{ text_list('未控制的变量', value.variable_declaration.uncontrolled) }}
+  <h3>保存的规范化配置</h3>
+  {% if value.normalized_config %}
+  <dl class="semantic-fields">{% for field in value.normalized_config %}
+    <dt>{{ field.name }}</dt><dd class="memory-prose">{{ field.value }}</dd>
+  {% endfor %}</dl>
+  {% else %}<p class="muted">未记录。</p>{% endif %}
+{% if collapsed %}</details>{% else %}</section>{% endif %}
+{% endmacro %}
