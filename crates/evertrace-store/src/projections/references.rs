@@ -169,15 +169,15 @@ pub fn source_references_for(row: &ObjectRow, payload: &JournalPayload) -> BTree
     refs
 }
 
-/// Follow a single recorded revision chain at a research record's admission boundary.
-fn research_revision_at<'a, T>(
+/// Follow one recorded revision chain at an admission boundary.
+fn revision_at<'a, T>(
     mut version: &'a (T, u64),
     fence: u64,
     budget: &mut ReadDependencyBudget,
     cancelled: &std::sync::atomic::AtomicBool,
     deadline: std::time::Instant,
     predecessor: impl Fn(&T) -> Option<&'a (T, u64)>,
-) -> Result<Option<&'a T>, StoreError> {
+) -> Result<Option<&'a (T, u64)>, StoreError> {
     loop {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(StoreError::Io);
@@ -187,7 +187,7 @@ fn research_revision_at<'a, T>(
             return Ok(None);
         }
         if version.1 <= fence {
-            return Ok(Some(&version.0));
+            return Ok(Some(version));
         }
         version = predecessor(&version.0)
             .filter(|(_, seq)| *seq < version.1)
@@ -203,6 +203,42 @@ pub struct ReferenceReadContext {
 }
 
 impl JournalAdmissionState {
+    fn capture_correction_endpoints(
+        &self,
+        correction: &evertrace_domain::work::SegmentationCorrection,
+        sequence: u64,
+        command_end: u64,
+        budget: &mut ReadDependencyBudget,
+        cancelled: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<Option<(RevisionId, RevisionId)>, StoreError> {
+        let [episode] = correction.source_episode_ids.as_slice() else {
+            return Err(StoreError::StoreCorrupt);
+        };
+        let head = self.episodes.get(episode).ok_or(StoreError::StoreCorrupt)?;
+        let prior = |value: &evertrace_domain::work::WorkEpisode| {
+            value
+                .predecessor_revision_id
+                .and_then(|id| self.episode_revisions.get(&id))
+                .filter(|(previous, _)| previous.episode_id == *episode)
+        };
+        let Some((replacement, replacement_seq)) =
+            revision_at(head, command_end, budget, cancelled, deadline, prior)?
+        else {
+            return Ok(None);
+        };
+        let (previous, previous_seq) = prior(replacement).ok_or(StoreError::StoreCorrupt)?;
+        let key = &correction.correction_revision_id;
+        if !(*previous_seq < sequence && sequence < *replacement_seq)
+            || !replacement.segmentation_correction_refs.contains(key)
+            || previous.segmentation_correction_refs.contains(key)
+            || replacement.source_watermark != correction.source_watermark
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        Ok(Some((previous.revision_id, replacement.revision_id)))
+    }
+
     pub(crate) fn reference_metadata_context(
         &self,
         reference: &evertrace_domain::query::ExactRecordRef,
@@ -212,7 +248,7 @@ impl JournalAdmissionState {
         mut budget: ReadDependencyBudget,
         retained: &[ObjectRow],
         checkpoint_tools: &[RevisionId],
-        research_fence: Option<u64>,
+        command_end: Option<u64>,
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<ReferenceReadContext>, StoreError>
@@ -271,6 +307,7 @@ impl JournalAdmissionState {
                     | "source_observation"
                     | "work_episode"
                     | "work_checkpoint"
+                    | "segmentation_correction"
                     | "attempt"
                     | "competing_attempt_group"
                     | "operation_burst"
@@ -329,7 +366,7 @@ impl JournalAdmissionState {
             _ => &[],
         };
         let fence = || {
-            research_fence
+            command_end
                 .filter(|end| (root.source_event_seq..=state.frontier).contains(end))
                 .ok_or(StoreError::StoreCorrupt)
         };
@@ -339,8 +376,8 @@ impl JournalAdmissionState {
                 .work_artifacts
                 .get(id)
                 .ok_or(StoreError::StoreCorrupt)?;
-            let Some(artifact) =
-                research_revision_at(head, fence()?, &mut budget, cancelled, deadline, |value| {
+            let Some((artifact, _)) =
+                revision_at(head, fence()?, &mut budget, cancelled, deadline, |value| {
                     value
                         .revision
                         .parent_revision_id
@@ -360,19 +397,13 @@ impl JournalAdmissionState {
             if run.attempt_binding_status == evertrace_domain::work::AttemptBindingStatus::Resolved
             {
                 let head = self.attempts.get(&id).ok_or(StoreError::StoreCorrupt)?;
-                let Some(attempt) = research_revision_at(
-                    head,
-                    fence()?,
-                    &mut budget,
-                    cancelled,
-                    deadline,
-                    |value| {
+                let Some((attempt, _)) =
+                    revision_at(head, fence()?, &mut budget, cancelled, deadline, |value| {
                         value
                             .predecessor_revision_id
                             .and_then(|parent| self.attempt_revisions.get(&parent))
                             .filter(|(prior, _)| prior.attempt_id == id)
-                    },
-                )?
+                    })?
                 else {
                     return Ok(O::TooLarge);
                 };
@@ -384,6 +415,30 @@ impl JournalAdmissionState {
                 }
                 refs.insert(attempt.revision_id.to_string());
             }
+        }
+        if let Some(JournalPayload::SegmentationCorrectionRecorded(correction)) = payload.as_ref() {
+            use evertrace_domain::work::CorrectionKind;
+            if correction.kind != CorrectionKind::CaptureRevision {
+                page.clear(S::Unsupported);
+                return Ok(O::Page(Box::new(ReferenceReadContext {
+                    source,
+                    page,
+                    targets: Vec::new(),
+                })));
+            }
+            let Some((before, after)) = self.capture_correction_endpoints(
+                correction,
+                root.source_event_seq,
+                fence()?,
+                &mut budget,
+                cancelled,
+                deadline,
+            )?
+            else {
+                return Ok(O::TooLarge);
+            };
+            refs.remove(&correction.source_episode_ids[0].to_string());
+            refs.extend([before.to_string(), after.to_string()]);
         }
         if let Some(JournalPayload::WorkCheckpointRecorded(checkpoint)) = payload.as_ref() {
             use evertrace_domain::work::{ArtifactActor, WorkArtifactKind};

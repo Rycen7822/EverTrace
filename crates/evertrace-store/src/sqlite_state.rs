@@ -593,12 +593,13 @@ impl SqliteState {
         })
     }
 
-    /// Research artifacts can be admitted in the same atomic command after the Run or Result event.
-    pub(crate) fn research_command_end(&self, seq: u64) -> Result<u64, StoreError> {
+    /// Resolve the admission boundary for a record with same-command dependencies.
+    pub(crate) fn admission_command_end(&self, seq: u64) -> Result<u64, StoreError> {
         self.with_connection(|connection| {
             let end: Vec<u8> = connection.query_row(
                 "SELECT seq FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
-                     WHERE seq=?1 AND event_type IN ('experiment_run_recorded_v1','result_evidence_recorded_v1'))
+                     WHERE seq=?1 AND event_type IN ('experiment_run_recorded_v1','result_evidence_recorded_v1',
+                         'segmentation_correction_recorded_v1'))
                  ORDER BY ordinal DESC LIMIT 1",
                 [seq.to_be_bytes().as_slice()], |row| row.get(0),
             ).map_err(|_| StoreError::StoreCorrupt)?;

@@ -1872,12 +1872,10 @@ impl EngineService {
                     S::Unavailable
                 });
             } else {
-                let research_artifact_links = page.selection.as_ref().is_some_and(|source| {
-                    matches!(
-                        source.object_kind.as_str(),
-                        "experiment_run" | "result_evidence"
-                    )
-                });
+                let source_kind = page
+                    .selection
+                    .as_ref()
+                    .map(|source| source.object_kind.as_str());
                 for (record, context) in page.records.iter_mut().zip(context.targets.iter()) {
                     if let Some(context) = context
                         && let Err(error) = fields_access(writer, context, report, deadline).await
@@ -1890,13 +1888,19 @@ impl EngineService {
                         record.metadata = None;
                     }
                 }
-                // An unreadable derived artifact revision must not be echoed as a declared coordinate.
-                if research_artifact_links
-                    && page.records.iter().any(|record| {
-                        record.stable_key.starts_with("object:work:work_artifact:")
-                            && record.content_state != S::Ready
-                    })
-                {
+                // Resolved historical endpoints are not declared coordinates of the selected record.
+                if page.records.iter().any(|record| {
+                    record.content_state != S::Ready
+                        && match source_kind {
+                            Some("experiment_run" | "result_evidence") => {
+                                record.stable_key.starts_with("object:work:work_artifact:")
+                                    || (source_kind == Some("experiment_run")
+                                        && record.stable_key.starts_with("object:work:attempt:"))
+                            }
+                            Some("segmentation_correction") => true,
+                            _ => false,
+                        }
+                }) {
                     page.clear(S::Unavailable);
                 }
             }
