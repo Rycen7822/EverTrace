@@ -351,7 +351,9 @@
     <p>输入水位：{{ value.from_watermark }}–{{ value.to_watermark }} · 触发：{{ value.trigger }}</p>
     <p>模型记录：{{ value.model_id }} · schema v{{ value.schema_version }} · 算法：{{ value.algorithm_revision }}</p>
     {{ text_list('直接来源引用', value.selected_direct_refs) }}
-    {% if value.get('episode_revision_id') %}<p>输入工作片段修订：{{ value.episode_revision_id }}</p>{% endif %}
+    {% if value.get('episode_id') and value.get('episode_revision_id') %}
+    <p>输入工作片段（冻结修订）：{{ exact_work_link('work_episode', value.episode_revision_id, value.episode_id) }}</p>
+    {% endif %}
     {% if value.get('source_target') %}<pre>{{ value.source_target|pretty }}</pre>{% endif %}
   </details>
 {% elif content.kind == 'core_membership' %}
