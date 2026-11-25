@@ -127,7 +127,10 @@ impl RecallCueService {
                 PresentationAttemptState::ClaimedForBoundary,
                 now,
             );
-            match self.commit(event, now, context.frontier).await {
+            match self
+                .commit(CommandId::new_v7(), [event], now, context.frontier)
+                .await
+            {
                 Ok(()) => return Ok(RecallCueOutcome::Authorized),
                 Err(WriterActorError::StaleFrontier) if retry == 0 => continue,
                 Err(_) => return Err(RecallCueError::Store),
@@ -152,10 +155,23 @@ impl RecallCueService {
             return Err(RecallCueError::InvalidInput);
         }
         let now = now_us()?;
+        let command_id = CommandId::from_uuid(claim.presentation_attempt_id.as_uuid())
+            .map_err(|_| RecallCueError::InvalidInput)?;
         for retry in 0..2 {
             let contexts = self.contexts().await?;
-            if let Some(replayed) = replayed_outcome(&contexts, claim, outcome) {
-                return if replayed {
+            if let Some(legacy_match) = replayed_outcome(&contexts, claim, outcome) {
+                let committed = self
+                    .writer
+                    .committed_command(command_id)
+                    .await
+                    .map_err(|_| RecallCueError::Store)?;
+                let matches = committed.as_ref().map_or(legacy_match, |receipt| {
+                    matches!(receipt.payloads.first(), Some(JournalPayload::RecallLedgerRecorded(event))
+                        if matches!(event.as_ref(), RecallLedgerEvent::PresentationAttempt { attempt }
+                            if attempt.presentation_attempt_id == claim.presentation_attempt_id
+                                && attempt.recall_need_hash == claim.recall_need_hash && attempt.state == outcome))
+                });
+                return if matches {
                     Ok(RecallCueOutcome::OutcomeAccepted)
                 } else {
                     Err(RecallCueError::Store)
@@ -163,9 +179,31 @@ impl RecallCueService {
             }
             let (context, need) = select_need(&contexts, claim, true)?;
             let event = presentation_event(need, claim, outcome, now);
-            match self.commit(event, now, context.frontier).await {
+            // stdout completion is transport evidence, not an acknowledgement from the Host.
+            let unconfirmed = (outcome == PresentationAttemptState::Emitted).then(|| {
+                presentation_event(
+                    need,
+                    claim,
+                    PresentationAttemptState::PresentationUnknown,
+                    now,
+                )
+            });
+            match self
+                .commit(
+                    command_id,
+                    std::iter::once(event).chain(unconfirmed),
+                    now,
+                    context.frontier,
+                )
+                .await
+            {
                 Ok(()) => return Ok(RecallCueOutcome::OutcomeAccepted),
-                Err(WriterActorError::StaleFrontier) if retry == 0 => continue,
+                // A concurrent report may have won this attempt ID with a different event time.
+                Err(WriterActorError::StaleFrontier | WriterActorError::IdempotencyConflict)
+                    if retry == 0 =>
+                {
+                    continue;
+                }
                 Err(_) => return Err(RecallCueError::Store),
             }
         }
@@ -181,20 +219,24 @@ impl RecallCueService {
 
     async fn commit(
         &self,
-        event: RecallLedgerEvent,
+        id: CommandId,
+        events: impl IntoIterator<Item = RecallLedgerEvent>,
         now: i64,
         frontier: u64,
     ) -> Result<(), WriterActorError> {
-        let command = JournalCommand::new(
-            CommandId::new_v7(),
-            vec![JournalEventDraft::runtime(
-                now,
-                self.effective_config_hash,
-                "s22-recall-v1",
-                JournalPayload::RecallLedgerRecorded(Box::new(event)),
-            )],
-        )
-        .map_err(|_| WriterActorError::InvalidInput)?;
+        let events = events
+            .into_iter()
+            .map(|event| {
+                JournalEventDraft::runtime(
+                    now,
+                    self.effective_config_hash,
+                    "s22-recall-v1",
+                    JournalPayload::RecallLedgerRecorded(Box::new(event)),
+                )
+            })
+            .collect();
+        let command =
+            JournalCommand::new(id, events).map_err(|_| WriterActorError::InvalidInput)?;
         self.writer
             .commit_if_frontier(command, now, frontier)
             .await

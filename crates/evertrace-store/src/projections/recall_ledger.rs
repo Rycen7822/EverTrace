@@ -70,12 +70,16 @@ impl RecallLedgerState {
                         need.delivery_state = RecallDeliveryState::ClaimedForBoundary;
                     }
                     state => {
+                        let unconfirmed_emission = need.delivery_state
+                            == RecallDeliveryState::Emitted
+                            && state == PresentationAttemptState::PresentationUnknown;
                         if !self
                             .presentation_attempts
                             .contains(&attempt.presentation_attempt_id)
                             || need.active_presentation_attempt_id
                                 != Some(attempt.presentation_attempt_id)
-                            || need.delivery_state != RecallDeliveryState::ClaimedForBoundary
+                            || !(need.delivery_state == RecallDeliveryState::ClaimedForBoundary
+                                || unconfirmed_emission)
                         {
                             return Err(StoreError::StoreCorrupt);
                         }
