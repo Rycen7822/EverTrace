@@ -128,6 +128,7 @@ pub enum ResultComparisonReason {
     MetricMissing,
     UnitMismatch,
     DuplicateResult,
+    DuplicateRun,
     RawEvidenceUnavailable,
     EvidenceBudgetExceeded,
     ReparseMismatch,

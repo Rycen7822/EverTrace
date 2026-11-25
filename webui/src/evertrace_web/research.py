@@ -15,6 +15,7 @@ _REASON_LABELS = {
     "comparison_contract_mismatch": "比较合同不同", "evidence_incomplete": "结果证据不完整",
     "verifier_not_passed": "缺少通过的重解析验证", "metric_missing": "未记录可解析指标",
     "unit_mismatch": "指标单位不同", "duplicate_result": "重复选择了同一结果",
+    "duplicate_run": "两份结果来自同一次运行，不能作为两次执行比较",
     "raw_evidence_unavailable": "原始受保护输入不可读", "evidence_budget_exceeded": "原始证据核对超出读取预算",
     "reparse_mismatch": "原始输入重解析与保存的指标不一致",
 }

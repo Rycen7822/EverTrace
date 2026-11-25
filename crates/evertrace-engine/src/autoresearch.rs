@@ -5595,23 +5595,15 @@ pub fn compatible_result_cohort(
     if members[0].0.parsed_metric.is_none() {
         return Err(AutoresearchError::EvidenceIncomplete);
     }
-    let mut ids = Vec::with_capacity(members.len());
-    for (result, run) in members {
-        if cohort_member_issues(result, run, members[0])
-            .next()
-            .is_some()
-        {
-            return Err(AutoresearchError::IncompatibleComparison);
-        }
-        ids.push(result.result_evidence_id);
-    }
-    ids.sort();
-    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+    if !assess_result_cohort(members)?.compatible {
         return Err(AutoresearchError::IncompatibleComparison);
     }
-    Ok(Some(CompatibleResultCohort {
-        member_result_ids: ids,
-    }))
+    let mut member_result_ids = members
+        .iter()
+        .map(|(result, _)| result.result_evidence_id)
+        .collect::<Vec<_>>();
+    member_result_ids.sort();
+    Ok(Some(CompatibleResultCohort { member_result_ids }))
 }
 
 fn cohort_member_issues(
@@ -5697,13 +5689,20 @@ pub fn assess_result_cohort(
         return Err(AutoresearchError::InvalidInput);
     }
     let mut issues = Vec::new();
+    let mut results = BTreeSet::new();
+    let mut runs = BTreeSet::new();
     for (index, (result, run)) in members.iter().enumerate() {
-        let reasons = cohort_member_issues(result, run, members[0]).chain(
-            members[..index]
-                .iter()
-                .any(|(prior, _)| prior.result_evidence_id == result.result_evidence_id)
-                .then_some(ResultComparisonReason::DuplicateResult),
-        );
+        let new_result = results.insert(result.result_evidence_id);
+        let new_run = runs.insert(run.run_id);
+        // Reparsing a single execution can produce another Result without producing another Run.
+        let duplicate = if !new_result {
+            Some(ResultComparisonReason::DuplicateResult)
+        } else if !new_run {
+            Some(ResultComparisonReason::DuplicateRun)
+        } else {
+            None
+        };
+        let reasons = cohort_member_issues(result, run, members[0]).chain(duplicate);
         for reason in reasons {
             let dimensions = if reason == ResultComparisonReason::ComparisonContractMismatch {
                 members[0].1.comparison_mismatches(run)
