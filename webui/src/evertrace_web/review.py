@@ -2,6 +2,7 @@
 
 from .backend import BackendError
 from .content import read_record_detail
+from .usage import read_procedure_usages
 
 
 def _editable_fields(kind, draft):
@@ -57,11 +58,16 @@ async def read_base_comparison(backend, item, frontier):
         return unavailable
     detail = base["items"][0]["semantic_detail"]
     if detail["state"] == "too_large":
-        return {"state": "too_large"}
-    if detail["state"] != "ready" or detail["content"] is None or detail["content"]["kind"] != kind:
+        comparison = {"state": "too_large"}
+    elif detail["state"] == "ready" and detail["content"] is not None and detail["content"]["kind"] == kind:
+        record = detail["content"]["value"]
+        before = record if kind == "atom" else record["draft"]
+        comparison = {"state": "ready", "changes": draft_changes(kind, before, candidate)}
+    else:
         return unavailable
-    if await read_proposal_anchor(backend, item, frontier) != anchor:
-        return unavailable
-    record = detail["content"]["value"]
-    before = record if kind == "atom" else record["draft"]
-    return {"state": "ready", "changes": draft_changes(kind, before, candidate)}
+    if kind == "procedure":
+        try:
+            comparison["usage"] = await read_procedure_usages(backend, revision, frontier, identity)
+        except BackendError:
+            comparison["usage"] = None
+    return comparison if await read_proposal_anchor(backend, item, frontier) == anchor else unavailable

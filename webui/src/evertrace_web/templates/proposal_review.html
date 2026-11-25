@@ -75,6 +75,29 @@
     {% elif payload.kind == 'procedure' %}
       {% with content={'kind': 'procedure_draft', 'value': change} %}{% include 'semantic_content.html' %}{% endwith %}
       {{ procedure_coverage(review.get('capability_coverage')) }}
+      {% if summary.base_revision_id %}
+      {% set usage = base_comparison.get('usage') if base_comparison else none %}
+      <section aria-label="精确基准的使用台账">
+        <h4>精确基准的使用台账</h4>
+        <p>仅对应基准修订，不是候选稿的使用记录，也不是能力覆盖。</p>
+        {% if usage and usage.content_state == 'ready' %}
+          {% if usage.partial %}<p>仅显示本次可核实的记录；其余未知，不给出总数。</p>{% endif %}
+          {% for row in usage.records %}
+          <section>
+            <h5>{{ row.stage }} · {{ exact_work_link('procedure_usage_revision', row.revision_id, row.usage_id) }}</h5>
+            <dl class="observation-facts">
+              <dt>eligible</dt><dd>{{ row.eligible }}</dd>
+              <dt>routed</dt><dd>{{ '未知' if row.routed is none else '是' if row.routed else '否' }}</dd>
+              <dt>exposed（已返回）</dt><dd>{{ '未知' if row.exposed is none else '是' if row.exposed else '否' }}</dd>
+              <dt>action_aligned</dt><dd>{{ row.action_aligned }}</dd>
+              <dt>verifier_aligned</dt><dd>{{ row.verifier_aligned }}</dd>
+              <dt>outcome_supported</dt><dd>{{ row.outcome_supported }}</dd>
+            </dl>
+          </section>
+          {% else %}<p>{{ '本批没有可展示的记录。' if usage.partial else '该基准没有已记录的使用。' }}</p>{% endfor %}
+        {% else %}<p>未取得此精确基准的使用台账；不是零次使用。</p>{% endif %}
+      </section>
+      {% endif %}
     {% elif payload.kind == 'core_membership' %}
       <h4>拟议 Core 范围</h4><p>{{ change.scope_identity.kind }} {{ change.scope_identity.id|default('') }}</p>
       {% if change.action == 'create' %}

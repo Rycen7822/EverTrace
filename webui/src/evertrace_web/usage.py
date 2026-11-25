@@ -121,6 +121,23 @@ def _same_page(before, after):
         and all(before[key] == after[key] for key in ("metadata", "selection", "content_state", "info")))
 
 
+async def read_procedure_usages(backend, revision, frontier, identity):
+    query = {"kind": "procedure_usages", "procedure_revision_id": revision, "limit": 8}
+    result = await backend.read_batch([query], frontier, identity)
+    if result["kind"] == "conflict":
+        return None
+    batch = result["page"]
+    if (len(batch["items"]) != 1 or batch["items"][0]["kind"] != query["kind"]
+        or batch["state"]["frontier"] != frontier or batch["state"]["data_identity"] != identity):
+        raise BackendError("invalid_read_response")
+    page = batch["items"][0]["page"]
+    if page["procedure_revision_id"] != revision or len(page["records"]) > query["limit"]:
+        raise BackendError("invalid_read_response")
+    for record in page["records"]:
+        record.update(_recorded_delivery(record["stage"]))
+    return page
+
+
 async def read_usage_detail(backend, reference, frontier, revision, object_kind):
     try:
         async with asyncio.timeout(2):

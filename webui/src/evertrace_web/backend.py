@@ -453,6 +453,18 @@ class Backend:
                     raise BackendError("invalid_input")
                 value = {"kind":kind, "reference":{"stable_key":reference["stable_key"], "revision_ref":None},
                          "after":after, "limit":item["limit"]}
+            elif kind == "procedure_usages":
+                if (set(item) != {"kind", "procedure_revision_id", "limit"} or len(items) != 1
+                    or frontier is None or identity is None or type(item["limit"]) is not int or not 1 <= item["limit"] <= 8):
+                    raise BackendError("invalid_input")
+                revision = item["procedure_revision_id"]
+                try:
+                    parsed = uuid.UUID(revision) if isinstance(revision, str) else None
+                except ValueError as error:
+                    raise BackendError("invalid_input") from error
+                if parsed is None or parsed.version != 7 or str(parsed) != revision:
+                    raise BackendError("invalid_input")
+                value = item
             elif kind == "references":
                 if set(item) - {"kind", "reference", "after", "limit"}:
                     raise BackendError("invalid_input")

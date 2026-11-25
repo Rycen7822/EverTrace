@@ -545,6 +545,49 @@ impl StoreReadHandle {
         .await
     }
 
+    /// Bounded incoming edge candidates for one exact Procedure revision. Endpoints are not authorized here.
+    pub async fn procedure_usage_refs(
+        &self,
+        revision: evertrace_domain::revision::RevisionId,
+        limit: u16,
+        state: evertrace_domain::query::ObjectReadState,
+    ) -> Result<Option<Vec<evertrace_domain::revision::RevisionId>>, crate::StoreError> {
+        if !(1..=8).contains(&limit) {
+            return Err(crate::StoreError::InvalidInput);
+        }
+        self.read_bound(move |connection, cancel, identity| {
+            cancel.check()?;
+            let expected = state.data_identity;
+            if identity.file_identity != (expected.database_device, expected.database_inode)
+                || identity.incarnation != expected.incarnation
+            {
+                return Ok(None);
+            }
+            let Some(page) = crate::sqlite_state::read_relation_neighbours(
+                connection,
+                state.frontier,
+                &[revision.to_string()],
+                &["procedure_usage_to_revision".into()],
+                crate::search::RelationDirection::Incoming,
+                usize::from(limit) + 1,
+            )?
+            else {
+                return Ok(None);
+            };
+            cancel.check()?;
+            page.edges
+                .into_iter()
+                .map(|row| {
+                    row.source_id
+                        .and_then(|source| source.parse().ok())
+                        .ok_or(crate::StoreError::StoreCorrupt)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some)
+        })
+        .await
+    }
+
     /// Drain every reader lease and block new ones. The returned guard is
     /// held across the closed backup window; readers that arrive while the
     /// store is closed queue behind it and run against the reopened handle.

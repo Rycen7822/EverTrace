@@ -3623,6 +3623,10 @@ pub enum MetadataReadQuery {
         after: Option<u64>,
         limit: u16,
     },
+    ProcedureUsages {
+        procedure_revision_id: crate::revision::RevisionId,
+        limit: u16,
+    },
     References {
         reference: ExactRecordRef,
         after: Option<String>,
@@ -3677,6 +3681,7 @@ impl MetadataReadQuery {
             | Self::Sources { limit, .. }
             | Self::Archive { limit, .. }
             | Self::References { limit, .. }
+            | Self::ProcedureUsages { limit, .. }
             | Self::RecallLedger { limit, .. } => *limit,
         }
     }
@@ -3694,6 +3699,12 @@ impl MetadataReadQuery {
                         || (batch.expected_frontier.is_some()
                             && batch.expected_data_identity.is_some()))
                     && batch.items.len() == 1
+            }
+            Self::ProcedureUsages { limit, .. } => {
+                (1..=8).contains(limit)
+                    && batch.items.len() == 1
+                    && batch.expected_frontier.is_some()
+                    && batch.expected_data_identity.is_some()
             }
             Self::Archive {
                 query,
@@ -3842,6 +3853,9 @@ pub struct MemoryMetadataPage {
 pub enum MetadataReadPage {
     RecallLedger {
         page: Box<RecallLedgerPage>,
+    },
+    ProcedureUsages {
+        page: Box<ProcedureUsageMetadataPage>,
     },
     References {
         page: Box<ReferenceMetadataPage>,
@@ -4008,6 +4022,28 @@ impl RecallLedgerPage {
     }
 }
 
+/// Verified endpoints from a bounded relation page. No completeness or count is implied by an empty partial page.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcedureUsageMetadataPage {
+    pub procedure_revision_id: crate::revision::RevisionId,
+    pub content_state: HumanContentState,
+    pub partial: bool,
+    pub records: Vec<ProcedureUsageMetadataRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcedureUsageMetadataRecord {
+    pub usage_id: crate::ids::ProcedureUsageId,
+    pub revision_id: crate::revision::RevisionId,
+    pub stage: crate::procedure::ProcedureUsageStage,
+    pub eligible: crate::procedure::ProcedureTruth,
+    pub action_aligned: crate::procedure::ProcedureTruth,
+    pub verifier_aligned: crate::procedure::ProcedureTruth,
+    pub outcome_supported: crate::procedure::ProcedureTruth,
+}
+
 /// Scope identities and permitted input fields, not directory titles or access grants.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -4111,6 +4147,12 @@ impl ObjectReadBatch {
                 MetadataReadPage::RecallLedger { page } => {
                     count += page.records.len();
                     page.validate()
+                }
+                MetadataReadPage::ProcedureUsages { page } => {
+                    count += page.records.len();
+                    page.records.len() <= 8
+                        && (page.content_state == HumanContentState::Ready
+                            || (page.records.is_empty() && !page.partial))
                 }
                 MetadataReadPage::References { page } => {
                     count += page.records.len();

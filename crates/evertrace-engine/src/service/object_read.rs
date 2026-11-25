@@ -1813,6 +1813,7 @@ impl EngineService {
                         | Q::Archive { .. }
                         | Q::References { .. }
                         | Q::RecallLedger { .. }
+                        | Q::ProcedureUsages { .. }
                 )
             }) {
                 return Self::read_stored_metadata_batch(
@@ -1846,6 +1847,7 @@ impl EngineService {
                             | Q::Archive { .. }
                             | Q::References { .. }
                             | Q::RecallLedger { .. }
+                            | Q::ProcedureUsages { .. }
                     )
                 })
                 .cloned()
@@ -1924,6 +1926,27 @@ impl EngineService {
                             O::TooLarge => return Ok(O::TooLarge),
                             O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
                         }
+                    } else if let Q::ProcedureUsages {
+                        procedure_revision_id,
+                        limit,
+                    } = item
+                    {
+                        match Self::read_procedure_usages(
+                            &writer,
+                            *procedure_revision_id,
+                            *limit,
+                            &state,
+                            effective_config_hash,
+                            &cancelled,
+                            deadline,
+                            &report,
+                        )
+                        .await?
+                        {
+                            O::Page(page) => P::ProcedureUsages { page },
+                            O::TooLarge => return Ok(O::TooLarge),
+                            O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
+                        }
                     } else if let Q::Archive {
                         query,
                         after,
@@ -1992,6 +2015,124 @@ impl EngineService {
             Ok(result) => result,
             Err(_) => Ok(O::TooLarge),
         }
+    }
+
+    async fn read_procedure_usages(
+        writer: &crate::WriterHandle,
+        procedure_revision_id: RevisionId,
+        limit: u16,
+        state: &evertrace_domain::query::ObjectReadState,
+        config_hash: [u8; 32],
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: Instant,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    ) -> Result<
+        evertrace_domain::query::MetadataReadOutcome<
+            evertrace_domain::query::ProcedureUsageMetadataPage,
+        >,
+        crate::WriterActorError,
+    > {
+        use evertrace_domain::query::{
+            ExactFieldsQuery, ExactReadQuery, HumanContentState as S, MetadataReadOutcome as O,
+            ProcedureUsageMetadataPage, ProcedureUsageMetadataRecord,
+        };
+        use evertrace_store::JournalPayload;
+        let read_exact = |revision: RevisionId| {
+            writer.read_stored_fields_context(
+                Box::new(ExactReadQuery::Fields(ExactFieldsQuery {
+                    revision_ref: revision.to_string(),
+                })),
+                cancelled.clone(),
+                deadline,
+                config_hash,
+            )
+        };
+        let procedure = match read_exact(procedure_revision_id).await? {
+            O::Page(context) if context.state == *state => context,
+            O::Page(context) => return Ok(O::Conflict(context.state.frontier)),
+            O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
+            O::TooLarge => return Ok(O::TooLarge),
+        };
+        let mut page = ProcedureUsageMetadataPage {
+            procedure_revision_id,
+            content_state: S::Missing,
+            partial: false,
+            records: Vec::new(),
+        };
+        let Some(root) = &procedure.selected else {
+            return Ok(O::Page(Box::new(page)));
+        };
+        if root.object_kind.as_deref() != Some("procedure_revision") {
+            page.content_state = S::Unsupported;
+            return Ok(O::Page(Box::new(page)));
+        }
+        if let Err(code) = fields_access(writer, &procedure, report, deadline).await {
+            page.content_state = if code == ErrorCode::Untrusted {
+                S::AccessDenied
+            } else {
+                S::Unavailable
+            };
+            return Ok(O::Page(Box::new(page)));
+        }
+        let Some(candidates) = writer
+            .read_handle()
+            .procedure_usage_refs(procedure_revision_id, limit, state.clone())
+            .await
+            .map_err(|_| crate::WriterActorError::Store)?
+        else {
+            return Ok(O::Conflict(state.frontier));
+        };
+        page.content_state = S::Ready;
+        page.partial = candidates.len() > usize::from(limit);
+        for revision in candidates.into_iter().take(usize::from(limit)) {
+            let usage = match read_exact(revision).await? {
+                O::Page(context) if context.state == *state => context,
+                O::Page(context) => return Ok(O::Conflict(context.state.frontier)),
+                O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
+                O::TooLarge => return Ok(O::TooLarge),
+            };
+            if usage.selected.is_none()
+                || fields_access(writer, &usage, report, deadline)
+                    .await
+                    .is_err()
+            {
+                page.partial = true;
+                continue;
+            }
+            let payload = usage
+                .selected
+                .as_ref()
+                .and_then(|row| row.payload_json.as_deref());
+            let Some(JournalPayload::ProcedureUsageRecorded(value)) =
+                payload.and_then(|raw| serde_json::from_str(raw).ok())
+            else {
+                return Err(crate::WriterActorError::StoreCorrupt);
+            };
+            if value.usage_revision_id != revision
+                || value.procedure_revision_id != procedure_revision_id
+            {
+                return Err(crate::WriterActorError::StoreCorrupt);
+            }
+            page.records.push(ProcedureUsageMetadataRecord {
+                usage_id: value.procedure_usage_id,
+                revision_id: revision,
+                stage: value.stage,
+                eligible: value.eligible,
+                action_aligned: value.action_aligned,
+                verifier_aligned: value.verifier_aligned,
+                outcome_supported: value.outcome_supported,
+            });
+        }
+        if let Err(code) = fields_access(writer, &procedure, report, deadline).await {
+            page.content_state = if code == ErrorCode::Untrusted {
+                S::AccessDenied
+            } else {
+                S::Unavailable
+            };
+            page.records.clear();
+            page.partial = false;
+        }
+        Ok(O::Page(Box::new(page)))
     }
 
     async fn read_recall_ledger_metadata(

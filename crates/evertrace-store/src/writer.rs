@@ -2223,6 +2223,7 @@ impl JournalWriter {
                     MetadataReadQuery::Scopes { .. }
                     | MetadataReadQuery::Archive { .. }
                     | MetadataReadQuery::References { .. }
+                    | MetadataReadQuery::ProcedureUsages { .. }
                     | MetadataReadQuery::RecallLedger { .. } => {
                         return Err(StoreError::InvalidInput);
                     }
@@ -2416,6 +2417,7 @@ impl JournalWriter {
             | MetadataReadQuery::Sources { .. }
             | MetadataReadQuery::Archive { .. }
             | MetadataReadQuery::References { .. }
+            | MetadataReadQuery::ProcedureUsages { .. }
             | MetadataReadQuery::RecallLedger { .. } => false,
         });
         let result = if needs_times {
