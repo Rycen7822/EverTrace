@@ -365,6 +365,11 @@ fn source_resolved(
     }
     if let SourceCandidate::TestResult(event) = envelope {
         let key = format!("{}/{}", event.source_epoch, event.execution_key);
+        let launch = native_result_launch(observation, event, |id| {
+            current
+                .source_observation(id)
+                .map(|(value, _)| value.as_ref())
+        });
         // Already accepted terminal receipts need no reprocessing. Legacy declarations keep their own extractor contract.
         if current.other_data_rows().any(|row| row.object_kind.as_deref() == Some("experiment_run")
             && row.payload_json.as_deref().is_some_and(|json| {
@@ -374,13 +379,7 @@ fn source_resolved(
                         && run.external_run_key.as_deref() == Some(key.as_str())
                         && (run.terminal_evidence_refs.contains(&observation.source_receipt_ref)
                             || !evertrace_domain::work::is_native_test_parser(&run.metric_extractor_version)
-                                && run.source_receipt_refs.iter().any(|id| {
-                                    current.source_receipt(*id).is_some_and(|(receipt, _)| {
-                                        receipt.source_instance_id == observation.source_instance_id
-                                            && receipt.source_record_identity.as_str() == event.launch_event
-                                            && receipt.observation_role == evertrace_domain::evidence::ObservationRole::Intent
-                                    })
-                                })))
+                                && launch.is_some_and(|launch| run.source_receipt_refs.contains(&launch.source_receipt_ref))))
             }))
         {
             return true;
@@ -1280,6 +1279,45 @@ fn process_opening(
     Ok(found)
 }
 
+fn native_result_launch<'a>(
+    terminal: &SourceObservation,
+    result: &evertrace_domain::work::NativeTestResult,
+    lookup: impl FnOnce(SourceObservationId) -> Option<&'a SourceObservation>,
+) -> Option<&'a SourceObservation> {
+    use evertrace_domain::evidence::{
+        ObservationRole, SourceRecordIdentity, source_observation_id,
+    };
+    let exact = terminal.correlation.exact_key()?;
+    if terminal.source_revision.as_str() != evertrace_capture::process_source::SOURCE_REVISION
+        || terminal.observation_role != ObservationRole::Result
+        || terminal.source_role != SourceRole::Tool
+        || terminal.content_trust != ContentTrust::Observed
+        || terminal.capture_completeness != CaptureCompleteness::Complete
+        || terminal.source_record_identity.as_str() != result.event_key
+        || exact.host_trace_lineage_id != result.source_epoch
+        || exact.native_request_id != result.request_key
+        || exact.physical_execution_ordinal != result.execution_ordinal
+    {
+        return None;
+    }
+    // The original source record gives an exact canonical observation ID; never scan for an alias.
+    let record = SourceRecordIdentity::parse(result.launch_event.as_str()).ok()?;
+    let id = source_observation_id(
+        &terminal.source_instance_id,
+        &terminal.source_revision,
+        &record,
+    )
+    .ok()?;
+    let launch = lookup(id)?;
+    (launch.source_observation_id == id
+        && launch.source_record_identity == record
+        && launch.source_instance_id == terminal.source_instance_id
+        && launch.source_revision == terminal.source_revision
+        && launch.observation_role == ObservationRole::Intent
+        && launch.correlation.exact_key().as_ref() == Some(&exact))
+    .then_some(launch)
+}
+
 /// Select the closed current input closure, never a second Work graph or the complete source snapshot.
 pub(crate) fn controlled_source_snapshot(
     current: &evertrace_store::CurrentFacts,
@@ -1294,17 +1332,17 @@ pub(crate) fn controlled_source_snapshot(
             .source_observation(id)
             .ok_or(AutoresearchError::EvidenceIncomplete)?
             .0;
-        let launch = current.source_observations().find_map(|(value, _)| {
-            (value.source_instance_id == observation.source_instance_id
-                && value.source_record_identity.as_str() == result.launch_event
-                && value.observation_role == evertrace_domain::evidence::ObservationRole::Intent)
-                .then_some(value.source_observation_id)
-        });
-        let Some(launch) = launch else {
+        let Some(launch) = native_result_launch(observation, result, |id| {
+            current
+                .source_observation(id)
+                .map(|(value, _)| value.as_ref())
+        }) else {
             return Ok(None);
         };
         // Exactly one level: the target is a verified Intent, never another terminal.
-        let Some(mut snapshot) = controlled_source_snapshot(current, launch, resolver)? else {
+        let Some(mut snapshot) =
+            controlled_source_snapshot(current, launch.source_observation_id, resolver)?
+        else {
             return Ok(None);
         };
         for kind in ["source_observation", "source_receipt", "evidence_surface"] {
@@ -2412,13 +2450,7 @@ impl ControlledRunResolver {
         let raw = self.protected_source(facts, source)?;
         let result =
             NativeTestResult::decode(&raw).ok_or(AutoresearchError::UntrustedRunEvidence)?;
-        let launch = facts
-            .observations
-            .values()
-            .find(|value| {
-                value.source_instance_id == terminal.source_instance_id
-                    && value.source_record_identity.as_str() == result.launch_event
-            })
+        let launch = native_result_launch(terminal, &result, |id| facts.observations.get(&id))
             .ok_or(AutoresearchError::EvidenceIncomplete)?;
         let launch_source = launch.source_observation_id;
         let (command, policy) =
@@ -2442,14 +2474,6 @@ impl ControlledRunResolver {
         };
         if !is_native_test_parser(&run.metric_extractor_version) || !run.is_declaration_only() {
             return Ok((ControlledRunCommand::NoDelta, policy));
-        }
-        if terminal.source_role != SourceRole::Tool
-            || terminal.content_trust != ContentTrust::Observed
-            || terminal.capture_completeness != CaptureCompleteness::Complete
-            || terminal.correlation.exact_key().is_none()
-            || terminal.correlation.exact_key() != launch.correlation.exact_key()
-        {
-            return Err(AutoresearchError::UntrustedRunEvidence);
         }
         require_bound_operations(
             facts,
@@ -2679,16 +2703,11 @@ impl ControlledRunResolver {
             .ok()
             .and_then(|value| value["time_us"].as_i64())
             .ok_or(AutoresearchError::EvidenceIncomplete)?;
-        if terminal.content_trust != ContentTrust::Observed
-            || terminal.capture_completeness != CaptureCompleteness::Complete
-            || receipt.capture_completeness != CaptureCompleteness::Complete
-            || receipt.source_revision.as_str() != process_source::SOURCE_REVISION
-            || terminal.source_role != SourceRole::Tool
-            || terminal.source_instance_id != launch.source_instance_id
-            || launch.correlation.exact_key().is_none()
-            || terminal.correlation.exact_key() != launch.correlation.exact_key()
-            || event.launch_event != launch.source_record_identity.as_str()
-            || event.event_key != terminal.source_record_identity.as_str()
+        if receipt.capture_completeness != CaptureCompleteness::Complete
+            || native_result_launch(terminal, &event, |id| {
+                (id == launch.source_observation_id).then_some(*launch)
+            })
+            .is_none()
             || current.external_run_key.as_deref()
                 != Some(format!("{}/{}", event.source_epoch, event.execution_key).as_str())
             || event.metric().is_none()
