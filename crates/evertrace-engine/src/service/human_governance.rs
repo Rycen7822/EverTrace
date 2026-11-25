@@ -1186,6 +1186,18 @@ impl HumanGovernanceService {
         }
         self.semantic_details(&snapshot, &mut items).await?;
         self.inventory_detail(&snapshot, &mut items).await?;
+        if let Some(item) = items
+            .first_mut()
+            .filter(|item| item.object_kind == COMPETING_GROUP_KIND)
+        {
+            let revision = item
+                .revision_ref
+                .as_deref()
+                .ok_or(HumanGovernanceError::Store)?
+                .parse()
+                .map_err(|_| HumanGovernanceError::Store)?;
+            item.competing_detail = Box::pin(self.competing_detail(&snapshot, revision)).await?;
+        }
         if let Some((index, backup_job_id, validation_result)) =
             items.iter().enumerate().find_map(|(index, item)| {
                 let HumanSystemDetail::Job { detail } = item.system_detail.as_ref()? else {
@@ -2419,20 +2431,15 @@ impl HumanGovernanceService {
             }
         };
         // The selected successor introduces proof endpoints not necessarily present on the predecessor.
-        for reference in &group.resolution_evidence_refs {
-            let kind = if reference.parse::<IntegrationEventId>().is_ok() {
-                "integration_event"
-            } else if reference.parse::<ResultEvidenceId>().is_ok() {
-                "result_evidence"
-            } else {
-                continue; // An inherited explanation is not an objective endpoint.
-            };
-            if !self
-                .work_action_record_readable(snapshot.frontier, kind, reference, deadline)
-                .await?
-            {
-                return Ok(COMPETING_ACTION_UNAVAILABLE);
-            }
+        if !self
+            .competing_evidence_readable(
+                snapshot.frontier,
+                &group.resolution_evidence_refs,
+                deadline,
+            )
+            .await?
+        {
+            return Ok(COMPETING_ACTION_UNAVAILABLE);
         }
         let mut audit_ordinals =
             command
@@ -2493,6 +2500,82 @@ impl HumanGovernanceService {
             current_revision_ref: group.revision_id.to_string(),
             audit_event_ref,
         })
+    }
+
+    async fn competing_detail(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        revision: RevisionId,
+    ) -> Result<Option<HumanCompetingDetail>, HumanGovernanceError> {
+        let frontier = snapshot.frontier;
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        let reference = revision.to_string();
+        if !self
+            .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &reference, deadline)
+            .await?
+        {
+            return Ok(None);
+        }
+        let CompetingSelectedLookup::Available(selection) =
+            select_competing_selected(snapshot, revision)
+                .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(None);
+        };
+        if !self
+            .competing_evidence_readable(
+                frontier,
+                &selection.group.resolution_evidence_refs,
+                deadline,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let mut eligible_attempt_ids = Vec::new();
+        for candidate in selection.candidates {
+            if self
+                .competing_evidence_readable(frontier, &candidate.evidence_refs, deadline)
+                .await?
+            {
+                eligible_attempt_ids.push(candidate.attempt_id);
+            }
+        }
+        if eligible_attempt_ids.is_empty()
+            || !self
+                .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &reference, deadline)
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(HumanCompetingDetail {
+            expected_group_revision_id: revision,
+            eligible_attempt_ids,
+        }))
+    }
+
+    async fn competing_evidence_readable(
+        &self,
+        frontier: u64,
+        references: &[String],
+        deadline: std::time::Instant,
+    ) -> Result<bool, HumanGovernanceError> {
+        for reference in references {
+            let kind = if reference.parse::<IntegrationEventId>().is_ok() {
+                "integration_event"
+            } else if reference.parse::<ResultEvidenceId>().is_ok() {
+                "result_evidence"
+            } else {
+                continue; // An inherited explanation is not an objective endpoint.
+            };
+            if !self
+                .work_action_record_readable(frontier, kind, reference, deadline)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn competing_action_conflict(
@@ -4631,31 +4714,6 @@ fn summary(
     } else {
         None
     };
-    let competing_detail =
-        if include_detail && row.object_kind.as_deref() == Some("competing_attempt_group") {
-            let expected_group_revision_id = row
-                .current_revision_id
-                .as_deref()
-                .ok_or(HumanGovernanceError::Store)?
-                .parse::<RevisionId>()
-                .map_err(|_| HumanGovernanceError::Store)?;
-            match select_competing_selected(snapshot, expected_group_revision_id)
-                .map_err(|_| HumanGovernanceError::Store)?
-            {
-                CompetingSelectedLookup::Available(selection) => Some(HumanCompetingDetail {
-                    expected_group_revision_id,
-                    eligible_attempt_ids: selection
-                        .candidates
-                        .iter()
-                        .map(|candidate| candidate.attempt_id)
-                        .collect(),
-                }),
-                CompetingSelectedLookup::Conflict { .. }
-                | CompetingSelectedLookup::Unavailable { .. } => None,
-            }
-        } else {
-            None
-        };
     let forget_preview = if include_detail && surface == HumanSurface::Explorer {
         forget_target(row)?
             .map(|target| {
@@ -4806,7 +4864,7 @@ fn summary(
         proposal,
         proposal_review,
         support_detail,
-        competing_detail,
+        competing_detail: None,
         forget_preview,
         repository_purge_preview,
         negative_review,
