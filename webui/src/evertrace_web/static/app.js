@@ -76,6 +76,7 @@ function closed(text, broadcast = false) {
   state.links = null;
   state.acceptance = null;
   showAcceptanceReceipt();
+  resetProposalLookup();
   clearInterval(poller);
   poller = null;
   state.csrf = null;
@@ -459,46 +460,58 @@ async function previewProposalEdit(button) {
     }
   }
 }
+const reviewCoordinates = ["proposal_id", "revision", "frontier", "review_digest"];
+const proposalOperations = {
+  acceptance: ["接受提案", reviewCoordinates], disposition: ["延期 / 拒绝", [...reviewCoordinates, "decision"]],
+  creation: ["提交新建提案", ["scope"]], correction: ["提交修正提案", ["atom_id", "base_revision_id"]],
+  "support-replace": ["提交换证提案", ["validation_revision", "frontier", "support_revisions"]],
+  "support-deprecate": ["提交弃用提案", ["validation_revision", "frontier"]],
+};
+function proposalOperation(receipt) {
+  return receipt.supportAction ? `support-${receipt.supportAction}`
+    : receipt.authoring || (receipt.input.decision ? "disposition" : "acceptance");
+}
+function proposalResultPath(operation) {
+  return `proposal-${operation}-result`;
+}
+function acceptanceResultText({ status, input, result, reauthorize }, operation) {
+  const applied = {
+    acceptance: reauthorize ? "已再授权为新记录，原删除不变。" : "已接受。",
+    disposition: input.decision?.kind === "defer" ? "已延期。" : "已拒绝。",
+    creation: "已提交新建提案；请前往审核。", correction: "已提交修正提案；请前往审核。",
+    "support-replace": "已提交替换提案；资产和支持状态未改。",
+    "support-deprecate": "已提交弃用提案；资产和支持状态未改。",
+  };
+  return ({
+    pending: "正在核对审核结果…", applied: applied[operation], no_delta: "此请求已处理；没有再次写入。",
+    conflict: "目标或水位有变化；本请求未应用。",
+    unavailable: "当前目标不具备此网页操作的条件；本请求未应用。",
+    unknown: "结果未知；不会自动重试。请只查原请求。",
+  }[status] || "结果未知；不会自动重试。") + " 请求：" + input.request_id
+    + (result?.current_revision_ref ? " 后继修订：" + result.current_revision_ref : "")
+    + (result?.audit_event_ref ? " 审计事件：" + result.audit_event_ref : "");
+}
 function showAcceptanceReceipt() {
   const receipt = state.acceptance;
   $("acceptance-receipt").hidden = !receipt;
   $("acceptance-lookup").hidden = receipt?.status !== "unknown";
-  const decision = receipt?.input.decision?.kind;
-  $("acceptance-status").textContent = !receipt ? "" : ({
-    pending: "正在核对审核结果…",
-    applied: receipt.authoring === "correction" ? "已提交修正提案；请前往审核。"
-      : receipt.authoring === "creation" ? "已提交新建提案；请前往审核。"
-      : receipt.supportAction === "replace" ? "已提交替换提案；资产和支持状态未改。"
-      : receipt.supportAction === "deprecate" ? "已提交弃用提案；资产和支持状态未改。"
-      : receipt.reauthorize ? "已再授权为新记录，原删除不变。"
-      : decision === "defer" ? "已延期。" : decision === "reject" ? "已拒绝。" : "已接受。",
-    no_delta: "此请求已处理；没有再次写入。",
-    conflict: "目标或水位有变化；本请求未应用。",
-    unavailable: "当前目标不具备此网页操作的条件；本请求未应用。",
-    unknown: "结果未知；不会自动重试。请只查原请求。",
-  }[receipt.status] + " 请求：" + receipt.input.request_id
-    + (receipt.result?.current_revision_ref ? " 后继修订：" + receipt.result.current_revision_ref : "")
-    + (receipt.result?.audit_event_ref ? " 审计事件：" + receipt.result.audit_event_ref : ""));
+  const coordinates = $("acceptance-coordinates");
+  const operation = receipt && proposalOperation(receipt);
+  coordinates.hidden = !receipt || !["applied", "no_delta", "unknown"].includes(receipt.status);
+  if (coordinates.hidden) coordinates.open = false;
+  $("acceptance-operation").textContent = coordinates.hidden ? "" : proposalOperations[operation][0];
+  $("acceptance-query").value = coordinates.hidden ? "" : JSON.stringify(receipt.input);
+  $("acceptance-status").textContent = receipt ? acceptanceResultText(receipt, operation) : "";
 }
 async function resolveAcceptance(receipt, lookup) {
+  const input = receipt.input;
+  const operation = proposalOperation(receipt);
+  const path = lookup ? proposalResultPath(operation) : `proposal-${operation === "acceptance" ? "accept" : operation}`;
+  const [, fields] = proposalOperations[operation];
+  receipt.input = Object.fromEntries(["request_id", ...fields].map((key) => [key, input[key]]));
   receipt.status = "pending";
   showAcceptanceReceipt();
   try {
-    const path = receipt.supportAction ? "proposal-support-" + receipt.supportAction + (lookup ? "-result" : "")
-      : receipt.authoring ? "proposal-" + receipt.authoring + (lookup ? "-result" : "")
-      : receipt.input.decision ? (lookup ? "proposal-disposition-result" : "proposal-disposition")
-      : (lookup ? "proposal-acceptance-result" : "proposal-accept");
-    const input = { ...receipt.input };
-    delete receipt.input.atom_edit;
-    delete receipt.input.procedure_edit;
-    delete receipt.input.reauthorize;
-    delete receipt.input.keep_core_atom;
-    delete receipt.input.reason;
-    if (receipt.authoring) {
-      delete receipt.input.content;
-      delete receipt.input.frontier;
-      delete receipt.input.kind;
-    }
     receipt.result = await api(path, input);
     receipt.status = receipt.result.status;
   } catch {
@@ -507,6 +520,45 @@ async function resolveAcceptance(receipt, lookup) {
     if (state.acceptance === receipt) showAcceptanceReceipt();
   }
 }
+const proposalResultForm = $("proposal-result-form");
+for (const [operation, [label]] of Object.entries(proposalOperations)) {
+  proposalResultForm.elements.operation.add(new Option(label, operation));
+}
+function resetProposalLookup() {
+  proposalResultForm.reset();
+  $("proposal-result-status").textContent = "";
+  $("proposal-result-lookup").open = false;
+}
+proposalResultForm.onsubmit = async (event) => {
+  event.preventDefault();
+  if (!state.active || document.hidden || state.route !== "review") return;
+  const { operation, coordinates } = proposalResultForm.elements;
+  const kind = operation.value;
+  if (!Object.hasOwn(proposalOperations, kind)) return;
+  const output = $("proposal-result-status");
+  cancel();
+  output.textContent = "";
+  let input;
+  try {
+    input = JSON.parse(coordinates.value);
+    if (typeof input?.request_id !== "string") throw new Error("invalid request");
+  } catch {
+    output.textContent = "请粘贴原回执的完整回查坐标。";
+    return;
+  }
+  const controller = new AbortController();
+  state.controller = controller;
+  try {
+    const result = await api(proposalResultPath(kind), input, controller.signal);
+    if (state.controller === controller && !document.hidden) {
+      output.textContent = acceptanceResultText({ status: result.status, result, input }, kind);
+    }
+  } catch {
+    if (state.controller === controller && !document.hidden) output.textContent = "无法回查，请核对原操作和坐标；没有重提。";
+  } finally {
+    if (state.controller === controller) state.controller = null;
+  }
+};
 function actOnProposal(button) {
   const { proposalId, revision, frontier, reviewDigest, requestId, proposalDisposition } = button.dataset;
   if (document.hidden || !state.active || proposalId !== state.selected?.object || revision !== state.selected?.revision) return;
@@ -1404,6 +1456,8 @@ function route(name) {
   $("source-filter").hidden = name !== "sources";
   $("source-record-lookup").hidden = name !== "sources";
   $("proposal-history-lookup").hidden = name !== "review";
+  $("proposal-result-lookup").hidden = name !== "review";
+  resetProposalLookup();
   $("work-record-lookup").hidden = !["work", "research", "usage"].includes(name);
   $("work-record-label").textContent = name === "usage" ? "记录 ID（精确）"
     : name === "research" ? "研究记录 ID" : "工作记录 ID";
@@ -1968,6 +2022,7 @@ $("logout").onclick = async () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     $("job-id").value = "";
+    resetProposalLookup();
     restoreSourceControls = true;
     $("source-session").value = "";
     $("source-unassigned").checked = false;

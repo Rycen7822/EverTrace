@@ -111,6 +111,12 @@
         <div id="acceptance-receipt" class="notice" hidden>
           <span id="acceptance-status" role="status"></span>
           <button id="acceptance-lookup" type="button" class="button" hidden>查原请求结果</button>
+          <details id="acceptance-coordinates" hidden>
+            <summary>保留跨会话回查坐标</summary>
+            <p>在新会话的审核页选择原操作类型，粘贴这些坐标即可回查。坐标不包含草稿或会话凭证。</p>
+            <label><span id="acceptance-operation"></span>
+              <textarea id="acceptance-query" rows="3" readonly spellcheck="false"></textarea></label>
+          </details>
         </div>
         <section id="system-panel" class="system-connection" aria-label="连接状态" hidden>
           <strong>连接状态</strong><span id="system-status"></span>
@@ -161,6 +167,15 @@
                 <button class="text-button" type="submit">读取指定提案修订</button>
                 <p class="muted">包括已终止的提案；只读指定修订，不会重新打开审核。</p>
               </form>
+              <details id="proposal-result-lookup" hidden>
+                <summary>回查原审核请求</summary>
+                <form id="proposal-result-form" class="time-filter" autocomplete="off">
+                  <label>原操作<select name="operation" required></select></label>
+                  <label>原回查坐标<textarea name="coordinates" maxlength="2048" rows="3" spellcheck="false" required></textarea></label>
+                  <button class="text-button" type="submit">只读回查</button>
+                  <p id="proposal-result-status" role="status"></p>
+                </form>
+              </details>
               <form id="work-record-lookup" class="time-filter" hidden>
                 <label><span id="work-record-label">工作记录 ID</span><input id="work-record-id" type="text" maxlength="512"
                   autocomplete="off" spellcheck="false" required aria-label="工作记录 ID" /></label>
