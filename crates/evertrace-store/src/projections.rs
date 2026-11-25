@@ -7412,6 +7412,22 @@ impl JournalAdmissionState {
             &GlobalSupportValidationEvent,
         )>,
     ) -> Result<Option<BTreeSet<String>>, StoreError> {
+        if let JournalPayload::RevisionProposalRecorded(proposal) = payload
+            && let Some((left, right, _)) = proposal
+                .core_conflict()
+                .or_else(|| proposal.core_conflict_declaration())
+        {
+            // Exact fields and record windows must not reconstruct forgotten operands from shared sources.
+            *suppressed |= [left, right].iter().any(|revision| {
+                self.atom_revisions.get(revision).is_none_or(|(atom, _)| {
+                    self.deletions
+                        .current(ObjectDeletionTarget::Atom {
+                            atom_id: atom.atom_id,
+                        })
+                        .is_some()
+                })
+            });
+        }
         let own_support = cohort.filter(|(contract, _)| match payload {
             JournalPayload::AtomRecorded(value) => {
                 row.current_revision_id.as_ref()

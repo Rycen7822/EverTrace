@@ -332,7 +332,7 @@ impl HumanGovernanceService {
             if for_search && let JournalPayload::WorkstreamRecorded(work) = payload {
                 validate_search_workstream_links(work, index).map_err(|_| Failure::Denied)?;
             }
-            Ok(dependencies_for(row, payload))
+            review_dependencies(index, row, payload)
         };
         let mut pending = references(row, &payload)?;
         if let Some(live) = live_episode {
@@ -582,7 +582,7 @@ fn select(
         if !exportable(&payload) {
             return Err(Failure::Denied);
         }
-        pending.extend(dependencies_for(row, &payload));
+        pending.extend(review_dependencies(&index, row, &payload)?);
         rows.insert(row.row_id.clone(), row.clone());
     }
     let dependencies = collect_dependencies(
@@ -591,13 +591,38 @@ fn select(
         &mut charged,
         &mut remaining,
         deadline,
-        |row, payload| Ok(dependencies_for(row, payload)),
+        |row, payload| review_dependencies(&index, row, payload),
         |_, _| false,
     )?;
     Ok(Selection {
         rows: rows.into_values().collect(),
         dependencies,
     })
+}
+
+fn review_dependencies(
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+    row: &ObjectRow,
+    payload: &JournalPayload,
+) -> ExportResult<BTreeSet<String>> {
+    // Shared historical sources can survive Forget, but are not a substitute for either exact operand.
+    if let JournalPayload::RevisionProposalRecorded(proposal) = payload
+        && let Some((left, right, _)) = proposal
+            .core_conflict()
+            .or_else(|| proposal.core_conflict_declaration())
+    {
+        for revision in [left, right].map(|revision| revision.to_string()) {
+            if !index.get(revision.as_str()).is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.object_kind.as_deref() == Some("atom_revision")
+                        && row.current_revision_id.as_deref() == Some(revision.as_str())
+                })
+            }) {
+                return Err(Failure::Denied);
+            }
+        }
+    }
+    Ok(dependencies_for(row, payload))
 }
 
 fn collect_dependencies(
