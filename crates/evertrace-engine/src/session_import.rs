@@ -1289,6 +1289,15 @@ impl SessionCatalogService {
                         deadline,
                     )?;
                 }
+            } else {
+                // A replacement loses its previous origin and approval, not its read restrictions.
+                let location = workspace_location(&item.metadata, deadline).ok().flatten();
+                retain_read_restrictions(
+                    &mut item.metadata,
+                    Some(&old.metadata),
+                    &catalog.repositories,
+                    location.as_ref(),
+                )?;
             }
             let origin = old.metadata.prospective_origin.as_ref();
             let has_complete_append = same_revision
