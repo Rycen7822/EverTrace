@@ -2152,6 +2152,11 @@ impl HumanGovernanceService {
                 &protected.protected_facets,
             );
             let closed_sequence = exact_sequence.is_some();
+            let facets = &protected.facets;
+            let source_order = matches!(
+                requested_ordering(&facets.temporal_qualifiers),
+                Some(TemporalOrdering::EventTime | TemporalOrdering::SourceSequence)
+            );
             let exact_sources = exact_sequence.or_else(|| {
                 crate::search::exact_source_count_refs(
                     &query.text,
@@ -2164,15 +2169,11 @@ impl HumanGovernanceService {
             // can still need a third source as a canonical bridge.
             let exact_sources = exact_sources
                 .or_else(|| {
-                    let facets = &protected.facets;
-                    if facets.parse_status != FacetParseStatus::Complete
+                    if !source_order
+                        || facets.parse_status != FacetParseStatus::Complete
                         || facets.polarity != Polarity::Positive
                         || !facets.relation_requirements.is_empty()
                         || !facets.explicit_exclusions.is_empty()
-                        || !matches!(
-                            requested_ordering(&facets.temporal_qualifiers),
-                            Some(TemporalOrdering::EventTime | TemporalOrdering::SourceSequence)
-                        )
                     {
                         return None;
                     }
@@ -2208,7 +2209,6 @@ impl HumanGovernanceService {
                 Some(ScopeBoundary::Worktree { worktree_id }) => (None, None, Some(worktree_id)),
                 None => (None, None, None),
             };
-            let facets = &protected.facets;
             // The raw lexical channel has a hard scope. Exact, temporal and
             // relation queries may also need original or out-of-scope witnesses.
             let plain_lexical = facets.target_anchors.is_empty()
@@ -2431,6 +2431,14 @@ impl HumanGovernanceService {
                     Err(export::Failure::Denied) => {}
                     Err(_) => unavailable = true,
                 }
+            }
+            if source_order && closed_sources && refs.is_empty() {
+                // No authorized operand can ground an exact time view. Do not
+                // turn the request coordinates into evidence targets or gaps.
+                return Ok(cursor_unavailable(
+                    snapshot.frontier,
+                    "search_temporal_operands_unavailable",
+                ));
             }
             if work_path.is_none()
                 && let Some(proof) = &index.live_episode
