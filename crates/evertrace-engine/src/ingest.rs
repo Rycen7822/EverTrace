@@ -26,6 +26,12 @@ const MAX_SEGMENTS_PER_DRAIN: usize = 16;
 const MAX_SELECTED_OBSERVATIONS: usize = 256;
 const CONFIRMED_PREFIX_TAG: &str = "session_import_confirmed_prefix";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainCompletion {
+    Acknowledge,
+    JournalOnly,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DrainProgress {
     pub sealed_segments: usize,
@@ -233,7 +239,14 @@ impl EvidenceIngestor {
         }
         let next = segments[0].continuation().map_err(map_spool)?;
         let result = match self
-            .drain_segments(&spool, segments, None, true, Some(shutdown))
+            .drain_segments(
+                &spool,
+                segments,
+                None,
+                true,
+                Some(shutdown),
+                DrainCompletion::Acknowledge,
+            )
             .await
         {
             Err(IngestError::Recovering) => {
@@ -277,12 +290,22 @@ impl EvidenceIngestor {
     }
 
     pub async fn drain_once(&self) -> Result<DrainProgress, IngestError> {
-        self.drain_selected(None).await
+        self.drain_selected(None, DrainCompletion::Acknowledge)
+            .await
     }
 
     pub async fn drain_observations_once(
         &self,
         observation_ids: &[SourceObservationId],
+    ) -> Result<DrainProgress, IngestError> {
+        self.drain_observations(observation_ids, DrainCompletion::Acknowledge)
+            .await
+    }
+
+    async fn drain_observations(
+        &self,
+        observation_ids: &[SourceObservationId],
+        completion: DrainCompletion,
     ) -> Result<DrainProgress, IngestError> {
         if observation_ids.is_empty()
             || observation_ids.len() > MAX_SELECTED_OBSERVATIONS
@@ -299,12 +322,13 @@ impl EvidenceIngestor {
             .iter()
             .map(ToString::to_string)
             .collect::<std::collections::BTreeSet<_>>();
-        self.drain_selected(Some(&selected)).await
+        self.drain_selected(Some(&selected), completion).await
     }
 
     async fn drain_selected(
         &self,
         selected: Option<&std::collections::BTreeSet<String>>,
+        completion: DrainCompletion,
     ) -> Result<DrainProgress, IngestError> {
         let (mut spool, recovery) = DurableSpool::open(
             self.snapshot.spool_dir.clone(),
@@ -338,7 +362,7 @@ impl EvidenceIngestor {
                     .any(|frame| ids.contains(&frame.record.source_observation_id))
             });
         }
-        self.drain_segments(&spool, segments, selected, false, None)
+        self.drain_segments(&spool, segments, selected, false, None, completion)
             .await
     }
 
@@ -567,10 +591,18 @@ impl EvidenceIngestor {
                 return Ok(false);
             }
             let mut observations = BTreeSet::from([observation_id]);
+            let mut completion = DrainCompletion::Acknowledge;
             for record in records {
                 let Ok((body, id)) = decode_validated_record_body(&record) else {
                     continue;
                 };
+                if id == observation_id
+                    && body.source_revision.as_str() == process_source::SOURCE_REVISION
+                    && body.observation_role == evertrace_domain::evidence::ObservationRole::Intent
+                {
+                    // Preserve the live repository witness window; the original object and writer guards still apply.
+                    completion = DrainCompletion::JournalOnly;
+                }
                 if evertrace_capture::execution_source::is_source_revision(
                     body.source_revision.as_str(),
                 ) && evertrace_capture::execution_source::Profile::from_revision(
@@ -585,7 +617,7 @@ impl EvidenceIngestor {
                     }
                 }
             }
-            self.drain_observations_once(&observations.into_iter().collect::<Vec<_>>())
+            self.drain_observations(&observations.into_iter().collect::<Vec<_>>(), completion)
                 .await?;
         }
         let cas = CasStore::open_existing(&self.snapshot.cas_dir).map_err(|_| IngestError::Cas)?;
@@ -974,6 +1006,7 @@ impl EvidenceIngestor {
         selected: Option<&BTreeSet<String>>,
         bounded: bool,
         shutdown: Option<&watch::Receiver<bool>>,
+        completion: DrainCompletion,
     ) -> Result<DrainProgress, IngestError> {
         if segments.is_empty() {
             return Ok(DrainProgress::default());
@@ -1462,7 +1495,7 @@ impl EvidenceIngestor {
             if shutdown.is_some_and(|signal| *signal.borrow()) {
                 return Ok(progress);
             }
-            if committed != 0 {
+            if committed != 0 && completion == DrainCompletion::Acknowledge {
                 progress.synced_frontier = Some(
                     self.writer
                         .sync_frontier()
@@ -1474,6 +1507,11 @@ impl EvidenceIngestor {
                 // No record is acknowledged or rewritten. Previously committed prefix commands stay canonical.
                 spool.quarantine_segment(segment).map_err(map_spool)?;
                 return Err(IngestError::Recovering);
+            }
+            if completion == DrainCompletion::JournalOnly {
+                // Drop the claim without consuming the carrier. Its original journal command
+                // is replayed by the acknowledged drain, even after a crash.
+                continue;
             }
             let consumed = committed
                 .checked_add(terminal.len())
