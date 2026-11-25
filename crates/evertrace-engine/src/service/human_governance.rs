@@ -2431,10 +2431,12 @@ impl HumanGovernanceService {
             }
         };
         // The selected successor introduces proof endpoints not necessarily present on the predecessor.
+        let mut archive = crate::search::read_context::RelationArchiveBudget::default();
         if !self
             .competing_evidence_readable(
                 snapshot.frontier,
                 &group.resolution_evidence_refs,
+                &mut archive,
                 deadline,
             )
             .await?
@@ -2522,10 +2524,12 @@ impl HumanGovernanceService {
         else {
             return Ok(None);
         };
+        let mut archive = crate::search::read_context::RelationArchiveBudget::default();
         if !self
             .competing_evidence_readable(
                 frontier,
                 &selection.group.resolution_evidence_refs,
+                &mut archive,
                 deadline,
             )
             .await?
@@ -2535,7 +2539,12 @@ impl HumanGovernanceService {
         let mut eligible_attempt_ids = Vec::new();
         for candidate in selection.candidates {
             if self
-                .competing_evidence_readable(frontier, &candidate.evidence_refs, deadline)
+                .competing_evidence_readable(
+                    frontier,
+                    &candidate.evidence_refs,
+                    &mut archive,
+                    deadline,
+                )
                 .await?
             {
                 eligible_attempt_ids.push(candidate.attempt_id);
@@ -2558,6 +2567,7 @@ impl HumanGovernanceService {
         &self,
         frontier: u64,
         references: &[String],
+        archive: &mut crate::search::read_context::RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         for reference in references {
@@ -2568,8 +2578,9 @@ impl HumanGovernanceService {
             } else {
                 continue; // An inherited explanation is not an objective endpoint.
             };
+            let archive = (kind == "result_evidence").then_some(&mut *archive);
             if !self
-                .work_action_record_readable(frontier, kind, reference, deadline)
+                .work_action_record_gate(frontier, kind, reference, archive, deadline)
                 .await?
             {
                 return Ok(false);
@@ -2769,6 +2780,18 @@ impl HumanGovernanceService {
         reference: &str,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
+        self.work_action_record_gate(frontier, kind, reference, None, deadline)
+            .await
+    }
+
+    async fn work_action_record_gate(
+        &self,
+        frontier: u64,
+        kind: &str,
+        reference: &str,
+        result_archive: Option<&mut crate::search::read_context::RelationArchiveBudget>,
+        deadline: std::time::Instant,
+    ) -> Result<bool, HumanGovernanceError> {
         use evertrace_domain::query::{
             ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome,
         };
@@ -2812,11 +2835,34 @@ impl HumanGovernanceService {
                 return Ok(false);
             }
             let report = self.session_report.clone().unwrap_or_default();
-            match super::object_read::fields_access(&self.writer, &context, &report, deadline).await
-            {
-                Ok(()) => (),
-                Err(evertrace_domain::error::ErrorCode::Untrusted) => return Ok(false),
-                Err(_) => return Err(HumanGovernanceError::Store),
+            let authorized = || async {
+                match super::object_read::fields_access(&self.writer, &context, &report, deadline)
+                    .await
+                {
+                    Ok(()) => Ok(true),
+                    Err(evertrace_domain::error::ErrorCode::Untrusted) => Ok(false),
+                    Err(_) => Err(HumanGovernanceError::Store),
+                }
+            };
+            if !authorized().await? {
+                return Ok(false);
+            }
+            if let Some(archive) = result_archive {
+                let Some(runtime) = self.runtime_snapshot.as_ref() else {
+                    return Ok(false);
+                };
+                if !crate::search::read_context::reparse_selected_result(
+                    &self.writer,
+                    &context,
+                    &runtime.cas_dir,
+                    archive,
+                    deadline,
+                )
+                .await
+                    || !authorized().await?
+                {
+                    return Ok(false);
+                }
             }
             let state = self
                 .writer

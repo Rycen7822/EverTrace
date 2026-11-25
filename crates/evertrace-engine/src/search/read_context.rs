@@ -1100,7 +1100,47 @@ pub(crate) async fn check_research_archive(
     }
 }
 
-// All relation consumers use the exact same protected parser and reserve it from the same archive budget.
+fn selected_result_inputs<'a>(
+    row: &ObjectRow,
+    inputs: &'a [ObjectRow],
+) -> Option<(
+    Box<evertrace_domain::semantic::ResultEvidence>,
+    &'a ObjectRow,
+    Box<evertrace_domain::work::ExperimentRun>,
+)> {
+    let JournalPayload::ResultEvidenceRecorded(result) = decode_search_work(row).ok()? else {
+        return None;
+    };
+    let revision = result.experiment_run_revision_id.to_string();
+    let run_row = inputs.iter().find(|row| {
+        row.object_kind.as_deref() == Some("experiment_run")
+            && row.current_revision_id.as_deref() == Some(revision.as_str())
+    })?;
+    let JournalPayload::ExperimentRunRecorded(run) = decode_search_work(run_row).ok()? else {
+        return None;
+    };
+    Some((result, run_row, run))
+}
+
+/// Reparse an already authorized exact Result and its pinned Run under the caller's budget.
+pub(crate) async fn reparse_selected_result(
+    writer: &WriterHandle,
+    context: &StoredFieldsContext,
+    cas_dir: &std::path::Path,
+    budget: &mut RelationArchiveBudget,
+    deadline: Instant,
+) -> bool {
+    let Some((result, _, run)) = context
+        .selected
+        .as_ref()
+        .and_then(|row| selected_result_inputs(row, &context.rows))
+    else {
+        return false;
+    };
+    reparse_research_result(writer, result, run, cas_dir, budget, deadline).await
+}
+
+// Search and work-action eligibility use the original parser and the same archive limits.
 async fn reparse_research_result(
     writer: &WriterHandle,
     result: Box<evertrace_domain::semantic::ResultEvidence>,
@@ -2097,18 +2137,8 @@ impl SearchReadAccess<'_> {
             .await
             .ok()?;
         let row = context.selected.take()?;
-        let JournalPayload::ResultEvidenceRecorded(result) = decode_search_work(&row).ok()? else {
-            return None;
-        };
-        let run_revision = result.experiment_run_revision_id.to_string();
+        let (result, run_row, run) = selected_result_inputs(&row, &context.rows)?;
         let index = physical_read_index(&context.rows);
-        let run_row = index.get(run_revision.as_str())?.iter().find(|row| {
-            row.object_kind.as_deref() == Some("experiment_run")
-                && row.current_revision_id.as_deref() == Some(run_revision.as_str())
-        })?;
-        let JournalPayload::ExperimentRunRecorded(run) = decode_search_work(run_row).ok()? else {
-            return None;
-        };
         let snapshot = run.code_snapshot_id;
         if !snapshots.contains_key(&snapshot)
             || !check_research_archive(run_row, self.writer, cas_dir, &index, budget, self.deadline)
