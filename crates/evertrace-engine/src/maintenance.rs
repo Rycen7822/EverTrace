@@ -3066,8 +3066,44 @@ impl BackgroundScheduler {
         } else {
             None
         };
+        let progress = BackgroundProgress {
+            completed,
+            retryable,
+        };
+        if selected.is_empty() {
+            return Ok(RunOnceOutcome {
+                progress,
+                next_wake_at,
+            });
+        }
         drop(snapshot);
         drop(view);
+        // Keep the claimed-job futures out of the planning frame. No task outlives this round.
+        let progress = Box::pin(self.dispatch_selected(
+            &selected,
+            &mut idle,
+            optional_allowed,
+            max_synthesis_wall_time,
+            progress,
+        ))
+        .await?;
+        Ok(RunOnceOutcome {
+            progress,
+            next_wake_at,
+        })
+    }
+
+    async fn dispatch_selected(
+        &self,
+        selected: &[ScheduledJob],
+        idle: &mut SynthesisIdle,
+        optional_allowed: bool,
+        max_synthesis_wall_time: Duration,
+        BackgroundProgress {
+            mut completed,
+            mut retryable,
+        }: BackgroundProgress,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
         for selected_job in selected
             .iter()
             .filter(|selected| selected.lane == BackgroundLane::Critical)
@@ -3259,7 +3295,7 @@ impl BackgroundScheduler {
                     break;
                 };
                 let Some(claimed) = self
-                    .claim_job_with_idle(&selected_job.job, Some(&mut idle))
+                    .claim_job_with_idle(&selected_job.job, Some(idle))
                     .await?
                 else {
                     retryable = true;
@@ -3431,12 +3467,9 @@ impl BackgroundScheduler {
                 }
             }
         }
-        Ok(RunOnceOutcome {
-            progress: BackgroundProgress {
-                completed,
-                retryable,
-            },
-            next_wake_at,
+        Ok(BackgroundProgress {
+            completed,
+            retryable,
         })
     }
 
