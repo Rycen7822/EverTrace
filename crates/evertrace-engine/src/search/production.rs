@@ -1296,16 +1296,16 @@ impl ProductionSearch {
                 });
             let time = (atom_time || (source_time && sequence_qualifier.is_none()))
                 .then_some((temporal_positions, source_time));
-            if let Some(page) = self
-                .finish_mcp_view(
-                    &context,
-                    result.clone(),
-                    access.deadline,
-                    read,
-                    time,
-                    &mut sequence_nonmatches,
-                )
-                .await
+            // Source revision bridging can suspend inside another bounded archive read.
+            if let Some(page) = Box::pin(self.finish_mcp_view(
+                &context,
+                result.clone(),
+                access.deadline,
+                read,
+                time,
+                &mut sequence_nonmatches,
+            ))
+            .await
             {
                 if page.grounded_view.is_none() {
                     sequence_nonmatches.clear();
@@ -1358,7 +1358,7 @@ impl ProductionSearch {
         result.omitted_refs.clear();
         result.budget.hops_remaining = 0;
         result.budget.follow_ups_remaining = 0;
-        self.finish_mcp_view(context, result, expires, None, None, &mut BTreeSet::new())
+        Box::pin(self.finish_mcp_view(context, result, expires, None, None, &mut BTreeSet::new()))
             .await?
             .grounded_view
     }
