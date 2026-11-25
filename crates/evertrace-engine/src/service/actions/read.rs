@@ -1343,7 +1343,7 @@ impl McpActionService {
                     }
                     _ => return None,
                 };
-                let (rows, mut path) = Box::pin(access.current_operation_effects(
+                let mut proof = Box::pin(access.current_operation_effects(
                     operation,
                     revision,
                     selection,
@@ -1351,10 +1351,16 @@ impl McpActionService {
                     archive,
                 ))
                 .await?;
-                if wants_binding {
-                    path.missing.insert(crate::search::BINDING_EFFECT_RELATION);
+                if proof.archive_gap {
+                    return None;
                 }
-                Some((rows, path))
+                if wants_binding {
+                    proof
+                        .path
+                        .missing
+                        .insert(crate::search::BINDING_EFFECT_RELATION);
+                }
+                Some((proof.rows, proof.path))
             }
             WorkRelation::Transition {
                 id,

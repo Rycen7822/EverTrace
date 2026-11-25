@@ -16,10 +16,11 @@ use crate::search::read_context::{
 };
 
 use crate::search::{
-    EPISODE_ATTEMPT_RELATION, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
+    EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION, TASK_WORKSTREAM_RELATION,
+    WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 33;
+const SEARCH_HIT_ORDER_REVISION: u32 = 34;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -176,10 +177,28 @@ fn scoped_work_anchor(
         .filter(|relation| facets.relation_requirements.as_slice() == relation.kinds());
     }
     let anchor = closed_exact_anchor(text, facets)?;
+    let kinds = facets.relation_requirements.as_slice();
+    if kinds == [OPERATION_EFFECT_RELATION]
+        && facets.polarity == Polarity::Positive
+        && matches!(
+            selection,
+            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+        )
+    {
+        return match (facets.temporal_mode, parse_operation_revision(anchor)) {
+            (TemporalMode::Any | TemporalMode::Current, Some((id, version))) => {
+                Some(WorkRelation::OperationEffects(id, Some(version)))
+            }
+            (TemporalMode::Current, None) => anchor
+                .parse()
+                .ok()
+                .map(|id| WorkRelation::OperationEffects(id, None)),
+            _ => None,
+        };
+    }
     if facets.temporal_mode != TemporalMode::Current {
         return None;
     }
-    let kinds = facets.relation_requirements.as_slice();
     if kinds == [EPISODE_ATTEMPT_RELATION] {
         anchor.parse().ok().map(WorkRelation::EpisodeAttempt)
     } else if kinds == [WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION]
@@ -1509,6 +1528,16 @@ impl HumanGovernanceService {
             config_hash: self.effective_config_hash,
             deadline,
         };
+        if let WorkRelation::OperationEffects(operation, revision) = relation {
+            return Box::pin(access.current_operation_effects(
+                operation,
+                revision,
+                selection,
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await;
+        }
         if let WorkRelation::ProcedureUsage(procedure, usage, negative) = relation {
             let MemoryScopeSelection::Repository { repository_id } = selection else {
                 return None;
@@ -2474,7 +2503,11 @@ impl HumanGovernanceService {
                 proof.withhold(&mut refs);
                 relation_archive_gap = true;
             }
-            let physical = repository_operation_read(query.selection, &protected.facets, &index);
+            let physical = if work_path.is_none() {
+                repository_operation_read(query.selection, &protected.facets, &index)
+            } else {
+                None
+            };
             let mut binding_source = None;
             let mut physical_operands = Vec::new();
             if let Some(proof) = &physical {

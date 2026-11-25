@@ -1483,7 +1483,7 @@ impl SearchReadAccess<'_> {
         selection: evertrace_domain::query::MemoryScopeSelection,
         cas_dir: &std::path::Path,
         archive: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+    ) -> Option<ScopedWorkRead> {
         let key = operation.to_string();
         let revision = revision.map(|version| format!("{key}@{version}"));
         let context = self
@@ -1492,21 +1492,35 @@ impl SearchReadAccess<'_> {
             .ok()?;
         let index = physical_read_index(&context.rows);
         let proof = operation_read(operation, None, &index)?;
-        if !proof.matches_physical_scope(selection)
-            || context.selected.as_ref()? != proof.operation
-            || !check_relation_archive(
-                &proof.physical_sources,
-                self.writer,
-                cas_dir,
-                &index,
-                archive,
-                self.deadline,
-            )
-            .await
+        if !proof.matches_physical_scope(selection) || context.selected.as_ref()? != proof.operation
         {
             return None;
         }
-        proof.effect_path(proof.repository_operands()?)
+        if !check_relation_archive(
+            &proof.physical_sources,
+            self.writer,
+            cas_dir,
+            &index,
+            archive,
+            self.deadline,
+        )
+        .await
+        {
+            return Some(ScopedWorkRead {
+                path: RelationRead {
+                    missing: BTreeSet::from([super::OPERATION_EFFECT_RELATION]),
+                    ..Default::default()
+                },
+                archive_gap: true,
+                ..Default::default()
+            });
+        }
+        let (rows, path) = proof.effect_path(proof.repository_operands()?)?;
+        Some(ScopedWorkRead {
+            rows,
+            path,
+            ..Default::default()
+        })
     }
 
     pub(crate) async fn selected_lineage(
