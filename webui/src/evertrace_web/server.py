@@ -934,6 +934,9 @@ async def read_review_detail(backend, proposal_id, revision, frontier, usage_aft
     result = await backend.proposal_review(proposal_id, revision, frontier)
     if result["kind"] != "proposal_review":
         return result
+    # The exact draft can be reread at a newer frontier, but its ledger cursor cannot.
+    if usage_after is not None and result["frontier"] != frontier:
+        return {"kind": "conflict"}
     item = result.pop("item")
     result["items"] = [item] if item is not None else []
     atom_refs = core_review_atom_refs(item)
