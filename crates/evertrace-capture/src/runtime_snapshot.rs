@@ -23,6 +23,7 @@ pub struct InvocationSnapshot {
     root: crate::ConfinedRoot,
     path: PathBuf,
     identity: (u64, u64),
+    has_recall_cues: bool,
 }
 
 impl InvocationSnapshot {
@@ -63,6 +64,16 @@ impl InvocationSnapshot {
         snapshot.recovery_max_bundle_bytes = current.recovery_max_bundle_bytes;
         snapshot.recovery_max_untracked_file_bytes = current.recovery_max_untracked_file_bytes;
         snapshot.recovery_max_untracked_total_bytes = current.recovery_max_untracked_total_bytes;
+        // A session pins the wire, not the live cue offers. An old generation must not inherit new authority.
+        if snapshot.generation == current.generation {
+            snapshot.recall_cue_gate = current.recall_cue_gate;
+            snapshot.recall_cue_adapter_manifest_id = current.recall_cue_adapter_manifest_id;
+            snapshot.recall_cues = current.recall_cues;
+        } else {
+            snapshot.recall_cue_gate = RecallCueGateMode::Disabled;
+            snapshot.recall_cue_adapter_manifest_id = None;
+            snapshot.recall_cues.clear();
+        }
         snapshot.validate()?;
         let bytes = encode_snapshot(&snapshot)?;
         if bytes.len() as u64 > INVOCATION_BYTES {
@@ -91,6 +102,7 @@ impl InvocationSnapshot {
                         root: parent,
                         path,
                         identity: (metadata.dev(), metadata.ino()),
+                        has_recall_cues: !snapshot.recall_cues.is_empty(),
                     };
                     if file.write_all(&bytes).is_err() {
                         let _ = invocation.remove();
@@ -107,6 +119,10 @@ impl InvocationSnapshot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn has_recall_cues(&self) -> bool {
+        self.has_recall_cues
     }
 
     /// Only after the child has been reaped (or spawn has not happened).

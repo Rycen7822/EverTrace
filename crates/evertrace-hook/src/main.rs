@@ -710,6 +710,11 @@ fn launch(root: &Path, bytes: &[u8], started: Instant) -> Result<(), ()> {
     // The launcher has not started its stdin writer thread yet. Only this
     // spawn inherits the duplicate of the parent's shared flock description.
     let inherited = guard.inherit_shared_for_spawn().map_err(|_| ())?;
+    // Only a capture with an exact lane can emit a cue. Native weak deliveries have no lifecycle witness.
+    let may_emit = running.snapshot.has_recall_cues()
+        && capture_input.as_ref().is_some_and(|input| {
+            input.event_kind == HookEventKind::PreToolUse && input.lifecycle.is_some()
+        });
     let child = Command::new(generation.executable)
         .arg(if binding_mode {
             "--binding-runtime-snapshot"
@@ -718,7 +723,7 @@ fn launch(root: &Path, bytes: &[u8], started: Instant) -> Result<(), ()> {
         })
         .arg(running.snapshot.path())
         .stdin(Stdio::piped())
-        .stdout(if binding_mode {
+        .stdout(if binding_mode || may_emit {
             Stdio::inherit()
         } else {
             Stdio::null()
