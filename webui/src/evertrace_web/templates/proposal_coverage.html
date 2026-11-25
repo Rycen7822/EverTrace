@@ -3,7 +3,7 @@
 <h4>{{ '编辑稿的原生能力覆盖' if edited else '原生能力覆盖' }}</h4>
 {% if coverage %}
   <dl class="observation-facts">
-    <dt>资产 / 未观察来源 / 未知合同</dt>
+    <dt>已观察资产 / 未观察来源 / 未知合同</dt>
     <dd>{{ coverage.present_assets }} / {{ coverage.unobserved_sources }} / {{ coverage.unknown_contracts }}</dd>
     <dt>参与比较的库存记录</dt><dd>{{ coverage.inventory_count if edited else coverage.inventory_refs|length }}</dd>
     <dt>可能冗余</dt><dd>{{ '是' if coverage.likely_redundant else '本次未判定为可能冗余' }}</dd>
@@ -12,8 +12,19 @@
       {% else %}未确定{% endif %}</dd>
   </dl>
   {{ text_list('未覆盖的证据', coverage.omissions) }}
-  {{ text_list('等价资产的证据等级', coverage.equivalent_levels if edited else coverage.equivalent_assets|map(attribute='level')|list) }}
-  <p>覆盖缺口不代表未使用；人工接受不授予自动发布资格。</p>
+  {% set levels = coverage.equivalent_levels if edited else coverage.equivalent_assets|map(attribute='level')|list %}
+  <h5>本次返回的等价资产：按记录的证据等级计数</h5>
+  {% if levels %}
+    <dl class="observation-facts">
+      {% for level, label in [('present', '已观察到资产'), ('routed', '有路由证据'),
+        ('action_aligned', '有动作对齐证据'), ('outcome_supported', '有结果支持证据')] %}
+        <dt>{{ label }}（{{ level }}）</dt><dd>{{ levels|select('equalto', level)|list|length }}</dd>
+      {% endfor %}
+    </dl>
+  {% else %}
+    <p>本次没有返回等价资产的证据等级。</p>
+  {% endif %}
+  <p>这不是目标 Procedure 的使用台账。覆盖缺口不代表未使用；人工接受不授予自动发布资格。</p>
 {% else %}
   <p>没有可核对的能力覆盖结果。</p>
 {% endif %}
