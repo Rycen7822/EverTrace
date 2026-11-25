@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use evertrace_domain::{
     evidence::{SourceObservation, SourceReceipt, hex, payload_fingerprint},
     ids::{CommandId, RevisionProposalId},
@@ -642,18 +644,13 @@ impl RevisionProposalService {
         }
         waiting_on.sort();
         waiting_on.dedup();
-        let mut next = current.clone();
-        next.proposal_revision_id = RevisionId::new_v7();
-        next.parent_proposal_revision_id = Some(current.proposal_revision_id);
-        next.status = next_status;
-        next.waiting_on = waiting_on;
-        next.review_reason = review_reason;
-        next.acceptance = None;
-        next.created_at_us = context.occurred_at_us;
-        next.reviewed_at_us = next_status.is_terminal().then_some(context.occurred_at_us);
-        current
-            .validate_successor(&next)
-            .map_err(|_| SemanticServiceError::ImmutableConflict)?;
+        let next = status_successor(
+            current,
+            next_status,
+            waiting_on,
+            review_reason,
+            context.occurred_at_us,
+        )?;
         let command = payload_command(
             context,
             vec![JournalPayload::RevisionProposalRecorded(Box::new(
@@ -1265,6 +1262,100 @@ fn acceptance_basis(
             Ok(AtomAuthorityBasis::ObjectiveEvidence)
         }
     }
+}
+
+fn status_successor(
+    current: &RevisionProposal,
+    status: ProposalStatus,
+    waiting_on: Vec<ProposalWaitingOn>,
+    reason: Option<String>,
+    at: i64,
+) -> Result<RevisionProposal, SemanticServiceError> {
+    let mut next = current.clone();
+    next.proposal_revision_id = RevisionId::new_v7();
+    next.parent_proposal_revision_id = Some(current.proposal_revision_id);
+    next.status = status;
+    next.waiting_on = waiting_on;
+    next.review_reason = reason;
+    next.acceptance = None;
+    next.created_at_us = at;
+    next.reviewed_at_us = status.is_terminal().then_some(at);
+    current
+        .validate_successor(&next)
+        .map_err(|_| SemanticServiceError::ImmutableConflict)?;
+    Ok(next)
+}
+
+/// Close the open reviews of exactly the bases changed by this acceptance, in the same journal command.
+pub(super) fn acceptance_command(
+    view: &SemanticCurrentView,
+    command_id: CommandId,
+    mut events: Vec<JournalEventDraft>,
+) -> Result<JournalCommand, SemanticServiceError> {
+    let mut changed = BTreeMap::<RevisionId, Vec<(ProposalTargetId, usize)>>::new();
+    let mut handled = BTreeSet::new();
+    for (index, event) in events.iter().enumerate() {
+        let (target, base) = match &event.payload {
+            JournalPayload::AtomRecorded(value) => (
+                ProposalTargetId::Atom(value.atom_id),
+                value.parent_revision_id,
+            ),
+            JournalPayload::ProcedureRevisionRecorded(value) => (
+                ProposalTargetId::Procedure(value.procedure_id),
+                value.parent_revision_id,
+            ),
+            JournalPayload::CoreMembershipRecorded(value) => (
+                ProposalTargetId::CoreMembership(value.core_membership_id),
+                value.supersedes_membership_revision_id,
+            ),
+            JournalPayload::RevisionProposalRecorded(value) => {
+                handled.insert(value.proposal_id);
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(base) = base {
+            changed.entry(base).or_default().push((target, index));
+        }
+    }
+    if !changed.is_empty() {
+        for proposal in view
+            .proposals
+            .values()
+            .filter(|value| value.status.is_open())
+        {
+            let Some(index) = proposal
+                .base_revision_id
+                .and_then(|base| changed.get(&base))
+                .and_then(|targets| {
+                    targets.iter().find_map(|(target, index)| {
+                        (Some(*target) == proposal.target_id).then_some(*index)
+                    })
+                })
+            else {
+                continue;
+            };
+            if handled.contains(&proposal.proposal_id) {
+                continue;
+            }
+            let cause = &events[index];
+            let at = cause.occurred_at_us.max(proposal.created_at_us);
+            let next = status_successor(
+                proposal,
+                ProposalStatus::Superseded,
+                Vec::new(),
+                Some("base_revision_changed".into()),
+                at,
+            )?;
+            events.push(JournalEventDraft::runtime(
+                at,
+                cause.effective_config_hash,
+                cause.algorithm_revision.clone(),
+                JournalPayload::RevisionProposalRecorded(Box::new(next)),
+            ));
+        }
+    }
+    JournalCommand::new(command_id, events).map_err(SemanticServiceError::Store)
 }
 
 pub(crate) fn payload_command(

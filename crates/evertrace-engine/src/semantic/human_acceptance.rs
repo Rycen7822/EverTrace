@@ -35,6 +35,7 @@ use evertrace_store::{
 };
 use thiserror::Error;
 
+use super::proposal::acceptance_command;
 use crate::{
     WriterHandle,
     capture::verify_capture_frame,
@@ -634,7 +635,7 @@ impl HumanAcceptanceService {
         )
         .map_err(|_| HumanGovernanceError::Store)?;
         events.extend(accepted_events);
-        JournalCommand::new(verified.body.command_id, events)
+        acceptance_command(view, verified.body.command_id, events)
             .map_err(|_| HumanGovernanceError::Store)
     }
 
@@ -1536,7 +1537,7 @@ impl HumanAcceptanceService {
                 )
             })
             .ok_or(HumanGovernanceError::Store)?;
-        let command = JournalCommand::new(verified.body.command_id, events)
+        let command = acceptance_command(view, verified.body.command_id, events)
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let outcome = match self
             .writer
@@ -1755,7 +1756,7 @@ impl HumanAcceptanceService {
                 )
             })
             .ok_or(HumanGovernanceError::Store)?;
-        let command = JournalCommand::new(verified.body.command_id, events)
+        let command = acceptance_command(view, verified.body.command_id, events)
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let outcome = match self
             .writer
@@ -2079,7 +2080,7 @@ impl HumanAcceptanceService {
                 )
             })
             .ok_or(HumanGovernanceError::Store)?;
-        let command = JournalCommand::new(verified.body.command_id, events)
+        let command = acceptance_command(view, verified.body.command_id, events)
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let outcome = match self
             .writer
