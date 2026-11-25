@@ -20,7 +20,7 @@ use crate::search::{
     WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 34;
+const SEARCH_HIT_ORDER_REVISION: u32 = 35;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -1586,7 +1586,7 @@ impl HumanGovernanceService {
             ))
             .await;
         }
-        if let WorkRelation::ProcedureUsage(procedure, usage, negative) = relation {
+        if let WorkRelation::ProcedureUsage(procedure, usage, evidence) = relation {
             let MemoryScopeSelection::Repository { repository_id } = selection else {
                 return None;
             };
@@ -1594,7 +1594,8 @@ impl HumanGovernanceService {
                 repository_id,
                 procedure,
                 usage,
-                negative,
+                evidence,
+                (&runtime.cas_dir, archive),
             ))
             .await?;
             return Some(ScopedWorkRead {

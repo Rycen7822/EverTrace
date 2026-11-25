@@ -705,6 +705,7 @@ pub const TRANSITION_TO_SNAPSHOT: &str = "worktree_transition_to_snapshot";
 pub const SNAPSHOT_VERIFICATION_RESULT: &str = "snapshot_to_verification_result";
 pub const PROCEDURE_USAGE_RELATION: &str = "procedure_to_usage";
 pub const USAGE_NEGATIVE_EVIDENCE_RELATION: &str = "usage_to_negative_evidence";
+pub const USAGE_OUTCOME_RELATION: &str = "usage_to_verified_result";
 pub const SUCCESSOR_SUPPORT_CONTRACT: &str = "successor_to_support_contract";
 pub const SUPPORT_CONTRACT_EVIDENCE: &str = "support_contract_supports_revision";
 
@@ -735,6 +736,7 @@ impl EvidenceRole {
             | SNAPSHOT_VERIFICATION_RESULT
             | PROCEDURE_USAGE_RELATION
             | USAGE_NEGATIVE_EVIDENCE_RELATION
+            | USAGE_OUTCOME_RELATION
             | SUCCESSOR_SUPPORT_CONTRACT
             | SUPPORT_CONTRACT_EVIDENCE
             | "binding_to_scope_effect"

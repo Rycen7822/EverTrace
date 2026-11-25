@@ -299,7 +299,7 @@ pub(crate) enum WorkRelation {
     ProcedureUsage(
         evertrace_domain::revision::RevisionId,
         ProcedureUsageRef,
-        Option<evertrace_domain::ids::ProcedureNegativeEvidenceId>,
+        Option<ProcedureUsageEvidence>,
     ),
     AttemptResult(
         evertrace_domain::ids::AttemptId,
@@ -313,20 +313,39 @@ pub(crate) enum ProcedureUsageRef {
     Exact(evertrace_domain::revision::RevisionId),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ProcedureUsageEvidence {
+    Negative(evertrace_domain::ids::ProcedureNegativeEvidenceId),
+    Outcome(evertrace_domain::ids::ResultEvidenceId),
+}
+
+impl ProcedureUsageEvidence {
+    pub(super) fn relation(self) -> &'static str {
+        match self {
+            Self::Negative(_) => evertrace_domain::query::USAGE_NEGATIVE_EVIDENCE_RELATION,
+            Self::Outcome(_) => evertrace_domain::query::USAGE_OUTCOME_RELATION,
+        }
+    }
+}
+
 impl WorkRelation {
     pub(crate) fn procedure_usage(targets: &[String]) -> Result<Self, ()> {
-        let (procedure, usage, negative) = match targets {
+        let (procedure, usage, evidence) = match targets {
             [procedure, usage] => (procedure, usage, None),
-            [procedure, usage, negative] => {
-                (procedure, usage, Some(negative.parse().map_err(|_| ())?))
+            [procedure, usage, evidence] => {
+                let evidence = evidence
+                    .parse()
+                    .map(ProcedureUsageEvidence::Negative)
+                    .or_else(|_| evidence.parse().map(ProcedureUsageEvidence::Outcome))
+                    .map_err(|_| ())?;
+                (procedure, usage, Some(evidence))
             }
             _ => return Err(()),
         };
         let usage = if let Ok(id) = usage.parse() {
             ProcedureUsageRef::Current(id)
-        } else if negative.is_none() {
-            // Negative evidence points to a logical usage and has its own current review;
-            // it must not be grafted onto an arbitrary older stage.
+        } else if evidence.is_none() {
+            // A current review or outcome must not be grafted onto an arbitrary older stage.
             ProcedureUsageRef::Exact(usage.parse().map_err(|_| ())?)
         } else {
             return Err(());
@@ -334,7 +353,7 @@ impl WorkRelation {
         Ok(Self::ProcedureUsage(
             procedure.parse().map_err(|_| ())?,
             usage,
-            negative,
+            evidence,
         ))
     }
 
@@ -414,9 +433,13 @@ impl WorkRelation {
             Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
             Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
-            Self::ProcedureUsage(_, _, Some(_)) => &[
+            Self::ProcedureUsage(_, _, Some(ProcedureUsageEvidence::Negative(_))) => &[
                 evertrace_domain::query::PROCEDURE_USAGE_RELATION,
                 evertrace_domain::query::USAGE_NEGATIVE_EVIDENCE_RELATION,
+            ],
+            Self::ProcedureUsage(_, _, Some(ProcedureUsageEvidence::Outcome(_))) => &[
+                evertrace_domain::query::PROCEDURE_USAGE_RELATION,
+                evertrace_domain::query::USAGE_OUTCOME_RELATION,
             ],
             Self::ProcedureUsage(..) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
             Self::AttemptResult(..) => &[

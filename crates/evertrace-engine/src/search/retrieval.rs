@@ -849,6 +849,7 @@ impl<'a> NativeRetrieval<'a> {
                             | super::TASK_WORKSTREAM_RELATION
                             | PROCEDURE_USAGE_RELATION
                             | USAGE_NEGATIVE_EVIDENCE_RELATION
+                            | USAGE_OUTCOME_RELATION
                             | evertrace_domain::query::SUCCESSOR_SUPPORT_CONTRACT
                             | evertrace_domain::query::SUPPORT_CONTRACT_EVIDENCE
                     )
