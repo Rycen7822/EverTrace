@@ -545,53 +545,49 @@ impl EvidenceIngestor {
             }
             Err(error) => return Err(map_spool(error)),
         };
-        let mut observations = BTreeSet::from([observation_id]);
-        let mut live_terminal = false;
-        for record in records {
-            let Ok((body, id)) = decode_validated_record_body(&record) else {
-                continue;
-            };
+        // This chooses a drain scope, not admission. The selected frame still goes through the original verifier.
+        let requested = observation_id.to_string();
+        let measurement = records
+            .iter()
+            .filter(|record| record.source_observation_id == requested)
+            .filter_map(|record| decode_validated_record_body(record).ok())
+            .any(|(body, id)| {
+                id == observation_id
+                    && (live_process_terminal(&body)
+                        || authority.is_some()
+                            && body.source_revision.as_str()
+                                == process_source::IMAGE_SOURCE_REVISION)
+            });
+        if measurement {
+            // A held child may be reaped once its publisher times out. Neither
+            // its exit nor its runtime image needs earlier Native launch frames.
+            self.drain_observations_once(&[observation_id]).await?;
+        } else {
             if authority.is_none() {
-                if id == observation_id
-                    && body.source_revision.as_str() == process_source::SOURCE_REVISION
-                    && (body.adapter_revision, body.parser_revision)
-                        == (
-                            process_source::ADAPTER_REVISION,
-                            process_source::PARSER_REVISION,
-                        )
-                    && body.observation_role == evertrace_domain::evidence::ObservationRole::Result
-                    && body.correlation.native_request_id.is_some()
-                    && body.correlation.physical_execution_ordinal.is_some()
+                return Ok(false);
+            }
+            let mut observations = BTreeSet::from([observation_id]);
+            for record in records {
+                let Ok((body, id)) = decode_validated_record_body(&record) else {
+                    continue;
+                };
+                if evertrace_capture::execution_source::is_source_revision(
+                    body.source_revision.as_str(),
+                ) && evertrace_capture::execution_source::Profile::from_revision(
+                    body.parser_revision,
+                ) == Some(evertrace_capture::execution_source::Profile::Context)
+                    && body.observation_role == evertrace_domain::evidence::ObservationRole::Intent
                 {
-                    live_terminal = true;
-                    break;
-                }
-                continue;
-            }
-            if evertrace_capture::execution_source::is_source_revision(
-                body.source_revision.as_str(),
-            ) && evertrace_capture::execution_source::Profile::from_revision(
-                body.parser_revision,
-            ) == Some(evertrace_capture::execution_source::Profile::Context)
-                && body.observation_role == evertrace_domain::evidence::ObservationRole::Intent
-            {
-                observations.insert(id);
-                if observations.len() > MAX_SELECTED_OBSERVATIONS {
-                    break;
+                    observations.insert(id);
+                    if observations.len() > MAX_SELECTED_OBSERVATIONS {
+                        self.drain_once().await?;
+                        return Ok(false);
+                    }
                 }
             }
+            self.drain_observations_once(&observations.into_iter().collect::<Vec<_>>())
+                .await?;
         }
-        // Capture the live child exit before the publisher reaps it. Repository and
-        // correlation qualification remain independent; the actual L0 verifier still runs.
-        if authority.is_none() && !live_terminal {
-            return Ok(false);
-        }
-        if observations.len() > MAX_SELECTED_OBSERVATIONS {
-            self.drain_once().await?;
-            return Ok(false);
-        }
-        self.drain_observations_once(&observations.into_iter().collect::<Vec<_>>())
-            .await?;
         let cas = CasStore::open_existing(&self.snapshot.cas_dir).map_err(|_| IngestError::Cas)?;
         let snapshot_path = RuntimeSnapshot::snapshot_path(
             self.snapshot
@@ -843,20 +839,10 @@ impl EvidenceIngestor {
         verified: &mut crate::capture::VerifiedCapture,
     ) -> Result<bool, IngestError> {
         use evertrace_capture::process_source;
-        use evertrace_domain::evidence::{CaptureCompleteness, ContentTrust, ObservationRole};
+        use evertrace_domain::evidence::{CaptureCompleteness, ContentTrust};
         let body = &verified.body;
         let image = body.source_revision.as_str() == process_source::IMAGE_SOURCE_REVISION;
-        if !image
-            && (body.source_revision.as_str() != process_source::SOURCE_REVISION
-                || (body.adapter_revision, body.parser_revision)
-                    != (
-                        process_source::ADAPTER_REVISION,
-                        process_source::PARSER_REVISION,
-                    )
-                || body.observation_role != ObservationRole::Result
-                || body.correlation.native_request_id.is_none()
-                || body.correlation.physical_execution_ordinal.is_none())
-        {
+        if !image && !live_process_terminal(body) {
             return Ok(false);
         }
         let Some(surface) = verified.surface.as_ref() else {
@@ -1605,6 +1591,19 @@ fn canonical_body(record: &SpoolRecord) -> Result<CaptureRecordBody, IngestError
             evertrace_capture::SpoolFrameError::Corrupt => IngestError::IdentityMismatch,
             _ => IngestError::InvalidRecord,
         })
+}
+
+fn live_process_terminal(body: &CaptureRecordBody) -> bool {
+    use evertrace_capture::process_source;
+    body.source_revision.as_str() == process_source::SOURCE_REVISION
+        && (body.adapter_revision, body.parser_revision)
+            == (
+                process_source::ADAPTER_REVISION,
+                process_source::PARSER_REVISION,
+            )
+        && body.observation_role == evertrace_domain::evidence::ObservationRole::Result
+        && body.correlation.native_request_id.is_some()
+        && body.correlation.physical_execution_ordinal.is_some()
 }
 
 fn trial_controller(body: &CaptureRecordBody) -> Option<&str> {
