@@ -129,6 +129,36 @@ async def read_usage_detail(backend, reference, frontier, revision, object_kind)
         raise BackendError("resource_exhausted") from error
 
 
+async def _previous_usage(backend, value, frontier, identity, seals):
+    revision = value["predecessor_revision_id"]
+    if revision is None:
+        return {"state": "first"}
+    reference = value["procedure_usage_id"]
+    reply = await backend.read_record_window(reference, revision, data_identity=identity)
+    if reply["kind"] == "conflict":
+        return None
+    prior = reply["page"]
+    if prior["content_state"] != "ready":
+        return {"state": prior["content_state"]}
+    detail = await read_record_detail(backend, reference, frontier, revision, "procedure_usage_revision", data_identity=identity)
+    if detail["kind"] == "conflict":
+        return None
+    if not detail["items"]:
+        return {"state": "missing"}
+    item, = detail["items"]
+    selected = item["semantic_detail"]
+    if selected["state"] != "ready" or selected["content"] is None:
+        return {"state": selected["state"]}
+    old = selected["content"]["value"]
+    if (old["procedure_usage_id"] != reference or old["usage_revision_id"] != revision
+        or old["revision_generation"] + 1 != value["revision_generation"]
+        or prior["selection"]["revision_ref"] != revision or prior["selection"]["object_ref"] != reference):
+        raise BackendError("invalid_read_response")
+    seals.append((reference, revision, prior))
+    return {"state": "ready", "revision": revision, "stage": old["stage"], "generation": old["revision_generation"],
+        "time": old["created_at_us"]}
+
+
 async def _read_usage(backend, reference, frontier, revision, object_kind):
     # A review is one immutable event ID, not a logical object with a current revision.
     if object_kind == "procedure_negative_review" and revision is None:
@@ -150,6 +180,11 @@ async def _read_usage(backend, reference, frontier, revision, object_kind):
     procedure_revision = value.get("procedure_revision_id")
     context = {"state":"missing", "recorded_revision":procedure_revision}
     seals = [(reference, revision, origin)]
+    if object_kind == "procedure_usage_revision":
+        previous = await _previous_usage(backend, value, frontier, identity, seals)
+        if previous is None:
+            return {"kind":"conflict"}
+        content["previous_usage"] = previous
     if object_kind == "procedure_negative_review":
         key = value["negative_evidence_id"]
         reply = await backend.read_record_window(key, key, data_identity=identity)

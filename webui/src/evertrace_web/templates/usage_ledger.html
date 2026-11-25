@@ -4,7 +4,7 @@
 <h2>ProcedureUsage · 所选修订</h2>
 <dl>
   <dt>Usage / 修订</dt><dd>{{ value.procedure_usage_id }} / {{ value.usage_revision_id }}</dd>
-  <dt>前驱</dt><dd>{{ value.predecessor_revision_id or '无' }} · generation {{ value.revision_generation }}</dd>
+  <dt>修订代数</dt><dd>{{ value.revision_generation }}</dd>
   <dt>原记录阶段</dt><dd data-usage-stage>{{ value.stage }}</dd>
   <dt>原 route decision</dt><dd>{{ value.route_decision }}</dd>
   <dt>原 eligible</dt><dd>{{ value.eligible }} · correlation {{ value.correlation_state }}</dd>
@@ -17,12 +17,24 @@
   <dt>原 exposure Episode</dt><dd>{{ value.exposure_episode_revision_id }}</dd>
   <dt>原来源水位 / 时间</dt><dd>{{ value.source_watermark }} / {{ value.created_at_us }}</dd>
 </dl>
+{% set previous = content.previous_usage %}
+<section class="semantic-section" data-usage-history>
+  <h3>已记录的使用阶段</h3>
+  {% if previous.state == 'ready' %}
+  <p>上一修订：{{ previous.stage }} · 第 {{ previous.generation }} 代 · 原时间 {{ previous.time }} µs。</p>
+  <button class="text-button" type="button" data-link-key="{{ value.procedure_usage_id }}"
+    data-object="{{ value.procedure_usage_id }}" data-revision="{{ previous.revision }}"
+    data-kind="procedure_usage_revision">读取精确前驱</button>
+  {% elif previous.state == 'first' %}<p>这是此 Usage 保留的首份修订。</p>
+  {% else %}<p>前驱暂不可读；未以当前修订替代。</p>{% endif %}
+  <p>阶段来自已存记录；Returned 不表示模型或用户已经看到内容。</p>
+</section>
 {{ text_list('Attempt', value.attempt_ids) }}
-{{ text_list('动作 Episode', value.action_episode_revision_ids) }}
-{{ text_list('验证 Episode', value.verification_episode_revision_ids) }}
+{{ text_list('动作 Episode（原修订）', value.action_episode_revision_ids, record_kind='work_episode', exact_revision=true) }}
+{{ text_list('验证 Episode（原修订）', value.verification_episode_revision_ids, record_kind='work_episode', exact_revision=true) }}
 {{ text_list('动作 Operation', value.action_operation_refs) }}
 {{ text_list('验证 Operation', value.verification_operation_refs) }}
-{{ text_list('WorkBinding', value.work_binding_revision_refs) }}
+{{ text_list('WorkBinding（原修订）', value.work_binding_revision_refs, record_kind='work_binding', exact_revision=true) }}
 {{ text_list('ScopeEffect', value.scope_effect_refs) }}
 {% elif content.kind == 'procedure_negative' %}
 <h2>负面证据 · 原事实</h2>
