@@ -1216,7 +1216,7 @@ impl GroundedEvidenceView {
         }
         let qualifiers = &self.evidence_need.temporal_scope.qualifiers;
         if self.evidence_need.answer_shape == Some(AnswerShape::Timeline) {
-            match timeline_order(candidates, qualifiers) {
+            match timeline_order(candidates, qualifiers, &self.relation_clauses()) {
                 Some((OrderingBasis::SourceSequence | OrderingBasis::Supersession, ordered)) => {
                     return ordered
                         .into_iter()
@@ -2671,22 +2671,7 @@ fn latest_order<'a>(
     // or incomparable roots cannot become a winner through a tie-breaker.
     let mut roots = BTreeSet::new();
     for root in candidates {
-        let mut reached = BTreeSet::from([root.candidate_id.as_str()]);
-        include_prior_revisions(boundary, &mut reached);
-        let mut frontier = reached.clone();
-        for _ in 0..2 {
-            frontier = relations
-                .iter()
-                .filter(|relation| {
-                    relation.relation_kind == "atom_supersedes"
-                        && frontier.contains(relation.source_ref.as_str())
-                })
-                .map(|relation| relation.target_ref.as_str())
-                .collect();
-            reached.extend(&frontier);
-            include_prior_revisions(boundary, &mut reached);
-            frontier = reached.clone();
-        }
+        let reached = supersession_predecessors(root, boundary, relations);
         if candidates.len() > 1
             && candidates
                 .iter()
@@ -2702,6 +2687,32 @@ fn latest_order<'a>(
         return None;
     }
     latest_clock_order(candidates)
+}
+
+fn supersession_predecessors<'a>(
+    root: &'a SearchCandidate,
+    boundary: &'a [SearchCandidate],
+    relations: &'a [GroundedRelationStatement],
+) -> BTreeSet<&'a str> {
+    let mut reached = BTreeSet::from([root.candidate_id.as_str()]);
+    include_prior_revisions(boundary, &mut reached);
+    for _ in 0..2 {
+        let previous = reached.len();
+        let targets = relations
+            .iter()
+            .filter(|relation| {
+                relation.relation_kind == "atom_supersedes"
+                    && reached.contains(relation.source_ref.as_str())
+            })
+            .map(|relation| relation.target_ref.as_str())
+            .collect::<Vec<_>>();
+        reached.extend(targets);
+        include_prior_revisions(boundary, &mut reached);
+        if reached.len() == previous {
+            break;
+        }
+    }
+    reached
 }
 
 fn revision_order_key(candidate: &SearchCandidate) -> Option<(u64, u64)> {
@@ -2778,6 +2789,7 @@ fn latest_clock_order<'a>(
 pub fn timeline_order<'a>(
     candidates: &'a [SearchCandidate],
     qualifiers: &[TemporalQualifier],
+    relations: &[GroundedRelationStatement],
 ) -> Option<(OrderingBasis, Vec<&'a SearchCandidate>)> {
     let requested = requested_ordering(qualifiers);
     let allows = |basis| requested.is_none_or(|domain| domain.basis() == basis);
@@ -2813,7 +2825,10 @@ pub fn timeline_order<'a>(
         });
         return Some((OrderingBasis::SourceSequence, ordered));
     }
-    if scoped_source.is_some() {
+    if scoped_source.is_some()
+        || (requested == Some(TemporalOrdering::Supersession)
+            && ordered.iter().any(|candidate| candidate.conflicted))
+    {
         return None;
     }
     if allows(OrderingBasis::Supersession)
@@ -2828,6 +2843,45 @@ pub fn timeline_order<'a>(
     {
         ordered.sort_by_key(|candidate| (revision_order_key(candidate), &candidate.candidate_id));
         return Some((OrderingBasis::Supersession, ordered));
+    }
+    if requested == Some(TemporalOrdering::Supersession)
+        && !relations.is_empty()
+        && ordered.iter().all(|candidate| {
+            candidate.object_kind.as_deref() == Some("atom_revision")
+                && candidate.revision_order.is_some()
+        })
+    {
+        // Rank only a proven total order. A disconnected pair or a cycle is
+        // not resolved by journal time across identities or by an ID tie-breaker.
+        let prior = ordered
+            .iter()
+            .map(|candidate| supersession_predecessors(candidate, candidates, relations))
+            .collect::<Vec<_>>();
+        let mut ranks = vec![0; ordered.len()];
+        for (i, left) in ordered.iter().enumerate() {
+            for (j, right) in ordered.iter().enumerate().skip(i + 1) {
+                match (
+                    prior[j].contains(left.candidate_id.as_str()),
+                    prior[i].contains(right.candidate_id.as_str()),
+                ) {
+                    (true, false) => ranks[j] += 1,
+                    (false, true) => ranks[i] += 1,
+                    _ => return None,
+                }
+            }
+        }
+        let mut ranked = ranks.into_iter().zip(ordered).collect::<Vec<_>>();
+        ranked.sort_unstable_by_key(|(rank, _)| *rank);
+        return ranked
+            .iter()
+            .enumerate()
+            .all(|(index, (rank, _))| index == *rank)
+            .then(|| {
+                (
+                    OrderingBasis::Supersession,
+                    ranked.into_iter().map(|(_, candidate)| candidate).collect(),
+                )
+            });
     }
     if allows(OrderingBasis::Validity)
         && candidates.iter().all(|candidate| {
@@ -4508,6 +4562,7 @@ impl HumanSearchPage {
         let Some((basis, ordered)) = timeline_order(
             &self.result.candidates,
             &view.evidence_need.temporal_scope.qualifiers,
+            &view.relation_clauses(),
         ) else {
             return view.completeness != RetrievalCompleteness::Complete
                 && view.active_evidence.iter().all(|statement| {
@@ -4808,7 +4863,8 @@ impl HumanSearchPage {
             && matches!(
                 timeline_order(
                     &self.result.candidates,
-                    &view.evidence_need.temporal_scope.qualifiers
+                    &view.evidence_need.temporal_scope.qualifiers,
+                    &[],
                 ),
                 Some((OrderingBasis::SourceSequence, _))
             );

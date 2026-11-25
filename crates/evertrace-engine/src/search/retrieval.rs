@@ -775,14 +775,15 @@ impl<'a> NativeRetrieval<'a> {
         if ordinary_dispute {
             kinds.push("atom_contradicts".into());
         }
-        if matches!(
-            self.context.query_facets.answer_shape,
+        if (matches!(
+            facets.answer_shape,
             Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
-        ) && self
-            .result
-            .candidates
-            .iter()
-            .any(|candidate| candidate.object_kind.as_deref() == Some("atom_revision"))
+        ) || (facets.answer_shape == Some(AnswerShape::Timeline) && fixed_revision_operands))
+            && self
+                .result
+                .candidates
+                .iter()
+                .any(|candidate| candidate.object_kind.as_deref() == Some("atom_revision"))
         {
             // Latest must not ignore an explicit contradiction while choosing an update.
             for (kind, needed) in [
@@ -1056,6 +1057,7 @@ impl<'a> NativeRetrieval<'a> {
         // A slot is supported only if every admitted edge of that kind fits in the reply.
         let mut witnessed = BTreeSet::new();
         let mut projected = Vec::new();
+        let mut temporal_relations = Vec::new();
         let candidate_bytes: usize = self
             .result
             .candidates
@@ -1083,19 +1085,25 @@ impl<'a> NativeRetrieval<'a> {
             };
             let endpoints = (resolve(&source), resolve(&target));
             if let (Some(source_ref), Some(target_ref)) = endpoints {
-                let statement = serde_json::to_string(&GroundedRelationStatement {
+                let relation = GroundedRelationStatement {
                     relation_kind: kind.clone(),
                     source_ref: source_ref.clone(),
                     target_ref: target_ref.clone(),
                     frontier: self.result.projection_frontier,
-                })
-                .map_err(|_| SearchError::Corrupt)?;
+                };
+                let statement =
+                    serde_json::to_string(&relation).map_err(|_| SearchError::Corrupt)?;
                 if candidate_bytes + relation_bytes + statement.len() > answer_limit {
                     incomplete.insert(kind);
                     self.degraded("relation_trace_pack_budget_exhausted");
                     continue;
                 }
                 relation_bytes += statement.len();
+                if kind == super::ATOM_SUPERSEDES
+                    && facets.answer_shape == Some(AnswerShape::Timeline)
+                {
+                    temporal_relations.push(relation);
+                }
                 let role = EvidenceRole::for_relation(&kind).ok_or(SearchError::Corrupt)?;
                 let ordering_basis = role.ordering_basis();
                 witnessed.insert(kind.clone());
@@ -1378,7 +1386,10 @@ impl<'a> NativeRetrieval<'a> {
                 &self.deadline,
             )?;
         }
-        self.check_temporal_completeness();
+        let qualifiers = &self.context.query_facets.temporal_qualifiers;
+        let timeline = self.context.query_facets.answer_shape == Some(AnswerShape::Timeline);
+        let ordering = || timeline_order(&self.result.candidates, qualifiers, &temporal_relations);
+        self.check_temporal_completeness(timeline.then(ordering).flatten().map(|(basis, _)| basis));
         let gaps = self.gaps(&witnessed, &clipped_exact);
         let conflicts: BTreeSet<_> = self
             .result
@@ -1413,10 +1424,8 @@ impl<'a> NativeRetrieval<'a> {
         let mut active_evidence = Vec::new();
         let mut trace = Vec::new();
         let mut matching_constraints = BTreeSet::new();
-        let qualifiers = &self.context.query_facets.temporal_qualifiers;
-        let timeline = self.context.query_facets.answer_shape == Some(AnswerShape::Timeline);
         let time_order = timeline
-            .then(|| timeline_order(&self.result.candidates, qualifiers))
+            .then(|| timeline_order(&self.result.candidates, qualifiers, &temporal_relations))
             .flatten();
         let ordering_basis = time_order.as_ref().map(|(basis, _)| *basis);
         let mut quoted_candidates = self.result.candidates.iter().collect::<Vec<_>>();
@@ -1744,15 +1753,8 @@ impl<'a> NativeRetrieval<'a> {
         Ok(())
     }
 
-    fn check_temporal_completeness(&mut self) {
-        let sequence_order = self.context.query_facets.answer_shape == Some(AnswerShape::Timeline)
-            && matches!(
-                timeline_order(
-                    &self.result.candidates,
-                    &self.context.query_facets.temporal_qualifiers
-                ),
-                Some((OrderingBasis::SourceSequence, _))
-            );
+    fn check_temporal_completeness(&mut self, timeline_basis: Option<OrderingBasis>) {
+        let sequence_order = timeline_basis == Some(OrderingBasis::SourceSequence);
         let coverage_complete = self.sequence_scope.map_or_else(
             || {
                 self.result.candidates.iter().all(|candidate| {
@@ -1794,14 +1796,9 @@ impl<'a> NativeRetrieval<'a> {
             Some(AnswerShape::Count) if self.context.query_facets.count_unit().is_none() => {
                 self.degraded("count_unit_unspecified")
             }
-            Some(AnswerShape::Timeline) => match timeline_order(
-                &self.result.candidates,
-                &self.context.query_facets.temporal_qualifiers,
-            ) {
-                Some((OrderingBasis::RecordedAtFallback, _)) => {
-                    self.degraded("recorded_at_fallback")
-                }
-                Some((OrderingBasis::Supersession, _))
+            Some(AnswerShape::Timeline) => match timeline_basis {
+                Some(OrderingBasis::RecordedAtFallback) => self.degraded("recorded_at_fallback"),
+                Some(OrderingBasis::Supersession)
                     if self.result.candidates.iter().any(|candidate| {
                         candidate.row_variant == SearchCandidateVariant::EvidenceSurface
                             && candidate
