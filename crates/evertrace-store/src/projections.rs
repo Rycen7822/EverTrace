@@ -3950,6 +3950,7 @@ fn read_dependencies_with_support(
                     .draft
                     .support_revision_refs
                     .iter()
+                    .filter(|id| keep_support(id))
                     .map(ToString::to_string),
             );
         }
@@ -3979,6 +3980,7 @@ fn read_dependencies_with_support(
                         .draft()
                         .support_revision_refs
                         .iter()
+                        .filter(|id| keep_support(id))
                         .map(ToString::to_string),
                 );
             } else if let Some(draft) = value
@@ -7448,6 +7450,11 @@ impl JournalAdmissionState {
                     == Some(&contract.successor_revision_or_membership_ref)
                     && value.scope == evertrace_domain::semantic::AtomScope::Global
             }
+            JournalPayload::ProcedureRevisionRecorded(value) => {
+                row.current_revision_id.as_ref()
+                    == Some(&contract.successor_revision_or_membership_ref)
+                    && value.draft.scope == evertrace_domain::procedure::ProcedureScope::Global
+            }
             JournalPayload::GlobalSupportContractRecorded(value) => {
                 value.support_contract_revision_id == contract.support_contract_revision_id
             }
@@ -7642,14 +7649,28 @@ impl JournalAdmissionState {
                     .or(context.support_contract_ref)
                     .and_then(|id| self.scenario_core.degraded_support(id))
                     .filter(|(contract, validation)| {
-                        let Ok(revision) = contract.successor_revision_or_membership_ref.parse() else {
+                        let Ok(revision) = contract.successor_revision_or_membership_ref.parse()
+                        else {
                             return false;
                         };
+                        if matches!(&payload, JournalPayload::GlobalSupportValidationRecorded(value)
+                            if value.validation_revision_id != validation.validation_revision_id)
+                        {
+                            return false;
+                        }
                         self.atom_revisions.get(&revision).is_some_and(|(atom, _)| {
                             atom.scope == AtomScope::Global
-                                && self.atoms.get(&atom.atom_id).is_some_and(|(current, _)| current.revision_id == revision)
-                        }) && !matches!(&payload, JournalPayload::GlobalSupportValidationRecorded(value)
-                            if value.validation_revision_id != validation.validation_revision_id)
+                                && self
+                                    .atoms
+                                    .get(&atom.atom_id)
+                                    .is_some_and(|(current, _)| current.revision_id == revision)
+                        }) || self.procedure.revision(revision).is_some_and(|procedure| {
+                            procedure.draft.scope == ProcedureScope::Global
+                                && self
+                                    .procedure
+                                    .current_revision(procedure.procedure_id)
+                                    .is_some_and(|current| current.revision_id == revision)
+                        })
                     });
             }
             let Some(mut refs) = self.stored_read_dependencies(
