@@ -2067,7 +2067,7 @@ fn collect_capture_dependencies(
     let mut import_watermark = 0;
     let mut receipt_event_seq = 0;
     let mut has_current_lane_receipt = false;
-    let mut current_lane = None;
+    let mut lane_head: Option<NamedCurrentDependency> = None;
     let lane_needles = [
         json_field_fragment("host_session_id", &lifecycle.host_session_id)?,
         json_field_fragment("agent_id", &lifecycle.agent_id)?,
@@ -2092,17 +2092,21 @@ fn collect_capture_dependencies(
         {
             continue;
         }
-        if current_lane
+        if lane_head
             .as_ref()
-            .is_none_or(|(_, revision, _)| *revision < lane.lane_revision)
+            .is_none_or(|current| current.source_event_seq < lane_dependency.source_event_seq)
         {
-            current_lane = Some((
-                lane.execution_lane_id,
-                lane.lane_revision,
-                lane.operation_ids.iter().copied().collect::<BTreeSet<_>>(),
-            ));
+            lane_head = Some(lane_dependency);
         }
-        let receipt_row_id = format!("object:evidence:capture_receipt:{}", lane.execution_lane_id);
+    }
+    // Row IDs are ordered lexically (@10 precedes @9). Only pass the current lane into reconciliation.
+    let current_lane = if let Some(head) = lane_head {
+        let JournalPayload::ExecutionLaneRecorded(lane) = &head.payload else {
+            unreachable!()
+        };
+        let lane_id = lane.execution_lane_id;
+        let operations = lane.operation_ids.iter().copied().collect::<BTreeSet<_>>();
+        let receipt_row_id = format!("object:evidence:capture_receipt:{lane_id}");
         if let Some(row) = snapshot.other_row(&receipt_row_id) {
             let receipt_dependency = current_payload(row)?;
             let JournalPayload::CaptureReceiptRecorded(receipt) = &receipt_dependency.payload
@@ -2115,14 +2119,15 @@ fn collect_capture_dependencies(
             collect_receipt_references(snapshot, receipt, dependencies)?;
             dependencies.insert(receipt_dependency)?;
         }
-        dependencies.insert(lane_dependency)?;
-    }
-    if let Some((lane, _, _)) = &current_lane {
+        dependencies.insert(head)?;
         if terminal_observed {
-            collect_lane_attempt_dependencies(snapshot, *lane, dependencies)?;
+            collect_lane_attempt_dependencies(snapshot, lane_id, dependencies)?;
         }
-        collect_lane_episode_dependencies(snapshot, *lane, dependencies)?;
-    }
+        collect_lane_episode_dependencies(snapshot, lane_id, dependencies)?;
+        Some((lane_id, operations))
+    } else {
+        None
+    };
     // Source import can precede physical normalization. Materialized or unlinked
     // operations must wake this target without another source event.
     let mut operations = BTreeMap::new();
@@ -2166,9 +2171,9 @@ fn collect_capture_dependencies(
         .iter()
         .filter(|(id, (_, sequence, lane))| {
             *sequence > receipt_event_seq
-                || current_lane.as_ref().is_none_or(|(current_id, _, ids)| {
-                    *lane != Some(*current_id) || !ids.contains(id)
-                })
+                || current_lane
+                    .as_ref()
+                    .is_none_or(|(current_id, ids)| *lane != Some(*current_id) || !ids.contains(id))
         })
         .map(|(_, (_, sequence, _))| *sequence)
         .max();
@@ -2267,6 +2272,7 @@ fn collect_lane_attempt_dependencies(
         related.extend(value.execution_lane_ids.iter().copied());
         dependencies.insert(dependency)?;
     }
+    let mut lane_heads = BTreeMap::new();
     for row in snapshot
         .other_data_rows()
         .filter(|row| row.object_kind.as_deref() == Some("execution_lane"))
@@ -2277,9 +2283,16 @@ fn collect_lane_attempt_dependencies(
             .ok_or(StoreError::StoreCorrupt)?
             .parse::<ExecutionLaneId>()
             .map_err(|_| StoreError::StoreCorrupt)?;
-        if related.contains(&id) {
-            dependencies.insert(current_payload(row)?)?;
+        if related.contains(&id)
+            && lane_heads
+                .get(&id)
+                .is_none_or(|head: &&ObjectRow| head.source_event_seq < row.source_event_seq)
+        {
+            lane_heads.insert(id, row);
         }
+    }
+    for row in lane_heads.into_values() {
+        dependencies.insert(current_payload(row)?)?;
     }
     Ok(())
 }
