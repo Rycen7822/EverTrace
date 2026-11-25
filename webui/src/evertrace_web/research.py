@@ -13,6 +13,7 @@ _REASON_LABELS = {
     "execution_scope_mismatch": "执行状态不支持该结果范围", "run_mismatch": "结果指向其他 Run",
     "run_revision_mismatch": "结果与 Run 修订不一致", "extractor_mismatch": "解析器与 Run 合同不一致",
     "comparison_contract_mismatch": "比较合同不同", "evidence_incomplete": "结果证据不完整",
+    "uncontrolled_config_drift": "运行间未控制的配置值不同，无法归结为声明的变量变化",
     "verifier_not_passed": "缺少通过的重解析验证", "metric_missing": "未记录可解析指标",
     "unit_mismatch": "指标单位不同", "duplicate_result": "重复选择了同一结果",
     "duplicate_run": "两份结果来自同一次运行，不能作为两次执行比较",

@@ -5612,6 +5612,14 @@ fn cohort_member_issues(
     expected: (&ResultEvidence, &ExperimentRun),
 ) -> impl Iterator<Item = ResultComparisonReason> {
     use ResultComparisonReason as R;
+    fn uncontrolled_config(run: &ExperimentRun) -> impl Iterator<Item = &ContractField> {
+        run.normalized_config.iter().filter(|field| {
+            run.variable_declaration
+                .uncontrolled
+                .binary_search(&field.name)
+                .is_ok()
+        })
+    }
     let terminal = match result.result_scope {
         ResultScope::Complete => run.execution_status == RunExecutionStatus::Completed,
         ResultScope::Partial => matches!(
@@ -5659,6 +5667,12 @@ fn cohort_member_issues(
         (
             run.comparison_key != expected.1.comparison_key,
             R::ComparisonContractMismatch,
+        ),
+        (
+            // The persisted comparison key covers declarations, not actual uncontrolled values.
+            run.comparison_key == expected.1.comparison_key
+                && !uncontrolled_config(run).eq(uncontrolled_config(expected.1)),
+            R::UncontrolledConfigDrift,
         ),
         (
             result.completeness != EvidenceCompleteness::Complete,

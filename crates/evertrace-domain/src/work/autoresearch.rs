@@ -123,6 +123,7 @@ pub enum ResultComparisonReason {
     RunRevisionMismatch,
     ExtractorMismatch,
     ComparisonContractMismatch,
+    UncontrolledConfigDrift,
     EvidenceIncomplete,
     VerifierNotPassed,
     MetricMissing,
