@@ -1585,7 +1585,10 @@ impl<'a> NativeRetrieval<'a> {
                 self.degraded("latest_ordering_unavailable");
             } else if latest.ordering_basis == OrderingBasis::RecordedAtFallback {
                 self.degraded("recorded_at_fallback");
-            } else if !view.latest_source_coverage_complete(&self.result.candidates) {
+            } else if !view
+                .latest_source_coverage_gaps(&self.result.candidates)
+                .is_empty()
+            {
                 self.degraded("source_sequence_coverage_unverified");
             }
             if self.result.completeness == RetrievalCompleteness::Complete

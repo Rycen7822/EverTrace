@@ -1215,18 +1215,27 @@ impl GroundedEvidenceView {
             }
         }
         let qualifiers = &self.evidence_need.temporal_scope.qualifiers;
-        if self.evidence_need.answer_shape == Some(AnswerShape::Timeline)
-            && (requested_ordering(qualifiers).is_some()
-                || matches!(qualifiers.as_slice(), [qualifier] if qualifier.is_event_time()))
-            && timeline_order(candidates, qualifiers)
-                .is_none_or(|(basis, _)| basis == OrderingBasis::RecordedAtFallback)
-        {
-            return candidates
-                .iter()
-                .map(|candidate| candidate.source_ref.clone())
-                .collect();
+        if self.evidence_need.answer_shape == Some(AnswerShape::Timeline) {
+            match timeline_order(candidates, qualifiers) {
+                Some((OrderingBasis::SourceSequence | OrderingBasis::Supersession, ordered)) => {
+                    return ordered
+                        .into_iter()
+                        .filter_map(SearchCandidate::source_coverage_gap)
+                        .collect();
+                }
+                None | Some((OrderingBasis::RecordedAtFallback, _))
+                    if requested_ordering(qualifiers).is_some()
+                        || matches!(qualifiers.as_slice(), [qualifier] if qualifier.is_event_time()) =>
+                {
+                    return candidates
+                        .iter()
+                        .map(|candidate| candidate.source_ref.clone())
+                        .collect();
+                }
+                _ => {}
+            }
         }
-        let mut gaps = BTreeSet::new();
+        let mut gaps = self.latest_source_coverage_gaps(candidates);
         if let Some(latest) = &self.candidate_latest
             && (latest.statement_indices.is_none()
                 || (latest.ordering_basis == OrderingBasis::RecordedAtFallback
@@ -1249,34 +1258,26 @@ impl GroundedEvidenceView {
         gaps
     }
 
-    pub fn latest_source_coverage_complete(&self, candidates: &[SearchCandidate]) -> bool {
+    pub fn latest_source_coverage_gaps(&self, candidates: &[SearchCandidate]) -> BTreeSet<String> {
         let Some(latest) = &self.candidate_latest else {
-            return true;
+            return BTreeSet::new();
         };
         let indices = match latest.ordering_basis {
-            OrderingBasis::SourceSequence => &latest.operand_indices,
-            OrderingBasis::Supersession => match &latest.statement_indices {
-                Some(indices) => indices,
-                None => return false,
-            },
-            _ => return true,
+            OrderingBasis::SourceSequence => Some(&latest.operand_indices),
+            OrderingBasis::Supersession => latest.statement_indices.as_ref(),
+            _ => None,
         };
-        indices.iter().all(|index| {
-            self.active_evidence
-                .get(*index as usize)
-                .is_some_and(|statement| {
-                    candidates
-                        .iter()
-                        .find(|candidate| statement.support_refs.contains(&candidate.candidate_id))
-                        .is_some_and(|candidate| {
-                            candidate.row_variant != SearchCandidateVariant::EvidenceSurface
-                                || candidate
-                                    .source_sequence
-                                    .as_ref()
-                                    .is_some_and(|position| position.coverage_complete)
-                        })
-                })
-        })
+        indices
+            .into_iter()
+            .flatten()
+            .filter_map(|index| {
+                let statement = self.active_evidence.get(*index as usize)?;
+                candidates
+                    .iter()
+                    .find(|candidate| statement.support_refs.contains(&candidate.candidate_id))?
+                    .source_coverage_gap()
+            })
+            .collect()
     }
 
     pub fn validate(&self) -> Result<(), QueryError> {
@@ -2525,6 +2526,18 @@ impl SearchCandidate {
                 == Some(SemanticResolution::Normative(
                     crate::semantic::NormativeResolutionState::Active,
                 ))
+    }
+
+    /// Multiple quotes in one source revision share one coverage gap.
+    fn source_coverage_gap(&self) -> Option<String> {
+        if self.row_variant != SearchCandidateVariant::EvidenceSurface {
+            return None;
+        }
+        match self.source_sequence.as_ref() {
+            Some(position) if position.coverage_complete => None,
+            Some(position) => Some(position.source_anchor.to_string()),
+            None => Some(self.source_ref.clone()),
+        }
     }
 
     pub fn temporal_match(&self, qualifiers: &[TemporalQualifier]) -> Option<bool> {
@@ -4441,7 +4454,10 @@ impl HumanSearchPage {
             {
                 return false;
             }
-            if !view.latest_source_coverage_complete(&self.result.candidates) {
+            if !view
+                .latest_source_coverage_gaps(&self.result.candidates)
+                .is_empty()
+            {
                 return false;
             }
         }
