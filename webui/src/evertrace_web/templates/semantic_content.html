@@ -153,7 +153,8 @@
   <details><summary>范围、谱系与已记录的执行引用</summary>
     <p>仓库：{{ value.repository_instance_id or '无仓库归属' }} · 活跃工作树：{{ value.active_worktree_instance_id or '未记录' }}</p>
     <p>父工作线：{{ value.parent_workstream_id or '无' }} · 前序修订：{{ value.predecessor_revision_id or '无' }}</p>
-    <p>活跃工作片段：{{ value.active_episode_id or '未记录' }}</p>
+    {{ text_list('此修订记录的活跃片段（读取当前修订）', [value.active_episode_id] if value.active_episode_id else [],
+      record_kind='work_episode') }}
     {{ text_list('关联工作树（读取当前记录）', value.worktree_instance_ids, record_kind='worktree') }}
     {{ text_list('工作树谱系', value.worktree_lineage_refs) }}
     {{ text_list('依赖工作线', value.dependency_workstream_ids) }}
@@ -365,10 +366,16 @@
     {% if value.supersedes_membership_revision_id %}<p>替代的 membership：{{ value.supersedes_membership_revision_id }}</p>{% endif %}
   </details>
 {% endif %}
-{% if content.kind in ('task', 'workstream') and value.predecessor_revision_id %}
+{% if content.kind in ('task', 'workstream', 'work_episode', 'attempt', 'operation_burst', 'operation') %}
+{% set previous = value.predecessor_revision_id|default(none) %}
+{% if content.kind == 'operation' and value.previous_operation_revision is not none %}
+  {% set previous = value.operation_id ~ '@' ~ value.previous_operation_revision %}
+{% endif %}
+{% if previous %}
 <button class="button" type="button" data-work-previous data-link-key="{{ item.object_ref }}"
-  data-object="{{ item.object_ref }}" data-revision="{{ value.predecessor_revision_id }}"
+  data-object="{{ item.object_ref }}" data-revision="{{ previous }}"
   data-kind="{{ item.object_kind }}">读取前一修订</button>
+{% endif %}
 {% endif %}
 </div>
 {% endif %}
