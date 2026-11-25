@@ -614,6 +614,23 @@ fn source_predecessor(
         .flatten()
 }
 
+fn source_revision_middle(
+    index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
+    endpoints: [&evertrace_domain::evidence::SourceReceipt; 2],
+) -> Option<(usize, evertrace_domain::evidence::SourceRevision)> {
+    use crate::search::read_context::{SourceBridgeOperands, source_replacement};
+
+    let parents = endpoints.map(|receipt| source_predecessor(index, receipt));
+    let operands = SourceBridgeOperands::new(endpoints, parents.each_ref().map(Option::as_ref))?;
+    let (endpoint, middle, _, _) = operands.find(|revision| {
+        let rows = index.get(revision.as_str())?;
+        (rows.len() <= 64)
+            .then(|| source_replacement(operands.source, revision, rows.iter().copied()))
+            .flatten()
+    })?;
+    Some((endpoint, middle.clone()))
+}
+
 /// Find one revision's canonical witnesses; Native selects only after every request hard gate.
 fn source_revision_bridge(
     index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
@@ -621,11 +638,7 @@ fn source_revision_bridge(
     facets: &QueryFacetSet,
     deadline: std::time::Instant,
 ) -> Option<(String, BTreeSet<String>)> {
-    use crate::search::read_context::{
-        SourceBridgeOperands, source_bridge_targets, source_replacement,
-    };
-
-    let targets = source_bridge_targets(facets)?;
+    let targets = crate::search::read_context::source_bridge_targets(facets)?;
     let receipt = |id: evertrace_domain::ids::SourceObservationId| {
         let reference = id.to_string();
         readable
@@ -634,26 +647,15 @@ fn source_revision_bridge(
             .flatten()
     };
     let [left, right] = [receipt(targets[0].1)?, receipt(targets[1].1)?];
-    let parents = [
-        source_predecessor(index, &left),
-        source_predecessor(index, &right),
-    ];
-    let operands =
-        SourceBridgeOperands::new([&left, &right], parents.each_ref().map(Option::as_ref))?;
-    let (endpoint, middle, _, _) = operands.find(|revision| {
-        let rows = index.get(revision.as_str())?;
-        (rows.len() <= 64)
-            .then(|| source_replacement(operands.source, revision, rows.iter().copied()))
-            .flatten()
-    })?;
+    let (endpoint, middle) = source_revision_middle(index, [&left, &right])?;
     let mut witnesses = BTreeSet::new();
     for reference in readable {
         if std::time::Instant::now() >= deadline {
             return None;
         }
         if let Some(receipt) = source_receipt(index, reference)
-            && &receipt.source_instance_id == operands.source
-            && &receipt.source_revision == middle
+            && receipt.source_instance_id == left.source_instance_id
+            && receipt.source_revision == middle
         {
             witnesses.insert(reference.clone());
         }
@@ -2165,24 +2167,34 @@ impl HumanGovernanceService {
                     &protected.protected_facets,
                 )
             });
-            // Event time and sequence use only the named operands. Supersession
-            // can still need a third source as a canonical bridge.
-            let exact_sources = exact_sources
-                .or_else(|| {
-                    if !source_order
-                        || facets.parse_status != FacetParseStatus::Complete
-                        || facets.polarity != Polarity::Positive
-                        || !facets.relation_requirements.is_empty()
-                        || !facets.explicit_exclusions.is_empty()
-                    {
-                        return None;
+            let time_targets = (facets.parse_status == FacetParseStatus::Complete
+                && facets.polarity == Polarity::Positive
+                && facets.relation_requirements.is_empty()
+                && facets.explicit_exclusions.is_empty())
+            .then(|| {
+                crate::search::nominated_time_refs(
+                    &protected.text,
+                    facets,
+                    &protected.protected_facets,
+                )
+            })
+            .flatten();
+            let source_comparison = time_targets
+                .and_then(|_| crate::search::read_context::source_bridge_targets(facets));
+            // Descriptors only decide which reads to offer. They grant no access.
+            // If a middle revision exists, keep the full witness choice and its hard gates.
+            let no_middle = source_comparison.is_some_and(|[(_, left), (_, right)]| {
+                let left = source_receipt(&index, &left.to_string());
+                let right = source_receipt(&index, &right.to_string());
+                match (&left, &right) {
+                    (Some(left), Some(right)) => {
+                        source_revision_middle(&index, [left, right]).is_none()
                     }
-                    crate::search::nominated_time_refs(
-                        &protected.text,
-                        facets,
-                        &protected.protected_facets,
-                    )
-                })
+                    _ => true,
+                }
+            });
+            let exact_sources = exact_sources
+                .or_else(|| time_targets.filter(|_| source_order || no_middle))
                 .and_then(|references| {
                     // Resolve the root for access only. Retrieval must match the original exact span.
                     let mut roots = references
@@ -2432,7 +2444,13 @@ impl HumanGovernanceService {
                     Err(_) => unavailable = true,
                 }
             }
-            if source_order && closed_sources && refs.is_empty() {
+            if (source_order && closed_sources && refs.is_empty())
+                || source_comparison.is_some_and(|targets| {
+                    targets
+                        .iter()
+                        .all(|(_, id)| !refs.contains(&id.to_string()))
+                })
+            {
                 // No authorized operand can ground an exact time view. Do not
                 // turn the request coordinates into evidence targets or gaps.
                 return Ok(cursor_unavailable(
