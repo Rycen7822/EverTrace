@@ -111,6 +111,16 @@ impl RecallCueService {
             if !latest_valid(context, need, &index, now, &claim.adapter_manifest_id) {
                 return Err(RecallCueError::Store);
             }
+            let access = super::recall_read_access(
+                &self.writer,
+                report.as_ref(),
+                context.task.task_id,
+                context.frontier,
+                self.effective_config_hash,
+            );
+            if !index.sources_currently_readable(need, &access, now).await {
+                return Err(RecallCueError::InvalidInput);
+            }
             let event = presentation_event(
                 need,
                 claim,

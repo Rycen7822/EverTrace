@@ -497,7 +497,7 @@ impl FutureCueContract {
             || self.field_registry_version != FUTURE_CUE_FIELD_REGISTRY_VERSION
             || self.compiler_version != FUTURE_CUE_COMPILER_VERSION
             || self.source_watermark == 0
-            || self.global_support_dependency_generation.is_some()
+            || self.global_support_dependency_generation == Some(0)
             || self.match_expr.validate().is_err()
             || self.suppress_expr.validate().is_err()
             || self.resolve_expr.validate().is_err()
@@ -540,7 +540,7 @@ impl FutureCueContract {
 pub fn compile_atom_future_cue(
     atom: &Atom,
     is_current: bool,
-    global_support_valid: bool,
+    global_support_dependency_generation: Option<u64>,
     source_watermark: u64,
 ) -> Result<FutureCueContract, FutureCueDiagnostic> {
     atom.validate()
@@ -554,26 +554,28 @@ pub fn compile_atom_future_cue(
     if !atom.kind.is_normative() {
         return Err(FutureCueDiagnostic::SourceNotNormative);
     }
-    // Both human acceptance modes have protected proof. Keep the existing
-    // Global Web successor restriction in addition to the support check below.
     match atom.authority {
         AtomAuthority::UserExplicit
             if atom
                 .user_authorization_provenance
                 .as_ref()
                 .is_some_and(|proof| {
-                    proof.mode == UserAuthorizationMode::TuiAcceptance
-                        || (proof.mode == UserAuthorizationMode::WebAcceptance
-                            && (atom.scope != AtomScope::Global
-                                || atom.parent_revision_id.is_some()))
+                    matches!(
+                        proof.mode,
+                        UserAuthorizationMode::TuiAcceptance | UserAuthorizationMode::WebAcceptance
+                    )
                 }) => {}
         AtomAuthority::ProjectPolicy => {
             return Err(FutureCueDiagnostic::ProjectPolicyProofUnavailable);
         }
         _ => return Err(FutureCueDiagnostic::AuthorityUnverified),
     }
-    if atom.scope == AtomScope::Global && !global_support_valid {
-        return Err(FutureCueDiagnostic::GlobalSupportUnavailable);
+    if atom.scope == AtomScope::Global {
+        if global_support_dependency_generation.is_none_or(|generation| generation == 0) {
+            return Err(FutureCueDiagnostic::GlobalSupportUnavailable);
+        }
+    } else if global_support_dependency_generation.is_some() {
+        return Err(FutureCueDiagnostic::InvalidSource);
     }
     if atom.validity_interval.valid_until_us.is_some() {
         return Err(FutureCueDiagnostic::FiniteValidityUnsupported);
@@ -605,7 +607,7 @@ pub fn compile_atom_future_cue(
         suppress_expr: lifecycle.suppress_expr.clone(),
         resolve_expr: lifecycle.resolve_expr.clone(),
         field_registry_version: FUTURE_CUE_FIELD_REGISTRY_VERSION,
-        global_support_dependency_generation: None,
+        global_support_dependency_generation,
         compiler_version: FUTURE_CUE_COMPILER_VERSION,
         source_watermark,
     };
@@ -829,7 +831,7 @@ mod tests {
             value: ConstraintValue::Text("deliver".into()),
         });
         source.validate().unwrap();
-        let contract = compile_atom_future_cue(&source, true, false, 7).unwrap();
+        let contract = compile_atom_future_cue(&source, true, None, 7).unwrap();
         assert_eq!(
             contract.match_expr,
             match &source.applicability_expr {
@@ -870,33 +872,33 @@ mod tests {
         let mut missing_lifecycle = source.clone();
         missing_lifecycle.future_cue_lifecycle_exprs = None;
         assert_eq!(
-            compile_atom_future_cue(&missing_lifecycle, true, false, 7),
+            compile_atom_future_cue(&missing_lifecycle, true, None, 7),
             Err(FutureCueDiagnostic::SuppressResolveSourceUnavailable)
         );
         assert_eq!(
-            compile_atom_future_cue(&source, true, false, 0),
+            compile_atom_future_cue(&source, true, None, 0),
             Err(FutureCueDiagnostic::InvalidSource)
         );
         assert_eq!(
-            compile_atom_future_cue(&source, false, false, 7),
+            compile_atom_future_cue(&source, false, None, 7),
             Err(FutureCueDiagnostic::SourceNotCurrent)
         );
         let mut inactive = source.clone();
         inactive.lifecycle_status = AtomLifecycleStatus::Deprecated;
         assert_eq!(
-            compile_atom_future_cue(&inactive, true, false, 7),
+            compile_atom_future_cue(&inactive, true, None, 7),
             Err(FutureCueDiagnostic::SourceInactive)
         );
         let mut finite = source.clone();
         finite.validity_interval.valid_until_us = Some(9);
         assert_eq!(
-            compile_atom_future_cue(&finite, true, false, 7),
+            compile_atom_future_cue(&finite, true, None, 7),
             Err(FutureCueDiagnostic::FiniteValidityUnsupported)
         );
         let mut unstructured = source.clone();
         unstructured.applicability_expr = ApplicabilityExpr::Always;
         assert_eq!(
-            compile_atom_future_cue(&unstructured, true, false, 7),
+            compile_atom_future_cue(&unstructured, true, None, 7),
             Err(FutureCueDiagnostic::UnstructuredCondition)
         );
         let mut global = source.clone();
@@ -907,7 +909,7 @@ mod tests {
             .unwrap()
             .authorized_scope_ceiling = AtomScope::Global;
         assert_eq!(
-            compile_atom_future_cue(&global, true, false, 7),
+            compile_atom_future_cue(&global, true, None, 7),
             Err(FutureCueDiagnostic::GlobalSupportUnavailable)
         );
         let mut policy = source.clone();
@@ -927,7 +929,7 @@ mod tests {
             adapter_manifest_id: "adapter_manifest_1".into(),
         });
         assert_eq!(
-            compile_atom_future_cue(&policy, true, false, 7),
+            compile_atom_future_cue(&policy, true, None, 7),
             Err(FutureCueDiagnostic::ProjectPolicyProofUnavailable)
         );
     }
@@ -939,7 +941,7 @@ mod tests {
             value: ConstraintValue::Text("assistant".into()),
         });
         assert_eq!(
-            compile_atom_future_cue(&overloaded, true, false, 1),
+            compile_atom_future_cue(&overloaded, true, None, 1),
             Err(FutureCueDiagnostic::FieldNotAllowed)
         );
         let expr = ConstraintExpr::Eq {

@@ -45,7 +45,7 @@ pub use projections::{
     MemoriesCurrentContext, MemoryBrowseContext, NamedCurrentDependency,
     ObjectDeletionCandidateAdmissionView, OperationBurstCurrentView, PassiveSourceCurrentContext,
     PassiveSourceCurrentItem, PassiveSourceSelection, ProjectionSnapshot, ProjectionWorker,
-    RecallCurrentAtom, RecallCurrentContext, ReconciliationArtifactContext,
+    RecallCurrentContext, RecallCurrentCue, ReconciliationArtifactContext,
     ReconciliationArtifactDescriptor, ReconciliationArtifactFrontier, ReconciliationArtifactKind,
     ReconciliationArtifactOwnership, ReconciliationFrontier, ReconciliationWorkItem,
     RecoveryEvidenceCurrentView, RepositoryReadContext, RuntimeSchedulerView, ScopeCurrentContext,

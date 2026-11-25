@@ -28,8 +28,26 @@ mod validation;
 pub use cue::{RecallCueError, RecallCueOutcome, RecallCueService};
 pub use detector::{RecallDetectionAnchor, spawn_recall_worker, spawn_recall_worker_with_config};
 pub(crate) use validation::{
-    RecallNeedValidity, revalidate_need, terminal_need_event, validate_need_against_current,
+    RecallNeedValidity, revalidate_need, revalidate_need_for_delivery, terminal_need_event,
+    validate_need_against_current,
 };
+
+pub(crate) fn recall_read_access<'a>(
+    writer: &'a crate::WriterHandle,
+    report: Option<&'a evertrace_codex::HostProbeReport>,
+    task: TaskId,
+    frontier: u64,
+    config_hash: [u8; 32],
+) -> crate::search::read_context::SearchReadAccess<'a> {
+    crate::search::read_context::SearchReadAccess {
+        writer,
+        authority: crate::repository::RepositoryReadAuthority::observed(report),
+        selected_task: Some(task),
+        frontier,
+        config_hash,
+        deadline: std::time::Instant::now() + std::time::Duration::from_millis(250),
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FutureCueCompilationDiagnostic {
@@ -51,6 +69,12 @@ impl FutureCueCompiler {
         snapshot: &ProjectionSnapshot,
     ) -> Result<FutureCueCompilationReport, StoreError> {
         let current = SemanticCurrentView::from_snapshot(snapshot)?;
+        let indexed = RecallTriggerIndex::from_snapshot(snapshot)?;
+        let by_revision = indexed
+            .entries
+            .into_iter()
+            .map(|entry| (entry.contract.source_revision_id, entry.contract))
+            .collect::<BTreeMap<_, _>>();
         let source_rows = snapshot
             .data_rows()
             .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))
@@ -59,13 +83,7 @@ impl FutureCueCompiler {
                     .current_revision_id
                     .clone()
                     .ok_or(StoreError::StoreCorrupt)?;
-                Ok((
-                    revision,
-                    (
-                        row.source_event_seq,
-                        row.support_state.as_deref() == Some("valid"),
-                    ),
-                ))
+                Ok((revision, row.source_event_seq))
             })
             .collect::<Result<BTreeMap<_, _>, StoreError>>()?;
         let mut contracts = Vec::new();
@@ -76,16 +94,18 @@ impl FutureCueCompiler {
             .filter(|atom| atom.kind.is_normative())
         {
             let source_revision_id = atom.revision_id.to_string();
-            let (watermark, global_support_valid) = source_rows
+            if let Some(contract) = by_revision.get(&atom.revision_id) {
+                contracts.push(contract.clone());
+                continue;
+            }
+            let watermark = *source_rows
                 .get(&source_revision_id)
-                .copied()
                 .ok_or(StoreError::StoreCorrupt)?;
-            match compile_atom_future_cue(atom, true, global_support_valid, watermark) {
-                Ok(contract) => contracts.push(contract),
-                Err(diagnostic) => diagnostics.push(FutureCueCompilationDiagnostic {
+            if let Err(diagnostic) = compile_atom_future_cue(atom, true, None, watermark) {
+                diagnostics.push(FutureCueCompilationDiagnostic {
                     source_revision_id,
                     diagnostic,
-                }),
+                });
             }
         }
         contracts.sort_by_key(|contract| contract.future_cue_contract_id);
@@ -112,21 +132,59 @@ pub struct RecallTriggerIndex {
     contract_entries: BTreeMap<[u8; 32], usize>,
 }
 
+impl RecallTriggerEntry {
+    async fn source_currently_readable(
+        &self,
+        access: &crate::search::read_context::SearchReadAccess<'_>,
+        now: i64,
+    ) -> bool {
+        if self.scope != AtomScope::Global {
+            return true;
+        }
+        let revision = self.contract.source_revision_id.to_string();
+        let Ok(context) = access.checked_atom_revision(&revision).await else {
+            return false;
+        };
+        context
+            .selected
+            .as_ref()
+            .filter(|row| {
+                row.lifecycle.as_deref() == Some("active")
+                    && row.support_state.as_deref() == Some("valid")
+            })
+            .and_then(|row| crate::search::read_context::atom_validity(row, &revision))
+            .is_some_and(|validity| validity.contains(now))
+    }
+}
+
 impl RecallTriggerIndex {
+    pub(super) async fn sources_currently_readable(
+        &self,
+        need: &RecallNeed,
+        access: &crate::search::read_context::SearchReadAccess<'_>,
+        now: i64,
+    ) -> bool {
+        for id in &need.matched_contract_ids {
+            let Some(entry) = self.entry(id) else {
+                return false;
+            };
+            if !entry.source_currently_readable(access, now).await {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn from_current_contexts(
         frontier: u64,
         contexts: &[evertrace_store::RecallCurrentContext],
     ) -> Result<Self, StoreError> {
         let mut by_id = BTreeMap::<[u8; 32], RecallTriggerEntry>::new();
         let mut sources = BTreeSet::new();
-        for source in contexts.iter().flat_map(|context| context.atoms.iter()) {
-            let Ok(contract) =
-                compile_atom_future_cue(&source.atom, true, true, source.source_event_seq)
-            else {
-                continue;
-            };
+        for source in contexts.iter().flat_map(|context| &context.cues) {
+            let contract = &source.contract;
             if let Some(existing) = by_id.get(&contract.future_cue_contract_id) {
-                if existing.contract != contract || existing.scope != source.atom.scope {
+                if &existing.contract != contract || existing.scope != source.scope {
                     return Err(StoreError::StoreCorrupt);
                 }
                 continue;
@@ -137,8 +195,8 @@ impl RecallTriggerIndex {
             by_id.insert(
                 contract.future_cue_contract_id,
                 RecallTriggerEntry {
-                    contract,
-                    scope: source.atom.scope.clone(),
+                    contract: contract.clone(),
+                    scope: source.scope.clone(),
                 },
             );
         }
@@ -176,10 +234,13 @@ impl RecallTriggerIndex {
             {
                 return Err(StoreError::StoreCorrupt);
             }
-            entries.push(RecallTriggerEntry {
-                contract,
-                scope: row_scope(row)?,
-            });
+            let scope = row_scope(row)?;
+            if (scope == AtomScope::Global)
+                != contract.global_support_dependency_generation.is_some()
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+            entries.push(RecallTriggerEntry { contract, scope });
         }
         entries.sort_by_key(|entry| entry.contract.future_cue_contract_id);
         let field_entries = field_entries(&entries);

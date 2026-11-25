@@ -2551,8 +2551,21 @@ impl McpActionService {
                     )
                 });
             };
-            match crate::recall::revalidate_need(&scope.snapshot, &need, now)
-                .map_err(|_| McpServiceError::Store)?
+            let access = crate::recall::recall_read_access(
+                &self.writer,
+                scope.binding.repository_report.as_deref(),
+                need.task_id,
+                scope.snapshot.frontier,
+                self.runtime_snapshot.effective_config_hash,
+            );
+            match Box::pin(crate::recall::revalidate_need_for_delivery(
+                &scope.snapshot,
+                &need,
+                &access,
+                now,
+            ))
+            .await
+            .map_err(|_| McpServiceError::Store)?
             {
                 crate::recall::RecallNeedValidity::Valid => {}
                 crate::recall::RecallNeedValidity::Unavailable => {

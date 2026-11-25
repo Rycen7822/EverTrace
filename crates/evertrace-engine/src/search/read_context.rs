@@ -2935,7 +2935,7 @@ impl SearchReadAccess<'_> {
         })
     }
 
-    async fn checked_atom_revision(
+    pub(crate) async fn checked_atom_revision(
         &self,
         revision: &str,
     ) -> Result<Box<StoredFieldsContext>, ErrorCode> {

@@ -32,6 +32,36 @@ pub(crate) fn revalidate_need(
     need: &RecallNeed,
     now_us: i64,
 ) -> Result<RecallNeedValidity, StoreError> {
+    revalidate_indexed_need(
+        snapshot,
+        need,
+        &RecallTriggerIndex::from_snapshot(snapshot)?,
+        now_us,
+    )
+}
+
+pub(crate) async fn revalidate_need_for_delivery(
+    snapshot: &ProjectionSnapshot,
+    need: &RecallNeed,
+    access: &crate::search::read_context::SearchReadAccess<'_>,
+    now_us: i64,
+) -> Result<RecallNeedValidity, StoreError> {
+    let index = RecallTriggerIndex::from_snapshot(snapshot)?;
+    let validity = revalidate_indexed_need(snapshot, need, &index, now_us)?;
+    if validity == RecallNeedValidity::Valid
+        && !index.sources_currently_readable(need, access, now_us).await
+    {
+        return Ok(RecallNeedValidity::Unavailable);
+    }
+    Ok(validity)
+}
+
+fn revalidate_indexed_need(
+    snapshot: &ProjectionSnapshot,
+    need: &RecallNeed,
+    index: &RecallTriggerIndex,
+    now_us: i64,
+) -> Result<RecallNeedValidity, StoreError> {
     let anchor = RecallDetectionAnchor {
         session_id: need.session_id.clone(),
         execution_lane_id: need.execution_lane_id,
@@ -54,14 +84,13 @@ pub(crate) fn revalidate_need(
     let Some(current_trigger_state) = trigger_state(snapshot, &checkpoint, &anchor)? else {
         return Ok(RecallNeedValidity::Unavailable);
     };
-    let index = RecallTriggerIndex::from_snapshot(snapshot)?;
     validate_need_against_current(
         need,
         &anchor,
         &checkpoint,
         previous.as_ref(),
         &current_trigger_state,
-        &index,
+        index,
         now_us,
     )
 }

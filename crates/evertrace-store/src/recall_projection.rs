@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use evertrace_domain::{
     ids::AtomId,
-    recall::{FutureCueContract, compile_atom_future_cue},
+    recall::FutureCueContract,
     semantic::{Atom, AtomScope},
 };
 
@@ -16,17 +16,12 @@ const PROJECTION_GENERATION: u64 = 1;
 
 pub(crate) fn rows(
     atoms: &BTreeMap<AtomId, (Atom, u64)>,
-    eligible: impl Fn(&Atom) -> bool,
+    compile: impl Fn(&Atom, u64) -> Option<FutureCueContract>,
 ) -> Result<Vec<ObjectRow>, StoreError> {
     atoms
         .values()
         .filter_map(|(atom, source_event_seq)| {
-            if !eligible(atom) {
-                return None;
-            }
-            compile_atom_future_cue(atom, true, true, *source_event_seq)
-                .ok()
-                .map(|contract| row(atom, contract, *source_event_seq))
+            compile(atom, *source_event_seq).map(|contract| row(atom, contract, *source_event_seq))
         })
         .collect()
 }
@@ -78,6 +73,8 @@ pub(crate) fn contract(row: &ObjectRow) -> Result<Option<FutureCueContract>, Sto
         return Err(StoreError::StoreCorrupt);
     }
     if row.current_revision_id.as_deref() != Some(&contract.source_revision_id.to_string())
+        || row.source_event_seq != contract.source_watermark
+        || (row.support_state.is_none() && contract.global_support_dependency_generation.is_some())
         || row.row_id != row_id(&contract.future_cue_contract_id)
     {
         return Err(StoreError::StoreCorrupt);

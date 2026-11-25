@@ -683,6 +683,37 @@ impl ScenarioCoreState {
             .all(|validation| validation.state == GlobalSupportState::Valid)
     }
 
+    pub(super) fn compile_recall_atom(
+        &self,
+        atom: &Atom,
+        seq: u64,
+        conflicts: &BTreeSet<RevisionId>,
+    ) -> Option<evertrace_domain::recall::FutureCueContract> {
+        let revision = atom.revision_id;
+        if atom.lifecycle_status != AtomLifecycleStatus::Active
+            || !atom.kind.is_normative()
+            || conflicts.contains(&revision)
+            || !self.atom_support_eligible(revision)
+        {
+            return None;
+        }
+        let generation = if atom.scope == AtomScope::Global {
+            Some(self.recall_support_generation(revision)?)
+        } else {
+            None
+        };
+        evertrace_domain::recall::compile_atom_future_cue(atom, true, generation, seq).ok()
+    }
+
+    fn recall_support_generation(&self, revision: RevisionId) -> Option<u64> {
+        let mut contracts = self.successor_support_contract_refs(revision);
+        let (Some(id), None) = (contracts.next(), contracts.next()) else {
+            return None;
+        };
+        let validation = self.current_validation(id)?;
+        (validation.state == GlobalSupportState::Valid).then_some(validation.dependency_generation)
+    }
+
     pub(super) fn degraded_support(
         &self,
         id: RevisionId,

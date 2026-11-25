@@ -11,9 +11,10 @@ pub struct RecallDetectionAnchor {
     pub worktree_id: Option<WorktreeId>,
 }
 
-pub(crate) fn detect_current_context(
+async fn detect_current_context(
     context: &evertrace_store::RecallCurrentContext,
     index: &RecallTriggerIndex,
+    access: &crate::search::read_context::SearchReadAccess<'_>,
     now_us: i64,
 ) -> Result<Option<RecallLedgerEvent>, StoreError> {
     let checkpoint = &context.checkpoint;
@@ -66,20 +67,19 @@ pub(crate) fn detect_current_context(
             return terminal_need_event(existing, obligation_state).map(Some);
         }
     }
-    let mut contracts = conditions
-        .into_iter()
-        .filter(|condition| {
-            condition.match_truth == ConstraintTruth::True
-                && condition.suppress_truth == ConstraintTruth::False
-                && condition.resolve_truth == ConstraintTruth::False
-        })
-        .filter_map(|condition| {
-            index
+    let mut contracts = Vec::new();
+    for condition in conditions {
+        if condition.match_truth == ConstraintTruth::True
+            && condition.suppress_truth == ConstraintTruth::False
+            && condition.resolve_truth == ConstraintTruth::False
+            && let Some(entry) = index
                 .entry(&condition.future_cue_contract_id)
                 .filter(|entry| scope_matches(&entry.scope, &anchor))
-                .map(|entry| entry.contract.clone())
-        })
-        .collect::<Vec<_>>();
+            && entry.source_currently_readable(access, now_us).await
+        {
+            contracts.push(entry.contract.clone());
+        }
+    }
     contracts.sort_by_key(|contract| contract.future_cue_contract_id);
     let explicit = checkpoint.created_reason == CheckpointReason::Compact
         && checkpoint.continuation_candidate
@@ -385,11 +385,21 @@ async fn process_recall_batch(
                     });
                 }
             }
-            if !terminalized
-                && let Some(event) = detect_current_context(context, &index, occurred_at_us)
-                    .map_err(|_| crate::WriterActorError::StoreCorrupt)?
-            {
-                ledger_events.push(event);
+            if !terminalized {
+                let access = super::recall_read_access(
+                    writer,
+                    observed.as_ref(),
+                    context.task.task_id,
+                    frontier,
+                    runtime.effective_config_hash,
+                );
+                if let Some(event) =
+                    detect_current_context(context, &index, &access, occurred_at_us)
+                        .await
+                        .map_err(|_| crate::WriterActorError::StoreCorrupt)?
+                {
+                    ledger_events.push(event);
+                }
             }
         }
         if !ledger_events.is_empty() {
@@ -457,11 +467,15 @@ async fn publish_cues(
     )
     .await?;
     let mut cues = Vec::new();
-    if runtime.recall_cue_gate == evertrace_capture::RecallCueGateMode::Active {
+    if runtime.recall_cue_gate == evertrace_capture::RecallCueGateMode::Active
+        && let Some(first) = contexts.first()
+    {
         let manifest = runtime
             .recall_cue_adapter_manifest_id
             .clone()
             .ok_or(crate::WriterActorError::StoreCorrupt)?;
+        let index = RecallTriggerIndex::from_current_contexts(first.frontier, &contexts)
+            .map_err(|_| crate::WriterActorError::StoreCorrupt)?;
         for context in &contexts {
             if context
                 .episode
@@ -477,6 +491,13 @@ async fn publish_cues(
             {
                 continue;
             }
+            let access = super::recall_read_access(
+                writer,
+                observed.as_ref(),
+                context.task.task_id,
+                context.frontier,
+                runtime.effective_config_hash,
+            );
             for need in &context.needs {
                 if need.obligation_state != RecallObligationState::Active
                     || need.presentation_expires_at_us <= occurred_at_us
@@ -487,6 +508,12 @@ async fn publish_cues(
                             | RecallDeliveryState::Scheduled
                             | RecallDeliveryState::FailedPreEmit
                     )
+                {
+                    continue;
+                }
+                if !index
+                    .sources_currently_readable(need, &access, occurred_at_us)
+                    .await
                 {
                     continue;
                 }
@@ -632,7 +659,7 @@ pub(super) fn scope_matches(scope: &AtomScope, anchor: &RecallDetectionAnchor) -
             Some(*repository_instance_id) == anchor.repository_id
                 && Some(*worktree_instance_id) == anchor.worktree_id
         }
-        AtomScope::Global => false,
+        AtomScope::Global => true,
     }
 }
 

@@ -262,16 +262,16 @@ pub struct RecallCurrentContext {
     pub checkpoint: WorkCheckpoint,
     pub previous_checkpoint: Option<WorkCheckpoint>,
     pub binding: WorkBindingRevision,
-    pub atoms: Vec<RecallCurrentAtom>,
+    pub cues: Vec<RecallCurrentCue>,
     pub needs: Vec<evertrace_domain::recall::RecallNeed>,
     pub last_presentation_attempts:
         BTreeMap<evertrace_domain::ids::RecallNeedId, evertrace_domain::ids::PresentationAttemptId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecallCurrentAtom {
-    pub atom: Atom,
-    pub source_event_seq: u64,
+pub struct RecallCurrentCue {
+    pub scope: evertrace_domain::semantic::AtomScope,
+    pub contract: evertrace_domain::recall::FutureCueContract,
 }
 
 #[derive(Clone, Debug)]
@@ -3668,7 +3668,7 @@ fn recall_scope_matches(
             Some(*repository_instance_id) == episode.repository_instance_id
                 && Some(*worktree_instance_id) == episode.worktree_instance_id
         }
-        evertrace_domain::semantic::AtomScope::Global => false,
+        evertrace_domain::semantic::AtomScope::Global => true,
     }
 }
 
@@ -12705,6 +12705,7 @@ impl JournalAdmissionState {
             }
         }
         let mut contexts = Vec::new();
+        let mut compiled = BTreeMap::new();
         'episodes: for (episode, _) in self.episodes.values().filter(|(episode, _)| {
             episode.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Open
                 && source_episode.is_none_or(|id| id == episode.revision_id)
@@ -12757,29 +12758,35 @@ impl JournalAdmissionState {
                 else {
                     continue;
                 };
-                let mut atoms = if source_episode.is_some() {
+                let mut cues = if source_episode.is_some() {
                     Vec::new()
                 } else {
                     let conflicts = self.recall_conflicts();
                     self.atoms
                         .values()
-                        .filter(|(atom, _)| {
-                            atom.lifecycle_status
-                                == evertrace_domain::semantic::AtomLifecycleStatus::Active
-                                && atom.kind.is_normative()
-                                && self.recall_atom_retained(atom)
-                                && !conflicts.contains(&atom.revision_id)
-                                && self.scenario_core.atom_support_eligible(atom.revision_id)
-                                && recall_scope_matches(&atom.scope, episode)
-                        })
-                        .map(|(atom, source_event_seq)| RecallCurrentAtom {
-                            atom: atom.clone(),
-                            source_event_seq: *source_event_seq,
+                        .filter_map(|(atom, seq)| {
+                            if !atom.kind.is_normative()
+                                || !recall_scope_matches(&atom.scope, episode)
+                                || !self.recall_atom_retained(atom)
+                            {
+                                return None;
+                            }
+                            let contract = compiled
+                                .entry(atom.revision_id)
+                                .or_insert_with(|| {
+                                    self.scenario_core
+                                        .compile_recall_atom(atom, *seq, conflicts)
+                                })
+                                .as_ref()?;
+                            Some(RecallCurrentCue {
+                                scope: atom.scope.clone(),
+                                contract: contract.clone(),
+                            })
                         })
                         .collect::<Vec<_>>()
                 };
-                atoms.sort_by_key(|value| value.atom.revision_id);
-                if atoms.len() > 256 {
+                cues.sort_by_key(|value| value.contract.source_revision_id);
+                if cues.len() > 256 {
                     return Err(StoreError::ReconciliationDependencyOverflow);
                 }
                 let mut needs = self
@@ -12816,7 +12823,7 @@ impl JournalAdmissionState {
                     checkpoint: checkpoint.clone(),
                     previous_checkpoint,
                     binding: binding.clone(),
-                    atoms,
+                    cues,
                     needs,
                     last_presentation_attempts,
                 });
@@ -18758,9 +18765,9 @@ impl ReducerState {
         );
         self.scenario_core
             .block_conflicted_dependents(&mut conflicted);
-        rows.extend(recall_projection::rows(&self.atoms, |atom| {
-            !conflicted.contains(&atom.revision_id)
-                && self.scenario_core.atom_support_eligible(atom.revision_id)
+        rows.extend(recall_projection::rows(&self.atoms, |atom, seq| {
+            self.scenario_core
+                .compile_recall_atom(atom, seq, &conflicted)
         })?);
         rows.extend(self.recall_ledger.clone().rows(PROJECTION_GENERATION)?);
         rows.extend(
