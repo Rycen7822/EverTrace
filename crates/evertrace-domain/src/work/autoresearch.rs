@@ -119,6 +119,7 @@ pub enum ResultComparisonReason {
     ObservabilityInsufficient,
     ContractNotValid,
     ExecutionScopeMismatch,
+    ResultScopeMismatch,
     RunMismatch,
     RunRevisionMismatch,
     ExtractorMismatch,

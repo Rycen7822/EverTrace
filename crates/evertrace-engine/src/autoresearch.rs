@@ -5655,6 +5655,11 @@ fn cohort_member_issues(
             R::ContractNotValid,
         ),
         (!terminal, R::ExecutionScopeMismatch),
+        // Verification validates a recorded measurement, not equivalence of partial and complete coverage.
+        (
+            result.result_scope != expected.0.result_scope,
+            R::ResultScopeMismatch,
+        ),
         (result.experiment_run_id != run.run_id, R::RunMismatch),
         (
             result.experiment_run_revision_id != run.revision_id,

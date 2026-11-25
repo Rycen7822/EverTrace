@@ -11,6 +11,7 @@ _REASON_LABELS = {
     "workstream_mismatch": "工作线不同", "strategy_mismatch": "策略合同不同",
     "observability_insufficient": "执行可观察性不足", "contract_not_valid": "未证明实验合同有效",
     "execution_scope_mismatch": "执行状态不支持该结果范围", "run_mismatch": "结果指向其他 Run",
+    "result_scope_mismatch": "局部结果与完整结果的测量范围不同，不能计算差值",
     "run_revision_mismatch": "结果与 Run 修订不一致", "extractor_mismatch": "解析器与 Run 合同不一致",
     "comparison_contract_mismatch": "比较合同不同", "evidence_incomplete": "结果证据不完整",
     "uncontrolled_config_drift": "运行间未控制的配置值不同，无法归结为声明的变量变化",
