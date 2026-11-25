@@ -453,6 +453,20 @@ impl McpActionService {
                 .await;
             }
         }
+        // Keep the complete-snapshot consumers out of the normal search future.
+        Box::pin(self.handle_snapshot_action(request_id, action, binding, &client_cwd, input, refs))
+            .await
+    }
+
+    async fn handle_snapshot_action(
+        &self,
+        request_id: RequestId,
+        action: McpServiceAction,
+        binding: McpResolvedScope,
+        client_cwd: &str,
+        input: String,
+        refs: Vec<String>,
+    ) -> Result<McpServiceResult, McpServiceError> {
         // Full consumers resolve again from their own complete snapshot. Do
         // not combine a previously selected chain with a newer projection.
         let snapshot = self
@@ -465,7 +479,7 @@ impl McpActionService {
                 .work_annotation(request_id, binding, snapshot, input, refs)
                 .await;
         }
-        let anchor = resolve_query_anchor(&snapshot, &binding, &client_cwd);
+        let anchor = resolve_query_anchor(&snapshot, &binding, client_cwd);
         if work::has_work_refs(action, &input, &refs) {
             return self
                 .passive_work_read(request_id, action, binding, snapshot, input, refs)
