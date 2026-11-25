@@ -10,8 +10,10 @@
   <dt>原输入交付</dt><dd data-recovery-delivery>{{ value.input_delivery_kind }} / {{ value.input_delivery_state }}</dd>
   <dt>原应用前快照</dt><dd>{{ exact_work_link('worktree_snapshot', value.pre_application_snapshot_id) }}</dd>
   <dt>原应用后快照</dt><dd>{{ exact_work_link('worktree_snapshot', value.post_application_snapshot_id) }}</dd>
-  <dt>Operation / 原修订号</dt><dd>{{ value.operation_id or '未绑定' }} / {{ value.operation_revision or '未绑定' }}</dd>
-  <dt>原执行 lane / 采集凭证修订</dt><dd>{{ value.execution_lane_id or '未绑定' }} / {{ value.capture_receipt_revision_id or '未绑定' }}</dd>
+  {% set operation_revision = value.operation_id ~ '@' ~ value.operation_revision if value.operation_id and value.operation_revision %}
+  <dt>原 Operation 修订</dt><dd>{{ exact_work_link('operation', operation_revision, value.operation_id) }}</dd>
+  <dt>原执行 lane / 采集凭证修订</dt>
+  <dd>{{ value.execution_lane_id or '未绑定' }} / {{ exact_work_link('capture_receipt', value.capture_receipt_revision_id) }}</dd>
   <dt>已验证 claims 版本 / 原记录时间</dt><dd>{{ value.ticket_claims_version }} / {{ value.created_at_us }}</dd>
 </dl>
 <button class="button" type="button" data-link-key="{{ value.recovery_application_id }}"
@@ -21,8 +23,9 @@
   data-revision="{{ value.parent_revision_id }}" data-object="{{ value.recovery_application_id }}"
   data-kind="recovery_application_revision">读取原父修订</button>
 {% endif %}
+{{ text_list('原 scope effects', value.scope_effect_ids, record_kind='scope_effect', exact_revision=true) }}
 {% for title, refs in (
-  ('选定 CAS 引用（不是未脱敏内容）', value.selected_cas_refs), ('原 scope effects', value.scope_effect_ids),
+  ('选定 CAS 引用（不是未脱敏内容）', value.selected_cas_refs),
   ('原输入观察', value.input_source_observation_ids), ('原结果观察', value.result_source_observation_ids),
   ('原相关 Attempt 锚点', value.relevant_attempt_anchor_ids)
 ) %}
