@@ -29,18 +29,21 @@ async def _read_compiled(backend, query, frontier, after):
             if detail["items"]:
                 item = detail["items"][0]
                 entry["state"] = item["semantic_detail"]["state"]
-                if entry["state"] in ("ready", "too_large"):
+                # Native authorizes the exact Core pair independently of access to its frozen JSON.
+                if entry["state"] in ("ready", "too_large") or (
+                    source.get("membership_revision") is not None and entry["state"] == "access_denied"
+                ):
                     entry["item"] = item
             else:
                 entry["state"] = "missing"
-        if entry["state"] in ("ready", "too_large"):
+        if entry["item"] is not None or entry["state"] == "too_large":
             entries.append(entry)
     # Includes membership permission, source selection and incarnation, after all body decoding.
     final = await backend.compiled(query, frontier, after)
     if final != original:
         return {"kind":"conflict"}
     projected = {**page, "entries":entries}
-    if len(entries) != len(page["entries"]):
+    if len(entries) != len(page["entries"]) or any(entry["state"] == "access_denied" for entry in entries):
         metadata = page["metadata"]
         projected.update(complete=False, matching_count=None,
             metadata={**metadata, "source_count":None, "render_identity":None} if metadata else None)
