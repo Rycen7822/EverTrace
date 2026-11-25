@@ -341,31 +341,6 @@ pub(crate) fn support_successor_fanout_payloads(
     )
 }
 
-pub(super) fn withdrawal_support_payloads(
-    snapshot: &ProjectionSnapshot,
-    base: RevisionId,
-    context: &ProposalCommandContext,
-) -> Result<Vec<JournalPayload>, SemanticServiceError> {
-    let support = SupportProjectionView::from_snapshot(snapshot)?;
-    let targets = support
-        .contracts
-        .iter()
-        .filter(|(_, contract)| contract.support_revision_refs.binary_search(&base).is_ok())
-        .map(|(id, _)| {
-            support
-                .current_validations
-                .get(id)
-                .ok_or(SemanticServiceError::InvalidInput)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    support_revalidation_payloads(
-        base,
-        targets,
-        context.effective_config_hash,
-        context.occurred_at_us,
-    )
-}
-
 pub(super) fn conflict_support_payloads(
     snapshot: &ProjectionSnapshot,
     seeds: &BTreeSet<RevisionId>,

@@ -561,17 +561,21 @@ pub(crate) fn validate_command_boundary<'a>(
                 _ => None,
             })
             .ok_or(error)?;
-        let kept = payloads.iter().find_map(|payload| match payload {
-            JournalPayload::RevisionProposalRecorded(proposal) => {
-                match &proposal.acceptance.as_ref()?.authority_basis {
-                    ProposalAcceptanceAuthority::WebAcceptance { intent, .. } => {
-                        intent.keep_core_atom
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        });
+        let (kept, withdrawn_member) = payloads
+            .iter()
+            .find_map(|payload| {
+                let JournalPayload::RevisionProposalRecorded(proposal) = payload else {
+                    return None;
+                };
+                let ProposalAcceptanceAuthority::WebAcceptance { intent, .. } =
+                    &proposal.acceptance.as_ref()?.authority_basis
+                else {
+                    return None;
+                };
+                let member = proposal.core_withdrawal().map(|(_, prior, _, _)| prior);
+                Some((intent.keep_core_atom, member))
+            })
+            .ok_or(error)?;
         if let Some((old_member, new_support)) = retirement.replacement {
             let seeds = BTreeSet::from([atom.parent_revision_id.ok_or(error)?, old_member]);
             let impacts = current_support.conflict_support_impacts(&seeds, true)?;
@@ -626,6 +630,19 @@ pub(crate) fn validate_command_boundary<'a>(
                 .collect();
             current_support
                 .validate_deletion_support_fanout(&impacts, at, config, &fanout, error)?;
+        } else if let Some(member) = withdrawn_member
+            && (revision == WEB_ATOM_SUCCESSOR_SUPPORT_REVISION
+                || error != StoreError::StoreCorrupt)
+        {
+            // Historical withdrawals retain their original direct batch. New admission
+            // must prove the closure from both exact predecessors in the same command.
+            if revision != WEB_ATOM_SUCCESSOR_SUPPORT_REVISION {
+                return Err(error);
+            }
+            let seeds = BTreeSet::from([atom.parent_revision_id.ok_or(error)?, member]);
+            let impacts = current_support.conflict_support_impacts(&seeds, true)?;
+            current_support
+                .validate_deletion_support_fanout(&impacts, at, config, &payloads, error)?;
         } else if let Some(kept) = kept
             && let Some(transitive) = conflict_support_depth(revision, error)?
         {

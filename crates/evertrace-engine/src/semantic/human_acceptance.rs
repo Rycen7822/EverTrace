@@ -560,8 +560,14 @@ impl HumanAcceptanceService {
             WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, WEB_CONFLICT_SUPPORT_REVISION,
             web_atom_support_predecessor, web_conflict_support_seeds,
         };
+        let withdrawal = reviewed.core_withdrawal();
         let mut support_revision = WEB_CONFLICT_SUPPORT_REVISION;
         let mut seeds = std::collections::BTreeSet::new();
+        if let Some((_, member, atom, _)) = withdrawal {
+            // Withdrawal changes both the exact Atom and the membership authorization.
+            seeds.extend([member, atom]);
+            support_revision = WEB_ATOM_SUCCESSOR_SUPPORT_REVISION;
+        }
         if let Some((left, right, _)) = reviewed.core_conflict_declaration() {
             seeds.extend([left, right]);
         }
@@ -574,6 +580,10 @@ impl HumanAcceptanceService {
             let JournalPayload::AtomRecorded(atom) = &event.payload else {
                 continue;
             };
+            if withdrawal.is_some() {
+                event.algorithm_revision = support_revision.into();
+                continue;
+            }
             if intent.keep_core_atom.is_none()
                 && (reviewed.core_member_base().is_some()
                     || !matches!(
@@ -700,7 +710,6 @@ impl HumanAcceptanceService {
             let AtomAcceptanceContext::Web { observation, .. } = &authority else {
                 return Err(HumanGovernanceError::InvalidInput);
             };
-            let atom_revision = atom.revision_id;
             let successor = atom
                 .core_withdrawal_successor(
                     RevisionId::new_v7(),
@@ -723,11 +732,6 @@ impl HumanAcceptanceService {
                 .and_then(|(_, mut payloads)| {
                     payloads.push(JournalPayload::AtomRecorded(Box::new(successor)));
                     payloads.push(JournalPayload::CoreMembershipRecorded(Box::new(member)));
-                    payloads.extend(super::scenario_core::withdrawal_support_payloads(
-                        snapshot,
-                        atom_revision,
-                        &context,
-                    )?);
                     payload_command(context, payloads)
                 })
         } else if let Some((revision, scope)) = reviewed.core_creation() {
