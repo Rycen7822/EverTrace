@@ -500,6 +500,29 @@ impl ScenarioCoreState {
             .map(|(value, _)| value)
     }
 
+    pub(super) fn recall_invalidated_atom(
+        &self,
+        next: &GlobalSupportValidationEvent,
+    ) -> Option<RevisionId> {
+        let current = self.current_validation(next.support_contract_ref)?;
+        if current.state != GlobalSupportState::Valid
+            || current.successor_ref != next.successor_ref
+            || (next.state == GlobalSupportState::Valid
+                && current.dependency_generation == next.dependency_generation)
+        {
+            return None;
+        }
+        let revision = current.successor_ref.parse().ok()?;
+        if let Some((member, _)) = self.membership_revision_entry(revision) {
+            let current = self.current_membership(member.core_membership_id)?;
+            return (current == member
+                && member.active
+                && member.support_contract_ref == next.support_contract_ref)
+                .then_some(member.atom_revision_id);
+        }
+        Some(revision)
+    }
+
     pub(super) fn validate_successor_fanout(
         &self,
         base_revision_id: RevisionId,

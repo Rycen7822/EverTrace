@@ -13445,6 +13445,11 @@ impl JournalAdmissionState {
             }
             return Ok(next);
         }
+        let body_len = crate::command::recall_retirement_body_len(
+            rows.iter().map(|row| row.algorithm_revision.as_str()),
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?;
+        let (rows, suffix) = rows.split_at(body_len);
         let parsed = rows
             .iter()
             .map(|row| {
@@ -13453,6 +13458,17 @@ impl JournalAdmissionState {
                 Ok((payload, row.seq, row.occurred_at_us))
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
+        let retirements = if suffix.is_empty() {
+            // Older commands retired live Needs asynchronously. Replay their persisted history as written.
+            Vec::new()
+        } else {
+            self.compile_recall_retirements(
+                rows.iter()
+                    .zip(&parsed)
+                    .map(|(row, (payload, _, at))| (payload, *at, row.effective_config_hash)),
+                Some(suffix),
+            )?
+        };
         self.inventory_admission().validate_procedure_coverage(
             parsed.iter().map(|(payload, _, _)| payload),
             false,
@@ -13578,6 +13594,7 @@ impl JournalAdmissionState {
             }
             next.apply_payload(payload, seq)?;
         }
+        next.apply_recall_retirements(&retirements)?;
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
             next.repository_closures.insert(repository_id, closure);

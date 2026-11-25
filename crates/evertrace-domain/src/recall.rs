@@ -225,6 +225,24 @@ pub struct RecallNeed {
 }
 
 impl RecallNeed {
+    pub fn terminal_successor(
+        &self,
+        revision: RevisionId,
+        state: RecallObligationState,
+    ) -> Option<Self> {
+        if self.obligation_state != RecallObligationState::Active
+            || state == RecallObligationState::Active
+            || revision == self.revision_id
+        {
+            return None;
+        }
+        let mut next = self.clone();
+        next.parent_revision_id = Some(self.revision_id);
+        next.revision_id = revision;
+        next.obligation_state = state;
+        Some(next)
+    }
+
     pub fn seal(mut self) -> Result<Self, crate::canonical::CanonicalError> {
         self.recall_plan_fingerprint = self.recall_plan.fingerprint()?;
         self.recall_need_hash = recall_need_hash(&self)?;

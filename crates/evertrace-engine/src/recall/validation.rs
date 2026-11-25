@@ -12,16 +12,9 @@ pub(crate) fn terminal_need_event(
     need: &RecallNeed,
     obligation_state: RecallObligationState,
 ) -> Result<RecallLedgerEvent, StoreError> {
-    if need.obligation_state != RecallObligationState::Active
-        || obligation_state == RecallObligationState::Active
-    {
-        return Err(StoreError::InvalidInput);
-    }
-    let mut successor = need.clone();
-    successor.parent_revision_id = Some(need.revision_id);
-    successor.revision_id = RevisionId::new_v7();
-    successor.obligation_state = obligation_state;
-    let successor = successor.seal().map_err(|_| StoreError::Serialization)?;
+    let successor = need
+        .terminal_successor(RevisionId::new_v7(), obligation_state)
+        .ok_or(StoreError::InvalidInput)?;
     Ok(RecallLedgerEvent::NeedRecorded {
         need: Box::new(successor),
     })

@@ -13,7 +13,10 @@ use fs2::FileExt;
 use lancedb::{Connection, Table};
 
 use crate::{
-    command::{CommitOutcome, JournalCommand, JournalPayload, StoreError, prepare_command},
+    command::{
+        CommitOutcome, JournalCommand, JournalPayload, StoreError, is_recall_retirement,
+        prepare_command,
+    },
     connection::StoreReadHandle,
     journal::{
         JournalRow, replay_outcome, rows_for_append, validate_complete_command,
@@ -1493,10 +1496,10 @@ impl JournalWriter {
         condition: Option<CommitCondition>,
     ) -> Result<CommitOutcome, StoreError> {
         if ingested_at_us < 0
-            || command
-                .events()
-                .iter()
-                .any(|event| event.algorithm_revision == crate::restore::LEDGER_REVISION)
+            || command.events().iter().any(|event| {
+                event.algorithm_revision == crate::restore::LEDGER_REVISION
+                    || is_recall_retirement(&event.algorithm_revision)
+            })
         {
             return Err(StoreError::InvalidInput);
         }
@@ -1538,7 +1541,28 @@ impl JournalWriter {
         }) {
             return Err(StoreError::StaleFrontier);
         }
-        let next_admission_state = self.admission_state.apply_command(command, self.next_seq)?;
+        let retirements = self.admission_state.compile_recall_retirements(
+            command.events().iter().map(|event| {
+                (
+                    &event.payload,
+                    event.occurred_at_us,
+                    event.effective_config_hash,
+                )
+            }),
+            None,
+        )?;
+        let mut next_admission_state =
+            self.admission_state.apply_command(command, self.next_seq)?;
+        let prepared = if retirements.is_empty() {
+            prepared
+        } else {
+            next_admission_state
+                .apply_recall_retirements(&retirements)
+                .map_err(|_| StoreError::InvalidInput)?;
+            let mut events = command.events().to_vec();
+            events.extend(retirements);
+            prepare_command(&JournalCommand::new(command.command_id(), events)?)?
+        };
         let first_seq = reserve_range(&mut self.next_seq, prepared.event_count)?;
         let rows = rows_for_append(&prepared, first_seq, ingested_at_us)?;
         let last_seq = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;

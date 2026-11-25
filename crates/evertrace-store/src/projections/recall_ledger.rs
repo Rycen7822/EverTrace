@@ -4,12 +4,19 @@ use evertrace_domain::{
     ids::RecallNeedId,
     recall::{
         PresentationAttemptState, RecallAgentResponse, RecallDeliveryState, RecallLedgerEvent,
-        RecallNeed, RecallObligationState, RetrievalOutcomeState,
+        RecallNeed, RecallObligationState, RecallPresentationAttempt, RecallRetrievalOutcome,
+        RetrievalOutcomeState,
     },
+    revision::RevisionId,
+    semantic::AtomScope,
 };
 
 use crate::{
-    command::{JournalPayload, StoreError},
+    command::{
+        JournalEventDraft, JournalPayload, RECALL_SUPPORT_RETIRED,
+        RECALL_SUPPRESSED_BEFORE_DELIVERY, StoreError,
+    },
+    journal::JournalRow,
     objects::{ObjectRow, ObjectRowClass, ObjectRowKind},
 };
 
@@ -244,6 +251,168 @@ impl RecallLedgerState {
         self.last_presentation_attempts
             .get(&recall_need_id)
             .copied()
+    }
+}
+
+impl super::JournalAdmissionState {
+    pub(crate) fn compile_recall_retirements<'a>(
+        &self,
+        body: impl Iterator<Item = (&'a JournalPayload, i64, [u8; 32])>,
+        recorded: Option<&[&JournalRow]>,
+    ) -> Result<Vec<JournalEventDraft>, StoreError> {
+        let mut affected = BTreeMap::new();
+        let mut revisions = BTreeSet::new();
+        for (payload, at, config) in body {
+            let JournalPayload::GlobalSupportValidationRecorded(value) = payload else {
+                continue;
+            };
+            let Some(revision) = self.scenario_core.recall_invalidated_atom(value) else {
+                continue;
+            };
+            let Some((atom, seq)) = self.atom_revisions.get(&revision) else {
+                continue;
+            };
+            if atom.scope != AtomScope::Global
+                || !self.recall_atom_retained(atom)
+                || !self
+                    .atoms
+                    .get(&atom.atom_id)
+                    .is_some_and(|(current, _)| current.revision_id == revision)
+                || !revisions.insert(revision)
+            {
+                continue;
+            }
+            if let Some(cue) =
+                self.scenario_core
+                    .compile_recall_atom(atom, *seq, self.recall_conflicts())
+            {
+                affected.insert(cue.future_cue_contract_id, (at, config));
+            }
+        }
+        let mut suffix = Vec::new();
+        if !affected.is_empty() {
+            for need in self
+                .recall_ledger
+                .values()
+                .filter(|need| need.obligation_state == RecallObligationState::Active)
+            {
+                let Some(&(at, config)) = need
+                    .matched_contract_ids
+                    .iter()
+                    .find_map(|key| affected.get(key))
+                else {
+                    continue;
+                };
+                let before_delivery = need.agent_response == RecallAgentResponse::NotRetrieved
+                    && matches!(
+                        need.delivery_state,
+                        RecallDeliveryState::Detected
+                            | RecallDeliveryState::Scheduled
+                            | RecallDeliveryState::FailedPreEmit
+                    );
+                let reason = if before_delivery {
+                    RECALL_SUPPRESSED_BEFORE_DELIVERY
+                } else {
+                    RECALL_SUPPORT_RETIRED
+                };
+                let pending_presentation =
+                    need.delivery_state == RecallDeliveryState::ClaimedForBoundary;
+                let pending_retrieval =
+                    need.agent_response == RecallAgentResponse::RetrievalClaimed;
+                let terminal_ordinal = suffix.len()
+                    + usize::from(pending_presentation)
+                    + usize::from(pending_retrieval);
+                let mut append = |event: RecallLedgerEvent| {
+                    let draft = JournalEventDraft::runtime(
+                        at,
+                        config,
+                        reason,
+                        JournalPayload::RecallLedgerRecorded(Box::new(event)),
+                    );
+                    if let Some(rows) = recorded
+                        && rows
+                            .get(suffix.len())
+                            .ok_or(StoreError::StoreCorrupt)?
+                            .draft()?
+                            != draft
+                    {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    suffix.push(draft);
+                    Ok(())
+                };
+                let mut current = need.clone();
+                // An outstanding claim was fenced, not proved delivered. Never leave it retryable or falsely confirmed.
+                if pending_presentation {
+                    append(RecallLedgerEvent::PresentationAttempt {
+                        attempt: RecallPresentationAttempt {
+                            presentation_attempt_id: need
+                                .active_presentation_attempt_id
+                                .ok_or(StoreError::StoreCorrupt)?,
+                            recall_need_id: need.recall_need_id,
+                            recall_need_hash: need.recall_need_hash,
+                            boundary_event_ref: need.boundary_event_ref.clone(),
+                            state: PresentationAttemptState::PresentationUnknown,
+                            occurred_at_us: at,
+                        },
+                    })?;
+                    current.delivery_state = RecallDeliveryState::PresentationUnknown;
+                }
+                if pending_retrieval {
+                    append(RecallLedgerEvent::RetrievalOutcome {
+                        outcome: RecallRetrievalOutcome {
+                            request_id: need
+                                .active_retrieval_request_id
+                                .clone()
+                                .ok_or(StoreError::StoreCorrupt)?,
+                            recall_need_id: need.recall_need_id,
+                            recall_need_hash: need.recall_need_hash,
+                            state: RetrievalOutcomeState::Unknown,
+                            occurred_at_us: at,
+                        },
+                    })?;
+                    current.agent_response = RecallAgentResponse::RetrievalUnknown;
+                }
+                let prior = recorded
+                    .map(|rows| rows.get(terminal_ordinal).ok_or(StoreError::StoreCorrupt))
+                    .transpose()?;
+                let revision = if let Some(row) = prior {
+                    let JournalPayload::RecallLedgerRecorded(event) = row.payload()? else {
+                        return Err(StoreError::StoreCorrupt);
+                    };
+                    let RecallLedgerEvent::NeedRecorded { need } = *event else {
+                        return Err(StoreError::StoreCorrupt);
+                    };
+                    need.revision_id
+                } else {
+                    RevisionId::new_v7()
+                };
+                let next = current
+                    .terminal_successor(revision, RecallObligationState::Superseded)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                append(RecallLedgerEvent::NeedRecorded {
+                    need: Box::new(next),
+                })?;
+            }
+        }
+        if recorded.is_some_and(|rows| rows.len() != suffix.len()) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        Ok(suffix)
+    }
+
+    pub(crate) fn apply_recall_retirements(
+        &mut self,
+        events: &[JournalEventDraft],
+    ) -> Result<(), StoreError> {
+        for event in events {
+            let seq = self
+                .frontier
+                .checked_add(1)
+                .ok_or(StoreError::StoreCorrupt)?;
+            self.apply_payload(event.payload.clone(), seq)?;
+        }
+        Ok(())
     }
 }
 

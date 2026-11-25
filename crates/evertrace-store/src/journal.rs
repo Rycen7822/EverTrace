@@ -10,6 +10,7 @@ use evertrace_domain::ids::CommandId;
 use crate::command::{
     EventScope, JournalCommand, JournalEventDraft, JournalPayload, ObjectFamily, PreparedCommand,
     PreparedEvent, RecordClass, SourceKind, StoreError, prepare_command,
+    recall_retirement_body_len,
 };
 
 pub const JOURNAL_TABLE: &str = "evertrace_journal";
@@ -51,7 +52,7 @@ impl JournalRow {
         Ok(payload)
     }
 
-    fn draft(&self) -> Result<JournalEventDraft, StoreError> {
+    pub(crate) fn draft(&self) -> Result<JournalEventDraft, StoreError> {
         if self.object_family.is_some()
             || self.object_id.is_some()
             || self.revision_id.is_some()
@@ -198,24 +199,23 @@ pub(crate) fn replay_outcome(
         return Ok(None);
     }
     let ordered = validate_complete_command_refs(rows.iter().collect())?;
-    if rows
-        .iter()
-        .any(|row| row.command_hash != prepared.command_hash)
+    let body_len =
+        recall_retirement_body_len(ordered.iter().map(|row| row.algorithm_revision.as_str()))
+            .map_err(|_| StoreError::StoreCorrupt)?;
+    if body_len != usize::from(prepared.event_count) || ordered[0].command_id != prepared.command_id
     {
         return Err(StoreError::IdempotencyConflict);
     }
-    let expected_count = usize::from(prepared.event_count);
-    if rows.len() != expected_count {
-        return Err(StoreError::IdempotencyConflict);
-    }
-    for (index, row) in ordered.iter().enumerate() {
-        if usize::from(row.ordinal) != index || row.command_event_count != prepared.event_count {
-            return Err(StoreError::StoreCorrupt);
+    if body_len == ordered.len() {
+        if ordered[0].command_hash != prepared.command_hash {
+            return Err(StoreError::IdempotencyConflict);
         }
-    }
-    for (row, expected) in ordered.iter().zip(&prepared.events) {
-        if row.event_id != expected.event_id {
-            return Err(StoreError::StoreCorrupt);
+    } else {
+        // Recheck the original input, not effects recomputed against a later frontier.
+        for (row, expected) in ordered[..body_len].iter().zip(&prepared.events) {
+            if row.draft()? != expected.draft {
+                return Err(StoreError::IdempotencyConflict);
+            }
         }
     }
     Ok(Some(crate::command::CommitOutcome {

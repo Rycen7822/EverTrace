@@ -2107,6 +2107,37 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
     Ok(())
 }
 
+pub(crate) const RECALL_SUPPRESSED_BEFORE_DELIVERY: &str = "suppressed_stale_before_delivery";
+pub(crate) const RECALL_SUPPORT_RETIRED: &str = "recall-support-retired-v1";
+
+pub(crate) fn is_recall_retirement(revision: &str) -> bool {
+    matches!(
+        revision,
+        RECALL_SUPPRESSED_BEFORE_DELIVERY | RECALL_SUPPORT_RETIRED
+    )
+}
+
+/// Writer-derived effects follow the authenticated command body; the journal hash still covers both.
+pub(crate) fn recall_retirement_body_len<'a>(
+    revisions: impl Iterator<Item = &'a str>,
+) -> Result<usize, StoreError> {
+    let mut body_len = 0;
+    let mut suffix = false;
+    for revision in revisions {
+        if is_recall_retirement(revision) {
+            suffix = true;
+        } else if suffix {
+            return Err(StoreError::InvalidInput);
+        } else {
+            body_len += 1;
+        }
+    }
+    if body_len == 0 {
+        return Err(StoreError::InvalidInput);
+    }
+    Ok(body_len)
+}
+
 pub(crate) fn prepare_command(command: &JournalCommand) -> Result<PreparedCommand, StoreError> {
     let event_count = u16::try_from(command.events.len()).map_err(|_| StoreError::InvalidInput)?;
     if event_count == 0 {
@@ -2115,26 +2146,39 @@ pub(crate) fn prepare_command(command: &JournalCommand) -> Result<PreparedComman
     for draft in &command.events {
         draft.validate()?;
     }
-    for outbox in command.events.iter().filter_map(|draft| {
+    let body_len = recall_retirement_body_len(
+        command
+            .events
+            .iter()
+            .map(|draft| draft.algorithm_revision.as_str()),
+    )?;
+    let (body, retirements) = command.events.split_at(body_len);
+    if retirements
+        .iter()
+        .any(|draft| !matches!(draft.payload, JournalPayload::RecallLedgerRecorded(_)))
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    for outbox in body.iter().filter_map(|draft| {
         if let JournalPayload::OutboxEnqueued(outbox) = &draft.payload {
             Some(outbox)
         } else {
             None
         }
     }) {
-        let paired_dirty = command.events.iter().any(|draft| {
+        let paired_dirty = body.iter().any(|draft| {
             matches!(&draft.payload, JournalPayload::DirtyTarget(dirty) if dirty == &outbox.dirty)
         });
         if !paired_dirty {
             return Err(StoreError::InvalidInput);
         }
     }
-    validate_evidence_command(&command.events)?;
-    validate_normalization_command(&command.events)?;
-    crate::repository::validate_repository_command(&command.events)?;
-    validate_recovery_command(&command.events)?;
-    validate_semantic_command(&command.events)?;
-    validate_work_identity_command(&command.events)?;
+    validate_evidence_command(body)?;
+    validate_normalization_command(body)?;
+    crate::repository::validate_repository_command(body)?;
+    validate_recovery_command(body)?;
+    validate_semantic_command(body)?;
+    validate_work_identity_command(body)?;
     let command_value = CanonicalValue::Map(vec![
         ("command_id".into(), text(&command.command_id.to_string())),
         (
