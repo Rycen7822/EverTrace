@@ -17,7 +17,7 @@
   <dt>记录关联的 Procedure 修订</dt><dd>{{ value.procedure_revision_id }}</dd>
   <dt>原边界</dt><dd class="memory-prose">{{ value.decision_boundary_ref }}</dd>
   <dt>Task / Workstream</dt><dd>{{ value.task_id }} / {{ value.workstream_id }}</dd>
-  <dt>原 exposure Episode</dt><dd>{{ value.exposure_episode_revision_id }}</dd>
+  <dt>原 exposure Episode</dt><dd>{{ exact_work_link('work_episode', value.exposure_episode_revision_id) }}</dd>
   <dt>原来源水位 / 时间</dt><dd>{{ value.source_watermark }} / {{ value.created_at_us }}</dd>
 </dl>
 {% set previous = content.previous_usage %}
@@ -32,13 +32,13 @@
   {% else %}<p>前驱暂不可读；未以当前修订替代。</p>{% endif %}
   <p>路由和返回按此修订的已存阶段解释，不是当前请求的回执。Returned 不证明已阅读、采用或执行。</p>
 </section>
-{{ text_list('Attempt', value.attempt_ids) }}
+{{ text_list('Attempt（读取当前修订）', value.attempt_ids, record_kind='attempt') }}
 {{ text_list('动作 Episode（原修订）', value.action_episode_revision_ids, record_kind='work_episode', exact_revision=true) }}
 {{ text_list('验证 Episode（原修订）', value.verification_episode_revision_ids, record_kind='work_episode', exact_revision=true) }}
-{{ text_list('动作 Operation', value.action_operation_refs) }}
-{{ text_list('验证 Operation', value.verification_operation_refs) }}
+{{ text_list('动作 Operation（读取当前修订）', value.action_operation_refs, record_kind='operation') }}
+{{ text_list('验证 Operation（读取当前修订）', value.verification_operation_refs, record_kind='operation') }}
 {{ text_list('WorkBinding（原修订）', value.work_binding_revision_refs, record_kind='work_binding', exact_revision=true) }}
-{{ text_list('ScopeEffect', value.scope_effect_refs) }}
+{{ text_list('ScopeEffect（冻结记录）', value.scope_effect_refs, record_kind='scope_effect', exact_revision=true) }}
 {% elif content.kind == 'procedure_negative' %}
 <h2>负面证据 · 原事实</h2>
 <dl>
@@ -72,9 +72,10 @@
 <dl>
   <dt>事件 / 负面证据</dt><dd>{{ value.review_event_id }} / {{ value.negative_evidence_id }}</dd>
   <dt>原状态 / 原因</dt><dd data-negative-review-event>{{ value.status }} / {{ value.reason }}</dd>
-  <dt>前驱 / generation</dt><dd>{{ value.predecessor_review_event_id or '无' }} / {{ value.review_generation }}</dd>
+  <dt>前驱复核 / 代数</dt><dd>{{ exact_work_link('procedure_negative_review', value.predecessor_review_event_id) }}
+    / {{ value.review_generation }}</dd>
   <dt>原时间</dt><dd>{{ value.created_at_us }}</dd>
-  <dt>原后继 usage</dt><dd>{{ value.successor_usage_revision_id or '无' }}</dd>
+  <dt>后继 Usage（原修订）</dt><dd>{{ exact_work_link('procedure_usage_revision', value.successor_usage_revision_id) }}</dd>
 </dl>
 {% endif %}
 {{ text_list('原证据引用', value.evidence_refs) }}
