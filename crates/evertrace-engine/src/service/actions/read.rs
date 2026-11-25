@@ -604,6 +604,7 @@ impl McpActionService {
                 && gap.kind == evertrace_domain::query::NamedGapKind::ExactIdentifier)
                 .then_some((added.first()?.as_str(), gap.identifier.as_str()))
         });
+        let quote_facets = page.grounded_view.as_ref().map(|_| &context.query_facets);
         // No proof at a lagging projection is not a stale grant; preserve the ordinary revalidated read.
         if rules_incomplete {
             found
@@ -787,9 +788,9 @@ impl McpActionService {
             let reviewed_candidates = selected_candidates
                 .iter()
                 .filter(|candidate| {
-                    selected
-                        .iter()
-                        .any(|row| normal_search_candidate_matches_row(candidate, row, follow_up))
+                    selected.iter().any(|row| {
+                        normal_search_candidate_matches_row(candidate, row, follow_up, quote_facets)
+                    })
                 })
                 .map(|candidate| candidate.candidate_id.clone())
                 .collect::<BTreeSet<_>>();
@@ -797,7 +798,7 @@ impl McpActionService {
                 .iter()
                 .filter(|candidate| {
                     selected.iter().any(|row| {
-                        normal_search_candidate_matches_row(candidate, row, follow_up)
+                        normal_search_candidate_matches_row(candidate, row, follow_up, quote_facets)
                             && blocked.contains(&row.row_id)
                     })
                 })
@@ -3060,10 +3061,9 @@ impl McpActionService {
             {
                 let mut candidates = Vec::new();
                 for candidate in found.candidates.iter().take(2) {
-                    let mut matching = scope
-                        .snapshot
-                        .data_rows()
-                        .filter(|row| normal_search_candidate_matches_row(candidate, row, None));
+                    let mut matching = scope.snapshot.data_rows().filter(|row| {
+                        normal_search_candidate_matches_row(candidate, row, None, None)
+                    });
                     if let Some(row) = matching.next()
                         && matching.next().is_none()
                     {
@@ -3195,6 +3195,7 @@ fn normal_search_candidate_matches_row(
     candidate: &evertrace_domain::query::SearchCandidate,
     row: &ObjectRow,
     follow_up: Option<(&str, &str)>,
+    quote_facets: Option<&QueryFacetSet>,
 ) -> bool {
     match candidate.row_variant {
         evertrace_domain::query::SearchCandidateVariant::Object => {
@@ -3212,7 +3213,7 @@ fn normal_search_candidate_matches_row(
                     row.payload_json.as_deref().and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
                     Some(JournalPayload::EvidenceSurfaceRecorded(surface))
                         if surface.candidate_ref() == candidate.candidate_id
-                            && crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text, excerpt)
+                            && crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text, excerpt, quote_facets)
                 )
         }
     }

@@ -85,15 +85,34 @@ pub(super) struct NativeRetrieval<'a> {
     pub include_hit_window: bool,
 }
 
-fn snippet_end(text: &str) -> usize {
-    if text.len() <= 512 {
+const SOURCE_SNIPPET_BYTES: usize = 512;
+// Reserve room for the third source and its temporal proof before freezing the two operands.
+const SOURCE_REVISION_COMPARISON_SNIPPET_BYTES: usize = 192;
+
+fn source_snippet_limit(facets: Option<&QueryFacetSet>) -> usize {
+    if facets
+        .and_then(super::read_context::source_bridge_targets)
+        .is_some()
+    {
+        SOURCE_REVISION_COMPARISON_SNIPPET_BYTES
+    } else {
+        SOURCE_SNIPPET_BYTES
+    }
+}
+
+fn snippet_end(text: &str, limit: usize) -> usize {
+    if text.len() <= limit {
         return text.len();
     }
-    text.floor_char_boundary(512 - '…'.len_utf8())
+    text.floor_char_boundary(limit - '…'.len_utf8())
 }
 
 pub(super) fn clip_snippet(text: &mut String) -> bool {
-    let end = snippet_end(text);
+    clip_snippet_at(text, SOURCE_SNIPPET_BYTES)
+}
+
+fn clip_snippet_at(text: &mut String, limit: usize) -> bool {
+    let end = snippet_end(text, limit);
     if end == text.len() {
         return false;
     }
@@ -103,22 +122,28 @@ pub(super) fn clip_snippet(text: &mut String) -> bool {
 }
 
 /// Match the exact presentation quote against the protected source, never an arbitrary prefix.
-pub(crate) fn matches_packed_snippet(source: &str, snippet: &str, follow_up: Option<&str>) -> bool {
-    let end = snippet_end(source);
+pub(crate) fn matches_packed_snippet(
+    source: &str,
+    snippet: &str,
+    follow_up: Option<&str>,
+    facets: Option<&QueryFacetSet>,
+) -> bool {
+    let limit = source_snippet_limit(facets);
+    let end = snippet_end(source, limit);
     if end == source.len() {
         return snippet == source;
     }
     snippet.strip_suffix('…') == Some(&source[..end])
         || follow_up
             .filter(|identifier| !source[..end].contains(*identifier))
-            .and_then(|identifier| exact_excerpt(source, identifier))
+            .and_then(|identifier| exact_excerpt(source, identifier, limit))
             .as_deref()
             == Some(snippet)
 }
 
-fn exact_excerpt(text: &str, identifier: &str) -> Option<String> {
+fn exact_excerpt(text: &str, identifier: &str, limit: usize) -> Option<String> {
     let offset = text.find(identifier)?;
-    let capacity = 512 - 2 * '…'.len_utf8();
+    let capacity = limit - 2 * '…'.len_utf8();
     let padding = capacity.checked_sub(identifier.len())? / 2;
     let start = text.ceil_char_boundary(offset.saturating_sub(padding));
     let end = text.floor_char_boundary((start + capacity).min(text.len()));
@@ -1312,10 +1337,12 @@ impl<'a> NativeRetrieval<'a> {
                             .map_or(0, SourceSequencePosition::wire_bytes),
                     );
                 let text = &matches[0].text;
+                let limit = source_snippet_limit(Some(&self.context.query_facets));
+                let end = snippet_end(text, limit);
                 let needs_excerpt = gap.kind == NamedGapKind::ExactIdentifier
-                    && !text[..snippet_end(text)].contains(&gap.identifier);
+                    && !text[..end].contains(&gap.identifier);
                 let excerpt = needs_excerpt
-                    .then(|| exact_excerpt(text, &gap.identifier))
+                    .then(|| exact_excerpt(text, &gap.identifier, limit))
                     .flatten()
                     .filter(|quote| {
                         self.context
@@ -1324,9 +1351,10 @@ impl<'a> NativeRetrieval<'a> {
                             .iter()
                             .all(|literal| quote.contains(literal))
                     });
-                let snippet_bytes = excerpt
-                    .as_ref()
-                    .map_or_else(|| text.len().min(512), String::len);
+                let snippet_bytes = excerpt.as_ref().map_or_else(
+                    || end + usize::from(end != text.len()) * '…'.len_utf8(),
+                    String::len,
+                );
                 let delta_bytes = snippet_bytes + metadata_bytes.div_ceil(2);
                 let trigger_bytes = serde_json::to_vec(gap)
                     .map_err(|_| SearchError::Corrupt)?
@@ -1697,6 +1725,7 @@ impl<'a> NativeRetrieval<'a> {
         }
         let limit = self.output_limit();
         let text_limit = self.answer_text_limit();
+        let snippet_limit = source_snippet_limit(Some(&self.context.query_facets));
         // An explicit identity count needs each admitted witness, not its full quote.
         // Omitted operands, unresolved targets, and access failures still invalidate the count.
         let count_by_reference =
@@ -1704,8 +1733,8 @@ impl<'a> NativeRetrieval<'a> {
         let mut bytes: usize = 0;
         let mut kept = Vec::new();
         for mut candidate in std::mem::take(&mut self.result.candidates) {
-            let clipped = candidate.text.len() > 512;
-            let end = snippet_end(&candidate.text);
+            let end = snippet_end(&candidate.text, snippet_limit);
+            let clipped = end != candidate.text.len();
             if clipped && !count_by_reference {
                 self.degraded("source_snippet_truncated");
             }
@@ -1729,7 +1758,7 @@ impl<'a> NativeRetrieval<'a> {
                             .insert(candidate.candidate_id.clone());
                     }
                 }
-                clip_snippet(&mut candidate.text);
+                clip_snippet_at(&mut candidate.text, snippet_limit);
             }
             bytes += candidate_bytes;
             kept.push(candidate);
