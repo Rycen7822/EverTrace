@@ -1886,26 +1886,25 @@ async fn read_proposal_review(
     {
         return Ok(conflict(page.frontier));
     }
-    let editable = item
-        .as_ref()
-        .and_then(|item| item.proposal_review.as_ref())
-        .filter(|review| {
-            review.plain_accept_eligible
-                && review.reauthorization.is_none()
-                && (WebAtomEdit::available(&review.proposal)
-                    || WebProcedureEdit::draft(&review.proposal).is_some())
-        });
-    let web_edit_available = if let Some(review) = editable {
-        Box::pin(service.web_edit_base_current(&review.proposal, page.frontier)).await?
-    } else {
-        false
-    };
+    let review = item.as_ref().and_then(|item| item.proposal_review.as_ref());
+    // A readable historical base is not a current decision target.
+    let base_current =
+        if let Some(review) = review.filter(|review| review.proposal.status.is_open()) {
+            Box::pin(service.web_review_base_current(&review.proposal, page.frontier)).await?
+        } else {
+            false
+        };
+    let editable = review.filter(|_| base_current).filter(|review| {
+        review.plain_accept_eligible
+            && review.reauthorization.is_none()
+            && (WebAtomEdit::available(&review.proposal)
+                || WebProcedureEdit::draft(&review.proposal).is_some())
+    });
+    let web_edit_available = editable.is_some();
     let mut atom_edit_preview = None;
     let mut procedure_edit_preview = None;
     if let Some(edit) = edit {
-        let review = editable
-            .filter(|_| web_edit_available)
-            .ok_or(HumanGovernanceError::InvalidInput)?;
+        let review = editable.ok_or(HumanGovernanceError::InvalidInput)?;
         let intent = Box::pin(resolve_web_edit(service, review, page.frontier, edit))
             .await?
             .ok_or(HumanGovernanceError::InvalidInput)?;
@@ -1929,7 +1928,8 @@ async fn read_proposal_review(
             }
         }
     }
-    let mut web_accept_available = edit.is_none()
+    let mut web_accept_available = base_current
+        && edit.is_none()
         && item
             .as_ref()
             .zip(digest.as_deref())
@@ -1942,8 +1942,9 @@ async fn read_proposal_review(
                 )
                 .is_some()
             });
-    if edit.is_none()
-        && let Some(review) = item.as_ref().and_then(|item| item.proposal_review.as_ref())
+    if base_current
+        && edit.is_none()
+        && let Some(review) = review
         && (review.proposal.core_conflict_declaration().is_some()
             || WebAcceptanceIntent::core_conflict_digest(&review.proposal, page.frontier).is_some())
     {
@@ -1983,7 +1984,8 @@ async fn read_proposal_review(
     Ok(HumanGovernanceResponse::ProposalReview {
         frontier: page.frontier,
         web_support_repair,
-        web_disposition_available: edit.is_none()
+        web_disposition_available: base_current
+            && edit.is_none()
             && item
                 .as_ref()
                 .is_some_and(evertrace_protocol::dto::web_disposition_available),

@@ -267,7 +267,7 @@ impl HumanGovernanceService {
         Ok(false)
     }
 
-    pub async fn web_edit_base_current(
+    pub async fn web_review_base_current(
         &self,
         proposal: &RevisionProposal,
         frontier: u64,
