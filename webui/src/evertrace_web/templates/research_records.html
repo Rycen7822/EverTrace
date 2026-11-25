@@ -1,4 +1,4 @@
-{% from 'research_conditions.html' import run_conditions %}
+{% from 'research_conditions.html' import result_evidence_facts, run_conditions %}
 {% if content.kind == 'experiment_run' %}
 <h2>实验执行</h2>
 <dl class="semantic-fields">
@@ -45,17 +45,7 @@
   结束：{{ value.ended_at_us if value.ended_at_us is not none else '未记录' }}</p>
 {% else %}
 <h2>结果证据</h2>
-<dl class="semantic-fields">
-  <dt>结果范围</dt><dd>{{ value.result_scope }}</dd>
-  <dt>证据完整性</dt><dd>{{ value.completeness }}</dd>
-  <dt>解析</dt><dd>{{ value.parser_receipt.status }} · {{ value.parser_receipt.parser_version }}</dd>
-  <dt>解析失败原因</dt><dd>{{ value.parser_receipt.failure_code or '未记录' }}</dd>
-  <dt>验证</dt><dd>{% if value.verifier_receipt %}
-    {{ value.verifier_receipt.status }} · {{ value.verifier_receipt.verifier_version }}
-    {% else %}未记录{% endif %}</dd>
-  <dt>验证失败原因</dt><dd>{{ value.verifier_receipt.failure_code if value.verifier_receipt
-    and value.verifier_receipt.failure_code else '未记录' }}</dd>
-</dl>
+{{ result_evidence_facts(value) }}
 {% if value.parsed_metric %}
 <section class="semantic-section"><h3>保存的指标</h3>
 <dl class="semantic-fields">
@@ -66,7 +56,6 @@
 </dl>
 </section>
 {% else %}<p>未记录指标。</p>{% endif %}
-{% if value.failure %}<p>失败：{{ value.failure.kind }} · {{ value.failure.code }}</p>{% endif %}
 <p>选择两份结果对照，可查看比较资格和差异原因。</p>
 <button class="text-button" type="button" data-result-base="{{ item.stable_key }}"
   data-revision="{{ item.revision_ref }}" data-object="{{ item.object_ref }}">将此结果固定为对照左侧</button>

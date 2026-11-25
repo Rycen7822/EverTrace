@@ -25,3 +25,22 @@
   {% else %}<p class="muted">未记录。</p>{% endif %}
 {% if collapsed %}</details>{% else %}</section>{% endif %}
 {% endmacro %}
+{% macro result_evidence_facts(value) %}
+{% set partial = value.result_scope == 'partial' %}
+<dl class="semantic-fields">
+  <dt>测量范围</dt><dd>{{ '局部测量，不代表整次运行完成' if partial else '完整测量范围' }}</dd>
+  <dt>证据完整性</dt><dd>{{ {
+    'complete': '局部指标证据完整' if partial else '指标证据完整', 'incomplete': '证据不完整', 'unavailable': '证据不可用'
+  }[value.completeness] }}</dd>
+  <dt>已记录的解析</dt><dd>{{ value.parser_receipt.status }} · {{ value.parser_receipt.parser_version }}</dd>
+  {% if value.parser_receipt.failure_code %}<dt>解析失败原因</dt><dd>{{ value.parser_receipt.failure_code }}</dd>{% endif %}
+  <dt>已记录的结果复验</dt><dd>{% if value.verifier_receipt %}
+    {{ value.verifier_receipt.status }} · {{ value.verifier_receipt.verifier_version }}
+    {% else %}未记录{% endif %}</dd>
+  {% if value.verifier_receipt and value.verifier_receipt.failure_code %}
+  <dt>复验失败原因</dt><dd>{{ value.verifier_receipt.failure_code }}</dd>
+  {% endif %}
+</dl>
+<p class="muted">历史回执，不证明当前原始输入可复验或 Attempt 已独立验收。</p>
+{% if value.failure %}<p>已记录的失败：{{ value.failure.kind }} · {{ value.failure.code }}</p>{% endif %}
+{% endmacro %}
