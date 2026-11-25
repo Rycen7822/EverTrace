@@ -21,7 +21,9 @@ from .comparison import read_comparison
 from .research import read_research_comparison
 from .review import draft_changes, read_base_comparison, read_proposal_anchor
 from .compiled import read_compiled
-from .usage import SUPPORT_DETAIL_KINDS, USAGE_DETAIL_KINDS, read_support_detail, read_usage_detail, read_recall_trace
+from .usage import (
+    SUPPORT_DETAIL_KINDS, USAGE_DETAIL_KINDS, read_procedure_detail, read_recall_trace, read_support_detail, read_usage_detail,
+)
 from .content import DETAIL_KINDS, NATIVE_DETAIL_KINDS, read_record_content, read_record_detail, read_source_content
 from .sources import read_revisions, read_source_catalog, read_source_archive, read_source_detail, read_source_links
 from .scopes import read_scopes
@@ -770,8 +772,10 @@ class App:
                 frontier = parse_frontier(payload["frontier"])
                 surface = payload["surface"]
                 usage_after = payload.get("usage_after")
-                if "usage_after" in payload and (surface != "inbox" or payload["object_kind"] != "revision_proposal_revision"
-                    or not valid_procedure_usage_cursor(usage_after)):
+                with_usage = "usage_after" in payload
+                kind = payload["object_kind"]
+                if with_usage and ((surface, kind) not in (("inbox", "revision_proposal_revision"), ("explorer", "procedure_revision"))
+                    or not _uuid7(payload["revision"]) or (usage_after is not None and not valid_procedure_usage_cursor(usage_after))):
                     raise BackendError("invalid_input")
                 if (
                     surface not in ("explorer", "inbox", "system")
@@ -787,6 +791,8 @@ class App:
                 elif surface == "inbox" and payload["object_kind"] == "revision_proposal_revision":
                     proposal_id, revision = proposal_coordinates(payload["reference"], payload["revision"])
                     result = await read_review_detail(self.backend, proposal_id, revision, frontier, usage_after)
+                elif with_usage:
+                    result = await read_procedure_detail(self.backend, payload["reference"], frontier, payload["revision"], usage_after)
                 elif payload["object_kind"] in DETAIL_KINDS and (
                     surface == "explorer" or payload["object_kind"] in NATIVE_DETAIL_KINDS
                 ):
@@ -1017,6 +1023,7 @@ def present_detail(templates, result, surface):
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
             core_anchor=result.get("core_anchor"), core_review_pair=result.get("core_review_pair"),
             base_comparison=result.get("base_comparison"), usage_continuing=result.get("usage_continuing", False),
+            usage_loaded="procedure_usage" in result, procedure_usage=result.get("procedure_usage"),
             acceptance_request_id=_request_id() if result.get("web_accept_available") else None,
             disposition_request_id=_request_id() if result.get("web_disposition_available") else None,
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),

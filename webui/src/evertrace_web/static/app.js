@@ -307,11 +307,11 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
     {
       kind: "detail",
       reference: item.surface === "inbox" && item.kind === "revision_proposal_revision" ? item.object : item.key,
-      frontier,
+      frontier: item.usagePage?.after ? item.usagePage.frontier : frontier,
       revision: item.revision || null,
       surface: item.surface || "explorer",
       object_kind: item.kind,
-      ...(item.usageAfter ? { usage_after: item.usageAfter } : {}),
+      ...(item.usagePage ? { usage_after: item.usagePage.after } : {}),
     },
     controller.signal,
   );
@@ -319,6 +319,7 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
   if (result.conflict) {
     $("detail-body").textContent = "记录已变化，请重新选择；没有改用当前版本。";
     $("detail-ref").textContent = "";
+    if (item.usagePage) state.selected = { ...state.selected, usagePage: null };
     return;
   }
   if (preserveDraft) renderDetailDraft($("detail-body"), result.html);
@@ -334,23 +335,22 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
   $("detail-body").scrollTop = scroll;
   if (item.surface && !result.selection) state.selected = null;
 }
-async function showProposalUsagePage(button) {
-  const item = state.selected, panel = button.closest("[data-proposal-usage]");
-  if (!state.active || document.hidden || item?.surface !== "inbox" || item.kind !== "revision_proposal_revision" || !panel) return;
-  const usageAfter = button.dataset.cursor || null;
-  const frontier = usageAfter ? button.dataset.frontier : state.frontier;
+async function showProcedureUsagePage(button) {
+  const item = state.selected, panel = button.closest("[data-procedure-usage]");
+  if (!state.active || document.hidden || !item?.revision || !panel) return;
+  const usagePage = { after: button.dataset.cursor || null, frontier: button.dataset.frontier || null };
   cancel();
   const controller = new AbortController();
   state.controller = controller;
-  state.selected = { ...item, usageAfter };
+  state.selected = { ...item, usagePage };
   panel.textContent = "正在复核使用台账…";
   try {
-    await detail(state.selected, frontier, controller, $("detail-body").scrollTop);
+    await detail(state.selected, state.frontier, controller, $("detail-body").scrollTop);
     if (state.controller === controller && !document.hidden) {
-      $("detail-body").querySelector("[data-proposal-usage]")?.focus({ preventScroll: true });
+      $("detail-body").querySelector("[data-procedure-usage]")?.focus({ preventScroll: true });
     }
   } catch {
-    if (state.controller === controller && !controller.signal.aborted) panel.textContent = "无法继续读取使用台账；请重新选择提案。";
+    if (state.controller === controller && !controller.signal.aborted) panel.textContent = "无法读取使用台账；请重新选择记录。";
   } finally {
     if (state.controller === controller) state.controller = null;
   }
@@ -1441,7 +1441,7 @@ $("detail-body").oninput = (event) => {
   if (button.disabled || !editor.hasAttribute("data-proposal-draft")) cancel();
   editor.dataset.proposalDraft = "";
   // Draft polling checks the proposal, not each Usage endpoint; do not retain that separately gated page.
-  editor.closest("[data-proposal-review]")?.querySelector("[data-proposal-usage]")?.remove();
+  editor.closest("[data-proposal-review]")?.querySelector("[data-procedure-usage]")?.remove();
   button.disabled = false;
   editor.querySelector(`[data-${kind}-edit-content]`).replaceChildren();
   editor.querySelector(`[data-${kind}-edit-status]`).textContent = "";
@@ -1452,7 +1452,7 @@ $("detail-body").onclick = (event) => {
     [data-archive-next], [data-archive-first], [data-archive-up], [data-content-open],
     [data-content-nav], [data-revisions-open], [data-revisions-next], [data-detail-open],
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
-    [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-proposal-usage-page],
+    [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
     [data-nav-back], [data-compare-base], [data-compare-key], [data-compare-side],
     [data-result-base], [data-result-compare], [data-submit-atom-correction], [data-submit-support-deprecate], [data-submit-support-replace],
     [data-compare-first], [data-compare-next], [data-compiled-first], [data-compiled-next], [data-compiled-refresh]`,
@@ -1520,8 +1520,8 @@ $("detail-body").onclick = (event) => {
     });
     return;
   }
-  if (button.hasAttribute("data-proposal-usage-page")) {
-    void showProposalUsagePage(button);
+  if (button.hasAttribute("data-procedure-usage-page")) {
+    void showProcedureUsagePage(button);
     return;
   }
   if (button.hasAttribute("data-proposal-confirm")) confirmProposal(button);

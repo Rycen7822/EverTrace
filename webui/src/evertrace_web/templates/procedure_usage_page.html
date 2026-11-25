@@ -1,0 +1,37 @@
+{% from 'semantic_content.html' import exact_work_link %}
+{% macro procedure_usage_page(usage, frontier, continuing, loaded=true, review=false) %}
+  {% set title = '精确基准的使用台账' if review else '所选 Procedure 修订的使用台账' %}
+  <section class="semantic-section" aria-label="{{ title }}" data-procedure-usage tabindex="-1">
+    {% if review %}<h4>{{ title }}</h4>{% else %}<h3>{{ title }}</h3>{% endif %}
+    {% if review %}<p>仅对应基准修订，不是候选稿的使用记录，也不是能力覆盖。</p>
+    {% else %}<p>仅对应所选修订，不代表当前效果，也不把返回当作阅读或采用。</p>{% endif %}
+    {% if not loaded %}
+      <button class="button" type="button" data-procedure-usage-page>读取此修订的使用台账</button>
+    {% elif usage and usage.content_state == 'ready' %}
+      {% if usage.partial %}<p>仅显示本次可核实的记录；其余未知，不给出总数。</p>{% endif %}
+      {% for row in usage.records %}
+      <section>
+        <p>{{ row.stage }} · {{ exact_work_link('procedure_usage_revision', row.revision_id, row.usage_id) }}</p>
+        <dl class="observation-facts">
+          <dt>eligible</dt><dd>{{ row.eligible }}</dd>
+          <dt>routed</dt><dd>{{ '未知' if row.routed is none else '是' if row.routed else '否' }}</dd>
+          <dt>exposed（已返回）</dt><dd>{{ '未知' if row.exposed is none else '是' if row.exposed else '否' }}</dd>
+          <dt>action_aligned</dt><dd>{{ row.action_aligned }}</dd>
+          <dt>verifier_aligned</dt><dd>{{ row.verifier_aligned }}</dd>
+          <dt>outcome_supported</dt><dd>{{ row.outcome_supported }}</dd>
+        </dl>
+      </section>
+      {% else %}
+      <p>{{ '本页没有可展示的记录。' if usage.partial or usage.next_cursor or continuing else
+        '该基准没有已记录的使用。' if review else '所选修订没有已记录的使用。' }}</p>
+      {% endfor %}
+      {% if usage.next_cursor %}
+      <button class="button" type="button" data-procedure-usage-page data-cursor="{{ usage.next_cursor }}"
+        data-frontier="{{ frontier }}">继续读取使用记录</button>
+      {% endif %}
+    {% else %}<p>{{ '未取得此精确基准的使用台账；不是零次使用。' if review else '未取得所选修订的使用台账；不是零次使用。' }}</p>{% endif %}
+    {% if continuing or (loaded and (not usage or usage.content_state != 'ready')) %}
+    <button class="button" type="button" data-procedure-usage-page>从头读取台账</button>
+    {% endif %}
+  </section>
+{% endmacro %}

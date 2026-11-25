@@ -6,6 +6,7 @@
 {% set detail = item.get('semantic_detail') %}
 {% set evidence = item.get('evidence_detail') %}
 {% from 'source_time.html' import source_time %}
+{% from 'procedure_usage_page.html' import procedure_usage_page %}
 {% set source_context = item.get('source_context') %}
 {% set research = item.object_kind in ('experiment_run', 'result_evidence') %}
 {% set typed_fact = item.object_kind in (
@@ -59,6 +60,9 @@
         data-request-id="{{ correction_request_id }}">提交修正提案</button>
     </details>
   {% endif %}
+{% endif %}
+{% if item.object_kind == 'procedure_revision' and detail and detail.state in ('ready', 'too_large') %}
+{{ procedure_usage_page(procedure_usage, frontier, usage_continuing, loaded=usage_loaded) }}
 {% endif %}
 {% if detail and detail.state in ('ready', 'too_large') and not research and item.object_kind != 'work_artifact' %}
 <div class="chunk-controls">

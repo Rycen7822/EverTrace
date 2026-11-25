@@ -141,6 +141,31 @@ async def read_procedure_usages(backend, revision, frontier, identity, after=Non
     return page
 
 
+async def read_procedure_detail(backend, reference, frontier, revision, usage_after):
+    result = await read_record_detail(backend, reference, frontier, revision, "procedure_revision")
+    if not result.get("items"):
+        return result
+    item = result["items"][0]
+    if item["semantic_detail"]["state"] not in ("ready", "too_large"):
+        return result
+    observed, identity = result["read_boundary"]
+    if usage_after is not None and observed != frontier:
+        return {"kind": "conflict"}
+    usage = await read_procedure_usages(backend, revision, observed, identity, usage_after)
+    # The page is fetched after the body; verify that the original selection is still readable.
+    check = await backend.read_record_window(reference, revision, data_identity=identity)
+    if check["kind"] == "conflict":
+        return check
+    page = check["page"]
+    selected = page["selection"]
+    if (page["content_state"] != "ready" or (page["state"]["frontier"], page["state"]["data_identity"]) != (observed, identity)
+        or not selected or (selected["object_kind"], selected["object_ref"], selected["revision_ref"])
+        != ("procedure_revision", item["object_ref"], revision)):
+        return {"kind": "conflict"}
+    result.update(frontier=observed, procedure_usage=usage, usage_continuing=usage_after is not None)
+    return result
+
+
 async def read_usage_detail(backend, reference, frontier, revision, object_kind):
     try:
         async with asyncio.timeout(2):
