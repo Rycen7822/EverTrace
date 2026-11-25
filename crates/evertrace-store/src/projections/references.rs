@@ -186,6 +186,7 @@ impl JournalAdmissionState {
         mut budget: ReadDependencyBudget,
         retained: &[ObjectRow],
         checkpoint_tools: &[RevisionId],
+        result_fence: Option<u64>,
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<ReferenceReadContext>, StoreError>
@@ -294,6 +295,43 @@ impl JournalAdmissionState {
             let refs = source_references_for(root, &value);
             (Some(value), refs)
         };
+        if let Some(JournalPayload::ResultEvidenceRecorded(result)) = payload.as_ref() {
+            let fence = result_fence
+                .filter(|end| (root.source_event_seq..=state.frontier).contains(end))
+                .ok_or(StoreError::StoreCorrupt)?;
+            for id in &result.raw_artifact_refs {
+                refs.remove(&id.to_string());
+                let (head, head_seq) = self
+                    .work_artifacts
+                    .get(id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let (mut artifact, mut seq) = (head, *head_seq);
+                loop {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(StoreError::Io);
+                    }
+                    budget.rows += 1;
+                    if budget.rows > READ_DEPENDENCY_LIMIT || std::time::Instant::now() >= deadline
+                    {
+                        return Ok(O::TooLarge);
+                    }
+                    if seq <= fence {
+                        refs.insert(artifact.revision.revision_id.to_string());
+                        break;
+                    }
+                    let previous = artifact
+                        .revision
+                        .parent_revision_id
+                        .and_then(|parent| self.artifact_revisions.get(&parent))
+                        .filter(|(value, previous_seq)| {
+                            value.work_artifact_id == *id && *previous_seq < seq
+                        })
+                        .ok_or(StoreError::StoreCorrupt)?;
+                    artifact = &previous.0;
+                    seq = previous.1;
+                }
+            }
+        }
         if let Some(JournalPayload::WorkCheckpointRecorded(checkpoint)) = payload.as_ref() {
             use evertrace_domain::work::{ArtifactActor, WorkArtifactKind};
             for revision in checkpoint_tools {

@@ -593,6 +593,18 @@ impl SqliteState {
         })
     }
 
+    /// The Result inputs are fixed at the end of its admitted command, not at an event's ordinal.
+    pub(crate) fn result_command_end(&self, seq: u64) -> Result<u64, StoreError> {
+        self.with_connection(|connection| {
+            let end: Vec<u8> = connection.query_row(
+                "SELECT seq FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
+                     WHERE seq=?1 AND event_type='result_evidence_recorded_v1') ORDER BY ordinal DESC LIMIT 1",
+                [seq.to_be_bytes().as_slice()], |row| row.get(0),
+            ).map_err(|_| StoreError::StoreCorrupt)?;
+            seq_from_blob(&end)
+        })
+    }
+
     /// The admitting evidence command contains exactly one observation, regardless of event order.
     pub(crate) fn source_revision_capture_witness(
         &self,

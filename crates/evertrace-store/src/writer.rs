@@ -1857,6 +1857,16 @@ impl JournalWriter {
             } else {
                 Vec::new()
             };
+            let result_fence = if let Some(root) = source.selected.as_ref()
+                && root.object_kind.as_deref() == Some("result_evidence")
+            {
+                Some(
+                    self.lock_sqlite()?
+                        .result_command_end(root.source_event_seq)?,
+                )
+            } else {
+                None
+            };
             self.admission_state.reference_metadata_context(
                 reference,
                 after,
@@ -1865,6 +1875,7 @@ impl JournalWriter {
                 budget,
                 &retained,
                 &checkpoint_tools,
+                result_fence,
                 cancelled,
                 deadline,
             )

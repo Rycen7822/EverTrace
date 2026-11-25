@@ -65,7 +65,8 @@
 <button class="button" type="button" data-link-key="{{ value.experiment_run_id }}"
   data-revision="{{ value.experiment_run_revision_id }}" data-object="{{ value.experiment_run_id }}"
   data-kind="experiment_run">读取对应 Run 的精确条件</button>
-{{ text_list('原始产物引用', value.raw_artifact_refs) }}
+{{ text_list('原始产物标识', value.raw_artifact_refs) }}
+{% if value.raw_artifact_refs %}<p class="muted">在「来源与直接关联」中打开结果入账时的产物修订，不跟随当前版本。</p>{% endif %}
 {{ text_list('受保护输入 CAS 引用', value.raw_cas_refs) }}
 {{ text_list('解析器输入产物', value.parser_receipt.input_artifact_refs) }}
 {{ text_list('解析器输入 CAS', value.parser_receipt.input_cas_refs) }}
