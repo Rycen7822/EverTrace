@@ -545,14 +545,26 @@ fn source_sequence_scope(
     })
 }
 
-fn prefix_count_limit(selection: MemoryScopeSelection, context: &SearchContext) -> Option<u32> {
-    let facets = &context.query_facets;
+fn source_prefix_bound(
+    selection: MemoryScopeSelection,
+    raw: &str,
+    text: &str,
+    facets: &QueryFacetSet,
+    protected: &BTreeSet<ProtectedFacet>,
+) -> Option<(evertrace_domain::ids::SourceObservationId, u64)> {
+    let [
+        TemporalQualifier::SourceSequenceAtMost {
+            source_ref,
+            sequence,
+        },
+    ] = facets.temporal_qualifiers.as_slice()
+    else {
+        return None;
+    };
     // This exact metadata domain has no lexical, relation, lifecycle, or shard predicate.
     (selection == MemoryScopeSelection::All
         && facets.count_unit() == Some(CountUnit::SourceObservation)
-        && matches!(facets.temporal_qualifiers.as_slice(),
-            [TemporalQualifier::SourceSequenceAtMost { source_ref, .. }]
-                if context.protected_query == source_ref.to_string())
+        && text == source_ref.to_string()
         && facets.parse_status == FacetParseStatus::Complete
         && facets.polarity == Polarity::Positive
         && facets.source_boundary.is_none()
@@ -563,9 +575,45 @@ fn prefix_count_limit(selection: MemoryScopeSelection, context: &SearchContext) 
         && facets.condition_literals.is_empty()
         && facets.explicit_exclusions.is_empty()
         && facets.relation_requirements.is_empty()
-        && context.protected_facets.is_empty()
-        && context.raw_query == context.protected_query)
-        .then_some(context.budget.candidates_remaining)
+        && protected.is_empty()
+        && raw == text)
+        .then_some((*source_ref, *sequence))
+}
+
+fn source_prefix_roots(
+    snapshot: &ProjectionSnapshot,
+    index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
+    anchor: evertrace_domain::ids::SourceObservationId,
+    through: u64,
+    deadline: std::time::Instant,
+) -> Option<BTreeSet<String>> {
+    let reference = anchor.to_string();
+    let receipt = source_receipt(index, &reference)?;
+    let mut roots = BTreeSet::from([reference]);
+    // The descriptor selects the work to authorize; it does not verify continuity, coverage or read permission.
+    for row in snapshot
+        .data_rows()
+        .filter(|row| row.object_kind.as_deref() == Some("source_receipt"))
+    {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let JournalPayload::SourceReceiptRecorded(candidate) =
+            serde_json::from_str(row.payload_json.as_deref()?).ok()?
+        else {
+            return None;
+        };
+        if candidate.source_instance_id == receipt.source_instance_id
+            && candidate.source_revision == receipt.source_revision
+            && candidate.source_sequence <= through
+        {
+            roots.insert(candidate.source_observation_id.to_string());
+            if roots.len() > NATIVE_SEARCH_CANDIDATES as usize {
+                return None;
+            }
+        }
+    }
+    Some(roots)
 }
 
 fn source_receipt(
@@ -2241,6 +2289,19 @@ impl HumanGovernanceService {
                     }
                     Some(roots)
                 });
+            let prefix = source_prefix_bound(
+                query.selection,
+                &query.text,
+                &protected.text,
+                facets,
+                &protected.protected_facets,
+            );
+            let exact_sources = exact_sources.or_else(|| {
+                prefix.map(|(anchor, through)| {
+                    source_prefix_roots(&snapshot, &index, anchor, through, deadline)
+                        .unwrap_or_default()
+                })
+            });
             let closed_sources = exact_sources.is_some();
             let (task_id, repository_id, worktree_id) = match query.selection.boundary() {
                 Some(ScopeBoundary::Task { task_id }) => (Some(task_id), None, None),
@@ -2472,6 +2533,11 @@ impl HumanGovernanceService {
                     Err(export::Failure::Denied) => {}
                     Err(_) => unavailable = true,
                 }
+            }
+            if prefix.is_some() && refs.is_empty() {
+                let mut page = cursor_unavailable(snapshot.frontier, "count_domain_unverified");
+                page.result.projection_frontier = projection_frontier;
+                return Ok(page);
             }
             if (source_order && closed_sources && refs.is_empty())
                 || source_comparison.is_some_and(|targets| {
@@ -2773,7 +2839,7 @@ impl HumanGovernanceService {
                 &index,
                 &refs,
                 &context.query_facets,
-                prefix_count_limit(query.selection, &context),
+                prefix.map(|_| context.budget.candidates_remaining),
                 closed_sequence,
                 deadline,
             );
