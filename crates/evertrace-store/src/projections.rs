@@ -3107,6 +3107,7 @@ pub struct StoredFieldsContext {
     pub selected_usage_current: Option<bool>,
     pub support_contract_ref: Option<RevisionId>,
     pub current_support_validation: Option<RevisionId>,
+    pub current_degraded_support: Option<evertrace_domain::query::CurrentDegradedSupport>,
 }
 
 impl StoredFieldsContext {
@@ -7539,6 +7540,7 @@ impl JournalAdmissionState {
             selected_usage_current: None,
             support_contract_ref: None,
             current_support_validation: None,
+            current_degraded_support: None,
         };
         let Some(root) = selected else {
             return Ok(Outcome::Page(Box::new(context)));
@@ -7906,6 +7908,29 @@ impl JournalAdmissionState {
             .iter()
             .find(|row| row.row_id == root_id)
             .cloned();
+        // Current support can be disclosed without disclosing the frozen references that were deleted.
+        if let Some((_, validation)) = cohort
+            && context.current_support_validation == Some(validation.validation_revision_id)
+            && context.selected.is_some()
+            && validation
+                .invalid_or_missing_refs
+                .iter()
+                .any(|id| semantic::is_forgotten_atom(self.deletions.events(), id))
+            && !validation.surviving_support_refs.is_empty()
+            && validation.surviving_support_refs.iter().all(|id| {
+                let id = id.to_string();
+                context.rows.iter().any(|row| {
+                    row.object_kind.as_deref() == Some("atom_revision")
+                        && row.current_revision_id.as_deref() == Some(id.as_str())
+                })
+            })
+        {
+            context.current_degraded_support =
+                Some(evertrace_domain::query::CurrentDegradedSupport {
+                    dependency_generation: validation.dependency_generation,
+                    surviving_support_refs: validation.surviving_support_refs.clone(),
+                });
+        }
         // Only the read selection uses the existing projection coordinate as its reference.
         // Keep persisted/filter input rows canonical: a projection is not a new public object.
         if let Some(row) = &mut context.selected

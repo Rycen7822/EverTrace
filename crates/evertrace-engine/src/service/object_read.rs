@@ -1130,6 +1130,7 @@ impl EngineService {
             return Ok(Outcome::Conflict(current.state.frontier));
         } else if before.analysis_entry() != current.analysis_entry()
             || before.current_support_validation != current.current_support_validation
+            || before.current_degraded_support != current.current_degraded_support
         {
             return Ok(Outcome::Conflict(current.state.frontier));
         } else {
@@ -1149,6 +1150,7 @@ impl EngineService {
                 ) {
                     info = evertrace_domain::query::ExactRecordInfo::GlobalSupport {
                         current_validation: current.current_support_validation,
+                        degraded: current.current_degraded_support,
                     };
                 }
                 result.info = Some(info);

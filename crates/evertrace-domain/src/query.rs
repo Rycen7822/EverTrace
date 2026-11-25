@@ -3327,6 +3327,8 @@ pub enum ExactRecordInfo {
     /// Association from the current support map, not a grant to read the event body.
     GlobalSupport {
         current_validation: Option<RevisionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded: Option<CurrentDegradedSupport>,
     },
     /// A declared source with the same protected CAS payload, not a producer, verification or read grant.
     Artifact {
@@ -3345,6 +3347,26 @@ pub enum ExactRecordInfo {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         analysis_entry: Option<ExactRecordRef>,
     },
+}
+
+/// Authorized surviving inputs of the current valid event after Forget, never the frozen event body.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentDegradedSupport {
+    pub dependency_generation: u64,
+    pub surviving_support_refs: Vec<RevisionId>,
+}
+
+impl CurrentDegradedSupport {
+    fn validate(&self) -> bool {
+        self.dependency_generation > 0
+            && !self.surviving_support_refs.is_empty()
+            && self.surviving_support_refs.len() <= 256
+            && self
+                .surviving_support_refs
+                .windows(2)
+                .all(|refs| refs[0] < refs[1])
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3409,14 +3431,21 @@ impl ExactRecordWindow {
                                 })
                         }
                         ExactRecordInfo::Semantic { .. } => true,
-                        ExactRecordInfo::GlobalSupport { .. } => {
-                            self.selection.as_ref().is_some_and(|selected| {
-                                matches!(
-                                    selected.object_kind.as_str(),
-                                    "global_support_contract" | "global_support_validation"
-                                )
-                            })
-                        }
+                        ExactRecordInfo::GlobalSupport {
+                            current_validation,
+                            degraded,
+                        } => self.selection.as_ref().is_some_and(|selected| {
+                            let contract = selected.object_kind == "global_support_contract";
+                            (contract || selected.object_kind == "global_support_validation")
+                                && degraded.as_ref().is_none_or(|support| {
+                                    self.window.is_none()
+                                        && current_validation.is_some_and(|revision| {
+                                            contract
+                                                || selected.revision_ref == revision.to_string()
+                                        })
+                                        && support.validate()
+                                })
+                        }),
                         ExactRecordInfo::CurrentRecall {
                             active_retrieval_request_id,
                         } => {

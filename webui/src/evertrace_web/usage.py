@@ -306,8 +306,15 @@ async def _read_support(backend, reference, frontier, revision, object_kind):
     result = await read_record_detail(backend, reference, frontier, revision, object_kind, data_identity=identity)
     if result["kind"] == "conflict" or not result["items"]:
         return result
-    detail = result["items"][0]["semantic_detail"]
+    item = result["items"][0]
+    detail = item["semantic_detail"]
+    info = origin["info"] or {}
     if detail["state"] != "ready":
+        if info.get("kind") == "global_support" and info.get("degraded") is not None:
+            reply = await backend.read_record_window(reference, revision, data_identity=identity, selection=origin["selection"])
+            if reply["kind"] == "conflict" or not _same_page(origin, reply["page"]):
+                return {"kind":"conflict"}
+            item["current_degraded_support"] = {**info["degraded"], "validation_revision":info["current_validation"]}
         return result
     content, value = detail["content"], detail["content"]["value"]
     seals.append((reference, revision, origin))
@@ -329,8 +336,7 @@ async def _read_support(backend, reference, frontier, revision, object_kind):
         current.update({"state":now["content_state"], "metadata":now["metadata"]})
     if origin["content_state"] != "ready":
         return {"kind":"conflict"}
-    info = origin["info"]
-    if info["kind"] != "global_support":
+    if info.get("kind") != "global_support":
         raise BackendError("invalid_read_response")
     selected = info["current_validation"]
     event = {"state":"unavailable"}
