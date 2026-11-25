@@ -2761,7 +2761,7 @@ impl CompiledProjectionReader {
                     items: context.items,
                     scope_available: context.scope_available,
                     complete: context.complete,
-                    matching_count: context.matching_count,
+                    matching_count: None,
                     next_cursor,
                 }))
             }
@@ -2782,7 +2782,7 @@ impl CompiledProjectionReader {
                 if frontier != context.frontier {
                     return Ok(Err(context.frontier));
                 }
-                self.compiled_entries_page(query, context, state.data_identity)
+                self.compiled_entries_page(query, context, state.data_identity, offset == 0)
                     .await
             }
         };
@@ -2801,9 +2801,12 @@ impl CompiledProjectionReader {
         query: CompiledProjectionQuery,
         context: evertrace_store::projections::CompiledEntriesContext,
         data_identity: ReadDataIdentity,
+        from_start: bool,
     ) -> Result<Result<CompiledProjectionPage, u64>, ErrorCode> {
+        use HumanContentState as S;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut entries = Vec::new();
+        let mut complete = context.complete;
         for source in context.sources {
             let mut entry = CompiledSourceMetadata {
                 revision_ref: source.revision,
@@ -2820,33 +2823,36 @@ impl CompiledProjectionReader {
                 let state = self
                     .compiled_source_access(reference, context.frontier, data_identity, deadline)
                     .await;
-                if state != HumanContentState::Ready {
+                if state != S::Ready {
                     entry.state = state;
-                    break;
+                    if state != S::TooLarge {
+                        break;
+                    }
                 }
             }
-            entries.push(entry);
+            if matches!(entry.state, S::Ready | S::TooLarge) {
+                entries.push(entry);
+            } else {
+                complete = false;
+            }
         }
-        let title_readable = entries.iter().any(|entry| {
-            !entry.contextual
-                && matches!(
-                    entry.state,
-                    HumanContentState::Ready | HumanContentState::TooLarge
-                )
+        let title_readable = entries.iter().any(|entry| !entry.contextual);
+        // Only this window was authorized. A compiler count or a partially opened view is not a readable total.
+        let matching_count = (from_start && complete && context.next_offset.is_none())
+            .then_some(entries.len() as u64);
+        let metadata = context.metadata.map(|mut value| {
+            if matching_count.is_none() || value.source_count != matching_count {
+                value.source_count = None;
+                value.render_identity = None;
+            }
+            value
         });
-        let complete = context.complete
-            && entries.iter().all(|entry| {
-                matches!(
-                    entry.state,
-                    HumanContentState::Ready | HumanContentState::TooLarge
-                )
-            });
-        let state = if context.metadata.is_none() {
-            HumanContentState::Missing
-        } else if !context.scope_available || !context.complete && entries.is_empty() {
-            HumanContentState::Unavailable
+        let state = if metadata.is_none() {
+            S::Missing
+        } else if !context.scope_available || !complete && entries.is_empty() {
+            S::Unavailable
         } else {
-            HumanContentState::Ready
+            S::Ready
         };
         let next_cursor = compiled_cursor(
             &query,
@@ -2860,12 +2866,12 @@ impl CompiledProjectionReader {
             frontier: context.frontier,
             data_identity,
             query,
-            metadata: context.metadata,
+            metadata,
             title: title_readable.then_some(context.title).flatten(),
             state,
             scope_available: context.scope_available,
             complete,
-            matching_count: context.matching_count,
+            matching_count,
             entries,
             next_cursor,
         }))

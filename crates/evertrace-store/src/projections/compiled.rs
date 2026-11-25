@@ -18,13 +18,15 @@ impl CompiledProjectionData {
                 kind: K::Wiki,
                 compiler_version: Some(v.compiler_version),
                 source_watermark: v.source_watermark,
-                source_count: u64::try_from(
-                    v.source_atom_ids
-                        .len()
-                        .checked_add(v.source_episode_ids.len())
-                        .ok_or(StoreError::StoreCorrupt)?,
-                )
-                .map_err(|_| StoreError::StoreCorrupt)?,
+                source_count: Some(
+                    u64::try_from(
+                        v.source_atom_ids
+                            .len()
+                            .checked_add(v.source_episode_ids.len())
+                            .ok_or(StoreError::StoreCorrupt)?,
+                    )
+                    .map_err(|_| StoreError::StoreCorrupt)?,
+                ),
                 render_identity: Some(v.rendered_blob_ref),
             },
             Self::Core(v) => M {
@@ -32,8 +34,10 @@ impl CompiledProjectionData {
                 kind: K::Core,
                 compiler_version: None,
                 source_watermark: v.source_watermark,
-                source_count: u64::try_from(v.active_membership_revision_ids.len())
-                    .map_err(|_| StoreError::StoreCorrupt)?,
+                source_count: Some(
+                    u64::try_from(v.active_membership_revision_ids.len())
+                        .map_err(|_| StoreError::StoreCorrupt)?,
+                ),
                 render_identity: None,
             },
         })
@@ -70,7 +74,6 @@ pub struct CompiledDirectoryContext {
     pub items: Vec<evertrace_domain::query::CompiledProjectionMetadata>,
     pub scope_available: bool,
     pub complete: bool,
-    pub matching_count: Option<u64>,
     pub next_key: Option<String>,
 }
 
@@ -89,7 +92,6 @@ pub struct CompiledEntriesContext {
     pub title: Option<String>,
     pub scope_available: bool,
     pub complete: bool,
-    pub matching_count: Option<u64>,
     pub sources: Vec<CompiledSourceReference>,
     pub next_offset: Option<u64>,
 }
@@ -125,7 +127,6 @@ impl JournalAdmissionState {
             title: None,
             scope_available: scope.available,
             complete: scope.available && scope.complete,
-            matching_count: None,
             sources: Vec::new(),
             next_offset: None,
         };
@@ -145,18 +146,16 @@ impl JournalAdmissionState {
         if !scope.available {
             return Ok(context);
         }
-        let mut count = 0_u64;
         let mut position = 0_u64;
         let mut next_offset = None;
         let mut visit = |source: Option<CompiledSourceReference>| -> Result<(), StoreError> {
-            if let Some(source) = source {
-                count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
-                if position >= offset {
-                    if context.sources.len() < limit {
-                        context.sources.push(source);
-                    } else if next_offset.is_none() {
-                        next_offset = Some(position);
-                    }
+            if position >= offset
+                && let Some(source) = source
+            {
+                if context.sources.len() < limit {
+                    context.sources.push(source);
+                } else if next_offset.is_none() {
+                    next_offset = Some(position);
                 }
             }
             // Cursors address the published slots, even when a Core Atom is no longer current.
@@ -272,7 +271,6 @@ impl JournalAdmissionState {
             return Err(StoreError::InvalidInput);
         }
         context.next_offset = next_offset;
-        context.matching_count = context.complete.then_some(count);
         Ok(context)
     }
 
@@ -302,7 +300,6 @@ impl JournalAdmissionState {
             items: Vec::new(),
             scope_available: scope.available,
             complete: scope.available && scope.complete,
-            matching_count: None,
             next_key: None,
         };
         if !scope.available {
@@ -327,12 +324,17 @@ impl JournalAdmissionState {
                 }
                 scanned = row.row_id.clone();
                 let value = compiled_projection_data(&row)?.ok_or(StoreError::StoreCorrupt)?;
-                let metadata = value.metadata()?;
+                let mut metadata = value.metadata()?;
                 if metadata.kind != *projection || metadata.source_watermark > self.frontier {
                     return Err(StoreError::StoreCorrupt);
                 }
                 match self.compiled_scope_includes(&value, &scope, *selection, *include_global) {
-                    Some(true) => page.items.push(metadata),
+                    Some(true) => {
+                        // The directory has not authorized the published input cohort.
+                        metadata.source_count = None;
+                        metadata.render_identity = None;
+                        page.items.push(metadata);
+                    }
                     Some(false) => {}
                     None => page.complete = false,
                 }
@@ -346,10 +348,6 @@ impl JournalAdmissionState {
             page.next_key = page.items.last().map(|item| item.reference.clone());
         } else if !ended && !scanned.is_empty() {
             page.next_key = Some(scanned);
-        }
-        // A partial directory does not invent a scope total or reuse global stats.
-        if after.is_none() && ended && page.complete {
-            page.matching_count = Some(page.items.len() as u64);
         }
         Ok(page)
     }

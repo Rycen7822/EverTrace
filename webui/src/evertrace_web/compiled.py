@@ -33,13 +33,17 @@ async def _read_compiled(backend, query, frontier, after):
                     entry["item"] = item
             else:
                 entry["state"] = "missing"
-        entries.append(entry)
+        if entry["state"] in ("ready", "too_large"):
+            entries.append(entry)
     # Includes membership permission, source selection and incarnation, after all body decoding.
     final = await backend.compiled(query, frontier, after)
     if final != original:
         return {"kind":"conflict"}
-    projected = {**page, "entries":entries,
-        "complete":page["complete"] and all(entry["state"] in ("ready", "too_large") for entry in entries)}
+    projected = {**page, "entries":entries}
+    if len(entries) != len(page["entries"]):
+        metadata = page["metadata"]
+        projected.update(complete=False, matching_count=None,
+            metadata={**metadata, "source_count":None, "render_identity":None} if metadata else None)
     if not any(not entry["contextual"] and entry["item"] for entry in entries):
         projected["title"] = None
     return {**original, "page":projected}
