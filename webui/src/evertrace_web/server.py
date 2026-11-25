@@ -747,10 +747,12 @@ class App:
                 if result["kind"] == "conflict":
                     data = {"conflict": True}
                 elif (candidate := result.get(edit_key + "_preview")) is not None and result["confirmation_digest"]:
+                    item = result["item"]
+                    original = item["proposal_review"]["proposal"]["payload"]["value"]["draft"]
                     data = {"html": self.templates.get_template("proposal_edit.html").render(
                         proposal=proposal, revision=revision, frontier=result["frontier"], digest=result["confirmation_digest"],
-                        edit=edit, candidate=candidate, request_id=_request_id(), base=result["item"]["proposal"].get("base_revision_id"),
-                        target=edit_key.removesuffix("_edit"),
+                        edit=edit, original=original, candidate=candidate, request_id=_request_id(),
+                        base=item["proposal"].get("base_revision_id"), target=edit_key.removesuffix("_edit"),
                     )}
                 else:
                     data = {"unavailable": True}
