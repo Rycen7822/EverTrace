@@ -36,9 +36,9 @@
 <section class="semantic-section"><h3>工作产物</h3>
 {% for artifact in value.work_artifact_refs %}
 <button class="text-button" type="button" data-link-key="{{ artifact }}" data-object="{{ artifact }}"
-  data-kind="work_artifact">读取产物 {{ artifact }}</button>
+  data-kind="work_artifact">查看当前产物目录 {{ artifact }}</button>
 {% else %}<p class="muted">未记录。</p>{% endfor %}
-<p class="muted">产物 ID 打开其当前修订；历史内容需从产物记录的来源与关联中选择精确修订。</p>
+{% if value.work_artifact_refs %}<p class="muted">在「来源与直接关联」中打开所选 Run 入账时的产物修订。</p>{% endif %}
 </section>
 <p>创建时间（微秒）：{{ value.created_at_us }}</p>
 <p>开始：{{ value.started_at_us if value.started_at_us is not none else '未记录' }} ·

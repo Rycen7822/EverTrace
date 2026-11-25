@@ -1872,10 +1872,12 @@ impl EngineService {
                     S::Unavailable
                 });
             } else {
-                let result_inputs = page
-                    .selection
-                    .as_ref()
-                    .is_some_and(|source| source.object_kind == "result_evidence");
+                let research_artifact_links = page.selection.as_ref().is_some_and(|source| {
+                    matches!(
+                        source.object_kind.as_str(),
+                        "experiment_run" | "result_evidence"
+                    )
+                });
                 for (record, context) in page.records.iter_mut().zip(context.targets.iter()) {
                     if let Some(context) = context
                         && let Err(error) = fields_access(writer, context, report, deadline).await
@@ -1888,8 +1890,8 @@ impl EngineService {
                         record.metadata = None;
                     }
                 }
-                // This exact revision was derived by the reader, not a coordinate declared by the Result.
-                if result_inputs
+                // An unreadable derived artifact revision must not be echoed as a declared coordinate.
+                if research_artifact_links
                     && page.records.iter().any(|record| {
                         record.stable_key.starts_with("object:work:work_artifact:")
                             && record.content_state != S::Ready

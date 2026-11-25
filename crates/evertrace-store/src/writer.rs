@@ -1857,12 +1857,14 @@ impl JournalWriter {
             } else {
                 Vec::new()
             };
-            let result_fence = if let Some(root) = source.selected.as_ref()
-                && root.object_kind.as_deref() == Some("result_evidence")
-            {
+            let research_fence = if let Some(root) = source.selected.as_ref()
+                && matches!(
+                    root.object_kind.as_deref(),
+                    Some("experiment_run" | "result_evidence")
+                ) {
                 Some(
                     self.lock_sqlite()?
-                        .result_command_end(root.source_event_seq)?,
+                        .research_command_end(root.source_event_seq)?,
                 )
             } else {
                 None
@@ -1875,7 +1877,7 @@ impl JournalWriter {
                 budget,
                 &retained,
                 &checkpoint_tools,
-                result_fence,
+                research_fence,
                 cancelled,
                 deadline,
             )

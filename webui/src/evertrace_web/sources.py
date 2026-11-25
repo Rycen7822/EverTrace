@@ -258,8 +258,8 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
             selection = page["selection"]
             row["phase_review"] = (selection is not None and selection["object_kind"] == "work_episode"
                 and row["object_kind"] == "work_artifact")
-            row["recorded_result_input"] = (selection is not None and selection["object_kind"] == "result_evidence"
-                and row["object_kind"] == "work_artifact")
+            row["research_artifact_owner"] = (selection["object_kind"] if selection is not None
+                and selection["object_kind"] in ("experiment_run", "result_evidence") and row["object_kind"] == "work_artifact" else None)
             row["retry_parent"] = (selection is not None and selection["object_kind"] == row["object_kind"] == "experiment_run"
                 and selection["object_ref"] != row["object_ref"])
             items.append(row)

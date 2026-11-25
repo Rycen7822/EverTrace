@@ -186,7 +186,7 @@ impl JournalAdmissionState {
         mut budget: ReadDependencyBudget,
         retained: &[ObjectRow],
         checkpoint_tools: &[RevisionId],
-        result_fence: Option<u64>,
+        research_fence: Option<u64>,
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<ReferenceReadContext>, StoreError>
@@ -295,11 +295,18 @@ impl JournalAdmissionState {
             let refs = source_references_for(root, &value);
             (Some(value), refs)
         };
-        if let Some(JournalPayload::ResultEvidenceRecorded(result)) = payload.as_ref() {
-            let fence = result_fence
+        let artifact_refs = match payload.as_ref() {
+            Some(JournalPayload::ExperimentRunRecorded(run)) => run.work_artifact_refs.as_slice(),
+            Some(JournalPayload::ResultEvidenceRecorded(result)) => {
+                result.raw_artifact_refs.as_slice()
+            }
+            _ => &[],
+        };
+        if !artifact_refs.is_empty() {
+            let fence = research_fence
                 .filter(|end| (root.source_event_seq..=state.frontier).contains(end))
                 .ok_or(StoreError::StoreCorrupt)?;
-            for id in &result.raw_artifact_refs {
+            for id in artifact_refs {
                 refs.remove(&id.to_string());
                 let (head, head_seq) = self
                     .work_artifacts
