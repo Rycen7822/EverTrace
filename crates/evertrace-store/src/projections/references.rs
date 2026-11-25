@@ -169,6 +169,32 @@ pub fn source_references_for(row: &ObjectRow, payload: &JournalPayload) -> BTree
     refs
 }
 
+/// Follow a single recorded revision chain at a research record's admission boundary.
+fn research_revision_at<'a, T>(
+    mut version: &'a (T, u64),
+    fence: u64,
+    budget: &mut ReadDependencyBudget,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+    predecessor: impl Fn(&T) -> Option<&'a (T, u64)>,
+) -> Result<Option<&'a T>, StoreError> {
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StoreError::Io);
+        }
+        budget.rows += 1;
+        if budget.rows > READ_DEPENDENCY_LIMIT || std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if version.1 <= fence {
+            return Ok(Some(&version.0));
+        }
+        version = predecessor(&version.0)
+            .filter(|(_, seq)| *seq < version.1)
+            .ok_or(StoreError::StoreCorrupt)?;
+    }
+}
+
 #[derive(Debug)]
 pub struct ReferenceReadContext {
     pub source: StoredFieldsContext,
@@ -302,41 +328,61 @@ impl JournalAdmissionState {
             }
             _ => &[],
         };
-        if !artifact_refs.is_empty() {
-            let fence = research_fence
+        let fence = || {
+            research_fence
                 .filter(|end| (root.source_event_seq..=state.frontier).contains(end))
+                .ok_or(StoreError::StoreCorrupt)
+        };
+        for id in artifact_refs {
+            refs.remove(&id.to_string());
+            let head = self
+                .work_artifacts
+                .get(id)
                 .ok_or(StoreError::StoreCorrupt)?;
-            for id in artifact_refs {
-                refs.remove(&id.to_string());
-                let (head, head_seq) = self
-                    .work_artifacts
-                    .get(id)
-                    .ok_or(StoreError::StoreCorrupt)?;
-                let (mut artifact, mut seq) = (head, *head_seq);
-                loop {
-                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err(StoreError::Io);
-                    }
-                    budget.rows += 1;
-                    if budget.rows > READ_DEPENDENCY_LIMIT || std::time::Instant::now() >= deadline
-                    {
-                        return Ok(O::TooLarge);
-                    }
-                    if seq <= fence {
-                        refs.insert(artifact.revision.revision_id.to_string());
-                        break;
-                    }
-                    let previous = artifact
+            let Some(artifact) =
+                research_revision_at(head, fence()?, &mut budget, cancelled, deadline, |value| {
+                    value
                         .revision
                         .parent_revision_id
                         .and_then(|parent| self.artifact_revisions.get(&parent))
-                        .filter(|(value, previous_seq)| {
-                            value.work_artifact_id == *id && *previous_seq < seq
-                        })
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    artifact = &previous.0;
-                    seq = previous.1;
+                        .filter(|(prior, _)| prior.work_artifact_id == *id)
+                })?
+            else {
+                return Ok(O::TooLarge);
+            };
+            refs.insert(artifact.revision.revision_id.to_string());
+        }
+        if let Some(JournalPayload::ExperimentRunRecorded(run)) = payload.as_ref()
+            && let Some(id) = run.attempt_id
+        {
+            // This is the recorded binding, not today's adoption or verifier state.
+            refs.remove(&id.to_string());
+            if run.attempt_binding_status == evertrace_domain::work::AttemptBindingStatus::Resolved
+            {
+                let head = self.attempts.get(&id).ok_or(StoreError::StoreCorrupt)?;
+                let Some(attempt) = research_revision_at(
+                    head,
+                    fence()?,
+                    &mut budget,
+                    cancelled,
+                    deadline,
+                    |value| {
+                        value
+                            .predecessor_revision_id
+                            .and_then(|parent| self.attempt_revisions.get(&parent))
+                            .filter(|(prior, _)| prior.attempt_id == id)
+                    },
+                )?
+                else {
+                    return Ok(O::TooLarge);
+                };
+                if attempt.attempt_id != id
+                    || attempt.workstream_id != run.workstream_id
+                    || attempt.strategy_contract_fingerprint != run.strategy_contract_fingerprint
+                {
+                    return Err(StoreError::StoreCorrupt);
                 }
+                refs.insert(attempt.revision_id.to_string());
             }
         }
         if let Some(JournalPayload::WorkCheckpointRecorded(checkpoint)) = payload.as_ref() {

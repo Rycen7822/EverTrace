@@ -18,6 +18,7 @@
 <h3>{% if item.retry_parent %}本次重试的前一次实验（当前修订）
   {% elif item.research_artifact_owner == 'result_evidence' %}结果入账时的原始产物修订
   {% elif item.research_artifact_owner == 'experiment_run' %}Run 入账时的产物修订
+  {% elif item.run_attempt_at_commit %}Run 入账时的 Attempt 修订
   {% elif item.get('phase_review') %}阶段判断（不是验收）
   {% else %}{{ '采集覆盖凭证' if item.object_kind == 'capture_receipt' else item.object_kind }}{% endif %}</h3>
 <p>{{ item.object_ref or item.stable_key }}</p>

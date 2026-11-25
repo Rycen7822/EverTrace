@@ -15,7 +15,10 @@
   data-object="{{ value.workstream_id }}" data-kind="workstream">读取当前工作线</button>
 {% if value.attempt_id %}
 <button class="text-button" type="button" data-link-key="{{ value.attempt_id }}"
-  data-object="{{ value.attempt_id }}" data-kind="attempt">读取所绑定 Attempt 的策略</button>
+  data-object="{{ value.attempt_id }}" data-kind="attempt">读取所绑定 Attempt 的策略（当前）</button>
+{% if value.attempt_binding_status == 'resolved' %}
+<p class="muted">在「来源与直接关联」中读取此 Run 入账时的精确 Attempt 修订。</p>
+{% endif %}
 {% endif %}
 {{ run_conditions(value) }}
 <section class="semantic-section"><h3>受控执行绑定</h3>
