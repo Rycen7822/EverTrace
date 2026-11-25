@@ -1,0 +1,15 @@
+{% macro field_value(value) %}
+  {% if value is none %}<p>未设置</p>
+  {% elif value is string %}<div class="memory-prose">{{ value }}</div>
+  {% elif value %}<ol>{% for entry in value %}<li class="memory-prose">{{ entry }}</li>{% endfor %}</ol>
+  {% else %}<p>无条目</p>{% endif %}
+{% endmacro %}
+{% macro proposal_changes(changes, before_label, after_label) %}
+  {% for label, before, after in changes %}
+    <h5>{{ label }}</h5>
+    <dl class="observation-facts">
+      <dt>{{ before_label }}</dt><dd>{{ field_value(before) }}</dd>
+      <dt>{{ after_label }}</dt><dd>{{ field_value(after) }}</dd>
+    </dl>
+  {% else %}<p>可编辑字段相同；其他范围、条件和证据以候选稿为准。</p>{% endfor %}
+{% endmacro %}

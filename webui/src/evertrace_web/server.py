@@ -19,6 +19,7 @@ from .backend import Backend, BackendError, _decode, _request_id, verify_peer
 from .jobs import read_jobs
 from .comparison import read_comparison
 from .research import read_research_comparison
+from .review import draft_changes, read_base_comparison, read_proposal_anchor
 from .compiled import read_compiled
 from .usage import SUPPORT_DETAIL_KINDS, USAGE_DETAIL_KINDS, read_support_detail, read_usage_detail, read_recall_trace
 from .content import DETAIL_KINDS, NATIVE_DETAIL_KINDS, read_record_content, read_record_detail, read_source_content
@@ -749,10 +750,12 @@ class App:
                 elif (candidate := result.get(edit_key + "_preview")) is not None and result["confirmation_digest"]:
                     item = result["item"]
                     original = item["proposal_review"]["proposal"]["payload"]["value"]["draft"]
+                    target = edit_key.removesuffix("_edit")
+                    changes = draft_changes(target, original, candidate if target == "atom" else candidate["draft"])
                     data = {"html": self.templates.get_template("proposal_edit.html").render(
                         proposal=proposal, revision=revision, frontier=result["frontier"], digest=result["confirmation_digest"],
-                        edit=edit, original=original, candidate=candidate, request_id=_request_id(),
-                        base=item["proposal"].get("base_revision_id"), target=edit_key.removesuffix("_edit"),
+                        edit=edit, changes=changes, candidate=candidate, request_id=_request_id(),
+                        base=item["proposal"].get("base_revision_id"), target=target,
                     )}
                 else:
                     data = {"unavailable": True}
@@ -928,6 +931,8 @@ async def read_review_detail(backend, proposal_id, revision, frontier):
         result["core_review_pair"] = await read_core_review_pair(backend, item, result["frontier"], atom_refs)
         if result["core_review_pair"] is None:
             result["web_accept_available"] = False
+    else:
+        result["base_comparison"] = await read_base_comparison(backend, item, result["frontier"])
     return result
 
 
@@ -945,20 +950,10 @@ async def read_review_confirmation(backend, proposal_id, revision, frontier, dig
 
 
 async def read_core_review_pair(backend, item, frontier, atom_refs):
-    # Rebind the exact proposal itself before reading either Atom, rather than using a numeric frontier as store identity.
-    try:
-        anchor = await backend.read_record_window(item["object_ref"], item["revision_ref"])
-    except BackendError:
+    anchor = await read_proposal_anchor(backend, item, frontier)
+    if anchor is None:
         return None
-    if anchor["kind"] != "record_window":
-        return None
-    page = anchor["page"]
-    selection = page["selection"]
-    if (page["content_state"] != "ready" or page["state"]["frontier"] != frontier or selection is None
-        or selection["object_kind"] != "revision_proposal_revision" or selection["object_ref"] != item["object_ref"]
-        or selection["revision_ref"] != item["revision_ref"]):
-        return None
-    identity = page["state"]["data_identity"]
+    identity, _ = anchor
 
     async def read_side(revision):
         try:
@@ -1016,6 +1011,7 @@ def present_detail(templates, result, surface):
         "html": templates.get_template(template).render(items=result["items"], surface=surface,
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
             core_anchor=result.get("core_anchor"), core_review_pair=result.get("core_review_pair"),
+            base_comparison=result.get("base_comparison"),
             acceptance_request_id=_request_id() if result.get("web_accept_available") else None,
             disposition_request_id=_request_id() if result.get("web_disposition_available") else None,
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),

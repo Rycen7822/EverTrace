@@ -1,5 +1,6 @@
 {% from 'semantic_content.html' import text_list, exact_work_link %}
 {% from 'proposal_coverage.html' import procedure_coverage %}
+{% from 'proposal_changes.html' import proposal_changes %}
 {% set summary = item.proposal %}
 {% set review = item.get('proposal_review') %}
 <section data-proposal-review>
@@ -15,7 +16,8 @@
     <dt>基准修订</dt><dd>
       {% if summary.base_revision_id and base_kind and review and not review.get('reauthorization') %}
         {{ exact_work_link(base_kind, summary.base_revision_id) }}
-      {% else %}{{ summary.base_revision_id or '无基准修订' }}{% endif %}
+      {% elif not summary.base_revision_id and summary.operation == 'create' %}新建，无基准修订
+      {% else %}{{ summary.base_revision_id or '未记录基准修订' }}{% endif %}
     </dd>
     <dt>提案状态 / 资格</dt><dd>{{ summary.status }} / {{ summary.eligibility }}</dd>
   </dl>
@@ -27,6 +29,18 @@
     {% set support_repair = acceptance_request_id and web_support_repair|default(false) %}
     {% set procedure_repair = support_repair and payload.kind == 'procedure' %}
     {% set global_creation = payload.kind == 'atom' and summary.operation == 'create' and change.draft.scope.kind == 'global' %}
+    {% if base_comparison %}
+      <section aria-label="与精确基准修订的对照">
+        <h4>与精确基准修订的对照</h4>
+        {% if base_comparison.state == 'ready' %}
+          {{ proposal_changes(base_comparison.changes, '基准修订', '候选稿') }}
+        {% elif base_comparison.state == 'too_large' %}
+          <p>基准超过对照读取上限，未计算差异。可从上方链接分段读取该修订。</p>
+        {% else %}
+          <p>未在同一读取水位取得可读的精确基准，未计算差异，也未以当前版本代替。</p>
+        {% endif %}
+      </section>
+    {% endif %}
     {% if global_creation and not review.get('reauthorization') %}
       <p>范围为 Global。确认只会新建全局 Atom 和支持合同，不会改变来源 Atom 的范围或将其纳入 Core。</p>
     {% endif %}

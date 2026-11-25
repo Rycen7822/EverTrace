@@ -1,21 +1,6 @@
 {% from 'proposal_coverage.html' import procedure_coverage %}
-{% macro edit_value(value) %}
-  {% if value is none %}<p>未设置</p>
-  {% elif value is string %}<div class="memory-prose">{{ value }}</div>
-  {% elif value %}<ol>{% for entry in value %}<li class="memory-prose">{{ entry }}</li>{% endfor %}</ol>
-  {% else %}<p>无条目</p>{% endif %}
-{% endmacro %}
+{% from 'proposal_changes.html' import proposal_changes %}
 {% set kind = 'Atom' if target == 'atom' else 'Procedure' %}
-{% if target == 'atom' %}
-  {% set before, after = original.value, candidate.value %}
-  {% set fields = [('规范正文', before.text, after.text), ('主体', before.subject, after.subject),
-    ('关系', before.predicate, after.predicate), ('对象', before.object, after.object)] %}
-{% else %}
-  {% set before, after = original, candidate.draft %}
-  {% set fields = [('标题', before.title, after.title), ('摘要', before.summary, after.summary),
-    ('步骤', before.actions.stages, after.actions.stages), ('完成标准', before.done.success, after.done.success),
-    ('中止条件', before.done.abort, after.done.abort), ('验证方式', before.done.verify, after.done.verify)] %}
-{% endif %}
 <section aria-label="{{ kind }} 编辑确认稿">
   <h4>确认稿：仅在接受后发布</h4>
   <p>将结束原提案 {{ revision }}，另存编辑后的提案和接受审计。原有记录不改写。</p>
@@ -23,13 +8,7 @@
   <section aria-label="相对原提案的编辑差异">
     <h4>相对原提案的编辑差异</h4>
     <p>这里只比较原提案和编辑确认稿，不比较目标基准修订。</p>
-    {% for label, before, after in fields if before != after %}
-      <h5>{{ label }}</h5>
-      <dl class="observation-facts">
-        <dt>原提案</dt><dd>{{ edit_value(before) }}</dd>
-        <dt>编辑后</dt><dd>{{ edit_value(after) }}</dd>
-      </dl>
-    {% endfor %}
+    {{ proposal_changes(changes, '原提案', '编辑后') }}
   </section>
   {% if target == 'atom' %}
     {% with content={'kind': 'atom_draft', 'value': candidate}, atom_confirmation=true %}
