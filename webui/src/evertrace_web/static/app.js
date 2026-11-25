@@ -729,6 +729,7 @@ function followRecord(item, restore = null) {
       kind: current.kind,
       surface: current.surface,
       direct: current.direct,
+      usagePage: current.usagePage ? { ...current.usagePage } : null,
       compiled: current.compiled ? { ...current.compiled } : null,
     },
     scroll: $("detail-body").scrollTop,
