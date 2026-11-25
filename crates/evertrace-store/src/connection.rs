@@ -551,6 +551,51 @@ impl StoreReadHandle {
         .await
     }
 
+    /// Bounded current membership candidates for one Task. The caller authorizes each endpoint.
+    pub async fn task_workstream_refs(
+        &self,
+        task: evertrace_domain::ids::TaskId,
+        after: Option<evertrace_domain::ids::WorkstreamId>,
+        limit: usize,
+        state: evertrace_domain::query::ObjectReadState,
+    ) -> Result<Option<Vec<evertrace_domain::ids::WorkstreamId>>, crate::StoreError> {
+        if !(1..=33).contains(&limit) {
+            return Err(crate::StoreError::InvalidInput);
+        }
+        self.read_bound(move |connection, cancel, identity| {
+            use crate::StoreError;
+            cancel.check()?;
+            let expected = state.data_identity;
+            if identity.file_identity != (expected.database_device, expected.database_inode)
+                || identity.incarnation != expected.incarnation
+            {
+                return Ok(None);
+            }
+            let rows = crate::sqlite_state::read_relation_neighbours(
+                connection,
+                state.frontier,
+                &[task.to_string()],
+                &["task_contains_workstream".into()],
+                crate::search::RelationDirection::Outgoing,
+                limit,
+                after.map(|id| id.to_string()).as_deref(),
+            )?;
+            cancel.check()?;
+            rows.map(|page| {
+                page.edges
+                    .into_iter()
+                    .map(|row| {
+                        row.target_id
+                            .and_then(|id| id.parse().ok())
+                            .ok_or(StoreError::StoreCorrupt)
+                    })
+                    .collect()
+            })
+            .transpose()
+        })
+        .await
+    }
+
     /// Bounded incoming edge candidates for one exact Procedure revision. Endpoints are not authorized here.
     pub async fn procedure_usage_refs(
         &self,

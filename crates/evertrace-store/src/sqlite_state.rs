@@ -2151,6 +2151,7 @@ pub(crate) fn read_relation_neighbours(
     kinds: &[String],
     direction: RelationDirection,
     limit: usize,
+    after: Option<&str>,
 ) -> Result<Option<RelationNeighbourhood>, StoreError> {
     let transaction = connection
         .unchecked_transaction()
@@ -2186,10 +2187,11 @@ pub(crate) fn read_relation_neighbours(
         )),
         _ => None,
     };
-    let prefix_range = if row_prefix.is_some() {
-        " AND row_id >= ? AND row_id < ?"
-    } else {
-        ""
+    let prefix_range = match (row_prefix.as_ref(), after) {
+        (Some(_), Some(_)) => " AND row_id > ? AND row_id < ?",
+        (Some(_), None) => " AND row_id >= ? AND row_id < ?",
+        (None, Some(_)) => return Err(StoreError::InvalidInput),
+        (None, None) => "",
     };
     let sql = format!(
         "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation \
@@ -2204,6 +2206,13 @@ pub(crate) fn read_relation_neighbours(
     if let Some(start) = row_prefix {
         // The next byte starts a decimal field length, strictly below ':'.
         let end = format!("{start}:");
+        let start = match (after, direction, sources, kinds) {
+            (Some(after), RelationDirection::Outgoing, [source], [kind]) => {
+                RelationProjectionRow::edge(kind, frontier, source.clone(), after.to_owned()).row_id
+            }
+            (Some(_), _, _, _) => return Err(StoreError::InvalidInput),
+            (None, _, _, _) => start,
+        };
         values.extend([start, end].map(rusqlite::types::Value::Text));
     }
     values.push(rusqlite::types::Value::Integer(

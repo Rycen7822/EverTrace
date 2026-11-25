@@ -368,7 +368,7 @@ impl SearchSnapshot {
             .lease_read(&self._lease, move |connection, cancel| {
                 cancel.check()?;
                 crate::sqlite_state::read_relation_neighbours(
-                    connection, frontier, &sources, &kinds, direction, limit,
+                    connection, frontier, &sources, &kinds, direction, limit, None,
                 )
             })
             .await

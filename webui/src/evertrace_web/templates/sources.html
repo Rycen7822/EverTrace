@@ -7,6 +7,8 @@
 <p class="muted">任务的工作线、工作线的片段和实验、尝试已确定归属的实验、Procedure 效果均显示当前关联，不是历史子树。</p>
 {% if matching_count is not none %}
 <p class="muted">共 {{ matching_count }} 条直接关联，含不可读项。</p>
+{% elif status == 'ready' %}
+<p class="reading-note">完整任务正文不可读；这里只列仍获授权的当前工作线，不显示关联总数。</p>
 {% endif %}
 {% if status != 'ready' %}<p class="reading-note">读取状态：{{ status }}。</p>{% endif %}
 {% for item in items %}
@@ -26,7 +28,9 @@
 {% for reference in entry.references %}<p>{{ reference }}</p>{% endfor %}
 </div>
 {% endfor %}
-{% if status == 'ready' and not items and not unavailable %}<p class="muted">没有可列出的直接关联。</p>{% endif %}
+{% if status == 'ready' and not items and not unavailable %}
+<p class="muted">本页没有可列出的直接关联。</p>
+{% endif %}
 <div class="chunk-controls">
 <button class="button" type="button" data-sources-open>从头读取关联</button>
 <button class="button" type="button" data-sources-next>下一页关联</button>

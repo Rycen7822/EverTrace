@@ -25,6 +25,48 @@ pub(super) async fn check_source_access(
         .await
 }
 
+fn metadata_position<T: std::str::FromStr>(
+    key: &evertrace_capture::DeviceKey,
+    binding: &[u8],
+    token: &str,
+) -> Result<T, crate::WriterActorError> {
+    use crate::WriterActorError as E;
+    if token.len() % 2 != 0 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(E::InvalidInput);
+    }
+    let mut bytes = (0..token.len())
+        .step_by(2)
+        .map(|start| u8::from_str_radix(&token[start..start + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| E::InvalidInput)?;
+    let plain = key
+        .open_search_continuation(binding, &mut bytes)
+        .map_err(|_| E::InvalidInput)?;
+    std::str::from_utf8(plain)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or(E::InvalidInput)
+}
+
+fn seal_metadata_position(
+    key: &evertrace_capture::DeviceKey,
+    binding: &[u8],
+    position: impl std::fmt::Display,
+    prefix: &str,
+) -> Result<String, crate::WriterActorError> {
+    use crate::WriterActorError as E;
+    use std::fmt::Write;
+    let sealed = key
+        .seal_search_continuation(binding, position.to_string().as_bytes())
+        .map_err(|_| E::Store)?;
+    let mut token = String::with_capacity(prefix.len() + sealed.len() * 2);
+    token.push_str(prefix);
+    for byte in sealed {
+        write!(token, "{byte:02x}").map_err(|_| E::Store)?;
+    }
+    Ok(token)
+}
+
 /// A storage byte window, not the Python title/excerpt policy. Preserve scalar types and array positions.
 fn stored_value_window(
     value: serde_json::Value,
@@ -1738,7 +1780,71 @@ impl EngineService {
         >,
         crate::WriterActorError,
     > {
-        use evertrace_domain::query::{HumanContentState as S, MetadataReadOutcome as O};
+        use evertrace_domain::{
+            ids::TaskId,
+            query::{
+                ExactReadQuery, ExactRecordQuery, HumanContentState as S, MetadataReadOutcome as O,
+                TASK_MEMBER_CURSOR_PREFIX,
+            },
+        };
+        let member_cursor = after.and_then(|key| key.strip_prefix(TASK_MEMBER_CURSOR_PREFIX));
+        // The detail reader supplies a canonical row key. Don't preflight unrelated exact revisions.
+        let task_key = reference.stable_key.parse::<TaskId>().is_ok()
+            || reference
+                .stable_key
+                .strip_prefix("object:work:task:")
+                .is_some_and(|key| key.parse::<TaskId>().is_ok());
+        if task_key || member_cursor.is_some() {
+            let query = ExactReadQuery::Record(ExactRecordQuery {
+                reference: reference.clone(),
+                field: None,
+                range: None,
+                expected_selection: None,
+                expected_data_identity: Some(state.data_identity.clone()),
+            });
+            let source = match writer
+                .read_stored_fields_context(
+                    Box::new(query),
+                    cancelled.clone(),
+                    deadline,
+                    config_hash,
+                )
+                .await?
+            {
+                O::Page(context) if context.state == *state => context,
+                O::Page(context) => return Ok(O::Conflict(context.state.frontier)),
+                O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
+                O::TooLarge => return Ok(O::TooLarge),
+            };
+            let selected = fields_metadata(&source)
+                .map_err(|_| crate::WriterActorError::StoreCorrupt)?
+                .selection;
+            if let Some(selection) = selected.filter(|item| {
+                item.object_kind == "task"
+                    && reference.revision_ref.as_ref() == Some(&item.revision_ref)
+            }) && fields_access(writer, &source, report, deadline).await
+                == Err(ErrorCode::Untrusted)
+            {
+                if after.is_some() && member_cursor.is_none() {
+                    return Ok(O::Conflict(state.frontier));
+                }
+                return Box::pin(Self::read_independent_task_members(
+                    writer,
+                    reference,
+                    selection,
+                    member_cursor,
+                    limit,
+                    state,
+                    config_hash,
+                    deadline,
+                    report,
+                ))
+                .await;
+            }
+            if member_cursor.is_some() {
+                return Ok(O::Conflict(state.frontier));
+            }
+        }
         let context = match writer
             .read_reference_metadata_context(
                 reference,
@@ -1782,6 +1888,117 @@ impl EngineService {
         }
         if Instant::now() >= deadline {
             return Ok(O::TooLarge);
+        }
+        Ok(O::Page(Box::new(page)))
+    }
+
+    async fn read_independent_task_members(
+        writer: &crate::WriterHandle,
+        reference: &evertrace_domain::query::ExactRecordRef,
+        selection: evertrace_domain::query::ExactFieldIdentity,
+        cursor: Option<&str>,
+        limit: u16,
+        state: &evertrace_domain::query::ObjectReadState,
+        config_hash: [u8; 32],
+        deadline: Instant,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    ) -> Result<
+        evertrace_domain::query::MetadataReadOutcome<
+            evertrace_domain::query::ReferenceMetadataPage,
+        >,
+        crate::WriterActorError,
+    > {
+        use crate::{
+            WriterActorError as E,
+            repository::RepositoryReadAuthority,
+            search::read_context::{RelationArchiveBudget, SearchReadAccess},
+        };
+        use evertrace_domain::{
+            ids::{TaskId, WorkstreamId},
+            query::{
+                HumanContentState as S, MetadataReadOutcome as O, ReferenceMetadataPage,
+                ReferenceMetadataRecord, TASK_MEMBER_CURSOR_PREFIX,
+            },
+        };
+        let task: TaskId = selection.object_ref.parse().map_err(|_| E::StoreCorrupt)?;
+        let reader = writer.read_handle();
+        let host = report.read().await.clone();
+        let access = SearchReadAccess {
+            writer,
+            authority: RepositoryReadAuthority::retained(host.as_ref()),
+            selected_task: Some(task),
+            frontier: state.frontier,
+            config_hash,
+            deadline,
+        };
+        let cas = reader.data_dir().join("cas");
+        let binding = serde_json::to_vec(&(TASK_MEMBER_CURSOR_PREFIX, reference, state, limit))
+            .map_err(|_| E::InvalidInput)?;
+        let read_key = || {
+            evertrace_capture::DeviceKeyStore::new(reader.data_dir().join("keys"))
+                .try_load()
+                .map_err(|_| E::Store)
+        };
+        let position: Option<WorkstreamId> = cursor
+            .map(|token| metadata_position(&read_key()?, &binding, token))
+            .transpose()?;
+        let mut page = ReferenceMetadataPage {
+            selection: None,
+            content_state: S::AccessDenied,
+            records: Vec::new(),
+            matching_count: None,
+            next: None,
+        };
+        let root_state = |error| match error {
+            ErrorCode::Untrusted => S::AccessDenied,
+            _ => S::Unavailable,
+        };
+        let mut archive = RelationArchiveBudget::default();
+        if let Err(error) =
+            Box::pin(access.checked_task_member_root(&selection, state, &cas, &mut archive)).await
+        {
+            page.clear(root_state(error));
+            return Ok(O::Page(Box::new(page)));
+        }
+        let Some(candidates) = reader
+            .task_workstream_refs(task, position, usize::from(limit) + 1, state.clone())
+            .await
+            .map_err(|_| E::Store)?
+        else {
+            return Ok(O::Conflict(state.frontier));
+        };
+        let next_position =
+            (candidates.len() > usize::from(limit)).then(|| candidates[usize::from(limit) - 1]);
+        for member in candidates.into_iter().take(usize::from(limit)) {
+            match Box::pin(access.checked_workstream(member, &cas, &mut archive)).await {
+                Ok((row, value, _)) if value.task_id == task => {
+                    page.records.push(ReferenceMetadataRecord {
+                        stable_key: row.row_id.clone(),
+                        references: vec![value.revision_id.to_string()],
+                        content_state: S::Ready,
+                        metadata: Some(evertrace_store::JournalWriter::metadata_record(&row, None)),
+                    })
+                }
+                Err(ErrorCode::NotFound | ErrorCode::Untrusted) => {}
+                Err(ErrorCode::ResourceExhausted) => return Ok(O::TooLarge),
+                _ => return Err(E::StoreCorrupt),
+            }
+        }
+        if let Err(error) =
+            Box::pin(access.checked_task_member_root(&selection, state, &cas, &mut archive)).await
+        {
+            page.clear(root_state(error));
+            return Ok(O::Page(Box::new(page)));
+        }
+        page.selection = Some(selection);
+        page.content_state = S::Ready;
+        if let Some(position) = next_position {
+            page.next = Some(seal_metadata_position(
+                &read_key()?,
+                &binding,
+                position,
+                TASK_MEMBER_CURSOR_PREFIX,
+            )?);
         }
         Ok(O::Page(Box::new(page)))
     }
@@ -2095,19 +2312,7 @@ impl EngineService {
         .map_err(|_| E::InvalidInput)?;
         let (key, position) = if let Some(token) = after {
             let key = read_key()?;
-            // The batch validator already checked the exact lowercase hex envelope.
-            let mut bytes = (0..token.len())
-                .step_by(2)
-                .map(|start| u8::from_str_radix(&token[start..start + 2], 16))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| E::InvalidInput)?;
-            let plain = key
-                .open_search_continuation(&binding, &mut bytes)
-                .map_err(|_| E::InvalidInput)?;
-            let position = std::str::from_utf8(plain)
-                .ok()
-                .and_then(|value| value.parse::<RevisionId>().ok())
-                .ok_or(E::InvalidInput)?;
+            let position = metadata_position(&key, &binding, token)?;
             (Some(key), Some(position))
         } else {
             (None, None)
@@ -2172,15 +2377,7 @@ impl EngineService {
                 Some(key) => key,
                 None => read_key()?,
             };
-            let sealed = key
-                .seal_search_continuation(&binding, next.to_string().as_bytes())
-                .map_err(|_| E::Store)?;
-            use std::fmt::Write as _;
-            let mut token = String::with_capacity(sealed.len() * 2);
-            for byte in sealed {
-                write!(token, "{byte:02x}").map_err(|_| E::Store)?;
-            }
-            page.next_cursor = Some(token);
+            page.next_cursor = Some(seal_metadata_position(&key, &binding, next, "")?);
         }
         Ok(O::Page(Box::new(page)))
     }

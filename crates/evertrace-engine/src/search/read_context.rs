@@ -3140,6 +3140,32 @@ impl SearchReadAccess<'_> {
         })
     }
 
+    pub(crate) async fn checked_task_member_root(
+        &self,
+        selection: &evertrace_domain::query::ExactFieldIdentity,
+        state: &evertrace_domain::query::ObjectReadState,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Result<(), ErrorCode> {
+        let context =
+            Box::pin(self.check_record(&selection.object_ref, &selection.revision_ref, "task"))
+                .await?;
+        let row = context
+            .selected
+            .as_ref()
+            .filter(|row| row.object_id.as_ref() == Some(&selection.object_ref))
+            .ok_or(ErrorCode::Untrusted)?;
+        let JournalPayload::TaskRecorded(value) = decode_search_work(row)? else {
+            return Err(ErrorCode::StoreCorrupt);
+        };
+        if context.state != *state || self.selected_task != Some(value.task_id) {
+            return Err(ErrorCode::Untrusted);
+        }
+        self.checked_work_archive(&value.request_root_refs, &context.rows, cas_dir, archive)
+            .await
+            .map(drop)
+    }
+
     pub(crate) async fn checked_workstream(
         &self,
         id: evertrace_domain::ids::WorkstreamId,

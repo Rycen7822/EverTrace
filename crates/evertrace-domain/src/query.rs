@@ -3945,10 +3945,13 @@ pub struct ReferenceMetadataPage {
     pub selection: Option<ExactFieldIdentity>,
     pub content_state: HumanContentState,
     pub records: Vec<ReferenceMetadataRecord>,
-    /// Distinct resolved targets or unresolved declared tokens, not a readable-object count.
+    /// Distinct declared targets/tokens. Unknown for an independently authorized Task member scan.
     pub matching_count: Option<u64>,
+    /// Canonical declared-target key, or opaque position for a Task member scan.
     pub next: Option<String>,
 }
+
+pub const TASK_MEMBER_CURSOR_PREFIX: &str = "task-members:";
 
 impl ReferenceMetadataPage {
     pub fn clear(&mut self, state: HumanContentState) {
@@ -3964,17 +3967,48 @@ impl ReferenceMetadataPage {
             !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
         };
         if self.content_state == HumanContentState::Ready {
-            self.selection.as_ref().is_some_and(|selected| {
-                valid_ref(&selected.object_ref)
-                    && valid_ref(&selected.revision_ref)
-                    && valid_ref(&selected.object_kind)
-            }) && self
-                .matching_count
-                .is_some_and(|count| count >= self.records.len() as u64)
-                && self
-                    .records
-                    .windows(2)
-                    .all(|pair| pair[0].stable_key < pair[1].stable_key)
+            let Some(selected) = self.selection.as_ref() else {
+                return false;
+            };
+            let members_only = selected.object_kind == "task" && self.matching_count.is_none();
+            let member_id = |record: &ReferenceMetadataRecord| {
+                let row = record.metadata.as_ref()?;
+                if record.content_state != HumanContentState::Ready
+                    || row["object_kind"].as_str() != Some("workstream")
+                    || row["task_id"].as_str() != Some(selected.object_ref.as_str())
+                {
+                    return None;
+                }
+                row["object_id"].as_str()?.parse::<WorkstreamId>().ok()
+            };
+            let pagination = if members_only {
+                self.records
+                    .iter()
+                    .all(|record| member_id(record).is_some())
+                    && self
+                        .records
+                        .windows(2)
+                        .all(|pair| member_id(&pair[0]) < member_id(&pair[1]))
+                    && self.next.as_ref().is_none_or(|key| {
+                        valid_ref(key) && key.starts_with(TASK_MEMBER_CURSOR_PREFIX)
+                    })
+            } else {
+                self.matching_count
+                    .is_some_and(|count| count >= self.records.len() as u64)
+                    && self
+                        .records
+                        .windows(2)
+                        .all(|pair| pair[0].stable_key < pair[1].stable_key)
+                    && self.next.as_ref().is_none_or(|key| {
+                        self.records
+                            .last()
+                            .is_some_and(|row| &row.stable_key == key)
+                    })
+            };
+            valid_ref(&selected.object_ref)
+                && valid_ref(&selected.revision_ref)
+                && valid_ref(&selected.object_kind)
+                && pagination
                 && self.records.iter().all(|record| {
                     valid_ref(&record.stable_key)
                         && !record.references.is_empty()
@@ -3988,11 +4022,6 @@ impl ReferenceMetadataPage {
                         } else {
                             record.metadata.is_none()
                         }
-                })
-                && self.next.as_ref().is_none_or(|key| {
-                    self.records
-                        .last()
-                        .is_some_and(|row| &row.stable_key == key)
                 })
         } else {
             self.records.is_empty() && self.matching_count.is_none() && self.next.is_none()
