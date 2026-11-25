@@ -27,8 +27,14 @@
         ('delivery_state', '投递状态', event.delivery_state),
         ('agent_response', 'Agent 响应记录', event.agent_response),
         ('obligation_state', '义务状态', event.obligation_state),
-        ('at_time_us', 'Need 创建时间（Unix 微秒）', event.at_time_us)
+        ('at_time_us', 'Need 创建时间（Unix 微秒）', event.at_time_us),
+        ('occurred_at_us', '本次状态记录的事件时间（Unix 微秒）', event.occurred_at_us)
       ] %}
+      {% if event.retirement_label is defined %}
+        <p data-recall-retirement="{{ event.retirement_reason }}">{{ event.retirement_label }}</p>
+      {% elif event.obligation_state == 'superseded' %}
+        <p>历史记录未提供具体终止原因。</p>
+      {% endif %}
     {% else %}
       {% set fact = event.attempt if event.kind == 'presentation_attempt' else event.outcome %}
       {% set fields = [

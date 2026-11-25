@@ -9,6 +9,11 @@ SUPPORT_DETAIL_KINDS = {"global_support_contract", "global_support_validation"}
 
 USAGE_DETAIL_KINDS = {"procedure_usage_revision", "procedure_negative_evidence", "procedure_negative_review", "procedure_context_effect"}
 
+_RETIREMENT_LABELS = {
+    "suppressed_stale_before_delivery": "交付前失效：支持已变更，未交付。",
+    "global_support_retired": "支持已变更，Need 已终止；交付与检索结果以各自的已存状态为准。",
+}
+
 
 async def read_recall_trace(backend, reference, revision, request_id=None, after=None):
     """Read existing Need-scoped facts, never due/claim/cue or a generated request log."""
@@ -75,6 +80,14 @@ async def _read_recall_trace(backend, reference, revision, request_id, after):
             last = seq
             if event.get("kind") not in ("need_recorded", "presentation_attempt", "retrieval_outcome"):
                 raise BackendError("invalid_read_response")
+            if event["kind"] == "need_recorded":
+                occurred = event.get("occurred_at_us")
+                reason = event.get("retirement_reason")
+                if (type(occurred) is not int or not 0 <= occurred < 2**63
+                    or reason is not None and (not isinstance(reason, str) or reason not in _RETIREMENT_LABELS)):
+                    raise BackendError("invalid_read_response")
+                if reason is not None:
+                    event = {**event, "retirement_label": _RETIREMENT_LABELS[reason]}
             if event["kind"] == "retrieval_outcome":
                 if event["outcome"]["request_id"] != active_request:
                     raise BackendError("invalid_read_response")

@@ -1882,7 +1882,7 @@ pub(crate) fn read_recall_ledger_page(
         json_extract(payload_json, '$.value.outcome.recall_need_id')) = ?3";
     let sql = format!(
         "SELECT seq, CASE WHEN {selected} THEN length(CAST(payload_json AS BLOB)) END, \
-         CASE WHEN {selected} THEN substr(payload_json, 1, 65537) END \
+         CASE WHEN {selected} THEN substr(payload_json, 1, 65537) END, occurred_at_us, algorithm_revision \
          FROM journal_events WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT 256"
     );
     let mut statement = connection.prepare(&sql).map_err(|_| StoreError::Io)?;
@@ -1923,12 +1923,26 @@ pub(crate) fn read_recall_ledger_page(
             return Err(StoreError::StoreCorrupt);
         }
         let mut value = match *event {
-            Event::NeedRecorded { need } if need.recall_need_id == need_id => serde_json::json!({
-                "kind":"need_recorded", "recall_need_id":need.recall_need_id, "revision_id":need.revision_id,
-                "trigger_family":need.trigger_family, "source_watermark":need.source_watermark,
-                "delivery_state":need.delivery_state, "agent_response":need.agent_response,
-                "obligation_state":need.obligation_state, "at_time_us":need.created_at_us,
-            }),
+            Event::NeedRecorded { need } if need.recall_need_id == need_id => {
+                let occurred_at_us = row.get::<_, i64>(3).map_err(|_| StoreError::StoreCorrupt)?;
+                let algorithm = row.get_ref(4).map_err(|_| StoreError::StoreCorrupt)?;
+                let algorithm = algorithm.as_str().map_err(|_| StoreError::StoreCorrupt)?;
+                // Only recognized writer-owned support retirements have a recorded reason.
+                let retirement_reason = match algorithm {
+                    crate::command::RECALL_SUPPRESSED_BEFORE_DELIVERY => {
+                        Some(crate::command::RECALL_SUPPRESSED_BEFORE_DELIVERY)
+                    }
+                    crate::command::RECALL_SUPPORT_RETIRED => Some("global_support_retired"),
+                    _ => None,
+                };
+                serde_json::json!({
+                    "kind":"need_recorded", "recall_need_id":need.recall_need_id, "revision_id":need.revision_id,
+                    "trigger_family":need.trigger_family, "source_watermark":need.source_watermark,
+                    "delivery_state":need.delivery_state, "agent_response":need.agent_response,
+                    "obligation_state":need.obligation_state, "at_time_us":need.created_at_us,
+                    "occurred_at_us":occurred_at_us, "retirement_reason":retirement_reason,
+                })
+            }
             Event::PresentationAttempt { attempt } if attempt.recall_need_id == need_id => {
                 serde_json::json!({"kind":"presentation_attempt", "attempt":attempt})
             }
