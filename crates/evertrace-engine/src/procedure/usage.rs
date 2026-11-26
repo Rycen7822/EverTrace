@@ -1573,7 +1573,7 @@ struct NegativeReviewInputs<'a> {
         evertrace_domain::procedure::ProcedureUsageRevision,
     >,
     current_procedure: Option<RevisionId>,
-    publication: Option<ProcedurePublicationState>,
+    can_confirm_harm: bool,
     attempts: &'a std::collections::BTreeMap<
         evertrace_domain::ids::AttemptId,
         evertrace_domain::work::Attempt,
@@ -1600,7 +1600,10 @@ impl ProcedureUsageCurrentView {
                 .get(&revision)
                 .and_then(|v| self.current_procedures.get(&v.procedure_id))
                 .copied(),
-            publication: self.publications.get(&revision).map(|(v, _)| v.to_state),
+            can_confirm_harm: self
+                .publications
+                .get(&revision)
+                .is_some_and(|(event, _)| event.can_confirm_reviewed_harm()),
             attempts: &self.attempts,
             runs: &self.runs,
             results: &self.results,
@@ -1658,7 +1661,7 @@ pub(crate) fn select_inbox_negative_review(
         negative_review_seqs: &facts.negative_review_seqs,
         usages: &facts.usages,
         current_procedure: facts.current_procedure,
-        publication: facts.publication,
+        can_confirm_harm: facts.can_confirm_harm,
         attempts: &facts.attempts,
         runs: &facts.runs,
         results: &facts.results,
@@ -1738,10 +1741,10 @@ impl NegativeReviewInputs<'_> {
                 == evertrace_domain::procedure::ProcedureNegativeLevel::SuspectedHarm
             && negative.local_context.is_none()
             && self.uniform_mismatch(&result_ids)
-            && self.publication == Some(ProcedurePublicationState::ReviewHold))
-        .then(|| ProcedureNegativeReviewProof::ReplayUpheld {
-            result_revision_ids: result_ids.clone(),
-        });
+            && self.can_confirm_harm)
+            .then(|| ProcedureNegativeReviewProof::ReplayUpheld {
+                result_revision_ids: result_ids.clone(),
+            });
         let request_revision = (pending && self.revision_request_ready(negative, usage)).then_some(
             ProcedureNegativeReviewProof::RequestRevision {
                 procedure_revision_id: negative.procedure_revision_id,
@@ -2162,13 +2165,11 @@ pub fn record_procedure_negative(
             .publications
             .get(&usage.procedure_revision_id)
             .ok_or(SemanticServiceError::InvalidInput)?;
-        if current.0.to_state != to_state
-            && (matches!(
-                current.0.to_state,
-                ProcedurePublicationState::ActiveProbationary
-                    | ProcedurePublicationState::ActiveStable
-            ) || to_state == ProcedurePublicationState::Suspended
-                && current.0.to_state == ProcedurePublicationState::ReviewHold)
+        if matches!(
+            current.0.to_state,
+            ProcedurePublicationState::ActiveProbationary | ProcedurePublicationState::ActiveStable
+        ) || to_state == ProcedurePublicationState::Suspended
+            && current.0.can_confirm_reviewed_harm()
         {
             events.push(JournalEventDraft::runtime(
                 context.occurred_at_us,
@@ -2366,9 +2367,7 @@ pub fn review_procedure_negative(
                 && view
                     .publications
                     .get(&negative.procedure_revision_id)
-                    .is_some_and(|(state, _)| {
-                        state.to_state == ProcedurePublicationState::ReviewHold
-                    })
+                    .is_some_and(|(state, _)| state.can_confirm_reviewed_harm())
         }
         ProcedureNegativeReviewAction::SuccessorSuperseded => {
             let old = view
@@ -2436,9 +2435,10 @@ pub fn review_procedure_negative(
         JournalPayload::ProcedureNegativeReviewRecorded(Box::new(event)),
     )];
     if action == ProcedureNegativeReviewAction::ConfirmHarm {
-        view.publications
+        let (state, _) = view
+            .publications
             .get(&negative.procedure_revision_id)
-            .filter(|(state, _)| state.to_state == ProcedurePublicationState::ReviewHold)
+            .filter(|(state, _)| state.can_confirm_reviewed_harm())
             .ok_or(SemanticServiceError::InvalidInput)?;
         events.push(JournalEventDraft::runtime(
             context.occurred_at_us,
@@ -2447,7 +2447,7 @@ pub fn review_procedure_negative(
             JournalPayload::ProcedureStateRecorded(Box::new(ProcedureStateEvent {
                 state_event_id: RevisionId::new_v7(),
                 procedure_revision_id: negative.procedure_revision_id,
-                from_state: Some(ProcedurePublicationState::ReviewHold),
+                from_state: Some(state.to_state),
                 to_state: ProcedurePublicationState::Suspended,
                 reason: ProcedureStateReason::ConfirmedHarm,
                 resume_state: None,

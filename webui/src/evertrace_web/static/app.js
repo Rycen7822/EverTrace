@@ -466,13 +466,18 @@ const proposalOperations = {
   creation: ["提交新建提案", ["scope"]], correction: ["提交修正提案", ["atom_id", "base_revision_id"]],
   "support-replace": ["提交换证提案", ["validation_revision", "frontier", "support_revisions"]],
   "support-deprecate": ["提交弃用提案", ["validation_revision", "frontier"]],
+  "procedure-suspend": ["停用 Procedure", ["revision", "frontier"]],
 };
 function proposalOperation(receipt) {
+  if (receipt.procedureSuspend) return "procedure-suspend";
   return receipt.supportAction ? `support-${receipt.supportAction}`
     : receipt.authoring || (receipt.input.decision ? "disposition" : "acceptance");
 }
+function proposalActionPath(operation) {
+  return operation === "procedure-suspend" ? operation : `proposal-${operation === "acceptance" ? "accept" : operation}`;
+}
 function proposalResultPath(operation) {
-  return `proposal-${operation}-result`;
+  return `${operation === "acceptance" ? "proposal-acceptance" : proposalActionPath(operation)}-result`;
 }
 function acceptanceResultText({ status, input, result, reauthorize }, operation) {
   const applied = {
@@ -481,6 +486,7 @@ function acceptanceResultText({ status, input, result, reauthorize }, operation)
     creation: "已提交新建提案；请前往审核。", correction: "已提交修正提案；请前往审核。",
     "support-replace": "已提交替换提案；资产和支持状态未改。",
     "support-deprecate": "已提交弃用提案；资产和支持状态未改。",
+    "procedure-suspend": "已停用此 Procedure 修订。正文、支持合同与历史不变。",
   };
   return ({
     pending: "正在核对审核结果…", applied: applied[operation], no_delta: "此请求已处理；没有再次写入。",
@@ -488,7 +494,8 @@ function acceptanceResultText({ status, input, result, reauthorize }, operation)
     unavailable: "当前目标不具备此网页操作的条件；本请求未应用。",
     unknown: "结果未知；不会自动重试。请只查原请求。",
   }[status] || "结果未知；不会自动重试。") + " 请求：" + input.request_id
-    + (result?.current_revision_ref ? " 后继修订：" + result.current_revision_ref : "")
+    + (result?.current_revision_ref ? (operation === "procedure-suspend" ? " 状态事件：" : " 后继修订：")
+        + result.current_revision_ref : "")
     + (result?.audit_event_ref ? " 审计事件：" + result.audit_event_ref : "");
 }
 function showAcceptanceReceipt() {
@@ -506,7 +513,7 @@ function showAcceptanceReceipt() {
 async function resolveAcceptance(receipt, lookup) {
   const input = receipt.input;
   const operation = proposalOperation(receipt);
-  const path = lookup ? proposalResultPath(operation) : `proposal-${operation === "acceptance" ? "accept" : operation}`;
+  const path = lookup ? proposalResultPath(operation) : proposalActionPath(operation);
   const [, fields] = proposalOperations[operation];
   receipt.input = Object.fromEntries(["request_id", ...fields].map((key) => [key, input[key]]));
   receipt.status = "pending";
@@ -624,6 +631,13 @@ function submitAtomCorrection(button) {
   sendProposalAction({
     authoring: "correction", input: { request_id: requestId, atom_id: atomId, base_revision_id: revision, frontier, content },
   });
+}
+function submitProcedureSuspend(button) {
+  const { revision, frontier, requestId } = button.dataset;
+  if (!state.active || document.hidden || state.selected?.kind !== "procedure_revision" || state.selected.revision !== revision
+      || ["pending", "unknown"].includes(state.acceptance?.status)) return;
+  if (!window.confirm(`停用 Procedure 修订 ${revision}？它将退出普通路由。正文、支持合同与历史保留。`)) return;
+  sendProposalAction({ procedureSuspend: true, input: { request_id: requestId, revision, frontier } });
 }
 function submitSupportDeprecation(button) {
   const { validationRevision, frontier, requestId } = button.dataset;
@@ -1517,7 +1531,8 @@ $("detail-body").onclick = (event) => {
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
     [data-nav-back], [data-compare-base], [data-compare-key], [data-compare-side],
-    [data-result-base], [data-result-compare], [data-submit-atom-correction], [data-submit-support-deprecate], [data-submit-support-replace],
+    [data-result-base], [data-result-compare], [data-submit-atom-correction], [data-submit-support-deprecate],
+    [data-submit-support-replace], [data-submit-procedure-suspend],
     [data-compare-first], [data-compare-next], [data-compiled-first], [data-compiled-next], [data-compiled-refresh]`,
   );
   if (!button || button.disabled) return;
@@ -1592,6 +1607,7 @@ $("detail-body").onclick = (event) => {
   if (button.hasAttribute("data-submit-atom-correction")) submitAtomCorrection(button);
   if (button.hasAttribute("data-submit-support-deprecate")) submitSupportDeprecation(button);
   if (button.hasAttribute("data-submit-support-replace")) submitSupportReplacement(button);
+  if (button.hasAttribute("data-submit-procedure-suspend")) submitProcedureSuspend(button);
   if (button.matches("[data-proposal-accept], [data-proposal-disposition]")) actOnProposal(button);
   else if (button.hasAttribute("data-result-base")) compareResult(button, true);
   else if (button.hasAttribute("data-result-compare")) compareResult(button, false);

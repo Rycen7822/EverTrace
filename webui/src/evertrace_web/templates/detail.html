@@ -75,6 +75,10 @@
     </details>
   {% endif %}
 {% endif %}
+{% if suspend_request_id and item.object_kind == 'procedure_revision' and detail.state == 'ready' %}
+  <button type="button" class="button" data-submit-procedure-suspend data-revision="{{ item.revision_ref }}"
+    data-frontier="{{ suspend_frontier }}" data-request-id="{{ suspend_request_id }}">停用此 Procedure</button>
+{% endif %}
 {% if item.object_kind == 'procedure_revision' and detail and detail.state in ('ready', 'too_large') %}
 {{ procedure_usage_page(procedure_usage, frontier, usage_continuing, loaded=usage_loaded) }}
 {% endif %}

@@ -689,6 +689,16 @@ class Backend:
             raise BackendError("invalid_read_response")
         return {"replace": result["replace"], "deprecate": result["deprecate"]}
 
+    async def web_procedure_suspend(self, request_id, revision, frontier, *, lookup):
+        if lookup:
+            reply = await self._request({"kind": "web_procedure_suspend_outcome", "request_id": request_id,
+                "expected_frontier": frontier, "expected_revision_id": revision})
+        else:
+            action = {"operation": "act", "expected_frontier": frontier,
+                "action": {"kind": "web_procedure_suspend", "expected_revision_id": revision}}
+            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+        return proposal_action_result(reply)
+
     async def web_support_deprecate(self, request_id, validation, frontier, *, reason=None):
         if reason is None:
             reply = await self._request({"kind": "web_support_deprecation_outcome", "request_id": request_id,
@@ -855,7 +865,7 @@ class Backend:
                 result = response["human_governance"]
                 if read["kind"] in ("web_acceptance_outcome", "web_proposal_disposition_outcome",
                                     "web_correction_outcome", "web_creation_outcome", "web_support_deprecation_outcome",
-                                    "web_support_replacement_outcome"):
+                                    "web_support_replacement_outcome", "web_procedure_suspend_outcome"):
                     return result
                 if result.get("kind") not in (
                     "state",

@@ -179,6 +179,11 @@ pub enum HumanReadRequest {
         negative_evidence_id: ProcedureNegativeEvidenceId,
         expected_frontier: u64,
     },
+    WebProcedureSuspendOutcome {
+        request_id: RequestId,
+        expected_frontier: u64,
+        expected_revision_id: RevisionId,
+    },
     WebSupportActionEligibility {
         expected_validation_revision_id: RevisionId,
         expected_frontier: u64,
@@ -289,6 +294,9 @@ pub enum HumanActionRequest {
     WebSupportDeprecate {
         expected_validation_revision_id: RevisionId,
         reason: String,
+    },
+    WebProcedureSuspend {
+        expected_revision_id: RevisionId,
     },
     Proposal {
         proposal_id: RevisionProposalId,
@@ -1104,7 +1112,7 @@ pub fn web_acceptance_intent(
 }
 
 impl HumanGovernanceRequest {
-    pub fn is_web_proposal_action(&self) -> bool {
+    pub fn is_web_action(&self) -> bool {
         matches!(
             self,
             Self::Act {
@@ -1113,7 +1121,8 @@ impl HumanGovernanceRequest {
                     | HumanActionRequest::WebCorrectAtom { .. }
                     | HumanActionRequest::WebProposalDisposition { .. }
                     | HumanActionRequest::WebSupportReplace { .. }
-                    | HumanActionRequest::WebSupportDeprecate { .. },
+                    | HumanActionRequest::WebSupportDeprecate { .. }
+                    | HumanActionRequest::WebProcedureSuspend { .. },
                 ..
             }
         )
@@ -1133,7 +1142,7 @@ impl HumanGovernanceRequest {
             Self::Act {
                 action,
                 expected_frontier,
-            } => (!self.is_web_proposal_action() || *expected_frontier != 0) && action.validate(),
+            } => (!self.is_web_action() || *expected_frontier != 0) && action.validate(),
         }
     }
 }
@@ -1203,6 +1212,9 @@ impl HumanReadRequest {
                 expected_frontier, ..
             }
             | Self::WebSupportDeprecationOutcome {
+                expected_frontier, ..
+            }
+            | Self::WebProcedureSuspendOutcome {
                 expected_frontier, ..
             } => *expected_frontier != 0,
             Self::WebSupportReplacementOutcome {
@@ -1294,7 +1306,7 @@ impl HumanActionRequest {
                         | ProposalHumanDecision::Reject => edited_payload.is_none(),
                     }
             }
-            Self::NegativeReview { .. } => true,
+            Self::NegativeReview { .. } | Self::WebProcedureSuspend { .. } => true,
             Self::SupportReplacement { edited_payload, .. } => {
                 matches!(
                     edited_payload.as_ref(),

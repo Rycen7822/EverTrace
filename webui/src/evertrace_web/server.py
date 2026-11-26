@@ -220,6 +220,8 @@ class App:
             "/api/proposal-support-replace-result": "POST",
             "/api/proposal-support-deprecate": "POST",
             "/api/proposal-support-deprecate-result": "POST",
+            "/api/procedure-suspend": "POST",
+            "/api/procedure-suspend-result": "POST",
             "/api/proposal-correction": "POST",
             "/api/proposal-correction-result": "POST",
             "/api/proposal-creation": "POST",
@@ -312,6 +314,19 @@ class App:
                     raise BackendError("invalid_input")
                 try:
                     data = await self.backend.web_atom_authoring(payload["request_id"], target, frontier=frontier, content=content, kind=kind)
+                except BackendError:
+                    data = {"status": "unknown"}
+            elif path in ("/api/procedure-suspend", "/api/procedure-suspend-result"):
+                if set(payload) != {"request_id", "revision", "frontier"} or not all(
+                    _uuid7(payload[key]) for key in ("request_id", "revision")
+                ):
+                    raise BackendError("invalid_input")
+                frontier = parse_frontier(payload["frontier"])
+                if not frontier:
+                    raise BackendError("invalid_input")
+                try:
+                    data = await self.backend.web_procedure_suspend(payload["request_id"], payload["revision"], frontier,
+                        lookup=path.endswith("-result"))
                 except BackendError:
                     data = {"status": "unknown"}
             elif path in ("/api/proposal-support-replace", "/api/proposal-support-replace-result"):
@@ -825,6 +840,17 @@ class App:
                     result = await self.backend.detail(
                         payload["reference"], frontier, payload["revision"], surface
                     )
+                if (surface == "explorer" and kind == "procedure_revision" and result.get("items")
+                    and self.backend.confirmation_channel is not None):
+                    item = result["items"][0]
+                    if (item["semantic_detail"]["state"] == "ready"
+                        and item.get("publication_state") in ("active_probationary", "active_stable", "review_hold")):
+                        body_frontier, identity = result["read_boundary"]
+                        alias = await self.backend.read_record_window(item["object_ref"], None, data_identity=identity)
+                        page = alias.get("page", {})
+                        if (page.get("content_state") == "ready" and page["state"]["frontier"] == body_frontier
+                            and page["selection"]["revision_ref"] == item["revision_ref"]):
+                            result["suspend_frontier"] = body_frontier
                 data = present_detail(self.templates, result, surface)
             else:
                 return JSONResponse({"error": "read_unavailable"}, status_code=400)
@@ -996,6 +1022,7 @@ def present_detail(templates, result, surface):
         else None
     )
     correction_frontier = result.get("correction_frontier")
+    suspend_frontier = result.get("suspend_frontier")
     return {
         "html": templates.get_template(template).render(items=result["items"], surface=surface,
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
@@ -1006,6 +1033,7 @@ def present_detail(templates, result, surface):
             disposition_request_id=_request_id() if result.get("web_disposition_available") else None,
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),
             correction_frontier=correction_frontier, correction_request_id=_request_id() if correction_frontier else None,
+            suspend_frontier=suspend_frontier, suspend_request_id=_request_id() if suspend_frontier else None,
             support_replace_request_id=_request_id() if result.get("support_actions", {}).get("replace") else None,
             support_deprecate_request_id=_request_id() if result.get("support_actions", {}).get("deprecate") else None),
         "source_preview": preview,

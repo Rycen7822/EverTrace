@@ -32,7 +32,10 @@ use evertrace_domain::{
         ProcedureNegativeEvidenceId, RepositoryId, RequestId, ResultEvidenceId, RevisionProposalId,
         WorktreeId,
     },
-    procedure::{ProcedureNegativeReviewEvent, ProcedureNegativeReviewStatus},
+    procedure::{
+        ProcedureNegativeReviewEvent, ProcedureNegativeReviewStatus, ProcedurePublicationState,
+        ProcedureStateEvent, ProcedureStateReason,
+    },
     purge::{ObjectDeletionTarget, ObjectReauthorizationRef, RepositoryPurgeBlocker},
     revision::RevisionId,
     semantic::{
@@ -45,10 +48,11 @@ use evertrace_domain::{
 };
 use evertrace_store::{
     BackupSummary as StoreBackupSummary, DurableJob, JobBudget, JobStatus, JobTerminalReason,
-    JournalCommand, JournalPayload, ObjectDeletionCandidateAdmissionView,
+    JournalCommand, JournalEventDraft, JournalPayload, ObjectDeletionCandidateAdmissionView,
     ObjectDeletionCurrentView, ObjectFamily, ObjectRow, ObjectRowClass, ObjectRowKind,
     ProjectionSnapshot, QUIESCED_BACKUP_ALGORITHM_REVISION, QUIESCED_BACKUP_CREATE_JOB_KIND,
-    QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView, SemanticCurrentView,
+    QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView, SemanticCurrentView, SourceKind,
+    projections::WEB_PROCEDURE_SUSPEND_REVISION,
 };
 
 use crate::{
@@ -1791,6 +1795,180 @@ impl HumanGovernanceService {
             }
         }
         Ok(Some(HumanActionOutcome::Unknown))
+    }
+
+    pub async fn reviewed_web_procedure_suspend_outcome(
+        &self,
+        request: RequestId,
+        frontier: u64,
+        revision: RevisionId,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        Ok(self
+            .web_procedure_suspend_outcome(request, frontier, revision)
+            .await?
+            .unwrap_or(HumanActionOutcome::Unknown))
+    }
+
+    async fn web_procedure_suspend_outcome(
+        &self,
+        request: RequestId,
+        frontier: u64,
+        revision: RevisionId,
+    ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
+        let id = CommandId::from_uuid(request.as_uuid())
+            .map_err(|_| HumanGovernanceError::InvalidInput)?;
+        let Some(committed) = self
+            .writer
+            .committed_command(id)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(None);
+        };
+        let ([JournalPayload::ProcedureStateRecorded(state)], [audit]) = (
+            committed.payloads.as_slice(),
+            committed.event_ids.as_slice(),
+        ) else {
+            return Ok(Some(HumanActionOutcome::Unknown));
+        };
+        if state.procedure_revision_id != revision
+            || !state.is_manual_suspension()
+            || committed.first_causation_id.as_deref()
+                != Some(&web_procedure_suspend_cause(frontier))
+        {
+            return Ok(Some(HumanActionOutcome::Unknown));
+        }
+        let (current, _) = self
+            .writer
+            .read_handle()
+            .state()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        if !self
+            .work_action_record_readable(
+                current,
+                "procedure_revision",
+                &revision.to_string(),
+                std::time::Instant::now() + presentation::READ_DEADLINE,
+            )
+            .await?
+        {
+            return Ok(Some(HumanActionOutcome::Unknown));
+        }
+        Ok(Some(HumanActionOutcome::Applied {
+            current_revision_ref: state.state_event_id.to_string(),
+            audit_event_ref: audit.clone(),
+        }))
+    }
+
+    pub async fn submit_web_procedure_suspend(
+        &self,
+        request: RequestId,
+        frontier: u64,
+        revision: RevisionId,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        if let Some(outcome) = self
+            .web_procedure_suspend_outcome(request, frontier, revision)
+            .await?
+        {
+            return Ok(outcome);
+        }
+        let conflict = HumanActionOutcome::Conflict {
+            current_revision_ref: None,
+        };
+        let unavailable = HumanActionOutcome::Unavailable {
+            reason: "procedure_suspend_unavailable",
+        };
+        let snapshot = self
+            .writer
+            .project_objects()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        if snapshot.frontier != frontier {
+            return Ok(conflict);
+        }
+        let reference = revision.to_string();
+        let Some((row, current)) = super::actions::select_object_row(&snapshot, &reference)
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(unavailable);
+        };
+        if !current
+            || row.object_kind.as_deref() != Some("procedure_revision")
+            || !self
+                .work_action_record_readable(
+                    frontier,
+                    "procedure_revision",
+                    &reference,
+                    std::time::Instant::now() + presentation::READ_DEADLINE,
+                )
+                .await?
+        {
+            return Ok(unavailable);
+        }
+        let (state, _) =
+            super::actions::select_object_row(&snapshot, &format!("procedure_state:{revision}"))
+                .map_err(|_| HumanGovernanceError::Store)?
+                .ok_or(HumanGovernanceError::Store)?;
+        let JournalPayload::ProcedureStateRecorded(prior) = serde_json::from_str(
+            state
+                .payload_json
+                .as_deref()
+                .ok_or(HumanGovernanceError::Store)?,
+        )
+        .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Err(HumanGovernanceError::Store);
+        };
+        if prior.is_manual_suspension() {
+            return Ok(HumanActionOutcome::NoDelta {
+                current_revision_ref: prior.state_event_id.to_string(),
+            });
+        }
+        if !prior.can_suspend_manually() {
+            return Ok(unavailable);
+        }
+        let now = now_us()?;
+        let state_event_id = RevisionId::new_v7();
+        let payload = JournalPayload::ProcedureStateRecorded(Box::new(ProcedureStateEvent {
+            state_event_id,
+            procedure_revision_id: revision,
+            from_state: Some(prior.to_state),
+            to_state: ProcedurePublicationState::Suspended,
+            reason: ProcedureStateReason::Manual,
+            resume_state: None,
+            evidence_refs: vec![prior.state_event_id.to_string()],
+            created_at_us: now,
+        }));
+        let mut event = JournalEventDraft::runtime(
+            now,
+            self.effective_config_hash,
+            WEB_PROCEDURE_SUSPEND_REVISION,
+            payload,
+        );
+        event.source_kind = SourceKind::Manual;
+        event.causation_id = Some(web_procedure_suspend_cause(frontier));
+        let id = CommandId::from_uuid(request.as_uuid())
+            .map_err(|_| HumanGovernanceError::InvalidInput)?;
+        let command =
+            JournalCommand::new(id, vec![event]).map_err(|_| HumanGovernanceError::Store)?;
+        let applied = match self.writer.commit_if_frontier(command, now, frontier).await {
+            Ok(result) => result,
+            Err(crate::WriterActorError::StaleFrontier) => {
+                return Ok(self
+                    .web_procedure_suspend_outcome(request, frontier, revision)
+                    .await?
+                    .unwrap_or(conflict));
+            }
+            Err(_) => return Err(HumanGovernanceError::Store),
+        };
+        let [audit] = applied.event_ids.as_slice() else {
+            return Err(HumanGovernanceError::Store);
+        };
+        Ok(HumanActionOutcome::Applied {
+            current_revision_ref: state_event_id.to_string(),
+            audit_event_ref: audit.clone(),
+        })
     }
 
     pub async fn web_support_actions(
@@ -4489,6 +4667,10 @@ fn current_support_revision(
         }
     }
     Ok(current.map(|(_, _, revision)| revision))
+}
+
+fn web_procedure_suspend_cause(frontier: u64) -> String {
+    format!("{WEB_PROCEDURE_SUSPEND_REVISION}:{frontier}")
 }
 
 fn support_replacement_cause(frontier: u64) -> String {

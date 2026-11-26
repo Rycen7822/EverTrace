@@ -568,6 +568,7 @@ pub(crate) fn validate_command_boundary<'a>(
         current_procedures.validate_support_closure_hold(&events, error)?;
     }
     current_procedures.validate_web_support_holds(&events, error)?;
+    current_procedures.validate_web_suspension(&events, error)?;
     if events.iter().any(|(_, _, _, revision)| {
         *revision == super::STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
     }) {

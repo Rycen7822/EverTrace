@@ -477,8 +477,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let maintenance_active = Arc::clone(&handler_maintenance_active);
             let dispatch_gate = Arc::clone(&handler_dispatch_gate);
             async move {
-                // Only the inherited launcher socket admits the closed Web proposal actions.
-                let web_action = matches!(&command, ProtocolCommand::HumanGovernance(request) if request.is_web_proposal_action());
+                // Only the inherited launcher socket admits the closed Web actions.
+                let web_action = matches!(&command, ProtocolCommand::HumanGovernance(request) if request.is_web_action());
                 let governance_read = matches!(&command, ProtocolCommand::HumanGovernance(HumanGovernanceRequest::Read { .. }));
                 let verified_web = context.client_kind == ClientKind::Web && context.web_launcher;
                 if web_action && !verified_web || context.client_kind == ClientKind::Web
@@ -1181,6 +1181,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         })),
                                     }
                                 }
+                                HumanReadRequest::WebProcedureSuspendOutcome { request_id, expected_frontier, expected_revision_id } => {
+                                    if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
+                                    let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
+                                        .reviewed_web_procedure_suspend_outcome(request_id, expected_frontier, expected_revision_id))
+                                        .await.map_err(map_human_error)?;
+                                    HumanGovernanceResponse::Action { result: map_human_action(outcome) }
+                                }
                                 HumanReadRequest::WebSupportActionEligibility { expected_frontier, expected_validation_revision_id } => {
                                     if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
                                     let (replace, deprecate) = Box::pin(human_governance.web_support_actions(
@@ -1369,6 +1376,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             )
                                             .await
                                     }
+                                    HumanActionRequest::WebProcedureSuspend { expected_revision_id } => Box::pin(
+                                        human_governance.with_session_report(retained_read_report)
+                                            .submit_web_procedure_suspend(request_id, expected_frontier, expected_revision_id)
+                                    ).await,
                                     HumanActionRequest::WebSupportReplace { expected_validation_revision_id, support_revisions } => Box::pin(
                                         human_governance.submit_web_support_replacement(
                                             request_id, expected_frontier, expected_validation_revision_id, support_revisions,

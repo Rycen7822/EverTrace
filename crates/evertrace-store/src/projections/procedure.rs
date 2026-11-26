@@ -324,6 +324,37 @@ impl ProcedureState {
         self.validate_support_review_holds(&impacts, *at, &payloads, error)
     }
 
+    pub(super) fn validate_web_suspension(
+        &self,
+        events: &[(&JournalPayload, i64, [u8; 32], &str)],
+        error: StoreError,
+    ) -> Result<(), StoreError> {
+        if !events
+            .iter()
+            .any(|event| event.3 == WEB_PROCEDURE_SUSPEND_REVISION)
+        {
+            return Ok(());
+        }
+        let [(JournalPayload::ProcedureStateRecorded(stop), at, _, _)] = events else {
+            return Err(error);
+        };
+        let current = self
+            .current_publication
+            .get(&stop.procedure_revision_id)
+            .map(|(event, _)| event)
+            .ok_or(error)?;
+        if !self.is_current_revision_id(stop.procedure_revision_id)
+            || !current.can_suspend_manually()
+            || !stop.is_manual_suspension()
+            || stop.from_state != Some(current.to_state)
+            || stop.evidence_refs != [current.state_event_id.to_string()]
+            || stop.created_at_us != *at
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_web_support_holds(
         &self,
         events: &[(&JournalPayload, i64, [u8; 32], &str)],
@@ -1364,11 +1395,11 @@ impl ProcedureState {
             {
                 return Err(StoreError::StoreCorrupt);
             }
-            let current_state = self
+            let (current, _) = self
                 .current_publication
                 .get(&negative.procedure_revision_id)
-                .map(|(event, _)| event.to_state)
                 .ok_or(StoreError::StoreCorrupt)?;
+            let current_state = current.to_state;
             let expected = match negative.level {
                 evertrace_domain::procedure::ProcedureNegativeLevel::Ineffective => None,
                 evertrace_domain::procedure::ProcedureNegativeLevel::SuspectedHarm
@@ -1405,7 +1436,12 @@ impl ProcedureState {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            if states.as_slice() != expected.as_slice() {
+            // Old manually suspended assets could collect confirmed evidence without a second publication event.
+            let recorded_confirmation = current.is_manual_suspension()
+                && negative.level
+                    == evertrace_domain::procedure::ProcedureNegativeLevel::ConfirmedHarm
+                && states == [ProcedurePublicationState::Suspended];
+            if states.as_slice() != expected.as_slice() && !recorded_confirmation {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -1459,11 +1495,12 @@ impl ProcedureState {
             if strict_harm_release && !reviewed_procedures.insert(negative.procedure_revision_id) {
                 return Err(StoreError::StoreCorrupt);
             }
-            let held = self
+            let publication = self
                 .current_publication
                 .get(&negative.procedure_revision_id)
-                .map(|(event, _)| event)
-                .filter(|event| event.to_state == ProcedurePublicationState::ReviewHold);
+                .map(|(event, _)| event);
+            let held =
+                publication.filter(|event| event.to_state == ProcedurePublicationState::ReviewHold);
             let resume_after_review = || -> Result<_, StoreError> {
                 let Some(held) = held.filter(|_| negative.local_context.is_none()) else {
                     return Ok(None);
@@ -1524,7 +1561,9 @@ impl ProcedureState {
                         && review.status == ProcedureNegativeReviewStatus::Upheld
                         && review.successor_usage_revision_id.is_none() =>
                 {
-                    held.ok_or(StoreError::StoreCorrupt)?;
+                    publication
+                        .filter(|event| event.can_confirm_reviewed_harm())
+                        .ok_or(StoreError::StoreCorrupt)?;
                     Some((
                         ProcedurePublicationState::Suspended,
                         evertrace_domain::procedure::ProcedureStateReason::ConfirmedHarm,
@@ -1559,7 +1598,7 @@ impl ProcedureState {
                 .filter_map(|payload| match payload {
                     JournalPayload::ProcedureStateRecorded(event)
                         if event.procedure_revision_id == negative.procedure_revision_id
-                            && event.from_state == Some(ProcedurePublicationState::ReviewHold)
+                            && event.from_state == publication.map(|prior| prior.to_state)
                             && event.evidence_refs
                                 == vec![negative.negative_evidence_id.to_string()] =>
                     {
@@ -2486,11 +2525,14 @@ fn validate_publication_event(
     event: &ProcedureStateEvent,
 ) -> Result<(), StoreError> {
     event.validate().map_err(|_| StoreError::StoreCorrupt)?;
+    let prior = current_publication
+        .get(&event.procedure_revision_id)
+        .map(|(value, _)| value);
     if !revisions.contains_key(&event.procedure_revision_id)
-        || event.from_state
-            != current_publication
-                .get(&event.procedure_revision_id)
-                .map(|entry| entry.0.to_state)
+        || event.from_state != prior.map(|value| value.to_state)
+        || event.from_state == Some(ProcedurePublicationState::Suspended)
+            && event.to_state == ProcedurePublicationState::Suspended
+            && !prior.is_some_and(ProcedureStateEvent::is_manual_suspension)
         || event.to_state == ProcedurePublicationState::ActiveProbationary
             && history.values().any(|(prior, _)| {
                 prior.procedure_revision_id == event.procedure_revision_id
@@ -2523,6 +2565,7 @@ pub const PROCEDURE_HARM_REVIEW_REVISION: &str = "procedure_harm_review_v2";
 pub const PROCEDURE_SUPPORT_HOLD_REVISION: &str = "support_closure_procedure_hold_v1";
 pub const STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION: &str = "startup_procedure_support_hold_v1";
 pub const WEB_PROCEDURE_SUPPORT_HOLD_REVISION: &str = "web_procedure_support_hold_v1";
+pub const WEB_PROCEDURE_SUSPEND_REVISION: &str = "web_procedure_suspend_v1";
 pub const LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION: &str = "support_closure_procedure_restore_v1";
 pub const STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION: &str =
     "startup_legacy_procedure_support_restore_v1";

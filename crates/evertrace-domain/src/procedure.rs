@@ -353,6 +353,23 @@ impl ProcedureStateEvent {
             && self.reason == ProcedureStateReason::SupportPending
     }
 
+    pub fn can_suspend_manually(&self) -> bool {
+        use ProcedurePublicationState as S;
+        matches!(
+            self.to_state,
+            S::ActiveProbationary | S::ActiveStable | S::ReviewHold
+        )
+    }
+
+    pub fn is_manual_suspension(&self) -> bool {
+        self.to_state == ProcedurePublicationState::Suspended
+            && self.reason == ProcedureStateReason::Manual
+    }
+
+    pub fn can_confirm_reviewed_harm(&self) -> bool {
+        self.to_state == ProcedurePublicationState::ReviewHold || self.is_manual_suspension()
+    }
+
     fn transition_allowed(&self) -> bool {
         use ProcedurePublicationState as S;
         if self.from_state.is_none() {
@@ -376,6 +393,9 @@ impl ProcedureStateEvent {
             ) | (S::RolledBack, S::Superseded)
                 | (S::Superseded, S::ActiveProbationary)
         );
+        let confirms_harm_after_stop = from == S::Suspended
+            && self.to_state == S::Suspended
+            && self.reason == ProcedureStateReason::ConfirmedHarm;
         let resume_shape = if self.to_state == S::ReviewHold {
             self.resume_state == Some(from)
         } else {
@@ -384,7 +404,7 @@ impl ProcedureStateEvent {
         let rollback_restore = from != S::Superseded
             || self.to_state != S::ActiveProbationary
             || self.reason == ProcedureStateReason::Rollback;
-        allowed && resume_shape && rollback_restore
+        (allowed || confirms_harm_after_stop) && resume_shape && rollback_restore
     }
 }
 

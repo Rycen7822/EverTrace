@@ -102,6 +102,7 @@ pub use procedure::{
     PROCEDURE_SUPPORT_HOLD_REVISION, PROCEDURE_SUPPORT_OVERLAP_REVISION,
     ProcedureRestorationTrigger, STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION,
     STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION, WEB_PROCEDURE_SUPPORT_HOLD_REVISION,
+    WEB_PROCEDURE_SUSPEND_REVISION,
 };
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
 pub use scenario_core::{conflict_support_impacts, core_membership_support_contract};
@@ -3223,7 +3224,7 @@ pub struct InboxNegativeReviewFacts {
     pub negative_review_seqs: BTreeMap<ProcedureNegativeEvidenceId, u64>,
     pub usages: BTreeMap<ProcedureUsageId, ProcedureUsageRevision>,
     pub current_procedure: Option<RevisionId>,
-    pub publication: Option<evertrace_domain::procedure::ProcedurePublicationState>,
+    pub can_confirm_harm: bool,
     pub attempts: BTreeMap<AttemptId, Attempt>,
     pub runs: BTreeMap<ExperimentRunId, (ExperimentRun, u64)>,
     pub results: BTreeMap<RevisionId, ResultEvidence>,
@@ -8739,9 +8740,8 @@ impl JournalAdmissionState {
                 publication = Some((event, seq));
             }
         }
-        if let Some((event, _)) = publication {
-            facts.publication = Some(event.to_state);
-        }
+        facts.can_confirm_harm =
+            publication.is_some_and(|(event, _)| event.can_confirm_reviewed_harm());
         if let [attempt_id] = usage.attempt_ids.as_slice() {
             let mut attempt = None;
             for (value, _) in self.attempt_revisions.values() {
