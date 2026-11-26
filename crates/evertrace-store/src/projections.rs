@@ -13796,7 +13796,7 @@ impl JournalAdmissionState {
                     &event_payloads,
                     error,
                 )?;
-                self.procedure.validate_support_review_holds(
+                self.procedure.validate_deletion_support_holds(
                     &preview.dependent_procedure_impacts,
                     occurred_at_us,
                     &event_payloads,
@@ -13969,7 +13969,7 @@ impl JournalAdmissionState {
                     &command_payloads,
                     error,
                 )?;
-                self.procedure.validate_support_review_holds(
+                self.procedure.validate_deletion_support_holds(
                     &preview.dependent_procedure_impacts,
                     occurred_at_us,
                     &command_payloads,

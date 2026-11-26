@@ -9,8 +9,9 @@ use evertrace_domain::{
 use evertrace_store::{
     DurableJob, EventScope, JobStatus, JournalCommand, JournalEventDraft, JournalPayload,
     OBJECT_DELETION_ALGORITHM_REVISION, ObjectDeletionCurrentView, ObjectDeletionPreview,
-    ProjectionSnapshot, REPOSITORY_SCOPE_PURGE_JOB_KIND, RepositoryScopePurgePreview,
-    ScopePurgeCurrentView, SourceKind, StoreError, advance_repository_scope_purge,
+    ObjectDeletionProcedureImpact, ObjectDeletionSupportImpact, ProjectionSnapshot,
+    REPOSITORY_SCOPE_PURGE_JOB_KIND, RepositoryScopePurgePreview, ScopePurgeCurrentView,
+    SourceKind, StoreError, advance_repository_scope_purge, bind_deletion_procedure_holds,
     object_deletion_preview, pending_object_deletion, pending_repository_scope_purge,
     purged_object_deletion, repository_scope_purge_preview, terminal_repository_scope_purge_job,
 };
@@ -92,23 +93,13 @@ pub fn pending_object_forget_command(
         JournalPayload::ObjectDeletionLedgerRecorded(Box::new(event)),
         JournalPayload::JobState(job),
     ];
-    for impact in &preview.downstream_support_impacts {
-        payloads.extend(
-            mark_support_pending(
-                &impact.current_validation,
-                impact.trigger_refs.clone(),
-                effective_config_hash,
-                occurred_at_us,
-            )
-            .map_err(|_| StoreError::InvalidInput)?,
-        );
-    }
-    for impact in &preview.dependent_procedure_impacts {
-        payloads.push(
-            mark_procedure_support_review_hold(impact, occurred_at_us)
-                .map_err(|_| StoreError::InvalidInput)?,
-        );
-    }
+    append_deletion_support(
+        &mut payloads,
+        &preview.downstream_support_impacts,
+        &preview.dependent_procedure_impacts,
+        occurred_at_us,
+        effective_config_hash,
+    )?;
     JournalCommand::new(
         command_id,
         payloads
@@ -124,6 +115,33 @@ pub fn pending_object_forget_command(
             })
             .collect(),
     )
+}
+
+fn append_deletion_support(
+    payloads: &mut Vec<JournalPayload>,
+    support: &[ObjectDeletionSupportImpact],
+    procedures: &[ObjectDeletionProcedureImpact],
+    occurred_at_us: i64,
+    effective_config_hash: [u8; 32],
+) -> Result<(), StoreError> {
+    for impact in support {
+        payloads.extend(
+            mark_support_pending(
+                &impact.current_validation,
+                impact.trigger_refs.clone(),
+                effective_config_hash,
+                occurred_at_us,
+            )
+            .map_err(|_| StoreError::InvalidInput)?,
+        );
+    }
+    for impact in bind_deletion_procedure_holds(procedures, payloads.iter())? {
+        payloads.push(
+            mark_procedure_support_review_hold(&impact, occurred_at_us)
+                .map_err(|_| StoreError::InvalidInput)?,
+        );
+    }
+    Ok(())
 }
 
 pub fn complete_object_forget_command(
@@ -196,23 +214,13 @@ pub fn pending_repository_purge_command(
             .into_iter()
             .map(JournalPayload::JobState),
     );
-    for impact in &preview.downstream_support_impacts {
-        payloads.extend(
-            mark_support_pending(
-                &impact.current_validation,
-                impact.trigger_refs.clone(),
-                effective_config_hash,
-                occurred_at_us,
-            )
-            .map_err(|_| StoreError::InvalidInput)?,
-        );
-    }
-    for impact in &preview.dependent_procedure_impacts {
-        payloads.push(
-            mark_procedure_support_review_hold(impact, occurred_at_us)
-                .map_err(|_| StoreError::InvalidInput)?,
-        );
-    }
+    append_deletion_support(
+        &mut payloads,
+        &preview.downstream_support_impacts,
+        &preview.dependent_procedure_impacts,
+        occurred_at_us,
+        effective_config_hash,
+    )?;
     if payloads.len() != expected_event_count {
         return Err(StoreError::InvalidInput);
     }

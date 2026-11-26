@@ -523,6 +523,26 @@ impl ProcedureState {
         }
     }
 
+    pub(super) fn validate_deletion_support_holds(
+        &self,
+        impacts: &[crate::purge::ObjectDeletionProcedureImpact],
+        occurred_at_us: i64,
+        payloads: &[&JournalPayload],
+        error: StoreError,
+    ) -> Result<(), StoreError> {
+        let linked = crate::purge::bind_deletion_procedure_holds(impacts, payloads.iter().copied())
+            .map_err(|_| error)?;
+        match self.validate_support_review_holds(&linked, occurred_at_us, payloads, error) {
+            // Older durable deletion commands recorded the erased support references instead.
+            Err(StoreError::StoreCorrupt)
+                if error == StoreError::StoreCorrupt && linked != impacts =>
+            {
+                self.validate_support_review_holds(impacts, occurred_at_us, payloads, error)
+            }
+            result => result,
+        }
+    }
+
     pub(super) fn validate_support_review_holds(
         &self,
         impacts: &[crate::purge::ObjectDeletionProcedureImpact],

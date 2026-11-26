@@ -60,8 +60,8 @@ pub use purge::{
     ObjectDeletionSupportImpact, REPOSITORY_SCOPE_PURGE_ALGORITHM_REVISION,
     REPOSITORY_SCOPE_PURGE_BATCH_SIZE, REPOSITORY_SCOPE_PURGE_JOB_KIND,
     RepositoryScopePurgePreview, ScopePurgeCurrentView, advance_repository_scope_purge,
-    pending_object_deletion, pending_repository_scope_purge, purged_object_deletion,
-    terminal_repository_scope_purge_job,
+    bind_deletion_procedure_holds, pending_object_deletion, pending_repository_scope_purge,
+    purged_object_deletion, terminal_repository_scope_purge_job,
 };
 pub use query::{
     DefaultRetrievalSuppressionGeneration, L0002ProjectionSnapshot,

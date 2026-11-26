@@ -11,7 +11,9 @@ use evertrace_domain::{
     },
     recall::RecallLedgerEvent,
     revision::RevisionId,
-    semantic::{GlobalSupportValidationEvent, L3CoreProjection, WikiProjection},
+    semantic::{
+        GlobalSupportState, GlobalSupportValidationEvent, L3CoreProjection, WikiProjection,
+    },
 };
 
 use crate::{
@@ -144,6 +146,46 @@ pub struct ObjectDeletionSupportImpact {
 pub struct ObjectDeletionProcedureImpact {
     pub current_state: ProcedureStateEvent,
     pub trigger_refs: Vec<String>,
+}
+
+/// Bind Global holds to the validation opened by this deletion, not to the erased support revisions.
+pub fn bind_deletion_procedure_holds<'a>(
+    impacts: &[ObjectDeletionProcedureImpact],
+    payloads: impl IntoIterator<Item = &'a JournalPayload>,
+) -> Result<Vec<ObjectDeletionProcedureImpact>, StoreError> {
+    if impacts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pending = BTreeMap::new();
+    for payload in payloads {
+        if let JournalPayload::GlobalSupportValidationRecorded(validation) = payload
+            && validation.state == GlobalSupportState::RevalidationPending
+            && pending
+                .insert(
+                    validation.successor_ref.as_str(),
+                    validation.validation_revision_id,
+                )
+                .is_some()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+    }
+    Ok(impacts
+        .iter()
+        .cloned()
+        .map(|mut impact| {
+            if let Some(validation) = pending.get(
+                impact
+                    .current_state
+                    .procedure_revision_id
+                    .to_string()
+                    .as_str(),
+            ) {
+                impact.trigger_refs = vec![validation.to_string()];
+            }
+            impact
+        })
+        .collect())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
