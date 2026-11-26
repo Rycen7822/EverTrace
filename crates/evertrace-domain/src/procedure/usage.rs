@@ -382,6 +382,15 @@ pub struct ProcedureNegativeEvidence {
 }
 
 impl ProcedureNegativeEvidence {
+    pub fn is_unresolved_unbounded_harm(&self, status: ProcedureNegativeReviewStatus) -> bool {
+        self.local_context.is_none()
+            && self.level != ProcedureNegativeLevel::Ineffective
+            && matches!(
+                status,
+                ProcedureNegativeReviewStatus::Pending | ProcedureNegativeReviewStatus::Upheld
+            )
+    }
+
     pub fn validate(&self) -> bool {
         valid_text(&self.session_id)
             && !self.evidence_refs.is_empty()

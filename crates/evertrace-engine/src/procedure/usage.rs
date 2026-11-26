@@ -2396,6 +2396,16 @@ pub fn review_procedure_negative(
     if context.occurred_at_us < current.created_at_us || !tied || !proof_valid {
         return Err(SemanticServiceError::InvalidInput);
     }
+    let may_resolve_hold = matches!(
+        action,
+        ProcedureNegativeReviewAction::DismissAttribution
+            | ProcedureNegativeReviewAction::SuccessorSuperseded
+    );
+    let revision = if may_resolve_hold {
+        evertrace_store::projections::PROCEDURE_HARM_REVIEW_REVISION
+    } else {
+        &context.algorithm_revision
+    };
     let event = evertrace_domain::procedure::ProcedureNegativeReviewEvent {
         review_event_id: RevisionId::new_v7(),
         negative_evidence_id,
@@ -2413,7 +2423,7 @@ pub fn review_procedure_negative(
     let mut events = vec![JournalEventDraft::runtime(
         context.occurred_at_us,
         context.effective_config_hash,
-        &context.algorithm_revision,
+        revision,
         JournalPayload::ProcedureNegativeReviewRecorded(Box::new(event)),
     )];
     if action == ProcedureNegativeReviewAction::ConfirmHarm {
@@ -2436,44 +2446,39 @@ pub fn review_procedure_negative(
                 created_at_us: context.occurred_at_us,
             })),
         ));
-    } else if matches!(
-        action,
-        ProcedureNegativeReviewAction::DismissAttribution
-            | ProcedureNegativeReviewAction::SuccessorSuperseded
-    ) && negative.local_context.is_none()
-    {
-        let current_publication = view
+    } else if may_resolve_hold
+        && negative.local_context.is_none()
+        && view
             .publications
             .get(&negative.procedure_revision_id)
-            .ok_or(SemanticServiceError::InvalidInput)?;
-        if current_publication.0.to_state == ProcedurePublicationState::ReviewHold {
-            let resume_state = current_publication
-                .0
-                .resume_state
-                .filter(|state| {
-                    matches!(
-                        state,
-                        ProcedurePublicationState::ActiveProbationary
-                            | ProcedurePublicationState::ActiveStable
-                    )
-                })
-                .ok_or(SemanticServiceError::InvalidInput)?;
-            events.push(JournalEventDraft::runtime(
-                context.occurred_at_us,
-                context.effective_config_hash,
-                &context.algorithm_revision,
-                JournalPayload::ProcedureStateRecorded(Box::new(ProcedureStateEvent {
-                    state_event_id: RevisionId::new_v7(),
-                    procedure_revision_id: negative.procedure_revision_id,
-                    from_state: Some(ProcedurePublicationState::ReviewHold),
-                    to_state: resume_state,
-                    reason: ProcedureStateReason::Manual,
-                    resume_state: None,
-                    evidence_refs: vec![negative.negative_evidence_id.to_string()],
-                    created_at_us: context.occurred_at_us,
-                })),
-            ));
-        }
+            .is_some_and(|(state, _)| {
+                state.to_state == ProcedurePublicationState::ReviewHold
+                    && state.reason == ProcedureStateReason::SuspectedHarm
+            })
+        && !view.negatives.values().any(|other| {
+            other.negative_evidence_id != negative_evidence_id
+                && other.procedure_revision_id == negative.procedure_revision_id
+                && view
+                    .negative_reviews
+                    .get(&other.negative_evidence_id)
+                    .is_some_and(|review| other.is_unresolved_unbounded_harm(review.status))
+        })
+    {
+        events.push(JournalEventDraft::runtime(
+            context.occurred_at_us,
+            context.effective_config_hash,
+            revision,
+            JournalPayload::ProcedureStateRecorded(Box::new(ProcedureStateEvent {
+                state_event_id: RevisionId::new_v7(),
+                procedure_revision_id: negative.procedure_revision_id,
+                from_state: Some(ProcedurePublicationState::ReviewHold),
+                to_state: ProcedurePublicationState::ActiveProbationary,
+                reason: ProcedureStateReason::Manual,
+                resume_state: None,
+                evidence_refs: vec![negative.negative_evidence_id.to_string()],
+                created_at_us: context.occurred_at_us,
+            })),
+        ));
     }
     JournalCommand::new(context.command_id, events).map_err(SemanticServiceError::Store)
 }

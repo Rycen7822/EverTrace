@@ -955,6 +955,7 @@ impl ProcedureState {
         &self,
         tasks: &BTreeMap<evertrace_domain::ids::TaskId, (evertrace_domain::work::Task, u64)>,
         accepted_edits: &BTreeSet<evertrace_domain::ids::RevisionProposalId>,
+        strict_harm_release: bool,
         payloads: impl IntoIterator<Item = &'a JournalPayload>,
     ) -> Result<(), StoreError> {
         let payloads = payloads.into_iter().collect::<Vec<_>>();
@@ -1217,6 +1218,7 @@ impl ProcedureState {
                 return Err(StoreError::StoreCorrupt);
             }
         }
+        let mut reviewed_procedures = BTreeSet::new();
         for review in payloads.iter().filter_map(|payload| match payload {
             JournalPayload::ProcedureNegativeReviewRecorded(value)
                 if value.review_generation > 1 =>
@@ -1242,11 +1244,42 @@ impl ProcedureState {
             }
             let action = NegativeReviewActionReason::parse(&review.reason)
                 .ok_or(StoreError::StoreCorrupt)?;
+            if strict_harm_release && !reviewed_procedures.insert(negative.procedure_revision_id) {
+                return Err(StoreError::StoreCorrupt);
+            }
             let held = self
                 .current_publication
                 .get(&negative.procedure_revision_id)
                 .map(|(event, _)| event)
                 .filter(|event| event.to_state == ProcedurePublicationState::ReviewHold);
+            let resume_after_review = || -> Result<_, StoreError> {
+                let Some(held) = held.filter(|_| negative.local_context.is_none()) else {
+                    return Ok(None);
+                };
+                let restored = if strict_harm_release {
+                    if held.reason != ProcedureStateReason::SuspectedHarm
+                        || self.negative_evidence_by_revision[&held.procedure_revision_id]
+                            .iter()
+                            .filter(|&&id| id != negative.negative_evidence_id)
+                            .any(|id| {
+                                self.current_negative_reviews
+                                    .get(id)
+                                    .is_some_and(|(other, _)| {
+                                        self.negative_evidence[id]
+                                            .0
+                                            .is_unresolved_unbounded_harm(other.status)
+                                    })
+                            })
+                    {
+                        return Ok(None);
+                    }
+                    ProcedurePublicationState::ActiveProbationary
+                } else {
+                    // Preserve the original transition for previously admitted reviews.
+                    held.resume_state.ok_or(StoreError::StoreCorrupt)?
+                };
+                Ok(Some((restored, ProcedureStateReason::Manual)))
+            };
             let expected_state = match action {
                 NegativeReviewActionReason::ResolveAsIneffective
                     if current.status == ProcedureNegativeReviewStatus::Pending
@@ -1265,22 +1298,7 @@ impl ProcedureState {
                         && review.status == ProcedureNegativeReviewStatus::Dismissed
                         && review.successor_usage_revision_id.is_none() =>
                 {
-                    if let Some(held) = held.filter(|_| negative.local_context.is_none()) {
-                        Some((
-                            held.resume_state
-                                .filter(|state| {
-                                    matches!(
-                                        state,
-                                        ProcedurePublicationState::ActiveProbationary
-                                            | ProcedurePublicationState::ActiveStable
-                                    )
-                                })
-                                .ok_or(StoreError::StoreCorrupt)?,
-                            evertrace_domain::procedure::ProcedureStateReason::Manual,
-                        ))
-                    } else {
-                        None
-                    }
+                    resume_after_review()?
                 }
                 NegativeReviewActionReason::ConfirmHarm
                     if current.status == ProcedureNegativeReviewStatus::Pending
@@ -1303,22 +1321,7 @@ impl ProcedureState {
                             | ProcedureNegativeReviewStatus::Upheld
                     ) && review.status == ProcedureNegativeReviewStatus::Superseded =>
                 {
-                    if let Some(held) = held.filter(|_| negative.local_context.is_none()) {
-                        Some((
-                            held.resume_state
-                                .filter(|state| {
-                                    matches!(
-                                        state,
-                                        ProcedurePublicationState::ActiveProbationary
-                                            | ProcedurePublicationState::ActiveStable
-                                    )
-                                })
-                                .ok_or(StoreError::StoreCorrupt)?,
-                            evertrace_domain::procedure::ProcedureStateReason::Manual,
-                        ))
-                    } else {
-                        None
-                    }
+                    resume_after_review()?
                 }
                 _ => return Err(StoreError::StoreCorrupt),
             };
@@ -2284,6 +2287,7 @@ fn validate_publication_event(
     Ok(())
 }
 
+pub const PROCEDURE_HARM_REVIEW_REVISION: &str = "procedure_harm_review_v2";
 pub const PROCEDURE_SUPPORT_HOLD_REVISION: &str = "support_closure_procedure_hold_v1";
 pub const STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION: &str = "startup_procedure_support_hold_v1";
 pub const WEB_PROCEDURE_SUPPORT_HOLD_REVISION: &str = "web_procedure_support_hold_v1";

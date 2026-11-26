@@ -97,9 +97,9 @@ pub use inventory::{
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
 pub use procedure::{
-    LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, PROCEDURE_SUPPORT_HOLD_REVISION,
-    STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION,
-    WEB_PROCEDURE_SUPPORT_HOLD_REVISION,
+    LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, PROCEDURE_HARM_REVIEW_REVISION,
+    PROCEDURE_SUPPORT_HOLD_REVISION, STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION,
+    STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION, WEB_PROCEDURE_SUPPORT_HOLD_REVISION,
 };
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
 pub use scenario_core::{conflict_support_impacts, core_membership_support_contract};
@@ -13361,6 +13361,7 @@ impl JournalAdmissionState {
             .validate_command_cohort(
                 &self.tasks,
                 &accepted_edits,
+                true,
                 command.events().iter().map(|event| &event.payload),
             )
             .map_err(|_| StoreError::InvalidInput)?;
@@ -13646,6 +13647,8 @@ impl JournalAdmissionState {
         self.procedure.validate_command_cohort(
             &self.tasks,
             &accepted_edits,
+            rows.iter()
+                .any(|row| row.algorithm_revision == PROCEDURE_HARM_REVIEW_REVISION),
             parsed.iter().map(|(payload, _, _)| payload),
         )?;
         let synthesis_refs = if parsed.iter().any(|(payload, _, _)| {
