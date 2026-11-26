@@ -1,8 +1,12 @@
 {% macro field_value(value) %}
   {% if value is none %}<p>未设置</p>
   {% elif value is string %}<div class="memory-prose">{{ value }}</div>
-  {% elif value %}<ol>{% for entry in value %}<li class="memory-prose">{{ entry }}</li>{% endfor %}</ol>
-  {% else %}<p>无条目</p>{% endif %}
+  {% elif value is mapping %}<pre>{{ value|pretty }}</pre>
+  {% elif value is sequence %}
+    {% if value %}<ol>{% for entry in value %}<li class="memory-prose">
+      {% if entry is mapping %}<pre>{{ entry|pretty }}</pre>{% else %}{{ entry }}{% endif %}
+    </li>{% endfor %}</ol>{% else %}<p>无条目</p>{% endif %}
+  {% else %}<p>{{ value }}</p>{% endif %}
 {% endmacro %}
 {% macro proposal_changes(changes, before_label, after_label) %}
   {% for label, before, after in changes %}
@@ -11,5 +15,5 @@
       <dt>{{ before_label }}</dt><dd>{{ field_value(before) }}</dd>
       <dt>{{ after_label }}</dt><dd>{{ field_value(after) }}</dd>
     </dl>
-  {% else %}<p>可编辑字段相同；其他范围、条件和证据以候选稿为准。</p>{% endfor %}
+  {% else %}<p>未发现草案字段差异。这不是已发布的修订或新的授权。</p>{% endfor %}
 {% endmacro %}

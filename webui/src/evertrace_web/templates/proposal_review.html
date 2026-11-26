@@ -34,6 +34,7 @@
       <section aria-label="与精确基准修订的对照">
         <h4>与精确基准修订的对照</h4>
         {% if base_comparison.state == 'ready' %}
+          <p>对照两份已读取内容中的字段；不推断运行时的适用性、遮蔽或冲突裁决。</p>
           {{ proposal_changes(base_comparison.changes, '基准修订', '候选稿') }}
         {% elif base_comparison.state == 'too_large' %}
           <p>基准超过对照读取上限，未计算差异。可从上方链接分段读取该修订。</p>
@@ -69,7 +70,8 @@
           {% with content={'kind': 'atom_draft', 'value': draft} %}{% include 'semantic_content.html' %}{% endwith %}
         {% endfor %}
       {% else %}
-        {% with content={'kind': 'atom_draft', 'value': change.draft}, atom_confirmation=global_creation %}
+        {% with content={'kind': 'atom_draft', 'value': change.draft},
+          atom_confirmation=global_creation or acceptance_request_id is not none %}
           {% include 'semantic_content.html' %}
         {% endwith %}
       {% endif %}
@@ -86,7 +88,9 @@
         {% if core_anchor %}
           <section aria-label="拟纳入的当前 Atom">
             <p>确认会创建 Core membership，不会修改这份 Atom。</p>
-            {% with content=core_anchor.content %}{% include 'semantic_content.html' %}{% endwith %}
+            {% with content=core_anchor.content, atom_confirmation=acceptance_request_id is not none %}
+              {% include 'semantic_content.html' %}
+            {% endwith %}
           </section>
         {% else %}
           <p>未返回完整、当前且符合资格的 Atom，不能接受。</p>
