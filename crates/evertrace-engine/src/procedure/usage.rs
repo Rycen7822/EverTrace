@@ -613,40 +613,6 @@ impl ProcedureUsageCurrentView {
         mark_procedure_support_review_hold(&impact, validation.created_at_us).map(Some)
     }
 
-    pub(crate) fn support_restoration(
-        &self,
-        pending: &evertrace_domain::semantic::GlobalSupportValidationEvent,
-        valid: &evertrace_domain::semantic::GlobalSupportValidationEvent,
-        history: &[evertrace_domain::semantic::GlobalSupportValidationEvent],
-    ) -> Option<JournalPayload> {
-        let revision = valid.successor_ref.parse().ok()?;
-        let procedure = self.current_procedure_by_revision(revision)?;
-        let (hold, _) = self.publications.get(&revision)?;
-        if procedure.draft.scope != ProcedureScope::Global
-            || self.has_active_harm(revision)
-            || !evertrace_store::projections::support_hold_can_restore(
-                hold,
-                pending,
-                valid,
-                history.iter(),
-            )
-        {
-            return None;
-        }
-        Some(JournalPayload::ProcedureStateRecorded(Box::new(
-            ProcedureStateEvent {
-                state_event_id: RevisionId::new_v7(),
-                procedure_revision_id: revision,
-                from_state: Some(ProcedurePublicationState::ReviewHold),
-                to_state: ProcedurePublicationState::ActiveProbationary,
-                reason: ProcedureStateReason::SupportRestored,
-                resume_state: None,
-                evidence_refs: vec![valid.validation_revision_id.to_string()],
-                created_at_us: valid.created_at_us,
-            },
-        )))
-    }
-
     pub(crate) fn procedure_support_repair_ready(&self, revision: RevisionId) -> bool {
         self.publications
             .get(&revision)

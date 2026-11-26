@@ -1308,9 +1308,7 @@ pub async fn reconcile_support_on_startup(
 ) -> Result<(), SemanticServiceError> {
     let impacts = writer.missed_web_atom_support_impacts()?;
     let holds = writer.missed_procedure_support_holds();
-    if impacts.is_empty() && holds.is_empty() {
-        return Ok(());
-    }
+    let changed = !(impacts.is_empty() && holds.is_empty());
     let occurred_at_us =
         super::human_acceptance::now_us().map_err(|_| SemanticServiceError::InvalidInput)?;
     let mut events = Vec::with_capacity(4 * impacts.len());
@@ -1357,7 +1355,27 @@ pub async fn reconcile_support_on_startup(
         let command = JournalCommand::new(CommandId::new_v7(), events)?;
         writer.commit(&command, occurred_at_us).await?;
     }
-    writer.project().await?;
+    // Re-read committed facts after withdrawing any newly invalid old support above.
+    let restorations = writer.missed_legacy_procedure_support_restores(occurred_at_us);
+    for batch in restorations.chunks(usize::from(u16::MAX)) {
+        let events = batch
+            .iter()
+            .cloned()
+            .map(|payload| {
+                JournalEventDraft::runtime(
+                    occurred_at_us,
+                    config_hash,
+                    evertrace_store::projections::STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION,
+                    payload,
+                )
+            })
+            .collect();
+        let command = JournalCommand::new(CommandId::new_v7(), events)?;
+        writer.commit(&command, occurred_at_us).await?;
+    }
+    if changed || !restorations.is_empty() {
+        writer.project().await?;
+    }
     Ok(())
 }
 

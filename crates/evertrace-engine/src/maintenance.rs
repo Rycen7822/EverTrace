@@ -4344,7 +4344,7 @@ impl BackgroundScheduler {
         terminal.lease_until_us = None;
         use evertrace_domain::semantic::GlobalSupportState;
         let mut publication = None;
-        let mut added_terminal_hold = false;
+        let mut version = job.algorithm_revision.as_str();
         let result = match action.disposition {
             JobResultDisposition::Apply => {
                 let validation = action.validation.ok_or(BackgroundSchedulerError::Store)?;
@@ -4355,27 +4355,41 @@ impl BackgroundScheduler {
                     row.object_kind.as_deref() == Some("procedure_revision")
                         && row.current_revision_id.as_deref() == Some(&job.target_revision)
                 }) {
-                    let view = crate::procedure::ProcedureUsageCurrentView::from_promotion_rows(
-                        snapshot.frontier(),
-                        snapshot.other_rows(),
-                    )
-                    .map_err(|_| BackgroundSchedulerError::Store)?;
                     if validation.state == GlobalSupportState::Insufficient {
                         let refs = validation
                             .invalid_or_missing_refs
                             .iter()
                             .map(ToString::to_string)
                             .collect();
-                        publication = view
-                            .support_review_hold(&validation, refs)
+                        publication =
+                            crate::procedure::ProcedureUsageCurrentView::from_promotion_rows(
+                                snapshot.frontier(),
+                                snapshot.other_rows(),
+                            )
+                            .and_then(|view| view.support_review_hold(&validation, refs))
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                        added_terminal_hold = publication.is_some();
+                        if publication.is_some() {
+                            version = evertrace_store::projections::PROCEDURE_SUPPORT_HOLD_REVISION;
+                        }
                     } else {
-                        publication = view.support_restoration(
-                            &closure.current,
-                            &validation,
-                            &closure.history,
-                        );
+                        match self
+                            .writer
+                            .procedure_support_restoration(
+                                Box::new(validation.clone()),
+                                snapshot.frontier(),
+                            )
+                            .await
+                        {
+                            Ok(Some((state, legacy))) => {
+                                publication = Some(state);
+                                if legacy {
+                                    version = evertrace_store::projections::LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(WriterActorError::StaleFrontier) => return Ok(0),
+                            Err(error) => return Err(map_writer(error)),
+                        }
                     }
                 }
                 terminal.terminal = Some(Box::new(JobTerminalAudit {
@@ -4394,11 +4408,6 @@ impl BackgroundScheduler {
                 }));
                 JournalPayload::StaleGenerationAudit(audit)
             }
-        };
-        let version = if added_terminal_hold {
-            evertrace_store::projections::PROCEDURE_SUPPORT_HOLD_REVISION
-        } else {
-            job.algorithm_revision.as_str()
         };
         let mut events = vec![JournalEventDraft::runtime(
             occurred_at_us,
@@ -5984,7 +5993,6 @@ fn job_lane(job: &DurableJob) -> BackgroundLane {
 struct SupportContext {
     contract: GlobalSuccessorSupportContract,
     current: GlobalSupportValidationEvent,
-    history: Vec<GlobalSupportValidationEvent>,
     contracts: BTreeMap<RevisionId, GlobalSuccessorSupportContract>,
 }
 
@@ -5998,8 +6006,7 @@ fn support_context(
         .parse::<RevisionId>()
         .map_err(|_| Store)?;
     let mut contracts = BTreeMap::new();
-    let mut history = Vec::new();
-    let mut latest = (0, 0);
+    let mut current = None;
     for row in snapshot.other_data_rows().filter(|row| {
         matches!(
             row.object_kind.as_deref(),
@@ -6022,16 +6029,15 @@ fn support_context(
                 if value.successor_ref == job.target_revision =>
             {
                 let seq = row.source_event_seq;
-                if seq > latest.0 {
-                    latest = (seq, history.len());
+                if current.as_ref().is_none_or(|(seen, _)| seq > *seen) {
+                    current = Some((seq, *value));
                 }
-                history.push(*value);
             }
             _ => {}
         }
     }
     let contract = contracts.get(&successor).ok_or(Store)?.clone();
-    let current = history.get(latest.1).ok_or(Store)?.clone();
+    let (_, current) = current.ok_or(Store)?;
     if current.support_contract_ref != contract.support_contract_revision_id
         || job.idempotency_key
             != format!(
@@ -6044,7 +6050,6 @@ fn support_context(
     Ok(SupportContext {
         contract,
         current,
-        history,
         contracts,
     })
 }

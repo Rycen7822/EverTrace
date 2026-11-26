@@ -498,6 +498,19 @@ impl super::JournalAdmissionState {
             .collect()
     }
 
+    pub(crate) fn procedure_support_restoration(
+        &self,
+        valid: &evertrace_domain::semantic::GlobalSupportValidationEvent,
+    ) -> Option<(JournalPayload, bool)> {
+        self.procedure
+            .support_restoration(&self.scenario_core, valid)
+    }
+
+    pub(crate) fn missed_legacy_procedure_support_restores(&self, at: i64) -> Vec<JournalPayload> {
+        self.procedure
+            .missed_legacy_support_restores(&self.scenario_core, at)
+    }
+
     pub(crate) fn missed_web_atom_support_impacts(
         &self,
     ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
@@ -548,7 +561,17 @@ pub(crate) fn validate_command_boundary<'a>(
         current_procedures.validate_support_closure_hold(&events, error)?;
     }
     current_procedures.validate_web_support_holds(&events, error)?;
-    current_procedures.validate_support_restoration(current_support, &events, error)?;
+    if events.iter().any(|(_, _, _, revision)| {
+        *revision == super::STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
+    }) {
+        current_procedures.validate_startup_legacy_support_restores(
+            current_support,
+            &events,
+            error,
+        )?;
+    } else {
+        current_procedures.validate_support_restoration(current_support, &events, error)?;
+    }
     let payloads = events
         .iter()
         .map(|(payload, _, _, _)| *payload)

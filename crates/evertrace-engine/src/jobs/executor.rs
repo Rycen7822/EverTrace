@@ -33,6 +33,13 @@ enum WriterRequest {
     QueuedGcJobs {
         reply: oneshot::Sender<Vec<DurableJob>>,
     },
+    ProcedureSupportRestoration {
+        valid: Box<evertrace_domain::semantic::GlobalSupportValidationEvent>,
+        frontier: u64,
+        reply: oneshot::Sender<
+            Result<Option<(evertrace_store::JournalPayload, bool)>, WriterActorError>,
+        >,
+    },
     MarkGc {
         runtime: Box<evertrace_capture::RuntimeSnapshot>,
         cursor: evertrace_capture::cas::CasGcCursor,
@@ -818,6 +825,23 @@ impl WriterHandle {
             .await
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)
+    }
+
+    pub(crate) async fn procedure_support_restoration(
+        &self,
+        valid: Box<evertrace_domain::semantic::GlobalSupportValidationEvent>,
+        frontier: u64,
+    ) -> Result<Option<(evertrace_store::JournalPayload, bool)>, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::ProcedureSupportRestoration {
+                valid,
+                frontier,
+                reply,
+            })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
     }
 
     pub(crate) async fn checkpoint_current_context(
@@ -1916,6 +1940,20 @@ async fn run_writer(
                             .ok_or(WriterActorError::Stopped)?
                             .queued_gc_jobs();
                         let _ = reply.send(jobs);
+                    }
+                }
+                WriterRequest::ProcedureSupportRestoration {
+                    valid,
+                    frontier,
+                    reply,
+                } => {
+                    if !reply.is_closed() {
+                        let result = writer
+                            .as_ref()
+                            .ok_or(WriterActorError::Stopped)?
+                            .procedure_support_restoration(&valid, frontier)
+                            .map_err(map_store_error);
+                        let _ = reply.send(result);
                     }
                 }
                 WriterRequest::CheckpointCurrent {

@@ -97,8 +97,9 @@ pub use inventory::{
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
 pub use procedure::{
-    PROCEDURE_SUPPORT_HOLD_REVISION, STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION,
-    WEB_PROCEDURE_SUPPORT_HOLD_REVISION, support_hold_can_restore,
+    LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, PROCEDURE_SUPPORT_HOLD_REVISION,
+    STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION,
+    WEB_PROCEDURE_SUPPORT_HOLD_REVISION,
 };
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
 pub use scenario_core::{conflict_support_impacts, core_membership_support_contract};
@@ -13410,6 +13411,8 @@ impl JournalAdmissionState {
         }
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::InvalidInput)?;
+            next.procedure
+                .purge_legacy_support_holds(&closure.revision_ids);
             next.repository_closures.insert(repository_id, closure);
         }
         next.validate_relations()
@@ -13682,6 +13685,17 @@ impl JournalAdmissionState {
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
         let mut next = self;
+        next.procedure.remember_legacy_support_cohort(
+            &next.scenario_core,
+            rows.iter().zip(&parsed).map(|(row, (payload, _, at))| {
+                (
+                    payload,
+                    *at,
+                    row.effective_config_hash,
+                    row.algorithm_revision.as_str(),
+                )
+            }),
+        );
         for (payload, seq, _) in parsed {
             if let JournalPayload::SourceIngestWatermark(watermark) = &payload {
                 validate_source_ingest_watermark_admission(&next, watermark, rows)?;
@@ -13691,6 +13705,8 @@ impl JournalAdmissionState {
         next.apply_recall_retirements(&retirements)?;
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
+            next.procedure
+                .purge_legacy_support_holds(&closure.revision_ids);
             next.repository_closures.insert(repository_id, closure);
         }
         next.validate_relations()?;
@@ -14979,6 +14995,9 @@ impl JournalAdmissionState {
                 self.synthesis.apply(payload, seq)?;
             }
             JournalPayload::ObjectDeletionLedgerRecorded(value) => {
+                if let ObjectDeletionTarget::Procedure { procedure_id } = value.target {
+                    self.procedure.forget_legacy_support_hold(procedure_id);
+                }
                 self.deletions
                     .apply(*value, seq, StoreError::StoreCorrupt)?;
                 self.recall_conflicts.take();
@@ -20831,7 +20850,28 @@ impl ProjectionWorker {
                 || progress.stage == ScopePurgeStage::Pending
                 || row.algorithm_revision == crate::restore::LEDGER_REVISION)
         })?;
-        let mut admission = state.admission_state(checkpoint_frontier)?;
+        // A legacy repair proves command membership, which object rows intentionally do not retain.
+        // Reuse journal admission for this one-time upgrade, not for ordinary support or projection updates.
+        let mut admission = if delta.iter().any(|row| {
+            matches!(
+                row.algorithm_revision.as_str(),
+                LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
+                    | STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
+            )
+        }) {
+            let rows = self
+                .sqlite
+                .lock()
+                .map_err(|_| StoreError::StoreCorrupt)?
+                .rows_page(0, checkpoint_frontier)?;
+            let admission = JournalAdmissionState::from_journal_rows(&rows)?;
+            if admission.committed_frontier() != checkpoint_frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+            admission
+        } else {
+            state.admission_state(checkpoint_frontier)?
+        };
         for batch in ordered_command_batches(&delta)? {
             admission = admission.apply_row_batch_owned(&batch)?;
             for row in &batch {
