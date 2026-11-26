@@ -245,6 +245,91 @@ impl ProcedureState {
         impacts
     }
 
+    pub(super) fn validate_support_closure_hold(
+        &self,
+        events: &[(&JournalPayload, i64, [u8; 32], &str)],
+        error: StoreError,
+    ) -> Result<(), StoreError> {
+        use evertrace_domain::semantic::GlobalSupportState;
+        let marked = events
+            .iter()
+            .filter(|(_, _, _, algorithm)| *algorithm == PROCEDURE_SUPPORT_HOLD_REVISION)
+            .collect::<Vec<_>>();
+        // Old terminal jobs were allowed to omit the publication event; replay their exact bytes.
+        if marked.is_empty() && error == StoreError::StoreCorrupt {
+            return Ok(());
+        }
+        let mut expected = None;
+        for (payload, at, config, algorithm) in events {
+            let JournalPayload::GlobalSupportValidationRecorded(validation) = payload else {
+                continue;
+            };
+            if validation.state != GlobalSupportState::Insufficient {
+                continue;
+            }
+            let revision = validation.successor_ref.parse().map_err(|_| error)?;
+            let Some(procedure) = self
+                .revision(revision)
+                .filter(|value| value.draft.scope == ProcedureScope::Global)
+            else {
+                continue;
+            };
+            if self.procedures.get(&procedure.procedure_id).is_none_or(|(head, _)| head.revision_id != revision)
+                || !events.iter().any(|(payload, _, _, _)| matches!(payload, JournalPayload::JobState(job)
+                    if job.kind == "support_closure" && job.state == crate::JobStatus::Succeeded
+                        && job.target_revision == validation.successor_ref && job.target_generation == validation.dependency_generation
+                        && job.terminal.as_ref().and_then(|audit| audit.result_ref.as_deref())
+                            == Some(validation.validation_revision_id.to_string().as_str())))
+            {
+                continue;
+            }
+            let Some((state, _)) = self
+                .current_publication
+                .get(&revision)
+                .filter(|(state, _)| {
+                    matches!(
+                        state.to_state,
+                        ProcedurePublicationState::ActiveProbationary
+                            | ProcedurePublicationState::ActiveStable
+                    )
+                })
+            else {
+                continue;
+            };
+            let impact = crate::purge::ObjectDeletionProcedureImpact {
+                current_state: state.clone(),
+                trigger_refs: validation
+                    .invalid_or_missing_refs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            };
+            if *algorithm != PROCEDURE_SUPPORT_HOLD_REVISION
+                || *at != validation.created_at_us
+                || expected.replace((impact, *at, config)).is_some()
+            {
+                return Err(error);
+            }
+        }
+        match (expected, marked.as_slice()) {
+            (None, []) => Ok(()),
+            (Some((impact, at, config)), [_]) => {
+                let states = events
+                    .iter()
+                    .filter_map(|(payload, event_at, event_config, _)| {
+                        matches!(payload, JournalPayload::ProcedureStateRecorded(_)).then_some(
+                            (*event_at == at && event_config == config)
+                                .then_some(*payload)
+                                .ok_or(error),
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.validate_deletion_review_holds(&[impact], at, &states, error)
+            }
+            _ => Err(error),
+        }
+    }
+
     pub(super) fn validate_deletion_review_holds(
         &self,
         impacts: &[crate::purge::ObjectDeletionProcedureImpact],
@@ -1796,6 +1881,8 @@ fn validate_publication_event(
     }
     Ok(())
 }
+
+pub const PROCEDURE_SUPPORT_HOLD_REVISION: &str = "support_closure_procedure_hold_v1";
 
 fn scope_columns(scope: ProcedureScope) -> (Option<String>, Option<String>) {
     match scope {

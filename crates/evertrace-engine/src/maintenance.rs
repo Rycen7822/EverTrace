@@ -4328,6 +4328,7 @@ impl BackgroundScheduler {
             .iter()
             .copied()
             .partition(|revision| proven.contains(revision));
+        let occurred_at_us = now_us()?;
         let action = support_closure_result(
             job,
             contract,
@@ -4335,24 +4336,36 @@ impl BackgroundScheduler {
             surviving,
             missing,
             authorized(contract),
-            now_us()?,
+            occurred_at_us,
         )
         .map_err(|_| BackgroundSchedulerError::Store)?;
         let mut terminal = job.clone();
         terminal.state = JobStatus::Succeeded;
         terminal.lease_until_us = None;
-        let mut payloads = Vec::new();
-        match action.disposition {
+        let mut publication_hold = None;
+        let result = match action.disposition {
             JobResultDisposition::Apply => {
                 let validation = action.validation.ok_or(BackgroundSchedulerError::Store)?;
+                if validation.state == evertrace_domain::semantic::GlobalSupportState::Insufficient
+                    && snapshot.other_data_rows().any(|row| {
+                        row.object_kind.as_deref() == Some("procedure_revision")
+                            && row.current_revision_id.as_deref() == Some(&job.target_revision)
+                    })
+                {
+                    publication_hold =
+                        crate::procedure::ProcedureUsageCurrentView::from_promotion_rows(
+                            snapshot.frontier(),
+                            snapshot.other_rows(),
+                        )
+                        .and_then(|view| view.support_review_hold(&validation))
+                        .map_err(|_| BackgroundSchedulerError::Store)?;
+                }
                 terminal.terminal = Some(Box::new(JobTerminalAudit {
                     outcome: JobTerminalOutcome::Succeeded,
                     reason: JobTerminalReason::Completed,
                     result_ref: Some(validation.validation_revision_id.to_string()),
                 }));
-                payloads.push(JournalPayload::GlobalSupportValidationRecorded(Box::new(
-                    validation,
-                )));
+                JournalPayload::GlobalSupportValidationRecorded(Box::new(validation))
             }
             JobResultDisposition::StaleAudit(audit) => {
                 terminal.state = JobStatus::Failed;
@@ -4361,24 +4374,34 @@ impl BackgroundScheduler {
                     reason: JobTerminalReason::StaleGeneration,
                     result_ref: Some(job.target_revision.clone()),
                 }));
-                payloads.push(JournalPayload::StaleGenerationAudit(audit));
+                JournalPayload::StaleGenerationAudit(audit)
             }
-        }
-        payloads.push(JournalPayload::JobState(terminal));
-        let occurred_at_us = now_us()?;
-        let events = payloads
-            .into_iter()
-            .map(|payload| JournalEventDraft {
+        };
+        let version = if publication_hold.is_some() {
+            evertrace_store::projections::PROCEDURE_SUPPORT_HOLD_REVISION
+        } else {
+            job.algorithm_revision.as_str()
+        };
+        let mut events = vec![JournalEventDraft::runtime(
+            occurred_at_us,
+            job.config_hash,
+            version,
+            result,
+        )];
+        if let Some(hold) = publication_hold {
+            events.push(JournalEventDraft::runtime(
                 occurred_at_us,
-                source_kind: SourceKind::System,
-                scope: EventScope::default(),
-                causation_id: None,
-                correlation_id: None,
-                effective_config_hash: job.config_hash,
-                algorithm_revision: job.algorithm_revision.clone(),
-                payload,
-            })
-            .collect();
+                job.config_hash,
+                &job.algorithm_revision,
+                hold,
+            ));
+        }
+        events.push(JournalEventDraft::runtime(
+            occurred_at_us,
+            job.config_hash,
+            &job.algorithm_revision,
+            JournalPayload::JobState(terminal),
+        ));
         let command = JournalCommand::new(CommandId::new_v7(), events)
             .map_err(|_| BackgroundSchedulerError::Store)?;
         match self

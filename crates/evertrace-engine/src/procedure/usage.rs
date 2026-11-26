@@ -583,6 +583,39 @@ impl ProcedureUsageCurrentView {
             .then_some(procedure)
     }
 
+    pub(crate) fn support_review_hold(
+        &self,
+        validation: &evertrace_domain::semantic::GlobalSupportValidationEvent,
+    ) -> Result<Option<JournalPayload>, SemanticServiceError> {
+        let revision = validation
+            .successor_ref
+            .parse()
+            .map_err(|_| SemanticServiceError::InvalidInput)?;
+        let Some(state) = self
+            .current_procedure_by_revision(revision)
+            .filter(|value| value.draft.scope == ProcedureScope::Global)
+            .and_then(|_| self.publications.get(&revision).map(|(state, _)| state))
+            .filter(|state| {
+                matches!(
+                    state.to_state,
+                    ProcedurePublicationState::ActiveProbationary
+                        | ProcedurePublicationState::ActiveStable
+                )
+            })
+        else {
+            return Ok(None);
+        };
+        let impact = evertrace_store::ObjectDeletionProcedureImpact {
+            current_state: state.clone(),
+            trigger_refs: validation
+                .invalid_or_missing_refs
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        };
+        mark_procedure_support_review_hold(&impact, validation.created_at_us).map(Some)
+    }
+
     pub(crate) fn procedure_support_repair_ready(&self, revision: RevisionId) -> bool {
         self.publications
             .get(&revision)

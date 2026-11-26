@@ -530,6 +530,7 @@ pub(crate) fn validate_command_boundary<'a>(
     error: StoreError,
 ) -> Result<BTreeSet<RevisionProposalId>, StoreError> {
     let events = events.into_iter().collect::<Vec<_>>();
+    current_procedures.validate_support_closure_hold(&events, error)?;
     let payloads = events
         .iter()
         .map(|(payload, _, _, _)| *payload)

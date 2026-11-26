@@ -96,6 +96,7 @@ pub use inventory::{
 };
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
+pub use procedure::PROCEDURE_SUPPORT_HOLD_REVISION;
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
 pub use scenario_core::{conflict_support_impacts, core_membership_support_contract};
 pub use segmentation::{
