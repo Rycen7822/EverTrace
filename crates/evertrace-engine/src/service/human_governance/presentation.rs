@@ -148,6 +148,13 @@ impl HumanGovernanceService {
         {
             return Err(HumanGovernanceError::Store);
         }
+        // A readable Global Atom is not necessarily a valid current support for a new membership.
+        if proposal.core_creation().is_some()
+            && atom.scope == evertrace_domain::semantic::AtomScope::Global
+            && row.support_state.as_deref() != Some("valid")
+        {
+            return Ok(None);
+        }
         match self.readable_row(snapshot, row, deadline).await {
             Ok(()) => {
                 let detail = present(row)?;

@@ -888,17 +888,13 @@ impl HumanAcceptanceService {
                 .web_core_conflict_current_at(&snapshot, &view, proposal)
                 .await?)
             || (proposal.core_member_base().is_some()
-                && (!service.proposal_accessible(&snapshot, proposal).await?
-                    || service
-                        .web_core_anchor_at(&snapshot, &view, proposal)
-                        .await?
-                        .is_none()))
+                && !service.proposal_accessible(&snapshot, proposal).await?)
+            || ((proposal.core_creation().is_some() || proposal.core_member_base().is_some())
+                && service
+                    .web_core_anchor_at(&snapshot, &view, proposal)
+                    .await?
+                    .is_none())
             || core_membership_already_active(&snapshot, proposal)?
-            || proposal.core_creation().is_some_and(|(revision, scope)| {
-                scope
-                    .reviewable_atom(revision, view.atoms.values())
-                    .is_none()
-            })
         {
             return Ok(conflict());
         }
