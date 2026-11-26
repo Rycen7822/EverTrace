@@ -13423,7 +13423,7 @@ impl JournalAdmissionState {
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::InvalidInput)?;
             next.procedure
-                .purge_legacy_support_holds(&closure.revision_ids);
+                .purge_deferred_support_holds(&closure.revision_ids);
             next.repository_closures.insert(repository_id, closure);
         }
         next.validate_relations()
@@ -13704,7 +13704,7 @@ impl JournalAdmissionState {
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
         let mut next = self;
-        next.procedure.remember_legacy_support_cohort(
+        next.procedure.remember_deferred_support_cohort(
             &next.scenario_core,
             rows.iter().zip(&parsed).map(|(row, (payload, _, at))| {
                 (
@@ -13725,7 +13725,7 @@ impl JournalAdmissionState {
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
             next.procedure
-                .purge_legacy_support_holds(&closure.revision_ids);
+                .purge_deferred_support_holds(&closure.revision_ids);
             next.repository_closures.insert(repository_id, closure);
         }
         next.validate_relations()?;
@@ -15015,7 +15015,7 @@ impl JournalAdmissionState {
             }
             JournalPayload::ObjectDeletionLedgerRecorded(value) => {
                 if let ObjectDeletionTarget::Procedure { procedure_id } = value.target {
-                    self.procedure.forget_legacy_support_hold(procedure_id);
+                    self.procedure.forget_deferred_support_hold(procedure_id);
                 }
                 self.deletions
                     .apply(*value, seq, StoreError::StoreCorrupt)?;

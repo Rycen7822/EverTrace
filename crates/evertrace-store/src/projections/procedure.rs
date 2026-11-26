@@ -34,9 +34,9 @@ impl NegativeReviewActionReason {
 }
 
 #[derive(Clone)]
-struct LegacyDeletionHold {
+struct DeferredSupportHold {
     hold: RevisionId,
-    pending: RevisionId,
+    legacy_pending: Option<RevisionId>,
     completed: Option<RevisionId>,
 }
 
@@ -47,7 +47,7 @@ pub(super) struct ProcedureState {
     events: BTreeMap<RevisionId, (ProcedureStateEvent, u64)>,
     current_publication: BTreeMap<RevisionId, (ProcedureStateEvent, u64)>,
     // Derived from validated historical command cohorts, never from timestamps or projected objects.
-    legacy_deletion_holds: BTreeMap<RevisionId, LegacyDeletionHold>,
+    deferred_support_holds: BTreeMap<RevisionId, DeferredSupportHold>,
     usage_revisions: BTreeMap<RevisionId, (ProcedureUsageRevision, u64)>,
     usages: BTreeMap<ProcedureUsageId, (ProcedureUsageRevision, u64)>,
     negative_evidence: BTreeMap<ProcedureNegativeEvidenceId, (ProcedureNegativeEvidence, u64)>,
@@ -392,7 +392,7 @@ impl ProcedureState {
         expected.is_empty().then_some(()).ok_or(error)
     }
 
-    pub(super) fn remember_legacy_support_cohort<'a>(
+    pub(super) fn remember_deferred_support_cohort<'a>(
         &mut self,
         support: &super::scenario_core::ScenarioCoreState,
         events: impl Iterator<Item = (&'a JournalPayload, i64, [u8; 32], &'a str)> + Clone,
@@ -425,52 +425,72 @@ impl ProcedureState {
                         pending.get(hold.procedure_revision_id.to_string().as_str())
                     && hold.evidence_refs != [pending.to_string()]
                 {
-                    self.legacy_deletion_holds.insert(
+                    self.deferred_support_holds.insert(
                         hold.procedure_revision_id,
-                        LegacyDeletionHold {
+                        DeferredSupportHold {
                             hold: hold.state_event_id,
-                            pending,
+                            legacy_pending: Some(pending),
                             completed: None,
                         },
                     );
                 }
             }
         }
-        if self.legacy_deletion_holds.is_empty() {
-            return;
-        }
         for (payload, at, config, _) in events.clone() {
-            if let JournalPayload::GlobalSupportValidationRecorded(valid) = payload
-                && let Ok(revision) = valid.successor_ref.parse()
-                && self.legacy_deletion_holds.contains_key(&revision)
-                && self.restorable_support_hold(support, valid).is_some()
-                && support_job_completed(valid, at, config, events.clone())
-                && let Some(legacy) = self.legacy_deletion_holds.get_mut(&revision)
+            let JournalPayload::GlobalSupportValidationRecorded(valid) = payload else {
+                continue;
+            };
+            let Some(hold) = self.support_hold_candidate(support, valid) else {
+                continue;
+            };
+            let revision = hold.procedure_revision_id;
+            let legacy_pending = self.legacy_support_pending(hold);
+            // A local quarantine used to suppress this publication event. Recover only a proven, omitted final step.
+            if self.has_unbounded_harm_except(revision, None)
+                || legacy_pending.is_none() && !self.has_active_harm(revision)
+                || !support_job_completed(valid, at, config, events.clone())
+                || events.clone().any(|(payload, _, _, _)| {
+                    matches!(payload, JournalPayload::ProcedureStateRecorded(state)
+                    if state.procedure_revision_id == revision)
+                })
             {
-                legacy.completed = Some(valid.validation_revision_id);
+                continue;
             }
+            self.deferred_support_holds.insert(
+                revision,
+                DeferredSupportHold {
+                    hold: hold.state_event_id,
+                    legacy_pending,
+                    completed: Some(valid.validation_revision_id),
+                },
+            );
         }
     }
 
-    pub(super) fn forget_legacy_support_hold(&mut self, procedure: ProcedureId) {
+    pub(super) fn forget_deferred_support_hold(&mut self, procedure: ProcedureId) {
         if let Some((revision, _)) = self.procedures.get(&procedure) {
-            self.legacy_deletion_holds.remove(&revision.revision_id);
+            self.deferred_support_holds.remove(&revision.revision_id);
         }
     }
 
-    pub(super) fn purge_legacy_support_holds(&mut self, revisions: &BTreeSet<RevisionId>) {
-        self.legacy_deletion_holds
+    pub(super) fn purge_deferred_support_holds(&mut self, revisions: &BTreeSet<RevisionId>) {
+        self.deferred_support_holds
             .retain(|id, _| !revisions.contains(id));
+    }
+
+    fn legacy_support_pending(&self, hold: &ProcedureStateEvent) -> Option<RevisionId> {
+        self.deferred_support_holds
+            .get(&hold.procedure_revision_id)
+            .filter(|proof| proof.hold == hold.state_event_id)?
+            .legacy_pending
     }
 
     fn support_hold_anchor(&self, hold: &ProcedureStateEvent) -> Option<RevisionId> {
         if !hold.is_support_review_hold() {
             return None;
         }
-        if let Some(legacy) = self.legacy_deletion_holds.get(&hold.procedure_revision_id)
-            && legacy.hold == hold.state_event_id
-        {
-            return Some(legacy.pending);
+        if let Some(pending) = self.legacy_support_pending(hold) {
+            return Some(pending);
         }
         let [reference] = hold.evidence_refs.as_slice() else {
             return None;
@@ -478,7 +498,7 @@ impl ProcedureState {
         reference.parse().ok()
     }
 
-    fn restorable_support_hold(
+    fn support_hold_candidate(
         &self,
         support: &super::scenario_core::ScenarioCoreState,
         valid: &GlobalSupportValidationEvent,
@@ -487,9 +507,8 @@ impl ProcedureState {
         let hold = self.current_global_publication(revision)?;
         let pending = support.current_validation(valid.support_contract_ref)?;
         let anchor = self.support_hold_anchor(hold)?;
-        (support_hold_can_restore(hold, anchor, pending, valid, support.validation_history())
-            && !self.has_active_harm(revision))
-        .then_some(hold)
+        support_hold_can_restore(hold, anchor, pending, valid, support.validation_history())
+            .then_some(hold)
     }
 
     fn harm_hold_can_restore(
@@ -557,12 +576,17 @@ impl ProcedureState {
         if overlap_enabled && let Some(hold) = self.overlap_support_restoration(support, valid) {
             return Some((hold, Some(PROCEDURE_SUPPORT_OVERLAP_REVISION)));
         }
-        let hold = self.restorable_support_hold(support, valid)?;
-        let version = self
-            .legacy_deletion_holds
-            .contains_key(&hold.procedure_revision_id)
+        let hold = self.support_hold_candidate(support, valid)?;
+        let revision = hold.procedure_revision_id;
+        let legacy = self
+            .legacy_support_pending(hold)
+            .is_some()
             .then_some(LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION);
-        Some((hold, version))
+        if self.has_active_harm(revision) {
+            return (overlap_enabled && !self.has_unbounded_harm_except(revision, None))
+                .then_some((hold, legacy.or(Some(PROCEDURE_SUPPORT_OVERLAP_REVISION))));
+        }
+        Some((hold, legacy))
     }
 
     pub(super) fn support_restoration(
@@ -641,11 +665,9 @@ impl ProcedureState {
         self.global_review_can_restore(support, fact).then(|| {
             let revision = fact.procedure_revision_id;
             let version = if self
-                .legacy_deletion_holds
-                .get(&revision)
-                .is_some_and(|legacy| {
-                    legacy.hold == self.current_publication[&revision].0.state_event_id
-                }) {
+                .legacy_support_pending(&self.current_publication[&revision].0)
+                .is_some()
+            {
                 PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION
             } else {
                 PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION
@@ -673,11 +695,11 @@ impl ProcedureState {
         revision: RevisionId,
     ) -> Option<RevisionId> {
         let hold = self.current_global_publication(revision)?;
-        let legacy = self.legacy_deletion_holds.get(&revision)?;
-        let valid = support.validation(legacy.completed?)?;
+        let proof = self.deferred_support_holds.get(&revision)?;
+        let valid = support.validation(proof.completed?)?;
         (hold.is_support_review_hold()
-            && hold.state_event_id == legacy.hold
-            && !self.has_active_harm(revision)
+            && hold.state_event_id == proof.hold
+            && !self.has_unbounded_harm_except(revision, None)
             && support.current_validation(valid.support_contract_ref) == Some(valid))
         .then_some(valid.validation_revision_id)
     }
@@ -687,7 +709,7 @@ impl ProcedureState {
         support: &super::scenario_core::ScenarioCoreState,
         at: i64,
     ) -> Vec<JournalPayload> {
-        self.legacy_deletion_holds
+        self.deferred_support_holds
             .keys()
             .filter_map(|&revision| {
                 let valid = self.missed_legacy_support_restore(support, revision)?;
@@ -749,8 +771,7 @@ impl ProcedureState {
                 }
                 continue;
             };
-            let overlap = error != StoreError::StoreCorrupt
-                || marker == Some(PROCEDURE_SUPPORT_OVERLAP_REVISION);
+            let overlap = error != StoreError::StoreCorrupt || marker.is_some();
             let Some((hold, version)) = self.support_restoration_basis(support, valid, overlap)
             else {
                 if marker.is_some() {
@@ -1994,11 +2015,11 @@ impl ProcedureState {
                     return Err(StoreError::StoreCorrupt);
                 }
                 if self
-                    .legacy_deletion_holds
+                    .deferred_support_holds
                     .get(&value.procedure_revision_id)
-                    .is_some_and(|legacy| legacy.hold != value.state_event_id)
+                    .is_some_and(|proof| proof.hold != value.state_event_id)
                 {
-                    self.legacy_deletion_holds
+                    self.deferred_support_holds
                         .remove(&value.procedure_revision_id);
                 }
                 self.current_publication
