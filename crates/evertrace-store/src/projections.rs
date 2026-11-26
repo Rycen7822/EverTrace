@@ -3107,7 +3107,7 @@ pub struct StoredFieldsContext {
     pub selected_usage_current: Option<bool>,
     pub support_contract_ref: Option<RevisionId>,
     pub current_support_validation: Option<RevisionId>,
-    pub current_degraded_support: Option<evertrace_domain::query::CurrentDegradedSupport>,
+    pub current_support: Option<evertrace_domain::query::CurrentSupportSummary>,
 }
 
 impl StoredFieldsContext {
@@ -7547,7 +7547,7 @@ impl JournalAdmissionState {
             selected_usage_current: None,
             support_contract_ref: None,
             current_support_validation: None,
-            current_degraded_support: None,
+            current_support: None,
         };
         let Some(root) = selected else {
             return Ok(Outcome::Page(Box::new(context)));
@@ -7562,6 +7562,7 @@ impl JournalAdmissionState {
             );
         let mut effect_scope = None;
         let mut cohort = None;
+        let mut current_support = None;
         let mut pending = if let Some(value) = procedure_effect::restore(&root)? {
             if let evertrace_domain::procedure::ProcedureContextAnchor::Repository {
                 repository_id,
@@ -7620,44 +7621,54 @@ impl JournalAdmissionState {
                 }
                 _ => None,
             };
-            context.current_support_validation = contract
-                .and_then(|id| self.scenario_core.current_validation(id))
-                .map(|event| event.validation_revision_id);
-            // Only summary/search reads consume the current cohort. Full fields still bind frozen provenance.
-            if current_support_summary {
-                // A Core contract authorizes membership of one Atom. It does not replace that
-                // Atom's own validated support cohort when following the authorized current reference.
-                let atom_contract = match &payload {
-                    JournalPayload::CoreMembershipRecorded(member)
-                        if member.active
+            let validation = contract.and_then(|id| self.scenario_core.current_validation(id));
+            context.current_support_validation =
+                validation.map(|event| event.validation_revision_id);
+            use evertrace_domain::semantic::GlobalSupportState;
+            // Only the current record may expose the summary. Full fields still bind frozen provenance.
+            let current_selection = !matches!(&payload, JournalPayload::GlobalSupportValidationRecorded(value)
+                if Some(value.validation_revision_id) != context.current_support_validation);
+            if current_support_summary && current_selection {
+                current_support =
+                    validation.filter(|event| event.state == GlobalSupportState::Valid);
+                // The membership's one direct support is its Atom. Traverse that Atom's own cohort,
+                // but report the selected membership contract's validation rather than the Atom's.
+                let member = match &payload {
+                    JournalPayload::CoreMembershipRecorded(member) => Some(member.as_ref()),
+                    _ => current_support.and_then(|event| {
+                        let reference = event.successor_ref.parse().ok()?;
+                        let (member, _) =
+                            self.scenario_core.membership_revision_entry(reference)?;
+                        (member.support_contract_ref == event.support_contract_ref
+                            && event.surviving_support_refs == [member.atom_revision_id])
+                        .then_some(member)
+                    }),
+                };
+                let atom_contract = member
+                    .filter(|member| {
+                        member.active
                             && member.scope_identity == CoreScopeIdentity::Global
                             && self
                                 .scenario_core
                                 .current_membership(member.core_membership_id)
-                                == Some(member.as_ref()) =>
-                    {
+                                == Some(*member)
+                    })
+                    .and_then(|member| {
                         self.scenario_core.exact_successor_support_contract(
                             member.atom_revision_id,
                             cancelled,
                             deadline,
                         )
-                    }
-                    _ => None,
-                };
+                    });
                 cohort = atom_contract
                     .or(contract)
                     .or(context.support_contract_ref)
                     .and_then(|id| self.scenario_core.degraded_support(id))
-                    .filter(|(contract, validation)| {
+                    .filter(|(contract, _)| {
                         let Ok(revision) = contract.successor_revision_or_membership_ref.parse()
                         else {
                             return false;
                         };
-                        if matches!(&payload, JournalPayload::GlobalSupportValidationRecorded(value)
-                            if value.validation_revision_id != validation.validation_revision_id)
-                        {
-                            return false;
-                        }
                         self.atom_revisions.get(&revision).is_some_and(|(atom, _)| {
                             atom.scope == AtomScope::Global
                                 && self
@@ -7930,27 +7941,31 @@ impl JournalAdmissionState {
             .find(|row| row.row_id == root_id)
             .cloned();
         // Current support can be disclosed without disclosing the frozen references that were deleted.
-        if let Some((_, validation)) = cohort
-            && context.current_support_validation == Some(validation.validation_revision_id)
+        if let Some((_, dependency)) = cohort
+            && let Some(validation) = current_support
             && context.selected.is_some()
-            && validation
+            && dependency
                 .invalid_or_missing_refs
                 .iter()
                 .any(|id| semantic::is_forgotten_atom(self.deletions.events(), id))
             && !validation.surviving_support_refs.is_empty()
-            && validation.surviving_support_refs.iter().all(|id| {
-                let id = id.to_string();
-                context.rows.iter().any(|row| {
-                    row.object_kind.as_deref() == Some("atom_revision")
-                        && row.current_revision_id.as_deref() == Some(id.as_str())
+            && validation
+                .surviving_support_refs
+                .iter()
+                .chain(&dependency.surviving_support_refs)
+                .all(|id| {
+                    let id = id.to_string();
+                    context.rows.iter().any(|row| {
+                        row.object_kind.as_deref() == Some("atom_revision")
+                            && row.current_revision_id.as_deref() == Some(id.as_str())
+                    })
                 })
-            })
         {
-            context.current_degraded_support =
-                Some(evertrace_domain::query::CurrentDegradedSupport {
-                    dependency_generation: validation.dependency_generation,
-                    surviving_support_refs: validation.surviving_support_refs.clone(),
-                });
+            context.current_support = Some(evertrace_domain::query::CurrentSupportSummary {
+                dependency_generation: validation.dependency_generation,
+                provenance_degraded: validation.provenance_degraded,
+                surviving_support_refs: validation.surviving_support_refs.clone(),
+            });
         }
         // Only the read selection uses the existing projection coordinate as its reference.
         // Keep persisted/filter input rows canonical: a projection is not a new public object.

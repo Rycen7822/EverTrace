@@ -40,13 +40,14 @@
     {{ '凭证结构' if item.object_kind in ('capture_receipt', 'capture_receipt_revision') else '语义结构' }}共 {{ detail.original_bytes }} 字节，可按下方按钮分段读取。
     {% else %}未用空正文或当前版本代替。{% endif %}
   </p>
-  {% if item.get('current_degraded_support') %}
+  {% if item.get('current_support_summary') %}
     {% from 'semantic_content.html' import exact_work_link %}
-    {% set support = item.current_degraded_support %}
+    {% set support = item.current_support_summary %}
     <section data-current-contract>
       <h3>此合同的当前校验</h3>
       <p>事件 {{ support.validation_revision }} · generation {{ support.dependency_generation }} ·
-        状态 <strong data-support-current>valid</strong> · 来源已降级。</p>
+        状态 <strong data-support-current>valid</strong> ·
+        本合同来源{{ '已降级' if support.provenance_degraded else '未降级' }}。</p>
       <p>下列是当前授权的存活支持；不展示已忘引用，也不替代不可读的原合同或事件正文。</p>
       <ul>{% for ref in support.surviving_support_refs %}<li>{{ exact_work_link('atom_revision', ref) }}</li>{% endfor %}</ul>
     </section>

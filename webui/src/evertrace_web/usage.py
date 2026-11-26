@@ -310,11 +310,11 @@ async def _read_support(backend, reference, frontier, revision, object_kind):
     detail = item["semantic_detail"]
     info = origin["info"] or {}
     if detail["state"] != "ready":
-        if info.get("kind") == "global_support" and info.get("degraded") is not None:
+        if info.get("kind") == "global_support" and info.get("current") is not None:
             reply = await backend.read_record_window(reference, revision, data_identity=identity, selection=origin["selection"])
             if reply["kind"] == "conflict" or not _same_page(origin, reply["page"]):
                 return {"kind":"conflict"}
-            item["current_degraded_support"] = {**info["degraded"], "validation_revision":info["current_validation"]}
+            item["current_support_summary"] = {**info["current"], "validation_revision":info["current_validation"]}
         return result
     content, value = detail["content"], detail["content"]["value"]
     seals.append((reference, revision, origin))

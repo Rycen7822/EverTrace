@@ -3328,7 +3328,7 @@ pub enum ExactRecordInfo {
     GlobalSupport {
         current_validation: Option<RevisionId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        degraded: Option<CurrentDegradedSupport>,
+        current: Option<CurrentSupportSummary>,
     },
     /// A declared source with the same protected CAS payload, not a producer, verification or read grant.
     Artifact {
@@ -3352,12 +3352,13 @@ pub enum ExactRecordInfo {
 /// Authorized surviving inputs of the current valid event after Forget, never the frozen event body.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CurrentDegradedSupport {
+pub struct CurrentSupportSummary {
     pub dependency_generation: u64,
+    pub provenance_degraded: bool,
     pub surviving_support_refs: Vec<RevisionId>,
 }
 
-impl CurrentDegradedSupport {
+impl CurrentSupportSummary {
     fn validate(&self) -> bool {
         self.dependency_generation > 0
             && !self.surviving_support_refs.is_empty()
@@ -3433,11 +3434,11 @@ impl ExactRecordWindow {
                         ExactRecordInfo::Semantic { .. } => true,
                         ExactRecordInfo::GlobalSupport {
                             current_validation,
-                            degraded,
+                            current,
                         } => self.selection.as_ref().is_some_and(|selected| {
                             let contract = selected.object_kind == "global_support_contract";
                             (contract || selected.object_kind == "global_support_validation")
-                                && degraded.as_ref().is_none_or(|support| {
+                                && current.as_ref().is_none_or(|support| {
                                     self.window.is_none()
                                         && current_validation.is_some_and(|revision| {
                                             contract
