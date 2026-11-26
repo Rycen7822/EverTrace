@@ -491,6 +491,10 @@ impl ScenarioCoreState {
         self.validations.get(&revision_id).map(|(value, _)| value)
     }
 
+    pub(super) fn validation_history(&self) -> impl Iterator<Item = &GlobalSupportValidationEvent> {
+        self.validations.values().map(|(value, _)| value)
+    }
+
     pub(super) fn current_validations(
         &self,
     ) -> impl Iterator<Item = &GlobalSupportValidationEvent> {

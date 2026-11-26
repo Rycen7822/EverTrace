@@ -5,7 +5,7 @@ use evertrace_domain::{
     procedure::{
         ProcedureNegativeEvidence, ProcedureNegativeReviewEvent, ProcedureNegativeReviewStatus,
         ProcedurePublicationState, ProcedureRevision, ProcedureScope, ProcedureStateEvent,
-        ProcedureUsageRevision,
+        ProcedureStateReason, ProcedureUsageRevision,
     },
     revision::RevisionId,
     semantic::{GlobalSupportState, GlobalSupportValidationEvent},
@@ -246,14 +246,20 @@ impl ProcedureState {
         impacts
     }
 
-    fn active_global_publication(&self, revision: RevisionId) -> Option<&ProcedureStateEvent> {
+    fn current_global_publication(&self, revision: RevisionId) -> Option<&ProcedureStateEvent> {
         let procedure = self.revision(revision)?;
         if procedure.draft.scope != ProcedureScope::Global
             || self.procedures.get(&procedure.procedure_id)?.0.revision_id != revision
         {
             return None;
         }
-        let (state, _) = self.current_publication.get(&revision)?;
+        self.current_publication
+            .get(&revision)
+            .map(|(state, _)| state)
+    }
+
+    fn active_global_publication(&self, revision: RevisionId) -> Option<&ProcedureStateEvent> {
+        let state = self.current_global_publication(revision)?;
         matches!(
             state.to_state,
             ProcedurePublicationState::ActiveProbationary | ProcedurePublicationState::ActiveStable
@@ -307,6 +313,147 @@ impl ProcedureState {
             payloads.push(*payload);
         }
         self.validate_support_review_holds(&impacts, *at, &payloads, error)
+    }
+
+    pub(super) fn validate_web_support_holds(
+        &self,
+        events: &[(&JournalPayload, i64, [u8; 32], &str)],
+        error: StoreError,
+    ) -> Result<(), StoreError> {
+        use evertrace_domain::semantic::ProposalAcceptanceAuthority;
+        let web_acceptance = events.iter().any(|(payload, _, _, _)| matches!(payload,
+            JournalPayload::RevisionProposalRecorded(proposal) if proposal.acceptance.as_ref().is_some_and(|accepted|
+                matches!(accepted.authority_basis, ProposalAcceptanceAuthority::WebAcceptance { .. }))));
+        if !web_acceptance
+            && !events
+                .iter()
+                .any(|event| event.3 == WEB_PROCEDURE_SUPPORT_HOLD_REVISION)
+        {
+            return Ok(());
+        }
+        let mut holds = Vec::new();
+        let mut expected = BTreeMap::new();
+        for (payload, at, config, algorithm) in events {
+            let marked = *algorithm == WEB_PROCEDURE_SUPPORT_HOLD_REVISION;
+            match payload {
+                JournalPayload::GlobalSupportValidationRecorded(pending)
+                    if web_acceptance
+                        && pending.state == GlobalSupportState::RevalidationPending =>
+                {
+                    let id = pending.successor_ref.parse().map_err(|_| error)?;
+                    match self.active_global_publication(id) {
+                        Some(current) if marked => {
+                            if expected
+                                .insert(id, (current, pending, at, config))
+                                .is_some()
+                            {
+                                return Err(error);
+                            }
+                        }
+                        // Historical Web fanout did not emit a publication event.
+                        Some(_) if error != StoreError::StoreCorrupt => return Err(error),
+                        _ if marked => return Err(error),
+                        _ => {}
+                    }
+                }
+                JournalPayload::ProcedureStateRecorded(hold)
+                    if web_acceptance && hold.is_support_review_hold() =>
+                {
+                    if !marked {
+                        return Err(error);
+                    }
+                    holds.push((*payload, hold, at, config));
+                }
+                _ if marked => return Err(error),
+                _ => {}
+            }
+        }
+        for (payload, hold, at, config) in holds {
+            let (current, pending, expected_at, expected_config) =
+                expected.remove(&hold.procedure_revision_id).ok_or(error)?;
+            if (at, config) != (expected_at, expected_config) || *at != pending.created_at_us {
+                return Err(error);
+            }
+            let impact = crate::purge::ObjectDeletionProcedureImpact {
+                current_state: current.clone(),
+                trigger_refs: vec![pending.validation_revision_id.to_string()],
+            };
+            self.validate_support_review_holds(&[impact], *at, &[payload], error)?;
+        }
+        expected.is_empty().then_some(()).ok_or(error)
+    }
+
+    pub(super) fn validate_support_restoration(
+        &self,
+        support: &super::scenario_core::ScenarioCoreState,
+        events: &[(&JournalPayload, i64, [u8; 32], &str)],
+        error: StoreError,
+    ) -> Result<(), StoreError> {
+        let mut restored = BTreeSet::new();
+        for (payload, at, config, _) in events {
+            let JournalPayload::GlobalSupportValidationRecorded(valid) = payload else {
+                continue;
+            };
+            if valid.state != GlobalSupportState::Valid {
+                continue;
+            }
+            let Ok(revision) = valid.successor_ref.parse() else {
+                continue;
+            };
+            let Some(hold) = self.current_global_publication(revision) else {
+                continue;
+            };
+            let Some(pending) = support.current_validation(valid.support_contract_ref) else {
+                continue;
+            };
+            if !support_hold_can_restore(hold, pending, valid, support.validation_history())
+                || self.has_active_harm(revision)
+            {
+                continue;
+            }
+            let ref_id = valid.validation_revision_id.to_string();
+            let idempotency_key = format!(
+                "support:{}:{}",
+                valid.support_contract_ref, valid.dependency_generation
+            );
+            if *at != valid.created_at_us || !events.iter().any(|(payload, job_at, job_config, _)| matches!(payload,
+                JournalPayload::JobState(job)
+                    if job.kind == "support_closure" && job.state == crate::JobStatus::Succeeded
+                        && job.target_revision == valid.successor_ref && job.target_generation == valid.dependency_generation
+                        && job.idempotency_key == idempotency_key && job_at == at && job_config == config
+                        && job.terminal.as_ref().and_then(|audit| audit.result_ref.as_deref()) == Some(ref_id.as_str())))
+            {
+                return Err(error);
+            }
+            let mut restorations = events.iter().filter(|(payload, _, _, _)| matches!(payload,
+                JournalPayload::ProcedureStateRecorded(event) if event.procedure_revision_id == revision));
+            if !matches!(restorations.next(), Some((JournalPayload::ProcedureStateRecorded(event), event_at, event_config, _))
+                if event.from_state == Some(ProcedurePublicationState::ReviewHold)
+                    && event.to_state == ProcedurePublicationState::ActiveProbationary
+                    && event.reason == ProcedureStateReason::SupportRestored
+                    && event.resume_state.is_none() && event.evidence_refs == [ref_id]
+                    && event.created_at_us == *at && event_at == at && event_config == config && event.validate().is_ok())
+                || restorations.next().is_some()
+                || !restored.insert(revision)
+            {
+                return Err(error);
+            }
+        }
+        for (payload, _, _, _) in events {
+            if let JournalPayload::ProcedureStateRecorded(event) = payload
+                && event.reason == ProcedureStateReason::SupportRestored
+                && !restored.contains(&event.procedure_revision_id)
+                && let Some((hold, _)) = self.current_publication.get(&event.procedure_revision_id)
+                && hold.is_support_review_hold()
+                && let [anchor] = hold.evidence_refs.as_slice()
+                && let Some(anchor) = anchor.parse().ok().and_then(|id| support.validation(id))
+                && anchor.state == GlobalSupportState::RevalidationPending
+                && anchor.successor_ref == event.procedure_revision_id.to_string()
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn validate_support_closure_hold(
@@ -664,6 +811,11 @@ impl ProcedureState {
                 let mut states = payloads
                     .iter()
                     .filter_map(|payload| match payload {
+                        JournalPayload::ProcedureStateRecorded(state)
+                            if web && state.is_support_review_hold() =>
+                        {
+                            None
+                        }
                         JournalPayload::ProcedureStateRecorded(state) => {
                             Some((state.procedure_revision_id, state.to_state, state.reason))
                         }
@@ -1930,6 +2082,51 @@ fn validate_publication_event(
 
 pub const PROCEDURE_SUPPORT_HOLD_REVISION: &str = "support_closure_procedure_hold_v1";
 pub const STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION: &str = "startup_procedure_support_hold_v1";
+pub const WEB_PROCEDURE_SUPPORT_HOLD_REVISION: &str = "web_procedure_support_hold_v1";
+
+/// The hold may span consecutive pending generations, but not a completed support verdict.
+pub fn support_hold_can_restore<'a>(
+    hold: &ProcedureStateEvent,
+    pending: &GlobalSupportValidationEvent,
+    valid: &GlobalSupportValidationEvent,
+    history: impl Iterator<Item = &'a GlobalSupportValidationEvent>,
+) -> bool {
+    let [reference] = hold.evidence_refs.as_slice() else {
+        return false;
+    };
+    let Ok(anchor) = reference.parse::<RevisionId>() else {
+        return false;
+    };
+    if !hold.is_support_review_hold()
+        || pending.successor_ref != hold.procedure_revision_id.to_string()
+        || pending.state != GlobalSupportState::RevalidationPending
+        || valid.state != GlobalSupportState::Valid
+        || valid.successor_ref != pending.successor_ref
+        || valid.support_contract_ref != pending.support_contract_ref
+        || valid.dependency_generation != pending.dependency_generation
+    {
+        return false;
+    }
+    if anchor == pending.validation_revision_id {
+        return pending.created_at_us == hold.created_at_us;
+    }
+    let mut anchor_generation = None;
+    let mut last_verdict = 0;
+    for validation in
+        history.filter(|event| event.support_contract_ref == pending.support_contract_ref)
+    {
+        if validation.state != GlobalSupportState::RevalidationPending {
+            last_verdict = last_verdict.max(validation.dependency_generation);
+        } else if validation.validation_revision_id == anchor
+            && validation.created_at_us == hold.created_at_us
+        {
+            anchor_generation = Some(validation.dependency_generation);
+        }
+    }
+    anchor_generation.is_some_and(|generation| {
+        last_verdict < generation && generation < pending.dependency_generation
+    })
+}
 
 fn scope_columns(scope: ProcedureScope) -> (Option<String>, Option<String>) {
     match scope {

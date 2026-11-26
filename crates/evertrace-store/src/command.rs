@@ -1598,6 +1598,11 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                             value.dirty.target_kind != DirtyTargetKind::RuntimeJob
                         }
                         JournalPayload::JobState(value) => value.kind != "support_closure",
+                        JournalPayload::ProcedureStateRecorded(value) => {
+                            !value.is_support_review_hold()
+                                || event.algorithm_revision
+                                    != crate::projections::WEB_PROCEDURE_SUPPORT_HOLD_REVISION
+                        }
                         _ => true,
                     }) {
                         return Err(StoreError::InvalidInput);

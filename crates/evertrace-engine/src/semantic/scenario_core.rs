@@ -366,6 +366,41 @@ pub(super) fn conflict_support_payloads(
     Ok(payloads)
 }
 
+pub(super) fn hold_pending_web_procedures(
+    snapshot: &ProjectionSnapshot,
+    events: &mut Vec<JournalEventDraft>,
+) -> Result<(), SemanticServiceError> {
+    use evertrace_store::projections::WEB_PROCEDURE_SUPPORT_HOLD_REVISION;
+    let mut view = None;
+    let mut holds = Vec::new();
+    for event in events.iter_mut() {
+        let JournalPayload::GlobalSupportValidationRecorded(pending) = &event.payload else {
+            continue;
+        };
+        if pending.state != GlobalSupportState::RevalidationPending {
+            continue;
+        }
+        if view.is_none() {
+            view = Some(ProcedureUsageCurrentView::from_promotion_snapshot(
+                snapshot,
+            )?);
+        }
+        let view = view.as_ref().expect("Procedure view loaded");
+        let refs = vec![pending.validation_revision_id.to_string()];
+        if let Some(hold) = view.support_review_hold(pending, refs)? {
+            event.algorithm_revision = WEB_PROCEDURE_SUPPORT_HOLD_REVISION.into();
+            holds.push(JournalEventDraft::runtime(
+                event.occurred_at_us,
+                event.effective_config_hash,
+                WEB_PROCEDURE_SUPPORT_HOLD_REVISION,
+                hold,
+            ));
+        }
+    }
+    events.extend(holds);
+    Ok(())
+}
+
 fn support_revalidation_payloads<'a>(
     base: RevisionId,
     downstream: impl IntoIterator<Item = &'a GlobalSupportValidationEvent>,

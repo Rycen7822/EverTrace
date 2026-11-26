@@ -547,6 +547,8 @@ pub(crate) fn validate_command_boundary<'a>(
     } else {
         current_procedures.validate_support_closure_hold(&events, error)?;
     }
+    current_procedures.validate_web_support_holds(&events, error)?;
+    current_procedures.validate_support_restoration(current_support, &events, error)?;
     let payloads = events
         .iter()
         .map(|(payload, _, _, _)| *payload)

@@ -627,6 +627,8 @@ impl HumanAcceptanceService {
                 )
             }));
         }
+        super::scenario_core::hold_pending_web_procedures(snapshot, &mut accepted_events)
+            .map_err(|_| HumanGovernanceError::Store)?;
         let mut events = capture_event_drafts(
             verified,
             None,
