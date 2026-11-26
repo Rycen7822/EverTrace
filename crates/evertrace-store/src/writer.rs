@@ -718,15 +718,15 @@ impl JournalWriter {
         self.admission_state.missed_procedure_support_holds()
     }
 
-    pub fn procedure_support_restoration(
+    pub fn procedure_restoration(
         &self,
-        valid: &evertrace_domain::semantic::GlobalSupportValidationEvent,
+        trigger: &crate::projections::ProcedureRestorationTrigger,
         expected_frontier: u64,
-    ) -> Result<Option<(JournalPayload, bool)>, StoreError> {
+    ) -> Result<Option<(JournalPayload, Option<&'static str>)>, StoreError> {
         if self.frontier() != expected_frontier {
             return Err(StoreError::StaleFrontier);
         }
-        Ok(self.admission_state.procedure_support_restoration(valid))
+        Ok(self.admission_state.procedure_restoration(trigger))
     }
 
     pub fn missed_legacy_procedure_support_restores(&self, at: i64) -> Vec<JournalPayload> {

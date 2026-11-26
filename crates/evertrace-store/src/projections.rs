@@ -97,8 +97,10 @@ pub use inventory::{
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
 pub use procedure::{
-    LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, PROCEDURE_HARM_REVIEW_REVISION,
-    PROCEDURE_SUPPORT_HOLD_REVISION, STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION,
+    LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION,
+    PROCEDURE_HARM_REVIEW_REVISION, PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION,
+    PROCEDURE_SUPPORT_HOLD_REVISION, PROCEDURE_SUPPORT_OVERLAP_REVISION,
+    ProcedureRestorationTrigger, STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION,
     STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION, WEB_PROCEDURE_SUPPORT_HOLD_REVISION,
 };
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
@@ -13362,6 +13364,13 @@ impl JournalAdmissionState {
                 &self.tasks,
                 &accepted_edits,
                 true,
+                Some((
+                    &self.scenario_core,
+                    command
+                        .events()
+                        .iter()
+                        .any(|event| is_global_overlap_review(&event.algorithm_revision)),
+                )),
                 command.events().iter().map(|event| &event.payload),
             )
             .map_err(|_| StoreError::InvalidInput)?;
@@ -13644,11 +13653,17 @@ impl JournalAdmissionState {
                 }),
             StoreError::StoreCorrupt,
         )?;
+        let global_review = rows
+            .iter()
+            .any(|row| is_global_overlap_review(&row.algorithm_revision));
         self.procedure.validate_command_cohort(
             &self.tasks,
             &accepted_edits,
-            rows.iter()
-                .any(|row| row.algorithm_revision == PROCEDURE_HARM_REVIEW_REVISION),
+            global_review
+                || rows
+                    .iter()
+                    .any(|row| row.algorithm_revision == PROCEDURE_HARM_REVIEW_REVISION),
+            global_review.then_some((&self.scenario_core, true)),
             parsed.iter().map(|(payload, _, _)| payload),
         )?;
         let synthesis_refs = if parsed.iter().any(|(payload, _, _)| {
@@ -20861,6 +20876,7 @@ impl ProjectionWorker {
             matches!(
                 row.algorithm_revision.as_str(),
                 LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
+                    | PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION
                     | STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
             )
         }) {
@@ -21223,6 +21239,13 @@ impl ProjectionWorker {
             None => sqlite.commit_object_rows(rows, reconcile, checkpoint),
         }
     }
+}
+
+fn is_global_overlap_review(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION | PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION
+    )
 }
 
 fn validate_ordinary_upsert_rows(

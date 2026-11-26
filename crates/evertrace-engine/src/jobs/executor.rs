@@ -33,11 +33,14 @@ enum WriterRequest {
     QueuedGcJobs {
         reply: oneshot::Sender<Vec<DurableJob>>,
     },
-    ProcedureSupportRestoration {
-        valid: Box<evertrace_domain::semantic::GlobalSupportValidationEvent>,
+    ProcedureRestoration {
+        trigger: evertrace_store::projections::ProcedureRestorationTrigger,
         frontier: u64,
         reply: oneshot::Sender<
-            Result<Option<(evertrace_store::JournalPayload, bool)>, WriterActorError>,
+            Result<
+                Option<(evertrace_store::JournalPayload, Option<&'static str>)>,
+                WriterActorError,
+            >,
         >,
     },
     MarkGc {
@@ -827,15 +830,16 @@ impl WriterHandle {
         response.await.map_err(|_| WriterActorError::Stopped)
     }
 
-    pub(crate) async fn procedure_support_restoration(
+    pub(crate) async fn procedure_restoration(
         &self,
-        valid: Box<evertrace_domain::semantic::GlobalSupportValidationEvent>,
+        trigger: evertrace_store::projections::ProcedureRestorationTrigger,
         frontier: u64,
-    ) -> Result<Option<(evertrace_store::JournalPayload, bool)>, WriterActorError> {
+    ) -> Result<Option<(evertrace_store::JournalPayload, Option<&'static str>)>, WriterActorError>
+    {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(WriterRequest::ProcedureSupportRestoration {
-                valid,
+            .send(WriterRequest::ProcedureRestoration {
+                trigger,
                 frontier,
                 reply,
             })
@@ -1942,8 +1946,8 @@ async fn run_writer(
                         let _ = reply.send(jobs);
                     }
                 }
-                WriterRequest::ProcedureSupportRestoration {
-                    valid,
+                WriterRequest::ProcedureRestoration {
+                    trigger,
                     frontier,
                     reply,
                 } => {
@@ -1951,7 +1955,7 @@ async fn run_writer(
                         let result = writer
                             .as_ref()
                             .ok_or(WriterActorError::Stopped)?
-                            .procedure_support_restoration(&valid, frontier)
+                            .procedure_restoration(&trigger, frontier)
                             .map_err(map_store_error);
                         let _ = reply.send(result);
                     }

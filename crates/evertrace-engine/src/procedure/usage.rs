@@ -614,10 +614,13 @@ impl ProcedureUsageCurrentView {
     }
 
     pub(crate) fn procedure_support_repair_ready(&self, revision: RevisionId) -> bool {
-        self.publications
-            .get(&revision)
-            .is_some_and(|(event, _)| event.is_support_review_hold())
-            && !self.has_active_harm(revision)
+        self.publications.get(&revision).is_some_and(|(event, _)| {
+            event.to_state == ProcedurePublicationState::ReviewHold
+                && matches!(
+                    event.reason,
+                    ProcedureStateReason::SupportPending | ProcedureStateReason::SuspectedHarm
+                )
+        }) && !self.has_active_harm(revision)
     }
 
     fn has_active_harm(&self, revision: RevisionId) -> bool {
@@ -2401,7 +2404,13 @@ pub fn review_procedure_negative(
         ProcedureNegativeReviewAction::DismissAttribution
             | ProcedureNegativeReviewAction::SuccessorSuperseded
     );
-    let revision = if may_resolve_hold {
+    let global = view
+        .procedures
+        .get(&negative.procedure_revision_id)
+        .is_some_and(|procedure| procedure.draft.scope == ProcedureScope::Global);
+    let revision = if may_resolve_hold && global {
+        evertrace_store::projections::PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION
+    } else if may_resolve_hold {
         evertrace_store::projections::PROCEDURE_HARM_REVIEW_REVISION
     } else {
         &context.algorithm_revision
@@ -2447,6 +2456,7 @@ pub fn review_procedure_negative(
             })),
         ));
     } else if may_resolve_hold
+        && !global
         && negative.local_context.is_none()
         && view
             .publications

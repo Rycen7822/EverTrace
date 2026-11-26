@@ -210,7 +210,7 @@ impl ProcedureState {
     pub(super) fn procedure_support_repair_ready(&self, revision: RevisionId) -> bool {
         self.current_publication
             .get(&revision)
-            .is_some_and(|(event, _)| event.is_support_review_hold())
+            .is_some_and(|(event, _)| event.is_support_review_hold() || is_harm_hold(event))
             && !self.has_active_harm(revision)
     }
 
@@ -492,12 +492,85 @@ impl ProcedureState {
         .then_some(hold)
     }
 
+    fn harm_hold_can_restore(
+        &self,
+        support: &super::scenario_core::ScenarioCoreState,
+        hold: &ProcedureStateEvent,
+        valid: &GlobalSupportValidationEvent,
+        closing: Option<ProcedureNegativeEvidenceId>,
+    ) -> bool {
+        let [reference] = hold.evidence_refs.as_slice() else {
+            return false;
+        };
+        let Ok(origin) = reference.parse() else {
+            return false;
+        };
+        if !self.current_negative_reviews.contains_key(&origin)
+            || self.has_unbounded_harm_except(hold.procedure_revision_id, closing)
+        {
+            return false;
+        }
+        let seq = self.current_publication[&hold.procedure_revision_id].1;
+        let mut prior = None;
+        for (event, event_seq) in support
+            .validation_entries()
+            .filter(|(event, _)| event.support_contract_ref == valid.support_contract_ref)
+        {
+            if event_seq <= seq && prior.is_none_or(|(_, previous)| event_seq > previous) {
+                prior = Some((event.state, event_seq));
+            }
+            if event_seq > seq
+                && matches!(
+                    event.state,
+                    GlobalSupportState::Insufficient | GlobalSupportState::Invalidated
+                )
+            {
+                return false;
+            }
+        }
+        prior.is_some_and(|(state, _)| state == GlobalSupportState::Valid)
+    }
+
+    fn overlap_support_restoration(
+        &self,
+        support: &super::scenario_core::ScenarioCoreState,
+        valid: &GlobalSupportValidationEvent,
+    ) -> Option<&ProcedureStateEvent> {
+        let revision = valid.successor_ref.parse().ok()?;
+        let hold = self.current_global_publication(revision)?;
+        let pending = support.current_validation(valid.support_contract_ref)?;
+        (is_harm_hold(hold)
+            && pending.state == GlobalSupportState::RevalidationPending
+            && valid.state == GlobalSupportState::Valid
+            && pending.successor_ref == valid.successor_ref
+            && pending.dependency_generation == valid.dependency_generation
+            && self.harm_hold_can_restore(support, hold, valid, None))
+        .then_some(hold)
+    }
+
+    fn support_restoration_basis(
+        &self,
+        support: &super::scenario_core::ScenarioCoreState,
+        valid: &GlobalSupportValidationEvent,
+        overlap_enabled: bool,
+    ) -> Option<(&ProcedureStateEvent, Option<&'static str>)> {
+        if overlap_enabled && let Some(hold) = self.overlap_support_restoration(support, valid) {
+            return Some((hold, Some(PROCEDURE_SUPPORT_OVERLAP_REVISION)));
+        }
+        let hold = self.restorable_support_hold(support, valid)?;
+        let version = self
+            .legacy_deletion_holds
+            .contains_key(&hold.procedure_revision_id)
+            .then_some(LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION);
+        Some((hold, version))
+    }
+
     pub(super) fn support_restoration(
         &self,
         support: &super::scenario_core::ScenarioCoreState,
         valid: &GlobalSupportValidationEvent,
-    ) -> Option<(JournalPayload, bool)> {
-        let hold = self.restorable_support_hold(support, valid)?;
+    ) -> Option<(JournalPayload, Option<&'static str>)> {
+        let (hold, version) = self.support_restoration_basis(support, valid, true)?;
         let event = support_restore_event(
             RevisionId::new_v7(),
             hold.procedure_revision_id,
@@ -506,9 +579,92 @@ impl ProcedureState {
         );
         Some((
             JournalPayload::ProcedureStateRecorded(Box::new(event)),
-            self.legacy_deletion_holds
-                .contains_key(&hold.procedure_revision_id),
+            version,
         ))
+    }
+
+    fn global_review_can_restore(
+        &self,
+        support: &super::scenario_core::ScenarioCoreState,
+        negative: &ProcedureNegativeEvidence,
+    ) -> bool {
+        let revision = negative.procedure_revision_id;
+        let Some(hold) = self.current_global_publication(revision) else {
+            return false;
+        };
+        let Some(valid) = support.current_validation_for_successor(&revision.to_string()) else {
+            return false;
+        };
+        if !self
+            .current_negative_reviews
+            .get(&negative.negative_evidence_id)
+            .is_some_and(|(review, _)| negative.is_unresolved_unbounded_harm(review.status))
+            || valid.state != GlobalSupportState::Valid
+        {
+            return false;
+        }
+        let closing = Some(negative.negative_evidence_id);
+        if is_harm_hold(hold) {
+            return self.harm_hold_can_restore(support, hold, valid, closing);
+        }
+        if self.has_unbounded_harm_except(revision, closing) {
+            return false;
+        }
+        let Some(anchor) = self.support_hold_anchor(hold) else {
+            return false;
+        };
+        let history = support
+            .validation_history()
+            .filter(|event| event.support_contract_ref == valid.support_contract_ref);
+        let Some(pending) = history.clone().find(|event| {
+            event.dependency_generation == valid.dependency_generation
+                && event.state == GlobalSupportState::RevalidationPending
+        }) else {
+            return false;
+        };
+        support_hold_can_restore(
+            hold,
+            anchor,
+            pending,
+            valid,
+            history.filter(|event| event.validation_revision_id != valid.validation_revision_id),
+        )
+    }
+
+    pub(super) fn global_review_restoration(
+        &self,
+        support: &super::scenario_core::ScenarioCoreState,
+        negative: ProcedureNegativeEvidenceId,
+        at: i64,
+    ) -> Option<(JournalPayload, Option<&'static str>)> {
+        let (fact, _) = self.negative_evidence.get(&negative)?;
+        self.global_review_can_restore(support, fact).then(|| {
+            let revision = fact.procedure_revision_id;
+            let version = if self
+                .legacy_deletion_holds
+                .get(&revision)
+                .is_some_and(|legacy| {
+                    legacy.hold == self.current_publication[&revision].0.state_event_id
+                }) {
+                PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION
+            } else {
+                PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION
+            };
+            let event = ProcedureStateEvent {
+                state_event_id: RevisionId::new_v7(),
+                procedure_revision_id: revision,
+                from_state: Some(ProcedurePublicationState::ReviewHold),
+                to_state: ProcedurePublicationState::ActiveProbationary,
+                reason: ProcedureStateReason::Manual,
+                resume_state: None,
+                evidence_refs: vec![negative.to_string()],
+                created_at_us: at,
+            };
+            (
+                JournalPayload::ProcedureStateRecorded(Box::new(event)),
+                Some(version),
+            )
+        })
     }
 
     fn missed_legacy_support_restore(
@@ -581,29 +737,40 @@ impl ProcedureState {
     ) -> Result<(), StoreError> {
         let mut restored = BTreeSet::new();
         for (payload, at, config, algorithm) in events {
-            let marked = *algorithm == LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION;
+            let marker = match *algorithm {
+                LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION | PROCEDURE_SUPPORT_OVERLAP_REVISION => {
+                    Some(*algorithm)
+                }
+                _ => None,
+            };
             let JournalPayload::GlobalSupportValidationRecorded(valid) = payload else {
-                if marked {
+                if marker.is_some() {
                     return Err(error);
                 }
                 continue;
             };
-            let Some(hold) = self.restorable_support_hold(support, valid) else {
-                if marked {
+            let overlap = error != StoreError::StoreCorrupt
+                || marker == Some(PROCEDURE_SUPPORT_OVERLAP_REVISION);
+            let Some((hold, version)) = self.support_restoration_basis(support, valid, overlap)
+            else {
+                if marker.is_some() {
                     return Err(error);
                 }
                 continue;
             };
             let revision = hold.procedure_revision_id;
-            let legacy = self.legacy_deletion_holds.contains_key(&revision);
             let mut restorations = events.iter().filter(|(payload, _, _, _)| matches!(payload,
                 JournalPayload::ProcedureStateRecorded(event) if event.procedure_revision_id == revision));
             let restoration = restorations.next();
             // A historical Forget result never emitted this state event. Retain its bytes on replay.
-            if !marked && restoration.is_none() && error == StoreError::StoreCorrupt && legacy {
+            if marker.is_none()
+                && restoration.is_none()
+                && error == StoreError::StoreCorrupt
+                && version == Some(LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION)
+            {
                 continue;
             }
-            if marked != legacy
+            if marker != version
                 || !support_job_completed(valid, *at, *config, events.iter().copied())
                 || !matches!(restoration, Some((JournalPayload::ProcedureStateRecorded(event), event_at, event_config, _))
                     if event_at == at && event_config == config && event.as_ref() ==
@@ -619,12 +786,14 @@ impl ProcedureState {
                 && event.reason == ProcedureStateReason::SupportRestored
                 && !restored.contains(&event.procedure_revision_id)
                 && let Some((hold, _)) = self.current_publication.get(&event.procedure_revision_id)
-                && hold.is_support_review_hold()
-                && let Some(anchor) = self
-                    .support_hold_anchor(hold)
-                    .and_then(|id| support.validation(id))
-                && anchor.state == GlobalSupportState::RevalidationPending
-                && anchor.successor_ref == event.procedure_revision_id.to_string()
+                && (is_harm_hold(hold) && error != StoreError::StoreCorrupt
+                    || self
+                        .support_hold_anchor(hold)
+                        .and_then(|id| support.validation(id))
+                        .is_some_and(|anchor| {
+                            anchor.state == GlobalSupportState::RevalidationPending
+                                && anchor.successor_ref == event.procedure_revision_id.to_string()
+                        }))
             {
                 return Err(error);
             }
@@ -835,6 +1004,27 @@ impl ProcedureState {
         self.events.values().map(|(value, seq)| (value, *seq))
     }
 
+    fn has_unbounded_harm_except(
+        &self,
+        revision: RevisionId,
+        except: Option<ProcedureNegativeEvidenceId>,
+    ) -> bool {
+        self.negative_evidence_by_revision
+            .get(&revision)
+            .into_iter()
+            .flatten()
+            .filter(|&&id| Some(id) != except)
+            .any(|id| {
+                self.current_negative_reviews
+                    .get(id)
+                    .is_some_and(|(review, _)| {
+                        self.negative_evidence[id]
+                            .0
+                            .is_unresolved_unbounded_harm(review.status)
+                    })
+            })
+    }
+
     fn has_active_harm(&self, procedure_revision_id: RevisionId) -> bool {
         self.negative_evidence_by_revision
             .get(&procedure_revision_id)
@@ -956,6 +1146,7 @@ impl ProcedureState {
         tasks: &BTreeMap<evertrace_domain::ids::TaskId, (evertrace_domain::work::Task, u64)>,
         accepted_edits: &BTreeSet<evertrace_domain::ids::RevisionProposalId>,
         strict_harm_release: bool,
+        global_review_support: Option<(&super::scenario_core::ScenarioCoreState, bool)>,
         payloads: impl IntoIterator<Item = &'a JournalPayload>,
     ) -> Result<(), StoreError> {
         let payloads = payloads.into_iter().collect::<Vec<_>>();
@@ -1256,20 +1447,24 @@ impl ProcedureState {
                 let Some(held) = held.filter(|_| negative.local_context.is_none()) else {
                     return Ok(None);
                 };
-                let restored = if strict_harm_release {
-                    if held.reason != ProcedureStateReason::SuspectedHarm
-                        || self.negative_evidence_by_revision[&held.procedure_revision_id]
-                            .iter()
-                            .filter(|&&id| id != negative.negative_evidence_id)
-                            .any(|id| {
-                                self.current_negative_reviews
-                                    .get(id)
-                                    .is_some_and(|(other, _)| {
-                                        self.negative_evidence[id]
-                                            .0
-                                            .is_unresolved_unbounded_harm(other.status)
-                                    })
-                            })
+                let restored = if let Some((support, marked)) = global_review_support
+                    && self
+                        .revision(negative.procedure_revision_id)
+                        .is_some_and(|p| p.draft.scope == ProcedureScope::Global)
+                {
+                    if !marked {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    if !self.global_review_can_restore(support, negative) {
+                        return Ok(None);
+                    }
+                    ProcedurePublicationState::ActiveProbationary
+                } else if strict_harm_release {
+                    if !is_harm_hold(held)
+                        || self.has_unbounded_harm_except(
+                            held.procedure_revision_id,
+                            Some(negative.negative_evidence_id),
+                        )
                     {
                         return Ok(None);
                     }
@@ -2287,6 +2482,22 @@ fn validate_publication_event(
     Ok(())
 }
 
+fn is_harm_hold(event: &ProcedureStateEvent) -> bool {
+    event.to_state == ProcedurePublicationState::ReviewHold
+        && event.reason == ProcedureStateReason::SuspectedHarm
+}
+
+pub enum ProcedureRestorationTrigger {
+    Support(Box<GlobalSupportValidationEvent>),
+    Review {
+        negative: ProcedureNegativeEvidenceId,
+        at: i64,
+    },
+}
+
+pub const PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION: &str = "procedure_global_hold_review_v1";
+pub const PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION: &str = "procedure_legacy_hold_review_v1";
+pub const PROCEDURE_SUPPORT_OVERLAP_REVISION: &str = "procedure_harm_hold_support_v1";
 pub const PROCEDURE_HARM_REVIEW_REVISION: &str = "procedure_harm_review_v2";
 pub const PROCEDURE_SUPPORT_HOLD_REVISION: &str = "support_closure_procedure_hold_v1";
 pub const STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION: &str = "startup_procedure_support_hold_v1";

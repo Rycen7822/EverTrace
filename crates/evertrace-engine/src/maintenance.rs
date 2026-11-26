@@ -4374,17 +4374,17 @@ impl BackgroundScheduler {
                     } else {
                         match self
                             .writer
-                            .procedure_support_restoration(
-                                Box::new(validation.clone()),
+                            .procedure_restoration(
+                                evertrace_store::projections::ProcedureRestorationTrigger::Support(
+                                    Box::new(validation.clone()),
+                                ),
                                 snapshot.frontier(),
                             )
                             .await
                         {
-                            Ok(Some((state, legacy))) => {
+                            Ok(Some((state, revision))) => {
                                 publication = Some(state);
-                                if legacy {
-                                    version = evertrace_store::projections::LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION;
-                                }
+                                version = revision.unwrap_or(version);
                             }
                             Ok(None) => {}
                             Err(WriterActorError::StaleFrontier) => return Ok(0),

@@ -498,12 +498,19 @@ impl super::JournalAdmissionState {
             .collect()
     }
 
-    pub(crate) fn procedure_support_restoration(
+    pub(crate) fn procedure_restoration(
         &self,
-        valid: &evertrace_domain::semantic::GlobalSupportValidationEvent,
-    ) -> Option<(JournalPayload, bool)> {
-        self.procedure
-            .support_restoration(&self.scenario_core, valid)
+        trigger: &super::ProcedureRestorationTrigger,
+    ) -> Option<(JournalPayload, Option<&'static str>)> {
+        use super::ProcedureRestorationTrigger;
+        match trigger {
+            ProcedureRestorationTrigger::Support(valid) => self
+                .procedure
+                .support_restoration(&self.scenario_core, valid),
+            ProcedureRestorationTrigger::Review { negative, at } => self
+                .procedure
+                .global_review_restoration(&self.scenario_core, *negative, *at),
+        }
     }
 
     pub(crate) fn missed_legacy_procedure_support_restores(&self, at: i64) -> Vec<JournalPayload> {

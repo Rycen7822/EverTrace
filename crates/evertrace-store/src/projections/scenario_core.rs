@@ -491,7 +491,9 @@ impl ScenarioCoreState {
         self.validations.get(&revision_id).map(|(value, _)| value)
     }
 
-    pub(super) fn validation_history(&self) -> impl Iterator<Item = &GlobalSupportValidationEvent> {
+    pub(super) fn validation_history(
+        &self,
+    ) -> impl Iterator<Item = &GlobalSupportValidationEvent> + Clone {
         self.validations.values().map(|(value, _)| value)
     }
 
@@ -499,6 +501,14 @@ impl ScenarioCoreState {
         &self,
     ) -> impl Iterator<Item = &GlobalSupportValidationEvent> {
         self.current_validations.values().map(|(value, _)| value)
+    }
+
+    pub(super) fn current_validation_for_successor(
+        &self,
+        successor: &str,
+    ) -> Option<&GlobalSupportValidationEvent> {
+        self.current_validations()
+            .find(|event| event.successor_ref == successor)
     }
 
     pub(super) fn current_validation(

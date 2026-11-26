@@ -3857,13 +3857,52 @@ impl HumanGovernanceService {
                 }
             };
         }
-        let command = review_procedure_negative(
-            &view,
-            command_context(request_id, self.effective_config_hash)?,
-            negative_evidence_id,
-            proof,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
+        use evertrace_store::projections::{
+            PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION, ProcedureRestorationTrigger,
+        };
+        let context = command_context(request_id, self.effective_config_hash)?;
+        let mut command =
+            review_procedure_negative(&view, context.clone(), negative_evidence_id, proof)
+                .map_err(|_| HumanGovernanceError::Store)?;
+        if command.events()[0].algorithm_revision == PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION {
+            let trigger = ProcedureRestorationTrigger::Review {
+                negative: negative_evidence_id,
+                at: context.occurred_at_us,
+            };
+            match self
+                .writer
+                .procedure_restoration(trigger, snapshot.frontier)
+                .await
+            {
+                Ok(Some((payload, Some(revision)))) => {
+                    let mut events = command.events().to_vec();
+                    events[0].algorithm_revision = revision.into();
+                    events.push(evertrace_store::JournalEventDraft::runtime(
+                        context.occurred_at_us,
+                        context.effective_config_hash,
+                        revision,
+                        payload,
+                    ));
+                    command = evertrace_store::JournalCommand::new(context.command_id, events)
+                        .map_err(|_| HumanGovernanceError::Store)?;
+                }
+                Ok(None) => {}
+                Err(crate::WriterActorError::StaleFrontier) => {
+                    let latest = self
+                        .writer
+                        .project()
+                        .await
+                        .map_err(|_| HumanGovernanceError::Store)?;
+                    return Ok(HumanActionOutcome::Conflict {
+                        current_revision_ref: current_negative_review_revision(
+                            &latest,
+                            negative_evidence_id,
+                        ),
+                    });
+                }
+                _ => return Err(HumanGovernanceError::Store),
+            }
+        }
         let review_ordinals = command
             .events()
             .iter()
