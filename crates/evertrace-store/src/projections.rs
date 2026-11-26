@@ -20282,6 +20282,9 @@ fn semantic_atom_row(
     })
 }
 
+pub(crate) const PROPOSAL_REVISION_PREFIX: &str =
+    "object:revision_proposal:revision_proposal_revision:";
+
 fn semantic_proposal_row(
     proposal: &RevisionProposal,
     payload: &JournalPayload,
@@ -20289,7 +20292,7 @@ fn semantic_proposal_row(
 ) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id: format!(
-            "object:revision_proposal:revision_proposal_revision:{}",
+            "{PROPOSAL_REVISION_PREFIX}{}",
             proposal.proposal_revision_id
         ),
         row_kind: ObjectRowKind::Data,

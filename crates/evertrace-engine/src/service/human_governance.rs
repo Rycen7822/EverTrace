@@ -5207,7 +5207,7 @@ fn proposal_summary(value: &RevisionProposal) -> HumanProposalSummary {
     }
 }
 
-fn summary_fields(row: &ObjectRow, surface: HumanSurface) -> HumanSummary {
+pub(super) fn summary_fields(row: &ObjectRow, surface: HumanSurface) -> HumanSummary {
     HumanSummary {
         reading_preview: None,
         semantic_detail: None,

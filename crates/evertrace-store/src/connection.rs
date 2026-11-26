@@ -596,6 +596,36 @@ impl StoreReadHandle {
         .await
     }
 
+    /// Exact audit candidates only; the caller still owes current source authorization.
+    pub async fn automatic_acceptance_refs(
+        &self,
+        after: Option<RevisionId>,
+        limit: u16,
+        state: evertrace_domain::query::ObjectReadState,
+    ) -> Result<Option<(Vec<RevisionId>, Option<RevisionId>)>, crate::StoreError> {
+        if !(1..=8).contains(&limit) {
+            return Err(crate::StoreError::InvalidInput);
+        }
+        self.read_bound(move |connection, cancel, identity| {
+            cancel.check()?;
+            let expected = state.data_identity;
+            if identity.file_identity != (expected.database_device, expected.database_inode)
+                || identity.incarnation != expected.incarnation
+            {
+                return Ok(None);
+            }
+            let page = crate::sqlite_state::read_automatic_acceptance_refs(
+                connection,
+                state.frontier,
+                after,
+                usize::from(limit),
+            )?;
+            cancel.check()?;
+            Ok(page)
+        })
+        .await
+    }
+
     /// Bounded incoming edge candidates for one exact Procedure revision. Endpoints are not authorized here.
     pub async fn procedure_usage_refs(
         &self,

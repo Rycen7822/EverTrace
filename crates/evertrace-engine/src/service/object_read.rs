@@ -2641,6 +2641,138 @@ impl EngineService {
             .await
     }
 
+    pub async fn read_automatic_acceptances(
+        writer: crate::WriterHandle,
+        expected_frontier: Option<u64>,
+        after: Option<String>,
+        limit: u16,
+        config_hash: [u8; 32],
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    ) -> Result<Result<crate::HumanPage, u64>, ErrorCode> {
+        use super::human_governance::{
+            HumanItemCategory, HumanPage, HumanSnapshotStatus, HumanSurface, summary_fields,
+        };
+        use evertrace_domain::query::{
+            ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome as O,
+        };
+        if !(1..=8).contains(&limit)
+            || after
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > 256 || expected_frontier.is_none())
+        {
+            return Err(ErrorCode::InvalidInput);
+        }
+        let reader = writer.read_handle();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let read = async {
+            let state = Self::read_state(reader.clone(), config_hash)
+                .await
+                .map_err(|_| ErrorCode::Internal)?;
+            if expected_frontier.is_some_and(|frontier| frontier != state.frontier) {
+                return Ok(Err(state.frontier));
+            }
+            let binding =
+                serde_json::to_vec(&("evertrace.automatic_acceptance_audit.v1", &state, limit))
+                    .map_err(|_| ErrorCode::Internal)?;
+            let read_key = || {
+                evertrace_capture::DeviceKeyStore::new(reader.data_dir().join("keys"))
+                    .try_load()
+                    .map_err(|_| ErrorCode::Internal)
+            };
+            let cursor = after
+                .as_deref()
+                .map(|token| {
+                    metadata_position(&read_key()?, &binding, token)
+                        .map_err(|_| ErrorCode::InvalidInput)
+                })
+                .transpose()?;
+            let Some((candidates, next)) = reader
+                .automatic_acceptance_refs(cursor, limit, state.clone())
+                .await
+                .map_err(|_| ErrorCode::Internal)?
+            else {
+                let (frontier, _) = reader.state().await.map_err(|_| ErrorCode::Internal)?;
+                return Ok(Err(frontier));
+            };
+            let (cancelled, _cancel_on_drop) =
+                evertrace_store::StoreReadHandle::cancellation_scope();
+            let mut readable = Vec::new();
+            for revision in candidates {
+                let revision = revision.to_string();
+                let query = ExactReadQuery::Record(ExactRecordQuery {
+                    reference: ExactRecordRef {
+                        stable_key: revision.clone(),
+                        revision_ref: Some(revision.clone()),
+                    },
+                    field: None,
+                    range: None,
+                    expected_data_identity: Some(state.data_identity),
+                    expected_selection: None,
+                });
+                match writer
+                    .read_stored_fields_context(
+                        Box::new(query),
+                        cancelled.clone(),
+                        deadline,
+                        config_hash,
+                    )
+                    .await
+                    .map_err(|_| ErrorCode::Internal)?
+                {
+                    O::Conflict(frontier) => return Ok(Err(frontier)),
+                    O::TooLarge => return Err(ErrorCode::ResourceExhausted),
+                    O::Page(context) if context.state != state => {
+                        return Ok(Err(context.state.frontier));
+                    }
+                    O::Page(context) => {
+                        if context.selected.as_ref().is_some_and(|row| {
+                            row.object_kind.as_deref() == Some("revision_proposal_revision")
+                                && row.current_revision_id.as_deref() == Some(revision.as_str())
+                        }) {
+                            readable.push(context);
+                        }
+                    }
+                }
+            }
+            let mut items = Vec::with_capacity(readable.len());
+            for context in &readable {
+                match fields_access(&writer, context, &report, deadline).await {
+                    Ok(()) => {
+                        let mut item = summary_fields(
+                            context.selected.as_ref().ok_or(ErrorCode::Internal)?,
+                            HumanSurface::Explorer,
+                        );
+                        item.category = HumanItemCategory::Proposal;
+                        items.push(item);
+                    }
+                    Err(ErrorCode::Untrusted) => {}
+                    Err(code) => return Err(code),
+                }
+            }
+            let (frontier, identity) = reader.state().await.map_err(|_| ErrorCode::Internal)?;
+            if (frontier, identity) != (state.frontier, state.data_identity) {
+                return Ok(Err(frontier));
+            }
+            let next_cursor = next
+                .map(|id| {
+                    seal_metadata_position(&read_key()?, &binding, id, "")
+                        .map_err(|_| ErrorCode::Internal)
+                })
+                .transpose()?;
+            Ok(Ok(HumanPage {
+                diagnostics: None,
+                frontier,
+                status: HumanSnapshotStatus::Ready,
+                degraded_reasons: Vec::new(),
+                items,
+                next_cursor,
+            }))
+        };
+        tokio::time::timeout_at(deadline.into(), read)
+            .await
+            .map_err(|_| ErrorCode::ResourceExhausted)?
+    }
+
     pub async fn read_state(
         reader: evertrace_store::StoreReadHandle,
         effective_config_hash: [u8; 32],

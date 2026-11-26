@@ -487,20 +487,22 @@ class App:
                         "degraded": False,
                     }
             elif payload.get("kind") == "inbox" and not (
-                set(payload) - {"kind", "after", "expected_frontier"}
+                set(payload) - {"kind", "after", "expected_frontier", "view"}
             ):
                 after = payload.get("after")
                 frontier = parse_frontier(payload.get("expected_frontier"), optional=True)
-                if not valid_ref(after, optional=True):
+                view = payload.get("view", "pending")
+                if view not in ("pending", "automatic") or not valid_ref(after, optional=True):
                     return JSONResponse({"error": "invalid_read"}, 400)
-                surface = "inbox"
-                result = await self.backend.observations(after, frontier)
+                automatic = view == "automatic"
+                surface = "explorer" if automatic else "inbox"
+                result = await self.backend.observations(after, frontier, automatic=automatic)
                 if result["kind"] == "conflict":
                     data = {"conflict": True}
                 else:
                     data = {
                         "html": self.templates.get_template("observations.html").render(
-                            items=result["items"], surface=surface
+                            items=result["items"], surface=surface, automatic=automatic
                         ),
                         "frontier": str(result["frontier"]),
                         "next_cursor": result["next_cursor"],

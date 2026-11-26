@@ -125,6 +125,11 @@ pub enum HumanReadRequest {
         after: Option<String>,
         limit: u16,
     },
+    AutomaticAcceptances {
+        expected_frontier: Option<u64>,
+        after: Option<String>,
+        limit: u16,
+    },
     List {
         surface: HumanSurface,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1183,6 +1188,16 @@ impl HumanReadRequest {
                     && after
                         .as_ref()
                         .is_none_or(|value| value.len() <= 2048 && expected_frontier.is_some())
+            }
+            Self::AutomaticAcceptances {
+                expected_frontier,
+                after,
+                limit,
+            } => {
+                (1..=8).contains(limit)
+                    && after.as_ref().is_none_or(|value| {
+                        !value.is_empty() && value.len() <= 256 && expected_frontier.is_some()
+                    })
             }
             Self::List {
                 surface,

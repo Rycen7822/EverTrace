@@ -1180,10 +1180,13 @@ async function readWork(controller) {
 }
 async function readObservations(controller, health) {
   const system = state.route === "system";
+  const view = $("review-view").value;
+  const automatic = !system && view === "automatic";
   const page = await api(
     "read",
     {
       kind: system ? "jobs" : "inbox",
+      ...(!system && { view }),
       after: state.after,
       expected_frontier: state.after ? state.frontier : null,
     },
@@ -1206,6 +1209,7 @@ async function readObservations(controller, health) {
   state.frontier = page.frontier;
   state.next = page.next_cursor;
   fragmentInto($("memory-items"), page.html);
+  if (!system) $("records-title").textContent = automatic ? "自动接受审计" : "待处理条目";
   $("memory-items").scrollTop = listScroll;
   $("page-count").textContent = "本页 " + page.count + " · 原生分页";
   $("next-page").disabled = !page.next_cursor;
@@ -1214,7 +1218,9 @@ async function readObservations(controller, health) {
       ? "原生读取有降级；不代表所有任务或审核已正常。"
       : system
         ? "只观察原任务和结果；离开页面不取消任务，也不自动重试。可用 CLI 返回的 Job ID 精确回查。"
-        : "仅在原生返回资格时可接受、延期或拒绝这份修订；编辑与其它纠正操作尚未全部开放。",
+        : automatic
+          ? "只读精确接受历史和来源。历史记录不代表当前有效，也不会重新打开审核。"
+          : "仅在原生返回资格时可接受、延期或拒绝这份修订；编辑与其它纠正操作尚未全部开放。",
   );
   const selected = state.selected;
   if (
@@ -1227,9 +1233,10 @@ async function readObservations(controller, health) {
     state.selected = null;
     $("detail-body").textContent = system
       ? "选择任务查看原生状态与结果。"
-      : "选择待处理条目查看原生详情。";
+      : automatic ? "选择接受记录查看原始审计。" : "选择待处理条目查看原生详情。";
   }
 }
+$("review-view").onchange = () => route("review");
 $("job-lookup").onsubmit = async (event) => {
   event.preventDefault();
   if (!state.active || document.hidden || state.route !== "system" || state.frontier === null)
@@ -1469,6 +1476,7 @@ function route(name) {
       review: "待处理条目", system: "后台任务" }[name] || "记忆记录";
   $("source-filter").hidden = name !== "sources";
   $("source-record-lookup").hidden = name !== "sources";
+  $("review-view-control").hidden = name !== "review";
   $("proposal-history-lookup").hidden = name !== "review";
   $("proposal-result-lookup").hidden = name !== "review";
   resetProposalLookup();

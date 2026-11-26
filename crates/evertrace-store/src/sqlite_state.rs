@@ -2096,6 +2096,93 @@ fn relations_at_frontier(connection: &Connection, frontier: u64) -> Result<bool,
     Ok(row.source_event_seq == frontier)
 }
 
+pub(crate) fn read_automatic_acceptance_refs(
+    connection: &Connection,
+    frontier: u64,
+    after: Option<evertrace_domain::revision::RevisionId>,
+    limit: usize,
+) -> Result<
+    Option<(
+        Vec<evertrace_domain::revision::RevisionId>,
+        Option<evertrace_domain::revision::RevisionId>,
+    )>,
+    StoreError,
+> {
+    use crate::{JournalPayload, projections::PROPOSAL_REVISION_PREFIX as PREFIX};
+    use evertrace_domain::semantic::{
+        ProposalAcceptanceAuthority, ProposalEligibility, ProposalStatus,
+    };
+    const SCAN_LIMIT: usize = 64;
+    let _transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    if read_persisted_frontier(connection)? != frontier
+        || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
+    {
+        return Ok(None);
+    }
+    let lower = after.map_or_else(|| PREFIX.to_owned(), |id| format!("{PREFIX}{id}"));
+    let upper = format!("{};", PREFIX.trim_end_matches(':'));
+    // Limit the primary-key span before inspecting history; never ask SQLite to sort the full audit.
+    let mut statement = connection
+        .prepare(
+            "SELECT current_revision_id, CASE WHEN lifecycle='accepted' THEN payload_json END \
+         FROM object_rows WHERE row_id > ?1 AND row_id < ?2 ORDER BY row_id LIMIT ?3",
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = statement
+        .query(params![lower, upper, SCAN_LIMIT as i64 + 1])
+        .map_err(|_| StoreError::Io)?;
+    let mut refs = Vec::with_capacity(limit);
+    let mut last = None;
+    for examined in 0..=SCAN_LIMIT {
+        let Some(row) = rows.next().map_err(|_| StoreError::Io)? else {
+            return Ok(Some((refs, None)));
+        };
+        if examined == SCAN_LIMIT || refs.len() == limit {
+            return Ok(Some((refs, last)));
+        }
+        let revision = row
+            .get_ref(0)
+            .ok()
+            .and_then(|value| value.as_str().ok())
+            .and_then(|value| value.parse().ok())
+            .ok_or(StoreError::StoreCorrupt)?;
+        last = Some(revision);
+        let raw = row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?;
+        if raw == rusqlite::types::ValueRef::Null {
+            continue;
+        }
+        let JournalPayload::RevisionProposalRecorded(proposal) =
+            serde_json::from_str(raw.as_str().map_err(|_| StoreError::StoreCorrupt)?)
+                .map_err(|_| StoreError::StoreCorrupt)?
+        else {
+            return Err(StoreError::StoreCorrupt);
+        };
+        if proposal.proposal_revision_id != revision || proposal.status != ProposalStatus::Accepted
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        if proposal
+            .acceptance
+            .as_ref()
+            .is_some_and(|audit| match audit.authority_basis {
+                ProposalAcceptanceAuthority::CoreAutomatic { .. }
+                | ProposalAcceptanceAuthority::ObjectiveEvidence { .. } => true,
+                // Historical Core automatic acceptance borrowed the original TUI authority variant.
+                ProposalAcceptanceAuthority::TuiAcceptance { .. } => {
+                    proposal.eligibility == ProposalEligibility::AutoEligibleFull
+                        && proposal.core_creation().is_some()
+                }
+                _ => false,
+            })
+        {
+            refs.push(revision);
+        }
+    }
+    unreachable!("bounded audit scan returns at its lookahead")
+}
+
 pub(crate) fn read_procedure_usage_refs(
     connection: &Connection,
     frontier: u64,

@@ -994,6 +994,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 },
                             }));
                         }
+                        if let HumanGovernanceRequest::Read {
+                            request: HumanReadRequest::AutomaticAcceptances { expected_frontier, after, limit },
+                        } = &command {
+                            let outcome = Box::pin(EngineService::read_automatic_acceptances(
+                                writer.clone(), *expected_frontier, after.clone(), *limit, config_snapshot.hash(),
+                                Arc::clone(&retained_read_report),
+                            )).await?;
+                            return Ok(Response::HumanGovernance(match outcome {
+                                Ok(page) => map_human_page(page),
+                                Err(current_frontier) => HumanGovernanceResponse::Conflict {
+                                    current_frontier, current_revision_ref: None,
+                                },
+                            }));
+                        }
                         let human_governance = HumanGovernanceService::with_acceptance(
                             writer,
                             runtime_snapshot.effective_config_hash,
@@ -1035,6 +1049,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     | HumanReadRequest::ReadBatch { .. } | HumanReadRequest::ReadExact { .. }
                                     | HumanReadRequest::ReadRevisionPair { .. }
                                     | HumanReadRequest::CompiledProjections { .. }
+                                    | HumanReadRequest::AutomaticAcceptances { .. }
                                         => return Err(ErrorCode::Internal),
                                 HumanReadRequest::Search {query} => {
                                     let page = human_governance.search(query).await.map_err(map_human_error)?;

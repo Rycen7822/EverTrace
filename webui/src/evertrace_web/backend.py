@@ -619,10 +619,10 @@ class Backend:
             "limit": limit,
         }
 
-    async def observations(self, after=None, expected_frontier=None):
+    async def observations(self, after=None, expected_frontier=None, *, automatic=False):
+        route = {"kind": "automatic_acceptances"} if automatic else {"kind": "list", "surface": "inbox"}
         return await self._request({
-            "kind": "list", "surface": "inbox", "expected_frontier": expected_frontier,
-            "after": after, "limit": 32,
+            **route, "expected_frontier": expected_frontier, "after": after, "limit": 8 if automatic else 32,
         })
 
     async def detail(self, reference, frontier, revision, surface):

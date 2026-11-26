@@ -33,7 +33,7 @@
     <span class="badge">{{ item.lifecycle }}</span>
     {% endif %}
   </div>
-  <h3>{{ job.job_kind if job else item.proposal.target_kind if item.proposal else item.object_kind }}</h3>
+  <h3>{{ '自动接受的提案' if automatic else job.job_kind if job else item.proposal.target_kind if item.proposal else item.object_kind }}</h3>
   {% if job %}
   <p class="reading-excerpt">Job ID：{{ job.job_id }}</p>
   <p class="muted">
@@ -53,6 +53,8 @@
 <div class="empty">
   {% if surface == 'system' %}
   当前没有可列出的任务记录。未找到记录不表示某个任务已成功。
+  {% elif automatic %}
+  本页没有可读的自动接受记录；如果有下一页，可继续查看。
   {% else %}
   当前没有待处理条目。这里只读取原生审核队列，不自动接受、忽略或执行任何操作。
   {% endif %}

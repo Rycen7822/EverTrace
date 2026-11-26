@@ -161,6 +161,12 @@
                 <button class="text-button" type="submit">按 ID 打开记录</button>
                 <p class="muted">只读这个精确 ID，不改目录筛选，也不扫描原文件。</p>
               </form>
+              <label id="review-view-control" hidden>审核列表
+                <select id="review-view">
+                  <option value="pending">待处理</option>
+                  <option value="automatic">自动接受审计</option>
+                </select>
+              </label>
               <form id="proposal-history-lookup" class="time-filter" hidden>
                 <label>提案修订 ID<input id="proposal-history-revision" type="text" maxlength="36"
                   autocomplete="off" spellcheck="false" required /></label>
