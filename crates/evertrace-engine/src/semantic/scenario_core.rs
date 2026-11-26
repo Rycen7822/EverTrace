@@ -3,19 +3,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
-    config::{GlobalPromotionConfig, PromotionLevel},
     ids::{AtomId, CommandId, CoreMembershipId, JobId},
     procedure::{ProcedureRevision, ProcedureScope},
     revision::RevisionId,
     semantic::{
         AcceptedProposalTarget, ActiveScenarioLineage, Atom, AtomAuthority, AtomKind,
         AtomLifecycleStatus, AtomProposalPayload, AtomScope, CoreMembership,
-        CoreMembershipProposalPayload, CoreScopeIdentity, EpistemicStatus,
-        GlobalSuccessorSupportContract, GlobalSupportState, GlobalSupportValidationEvent,
-        ProcedureProposalPayload, ProposalAcceptanceAuthority, ProposalCreatedBy,
-        ProposalEligibility, ProposalOperation, ProposalPayload, ProposalTargetId,
-        ProposalTargetKind, RevisionProposal, Scenario, ScenarioScope, ScenarioStatus,
-        ScenarioWorkstream, SupportThresholdSnapshot, UserAuthorizationMode,
+        CoreMembershipProposalPayload, CoreScopeIdentity, GlobalSuccessorSupportContract,
+        GlobalSupportState, GlobalSupportValidationEvent, ProcedureProposalPayload,
+        ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
+        ProposalPayload, ProposalTargetId, ProposalTargetKind, RevisionProposal, Scenario,
+        ScenarioScope, ScenarioStatus, ScenarioWorkstream, SupportThresholdSnapshot,
+        UserAuthorizationMode,
     },
     work::{
         Attempt, AttemptAdoptionStatus, AttemptExecutionStatus, AttemptLifecycleStatus,
@@ -33,11 +32,7 @@ use crate::procedure::ProcedureUsageCurrentView;
 
 use super::{
     AtomAcceptanceContext, ProposalCommandContext, ProposalResolution, RevisionProposalService,
-    SemanticServiceError, SubmitProposalRequest,
-    proposal::{
-        ProposalAcceptanceAudit, accepted_proposal_successor,
-        accepted_proposal_successor_with_audit,
-    },
+    SemanticServiceError, SubmitProposalRequest, proposal::accepted_proposal_successor,
 };
 
 const SCENARIO_CORE_ALGORITHM: &str = "s23-scenario-core-v1";
@@ -925,52 +920,6 @@ impl ScenarioCompiler {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoreGovernanceDecision {
-    pub eligibility: ProposalEligibility,
-    pub auto_accept: bool,
-}
-
-impl CoreGovernanceDecision {
-    pub fn evaluate(atom: &Atom, config: &GlobalPromotionConfig, conflicted: bool) -> Self {
-        let eligible_scope = matches!(atom.scope, AtomScope::Global | AtomScope::Repository { .. });
-        let base = atom.validate().is_ok()
-            && atom.kind == AtomKind::Constraint
-            && atom.epistemic_status == EpistemicStatus::NotApplicable
-            && atom.lifecycle_status == AtomLifecycleStatus::Active
-            && eligible_scope
-            && !conflicted;
-        if !base || atom.authority == AtomAuthority::AgentInferred {
-            return Self {
-                eligibility: ProposalEligibility::ManualRequired,
-                auto_accept: false,
-            };
-        }
-        let tui_global = atom.authority == AtomAuthority::UserExplicit
-            && matches!(atom.scope, AtomScope::Global)
-            && atom
-                .user_authorization_provenance
-                .as_ref()
-                .is_some_and(|value| value.mode == UserAuthorizationMode::TuiAcceptance);
-        if tui_global && config.core_membership == PromotionLevel::FullAuto {
-            Self {
-                eligibility: ProposalEligibility::AutoEligibleFull,
-                auto_accept: true,
-            }
-        } else if config.core_membership == PromotionLevel::Manual {
-            Self {
-                eligibility: ProposalEligibility::ManualRequired,
-                auto_accept: false,
-            }
-        } else {
-            Self {
-                eligibility: ProposalEligibility::AutoEligible,
-                auto_accept: false,
-            }
-        }
-    }
-}
-
 pub(crate) fn current_core_candidate<'a>(
     view: &'a SemanticCurrentView,
     scope: &CoreScopeIdentity,
@@ -1029,7 +978,6 @@ pub struct AcceptedCoreMembershipCommand {
 pub enum CoreMembershipAcceptanceContext {
     Tui(AtomAcceptanceContext),
     Web(AtomAcceptanceContext),
-    AutoFull,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1175,41 +1123,6 @@ fn compile_core_membership(
                 return Err(SemanticServiceError::InvalidInput);
             }
             accepted_proposal_successor(proposal, &context, &value, accepted_revision_id, target)?
-        }
-        CoreMembershipAcceptanceContext::AutoFull => {
-            let authorization = atom
-                .user_authorization_provenance
-                .as_ref()
-                .ok_or(SemanticServiceError::InvalidInput)?;
-            if proposal.eligibility != ProposalEligibility::AutoEligibleFull
-                || atom.authority != AtomAuthority::UserExplicit
-                || authorization.mode != UserAuthorizationMode::TuiAcceptance
-                || !matches!(authorization.authorized_scope_ceiling, AtomScope::Global)
-                || !matches!(atom.scope, AtomScope::Global)
-            {
-                return Err(SemanticServiceError::InvalidInput);
-            }
-            accepted_proposal_successor_with_audit(
-                proposal,
-                &context,
-                accepted_revision_id,
-                target,
-                ProposalAcceptanceAudit {
-                    reviewer_identity: format!(
-                        "user_source:{}",
-                        authorization.user_source_observation_ref
-                    ),
-                    acceptance_event_ref: authorization
-                        .acceptance_event_ref
-                        .clone()
-                        .ok_or(SemanticServiceError::InvalidInput)?,
-                    authority_basis:
-                        evertrace_domain::semantic::ProposalAcceptanceAuthority::TuiAcceptance {
-                            user_source_observation_ref: authorization.user_source_observation_ref,
-                            authorized_scope_ceiling: AtomScope::Global,
-                        },
-                },
-            )?
         }
     };
     if let Some((_, old)) = predecessor {

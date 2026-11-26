@@ -28,8 +28,8 @@ pub use resolver::{
 };
 pub(crate) use resolver::{descriptive_applicable, normative_precondition, scope_applies};
 pub use scenario_core::{
-    AcceptedCoreMembershipCommand, CoreGovernanceDecision, CoreMembershipAcceptanceContext,
-    ScenarioCompiler, accept_core_membership, mark_support_pending, reconcile_support_on_startup,
+    AcceptedCoreMembershipCommand, CoreMembershipAcceptanceContext, ScenarioCompiler,
+    accept_core_membership, mark_support_pending, reconcile_support_on_startup,
     submit_core_conflict_proposal,
 };
 pub(crate) use scenario_core::{

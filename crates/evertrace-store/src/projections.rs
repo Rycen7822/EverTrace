@@ -13426,7 +13426,7 @@ impl JournalAdmissionState {
                 .purge_deferred_support_holds(&closure.revision_ids);
             next.repository_closures.insert(repository_id, closure);
         }
-        next.validate_relations()
+        next.validate_relations(Some(first_seq))
             .map_err(|_| StoreError::InvalidInput)?;
         Ok(next)
     }
@@ -13728,7 +13728,7 @@ impl JournalAdmissionState {
                 .purge_deferred_support_holds(&closure.revision_ids);
             next.repository_closures.insert(repository_id, closure);
         }
-        next.validate_relations()?;
+        next.validate_relations(None)?;
         Ok(next)
     }
 
@@ -15071,7 +15071,7 @@ impl JournalAdmissionState {
         Ok(())
     }
 
-    fn validate_relations(&self) -> Result<(), StoreError> {
+    fn validate_relations(&self, admission_start: Option<u64>) -> Result<(), StoreError> {
         self.inventory
             .validate_relations(&self.repositories, &self.worktrees)?;
         for current in self.session_imports.values() {
@@ -15198,6 +15198,7 @@ impl JournalAdmissionState {
             .flat_map(|event| event.exact_revision_ids.iter().copied())
             .collect::<BTreeSet<_>>();
         semantic::validate_relations(semantic::SemanticRelationInputs {
+            admission_start,
             atom_revisions: &self.atom_revisions,
             deleted_revision_ids: &deleted_revision_ids,
             proposal_revisions: &self.proposal_revisions,
@@ -19656,6 +19657,7 @@ impl ReducerState {
             .flat_map(|event| event.exact_revision_ids.iter().copied())
             .collect::<BTreeSet<_>>();
         semantic::validate_relations(semantic::SemanticRelationInputs {
+            admission_start: None,
             atom_revisions: &self.atom_revisions,
             deleted_revision_ids: &deleted_revision_ids,
             proposal_revisions: &self.proposal_revisions,

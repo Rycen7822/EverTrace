@@ -406,6 +406,7 @@ pub(crate) fn rebuild_proposals(
 }
 
 pub(crate) struct SemanticRelationInputs<'a> {
+    pub admission_start: Option<u64>,
     pub atom_revisions: &'a BTreeMap<RevisionId, (Atom, u64)>,
     pub deleted_revision_ids: &'a BTreeSet<RevisionId>,
     pub proposal_revisions: &'a BTreeMap<RevisionId, (RevisionProposal, u64)>,
@@ -428,7 +429,16 @@ pub(crate) fn validate_relations(input: SemanticRelationInputs<'_>) -> Result<()
     for (atom, _) in input.atom_revisions.values() {
         validate_atom_relations(atom, &input)?;
     }
-    for (proposal, _) in input.proposal_revisions.values() {
+    for (proposal, seq) in input.proposal_revisions.values() {
+        // The legacy automatic Core acceptance shape shares the historical TUI authority form.
+        // Until an independently auditable automatic form exists, it is a replay-only shape.
+        if proposal.target_kind == ProposalTargetKind::CoreMembership
+            && proposal.eligibility == ProposalEligibility::AutoEligibleFull
+            && proposal.status == ProposalStatus::Accepted
+            && input.admission_start.is_some_and(|start| *seq >= start)
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
         validate_proposal_relations(proposal, &input)?;
     }
     Ok(())
