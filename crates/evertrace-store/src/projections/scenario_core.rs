@@ -491,6 +491,12 @@ impl ScenarioCoreState {
         self.validations.get(&revision_id).map(|(value, _)| value)
     }
 
+    pub(super) fn current_validations(
+        &self,
+    ) -> impl Iterator<Item = &GlobalSupportValidationEvent> {
+        self.current_validations.values().map(|(value, _)| value)
+    }
+
     pub(super) fn current_validation(
         &self,
         contract_revision_id: RevisionId,

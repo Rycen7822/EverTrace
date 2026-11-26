@@ -96,7 +96,7 @@ pub use inventory::{
 };
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
-pub use procedure::PROCEDURE_SUPPORT_HOLD_REVISION;
+pub use procedure::{PROCEDURE_SUPPORT_HOLD_REVISION, STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION};
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
 pub use scenario_core::{conflict_support_impacts, core_membership_support_contract};
 pub use segmentation::{
@@ -13793,7 +13793,7 @@ impl JournalAdmissionState {
                     &event_payloads,
                     error,
                 )?;
-                self.procedure.validate_deletion_review_holds(
+                self.procedure.validate_support_review_holds(
                     &preview.dependent_procedure_impacts,
                     occurred_at_us,
                     &event_payloads,
@@ -13966,7 +13966,7 @@ impl JournalAdmissionState {
                     &command_payloads,
                     error,
                 )?;
-                self.procedure.validate_deletion_review_holds(
+                self.procedure.validate_support_review_holds(
                     &preview.dependent_procedure_impacts,
                     occurred_at_us,
                     &command_payloads,

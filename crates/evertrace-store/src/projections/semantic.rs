@@ -489,6 +489,15 @@ pub fn web_atom_support_predecessor(atom: &Atom, base: Option<&Atom>) -> Option<
 }
 
 impl super::JournalAdmissionState {
+    pub(crate) fn missed_procedure_support_holds(
+        &self,
+    ) -> Vec<crate::purge::ObjectDeletionProcedureImpact> {
+        self.scenario_core
+            .current_validations()
+            .filter_map(|validation| self.procedure.missed_support_hold(validation))
+            .collect()
+    }
+
     pub(crate) fn missed_web_atom_support_impacts(
         &self,
     ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
@@ -530,7 +539,14 @@ pub(crate) fn validate_command_boundary<'a>(
     error: StoreError,
 ) -> Result<BTreeSet<RevisionProposalId>, StoreError> {
     let events = events.into_iter().collect::<Vec<_>>();
-    current_procedures.validate_support_closure_hold(&events, error)?;
+    if events
+        .iter()
+        .any(|(_, _, _, revision)| *revision == super::STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION)
+    {
+        current_procedures.validate_startup_support_holds(current_support, &events, error)?;
+    } else {
+        current_procedures.validate_support_closure_hold(&events, error)?;
+    }
     let payloads = events
         .iter()
         .map(|(payload, _, _, _)| *payload)

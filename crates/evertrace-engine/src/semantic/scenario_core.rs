@@ -1266,13 +1266,14 @@ fn compile_core_membership(
     })
 }
 
-/// Repair older accepted corrections before opening any request listener.
-pub async fn reconcile_web_atom_support_on_startup(
+/// Repair omissions in older support commands before opening any request listener.
+pub async fn reconcile_support_on_startup(
     writer: &mut JournalWriter,
     config_hash: [u8; 32],
 ) -> Result<(), SemanticServiceError> {
     let impacts = writer.missed_web_atom_support_impacts()?;
-    if impacts.is_empty() {
+    let holds = writer.missed_procedure_support_holds();
+    if impacts.is_empty() && holds.is_empty() {
         return Ok(());
     }
     let occurred_at_us =
@@ -1299,8 +1300,28 @@ pub async fn reconcile_web_atom_support_on_startup(
     }
     // Atomically withdraw guidance for the whole affected chain. Individual
     // workers later publish outcomes against the original contracts.
-    let command = JournalCommand::new(CommandId::new_v7(), events)?;
-    writer.commit(&command, occurred_at_us).await?;
+    if !events.is_empty() {
+        let command = JournalCommand::new(CommandId::new_v7(), events)?;
+        writer.commit(&command, occurred_at_us).await?;
+    }
+    // A terminal validation is already authoritative. Repair publication without creating another generation or job.
+    for batch in holds.chunks(usize::from(u16::MAX)) {
+        let events = batch
+            .iter()
+            .map(|impact| {
+                let hold =
+                    crate::procedure::mark_procedure_support_review_hold(impact, occurred_at_us)?;
+                Ok(JournalEventDraft::runtime(
+                    occurred_at_us,
+                    config_hash,
+                    evertrace_store::projections::STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION,
+                    hold,
+                ))
+            })
+            .collect::<Result<Vec<_>, SemanticServiceError>>()?;
+        let command = JournalCommand::new(CommandId::new_v7(), events)?;
+        writer.commit(&command, occurred_at_us).await?;
+    }
     writer.project().await?;
     Ok(())
 }

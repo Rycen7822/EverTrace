@@ -713,7 +713,11 @@ impl JournalWriter {
         self.admission_state.queued_gc_jobs()
     }
 
-    /// Settle claims from a stopped process before admitting new MCP requests.
+    /// Select compatibility repairs from already validated writer state.
+    pub fn missed_procedure_support_holds(&self) -> Vec<crate::ObjectDeletionProcedureImpact> {
+        self.admission_state.missed_procedure_support_holds()
+    }
+
     pub fn missed_web_atom_support_impacts(
         &self,
     ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
