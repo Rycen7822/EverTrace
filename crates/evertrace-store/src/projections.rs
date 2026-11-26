@@ -6554,6 +6554,7 @@ impl JournalAdmissionState {
                 &self.episodes,
                 &self.synthesis,
                 &self.scenario_core,
+                self.repository_closures.values(),
             )?);
             for row in filter_product_rows(
                 derived,
@@ -18912,6 +18913,7 @@ impl ReducerState {
             &self.episodes,
             &self.synthesis,
             &self.scenario_core,
+            repository_closures.iter(),
         )?);
         rows.extend(
             self.procedure
@@ -21069,7 +21071,17 @@ impl ProjectionWorker {
         let core = |row: &ObjectRow| row.object_kind.as_deref() == Some(CORE_INDEX_KIND);
         let trigger =
             |row: &ObjectRow| row.object_kind.as_deref() == Some(RECALL_TRIGGER_INDEX_KIND);
-        let derived = |row: &ObjectRow| trigger(row) || core(row);
+        let wiki = |row: &ObjectRow| row.object_kind.as_deref() == Some(WIKI_INDEX_KIND);
+        // Old Purge dropped an entire mixed Wiki page. Repair only missing derived rows from exact replay;
+        // never keep or overwrite a divergent persisted page, or relax comparison of any stored facts.
+        let mut replay_wiki = expected.rows.iter().filter(|row| wiki(row));
+        let repair_wiki =
+            expected.rows.iter().any(|row| {
+                row.object_kind.as_deref() == Some(crate::purge::SCOPE_PURGE_PROGRESS_KIND)
+            }) && current.iter().filter(|row| wiki(row)).all(|row| {
+                replay_wiki.by_ref().find(|next| next.row_id >= row.row_id) == Some(row)
+            });
+        let derived = |row: &ObjectRow| trigger(row) || core(row) || repair_wiki && wiki(row);
         if current == expected.rows
             || !current
                 .iter()
@@ -21100,11 +21112,19 @@ impl ProjectionWorker {
                 return Err(StoreError::Projection);
             }
         }
+        let wiki_changed = repair_wiki
+            && !current
+                .iter()
+                .filter(|row| wiki(row))
+                .eq(expected.rows.iter().filter(|row| wiki(row)));
         let rows = expected
             .rows
             .iter()
             .filter(|row| {
-                trigger(row) || (core_changed && core(row)) || row.row_id == OBJECTS_CHECKPOINT_ID
+                trigger(row)
+                    || core_changed && core(row)
+                    || wiki_changed && wiki(row)
+                    || row.row_id == OBJECTS_CHECKPOINT_ID
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -21113,6 +21133,7 @@ impl ProjectionWorker {
             ObjectReconcile {
                 recall: true,
                 core: core_changed,
+                wiki: wiki_changed,
                 ..ObjectReconcile::default()
             },
             None,

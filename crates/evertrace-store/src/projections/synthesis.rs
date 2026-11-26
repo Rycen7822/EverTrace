@@ -15,7 +15,10 @@ use evertrace_domain::{
 
 use crate::{JournalPayload, ObjectFamily, ObjectRow, ObjectRowClass, ObjectRowKind, StoreError};
 
-use super::{PROJECTION_GENERATION, SourceObservationFacts, SourceReceiptFacts};
+use super::{
+    MemoriesCandidate, PROJECTION_GENERATION, RepositoryClosureKeys, SourceObservationFacts,
+    SourceReceiptFacts,
+};
 
 mod source;
 
@@ -43,7 +46,7 @@ pub(super) struct SynthesisAdmissionView<'a> {
     pub(super) source_observations: &'a SourceObservationFacts,
 }
 
-pub(super) fn wiki_rows(
+pub(super) fn wiki_rows<'a>(
     atoms: &BTreeMap<evertrace_domain::ids::AtomId, (Atom, u64)>,
     proposals: &BTreeMap<
         evertrace_domain::ids::RevisionProposalId,
@@ -52,10 +55,17 @@ pub(super) fn wiki_rows(
     episodes: &BTreeMap<evertrace_domain::ids::WorkEpisodeId, (WorkEpisode, u64)>,
     synthesis: &SynthesisState,
     support: &super::scenario_core::ScenarioCoreState,
+    purges: impl Iterator<Item = &'a RepositoryClosureKeys> + Clone,
 ) -> Result<Vec<ObjectRow>, StoreError> {
-    let active_atom_revisions = atoms
-        .values()
-        .filter(|(atom, _)| atom.lifecycle_status == AtomLifecycleStatus::Active)
+    // Render a shared topic from surviving inputs, not from a page that will be dropped whole.
+    let visible_atoms = atoms.values().filter(|(atom, seq)| {
+        atom.lifecycle_status == AtomLifecycleStatus::Active
+            && !purges
+                .clone()
+                .any(|purge| purge.references_memory(MemoriesCandidate::Atom(atom, *seq)))
+    });
+    let active_atom_revisions = visible_atoms
+        .clone()
         .map(|(atom, _)| (atom.revision_id, atom))
         .collect::<BTreeMap<_, _>>();
     let digests_by_ref = synthesis
@@ -72,11 +82,7 @@ pub(super) fn wiki_rows(
             u64,
         )>,
     >::new();
-    for (atom, seq) in atoms.values() {
-        // Inactive history has no published Wiki contribution or current acceptance grant to check.
-        if atom.lifecycle_status != AtomLifecycleStatus::Active {
-            continue;
-        }
+    for (atom, seq) in visible_atoms {
         let Some(reviewed_proposal) = reviewed_proposal(atom, proposals)? else {
             continue;
         };
@@ -129,7 +135,10 @@ pub(super) fn wiki_rows(
                         && episode
                             .semantic_digest_refs
                             .binary_search(&digest.semantic_digest_id.to_string())
-                            .is_ok())
+                            .is_ok()
+                        && !purges.clone().any(|purge| {
+                            purge.references_episode(episode) || purge.references_digest(digest)
+                        }))
                     .then_some(episode.episode_id)
                 })
             })
@@ -1174,6 +1183,7 @@ mod tests {
             &BTreeMap::new(),
             &SynthesisState::default(),
             &super::super::scenario_core::ScenarioCoreState::default(),
+            std::iter::empty(),
         )
         .unwrap();
         assert_eq!(rows.len(), 1);
@@ -1233,6 +1243,7 @@ mod tests {
             &BTreeMap::new(),
             &SynthesisState::default(),
             &super::super::scenario_core::ScenarioCoreState::default(),
+            std::iter::empty(),
         )
         .unwrap();
         let projection = restore_wiki_projection(&rows[0]).unwrap().unwrap();
