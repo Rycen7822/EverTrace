@@ -2951,6 +2951,29 @@ impl HumanGovernanceService {
         })
     }
 
+    pub(crate) async fn core_automatic_sources_readable(
+        &self,
+        frontier: u64,
+        proposal: RevisionId,
+        (atom, authority, validation): (RevisionId, RevisionId, RevisionId),
+        deadline: std::time::Instant,
+    ) -> Result<bool, HumanGovernanceError> {
+        for (kind, revision) in [
+            ("revision_proposal_revision", proposal),
+            ("revision_proposal_revision", authority),
+            ("global_support_validation", validation),
+            ("atom_revision", atom),
+        ] {
+            if !self
+                .work_action_record_readable(frontier, kind, &revision.to_string(), deadline)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn work_action_record_readable(
         &self,
         frontier: u64,

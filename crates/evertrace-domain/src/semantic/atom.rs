@@ -988,6 +988,15 @@ impl Atom {
             && self.contradicts_revision_refs == other.contradicts_revision_refs
     }
 
+    pub fn core_nomination_equivalent(&self, other: &Self) -> bool {
+        self.revision_id == other.revision_id
+            || self.value == other.value
+                && self.kind == other.kind
+                && self.scope == other.scope
+                && self.applicability_expr == other.applicability_expr
+                && self.validity_interval == other.validity_interval
+    }
+
     pub fn semantic_structure_hash(&self) -> Result<[u8; 32], SemanticError> {
         AtomDraft {
             kind: self.kind,

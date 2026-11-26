@@ -396,6 +396,7 @@ pub(crate) fn accepted_proposal_successor_with_audit(
         if matches!(
             audit.authority_basis,
             ProposalAcceptanceAuthority::ObjectiveEvidence { .. }
+                | ProposalAcceptanceAuthority::CoreAutomatic { .. }
         ) {
             "automatic_acceptance"
         } else {

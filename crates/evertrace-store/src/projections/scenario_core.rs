@@ -1135,7 +1135,16 @@ impl ScenarioCoreState {
             {
                 return Err(StoreError::StoreCorrupt);
             }
-            if proposal.eligibility == ProposalEligibility::AutoEligibleFull {
+            // Legacy automatic membership reused the human authority variant. New records
+            // have already linked their independent audit in the semantic command boundary.
+            if proposal.eligibility == ProposalEligibility::AutoEligibleFull
+                && !proposal.acceptance.as_ref().is_some_and(|value| {
+                    matches!(
+                        value.authority_basis,
+                        ProposalAcceptanceAuthority::CoreAutomatic { .. }
+                    )
+                })
+            {
                 let authorization = atom
                     .0
                     .user_authorization_provenance

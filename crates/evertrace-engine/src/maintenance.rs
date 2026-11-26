@@ -88,7 +88,7 @@ use evertrace_domain::{
         ProposalStatus,
     },
 };
-use evertrace_store::projections::CurrentFacts;
+use evertrace_store::projections::{CORE_AUTOMATIC_JOB, CurrentFacts};
 use evertrace_store::{
     BackupError, BackupSummary, DirtyTargetKind, DurableJob, EventScope, JobBudget, JobLease,
     JobStatus, JobTerminalAudit, JobTerminalOutcome, JobTerminalReason, JournalCommand,
@@ -1520,6 +1520,14 @@ fn job_target_is_current(
                 false
             }
         }
+        CORE_AUTOMATIC_JOB => {
+            job.config_hash == config_hash
+                && job.algorithm_revision == CORE_AUTOMATIC_JOB
+                && job.target_generation == 1
+                && job.model_id.is_none()
+                && job.idempotency_key == format!("{CORE_AUTOMATIC_JOB}:{}", job.target_revision)
+                && job.budget == crate::semantic::scenario_core::core_automatic_budget()
+        }
         "support_closure" => support_context(snapshot, job).is_ok_and(|context| {
             context.current.dependency_generation == job.target_generation
                 && context.current.state
@@ -1723,6 +1731,7 @@ pub struct BackgroundScheduler {
     config: Option<Arc<crate::ConfigReloadService>>,
     import_settings: evertrace_domain::config::SessionImportConfig,
     stable_min_outcome_supported: u32,
+    core_automatic_enabled: bool,
 }
 
 impl BackgroundScheduler {
@@ -1760,6 +1769,7 @@ impl BackgroundScheduler {
             gc_cursor: Arc::new(tokio::sync::Mutex::new(None)),
             config: None,
             import_settings: evertrace_domain::config::SessionImportConfig::default(),
+            core_automatic_enabled: false,
             stable_min_outcome_supported: evertrace_domain::config::ProcedureConfig::default()
                 .stable_min_outcome_supported,
         }
@@ -1812,6 +1822,9 @@ impl BackgroundScheduler {
             operation.dreaming = config.effective.config().dreaming.clone();
             operation.catalog = self.catalog.for_config(&config.effective);
             operation.import_settings = config.effective.config().session_import.clone();
+            operation.core_automatic_enabled =
+                config.effective.config().global_promotion.core_membership
+                    == evertrace_domain::config::PromotionLevel::FullAuto;
             operation.stable_min_outcome_supported = config
                 .effective
                 .config()
@@ -3110,6 +3123,11 @@ impl BackgroundScheduler {
         {
             if let Some(claimed) = self.claim_job(&selected_job.job).await? {
                 match claimed.job.kind.as_str() {
+                    CORE_AUTOMATIC_JOB => {
+                        let progress = Box::pin(self.run_core_automatic(claimed.job)).await?;
+                        completed += progress.completed;
+                        retryable |= progress.retryable;
+                    }
                     "support_closure" => {
                         completed += self
                             .run_support_closure(&claimed.current, &claimed.job)
@@ -4906,6 +4924,116 @@ impl BackgroundScheduler {
         })
     }
 
+    async fn run_core_automatic(
+        &self,
+        job: DurableJob,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        use crate::semantic::scenario_core::{compile_automatic_core, core_automatic_inputs};
+        let snapshot = self.writer.project_objects().await.map_err(map_writer)?;
+        if !RuntimeSchedulerView::from_snapshot(&snapshot)
+            .map_err(|_| BackgroundSchedulerError::Store)?
+            .jobs
+            .contains(&job)
+        {
+            return Ok(BackgroundProgress::default());
+        }
+        let ineligible = || {
+            self.finish_job(
+                &job,
+                snapshot.frontier,
+                JobTerminalOutcome::Failed,
+                JobTerminalReason::StaleGeneration,
+            )
+        };
+        if !self.core_automatic_enabled {
+            return ineligible().await;
+        }
+        let view = evertrace_store::SemanticCurrentView::from_snapshot(&snapshot)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let target: RevisionId = job
+            .target_revision
+            .parse()
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let Some(proposal) = view
+            .proposal_revisions
+            .get(&target)
+            .filter(|p| view.proposals.get(&p.proposal_id) == Some(*p))
+        else {
+            return ineligible().await;
+        };
+        let Some(inputs) = core_automatic_inputs(&snapshot, &view, proposal, now_us()?)
+            .map_err(|_| BackgroundSchedulerError::Store)?
+        else {
+            return ineligible().await;
+        };
+        let lease = job.lease_until_us.ok_or(BackgroundSchedulerError::Store)?;
+        let deadline = Instant::now() + Duration::from_millis(job.budget.max_wall_time_ms);
+        let governance = crate::HumanGovernanceService::new(self.writer.clone(), job.config_hash)
+            .with_session_report(Arc::clone(&self.report));
+        if !matches!(
+            governance
+                .core_automatic_sources_readable(
+                    snapshot.frontier,
+                    target,
+                    (inputs.0.revision_id, inputs.1, inputs.2),
+                    deadline
+                )
+                .await,
+            Ok(true)
+        ) {
+            return ineligible().await;
+        }
+        let at = now_us()?;
+        if Instant::now() >= deadline || at >= lease || !inputs.0.validity_interval.contains(at) {
+            return ineligible().await;
+        }
+        let accepted = compile_automatic_core(
+            &view,
+            proposal,
+            crate::semantic::ProposalCommandContext {
+                command_id: CommandId::new_v7(),
+                occurred_at_us: at,
+                effective_config_hash: job.config_hash,
+                algorithm_revision: CORE_AUTOMATIC_JOB.into(),
+            },
+            job.job_id,
+            inputs,
+        )
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let mut terminal = job.clone();
+        terminal.state = JobStatus::Succeeded;
+        terminal.lease_until_us = None;
+        terminal.terminal = Some(Box::new(JobTerminalAudit {
+            outcome: JobTerminalOutcome::Succeeded,
+            reason: JobTerminalReason::Completed,
+            result_ref: Some(accepted.membership.membership_revision_id.to_string()),
+        }));
+        let mut events = accepted.command.events().to_vec();
+        events.push(JournalEventDraft::runtime(
+            at,
+            job.config_hash,
+            CORE_AUTOMATIC_JOB,
+            JournalPayload::JobState(terminal),
+        ));
+        let command = JournalCommand::new(accepted.command.command_id(), events)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        match self
+            .writer
+            .commit_if_frontier(command, at, snapshot.frontier)
+            .await
+        {
+            Ok(outcome) => Ok(BackgroundProgress {
+                completed: usize::from(!outcome.replayed),
+                retryable: false,
+            }),
+            Err(WriterActorError::StaleFrontier) => Ok(BackgroundProgress {
+                completed: 0,
+                retryable: true,
+            }),
+            Err(error) => Err(map_writer(error)),
+        }
+    }
+
     async fn run_procedure_promotion(
         &self,
         claimed: ClaimedJob,
@@ -5956,6 +6084,7 @@ fn executable_job(job: &DurableJob) -> bool {
     matches!(
         job.kind.as_str(),
         "support_closure"
+            | CORE_AUTOMATIC_JOB
             | "objects_projection"
             | "physical_normalization"
             | "capture_reconciliation"
@@ -5975,9 +6104,10 @@ fn executable_job(job: &DurableJob) -> bool {
 
 fn job_lane(job: &DurableJob) -> BackgroundLane {
     match job.kind.as_str() {
-        "support_closure" | "capture_reconciliation" | CAPTURE_ARTIFACT_JOB_KIND => {
-            BackgroundLane::Critical
-        }
+        "support_closure"
+        | "capture_reconciliation"
+        | CAPTURE_ARTIFACT_JOB_KIND
+        | CORE_AUTOMATIC_JOB => BackgroundLane::Critical,
         "objects_projection"
         | "physical_normalization"
         | PROCEDURE_PROMOTION_JOB_KIND

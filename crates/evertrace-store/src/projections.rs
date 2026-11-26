@@ -114,6 +114,7 @@ use segmentation::{
     record_checkpoint, record_correction, record_episode, record_operation_burst,
     validate_episode_relations,
 };
+pub use semantic::CORE_AUTOMATIC_JOB;
 pub use semantic::{
     SemanticCurrentView, WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, WEB_CONFLICT_SUPPORT_REVISION,
     web_atom_support_predecessor, web_conflict_support_seeds,
@@ -3965,6 +3966,20 @@ fn read_dependencies_with_support(
         JournalPayload::RevisionProposalRecorded(value) => {
             refs.extend(value.evidence_refs.iter().cloned());
             refs.extend(value.source_cohort_refs.iter().cloned());
+            if let Some(evertrace_domain::semantic::ProposalAcceptanceAuthority::CoreAutomatic {
+                atom_acceptance_revision_id,
+                support_validation_revision_id,
+                ..
+            }) = value
+                .acceptance
+                .as_ref()
+                .map(|audit| &audit.authority_basis)
+            {
+                refs.extend([
+                    atom_acceptance_revision_id.to_string(),
+                    support_validation_revision_id.to_string(),
+                ]);
+            }
             if let ProposalPayload::CoreMembership(payload) = &value.payload
                 && let Some(atom_revision_id) = payload.current_member_atom()
             {
@@ -12638,7 +12653,9 @@ fn other_live_source_observations(
                 | evertrace_domain::semantic::ProposalAcceptanceAuthority::WebAcceptance { user_source_observation_ref, .. }
                 | evertrace_domain::semantic::ProposalAcceptanceAuthority::ObjectiveEvidence {
                     user_source_observation_ref,
-                } => user_source_observation_ref,
+                }
+                | evertrace_domain::semantic::ProposalAcceptanceAuthority::CoreAutomatic { user_source_observation_ref, .. } =>
+                    user_source_observation_ref,
             };
             refs.insert(observation);
         }
@@ -13343,6 +13360,8 @@ impl JournalAdmissionState {
         }
         let accepted_edits = semantic::validate_command_boundary(
             &self.atoms,
+            &self.atom_revisions,
+            &self.jobs,
             &self.proposals,
             &self.procedure,
             &self.scenario_core,
@@ -13635,6 +13654,8 @@ impl JournalAdmissionState {
         self.validate_non_resurrection_command(&command_payloads, StoreError::StoreCorrupt)?;
         let accepted_edits = semantic::validate_command_boundary(
             &self.atoms,
+            &self.atom_revisions,
+            &self.jobs,
             &self.proposals,
             &self.procedure,
             &self.scenario_core,

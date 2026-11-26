@@ -435,6 +435,12 @@ pub(crate) fn validate_relations(input: SemanticRelationInputs<'_>) -> Result<()
         if proposal.target_kind == ProposalTargetKind::CoreMembership
             && proposal.eligibility == ProposalEligibility::AutoEligibleFull
             && proposal.status == ProposalStatus::Accepted
+            && !proposal.acceptance.as_ref().is_some_and(|audit| {
+                matches!(
+                    audit.authority_basis,
+                    ProposalAcceptanceAuthority::CoreAutomatic { .. }
+                )
+            })
             && input.admission_start.is_some_and(|start| *seq >= start)
         {
             return Err(StoreError::StoreCorrupt);
@@ -557,8 +563,140 @@ impl super::JournalAdmissionState {
     }
 }
 
+pub const CORE_AUTOMATIC_JOB: &str = "core_automatic_membership_v1";
+
+fn validate_core_automatic_command(
+    current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
+    all_atoms: &BTreeMap<RevisionId, (Atom, u64)>,
+    proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
+    support: &super::scenario_core::ScenarioCoreState,
+    jobs: &BTreeMap<evertrace_domain::ids::JobId, crate::DurableJob>,
+    events: &[(&JournalPayload, i64, [u8; 32], &str)],
+    error: StoreError,
+) -> Result<(), StoreError> {
+    use crate::{JobStatus, JobTerminalReason};
+    use evertrace_domain::semantic::CoreScopeIdentity;
+    let mut completed = 0;
+    for (payload, at, config, algorithm) in events {
+        if let JournalPayload::JobState(job) = payload
+            && job.kind == CORE_AUTOMATIC_JOB
+        {
+            if job.state == JobStatus::Succeeded {
+                completed += 1;
+            }
+            if !jobs.contains_key(&job.job_id)
+                && (*algorithm != CORE_AUTOMATIC_JOB || job.config_hash != *config || !events.iter().any(|(payload, time, hash, _)| {
+                    *time == *at && hash == config && matches!(payload, JournalPayload::RevisionProposalRecorded(nomination)
+                        if nomination.proposal_revision_id.to_string() == job.target_revision
+                            && nomination.status == ProposalStatus::Pending && nomination.eligibility == ProposalEligibility::ManualRequired
+                            && nomination.core_creation().is_some_and(|(_, scope)| *scope == CoreScopeIdentity::Global))
+                }))
+            {
+                return Err(error);
+            }
+        }
+    }
+    let mut accepted = 0;
+    for (payload, at, config, algorithm) in events {
+        let JournalPayload::RevisionProposalRecorded(proposal) = payload else {
+            continue;
+        };
+        let Some(audit) = &proposal.acceptance else {
+            continue;
+        };
+        let ProposalAcceptanceAuthority::CoreAutomatic {
+            support_validation_revision_id,
+            validator_job_id,
+            ..
+        } = &audit.authority_basis
+        else {
+            continue;
+        };
+        accepted += 1;
+        let (revision, _) = proposal.core_creation().ok_or(error)?;
+        let (atom, _) = all_atoms.get(&revision).ok_or(error)?;
+        let pending = &proposals.get(&proposal.proposal_id).ok_or(error)?.0;
+        let validation = support
+            .validation(*support_validation_revision_id)
+            .ok_or(error)?;
+        let AcceptedProposalTarget::CoreMembership {
+            membership_revision_id,
+            ..
+        } = audit.accepted_target
+        else {
+            return Err(error);
+        };
+        let target = pending.proposal_revision_id.to_string();
+        let result = membership_revision_id.to_string();
+        let terminal = events
+            .iter()
+            .filter_map(|(payload, time, hash, algorithm)| match payload {
+                JournalPayload::JobState(job)
+                    if job.job_id == *validator_job_id
+                        && job.kind == CORE_AUTOMATIC_JOB
+                        && job.target_revision == target
+                        && *time == *at
+                        && hash == config
+                        && *algorithm == CORE_AUTOMATIC_JOB =>
+                {
+                    Some(job)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [terminal] = terminal.as_slice() else {
+            return Err(error);
+        };
+        let leased = jobs.get(validator_job_id).ok_or(error)?;
+        if *algorithm != CORE_AUTOMATIC_JOB
+            || leased.config_hash != *config
+            || leased.state != JobStatus::Leased
+            || leased.lease_until_us.is_none_or(|end| *at >= end)
+            || terminal.state != JobStatus::Succeeded
+            || !terminal.terminal.as_ref().is_some_and(|audit| {
+                audit.reason == JobTerminalReason::Completed
+                    && audit.result_ref.as_deref() == Some(result.as_str())
+            })
+            || pending.status != ProposalStatus::Pending
+            || pending.proposal_revision_id != audit.reviewed_proposal_revision_id
+            || audit.reviewer_identity != CORE_AUTOMATIC_JOB
+            || audit.accepted_at_us != *at
+            || current_atoms
+                .get(&atom.atom_id)
+                .is_none_or(|(current, _)| current != atom)
+            || !atom.validity_interval.contains(*at)
+            || validation.state != GlobalSupportState::Valid
+            || !validation.invalid_or_missing_refs.is_empty()
+            || validation.successor_ref != revision.to_string()
+            || support.current_validation(validation.support_contract_ref) != Some(validation)
+            || super::scenario_core::unresolved_conflicts(
+                all_atoms.values().map(|(atom, _)| atom),
+                |id| all_atoms.contains_key(id),
+                proposals.values().map(|(p, _)| p),
+            )
+            .contains(&revision)
+            || support.all_membership_revisions().any(|member| {
+                member.active
+                    && member.scope_identity == CoreScopeIdentity::Global
+                    && support.current_membership(member.core_membership_id) == Some(member)
+                    && all_atoms
+                        .get(&member.atom_revision_id)
+                        .is_some_and(|(other, _)| atom.core_nomination_equivalent(other))
+            })
+        {
+            return Err(error);
+        }
+    }
+    if accepted != completed || accepted > 1 {
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_command_boundary<'a>(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
+    all_atoms: &BTreeMap<RevisionId, (Atom, u64)>,
+    jobs: &BTreeMap<evertrace_domain::ids::JobId, crate::DurableJob>,
     current_proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
     current_procedures: &super::procedure::ProcedureState,
     current_support: &super::scenario_core::ScenarioCoreState,
@@ -569,6 +707,15 @@ pub(crate) fn validate_command_boundary<'a>(
     error: StoreError,
 ) -> Result<BTreeSet<RevisionProposalId>, StoreError> {
     let events = events.into_iter().collect::<Vec<_>>();
+    validate_core_automatic_command(
+        current_atoms,
+        all_atoms,
+        current_proposals,
+        current_support,
+        jobs,
+        &events,
+        error,
+    )?;
     if events
         .iter()
         .any(|(_, _, _, revision)| *revision == super::STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION)
@@ -2537,11 +2684,47 @@ fn validate_proposal_relations(
             if proposal.core_creation().is_none() && proposal.core_conflict().is_none() {
                 return Err(StoreError::StoreCorrupt);
             }
-            let sources = validate_acceptance_sources(proposal, input)?;
             let acceptance = proposal
                 .acceptance
                 .as_ref()
                 .ok_or(StoreError::StoreCorrupt)?;
+            if let ProposalAcceptanceAuthority::CoreAutomatic {
+                user_source_observation_ref,
+                atom_acceptance_revision_id,
+                support_validation_revision_id,
+                ..
+            } = &acceptance.authority_basis
+            {
+                let (revision, _) = proposal.core_creation().ok_or(StoreError::StoreCorrupt)?;
+                let (atom, _) = input
+                    .atom_revisions
+                    .get(&revision)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let old = input
+                    .proposal_revisions
+                    .get(atom_acceptance_revision_id)
+                    .and_then(|(p, _)| p.acceptance.as_ref());
+                if atom.accepted_proposal_revision_id != Some(*atom_acceptance_revision_id)
+                    || !old.is_some_and(|old| old.authorizes_exact_global_atom(atom))
+                    || atom
+                        .user_authorization_provenance
+                        .as_ref()
+                        .map(|p| p.user_source_observation_ref)
+                        != Some(*user_source_observation_ref)
+                    || acceptance.acceptance_event_ref != user_source_observation_ref.to_string()
+                    || !input
+                        .scenario_core
+                        .validation(*support_validation_revision_id)
+                        .is_some_and(|support| {
+                            support.state == GlobalSupportState::Valid
+                                && support.successor_ref == revision.to_string()
+                        })
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                return Ok(());
+            }
+            let sources = validate_acceptance_sources(proposal, input)?;
             if let ProposalAcceptanceAuthority::WebAcceptance {
                 user_source_observation_ref,
                 authorized_scope_ceiling,
@@ -2692,7 +2875,8 @@ fn validate_proposal_relations(
                         return Err(StoreError::StoreCorrupt);
                     }
                 }
-                ProposalAcceptanceAuthority::CurrentTaskExactMessage { .. } => {
+                ProposalAcceptanceAuthority::CurrentTaskExactMessage { .. }
+                | ProposalAcceptanceAuthority::CoreAutomatic { .. } => {
                     return Err(StoreError::StoreCorrupt);
                 }
             }
@@ -2789,6 +2973,9 @@ fn validate_proposal_relations(
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
+            }
+            ProposalAcceptanceAuthority::CoreAutomatic { .. } => {
+                return Err(StoreError::StoreCorrupt);
             }
             ProposalAcceptanceAuthority::ObjectiveEvidence {
                 user_source_observation_ref,
@@ -3187,6 +3374,7 @@ fn validate_accepted_authority(
                 return Err(StoreError::StoreCorrupt);
             }
         }
+        ProposalAcceptanceAuthority::CoreAutomatic { .. } => return Err(StoreError::StoreCorrupt),
         ProposalAcceptanceAuthority::ObjectiveEvidence {
             user_source_observation_ref,
         } => {

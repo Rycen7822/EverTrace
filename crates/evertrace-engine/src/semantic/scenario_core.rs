@@ -32,7 +32,11 @@ use crate::procedure::ProcedureUsageCurrentView;
 
 use super::{
     AtomAcceptanceContext, ProposalCommandContext, ProposalResolution, RevisionProposalService,
-    SemanticServiceError, SubmitProposalRequest, proposal::accepted_proposal_successor,
+    SemanticServiceError, SubmitProposalRequest,
+    proposal::{
+        ProposalAcceptanceAudit, accepted_proposal_successor,
+        accepted_proposal_successor_with_audit,
+    },
 };
 
 const SCENARIO_CORE_ALGORITHM: &str = "s23-scenario-core-v1";
@@ -978,6 +982,147 @@ pub struct AcceptedCoreMembershipCommand {
 pub enum CoreMembershipAcceptanceContext {
     Tui(AtomAcceptanceContext),
     Web(AtomAcceptanceContext),
+    Automatic(ProposalAcceptanceAuthority),
+}
+
+pub(crate) fn core_automatic_job(
+    proposal: &RevisionProposal,
+    frontier: u64,
+    config_hash: [u8; 32],
+) -> DurableJob {
+    use evertrace_store::projections::CORE_AUTOMATIC_JOB;
+    let target = proposal.proposal_revision_id.to_string();
+    DurableJob {
+        job_id: JobId::new_v7(),
+        idempotency_key: format!("{CORE_AUTOMATIC_JOB}:{target}"),
+        target_revision: target,
+        target_watermark: frontier,
+        target_generation: 1,
+        kind: CORE_AUTOMATIC_JOB.into(),
+        algorithm_revision: CORE_AUTOMATIC_JOB.into(),
+        model_id: None,
+        priority: 0,
+        state: JobStatus::Queued,
+        attempt: 1,
+        backoff_until_us: None,
+        config_hash,
+        budget: core_automatic_budget(),
+        terminal: None,
+        lease_until_us: None,
+    }
+}
+
+pub(crate) fn core_automatic_budget() -> JobBudget {
+    JobBudget {
+        max_items: 1,
+        max_bytes: None,
+        max_input_tokens: None,
+        max_output_tokens: None,
+        max_calls: None,
+        max_wall_time_ms: 1000,
+    }
+}
+
+pub(crate) fn core_automatic_inputs<'a>(
+    snapshot: &ProjectionSnapshot,
+    view: &'a SemanticCurrentView,
+    proposal: &RevisionProposal,
+    at: i64,
+) -> Result<Option<(&'a Atom, RevisionId, RevisionId)>, SemanticServiceError> {
+    let Some((revision, scope @ CoreScopeIdentity::Global)) = proposal.core_creation() else {
+        return Ok(None);
+    };
+    if !proposal.status.is_open() {
+        return Ok(None);
+    }
+    let Some(atom) = current_core_candidate(view, scope, revision, at) else {
+        return Ok(None);
+    };
+    let Some(original) = atom.accepted_proposal_revision_id else {
+        return Ok(None);
+    };
+    if !view
+        .proposal_revisions
+        .get(&original)
+        .and_then(|p| p.acceptance.as_ref())
+        .is_some_and(|audit| audit.authorizes_exact_global_atom(atom))
+    {
+        return Ok(None);
+    }
+    let mut memberships = BTreeMap::new();
+    for row in snapshot
+        .data_rows()
+        .filter(|row| row.object_kind.as_deref() == Some("core_membership"))
+    {
+        let JournalPayload::CoreMembershipRecorded(member) = serde_json::from_str(
+            row.payload_json
+                .as_deref()
+                .ok_or(StoreError::StoreCorrupt)?,
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?
+        else {
+            return Err(SemanticServiceError::Store(StoreError::StoreCorrupt));
+        };
+        let head = memberships
+            .entry(member.core_membership_id)
+            .or_insert_with(|| (member.clone(), row.source_event_seq));
+        if row.source_event_seq > head.1 {
+            *head = (member, row.source_event_seq);
+        }
+    }
+    if memberships.values().any(|(member, _)| {
+        member.active
+            && member.scope_identity == CoreScopeIdentity::Global
+            && view
+                .atom_revisions
+                .get(&member.atom_revision_id)
+                .is_some_and(|other| atom.core_nomination_equivalent(other))
+    }) {
+        return Ok(None);
+    }
+    let support = SupportProjectionView::from_snapshot(snapshot)?;
+    let key = revision.to_string();
+    let validation = support
+        .current_validations
+        .values()
+        .find(|v| v.successor_ref == key);
+    Ok(validation
+        .filter(|v| v.state == GlobalSupportState::Valid && v.invalid_or_missing_refs.is_empty())
+        .map(|v| (atom, original, v.validation_revision_id)))
+}
+
+pub(crate) fn compile_automatic_core(
+    view: &SemanticCurrentView,
+    proposal: &RevisionProposal,
+    context: ProposalCommandContext,
+    validator_job_id: JobId,
+    (atom, original, validation): (&Atom, RevisionId, RevisionId),
+) -> Result<AcceptedCoreMembershipCommand, SemanticServiceError> {
+    let source = atom
+        .user_authorization_provenance
+        .as_ref()
+        .ok_or(SemanticServiceError::InvalidInput)?;
+    let authority = ProposalAcceptanceAuthority::CoreAutomatic {
+        user_source_observation_ref: source.user_source_observation_ref,
+        atom_acceptance_revision_id: original,
+        support_validation_revision_id: validation,
+        validator_revision: 1,
+        ceiling: evertrace_domain::config::PromotionLevel::FullAuto,
+        validator_job_id,
+    };
+    compile_core_membership(
+        view,
+        proposal,
+        context,
+        CoreMembershipAcceptanceContext::Automatic(authority),
+        atom,
+        CoreMembershipId::new_v7(),
+        SupportThresholdSnapshot {
+            minimum_surviving_support: 1,
+            require_authorization: true,
+        },
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1124,6 +1269,28 @@ fn compile_core_membership(
             }
             accepted_proposal_successor(proposal, &context, &value, accepted_revision_id, target)?
         }
+        CoreMembershipAcceptanceContext::Automatic(authority) => {
+            let ProposalAcceptanceAuthority::CoreAutomatic {
+                user_source_observation_ref,
+                ..
+            } = &authority
+            else {
+                return Err(SemanticServiceError::InvalidInput);
+            };
+            let mut eligible = proposal.clone();
+            eligible.eligibility = ProposalEligibility::AutoEligibleFull;
+            accepted_proposal_successor_with_audit(
+                &eligible,
+                &context,
+                accepted_revision_id,
+                target,
+                ProposalAcceptanceAudit {
+                    reviewer_identity: evertrace_store::projections::CORE_AUTOMATIC_JOB.into(),
+                    acceptance_event_ref: user_source_observation_ref.to_string(),
+                    authority_basis: authority,
+                },
+            )?
+        }
     };
     if let Some((_, old)) = predecessor {
         let Some(audit) = &accepted.acceptance else {
@@ -1193,16 +1360,28 @@ fn compile_core_membership(
             dirty,
         }),
     ]);
+    let automatic = accepted.acceptance.as_ref().is_some_and(|audit| {
+        matches!(
+            audit.authority_basis,
+            ProposalAcceptanceAuthority::CoreAutomatic { .. }
+        )
+    });
     let command = JournalCommand::new(
         context.command_id,
         payloads
             .into_iter()
             .map(|payload| {
-                draft(
+                let mut event = draft(
                     context.occurred_at_us,
                     context.effective_config_hash,
                     payload,
-                )
+                );
+                if automatic {
+                    event
+                        .algorithm_revision
+                        .clone_from(&context.algorithm_revision);
+                }
+                event
             })
             .collect(),
     )

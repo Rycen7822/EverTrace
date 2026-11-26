@@ -4,7 +4,7 @@ mod emission;
 pub(crate) mod human_acceptance;
 mod proposal;
 mod resolver;
-mod scenario_core;
+pub(crate) mod scenario_core;
 
 pub use emission::{
     AtomAuthorityBasis, AtomEmissionDecision, AtomEmissionGate, AtomMaterialization,

@@ -394,6 +394,31 @@ impl McpActionService {
                 value,
                 command,
             })) => {
+                // Nomination never publishes. A configured deterministic consumer may claim
+                // an exact nomination revision; otherwise the ordinary Inbox flow is unchanged.
+                let command = if self.operation_config.as_ref().is_some_and(|config| {
+                    config.config().global_promotion.core_membership
+                        == evertrace_domain::config::PromotionLevel::FullAuto
+                }) && value.core_creation().is_some_and(|(_, scope)| {
+                    *scope == evertrace_domain::semantic::CoreScopeIdentity::Global
+                }) {
+                    let job = crate::semantic::scenario_core::core_automatic_job(
+                        &value,
+                        snapshot.frontier,
+                        self.runtime_snapshot.effective_config_hash,
+                    );
+                    let mut events = command.events().to_vec();
+                    events.push(JournalEventDraft::runtime(
+                        occurred_at_us,
+                        job.config_hash,
+                        job.kind.clone(),
+                        JournalPayload::JobState(job),
+                    ));
+                    JournalCommand::new(command.command_id(), events)
+                        .map_err(|_| McpServiceError::Store)?
+                } else {
+                    command
+                };
                 let outcome = if core_proposal {
                     self.writer
                         .commit_if_frontier(command, occurred_at_us, snapshot.frontier)

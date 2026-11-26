@@ -1681,6 +1681,14 @@ pub enum ProposalAcceptanceAuthority {
     ObjectiveEvidence {
         user_source_observation_ref: crate::ids::SourceObservationId,
     },
+    CoreAutomatic {
+        user_source_observation_ref: crate::ids::SourceObservationId,
+        atom_acceptance_revision_id: RevisionId,
+        support_validation_revision_id: RevisionId,
+        validator_revision: u32,
+        ceiling: crate::config::PromotionLevel,
+        validator_job_id: crate::ids::JobId,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1717,6 +1725,37 @@ pub enum AcceptedProposalTarget {
 }
 
 impl ProposalAcceptance {
+    pub fn authorizes_exact_global_atom(&self, atom: &super::Atom) -> bool {
+        use super::{AtomAuthority, AtomKind, AtomLifecycleStatus, UserAuthorizationMode};
+        let Some(user) = atom.user_authorization_provenance.as_ref() else {
+            return false;
+        };
+        let authorized = match &self.authority_basis {
+            ProposalAcceptanceAuthority::TuiAcceptance {
+                user_source_observation_ref,
+                authorized_scope_ceiling: AtomScope::Global,
+            } if user.mode == UserAuthorizationMode::TuiAcceptance => *user_source_observation_ref,
+            ProposalAcceptanceAuthority::WebAcceptance {
+                user_source_observation_ref,
+                authorized_scope_ceiling: AtomScope::Global,
+                ..
+            } if user.mode == UserAuthorizationMode::WebAcceptance => *user_source_observation_ref,
+            _ => return false,
+        };
+        atom.scope == AtomScope::Global
+            && atom.kind == AtomKind::Constraint
+            && atom.authority == AtomAuthority::UserExplicit
+            && atom.lifecycle_status == AtomLifecycleStatus::Active
+            && user.authorized_scope_ceiling == AtomScope::Global
+            && user.user_source_observation_ref == authorized
+            && user.acceptance_event_ref.as_ref() == Some(&self.acceptance_event_ref)
+            && self.accepted_atom().is_some_and(|(id, revision, digest)| {
+                id == atom.atom_id
+                    && revision == atom.revision_id
+                    && atom.semantic_structure_hash() == Ok(digest)
+            })
+    }
+
     pub const fn accepted_atom(&self) -> Option<(AtomId, RevisionId, [u8; 32])> {
         match self.accepted_target {
             AcceptedProposalTarget::Atom {
@@ -2220,6 +2259,20 @@ impl RevisionProposal {
                         )
                     )
             };
+            if let ProposalAcceptanceAuthority::CoreAutomatic {
+                validator_revision,
+                ceiling,
+                ..
+            } = &acceptance.authority_basis
+                && (*validator_revision != 1
+                    || *ceiling != crate::config::PromotionLevel::FullAuto
+                    || self.eligibility != ProposalEligibility::AutoEligibleFull
+                    || self
+                        .core_creation()
+                        .is_none_or(|(_, scope)| *scope != CoreScopeIdentity::Global))
+            {
+                return Err(SemanticError::InvalidProposal);
+            }
             if !target_matches
                 || acceptance.reviewed_fingerprint != self.fingerprint
                 || acceptance.reviewed_proposal_revision_id == self.proposal_revision_id

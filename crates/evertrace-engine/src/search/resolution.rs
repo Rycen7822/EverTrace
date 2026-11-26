@@ -294,6 +294,10 @@ fn acceptance_source(
         }
         | ProposalAcceptanceAuthority::ObjectiveEvidence {
             user_source_observation_ref,
+        }
+        | ProposalAcceptanceAuthority::CoreAutomatic {
+            user_source_observation_ref,
+            ..
         } => user_source_observation_ref,
     }
 }
