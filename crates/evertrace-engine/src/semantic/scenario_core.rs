@@ -1114,6 +1114,7 @@ fn compile_core_membership(
                     ..
                 } => {
                     authorized_scope_ceiling == atom.scope
+                        && atom.validity_interval.contains(context.occurred_at_us)
                         && scope_identity.reviewable_atom(revision, view.atoms.values())
                             == Some(atom)
                 }

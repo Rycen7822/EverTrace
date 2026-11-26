@@ -95,9 +95,15 @@ impl HumanGovernanceService {
             CoreMembershipProposalPayload::Create {
                 atom_revision_id,
                 scope_identity,
-            } => scope_identity
-                .reviewable_atom(*atom_revision_id, view.atoms.values())
-                .filter(|_| !view.unresolved_conflicts().contains(atom_revision_id)),
+            } => {
+                let at = now_us()?;
+                scope_identity
+                    .reviewable_atom(*atom_revision_id, view.atoms.values())
+                    .filter(|atom| {
+                        atom.validity_interval.contains(at)
+                            && !view.unresolved_conflicts().contains(atom_revision_id)
+                    })
+            }
             CoreMembershipProposalPayload::Deprecate { .. }
             | CoreMembershipProposalPayload::Replace { .. } => {
                 let Some((atom, member, row)) = core_member_base(snapshot, view, proposal)? else {
