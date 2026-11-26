@@ -26,6 +26,25 @@
   {{ text_list('提案证据', proposal.evidence_refs) }}
   {% if proposal.waiting_on %}{{ text_list('原等待条件', proposal.waiting_on) }}{% endif %}
   {% if proposal.acceptance %}
-    <details><summary>原接受审计</summary><pre>{{ proposal.acceptance|pretty }}</pre></details>
+    {% set audit = proposal.acceptance %}
+    {% set basis = audit.authority_basis %}
+    {% if basis.kind == 'core_automatic' %}
+    <section aria-label="Core 自动接受" data-core-automatic-audit>
+      <h3>Core 自动接受</h3>
+      <p>后台只加入已获长期授权的原 Atom；没有改写其正文或授权。</p>
+      <dl class="observation-facts">
+        <dt>治理上限</dt><dd>{{ basis.ceiling }}</dd>
+        <dt>验证器版本</dt><dd>{{ basis.validator_revision }}</dd>
+        <dt>验证任务 ID</dt><dd><code>{{ basis.validator_job_id }}</code>（可在系统页精确回查）</dd>
+        <dt>原待审提案</dt><dd>{{ exact_work_link('revision_proposal_revision', audit.reviewed_proposal_revision_id) }}</dd>
+        <dt>原 Atom 授权</dt><dd>{{ exact_work_link('revision_proposal_revision', basis.atom_acceptance_revision_id) }}</dd>
+        <dt>接受时的支持验证</dt><dd>{{ exact_work_link('global_support_validation', basis.support_validation_revision_id) }}</dd>
+        <dt>已发布成员</dt><dd>
+          {{ exact_work_link('core_membership', audit.accepted_target.membership_revision_id, audit.accepted_target.core_membership_id) }}
+        </dd>
+      </dl>
+    </section>
+    {% endif %}
+    <details><summary>原接受审计</summary><pre>{{ audit|pretty }}</pre></details>
   {% endif %}
 </section>

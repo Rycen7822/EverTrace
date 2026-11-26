@@ -367,7 +367,7 @@
     <h3>已存范围</h3><pre>{{ value.scope_identity|pretty }}</pre>
     {{ text_list('支持合同', [value.support_contract_ref], record_kind='global_support_contract', exact_revision=true) }}
     {{ text_list('授权修订', value.authorization_revision_refs) }}
-    <p>产生此记录的 acceptance：{{ value.created_by_acceptance_ref }}</p>
+    <p>产生此记录的接受审计：{{ exact_work_link('revision_proposal_revision', value.created_by_acceptance_ref) }}</p>
     {% if value.supersedes_membership_revision_id %}<p>替代的 membership：{{ value.supersedes_membership_revision_id }}</p>{% endif %}
   </details>
 {% endif %}
