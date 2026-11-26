@@ -1,4 +1,5 @@
 use super::*;
+use crate::semantic::{current_core_candidate, human_acceptance::any_active_core_member};
 
 impl McpActionService {
     pub(super) async fn capture_annotation(
@@ -323,9 +324,15 @@ impl McpActionService {
                 }
                 _ => None,
             };
-            let sources =
-                Box::pin(self.core_proposal_sources(&scope, &view, core, membership, &refs))
-                    .await?;
+            let sources = Box::pin(self.core_proposal_sources(
+                &scope,
+                &view,
+                core,
+                membership,
+                &refs,
+                occurred_at_us,
+            ))
+            .await?;
             let Some(sources) = sources else {
                 let reason = match core {
                     CoreMembershipProposalPayload::Create { .. } => "core_nomination_unavailable",
@@ -469,6 +476,7 @@ impl McpActionService {
         payload: &CoreMembershipProposalPayload,
         membership: Option<(CoreMembershipId, RevisionId)>,
         requested: &[String],
+        at: i64,
     ) -> Result<Option<Vec<String>>, McpServiceError> {
         use crate::{
             repository::{RepositoryReadAuthority, repository_read_assessment},
@@ -484,11 +492,7 @@ impl McpActionService {
             (identity.permits_atom(atom) && view.atoms.get(&atom.atom_id) == Some(atom))
                 .then_some(atom)
         };
-        let reviewable = |revision| {
-            identity
-                .reviewable_atom(revision, view.atoms.values())
-                .filter(|_| !view.unresolved_conflicts().contains(&revision))
-        };
+        let reviewable = |revision| current_core_candidate(view, identity, revision, at);
         let (first, second) = match payload {
             CoreMembershipProposalPayload::Create {
                 atom_revision_id, ..
@@ -496,6 +500,11 @@ impl McpActionService {
                 let Some(atom) = reviewable(*atom_revision_id) else {
                     return Ok(None);
                 };
+                if any_active_core_member(&scope.snapshot, *atom_revision_id, None)
+                    .map_err(|_| McpServiceError::Store)?
+                {
+                    return Ok(None);
+                }
                 (atom, None)
             }
             CoreMembershipProposalPayload::Deprecate {
@@ -517,7 +526,10 @@ impl McpActionService {
                 ) else {
                     return Ok(None);
                 };
-                if old.atom_id == next.atom_id {
+                if old.atom_id == next.atom_id
+                    || any_active_core_member(&scope.snapshot, next.revision_id, None)
+                        .map_err(|_| McpServiceError::Store)?
+                {
                     return Ok(None);
                 }
                 (old, Some(next))

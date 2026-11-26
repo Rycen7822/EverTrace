@@ -47,7 +47,7 @@ use crate::{
     semantic::{
         AtomAcceptanceContext, CoreMembershipAcceptanceContext, ProposalCommandContext,
         ProposalResolution, RevisionProposalService, SubmitProposalRequest, SupportAtomAcceptance,
-        accept_core_membership, select_support_atom_acceptance,
+        accept_core_membership, current_core_candidate, select_support_atom_acceptance,
     },
 };
 
@@ -2263,23 +2263,18 @@ pub(crate) fn core_replacement_current<'a>(
         return Ok(None);
     };
     let scope = &base.scope_identity;
-    let Some(candidate) = scope
-        .reviewable_atom(revision, view.atoms.values())
-        .filter(|atom| {
-            scope.matches_protected_conflict_pair(old, atom)
-                && atom.validity_interval.contains(at)
-                && !view.unresolved_conflicts().contains(&revision)
-                && (atom.supports_revision_refs.is_empty()
-                    || Atom::support_closure_available(
-                        Some(old.atom_id),
-                        &atom.supports_revision_refs,
-                        |id| {
-                            let support = view.atom_revisions.get(&id)?;
-                            (view.atoms.get(&support.atom_id) == Some(support)).then_some(support)
-                        },
-                    ))
-        })
-    else {
+    let Some(candidate) = current_core_candidate(view, scope, revision, at).filter(|atom| {
+        scope.matches_protected_conflict_pair(old, atom)
+            && (atom.supports_revision_refs.is_empty()
+                || Atom::support_closure_available(
+                    Some(old.atom_id),
+                    &atom.supports_revision_refs,
+                    |id| {
+                        let support = view.atom_revisions.get(&id)?;
+                        (view.atoms.get(&support.atom_id) == Some(support)).then_some(support)
+                    },
+                ))
+    }) else {
         return Ok(None);
     };
     if (candidate.scope == AtomScope::Global
@@ -2306,7 +2301,7 @@ pub(crate) fn core_membership_already_active(
     any_active_core_member(snapshot, revision, None)
 }
 
-fn any_active_core_member(
+pub(crate) fn any_active_core_member(
     snapshot: &ProjectionSnapshot,
     revision: RevisionId,
     except: Option<CoreMembershipId>,

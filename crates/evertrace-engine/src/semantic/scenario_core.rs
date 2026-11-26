@@ -936,6 +936,19 @@ impl CoreGovernanceDecision {
     }
 }
 
+pub(crate) fn current_core_candidate<'a>(
+    view: &'a SemanticCurrentView,
+    scope: &CoreScopeIdentity,
+    revision: RevisionId,
+    at: i64,
+) -> Option<&'a Atom> {
+    scope
+        .reviewable_atom(revision, view.atoms.values())
+        .filter(|atom| {
+            atom.validity_interval.contains(at) && !view.unresolved_conflicts().contains(&revision)
+        })
+}
+
 pub fn submit_core_conflict_proposal(
     view: &SemanticCurrentView,
     context: ProposalCommandContext,
@@ -1114,9 +1127,12 @@ fn compile_core_membership(
                     ..
                 } => {
                     authorized_scope_ceiling == atom.scope
-                        && atom.validity_interval.contains(context.occurred_at_us)
-                        && scope_identity.reviewable_atom(revision, view.atoms.values())
-                            == Some(atom)
+                        && current_core_candidate(
+                            view,
+                            scope_identity,
+                            revision,
+                            context.occurred_at_us,
+                        ) == Some(atom)
                 }
                 _ => false,
             };
