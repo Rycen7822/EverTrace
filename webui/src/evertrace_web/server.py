@@ -19,7 +19,7 @@ from .backend import Backend, BackendError, _decode, _request_id, valid_procedur
 from .jobs import read_jobs
 from .comparison import read_comparison
 from .research import read_research_comparison
-from .review import draft_changes, read_base_comparison, read_proposal_anchor
+from .review import draft_changes, read_base_comparison, read_core_review_pair
 from .compiled import read_compiled
 from .usage import (
     SUPPORT_DETAIL_KINDS, USAGE_DETAIL_KINDS, read_procedure_detail, read_recall_trace, read_support_detail, read_usage_detail,
@@ -961,31 +961,6 @@ async def read_review_confirmation(backend, proposal_id, revision, frontier, dig
         if atom_refs is None or await read_core_review_pair(backend, item, result["frontier"], atom_refs) is not None:
             confirmation = "matches"
     return {"confirmation": confirmation, "edit_available": confirmation == "matches" and result.get("web_edit_available", False)}
-
-
-async def read_core_review_pair(backend, item, frontier, atom_refs):
-    anchor = await read_proposal_anchor(backend, item, frontier)
-    if anchor is None:
-        return None
-    identity, _ = anchor
-
-    async def read_side(revision):
-        try:
-            return await read_record_detail(backend, revision, frontier, revision, "atom_revision", data_identity=identity)
-        except BackendError:
-            return {}
-
-    left, right = await asyncio.gather(*(read_side(revision) for revision in atom_refs))
-    boundary = (frontier, identity)
-    if left.get("read_boundary") != boundary or right.get("read_boundary") != boundary:
-        return None
-    sides = []
-    for reply in (left, right):
-        detail = reply["items"][0]["semantic_detail"]
-        if detail["state"] != "ready" or detail["content"] is None:
-            return None
-        sides.append(detail["content"])
-    return sides
 
 
 def present_detail(templates, result, surface):

@@ -1,4 +1,6 @@
-"""Bounded field comparisons for proposals already selected by the Native review owner."""
+"""Bounded detail reads for proposals already selected by the Native review owner."""
+
+import asyncio
 
 from .backend import BackendError
 from .content import read_record_detail
@@ -35,6 +37,30 @@ async def read_proposal_anchor(backend, item, frontier):
         or selection["revision_ref"] != item["revision_ref"]):
         return None
     return page["state"]["data_identity"], selection
+
+
+async def read_core_review_pair(backend, item, frontier, atom_refs):
+    anchor = await read_proposal_anchor(backend, item, frontier)
+    if anchor is None:
+        return None
+    identity, _ = anchor
+
+    async def read_side(revision):
+        try:
+            return await read_record_detail(backend, revision, frontier, revision, "atom_revision", data_identity=identity)
+        except BackendError:
+            return {}
+
+    sides = []
+    for reply in await asyncio.gather(*(read_side(revision) for revision in atom_refs)):
+        if reply.get("read_boundary") != (frontier, identity):
+            return None
+        detail = reply["items"][0]["semantic_detail"]
+        if detail["state"] != "ready" or detail["content"] is None:
+            return None
+        sides.append(detail["content"])
+    # Both reads must still belong to the selected proposal when the pair is returned.
+    return sides if await read_proposal_anchor(backend, item, frontier) == anchor else None
 
 
 async def read_base_comparison(backend, item, frontier, usage_after=None):
