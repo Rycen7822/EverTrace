@@ -2097,9 +2097,23 @@ fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut Gi
                 limits,
             )
         };
+        let merge_backend = rebase_directory_state(
+            &git_dir.join("rebase-merge"),
+            &["head-name", "orig-head", "onto"],
+            None,
+        );
+        let apply_backend = rebase_directory_state(
+            &git_dir.join("rebase-apply"),
+            &["rebasing"],
+            Some("applying"),
+        );
+        // Replaying a merge during a rebase can also leave MERGE_HEAD.
+        match (merge_backend, apply_backend) {
+            (Some(_), Some(_)) => return GitOperation::Other,
+            (Some(state), None) | (None, Some(state)) => return state,
+            (None, None) => {}
+        }
         head("MERGE_HEAD", GitOperation::Merge)
-            .or_else(|| exists("rebase-merge").then_some(GitOperation::Rebase))
-            .or_else(|| rebase_apply_state(&git_dir.join("rebase-apply")))
             .or_else(|| head("CHERRY_PICK_HEAD", GitOperation::CherryPick))
             .or_else(|| head("REVERT_HEAD", GitOperation::Revert))
             .or_else(|| exists("BISECT_LOG").then_some(GitOperation::Bisect))
@@ -2107,8 +2121,12 @@ fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut Gi
     });
 }
 
-/// Both git am and the apply backend of git rebase use this directory.
-fn rebase_apply_state(path: &Path) -> Option<GitOperation> {
+/// Inspect the sequencer directory without following links or reading marker bodies.
+fn rebase_directory_state(
+    path: &Path,
+    required: &[&str],
+    forbidden: Option<&str>,
+) -> Option<GitOperation> {
     use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, open, statat};
     use rustix::io::Errno;
 
@@ -2124,9 +2142,13 @@ fn rebase_apply_state(path: &Path) -> Option<GitOperation> {
     let verified = || {
         let opened = fstat(&directory).ok()?;
         let flags = AtFlags::SYMLINK_NOFOLLOW;
-        let rebasing = statat(&directory, "rebasing", flags).ok()?;
-        if FileType::from_raw_mode(rebasing.st_mode) != FileType::RegularFile
-            || statat(&directory, "applying", flags).err() != Some(Errno::NOENT)
+        for name in required {
+            let marker = statat(&directory, *name, flags).ok()?;
+            if FileType::from_raw_mode(marker.st_mode) != FileType::RegularFile {
+                return None;
+            }
+        }
+        if forbidden.is_some_and(|name| statat(&directory, name, flags).err() != Some(Errno::NOENT))
         {
             return None;
         }
