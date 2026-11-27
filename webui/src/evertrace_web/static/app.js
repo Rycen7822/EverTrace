@@ -110,7 +110,7 @@ function closed(text, broadcast = false) {
   if (broadcast) channel.postMessage("closed");
 }
 channel.onmessage = () => closed("网页会话已结束；请重新运行 evertrace --web。");
-async function api(path, body, signal) {
+async function api(path, body, signal, { keepSessionOnDisconnect = false } = {}) {
   const headers = { "X-EverTrace-Web": "1" };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -127,7 +127,7 @@ async function api(path, body, signal) {
       signal,
     });
   } catch (error) {
-    if (error.name !== "AbortError" && !path.startsWith("proposal-"))
+    if (error.name !== "AbortError" && !keepSessionOnDisconnect)
       closed("网页服务连接已断开，旧内容已清除；可刷新页面重新连接。");
     throw error;
   }
@@ -529,7 +529,7 @@ async function resolveAcceptance(receipt, lookup) {
   receipt.status = "pending";
   showAcceptanceReceipt();
   try {
-    receipt.result = await api(path, input);
+    receipt.result = await api(path, input, undefined, { keepSessionOnDisconnect: true });
     receipt.status = receipt.result.status;
   } catch {
     receipt.status = "unknown";
@@ -566,7 +566,7 @@ proposalResultForm.onsubmit = async (event) => {
   const controller = new AbortController();
   state.controller = controller;
   try {
-    const result = await api(proposalResultPath(kind), input, controller.signal);
+    const result = await api(proposalResultPath(kind), input, controller.signal, { keepSessionOnDisconnect: true });
     if (state.controller === controller && !document.hidden) {
       output.textContent = acceptanceResultText({ status: result.status, result, input }, kind);
     }
