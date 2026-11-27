@@ -654,7 +654,7 @@ impl DurableSpool {
             return Err(SpoolError::InvalidConfiguration);
         }
         let mut found = None;
-        self.visit_durable_records(max_segments, max_bytes, |record| {
+        self.visit_durable_records(max_segments, max_bytes, true, |record| {
             if record.spool_record_id == spool_record_id {
                 found = Some(record.clone());
             }
@@ -663,14 +663,14 @@ impl DurableSpool {
         Ok(found)
     }
 
-    /// Bounded read-only scan used for typed recovery successor replay.
+    /// Bounded read-only scan. A concurrent exclusive owner returns `Busy`.
     pub fn read_durable_records(
         &self,
         max_segments: usize,
         max_bytes: u64,
     ) -> Result<Vec<SpoolRecord>, SpoolError> {
         let mut records = Vec::new();
-        self.visit_durable_records(max_segments, max_bytes, |record| {
+        self.visit_durable_records(max_segments, max_bytes, false, |record| {
             records.push(record.clone());
             Ok(())
         })?;
@@ -685,7 +685,7 @@ impl DurableSpool {
         max_bytes: u64,
     ) -> Result<BTreeSet<String>, SpoolError> {
         let mut retained = BTreeSet::new();
-        self.visit_durable_records(max_segments, max_bytes, |record| {
+        self.visit_durable_records(max_segments, max_bytes, true, |record| {
             let (body, _) = decode_validated_record_body(record)?;
             if candidates.contains(&body.cas_ref) {
                 retained.insert(body.cas_ref);
@@ -718,6 +718,7 @@ impl DurableSpool {
         &self,
         max_segments: usize,
         max_bytes: u64,
+        wait_for_lock: bool,
         mut visit: impl FnMut(&SpoolRecord) -> Result<(), SpoolError>,
     ) -> Result<(), SpoolError> {
         if max_segments == 0 || max_bytes == 0 {
@@ -725,7 +726,11 @@ impl DurableSpool {
         }
         self.validate_directories()?;
         let directory_lock = File::open(&self.main_dir).map_err(map_io)?;
-        FileExt::lock_shared(&directory_lock).map_err(map_io)?;
+        if wait_for_lock {
+            FileExt::lock_shared(&directory_lock).map_err(map_io)?;
+        } else {
+            FileExt::try_lock_shared(&directory_lock).map_err(map_busy)?;
+        }
         let _directory_unlock = DirectoryUnlock(&directory_lock);
         let mut paths = Vec::new();
         for entry in fs::read_dir(&self.main_dir).map_err(map_io)? {

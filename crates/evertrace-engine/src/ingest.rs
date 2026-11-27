@@ -548,7 +548,8 @@ impl EvidenceIngestor {
         use crate::repository::{
             GitOid, HostTrustDecision, ProbeLimits, RepositoryResolveInput, ResolutionKind,
         };
-        use evertrace_capture::process_source;
+        use evertrace_capture::{SpoolError, process_source};
+        use evertrace_domain::evidence::{CaptureCompleteness, ContentTrust, ObservationRole};
         use std::{
             path::Path,
             time::{Duration, Instant},
@@ -566,9 +567,12 @@ impl EvidenceIngestor {
                 .map_err(|_| IngestError::Snapshot)?,
         )
         .map_err(map_spool)?;
-        let records = match spool.read_durable_records(MAX_SEGMENTS_PER_DRAIN, 64 * 1024 * 1024) {
-            Ok(records) => records,
-            Err(evertrace_capture::SpoolError::ResourceExhausted) => {
+        let frontier = self.writer.subscribe_background_frontier();
+        let scan = spool.read_durable_records(MAX_SEGMENTS_PER_DRAIN, 64 * 1024 * 1024);
+        let (records, spool_busy) = match scan {
+            Ok(records) => (records, false),
+            Err(SpoolError::Busy) => (Vec::new(), true),
+            Err(SpoolError::ResourceExhausted) => {
                 if authority.is_some() {
                     self.drain_once().await?;
                 }
@@ -589,10 +593,12 @@ impl EvidenceIngestor {
                             && body.source_revision.as_str()
                                 == process_source::IMAGE_SOURCE_REVISION)
             });
-        let mut measurement_progress = if measurement {
+        let mut pending = if spool_busy {
+            // The first lookup is inconclusive. Let ordinary ingestion establish the exact row.
+            Some(frontier)
+        } else if measurement {
             // Keep the source alive until its exact first observation is visible.
             // The ordinary drain can already own the carrier or win its next claim.
-            let progress = self.writer.subscribe_background_frontier();
             let selected = BTreeSet::from([requested]);
             // The frame was located above. Leave repair, which takes a blocking
             // spool lock, off the live request path.
@@ -603,7 +609,7 @@ impl EvidenceIngestor {
                 Ok(_) | Err(IngestError::Busy) => {}
                 Err(error) => return Err(error),
             }
-            Some(progress)
+            Some(frontier)
         } else {
             if authority.is_none() {
                 return Ok(false);
@@ -616,7 +622,7 @@ impl EvidenceIngestor {
                 };
                 if id == observation_id
                     && body.source_revision.as_str() == process_source::SOURCE_REVISION
-                    && body.observation_role == evertrace_domain::evidence::ObservationRole::Intent
+                    && body.observation_role == ObservationRole::Intent
                 {
                     // Preserve the live repository witness window; the original object and writer guards still apply.
                     completion = DrainCompletion::JournalOnly;
@@ -626,7 +632,7 @@ impl EvidenceIngestor {
                 ) && evertrace_capture::execution_source::Profile::from_revision(
                     body.parser_revision,
                 ) == Some(evertrace_capture::execution_source::Profile::Context)
-                    && body.observation_role == evertrace_domain::evidence::ObservationRole::Intent
+                    && body.observation_role == ObservationRole::Intent
                 {
                     observations.insert(id);
                     if observations.len() > MAX_SELECTED_OBSERVATIONS {
@@ -652,10 +658,7 @@ impl EvidenceIngestor {
                     .capture_current_context(None, Some(observation_id.to_string()), 1)
                     .await
                     .map_err(map_writer_error)?;
-                let Some(progress) = measurement_progress
-                    .as_mut()
-                    .filter(|_| selected.items.is_empty())
-                else {
+                let Some(progress) = pending.as_mut().filter(|_| selected.items.is_empty()) else {
                     break selected;
                 };
                 // Busy or a skipped claim is not absence. Wait for the original writer,
@@ -703,14 +706,13 @@ impl EvidenceIngestor {
             {
                 return Ok(false);
             }
-            if receipt.source_revision.as_str() == process_source::IMAGE_SOURCE_REVISION
-                || observation.observation_role
-                    == evertrace_domain::evidence::ObservationRole::Result
-            {
-                return Ok(observation.content_trust
-                    == evertrace_domain::evidence::ContentTrust::Observed
-                    && observation.capture_completeness
-                        == evertrace_domain::evidence::CaptureCompleteness::Complete);
+            let image = receipt.source_revision.as_str() == process_source::IMAGE_SOURCE_REVISION;
+            if image && authority.is_none() {
+                return Ok(false);
+            }
+            if image || observation.observation_role == ObservationRole::Result {
+                return Ok(observation.content_trust == ContentTrust::Observed
+                    && observation.capture_completeness == CaptureCompleteness::Complete);
             }
             let Some(authority) = authority.as_ref() else {
                 return Ok(false);
@@ -1602,7 +1604,7 @@ impl EvidenceIngestor {
             usize::try_from(self.snapshot.max_main_files).map_err(|_| IngestError::Snapshot)?;
         let records = spool
             .read_durable_records(max_segments, self.snapshot.main_high_watermark_bytes)
-            .map_err(|_| IngestError::Spool)?;
+            .map_err(map_spool)?;
         let mut controllers = terminal_segments
             .iter()
             .flat_map(|(_, _, terminal)| terminal)
