@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 37;
+const SEARCH_HIT_ORDER_REVISION: u32 = 38;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -647,7 +647,9 @@ fn unavailable_exact_source_text(
     readable: &BTreeSet<String>,
     index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
 ) -> Option<String> {
-    if query.facets.answer_shape != Some(AnswerShape::SourceSnippet) {
+    if query.facets.answer_shape != Some(AnswerShape::SourceSnippet)
+        || query.facets.lifecycle_boundary != LifecycleBoundary::Any
+    {
         return None;
     }
     let reference = protected_query.trim();
@@ -3114,6 +3116,7 @@ impl HumanGovernanceService {
                     selected_task: None,
                 });
             let mut production = crate::search::ProductionSearch::new(search.clone())
+                .with_source_candidates(facets.lifecycle_boundary == LifecycleBoundary::Any)
                 .with_canonical_sources(snapshot.frontier, canonical_sources)
                 .with_relation_read(lineage.clone().or(support).or(work_path))
                 .with_recall_sources(recall_sources)

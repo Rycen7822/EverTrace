@@ -511,6 +511,7 @@ enum OfferedRead {
 pub struct ProductionSearch {
     index: SearchIndex,
     exact_object_kind: Option<&'static str>,
+    source_candidates: bool,
     sequence_scope: Option<SourceSequenceScope>,
     procedure_revisions: Option<BTreeSet<String>>,
     method_proposal_revisions: BTreeSet<String>,
@@ -530,6 +531,7 @@ impl ProductionSearch {
         Self {
             index,
             exact_object_kind: None,
+            source_candidates: true,
             sequence_scope: None,
             procedure_revisions: None,
             method_proposal_revisions: BTreeSet::new(),
@@ -548,6 +550,12 @@ impl ProductionSearch {
     /// Resolve explicit target anchors in one canonical family, without broadened lexical discovery.
     pub(crate) fn with_exact_object_kind(mut self, kind: &'static str) -> Self {
         self.exact_object_kind = Some(kind);
+        self
+    }
+
+    /// Source snippets have no object lifecycle and cannot satisfy an explicit state selection.
+    pub(crate) fn with_source_candidates(mut self, enabled: bool) -> Self {
+        self.source_candidates = enabled;
         self
     }
 
@@ -734,7 +742,8 @@ impl ProductionSearch {
         time_scope: Option<&TemporalReadScope<'_>>,
     ) -> Option<SearchHardFilter> {
         use evertrace_domain::query::SourceBoundary;
-        if self.exact_object_kind.is_some()
+        if !self.source_candidates
+            || self.exact_object_kind.is_some()
             || self.closed_relation_operands(context)
             || !allows_raw_sources(context)
         {
