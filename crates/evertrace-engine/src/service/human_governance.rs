@@ -30,7 +30,7 @@ use evertrace_domain::{
     ids::{
         AtomId, AttemptId, CommandId, CoreMembershipId, IntegrationEventId, JobId, ProcedureId,
         ProcedureNegativeEvidenceId, RepositoryId, RequestId, ResultEvidenceId, RevisionProposalId,
-        WorktreeId,
+        SourceObservationId, WorktreeId,
     },
     procedure::{
         ProcedureNegativeReviewEvent, ProcedureNegativeReviewStatus, ProcedurePublicationState,
@@ -501,6 +501,15 @@ pub struct HumanGovernanceService {
     session_report:
         Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>>,
     inventory_bindings: Option<crate::McpBindingAuthority>,
+}
+
+enum ActionRecordArchive<'a> {
+    WorkResult(&'a mut crate::search::read_context::RelationArchiveBudget),
+    CoreSources {
+        cas_dir: &'a std::path::Path,
+        budget: &'a mut crate::search::read_context::RelationArchiveBudget,
+        verified: &'a mut BTreeSet<String>,
+    },
 }
 
 impl HumanGovernanceService {
@@ -2758,7 +2767,13 @@ impl HumanGovernanceService {
             };
             let archive = (kind == "result_evidence").then_some(&mut *archive);
             if !self
-                .work_action_record_gate(frontier, kind, reference, archive, deadline)
+                .action_record_gate(
+                    frontier,
+                    kind,
+                    reference,
+                    archive.map(ActionRecordArchive::WorkResult),
+                    deadline,
+                )
                 .await?
             {
                 return Ok(false);
@@ -2955,23 +2970,43 @@ impl HumanGovernanceService {
         &self,
         frontier: u64,
         proposal: RevisionId,
-        (atom, authority, validation): (RevisionId, RevisionId, RevisionId),
+        (atom, authority, validation, user_source): (
+            RevisionId,
+            RevisionId,
+            RevisionId,
+            SourceObservationId,
+        ),
+        cas_dir: &std::path::Path,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
+        let mut budget = crate::search::read_context::RelationArchiveBudget::default();
+        // Verify each protected observation once across the exact authorized dependency closures.
+        let mut verified = BTreeSet::new();
         for (kind, revision) in [
             ("revision_proposal_revision", proposal),
             ("revision_proposal_revision", authority),
             ("global_support_validation", validation),
             ("atom_revision", atom),
         ] {
+            let archive = ActionRecordArchive::CoreSources {
+                cas_dir,
+                budget: &mut budget,
+                verified: &mut verified,
+            };
             if !self
-                .work_action_record_readable(frontier, kind, &revision.to_string(), deadline)
+                .action_record_gate(
+                    frontier,
+                    kind,
+                    &revision.to_string(),
+                    Some(archive),
+                    deadline,
+                )
                 .await?
             {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(verified.contains(&user_source.to_string()))
     }
 
     async fn work_action_record_readable(
@@ -2981,16 +3016,16 @@ impl HumanGovernanceService {
         reference: &str,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
-        self.work_action_record_gate(frontier, kind, reference, None, deadline)
+        self.action_record_gate(frontier, kind, reference, None, deadline)
             .await
     }
 
-    async fn work_action_record_gate(
+    async fn action_record_gate(
         &self,
         frontier: u64,
         kind: &str,
         reference: &str,
-        result_archive: Option<&mut crate::search::read_context::RelationArchiveBudget>,
+        archive: Option<ActionRecordArchive<'_>>,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         use evertrace_domain::query::{
@@ -3048,20 +3083,67 @@ impl HumanGovernanceService {
             if !authorized().await? {
                 return Ok(false);
             }
-            if let Some(archive) = result_archive {
-                let Some(runtime) = self.runtime_snapshot.as_ref() else {
-                    return Ok(false);
+            if let Some(archive) = archive {
+                use crate::search::read_context::{
+                    check_relation_archive, reparse_selected_result,
                 };
-                if !crate::search::read_context::reparse_selected_result(
-                    &self.writer,
-                    &context,
-                    &runtime.cas_dir,
-                    archive,
-                    deadline,
-                )
-                .await
-                    || !authorized().await?
-                {
+                let intact = match archive {
+                    ActionRecordArchive::WorkResult(budget) => {
+                        let Some(runtime) = self.runtime_snapshot.as_ref() else {
+                            return Ok(false);
+                        };
+                        reparse_selected_result(
+                            &self.writer,
+                            &context,
+                            &runtime.cas_dir,
+                            budget,
+                            deadline,
+                        )
+                        .await
+                    }
+                    ActionRecordArchive::CoreSources {
+                        cas_dir,
+                        budget,
+                        verified,
+                    } => {
+                        let mut index = BTreeMap::<_, Vec<_>>::new();
+                        let mut sources = BTreeSet::new();
+                        for row in &context.rows {
+                            index.entry(row.row_id.as_str()).or_default().push(row);
+                            if row.object_kind.as_deref() == Some("source_observation") {
+                                let Some(id) = row.object_id.as_ref() else {
+                                    return Err(HumanGovernanceError::Store);
+                                };
+                                if id.parse::<SourceObservationId>().is_err() {
+                                    return Err(HumanGovernanceError::Store);
+                                }
+                                if !verified.contains(id) {
+                                    sources.insert(id.clone());
+                                }
+                            }
+                        }
+                        if sources.len() + verified.len()
+                            > usize::from(evertrace_domain::query::METADATA_READ_LIMIT)
+                        {
+                            return Ok(false);
+                        }
+                        let intact = sources.is_empty()
+                            || check_relation_archive(
+                                &sources,
+                                &self.writer,
+                                cas_dir,
+                                &index,
+                                budget,
+                                deadline,
+                            )
+                            .await;
+                        if intact {
+                            verified.extend(sources);
+                        }
+                        intact
+                    }
+                };
+                if !intact || !authorized().await? {
                     return Ok(false);
                 }
             }

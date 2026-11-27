@@ -4967,24 +4967,40 @@ impl BackgroundScheduler {
             return ineligible().await;
         };
         let lease = job.lease_until_us.ok_or(BackgroundSchedulerError::Store)?;
-        let deadline = Instant::now() + Duration::from_millis(job.budget.max_wall_time_ms);
+        let remaining_us = u64::try_from(lease.saturating_sub(now_us()?)).unwrap_or(0);
+        let deadline = Instant::now()
+            + Duration::from_micros(remaining_us)
+                .min(Duration::from_millis(job.budget.max_wall_time_ms));
+        let failed =
+            |reason| self.finish_job(&job, snapshot.frontier, JobTerminalOutcome::Failed, reason);
+        if remaining_us == 0 {
+            return failed(JobTerminalReason::BudgetExhausted).await;
+        }
+        let user_source = inputs
+            .0
+            .user_authorization_provenance
+            .as_ref()
+            .ok_or(BackgroundSchedulerError::Store)?
+            .user_source_observation_ref;
         let governance = crate::HumanGovernanceService::new(self.writer.clone(), job.config_hash)
             .with_session_report(Arc::clone(&self.report));
-        if !matches!(
-            governance
-                .core_automatic_sources_readable(
-                    snapshot.frontier,
-                    target,
-                    (inputs.0.revision_id, inputs.1, inputs.2),
-                    deadline
-                )
-                .await,
-            Ok(true)
-        ) {
-            return ineligible().await;
-        }
+        let source_gate = governance
+            .core_automatic_sources_readable(
+                snapshot.frontier,
+                target,
+                (inputs.0.revision_id, inputs.1, inputs.2, user_source),
+                &self.runtime.cas_dir,
+                deadline,
+            )
+            .await;
         let at = now_us()?;
-        if Instant::now() >= deadline || at >= lease || !inputs.0.validity_interval.contains(at) {
+        if Instant::now() >= deadline || at >= lease {
+            return failed(JobTerminalReason::BudgetExhausted).await;
+        }
+        if !matches!(source_gate, Ok(true)) {
+            return failed(JobTerminalReason::SourceUnavailable).await;
+        }
+        if !inputs.0.validity_interval.contains(at) {
             return ineligible().await;
         }
         let accepted = compile_automatic_core(
