@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 51;
+const SEARCH_HIT_ORDER_REVISION: u32 = 52;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -169,7 +169,9 @@ fn scoped_work_anchor(
     let attempt_run = kinds == [ATTEMPT_RUN_RELATION];
     let attempt_result = kinds == [ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
         || kinds == [RUN_RESULT_RELATION, ATTEMPT_RUN_RELATION];
-    if usage || attempt_run || attempt_result {
+    let recorded_run_result =
+        kinds == [RUN_RESULT_RELATION] && facets.temporal_mode == TemporalMode::Any;
+    if usage || attempt_run || attempt_result || recorded_run_result {
         let scoped = matches!(
             selection,
             MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
@@ -195,23 +197,35 @@ fn scoped_work_anchor(
                 .flatten()
                 .filter(|relation| kinds == relation.kinds());
         }
-        if let [attempt, run] = facets.target_anchors.as_slice() {
-            let relation = match (attempt_run, facets.temporal_mode, facets.lifecycle_boundary) {
-                (true, TemporalMode::Current, LifecycleBoundary::Any) => {
-                    ResearchRelation::AttemptRun(attempt.parse().ok()?, run.parse().ok()?)
-                }
-                (true, TemporalMode::Any, LifecycleBoundary::Any) => {
-                    ResearchRelation::RecordedAttemptRun(attempt.parse().ok()?, run.parse().ok()?)
-                }
-                (false, TemporalMode::Current, _) => {
-                    ResearchRelation::AttemptRunResult(attempt.parse().ok()?, run.parse().ok()?)
-                }
-                _ => return None,
-            };
-            return Some(WorkRelation::Research(relation));
-        }
-        // A single Attempt still uses the existing bounded multi-run research path.
-        return None;
+        use LifecycleBoundary::Any;
+        let relation = match (
+            facets.target_anchors.as_slice(),
+            facets.temporal_mode,
+            facets.lifecycle_boundary,
+        ) {
+            ([attempt, run], TemporalMode::Current, Any) if attempt_run => {
+                ResearchRelation::AttemptRun(attempt.parse().ok()?, run.parse().ok()?)
+            }
+            ([attempt, run], TemporalMode::Current, _) if attempt_result => {
+                ResearchRelation::AttemptRunResult(attempt.parse().ok()?, run.parse().ok()?)
+            }
+            ([attempt, run], TemporalMode::Any, Any) if attempt_run => {
+                ResearchRelation::RecordedAttemptRun(attempt.parse().ok()?, run.parse().ok()?)
+            }
+            ([run, result], TemporalMode::Any, Any) if recorded_run_result => {
+                ResearchRelation::RecordedRunResult(run.parse().ok()?, result.parse().ok()?)
+            }
+            ([attempt, run, result], TemporalMode::Any, Any) if attempt_result => {
+                ResearchRelation::RecordedAttemptRunResult(
+                    attempt.parse().ok()?,
+                    run.parse().ok()?,
+                    result.parse().ok()?,
+                )
+            }
+            // A single Attempt still uses the existing bounded multi-run research path.
+            _ => return None,
+        };
+        return Some(WorkRelation::Research(relation));
     }
     let anchor = closed_exact_anchor(text, facets)?;
     if kinds == [SNAPSHOT_VERIFICATION_RESULT]

@@ -241,12 +241,9 @@ impl McpActionService {
                     version: Some(_),
                     ..
                 } | WorkRelation::OperationEffects(_, Some(_), _)
-                    | WorkRelation::Research(crate::search::ResearchRelation::RecordedAttemptRun(
-                        ..
-                    ))
                     | WorkRelation::ProcedureUsage(..)
             )
-        );
+        ) || matches!(work_relation, Some(WorkRelation::Research(relation)) if relation.is_recorded());
         let scope_boundary = if let Some(WorkRelation::TaskWorkstream(task_id)) = work_relation {
             let requested = ScopeBoundary::Task { task_id };
             if scope.anchor.task_id != Some(task_id)

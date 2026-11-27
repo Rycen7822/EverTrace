@@ -7674,6 +7674,10 @@ impl JournalAdmissionState {
                     .experiment_runs
                     .get(&run.run_id)
                     .map(|(head, _)| head.revision_id == run.revision_id),
+                JournalPayload::ResultEvidenceRecorded(result) => self
+                    .result_evidence
+                    .get(&result.result_evidence_id)
+                    .map(|(head, _)| head.revision_id == result.revision_id),
                 JournalPayload::ProcedureUsageRecorded(usage) => {
                     let current = self
                         .procedure

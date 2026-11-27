@@ -5,6 +5,7 @@ use evertrace_domain::query::{
     QueryError, QueryFacetSet, ScopeBoundary, SourceBoundary, StatementRole, TemporalMode,
     TemporalOrdering, TemporalQualifier,
 };
+use evertrace_domain::revision::RevisionId;
 
 mod diagnostic;
 pub(crate) mod execution;
@@ -314,11 +315,10 @@ pub(crate) enum ResearchRelation {
         evertrace_domain::ids::AttemptId,
         evertrace_domain::ids::ExperimentRunId,
     ),
-    RecordedAttemptRun(
-        evertrace_domain::revision::RevisionId,
-        evertrace_domain::revision::RevisionId,
-    ),
+    RecordedAttemptRun(RevisionId, RevisionId),
     RunResult(evertrace_domain::ids::ExperimentRunId),
+    RecordedRunResult(RevisionId, RevisionId),
+    RecordedAttemptRunResult(RevisionId, RevisionId, RevisionId),
     AttemptRunResult(
         evertrace_domain::ids::AttemptId,
         evertrace_domain::ids::ExperimentRunId,
@@ -337,16 +337,33 @@ impl ResearchRelation {
                 Some((Some(attempt), run))
             }
             Self::RunResult(run) => Some((None, run)),
-            Self::RecordedAttemptRun(..) => None,
+            _ => None,
         }
+    }
+
+    fn recorded_operands(self) -> Option<(Option<RevisionId>, RevisionId, Option<RevisionId>)> {
+        match self {
+            Self::RecordedAttemptRun(attempt, run) => Some((Some(attempt), run, None)),
+            Self::RecordedRunResult(run, result) => Some((None, run, Some(result))),
+            Self::RecordedAttemptRunResult(attempt, run, result) => {
+                Some((Some(attempt), run, Some(result)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_recorded(self) -> bool {
+        self.recorded_operands().is_some()
     }
 
     fn kinds(self) -> &'static [&'static str] {
         use read_context::{ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION};
         match self {
             Self::AttemptRun(..) | Self::RecordedAttemptRun(..) => &[ATTEMPT_RUN_RELATION],
-            Self::RunResult(_) => &[RUN_RESULT_RELATION],
-            Self::AttemptRunResult(..) => &[ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION],
+            Self::RunResult(_) | Self::RecordedRunResult(..) => &[RUN_RESULT_RELATION],
+            Self::AttemptRunResult(..) | Self::RecordedAttemptRunResult(..) => {
+                &[ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
+            }
         }
     }
 }
@@ -441,31 +458,42 @@ impl WorkRelation {
         }
         let attempt_run = phrase.eq_ignore_ascii_case("trace attempt run");
         if attempt_run || phrase.eq_ignore_ascii_case("trace attempt result") {
-            let [attempt, run] = targets else {
-                return Err(());
-            };
-            let relation = if attempt_run {
-                if let Ok(id) = run.parse() {
-                    ResearchRelation::AttemptRun(attempt.parse().map_err(|_| ())?, id)
-                } else {
-                    ResearchRelation::RecordedAttemptRun(
-                        attempt.parse().map_err(|_| ())?,
-                        run.parse().map_err(|_| ())?,
-                    )
+            let relation = match targets {
+                [attempt, run] if attempt_run => {
+                    if let Ok(id) = run.parse() {
+                        ResearchRelation::AttemptRun(attempt.parse().map_err(|_| ())?, id)
+                    } else {
+                        ResearchRelation::RecordedAttemptRun(
+                            attempt.parse().map_err(|_| ())?,
+                            run.parse().map_err(|_| ())?,
+                        )
+                    }
                 }
-            } else {
-                ResearchRelation::AttemptRunResult(
+                [attempt, run] => ResearchRelation::AttemptRunResult(
                     attempt.parse().map_err(|_| ())?,
                     run.parse().map_err(|_| ())?,
-                )
+                ),
+                [attempt, run, result] if !attempt_run => {
+                    ResearchRelation::RecordedAttemptRunResult(
+                        attempt.parse().map_err(|_| ())?,
+                        run.parse().map_err(|_| ())?,
+                        result.parse().map_err(|_| ())?,
+                    )
+                }
+                _ => return Err(()),
             };
             return Ok(Some(Self::Research(relation)));
         }
         if phrase.eq_ignore_ascii_case("trace run result") {
-            let [run] = targets else { return Err(()) };
-            return Ok(Some(Self::Research(ResearchRelation::RunResult(
-                run.parse().map_err(|_| ())?,
-            ))));
+            let relation = match targets {
+                [run] => ResearchRelation::RunResult(run.parse().map_err(|_| ())?),
+                [run, result] => ResearchRelation::RecordedRunResult(
+                    run.parse().map_err(|_| ())?,
+                    result.parse().map_err(|_| ())?,
+                ),
+                _ => return Err(()),
+            };
+            return Ok(Some(Self::Research(relation)));
         }
         let relation = explicit_relation_target(input, targets, "trace task workstreams")
             .map(Self::TaskWorkstream)

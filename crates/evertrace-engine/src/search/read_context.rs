@@ -2119,8 +2119,8 @@ impl SearchReadAccess<'_> {
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, RelationRead)> {
-        if let super::ResearchRelation::RecordedAttemptRun(attempt, run) = relation {
-            return Box::pin(self.recorded_attempt_run(selection, attempt, run, cas_dir, budget))
+        if let Some(operands) = relation.recorded_operands() {
+            return Box::pin(self.recorded_research_relation(selection, operands, cas_dir, budget))
                 .await;
         }
         let (selected_attempt, run_id) = relation.current_operands()?;
@@ -2226,11 +2226,14 @@ impl SearchReadAccess<'_> {
         Some((rows, path))
     }
 
-    async fn recorded_attempt_run(
+    async fn recorded_research_relation(
         &self,
         selection: MemoryScopeSelection,
-        attempt_revision: RevisionId,
-        run_revision: RevisionId,
+        (named_attempt, run_revision, result_revision): (
+            Option<RevisionId>,
+            RevisionId,
+            Option<RevisionId>,
+        ),
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, RelationRead)> {
@@ -2245,8 +2248,8 @@ impl SearchReadAccess<'_> {
         else {
             return None;
         };
-        if run.revision_id != run_revision
-            || run_record.run_attempt_at_admission != Some(attempt_revision)
+        let attempt_revision = run_record.run_attempt_at_admission?;
+        if run.revision_id != run_revision || named_attempt.is_some_and(|id| id != attempt_revision)
         {
             return None;
         }
@@ -2261,7 +2264,7 @@ impl SearchReadAccess<'_> {
             return None;
         };
         let (repository, worktree) = research_shard(selection, &root, &attempt)?;
-        let (run_row, _, tree) = self
+        let (run_row, run, tree) = self
             .checked_research_run(
                 (repository, worktree, &attempt),
                 (run_record, run),
@@ -2269,17 +2272,43 @@ impl SearchReadAccess<'_> {
                 budget,
             )
             .await?;
-        let path = RelationRead {
-            rows: vec![
-                evertrace_store::query::scoped_research_source(&root, &root, tree, attempt_current)
-                    .ok()?,
-                evertrace_store::query::scoped_research_source(&run_row, &root, tree, run_current)
-                    .ok()?,
-            ],
-            edges: vec![(run_key, attempt_key, ATTEMPT_RUN_RELATION.into())],
-            ..Default::default()
-        };
-        Some((vec![root, run_row], path))
+        use evertrace_store::query::scoped_research_source;
+        let mut path = RelationRead::default();
+        let mut rows = Vec::with_capacity(3);
+        if named_attempt.is_some() {
+            path.rows
+                .push(scoped_research_source(&root, &root, tree, attempt_current).ok()?);
+            path.edges
+                .push((run_key.clone(), attempt_key, ATTEMPT_RUN_RELATION.into()));
+        }
+        path.rows
+            .push(scoped_research_source(&run_row, &root, tree, run_current).ok()?);
+        rows.push(run_row);
+        if let Some(result_revision) = result_revision {
+            path.missing.insert(RUN_RESULT_RELATION);
+            let result_key = result_revision.to_string();
+            if let Ok(mut context) = self
+                .check_exact_record(&result_key, &result_key, "result_evidence")
+                .await
+                && let Some(current) = context.selected_revision_current
+                && let Some(row) = context.selected.take()
+                && let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_work(&row)
+                && result.revision_id == result_revision
+                && reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
+                    .await
+            {
+                path.rows
+                    .push(scoped_research_source(&row, &root, tree, current).ok()?);
+                path.edges
+                    .push((result_key, run_key, RUN_RESULT_RELATION.into()));
+                path.missing.remove(RUN_RESULT_RELATION);
+                rows.push(row);
+            }
+        }
+        if named_attempt.is_some() {
+            rows.insert(0, root);
+        }
+        Some((rows, path))
     }
 
     async fn current_research_run(
