@@ -1429,11 +1429,15 @@ impl McpActionService {
             WorkRelation::ProcedureUsage(procedure, usage, evidence)
                 if slots > usize::from(relation.hops()) =>
             {
-                let Scope::Repository { repository_id } = physical_selection()? else {
-                    return None;
+                let shard = match physical_selection()? {
+                    Scope::Repository { repository_id } => (repository_id, None),
+                    Scope::Worktree { worktree_id } => {
+                        (scope.anchor.repository_id?, Some(worktree_id))
+                    }
+                    _ => return None,
                 };
                 Box::pin(access.selected_procedure_usage(
-                    repository_id,
+                    shard,
                     procedure,
                     usage,
                     evidence,

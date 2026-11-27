@@ -202,6 +202,28 @@ pub fn scoped_research_source(
     Ok(source)
 }
 
+/// The exact Procedure in a verified Worktree Usage, not a Worktree-scoped definition.
+pub fn scoped_procedure_usage_root(
+    row: &crate::ObjectRow,
+    payload: &JournalPayload,
+    worktree: evertrace_domain::ids::WorktreeId,
+    current: bool,
+) -> Result<SearchProjectionRow, StoreError> {
+    let JournalPayload::ProcedureRevisionRecorded(procedure) = payload else {
+        return Err(StoreError::InvalidInput);
+    };
+    let mut source = object_identifier_row(
+        row,
+        payload,
+        current,
+        vec!["recorded_procedure".into()],
+        procedure.created_at_us,
+        row.source_event_seq,
+    )?;
+    source.worktree_id = Some(worktree.to_string());
+    Ok(source)
+}
+
 /// An exact recorded Usage, never an open procedure recommendation or a result claim.
 pub fn canonical_procedure_usage_source(
     row: &crate::ObjectRow,

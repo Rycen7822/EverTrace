@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 43;
+const SEARCH_HIT_ORDER_REVISION: u32 = 44;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -169,8 +169,10 @@ fn scoped_work_anchor(
     let attempt_result = kinds == [ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
         || kinds == [RUN_RESULT_RELATION, ATTEMPT_RUN_RELATION];
     if usage || attempt_result {
-        let scoped = matches!(selection, MemoryScopeSelection::Repository { .. })
-            || !usage && matches!(selection, MemoryScopeSelection::Worktree { .. });
+        let scoped = matches!(
+            selection,
+            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+        );
         if !scoped
             || facets.parse_status != FacetParseStatus::Complete
             || facets.target_anchors != facets.exact_identifiers
@@ -1618,7 +1620,7 @@ impl HumanGovernanceService {
         &self,
         search: &evertrace_store::SearchIndex,
         relation: WorkRelation,
-        selection: MemoryScopeSelection,
+        (selection, shard_repository): (MemoryScopeSelection, Option<RepositoryId>),
         snapshot: &ProjectionSnapshot,
         index: &export::SearchReadIndex<'_>,
         report: Option<&evertrace_codex::HostProbeReport>,
@@ -1721,11 +1723,15 @@ impl HumanGovernanceService {
             });
         }
         if let WorkRelation::ProcedureUsage(procedure, usage, evidence) = relation {
-            let MemoryScopeSelection::Repository { repository_id } = selection else {
-                return None;
+            let shard = match selection {
+                MemoryScopeSelection::Repository { repository_id } => (repository_id, None),
+                MemoryScopeSelection::Worktree { worktree_id } => {
+                    (shard_repository?, Some(worktree_id))
+                }
+                _ => return None,
             };
             let (rows, path) = Box::pin(access.selected_procedure_usage(
-                repository_id,
+                shard,
                 procedure,
                 usage,
                 evidence,
@@ -1967,7 +1973,7 @@ impl HumanGovernanceService {
                 let proof = Box::pin(self.read_scoped_work(
                     &search,
                     relation,
-                    query.selection,
+                    (query.selection, selected_repository),
                     &snapshot,
                     &index,
                     report.as_ref(),
@@ -2271,7 +2277,7 @@ impl HumanGovernanceService {
                 deadline,
             )
             .map_err(|_| HumanGovernanceError::Store)?;
-            let repository = selected_repository.ok().flatten();
+            let shard_repository = selected_repository.ok().flatten();
             let research_worktree = match query.selection {
                 MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
                 _ => None,
@@ -2286,7 +2292,7 @@ impl HumanGovernanceService {
                     .any(|kind| kind == RUN_RESULT_RELATION);
                 let root = research_head(&index, anchor).filter(|row| {
                     assignment_row_in_scope(row, query.selection)
-                        && repository.is_some_and(|id| {
+                        && shard_repository.is_some_and(|id| {
                             row.repository_id.as_deref() == Some(id.to_string().as_str())
                         })
                 });
@@ -2311,8 +2317,8 @@ impl HumanGovernanceService {
                 None
             };
             let pinned_lineage =
-                lineage_anchor(query.selection, repository, &protected.facets, &index);
-            let exact_lineage = repository.is_some()
+                lineage_anchor(query.selection, shard_repository, &protected.facets, &index);
+            let exact_lineage = shard_repository.is_some()
                 && closed_exact_anchor(&protected.text, &protected.facets).is_some_and(|anchor| {
                     (parse_transition_revision(anchor).is_some()
                         || anchor
@@ -2355,7 +2361,7 @@ impl HumanGovernanceService {
                 work_proof = Box::pin(self.read_scoped_work(
                     &search,
                     relation,
-                    query.selection,
+                    (query.selection, shard_repository),
                     &snapshot,
                     &index,
                     report.as_ref(),
@@ -3300,7 +3306,7 @@ impl HumanGovernanceService {
                 let current = Box::pin(self.read_scoped_work(
                     &search,
                     relation,
-                    query.selection,
+                    (query.selection, shard_repository),
                     &snapshot,
                     &index,
                     current_report.as_ref(),

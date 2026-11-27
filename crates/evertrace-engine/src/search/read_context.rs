@@ -1809,7 +1809,10 @@ impl SearchReadAccess<'_> {
     /// A recorded association, not a fresh claim that an action, outcome, or harm was established.
     pub(crate) async fn selected_procedure_usage(
         &self,
-        repository: evertrace_domain::ids::RepositoryId,
+        (repository, worktree): (
+            evertrace_domain::ids::RepositoryId,
+            Option<evertrace_domain::ids::WorktreeId>,
+        ),
         procedure: evertrace_domain::revision::RevisionId,
         usage: super::ProcedureUsageRef,
         evidence: Option<super::ProcedureUsageEvidence>,
@@ -1820,16 +1823,17 @@ impl SearchReadAccess<'_> {
             procedure::ProcedureScope, query::PROCEDURE_USAGE_RELATION as KIND,
         };
         let reference = procedure.to_string();
-        let root = self
+        let selected = self
             .check_exact_record(&reference, &reference, "procedure_revision")
             .await
-            .ok()?
-            .selected?;
-        let JournalPayload::ProcedureRevisionRecorded(method) = decode_search_work(&root).ok()?
-        else {
+            .ok()?;
+        let definition_current = selected.selected_revision_current?;
+        let root = selected.selected?;
+        let definition = decode_search_work(&root).ok()?;
+        let JournalPayload::ProcedureRevisionRecorded(method) = &definition else {
             return None;
         };
-        let tree = match method.draft.scope {
+        let method_tree = match method.draft.scope {
             ProcedureScope::Repository { repository_id } if repository_id == repository => None,
             ProcedureScope::Worktree {
                 repository_id,
@@ -1837,9 +1841,15 @@ impl SearchReadAccess<'_> {
             } if repository_id == repository => Some(worktree_id),
             _ => return None,
         };
-        if method.revision_id != procedure || method.validate().is_err() {
+        if method.revision_id != procedure
+            || method.validate().is_err()
+            || worktree
+                .zip(method_tree)
+                .is_some_and(|(selected, defined)| selected != defined)
+        {
             return None;
         }
+        let tree = worktree.or(method_tree);
         let mut path = RelationRead {
             missing: BTreeSet::from([KIND]),
             ..Default::default()
@@ -1859,7 +1869,7 @@ impl SearchReadAccess<'_> {
             }
         };
         if let Ok(record) = selected
-            && let Some(current) = record.selected_usage_current
+            && let Some(current) = record.selected_revision_current
             && let Some(row) = record.selected
             && let Ok(payload @ JournalPayload::ProcedureUsageRecorded(_)) =
                 decode_search_work(&row)
@@ -1874,6 +1884,18 @@ impl SearchReadAccess<'_> {
             && recorded.local_context.repository_id == Some(repository)
             && tree.is_none_or(|tree| recorded.local_context.worktree_id == Some(tree))
         {
+            if let Some(worktree) = worktree {
+                // A repository Procedure is a local operand only through this admitted Usage.
+                path.rows.push(
+                    evertrace_store::query::scoped_procedure_usage_root(
+                        &root,
+                        &definition,
+                        worktree,
+                        definition_current,
+                    )
+                    .ok()?,
+                );
+            }
             path.rows.push(
                 evertrace_store::query::canonical_procedure_usage_source(&row, &payload, current)
                     .ok()?,
@@ -1891,7 +1913,11 @@ impl SearchReadAccess<'_> {
                         Box::pin(self.selected_procedure_outcome(recorded, id, archive)).await
                     }
                 };
-                if let Some((row, source)) = selected {
+                if let Some((row, mut source)) = selected {
+                    // Both leaf readers independently verify the exact recorded local context.
+                    if let Some(worktree) = worktree {
+                        source.worktree_id = Some(worktree.to_string());
+                    }
                     let kind = evidence.relation();
                     path.edges
                         .push((revision, row.object_id.clone()?, kind.into()));
@@ -1902,7 +1928,7 @@ impl SearchReadAccess<'_> {
             }
             return Some((rows, path));
         }
-        Some((vec![root], path))
+        worktree.is_none().then_some((vec![root], path))
     }
 
     async fn selected_procedure_negative(
