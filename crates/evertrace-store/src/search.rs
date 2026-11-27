@@ -1199,6 +1199,7 @@ impl SearchProjectionRow {
                         | "scope_effect"
                         | "worktree_transition"
                         | "worktree_snapshot"
+                        | "attempt"
                         | "experiment_run"
                         | "result_evidence"
                         | "global_support_contract"
@@ -1207,8 +1208,10 @@ impl SearchProjectionRow {
                         | "procedure_negative_evidence"
                 )
             )
-            || self.object_kind.as_deref() == Some("procedure_revision")
-                && self.worktree_id.is_none()
+            || matches!(
+                self.object_kind.as_deref(),
+                Some("attempt" | "procedure_revision")
+            ) && self.worktree_id.is_none()
         {
             return Err(StoreError::StoreCorrupt);
         }

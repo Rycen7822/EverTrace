@@ -2015,7 +2015,7 @@ impl SearchReadAccess<'_> {
         {
             return None;
         }
-        let (_, run) = self
+        let (_, run, worktree) = self
             .checked_research_run(
                 (repository, usage.local_context.worktree_id, &attempt),
                 &result.experiment_run_id.to_string(),
@@ -2027,7 +2027,8 @@ impl SearchReadAccess<'_> {
         {
             return None;
         }
-        let source = evertrace_store::query::scoped_research_source(&row, &attempt_row).ok()?;
+        let source =
+            evertrace_store::query::scoped_research_source(&row, &attempt_row, worktree).ok()?;
         Some((row, source))
     }
 
@@ -2062,8 +2063,7 @@ impl SearchReadAccess<'_> {
                 None
             }
             MemoryScopeSelection::Worktree { worktree_id }
-                if root.worktree_id.as_deref() == Some(worktree_id.to_string().as_str())
-                    && attempt.worktree_instance_ids.contains(&worktree_id) =>
+                if attempt.worktree_instance_ids.contains(&worktree_id) =>
             {
                 Some(worktree_id)
             }
@@ -2073,14 +2073,18 @@ impl SearchReadAccess<'_> {
             missing: BTreeSet::from([ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]),
             ..Default::default()
         };
-        let Some((run_row, run)) = self
+        if let Some(tree) = worktree {
+            path.rows
+                .push(evertrace_store::query::scoped_research_source(&root, &root, tree).ok()?);
+        }
+        let Some((run_row, run, run_tree)) = self
             .checked_research_run((repository, worktree, &attempt), &run_key, cas_dir, budget)
             .await
         else {
             return Some((vec![root], path));
         };
         path.rows
-            .push(evertrace_store::query::scoped_research_source(&run_row, &root).ok()?);
+            .push(evertrace_store::query::scoped_research_source(&run_row, &root, run_tree).ok()?);
         path.edges
             .push((run_key.clone(), attempt_key, ATTEMPT_RUN_RELATION.into()));
         path.missing.remove(ATTEMPT_RUN_RELATION);
@@ -2120,8 +2124,9 @@ impl SearchReadAccess<'_> {
             && reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
                 .await
         {
-            path.rows
-                .push(evertrace_store::query::scoped_research_source(&row, &rows[0]).ok()?);
+            path.rows.push(
+                evertrace_store::query::scoped_research_source(&row, &rows[0], run_tree).ok()?,
+            );
             path.edges
                 .push((result_key, run_key, RUN_RESULT_RELATION.into()));
             path.missing.remove(RUN_RESULT_RELATION);
@@ -2140,7 +2145,11 @@ impl SearchReadAccess<'_> {
         key: &str,
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
-    ) -> Option<(ObjectRow, Box<evertrace_domain::work::ExperimentRun>)> {
+    ) -> Option<(
+        ObjectRow,
+        Box<evertrace_domain::work::ExperimentRun>,
+        evertrace_domain::ids::WorktreeId,
+    )> {
         let mut closure = self
             .checked_current_reference(key, None, "experiment_run")
             .await
@@ -2179,7 +2188,7 @@ impl SearchReadAccess<'_> {
             && research_run_binds(attempt, &run, &snapshot)
             && check_research_archive(&row, self.writer, cas_dir, &index, budget, self.deadline)
                 .await)
-            .then_some((row, run))
+            .then_some((row, run, snapshot.worktree_instance_id))
     }
 
     pub(crate) async fn snapshot_verification(

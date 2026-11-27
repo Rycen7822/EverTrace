@@ -182,23 +182,25 @@ pub fn canonical_physical_source(
     exact_identifier_row(row, row.source_event_seq, true)?.ok_or(StoreError::StoreCorrupt)
 }
 
-/// Exact research neighbors inherit only their validated Attempt's scope, never an FTS grant.
+/// A request-local projection in an admitted Attempt member or a Run's verified snapshot scope.
 pub fn scoped_research_source(
     row: &crate::ObjectRow,
     attempt: &crate::ObjectRow,
+    worktree: evertrace_domain::ids::WorktreeId,
 ) -> Result<SearchProjectionRow, StoreError> {
-    if !matches!(
-        row.object_kind.as_deref(),
-        Some("experiment_run" | "result_evidence")
-    ) || attempt.object_kind.as_deref() != Some("attempt")
-    {
+    let eligible = match row.object_kind.as_deref() {
+        Some("attempt") => row == attempt,
+        Some("experiment_run" | "result_evidence") => true,
+        _ => false,
+    };
+    if !eligible || attempt.object_kind.as_deref() != Some("attempt") {
         return Err(StoreError::InvalidInput);
     }
     let mut source =
         exact_identifier_row(row, row.source_event_seq, true)?.ok_or(StoreError::StoreCorrupt)?;
     source.task_id.clone_from(&attempt.task_id);
     source.repository_id.clone_from(&attempt.repository_id);
-    source.worktree_id.clone_from(&attempt.worktree_id);
+    source.worktree_id = Some(worktree.to_string());
     Ok(source)
 }
 

@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 44;
+const SEARCH_HIT_ORDER_REVISION: u32 = 45;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -367,41 +367,52 @@ fn research_head<'a>(index: &export::SearchReadIndex<'a>, key: &str) -> Option<&
         .max_by_key(|row| row.source_event_seq)
 }
 
-fn research_endpoint_matches(
+fn research_endpoint_tree(
     row: &ObjectRow,
     root: &ObjectRow,
     index: &export::SearchReadIndex<'_>,
     worktree: Option<evertrace_domain::ids::WorktreeId>,
     readable: Option<&BTreeSet<String>>,
-) -> bool {
+) -> Option<evertrace_domain::ids::WorktreeId> {
     fn decode(row: &ObjectRow) -> Option<evertrace_store::JournalPayload> {
         serde_json::from_str(row.payload_json.as_deref()?).ok()
     }
     use evertrace_store::JournalPayload::{
         AttemptRecorded, ExperimentRunRecorded, ResultEvidenceRecorded, WorktreeSnapshotRecorded,
     };
-    let Some(AttemptRecorded(attempt)) = decode(root) else {
-        return false;
+    let AttemptRecorded(attempt) = decode(root)? else {
+        return None;
     };
     use crate::search::read_context::{research_result_binds, research_run_binds};
-    let binds = |run: &evertrace_domain::work::ExperimentRun| {
-        matches!(research_head(index, &run.code_snapshot_id.to_string()).and_then(decode),
-            Some(WorktreeSnapshotRecorded(snapshot))
-                if worktree.is_none_or(|tree| tree == snapshot.worktree_instance_id)
-                    && research_run_binds(&attempt, run, &snapshot))
+    let bound_tree = |run: &evertrace_domain::work::ExperimentRun| {
+        let WorktreeSnapshotRecorded(snapshot) =
+            decode(research_head(index, &run.code_snapshot_id.to_string())?)?
+        else {
+            return None;
+        };
+        let tree = snapshot.worktree_instance_id;
+        (worktree.is_none_or(|selected| selected == tree)
+            && research_run_binds(&attempt, run, &snapshot))
+        .then_some(tree)
     };
-    match decode(row) {
-        Some(ExperimentRunRecorded(run)) => binds(&run),
-        Some(ResultEvidenceRecorded(result)) => {
-            let Some(parent) = research_head(index, &result.experiment_run_id.to_string()) else {
-                return false;
-            };
-            parent.current_revision_id.as_ref().is_some_and(|id| {
-                readable.is_none_or(|refs| refs.contains(id))
-                    && *id == result.experiment_run_revision_id.to_string()
-            }) && matches!(decode(parent), Some(ExperimentRunRecorded(run)) if binds(&run) && research_result_binds(&result, &run))
+    match decode(row)? {
+        ExperimentRunRecorded(run) => bound_tree(&run),
+        ResultEvidenceRecorded(result) => {
+            let parent = research_head(index, &result.experiment_run_id.to_string())?;
+            let revision = parent.current_revision_id.as_ref()?;
+            if *revision != result.experiment_run_revision_id.to_string()
+                || readable.is_some_and(|refs| !refs.contains(revision))
+            {
+                return None;
+            }
+            match decode(parent)? {
+                ExperimentRunRecorded(run) if research_result_binds(&result, &run) => {
+                    bound_tree(&run)
+                }
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -2291,9 +2302,11 @@ impl HumanGovernanceService {
                     .iter()
                     .any(|kind| kind == RUN_RESULT_RELATION);
                 let root = research_head(&index, anchor).filter(|row| {
-                    assignment_row_in_scope(row, query.selection)
-                        && shard_repository.is_some_and(|id| {
-                            row.repository_id.as_deref() == Some(id.to_string().as_str())
+                    shard_repository.is_some_and(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
+                        && research_worktree.is_none_or(|tree| {
+                            matches!(row.payload_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok()),
+                                Some(evertrace_store::JournalPayload::AttemptRecorded(attempt))
+                                    if attempt.worktree_instance_ids.contains(&tree))
                         })
                 });
                 let (mut keys, truncated) = if root.is_none() {
@@ -2308,7 +2321,8 @@ impl HumanGovernanceService {
                     keys.retain(|key| {
                         key == anchor
                             || research_head(&index, key).is_some_and(|row| {
-                                research_endpoint_matches(row, root, &index, Some(tree), None)
+                                research_endpoint_tree(row, root, &index, Some(tree), None)
+                                    .is_some()
                             })
                     });
                 }
@@ -3054,6 +3068,12 @@ impl HumanGovernanceService {
                     .as_ref()
                     .is_some_and(|id| refs.contains(id))
             {
+                if let Some(tree) = research_worktree {
+                    canonical_sources.push(
+                        evertrace_store::query::scoped_research_source(root, root, tree)
+                            .map_err(|_| HumanGovernanceError::Store)?,
+                    );
+                }
                 for key in keys.iter().filter(|key| *key != anchor) {
                     let Some(row) = research_head(&index, key) else {
                         continue;
@@ -3065,12 +3085,13 @@ impl HumanGovernanceService {
                     {
                         continue;
                     }
-                    if !research_endpoint_matches(row, root, &index, research_worktree, Some(&refs))
-                    {
+                    let Some(tree) =
+                        research_endpoint_tree(row, root, &index, research_worktree, Some(&refs))
+                    else {
                         continue;
-                    }
+                    };
                     canonical_sources.push(
-                        evertrace_store::query::scoped_research_source(row, root)
+                        evertrace_store::query::scoped_research_source(row, root, tree)
                             .map_err(|_| HumanGovernanceError::Store)?,
                     );
                 }
