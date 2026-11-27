@@ -1663,6 +1663,38 @@ pub enum ProposalCreatedBy {
     Agent,
 }
 
+pub const CORE_AUTOMATIC_GATE_REVISION: u32 = 2;
+
+/// Checks recorded at publication, not computed from the records' later state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoreAutomaticGateResults {
+    pub validation_frontier: u64,
+    pub current_active_atom: bool,
+    pub exact_global_authorization: bool,
+    pub applicability_valid: bool,
+    pub validity_current: bool,
+    pub conflict_free: bool,
+    pub no_equivalent_member: bool,
+    pub current_support_valid: bool,
+    pub protected_observations_verified: u16,
+}
+
+impl CoreAutomaticGateResults {
+    fn all_passed(&self) -> bool {
+        self.validation_frontier != 0
+            && self.current_active_atom
+            && self.exact_global_authorization
+            && self.applicability_valid
+            && self.validity_current
+            && self.conflict_free
+            && self.no_equivalent_member
+            && self.current_support_valid
+            && (1..=crate::query::METADATA_READ_LIMIT)
+                .contains(&self.protected_observations_verified)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProposalAcceptanceAuthority {
@@ -1688,6 +1720,8 @@ pub enum ProposalAcceptanceAuthority {
         validator_revision: u32,
         ceiling: crate::config::PromotionLevel,
         validator_job_id: crate::ids::JobId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_results: Option<CoreAutomaticGateResults>,
     },
 }
 
@@ -2262,10 +2296,14 @@ impl RevisionProposal {
             if let ProposalAcceptanceAuthority::CoreAutomatic {
                 validator_revision,
                 ceiling,
+                gate_results,
                 ..
             } = &acceptance.authority_basis
-                && (*validator_revision != 1
-                    || *ceiling != crate::config::PromotionLevel::FullAuto
+                && (!match (*validator_revision, gate_results) {
+                    (1, None) => true,
+                    (CORE_AUTOMATIC_GATE_REVISION, Some(gates)) => gates.all_passed(),
+                    _ => false,
+                } || *ceiling != crate::config::PromotionLevel::FullAuto
                     || self.eligibility != ProposalEligibility::AutoEligibleFull
                     || self
                         .core_creation()

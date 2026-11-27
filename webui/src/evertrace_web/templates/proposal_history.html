@@ -35,6 +35,7 @@
       <dl class="observation-facts">
         <dt>治理上限</dt><dd>{{ basis.ceiling }}</dd>
         <dt>验证器版本</dt><dd>{{ basis.validator_revision }}</dd>
+        <dt>接受时间（Unix 微秒）</dt><dd>{{ audit.accepted_at_us }}</dd>
         <dt>验证任务 ID</dt><dd><code>{{ basis.validator_job_id }}</code>（可在系统页精确回查）</dd>
         <dt>原待审提案</dt><dd>{{ exact_work_link('revision_proposal_revision', audit.reviewed_proposal_revision_id) }}</dd>
         <dt>原 Atom 授权</dt><dd>{{ exact_work_link('revision_proposal_revision', basis.atom_acceptance_revision_id) }}</dd>
@@ -43,6 +44,27 @@
           {{ exact_work_link('core_membership', audit.accepted_target.membership_revision_id, audit.accepted_target.core_membership_id) }}
         </dd>
       </dl>
+      {% set gates = basis.get('gate_results') %}
+      {% if gates %}
+        <h4>接受时记录的门槛结果</h4>
+        <dl class="observation-facts" data-core-gate-results>
+          <dt>验证账本水位</dt><dd>{{ gates.validation_frontier }}</dd>
+          {% for key, label in [
+            ('current_active_atom', '精确 Atom 为当时有效的当前修订'),
+            ('exact_global_authorization', '原全局授权与精确 Atom 一致'),
+            ('applicability_valid', '适用条件结构通过校验'),
+            ('validity_current', '接受时在有效期内'),
+            ('conflict_free', '无未解决冲突'),
+            ('no_equivalent_member', '无等价活动成员'),
+            ('current_support_valid', '当时有效的支持校验')
+          ] %}
+            <dt>{{ label }}</dt><dd>{{ '通过' if gates[key] else '未通过' }}</dd>
+          {% endfor %}
+          <dt>通过权限与归档验证的来源观察数</dt><dd>{{ gates.protected_observations_verified }}</dd>
+        </dl>
+      {% else %}
+        <p class="reading-note" data-core-gate-unrecorded>此历史记录未保存逐项门槛结果，不用当前状态补推。</p>
+      {% endif %}
     </section>
     {% endif %}
     <details><summary>原接受审计</summary><pre>{{ audit|pretty }}</pre></details>

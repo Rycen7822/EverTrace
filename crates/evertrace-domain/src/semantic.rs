@@ -30,15 +30,16 @@ pub use derivation::{
     SemanticStructuredDelta, WikiProjection, job_fingerprint, source_job_fingerprint,
 };
 pub use proposal::{
-    AcceptedProposalTarget, AtomProposalPayload, CoreMembershipProposalPayload,
-    HUMAN_CORRECTION_MANIFEST, HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAtomCorrection,
-    HumanAtomCreation, HumanAuthoringTarget, HumanCreationScope, ProcedureProposalPayload,
-    ProposalAcceptance, ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility,
-    ProposalOperation, ProposalPayload, ProposalStatus, ProposalTargetId, ProposalTargetKind,
-    ProposalWaitingOn, RevisionProposal, TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
-    WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent, WebAtomEdit, WebProcedureCoverage,
-    WebProcedureEdit, WebProposalEdit, is_human_authoring_manifest, proposal_review_digest,
-    tui_acceptance_capture_matches, tui_acceptance_event_payload,
+    AcceptedProposalTarget, AtomProposalPayload, CORE_AUTOMATIC_GATE_REVISION,
+    CoreAutomaticGateResults, CoreMembershipProposalPayload, HUMAN_CORRECTION_MANIFEST,
+    HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAtomCorrection, HumanAtomCreation,
+    HumanAuthoringTarget, HumanCreationScope, ProcedureProposalPayload, ProposalAcceptance,
+    ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
+    ProposalPayload, ProposalStatus, ProposalTargetId, ProposalTargetKind, ProposalWaitingOn,
+    RevisionProposal, TUI_ACCEPTANCE_EVENT_MANIFEST_REF, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
+    WebAcceptanceIntent, WebAtomEdit, WebProcedureCoverage, WebProcedureEdit, WebProposalEdit,
+    is_human_authoring_manifest, proposal_review_digest, tui_acceptance_capture_matches,
+    tui_acceptance_event_payload,
 };
 pub use scenario_core::{
     ActiveScenarioLineage, CoreMembership, CoreScopeIdentity, GlobalSuccessorSupportContract,

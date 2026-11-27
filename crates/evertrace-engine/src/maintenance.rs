@@ -4977,7 +4977,7 @@ impl BackgroundScheduler {
             return failed(JobTerminalReason::BudgetExhausted).await;
         }
         let user_source = inputs
-            .0
+            .atom
             .user_authorization_provenance
             .as_ref()
             .ok_or(BackgroundSchedulerError::Store)?
@@ -4988,7 +4988,12 @@ impl BackgroundScheduler {
             .core_automatic_sources_readable(
                 snapshot.frontier,
                 target,
-                (inputs.0.revision_id, inputs.1, inputs.2, user_source),
+                (
+                    inputs.atom.revision_id,
+                    inputs.original_acceptance,
+                    inputs.support_validation,
+                    user_source,
+                ),
                 &self.runtime.cas_dir,
                 deadline,
             )
@@ -4997,10 +5002,10 @@ impl BackgroundScheduler {
         if Instant::now() >= deadline || at >= lease {
             return failed(JobTerminalReason::BudgetExhausted).await;
         }
-        if !matches!(source_gate, Ok(true)) {
+        let Ok(Some(protected_observations_verified)) = source_gate else {
             return failed(JobTerminalReason::SourceUnavailable).await;
-        }
-        if !inputs.0.validity_interval.contains(at) {
+        };
+        if !inputs.atom.validity_interval.contains(at) {
             return ineligible().await;
         }
         let accepted = compile_automatic_core(
@@ -5014,6 +5019,7 @@ impl BackgroundScheduler {
             },
             job.job_id,
             inputs,
+            protected_observations_verified,
         )
         .map_err(|_| BackgroundSchedulerError::Store)?;
         let mut terminal = job.clone();

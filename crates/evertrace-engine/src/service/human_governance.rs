@@ -2978,7 +2978,7 @@ impl HumanGovernanceService {
         ),
         cas_dir: &std::path::Path,
         deadline: std::time::Instant,
-    ) -> Result<bool, HumanGovernanceError> {
+    ) -> Result<Option<u16>, HumanGovernanceError> {
         let mut budget = crate::search::read_context::RelationArchiveBudget::default();
         // Verify each protected observation once across the exact authorized dependency closures.
         let mut verified = BTreeSet::new();
@@ -3003,10 +3003,15 @@ impl HumanGovernanceService {
                 )
                 .await?
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(verified.contains(&user_source.to_string()))
+        if !verified.contains(&user_source.to_string()) {
+            return Ok(None);
+        }
+        u16::try_from(verified.len())
+            .map(Some)
+            .map_err(|_| HumanGovernanceError::Store)
     }
 
     async fn work_action_record_readable(

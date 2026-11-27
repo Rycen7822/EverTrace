@@ -8,13 +8,13 @@ use evertrace_domain::{
     revision::RevisionId,
     semantic::{
         AcceptedProposalTarget, ActiveScenarioLineage, Atom, AtomAuthority, AtomKind,
-        AtomLifecycleStatus, AtomProposalPayload, AtomScope, CoreMembership,
-        CoreMembershipProposalPayload, CoreScopeIdentity, GlobalSuccessorSupportContract,
-        GlobalSupportState, GlobalSupportValidationEvent, ProcedureProposalPayload,
-        ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
-        ProposalPayload, ProposalTargetId, ProposalTargetKind, RevisionProposal, Scenario,
-        ScenarioScope, ScenarioStatus, ScenarioWorkstream, SupportThresholdSnapshot,
-        UserAuthorizationMode,
+        AtomLifecycleStatus, AtomProposalPayload, AtomScope, CORE_AUTOMATIC_GATE_REVISION,
+        CoreAutomaticGateResults, CoreMembership, CoreMembershipProposalPayload, CoreScopeIdentity,
+        GlobalSuccessorSupportContract, GlobalSupportState, GlobalSupportValidationEvent,
+        ProcedureProposalPayload, ProposalAcceptanceAuthority, ProposalCreatedBy,
+        ProposalEligibility, ProposalOperation, ProposalPayload, ProposalTargetId,
+        ProposalTargetKind, RevisionProposal, Scenario, ScenarioScope, ScenarioStatus,
+        ScenarioWorkstream, SupportThresholdSnapshot, UserAuthorizationMode,
     },
     work::{
         Attempt, AttemptAdoptionStatus, AttemptExecutionStatus, AttemptLifecycleStatus,
@@ -1023,12 +1023,19 @@ pub(crate) fn core_automatic_budget() -> JobBudget {
     }
 }
 
+pub(crate) struct CoreAutomaticInputs<'a> {
+    pub atom: &'a Atom,
+    pub original_acceptance: RevisionId,
+    pub support_validation: RevisionId,
+    validation_frontier: u64,
+}
+
 pub(crate) fn core_automatic_inputs<'a>(
     snapshot: &ProjectionSnapshot,
     view: &'a SemanticCurrentView,
     proposal: &RevisionProposal,
     at: i64,
-) -> Result<Option<(&'a Atom, RevisionId, RevisionId)>, SemanticServiceError> {
+) -> Result<Option<CoreAutomaticInputs<'a>>, SemanticServiceError> {
     let Some((revision, scope @ CoreScopeIdentity::Global)) = proposal.core_creation() else {
         return Ok(None);
     };
@@ -1038,6 +1045,9 @@ pub(crate) fn core_automatic_inputs<'a>(
     let Some(atom) = current_core_candidate(view, scope, revision, at) else {
         return Ok(None);
     };
+    if atom.applicability_expr.validate().is_err() {
+        return Ok(None);
+    }
     let Some(original) = atom.accepted_proposal_revision_id else {
         return Ok(None);
     };
@@ -1088,7 +1098,12 @@ pub(crate) fn core_automatic_inputs<'a>(
         .find(|v| v.successor_ref == key);
     Ok(validation
         .filter(|v| v.state == GlobalSupportState::Valid && v.invalid_or_missing_refs.is_empty())
-        .map(|v| (atom, original, v.validation_revision_id)))
+        .map(|v| CoreAutomaticInputs {
+            atom,
+            original_acceptance: original,
+            support_validation: v.validation_revision_id,
+            validation_frontier: snapshot.frontier,
+        }))
 }
 
 pub(crate) fn compile_automatic_core(
@@ -1096,19 +1111,32 @@ pub(crate) fn compile_automatic_core(
     proposal: &RevisionProposal,
     context: ProposalCommandContext,
     validator_job_id: JobId,
-    (atom, original, validation): (&Atom, RevisionId, RevisionId),
+    input: CoreAutomaticInputs<'_>,
+    protected_observations_verified: u16,
 ) -> Result<AcceptedCoreMembershipCommand, SemanticServiceError> {
+    let atom = input.atom;
     let source = atom
         .user_authorization_provenance
         .as_ref()
         .ok_or(SemanticServiceError::InvalidInput)?;
     let authority = ProposalAcceptanceAuthority::CoreAutomatic {
         user_source_observation_ref: source.user_source_observation_ref,
-        atom_acceptance_revision_id: original,
-        support_validation_revision_id: validation,
-        validator_revision: 1,
+        atom_acceptance_revision_id: input.original_acceptance,
+        support_validation_revision_id: input.support_validation,
+        validator_revision: CORE_AUTOMATIC_GATE_REVISION,
         ceiling: evertrace_domain::config::PromotionLevel::FullAuto,
         validator_job_id,
+        gate_results: Some(CoreAutomaticGateResults {
+            validation_frontier: input.validation_frontier,
+            current_active_atom: true,
+            exact_global_authorization: true,
+            applicability_valid: true,
+            validity_current: atom.validity_interval.contains(context.occurred_at_us),
+            conflict_free: true,
+            no_equivalent_member: true,
+            current_support_valid: true,
+            protected_observations_verified,
+        }),
     };
     compile_core_membership(
         view,

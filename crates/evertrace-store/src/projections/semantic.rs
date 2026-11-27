@@ -571,6 +571,7 @@ fn validate_core_automatic_command(
     proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
     support: &super::scenario_core::ScenarioCoreState,
     jobs: &BTreeMap<evertrace_domain::ids::JobId, crate::DurableJob>,
+    frontier: u64,
     events: &[(&JournalPayload, i64, [u8; 32], &str)],
     error: StoreError,
 ) -> Result<(), StoreError> {
@@ -607,6 +608,7 @@ fn validate_core_automatic_command(
         let ProposalAcceptanceAuthority::CoreAutomatic {
             support_validation_revision_id,
             validator_job_id,
+            gate_results,
             ..
         } = &audit.authority_basis
         else {
@@ -615,6 +617,15 @@ fn validate_core_automatic_command(
         accepted += 1;
         let (revision, _) = proposal.core_creation().ok_or(error)?;
         let (atom, _) = all_atoms.get(&revision).ok_or(error)?;
+        if let Some(gates) = gate_results {
+            if gates.validation_frontier != frontier || atom.applicability_expr.validate().is_err()
+            {
+                return Err(error);
+            }
+        } else if error == StoreError::InvalidInput {
+            // Existing v1 successes replay with their original bytes, but cannot be newly appended.
+            return Err(error);
+        }
         let pending = &proposals.get(&proposal.proposal_id).ok_or(error)?.0;
         let validation = support
             .validation(*support_validation_revision_id)
@@ -713,6 +724,7 @@ pub(crate) fn validate_command_boundary<'a>(
         current_proposals,
         current_support,
         jobs,
+        frontier,
         &events,
         error,
     )?;
