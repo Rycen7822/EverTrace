@@ -340,18 +340,25 @@ impl EvidenceIngestor {
         if recovery.repaired_tail_bytes != 0 || selected.is_none() && !recovery.gaps.is_empty() {
             return Err(IngestError::Recovering);
         }
+        self.drain_available(&mut spool, selected, completion).await
+    }
+
+    async fn drain_available(
+        &self,
+        spool: &mut DurableSpool,
+        selected: Option<&BTreeSet<String>>,
+        completion: DrainCompletion,
+    ) -> Result<DrainProgress, IngestError> {
         spool
             .seal_active(self.snapshot.generation)
-            .map_err(|_| IngestError::Spool)?;
+            .map_err(map_spool)?;
         let segment_limit = match selected {
             Some(_) => {
                 usize::try_from(self.snapshot.max_main_files).map_err(|_| IngestError::Snapshot)?
             }
             None => MAX_SEGMENTS_PER_DRAIN,
         };
-        let mut segments = spool
-            .sealed_segments(segment_limit)
-            .map_err(|_| IngestError::Spool)?;
+        let mut segments = spool.sealed_segments(segment_limit).map_err(map_spool)?;
         if let Some(ids) = selected {
             // Release unrelated carrier claims before any writer barrier. Their frames
             // remain available to the ordinary consumer, not acknowledged by this drain.
@@ -362,7 +369,7 @@ impl EvidenceIngestor {
                     .any(|frame| ids.contains(&frame.record.source_observation_id))
             });
         }
-        self.drain_segments(&spool, segments, selected, false, None, completion)
+        self.drain_segments(spool, segments, selected, false, None, completion)
             .await
     }
 
@@ -552,7 +559,7 @@ impl EvidenceIngestor {
             .and_then(|value| value.execution_scope_source());
         // Admit durable Native starts with the child cue. Selective child-only intake can leave
         // its live parent queued behind unrelated records until the process carrier has exited.
-        let spool = DurableSpool::open_read_only(
+        let mut spool = DurableSpool::open_read_only(
             &self.snapshot.spool_dir,
             self.snapshot
                 .spool_limits()
@@ -586,7 +593,13 @@ impl EvidenceIngestor {
             // Keep the source alive until its exact first observation is visible.
             // The ordinary drain can already own the carrier or win its next claim.
             let progress = self.writer.subscribe_background_frontier();
-            match self.drain_observations_once(&[observation_id]).await {
+            let selected = BTreeSet::from([requested]);
+            // The frame was located above. Leave repair, which takes a blocking
+            // spool lock, off the live request path.
+            match self
+                .drain_available(&mut spool, Some(&selected), DrainCompletion::Acknowledge)
+                .await
+            {
                 Ok(_) | Err(IngestError::Busy) => {}
                 Err(error) => return Err(error),
             }
