@@ -1119,7 +1119,7 @@ impl EvidenceIngestor {
                         .data_dir()
                         .map_err(|_| IngestError::Snapshot)?;
                     let fence = MaintenanceFence::open(data_dir).map_err(|_| IngestError::Cas)?;
-                    shared_maintenance = Some(fence.shared().map_err(|_| IngestError::Cas)?);
+                    shared_maintenance = Some(fence.shared().map_err(map_maintenance_lock)?);
                 }
                 let mut verified = match verify_capture_frame_presented(
                     frame,
@@ -1549,7 +1549,7 @@ impl EvidenceIngestor {
             .data_dir()
             .map_err(|_| IngestError::Snapshot)?;
         let fence = MaintenanceFence::open(data_dir).map_err(|_| IngestError::Cas)?;
-        let guard = fence.exclusive().map_err(|_| IngestError::Cas)?;
+        let guard = fence.exclusive().map_err(map_maintenance_lock)?;
         let snapshot = self.writer.project().await.map_err(map_writer_error)?;
         let purges = ScopePurgeCurrentView::from_snapshot(&snapshot)
             .map_err(|_| IngestError::StoreCorrupt)?
@@ -2144,6 +2144,15 @@ fn map_spool_ack(error: evertrace_capture::SpoolError) -> IngestError {
         IngestError::Busy
     } else {
         IngestError::Acknowledgement
+    }
+}
+
+fn map_maintenance_lock(error: evertrace_capture::CasError) -> IngestError {
+    // Contention leaves the segment pending for the ordinary ingest retry.
+    if error == evertrace_capture::CasError::LockBusy {
+        IngestError::Busy
+    } else {
+        IngestError::Cas
     }
 }
 
