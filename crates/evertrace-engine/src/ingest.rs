@@ -582,10 +582,15 @@ impl EvidenceIngestor {
                             && body.source_revision.as_str()
                                 == process_source::IMAGE_SOURCE_REVISION)
             });
-        if measurement {
-            // A held child may be reaped once its publisher times out. Neither
-            // its exit nor its runtime image needs earlier Native launch frames.
-            self.drain_observations_once(&[observation_id]).await?;
+        let mut measurement_progress = if measurement {
+            // Keep the source alive until its exact first observation is visible.
+            // The ordinary drain can already own the carrier or win its next claim.
+            let progress = self.writer.subscribe_background_frontier();
+            match self.drain_observations_once(&[observation_id]).await {
+                Ok(_) | Err(IngestError::Busy) => {}
+                Err(error) => return Err(error),
+            }
+            Some(progress)
         } else {
             if authority.is_none() {
                 return Ok(false);
@@ -619,7 +624,8 @@ impl EvidenceIngestor {
             }
             self.drain_observations(&observations.into_iter().collect::<Vec<_>>(), completion)
                 .await?;
-        }
+            None
+        };
         let cas = CasStore::open_existing(&self.snapshot.cas_dir).map_err(|_| IngestError::Cas)?;
         let snapshot_path = RuntimeSnapshot::snapshot_path(
             self.snapshot
@@ -627,11 +633,26 @@ impl EvidenceIngestor {
                 .map_err(|_| IngestError::Snapshot)?,
         );
         for _ in 0..3 {
-            let selected = self
-                .writer
-                .capture_current_context(None, Some(observation_id.to_string()), 1)
-                .await
-                .map_err(map_writer_error)?;
+            let selected = loop {
+                let selected = self
+                    .writer
+                    .capture_current_context(None, Some(observation_id.to_string()), 1)
+                    .await
+                    .map_err(map_writer_error)?;
+                let Some(progress) = measurement_progress
+                    .as_mut()
+                    .filter(|_| selected.items.is_empty())
+                else {
+                    break selected;
+                };
+                // Busy or a skipped claim is not absence. Wait for the original writer,
+                // without rescanning the spool or polling for a held process.
+                match tokio::time::timeout_at(request_deadline.into(), progress.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return Err(IngestError::Store),
+                    Err(_) => return Ok(false),
+                }
+            };
             let Some(item) = selected.items.first().filter(|item| !item.suppressed) else {
                 return Ok(false);
             };
