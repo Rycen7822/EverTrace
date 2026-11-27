@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 39;
+const SEARCH_HIT_ORDER_REVISION: u32 = 40;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -164,7 +164,9 @@ fn scoped_work_anchor(
     let attempt_result = kinds == [ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
         || kinds == [RUN_RESULT_RELATION, ATTEMPT_RUN_RELATION];
     if usage || attempt_result {
-        if !matches!(selection, MemoryScopeSelection::Repository { .. })
+        let scoped = matches!(selection, MemoryScopeSelection::Repository { .. })
+            || !usage && matches!(selection, MemoryScopeSelection::Worktree { .. });
+        if !scoped
             || facets.parse_status != FacetParseStatus::Complete
             || facets.target_anchors != facets.exact_identifiers
             || text != facets.target_anchors.join(" ")
@@ -1667,12 +1669,9 @@ impl HumanGovernanceService {
             .await;
         }
         if let WorkRelation::AttemptResult(attempt, run) = relation {
-            let MemoryScopeSelection::Repository { repository_id } = selection else {
-                return None;
-            };
             let (rows, path) = Box::pin(access.current_attempt_result(
                 search,
-                (repository_id, attempt, run),
+                (selection, attempt, run),
                 &runtime.cas_dir,
                 archive,
             ))

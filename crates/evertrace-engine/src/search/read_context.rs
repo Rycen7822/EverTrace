@@ -10,8 +10,8 @@ use evertrace_domain::{
     evidence::{EvidenceSurface, SourceInstanceId, SourceReceipt, SourceRevision},
     ids::SourceObservationId,
     query::{
-        ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome,
-        RevisionOrderPosition,
+        ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MemoryScopeSelection,
+        MetadataReadOutcome, RevisionOrderPosition,
     },
 };
 use evertrace_store::{
@@ -2003,8 +2003,8 @@ impl SearchReadAccess<'_> {
     pub(crate) async fn current_attempt_result(
         &self,
         search: &evertrace_store::SearchIndex,
-        (repository, attempt_id, run_id): (
-            evertrace_domain::ids::RepositoryId,
+        (selection, attempt_id, run_id): (
+            MemoryScopeSelection,
             evertrace_domain::ids::AttemptId,
             evertrace_domain::ids::ExperimentRunId,
         ),
@@ -2021,17 +2021,28 @@ impl SearchReadAccess<'_> {
         let JournalPayload::AttemptRecorded(attempt) = decode_search_work(&root).ok()? else {
             return None;
         };
-        if attempt.attempt_id != attempt_id
-            || root.repository_id.as_deref() != Some(repository.to_string().as_str())
-        {
+        if attempt.attempt_id != attempt_id {
             return None;
         }
+        let repository = root.repository_id.as_deref()?.parse().ok()?;
+        let worktree = match selection {
+            MemoryScopeSelection::Repository { repository_id } if repository == repository_id => {
+                None
+            }
+            MemoryScopeSelection::Worktree { worktree_id }
+                if root.worktree_id.as_deref() == Some(worktree_id.to_string().as_str())
+                    && attempt.worktree_instance_ids.contains(&worktree_id) =>
+            {
+                Some(worktree_id)
+            }
+            _ => return None,
+        };
         let mut path = RelationRead {
             missing: BTreeSet::from([ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]),
             ..Default::default()
         };
         let Some((run_row, run)) = self
-            .checked_research_run((repository, None, &attempt), &run_key, cas_dir, budget)
+            .checked_research_run((repository, worktree, &attempt), &run_key, cas_dir, budget)
             .await
         else {
             return Some((vec![root], path));

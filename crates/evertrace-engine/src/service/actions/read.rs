@@ -1424,7 +1424,13 @@ impl McpActionService {
                     WorkRelation::AttemptResult(attempt, run) if slots >= 3 => {
                         Box::pin(access.current_attempt_result(
                             &self.search_index,
-                            (repository, attempt, run),
+                            (
+                                evertrace_domain::query::MemoryScopeSelection::Repository {
+                                    repository_id: repository,
+                                },
+                                attempt,
+                                run,
+                            ),
                             &self.runtime_snapshot.cas_dir,
                             archive,
                         ))
