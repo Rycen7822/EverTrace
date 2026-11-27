@@ -240,7 +240,8 @@ pub(crate) fn current_workstream_episode(
     work: &evertrace_domain::work::Workstream,
     episode: &evertrace_domain::work::WorkEpisode,
 ) -> bool {
-    work.active_episode_id == Some(episode.episode_id)
+    !work.status.is_terminal()
+        && work.active_episode_id == Some(episode.episode_id)
         && work.workstream_id == episode.workstream_id
         && work.task_id == episode.task_id
         && work.repository_instance_id == episode.repository_instance_id

@@ -20,7 +20,7 @@ use crate::search::{
     WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 35;
+const SEARCH_HIT_ORDER_REVISION: u32 = 36;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -199,7 +199,9 @@ fn scoped_work_anchor(
     if facets.temporal_mode != TemporalMode::Current {
         return None;
     }
-    if kinds == [EPISODE_ATTEMPT_RELATION] {
+    if kinds == [WORKSTREAM_EPISODE_RELATION] && facets.polarity == Polarity::Positive {
+        anchor.parse().ok().map(WorkRelation::WorkstreamEpisode)
+    } else if kinds == [EPISODE_ATTEMPT_RELATION] {
         anchor.parse().ok().map(WorkRelation::EpisodeAttempt)
     } else if kinds == [WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION]
         || kinds == [EPISODE_ATTEMPT_RELATION, WORKSTREAM_EPISODE_RELATION]
@@ -1609,7 +1611,7 @@ impl HumanGovernanceService {
         let (episode_id, workstream) =
             match relation {
                 WorkRelation::EpisodeAttempt(id) => (id, None),
-                WorkRelation::WorkstreamAttempt(id) => {
+                WorkRelation::WorkstreamEpisode(id) | WorkRelation::WorkstreamAttempt(id) => {
                     let (row, stream, sources) =
                         match Box::pin(access.checked_workstream(id, &runtime.cas_dir, archive))
                             .await
@@ -1664,6 +1666,9 @@ impl HumanGovernanceService {
             .rows
             .push(evertrace_store::query::canonical_work_episode_source(&row, true).ok()?);
         proof.rows.push(row);
+        if matches!(relation, WorkRelation::WorkstreamEpisode(_)) {
+            return Some(proof);
+        }
         let mut count = 0;
         let slots = (NATIVE_SEARCH_CANDIDATES as usize).saturating_sub(proof.rows.len());
         for id in episode.attempt_ids.iter().take(slots) {
