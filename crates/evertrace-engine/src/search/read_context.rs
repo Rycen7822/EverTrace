@@ -1652,7 +1652,10 @@ impl SearchReadAccess<'_> {
         &self,
         id: evertrace_domain::ids::WorktreeTransitionId,
         version: Option<u32>,
-        repository: evertrace_domain::ids::RepositoryId,
+        (repository, worktree): (
+            evertrace_domain::ids::RepositoryId,
+            Option<evertrace_domain::ids::WorktreeId>,
+        ),
         verification: bool,
     ) -> Option<(LineageQuery, Vec<ObjectRow>, RelationRead)> {
         let key = id.to_string();
@@ -1673,7 +1676,7 @@ impl SearchReadAccess<'_> {
         };
         let query = LineageQuery {
             repository,
-            worktree: None,
+            worktree,
             revision,
             current,
             requested: [!verification, true],

@@ -1319,7 +1319,7 @@ impl McpActionService {
         use evertrace_codex::binding::PublicWorkspace;
         use evertrace_domain::query::MemoryScopeSelection as Scope;
         let physical_selection = || {
-            if slots < 2 || access.selected_task.is_some() || scope.anchor.task_id.is_some() {
+            if access.selected_task.is_some() {
                 return None;
             }
             match scope.binding.workspace {
@@ -1352,6 +1352,9 @@ impl McpActionService {
                 {
                     return Some(path);
                 }
+                if slots < 2 || scope.anchor.task_id.is_some() {
+                    return None;
+                }
                 let mut proof = Box::pin(access.current_operation_effects(
                     operation,
                     revision,
@@ -1376,21 +1379,18 @@ impl McpActionService {
                 version,
                 verification,
             } => {
-                let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
-                    scope.binding.workspace
-                else {
-                    return None;
-                };
-                if scope.anchor.repository_id != Some(repository)
-                    || scope.anchor.worktree_id.is_some()
-                    || access.selected_task.is_some()
-                    || slots < 3
-                {
+                if slots < 3 {
                     return None;
                 }
+                let shard = match physical_selection()? {
+                    Scope::Repository { repository_id } => (repository_id, None),
+                    Scope::Worktree { worktree_id } => {
+                        (scope.anchor.repository_id?, Some(worktree_id))
+                    }
+                    _ => return None,
+                };
                 let (query, mut rows, mut path) =
-                    Box::pin(access.selected_lineage(id, version, repository, verification))
-                        .await?;
+                    Box::pin(access.selected_lineage(id, version, shard, verification)).await?;
                 if verification {
                     rows.extend(
                         Box::pin(access.verify_lineage(
@@ -1405,7 +1405,9 @@ impl McpActionService {
                 }
                 Some((rows, path))
             }
-            WorkRelation::SnapshotVerification(snapshot) => {
+            WorkRelation::SnapshotVerification(snapshot)
+                if slots >= 2 && scope.anchor.task_id.is_none() =>
+            {
                 Box::pin(access.snapshot_verification(
                     physical_selection()?,
                     snapshot,
@@ -1415,49 +1417,33 @@ impl McpActionService {
                 ))
                 .await
             }
-            WorkRelation::AttemptResult(..) | WorkRelation::ProcedureUsage(..) => {
-                let evertrace_codex::binding::PublicWorkspace::Repository(repository) =
-                    scope.binding.workspace
-                else {
+            WorkRelation::AttemptResult(attempt, run) if slots >= 3 => {
+                Box::pin(access.current_attempt_result(
+                    &self.search_index,
+                    (physical_selection()?, attempt, run),
+                    &self.runtime_snapshot.cas_dir,
+                    archive,
+                ))
+                .await
+            }
+            WorkRelation::ProcedureUsage(procedure, usage, evidence)
+                if slots > usize::from(relation.hops()) =>
+            {
+                let Scope::Repository { repository_id } = physical_selection()? else {
                     return None;
                 };
-                if scope.anchor.repository_id != Some(repository)
-                    || scope.anchor.worktree_id.is_some()
-                    || access.selected_task.is_some()
-                {
-                    return None;
-                }
-                match relation {
-                    WorkRelation::ProcedureUsage(procedure, usage, evidence)
-                        if slots > usize::from(relation.hops()) =>
-                    {
-                        Box::pin(access.selected_procedure_usage(
-                            repository,
-                            procedure,
-                            usage,
-                            evidence,
-                            (&self.runtime_snapshot.cas_dir, archive),
-                        ))
-                        .await
-                    }
-                    WorkRelation::AttemptResult(attempt, run) if slots >= 3 => {
-                        Box::pin(access.current_attempt_result(
-                            &self.search_index,
-                            (
-                                evertrace_domain::query::MemoryScopeSelection::Repository {
-                                    repository_id: repository,
-                                },
-                                attempt,
-                                run,
-                            ),
-                            &self.runtime_snapshot.cas_dir,
-                            archive,
-                        ))
-                        .await
-                    }
-                    _ => None,
-                }
+                Box::pin(access.selected_procedure_usage(
+                    repository_id,
+                    procedure,
+                    usage,
+                    evidence,
+                    (&self.runtime_snapshot.cas_dir, archive),
+                ))
+                .await
             }
+            WorkRelation::SnapshotVerification(_)
+            | WorkRelation::AttemptResult(..)
+            | WorkRelation::ProcedureUsage(..) => None,
             WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,
                 task,
