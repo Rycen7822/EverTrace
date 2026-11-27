@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 40;
+const SEARCH_HIT_ORDER_REVISION: u32 = 41;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -43,11 +43,15 @@ fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
 
 fn lineage_anchor(
     selection: MemoryScopeSelection,
+    repository: Option<RepositoryId>,
     facets: &QueryFacetSet,
     index: &export::SearchReadIndex<'_>,
 ) -> Option<LineageQuery> {
-    let MemoryScopeSelection::Repository { repository_id } = selection else {
-        return None;
+    let repository = repository?;
+    let worktree = match selection {
+        MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
+        MemoryScopeSelection::Repository { .. } => None,
+        _ => return None,
     };
     let [anchor] = facets.target_anchors.as_slice() else {
         return None;
@@ -85,7 +89,8 @@ fn lineage_anchor(
         return None;
     }
     Some(LineageQuery {
-        repository: repository_id,
+        repository,
+        worktree,
         revision: revision.to_owned(),
         current,
         requested,
@@ -1891,7 +1896,8 @@ impl HumanGovernanceService {
             {
                 checks.insert(anchor.to_string());
             }
-            let lineage_query = lineage_anchor(query.selection, &query.facets, &index);
+            let lineage_query =
+                lineage_anchor(query.selection, selected_repository, &query.facets, &index);
             let mut lineage_checks = BTreeSet::new();
             for hit in cursor.after.iter().chain(&cursor.remaining) {
                 if matches!(
@@ -2256,8 +2262,10 @@ impl HumanGovernanceService {
             } else {
                 None
             };
-            let pinned_lineage = lineage_anchor(query.selection, &protected.facets, &index);
-            let exact_lineage = matches!(query.selection, MemoryScopeSelection::Repository { .. })
+            let repository = selected_repository.ok().flatten();
+            let pinned_lineage =
+                lineage_anchor(query.selection, repository, &protected.facets, &index);
+            let exact_lineage = repository.is_some()
                 && closed_exact_anchor(&protected.text, &protected.facets).is_some_and(|anchor| {
                     (parse_transition_revision(anchor).is_some()
                         || anchor

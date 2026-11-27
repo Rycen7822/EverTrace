@@ -1190,6 +1190,7 @@ pub(crate) const LINEAGE_RELATIONS: [&str; 2] = [
 
 pub(crate) struct LineageQuery {
     pub repository: evertrace_domain::ids::RepositoryId,
+    pub worktree: Option<evertrace_domain::ids::WorktreeId>,
     pub revision: String,
     pub current: bool,
     pub requested: [bool; 2],
@@ -1672,6 +1673,7 @@ impl SearchReadAccess<'_> {
         };
         let query = LineageQuery {
             repository,
+            worktree: None,
             revision,
             current,
             requested: [!verification, true],
@@ -1707,7 +1709,13 @@ impl SearchReadAccess<'_> {
         else {
             return None;
         };
-        if transition.worktree_transition_id != id || transition.transition_revision != version {
+        if transition.worktree_transition_id != id
+            || transition.transition_revision != version
+            || query.worktree.is_some_and(|tree| {
+                tree != transition.from_worktree_instance_id
+                    || tree != transition.to_worktree_instance_id
+            })
+        {
             return None;
         }
         let tree_in_repository = |tree: evertrace_domain::ids::WorktreeId| {
@@ -1725,15 +1733,12 @@ impl SearchReadAccess<'_> {
         };
         tree_in_repository(transition.from_worktree_instance_id)?;
         tree_in_repository(transition.to_worktree_instance_id)?;
+        let mut source =
+            evertrace_store::query::canonical_lineage_source(&row, query.repository, query.current)
+                .ok()?;
+        source.worktree_id = query.worktree.map(|tree| tree.to_string());
         let mut result = RelationRead {
-            rows: vec![
-                evertrace_store::query::canonical_lineage_source(
-                    &row,
-                    query.repository,
-                    query.current,
-                )
-                .ok()?,
-            ],
+            rows: vec![source],
             edges: Vec::new(),
             missing: BTreeSet::new(),
         };
