@@ -32,7 +32,10 @@ impl JournalAdmissionState {
         let Some((_, current)) = self.source_catalog_entry(source) else {
             return Ok(None);
         };
-        Ok(self.source_catalog_visible(current)?.then_some(current))
+        let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
+        Ok(self
+            .source_catalog_visible(current, &deletions)?
+            .then_some(current))
     }
 
     fn source_catalog_candidates(
@@ -70,13 +73,22 @@ impl JournalAdmissionState {
     fn source_catalog_visible(
         &self,
         current: &crate::SessionImportCurrent,
+        deletions: &ProductDeletionIds,
+    ) -> Result<bool, StoreError> {
+        self.source_product_visible(
+            crate::session_import::current_row(current, PROJECTION_GENERATION)?,
+            deletions,
+        )
+    }
+
+    fn source_product_visible(
+        &self,
+        row: ObjectRow,
+        deletions: &ProductDeletionIds,
     ) -> Result<bool, StoreError> {
         Ok(!filter_product_rows(
-            vec![crate::session_import::current_row(
-                current,
-                PROJECTION_GENERATION,
-            )?],
-            &product_deletion_ids(&self.deletions, &self.scenario_core),
+            vec![row],
+            deletions,
             &self.scope_purges,
             self.repository_closures.values(),
         )?
@@ -285,7 +297,6 @@ impl JournalAdmissionState {
             return Ok(O::Page(Box::new(page)));
         }
         let mut task_sources = BTreeSet::new();
-        let mut related = BTreeSet::new();
         if let Selection::Task { task_id } = query.selection {
             let mut bytes = 0;
             for reference in &self
@@ -327,21 +338,28 @@ impl JournalAdmissionState {
                     || (current.metadata.resolved_repository_instance_id.is_none()
                         && current.metadata.resolved_worktree_instance_id.is_none()))
         };
-        // Only candidate catalogue sources need retained-scope proof. Reuse the source range index;
-        // unrelated Hook/other evidence and protected presentations are never walked.
-        if !matches!(query.selection, Selection::All | Selection::Global) {
-            for (_, current) in self.source_catalog_candidates(query) {
-                if !check()? {
-                    return Ok(O::TooLarge);
-                }
-                if !catalogue_matches(current) {
-                    continue;
-                }
-                let direct = self.source_catalog_basis(current, query.selection, &task_sources)?;
-                let unassigned = query.selection == Selection::Unassigned;
-                if (unassigned && direct.is_none()) || (!unassigned && direct.is_some()) {
-                    continue;
-                }
+        let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
+        let unassigned = query.selection == Selection::Unassigned;
+        let mut retained_matches = 0;
+        let mut cursor_visible = after.is_none();
+        let mut selected = Vec::with_capacity(usize::from(limit) + 1);
+        let mut matching_count = 0_u64;
+        for (key, current) in self.source_catalog_candidates(query) {
+            if !check()? {
+                return Ok(O::TooLarge);
+            }
+            if !catalogue_matches(current) {
+                continue;
+            }
+            let direct = self.source_catalog_basis(current, query.selection, &task_sources)?;
+            let needs_retained = match query.selection {
+                Selection::All | Selection::Global => false,
+                Selection::Unassigned => direct.is_some(),
+                _ => direct.is_none(),
+            };
+            // Consult only this instance's retained proofs; directory metadata need not read source bytes.
+            let mut retained = false;
+            if needs_retained {
                 let source = current.source_instance();
                 let prefix = format!("{source}@");
                 'source_records: for (_, ranges) in self
@@ -382,12 +400,13 @@ impl JournalAdmissionState {
                             .source_observations
                             .get(&receipt.source_observation_id)
                             .ok_or(StoreError::StoreCorrupt)?;
-                        if !self
-                            .capture_product_rows(vec![source_observation_row(observation, *seq)?])?
-                            .is_empty()
-                        {
-                            related.insert(source.clone());
-                            if related.len() > READ_DEPENDENCY_LIMIT {
+                        if self.source_product_visible(
+                            source_observation_row(observation, *seq)?,
+                            &deletions,
+                        )? {
+                            retained = true;
+                            retained_matches += 1;
+                            if retained_matches > READ_DEPENDENCY_LIMIT {
                                 return Ok(O::TooLarge);
                             }
                             break 'source_records;
@@ -395,40 +414,16 @@ impl JournalAdmissionState {
                     }
                 }
             }
-        }
-        let matches = |current: &crate::SessionImportCurrent| -> Result<Option<Basis>, StoreError> {
-            if !catalogue_matches(current) {
-                return Ok(None);
-            }
-            let direct = self.source_catalog_basis(current, query.selection, &task_sources)?;
-            let retained = related.contains(&current.source_instance());
-            Ok(if query.selection == Selection::Unassigned {
+            let basis = if unassigned {
                 if retained { None } else { direct }
             } else {
                 direct.or_else(|| retained.then_some(Basis::RetainedRecord))
-            })
-        };
-        if let Some(key) = after {
-            let current = self
-                .session_imports
-                .get(key)
-                .ok_or(StoreError::InvalidInput)?;
-            if matches(current)?.is_none() || !self.source_catalog_visible(current)? {
-                return Err(StoreError::InvalidInput);
-            }
-        }
-        let mut selected = Vec::with_capacity(usize::from(limit) + 1);
-        let mut matching_count = 0_u64;
-        for (key, current) in self.source_catalog_candidates(query) {
-            if !check()? {
-                return Ok(O::TooLarge);
-            }
-            let Some(basis) = matches(current)? else {
-                continue;
             };
-            if !self.source_catalog_visible(current)? {
+            let Some(basis) = basis else { continue };
+            if !self.source_catalog_visible(current, &deletions)? {
                 continue;
             }
+            cursor_visible |= after == Some(key.as_str());
             matching_count = matching_count
                 .checked_add(1)
                 .ok_or(StoreError::StoreCorrupt)?;
@@ -437,6 +432,9 @@ impl JournalAdmissionState {
             {
                 selected.push((key, current, basis));
             }
+        }
+        if !cursor_visible {
+            return Err(StoreError::InvalidInput);
         }
         if selected.len() > usize::from(limit) {
             selected.truncate(usize::from(limit));
