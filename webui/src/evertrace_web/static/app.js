@@ -809,6 +809,9 @@ function followRecord(item, restore = null) {
       compiled: current.compiled ? { ...current.compiled } : null,
     },
     scroll: $("detail-body").scrollTop,
+    content: state.content
+      ? { representation: state.content.representation, after: state.content.after, requestId: state.content.requestId }
+      : null,
     links: state.links ? { after: state.links.after, frontier: state.links.frontier } : null,
     revisions: state.revisions
       ? { after: state.revisions.after, frontier: state.revisions.frontier }
