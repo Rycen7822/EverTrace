@@ -327,7 +327,7 @@ def _archive_progress(query, facts):
         status, label = "unprocessed", "尚无已提交导入水位"
     else:
         status, label = "partial", "仅有部分已提交区间"
-    return {"status":status, "label":label, "notes":notes}
+    return {"status":status, "label":label, "notes":notes, "capture_gaps":facts.get("capture_gaps")}
 
 
 async def read_source_archive(backend, query, after=None, frontier=None, limit=32):

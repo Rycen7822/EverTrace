@@ -3,6 +3,8 @@ use super::*;
 use evertrace_domain::{query::HumanContentState, source::*};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
+const ARCHIVE_GAP_LOOKAHEAD: usize = 32;
+
 /// Native-only authorization inputs; source receipt text/payloads never enter a metadata batch.
 #[derive(Debug)]
 pub struct SourceArchiveMetadataContext {
@@ -47,6 +49,7 @@ impl JournalAdmissionState {
                 .source_watermarks
                 .get(instance.as_str())
                 .is_some_and(|state| state.revision_admissions.contains_key(revision)),
+            capture_gaps: None,
         }
     }
 
@@ -338,6 +341,63 @@ impl JournalAdmissionState {
                         }
                     }
                 }
+                // Only the current source has retained restrictions for attempted bytes
+                // without receipts. A filtered range is not a whole-archive authorization.
+                if from_sequence.is_none()
+                    && until_sequence.is_none()
+                    && source_revision == &current.metadata.source_revision
+                    && current.source_instance_id.is_some()
+                {
+                    // The importer's durable spool ID includes exact instance, revision and byte
+                    // coordinates. Old session-only IDs have no such prefix and do not qualify.
+                    let prefix = format!(
+                        "gap:session-import-{source_instance_id}-{}-",
+                        source_revision.as_str()
+                    );
+                    let session_source = format!("session:{}", current.session_id);
+                    let mut observed = [false; 2];
+                    for (id, (gap, _)) in self
+                        .capture_gaps
+                        .range(prefix.clone()..)
+                        .take_while(|(key, _)| key.starts_with(&prefix))
+                        .take(ARCHIVE_GAP_LOOKAHEAD)
+                    {
+                        check()?;
+                        if std::time::Instant::now() >= deadline {
+                            return Ok(O::TooLarge);
+                        }
+                        let Some((start, end)) = id
+                            .strip_prefix(&prefix)
+                            .and_then(|suffix| suffix.split_once('-'))
+                        else {
+                            continue;
+                        };
+                        let (Some(start), Some(end)) =
+                            (canonical_coordinate(start), canonical_coordinate(end))
+                        else {
+                            continue;
+                        };
+                        if gap.source_ref == session_source
+                            && gap.session_ref == current.session_id
+                            && gap.provenance == evertrace_domain::evidence::ReconciliationProvenance::EmergencyMarker
+                            && end <= current.metadata.file_size
+                            && end.checked_sub(start).and_then(|length| length.checked_sub(1)) == Some(gap.attempted_bytes)
+                        {
+                            observed[usize::from(gap.reconciled)] = true;
+                            if observed == [true, true] {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(progress) = context.page.progress.as_mut() {
+                        progress.capture_gaps = match observed {
+                            [true, true] => Some(SourceArchiveCaptureGaps::Both),
+                            [true, false] => Some(SourceArchiveCaptureGaps::Unresolved),
+                            [false, true] => Some(SourceArchiveCaptureGaps::Reconciled),
+                            [false, false] => None,
+                        };
+                    }
+                }
                 context.scope_rows = scope_rows.into_values().collect();
                 context.references = scopes.into_values().collect();
                 context.page.state = HumanContentState::Ready;
@@ -347,4 +407,9 @@ impl JournalAdmissionState {
         }
         Ok(O::Page(Box::new(context)))
     }
+}
+
+fn canonical_coordinate(value: &str) -> Option<u64> {
+    let number = value.parse::<u64>().ok()?;
+    (number.to_string() == value).then_some(number)
 }

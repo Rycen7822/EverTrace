@@ -374,7 +374,16 @@ pub enum SourceArchiveMetadataEntries {
     Records { records: Vec<SourceRecordMetadata> },
 }
 
-/// Committed coordinates and last observed metadata, not current-file access or a capture-gap proof.
+/// Positive gap evidence, not an exhaustive assessment of capture coverage.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceArchiveCaptureGaps {
+    Unresolved,
+    Reconciled,
+    Both,
+}
+
+/// Committed coordinates and last observed metadata, not proof of current-file access.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceArchiveProgress {
@@ -391,6 +400,9 @@ pub struct SourceArchiveProgress {
     pub forward_commitment: bool,
     pub earlier_commitment: bool,
     pub replacement_recorded: bool,
+    /// Only markers bound to this exact revision; absence is not a completeness claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_gaps: Option<SourceArchiveCaptureGaps>,
 }
 
 impl SourceArchiveProgress {
@@ -410,6 +422,7 @@ impl SourceArchiveProgress {
             })
             && (!self.forward_commitment || self.confirmed_through.is_some())
             && (!self.earlier_commitment || self.earlier_through.is_some())
+            && (self.capture_gaps.is_none() || self.observed_file_bytes.is_some())
     }
 }
 

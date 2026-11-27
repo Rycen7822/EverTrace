@@ -26,6 +26,14 @@
 {% for note in page.progress.notes %}<p>{{ note }}</p>{% endfor %}
 <p>分页结束不是原文件 EOF。未处理区间不等于已证 capture gap；缺口是否存在或已调和，要看独立入账证据，不能只凭序号差补结论。</p>
 </section>
+{% if page.progress.capture_gaps %}
+<section class="reading-note" data-capture-gap-evidence="{{ page.progress.capture_gaps }}">
+<h3>已入账的捕获缺口</h3>
+{% if page.progress.capture_gaps in ('unresolved', 'both') %}<p>该来源修订有尚未调和的缺口标记。</p>{% endif %}
+{% if page.progress.capture_gaps in ('reconciled', 'both') %}<p>该来源修订有已调和的缺口标记。</p>{% endif %}
+<p>这里仅展示已证实归属的标记，不判断原文件末尾，也不证明该修订的完整覆盖。</p>
+</section>
+{% endif %}
 {% endif %}
 <form id="archive-range" class="time-filter">
   <label>原生序号起点（含）<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
