@@ -1887,6 +1887,7 @@ impl JournalWriter {
                             | "segmentation_correction"
                             | "execution_lane"
                             | "capture_receipt"
+                            | "procedure_negative_evidence"
                     )
                 ) {
                 Some(

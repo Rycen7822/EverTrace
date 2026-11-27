@@ -450,6 +450,49 @@ impl JournalAdmissionState {
                     refs.insert(format!("{id}@{}", lane.lane_revision));
                 }
             }
+            Some(JournalPayload::ProcedureNegativeEvidenceRecorded(negative)) => {
+                // Initial review is part of the admitting batch and pins the Usage used for attribution.
+                let head = self
+                    .procedure
+                    .current_negative_review(negative.negative_evidence_id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let Some((review, seq)) =
+                    revision_at(head, fence()?, &mut budget, cancelled, deadline, |review| {
+                        review
+                            .predecessor_review_event_id
+                            .and_then(|id| self.procedure.negative_review_revision(id))
+                            .filter(|(event, _)| {
+                                event.negative_evidence_id == negative.negative_evidence_id
+                            })
+                    })?
+                else {
+                    return Ok(O::TooLarge);
+                };
+                if *seq <= root.source_event_seq
+                    || review.review_generation != 1
+                    || review.status
+                        != evertrace_domain::procedure::ProcedureNegativeReviewStatus::Pending
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                let mut pinned = review.evidence_refs.iter().filter(|reference| {
+                    reference
+                        .parse()
+                        .ok()
+                        .and_then(|id| self.procedure.usage_revision(id))
+                        .is_some_and(|usage| {
+                            usage.procedure_usage_id == negative.procedure_usage_id
+                                && usage.procedure_revision_id == negative.procedure_revision_id
+                        })
+                });
+                let usage = pinned
+                    .next()
+                    .filter(|_| pinned.next().is_none())
+                    .ok_or(StoreError::StoreCorrupt)?;
+                refs.remove(&negative.procedure_usage_id.to_string());
+                refs.insert(usage.clone());
+                refs.insert(review.review_event_id.to_string());
+            }
             _ => {}
         }
         for id in artifact_refs {

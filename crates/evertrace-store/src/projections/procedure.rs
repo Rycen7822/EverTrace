@@ -1044,6 +1044,20 @@ impl ProcedureState {
             .map(|(value, seq)| (value, *seq))
     }
 
+    pub(super) fn current_negative_review(
+        &self,
+        id: ProcedureNegativeEvidenceId,
+    ) -> Option<&(ProcedureNegativeReviewEvent, u64)> {
+        self.current_negative_reviews.get(&id)
+    }
+
+    pub(super) fn negative_review_revision(
+        &self,
+        id: RevisionId,
+    ) -> Option<&(ProcedureNegativeReviewEvent, u64)> {
+        self.negative_reviews.get(&id)
+    }
+
     pub(super) fn negative_review_entries(
         &self,
     ) -> impl Iterator<Item = (&ProcedureNegativeReviewEvent, u64)> {
