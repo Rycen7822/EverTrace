@@ -1737,8 +1737,7 @@ impl McpActionService {
         archive_budget: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::read_context::{
-            check_relation_archive, operation_binding_read, operation_binding_references,
-            physical_read_index, select_operation_binding,
+            operation_binding_references, physical_read_index, select_operation_binding,
         };
         use evertrace_domain::query::MemoryScopeSelection as Selection;
         let read = async {
@@ -1787,77 +1786,16 @@ impl McpActionService {
                 loaded.frontier,
                 access.deadline,
             )?;
-            let mut binding = evertrace_store::query::canonical_work_binding_source(row).ok()?;
-            let reference = binding.candidate_id.as_deref()?;
-            let closure = access
-                .check_binding_in_scope(reference, selected_scope)
-                .await
-                .ok()?;
-            let row = closure.selected.as_ref()?;
-            let index = physical_read_index(&closure.rows);
-            let proof = operation_binding_read(row, &index)?;
-            let operands = proof.scoped_operands(selected_scope, &mut binding)?;
-            if operands.len() != 2 {
-                return None;
-            }
-            if anchor
-                .task_id
-                .is_some_and(|id| binding.task_id.as_deref() != Some(id.to_string().as_str()))
-                || anchor.repository_id.is_some_and(|id| {
-                    binding.repository_id.as_deref() != Some(id.to_string().as_str())
-                })
-            {
-                return None;
-            }
-            for operand in &operands {
-                access
-                    .check_current(
-                        operand.source_ref.as_deref()?,
-                        operand.candidate_id.as_deref()?,
-                        operand.object_kind.as_deref()?,
-                    )
-                    .await
-                    .ok()?;
-            }
-            if !check_relation_archive(
-                &proof.physical_sources,
-                &self.writer,
-                &self.runtime_snapshot.cas_dir,
-                &index,
-                archive_budget,
-                access.deadline,
-            )
-            .await
-            {
-                return None;
-            }
-            let assignment_sources = proof
-                .sources
-                .difference(&proof.physical_sources)
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            if !assignment_sources.is_empty()
-                && !check_relation_archive(
-                    &assignment_sources,
-                    &self.writer,
+            access
+                .verified_operation_binding(
+                    row,
+                    selected_scope,
+                    (anchor.task_id, anchor.repository_id),
                     &self.runtime_snapshot.cas_dir,
-                    &index,
                     archive_budget,
-                    access.deadline,
                 )
                 .await
-            {
-                return None;
-            }
-            let (mut rows, mut path) = proof.effect_path(operands)?;
-            path.edges.push((
-                binding.candidate_id.clone()?,
-                path.rows.get(1)?.candidate_id.clone()?,
-                crate::search::BINDING_EFFECT_RELATION.into(),
-            ));
-            rows.push(row.clone());
-            path.rows.push(binding);
-            Some((rows, path))
+                .map(|proof| (proof.rows, proof.path))
         };
         tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), read)
             .await

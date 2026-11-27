@@ -12,15 +12,16 @@ use crate::search::read_context::{
     RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchReadAccess, check_relation_archive,
     check_research_archive, current_operation_binding, current_workstream_episode,
     episode_assignment_sources, global_support_path, operation_binding_read,
-    repository_operation_read, search_observation_access,
+    operation_binding_references, repository_operation_read, search_observation_access,
+    select_operation_binding,
 };
 
 use crate::search::{
-    EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION, TASK_WORKSTREAM_RELATION,
-    WORKSTREAM_EPISODE_RELATION, WorkRelation,
+    BINDING_EFFECT_RELATION, EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION,
+    TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 36;
+const SEARCH_HIT_ORDER_REVISION: u32 = 37;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -198,6 +199,16 @@ fn scoped_work_anchor(
     }
     if facets.temporal_mode != TemporalMode::Current {
         return None;
+    }
+    if (kinds == [OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION]
+        || kinds == [BINDING_EFFECT_RELATION, OPERATION_EFFECT_RELATION])
+        && facets.polarity == Polarity::Positive
+        && matches!(
+            selection,
+            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+        )
+    {
+        return anchor.parse().ok().map(WorkRelation::OperationBinding);
     }
     if kinds == [WORKSTREAM_EPISODE_RELATION] && facets.polarity == Polarity::Positive {
         anchor.parse().ok().map(WorkRelation::WorkstreamEpisode)
@@ -1578,6 +1589,39 @@ impl HumanGovernanceService {
             config_hash: self.effective_config_hash,
             deadline,
         };
+        if let WorkRelation::OperationBinding(operation) = relation {
+            let key = operation.to_string();
+            if let Some(references) =
+                operation_binding_references(search, &key, snapshot.frontier).await
+                && let Some(row) = select_operation_binding(
+                    operation,
+                    &references,
+                    index,
+                    snapshot.frontier,
+                    deadline,
+                )
+                && let Some(proof) = Box::pin(access.verified_operation_binding(
+                    row,
+                    selection,
+                    (None, None),
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await
+            {
+                return Some(proof);
+            }
+            let mut proof = Box::pin(access.current_operation_effects(
+                operation,
+                None,
+                selection,
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await?;
+            proof.path.missing.insert(BINDING_EFFECT_RELATION);
+            return Some(proof);
+        }
         if let WorkRelation::OperationEffects(operation, revision) = relation {
             return Box::pin(access.current_operation_effects(
                 operation,
@@ -2609,17 +2653,19 @@ impl HumanGovernanceService {
                     refs.retain(|id| !proof.contains(id));
                 }
             }
-            if !matches!(
-                query.selection,
-                MemoryScopeSelection::Global | MemoryScopeSelection::Unassigned
-            ) && let Some(row) = current_operation_binding(
-                &search,
-                &index,
-                &protected.facets,
-                snapshot.frontier,
-                deadline,
-            )
-            .await
+            if work_path.is_none()
+                && !matches!(
+                    query.selection,
+                    MemoryScopeSelection::Global | MemoryScopeSelection::Unassigned
+                )
+                && let Some(row) = current_operation_binding(
+                    &search,
+                    &index,
+                    &protected.facets,
+                    snapshot.frontier,
+                    deadline,
+                )
+                .await
                 && self
                     .readable_search_row(&snapshot, row, &index, None, deadline)
                     .await

@@ -1564,6 +1564,89 @@ impl SearchReadAccess<'_> {
         })
     }
 
+    /// Shared read proof for a nominated current binding; the caller chooses the scope, never the endpoints.
+    pub(crate) async fn verified_operation_binding(
+        &self,
+        nominated: &ObjectRow,
+        selection: evertrace_domain::query::MemoryScopeSelection,
+        required_scope: (
+            Option<evertrace_domain::ids::TaskId>,
+            Option<evertrace_domain::ids::RepositoryId>,
+        ),
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<ScopedWorkRead> {
+        let mut source = evertrace_store::query::canonical_work_binding_source(nominated).ok()?;
+        let reference = source.candidate_id.as_deref()?;
+        let closure = self
+            .check_binding_in_scope(reference, selection)
+            .await
+            .ok()?;
+        let binding = closure.selected.as_ref()?;
+        let index = physical_read_index(&closure.rows);
+        let proof = operation_binding_read(binding, &index)?;
+        let operands = proof.scoped_operands(selection, &mut source)?;
+        let (task, repository) = required_scope;
+        if operands.len() != 2
+            || task.is_some_and(|id| source.task_id.as_deref() != Some(id.to_string().as_str()))
+            || repository
+                .is_some_and(|id| source.repository_id.as_deref() != Some(id.to_string().as_str()))
+        {
+            return None;
+        }
+        for operand in &operands {
+            self.check_current(
+                operand.source_ref.as_deref()?,
+                operand.candidate_id.as_deref()?,
+                operand.object_kind.as_deref()?,
+            )
+            .await
+            .ok()?;
+        }
+        let assignment_sources: BTreeSet<_> = proof
+            .sources
+            .difference(&proof.physical_sources)
+            .cloned()
+            .collect();
+        if !check_relation_archive(
+            &proof.physical_sources,
+            self.writer,
+            cas_dir,
+            &index,
+            budget,
+            self.deadline,
+        )
+        .await
+            || (!assignment_sources.is_empty()
+                && !check_relation_archive(
+                    &assignment_sources,
+                    self.writer,
+                    cas_dir,
+                    &index,
+                    budget,
+                    self.deadline,
+                )
+                .await)
+        {
+            return None;
+        }
+        let archive_sources = proof.sources.clone();
+        let (mut rows, mut path) = proof.effect_path(operands)?;
+        path.edges.push((
+            source.candidate_id.clone()?,
+            path.rows.get(1)?.candidate_id.clone()?,
+            super::BINDING_EFFECT_RELATION.into(),
+        ));
+        rows.push(binding.clone());
+        path.rows.push(source);
+        Some(ScopedWorkRead {
+            rows,
+            path,
+            archive_sources,
+            ..Default::default()
+        })
+    }
+
     pub(crate) async fn selected_lineage(
         &self,
         id: evertrace_domain::ids::WorktreeTransitionId,
