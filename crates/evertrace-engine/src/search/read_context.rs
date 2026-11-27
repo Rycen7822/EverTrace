@@ -2251,6 +2251,7 @@ impl SearchReadAccess<'_> {
         &self,
         selection: MemoryScopeSelection,
         id: evertrace_domain::ids::WorktreeSnapshotId,
+        current_only: bool,
         slots: usize,
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
@@ -2293,8 +2294,14 @@ impl SearchReadAccess<'_> {
         };
         let mut rows = vec![row];
         rows.extend(
-            self.verify_lineage((repository, true), &mut path, slots, cas_dir, budget)
-                .await,
+            self.verify_lineage(
+                (repository, current_only),
+                &mut path,
+                slots,
+                cas_dir,
+                budget,
+            )
+            .await,
         );
         Some((rows, path))
     }

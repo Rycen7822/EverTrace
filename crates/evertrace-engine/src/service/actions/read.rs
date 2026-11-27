@@ -227,7 +227,7 @@ impl McpActionService {
             work_relation,
             Some(
                 WorkRelation::Transition { .. }
-                    | WorkRelation::SnapshotVerification(_)
+                    | WorkRelation::SnapshotVerification { .. }
                     | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
                     | WorkRelation::AttemptResult(..)
@@ -405,7 +405,7 @@ impl McpActionService {
                             work_relation,
                             Some(
                                 WorkRelation::AttemptResult(..)
-                                    | WorkRelation::SnapshotVerification(_)
+                                    | WorkRelation::SnapshotVerification { .. }
                             )
                         )
                     {
@@ -1407,12 +1407,13 @@ impl McpActionService {
                 }
                 Some((rows, path))
             }
-            WorkRelation::SnapshotVerification(snapshot)
+            WorkRelation::SnapshotVerification { id, current_only }
                 if slots >= 2 && scope.anchor.task_id.is_none() =>
             {
                 Box::pin(access.snapshot_verification(
                     physical_selection()?,
-                    snapshot,
+                    id,
+                    current_only,
                     slots,
                     &self.runtime_snapshot.cas_dir,
                     archive,
@@ -1447,7 +1448,7 @@ impl McpActionService {
                 ))
                 .await
             }
-            WorkRelation::SnapshotVerification(_)
+            WorkRelation::SnapshotVerification { .. }
             | WorkRelation::AttemptResult(..)
             | WorkRelation::ProcedureUsage(..) => None,
             WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(

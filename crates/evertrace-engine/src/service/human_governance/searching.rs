@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 47;
+const SEARCH_HIT_ORDER_REVISION: u32 = 48;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -208,14 +208,20 @@ fn scoped_work_anchor(
     let anchor = closed_exact_anchor(text, facets)?;
     if kinds == [SNAPSHOT_VERIFICATION_RESULT]
         && facets.polarity == Polarity::Positive
-        && facets.temporal_mode == TemporalMode::Current
+        && matches!(
+            facets.temporal_mode,
+            TemporalMode::Current | TemporalMode::Any
+        )
         && facets.lifecycle_boundary == LifecycleBoundary::Any
         && matches!(
             selection,
             MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
         )
     {
-        return anchor.parse().ok().map(WorkRelation::SnapshotVerification);
+        return Some(WorkRelation::SnapshotVerification {
+            id: anchor.parse().ok()?,
+            current_only: facets.temporal_mode == TemporalMode::Current,
+        });
     }
     if kinds == [OPERATION_EFFECT_RELATION]
         && facets.polarity == Polarity::Positive
@@ -1723,10 +1729,11 @@ impl HumanGovernanceService {
             ))
             .await;
         }
-        if let WorkRelation::SnapshotVerification(snapshot) = relation {
+        if let WorkRelation::SnapshotVerification { id, current_only } = relation {
             let (rows, path) = Box::pin(access.snapshot_verification(
                 selection,
-                snapshot,
+                id,
+                current_only,
                 NATIVE_SEARCH_CANDIDATES as usize,
                 &runtime.cas_dir,
                 archive,
@@ -1969,14 +1976,16 @@ impl HumanGovernanceService {
             let work_relation = scoped_work_anchor(query.selection, &query.text, &query.facets);
             let mut lineage_checks = BTreeSet::new();
             for hit in cursor.after.iter().chain(&cursor.remaining) {
-                if !matches!(work_relation, Some(WorkRelation::SnapshotVerification(_)))
-                    && (matches!(
-                        hit.object_kind.as_deref(),
-                        Some("worktree_transition" | "worktree_snapshot")
-                    ) || (hit.object_kind.as_deref() == Some("result_evidence")
-                        && lineage_query
-                            .as_ref()
-                            .is_some_and(|query| query.verification)))
+                if !matches!(
+                    work_relation,
+                    Some(WorkRelation::SnapshotVerification { .. })
+                ) && (matches!(
+                    hit.object_kind.as_deref(),
+                    Some("worktree_transition" | "worktree_snapshot")
+                ) || (hit.object_kind.as_deref() == Some("result_evidence")
+                    && lineage_query
+                        .as_ref()
+                        .is_some_and(|query| query.verification)))
                 {
                     lineage_checks.insert(hit.access_reference());
                     continue;
