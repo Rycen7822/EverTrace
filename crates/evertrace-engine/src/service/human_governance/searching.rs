@@ -684,7 +684,8 @@ fn unavailable_exact_source_text(
     reference
         .parse::<evertrace_domain::ids::SourceObservationId>()
         .ok()?;
-    if !readable.contains(reference) {
+    let exclusions = &query.facets.explicit_exclusions;
+    if !readable.contains(reference) || exclusions.iter().any(|excluded| excluded == reference) {
         return None;
     }
     let (receipt, observation) = source_archive(index, reference)?;

@@ -510,6 +510,8 @@ impl<'a> NativeRetrieval<'a> {
             })
             .collect::<Vec<_>>();
         let facets = &self.context.query_facets;
+        let exclusions = &facets.explicit_exclusions;
+        let excluded = |reference: &str| exclusions.iter().any(|value| value == reference);
         let references = facets
             .target_anchors
             .iter()
@@ -524,7 +526,7 @@ impl<'a> NativeRetrieval<'a> {
             )
             .collect::<BTreeSet<_>>();
         for reference in references {
-            if self.sequence_nonmatches.contains(reference) {
+            if excluded(reference) || self.sequence_nonmatches.contains(reference) {
                 continue;
             }
             if !self
@@ -543,7 +545,7 @@ impl<'a> NativeRetrieval<'a> {
         for identifier in facets
             .exact_identifiers
             .iter()
-            .filter(|id| !valid_target_reference(id))
+            .filter(|id| !valid_target_reference(id) && !excluded(id))
         {
             if !self.result.candidates.iter().any(|candidate| {
                 candidate.matches_reference(identifier)
