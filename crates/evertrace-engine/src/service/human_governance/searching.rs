@@ -17,11 +17,11 @@ use crate::search::read_context::{
 };
 
 use crate::search::{
-    BINDING_EFFECT_RELATION, EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION,
+    BINDING_EFFECT_RELATION, EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION, ResearchRelation,
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 49;
+const SEARCH_HIT_ORDER_REVISION: u32 = 50;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -166,9 +166,10 @@ fn scoped_work_anchor(
     }
     let kinds = facets.relation_requirements.as_slice();
     let usage = kinds.first().map(String::as_str) == Some(PROCEDURE_USAGE_RELATION);
+    let attempt_run = kinds == [ATTEMPT_RUN_RELATION];
     let attempt_result = kinds == [ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
         || kinds == [RUN_RESULT_RELATION, ATTEMPT_RUN_RELATION];
-    if usage || attempt_result {
+    if usage || attempt_run || attempt_result {
         let scoped = matches!(
             selection,
             MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
@@ -197,10 +198,17 @@ fn scoped_work_anchor(
         if facets.temporal_mode == TemporalMode::Current
             && let [attempt, run] = facets.target_anchors.as_slice()
         {
-            return Some(WorkRelation::ResearchResult {
-                attempt: Some(attempt.parse().ok()?),
-                run: run.parse().ok()?,
-            });
+            let attempt = attempt.parse().ok()?;
+            let run = run.parse().ok()?;
+            let relation = if attempt_run {
+                if facets.lifecycle_boundary != LifecycleBoundary::Any {
+                    return None;
+                }
+                ResearchRelation::AttemptRun(attempt, run)
+            } else {
+                ResearchRelation::AttemptRunResult(attempt, run)
+            };
+            return Some(WorkRelation::Research(relation));
         }
         // A single Attempt still uses the existing bounded multi-run research path.
         return None;
@@ -232,10 +240,9 @@ fn scoped_work_anchor(
             MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
         )
     {
-        return Some(WorkRelation::ResearchResult {
-            attempt: None,
-            run: anchor.parse().ok()?,
-        });
+        return Some(WorkRelation::Research(ResearchRelation::RunResult(
+            anchor.parse().ok()?,
+        )));
     }
     if kinds == [OPERATION_EFFECT_RELATION]
         && facets.polarity == Polarity::Positive
@@ -1759,10 +1766,10 @@ impl HumanGovernanceService {
                 ..Default::default()
             });
         }
-        if let WorkRelation::ResearchResult { attempt, run } = relation {
+        if let WorkRelation::Research(research) = relation {
             let (rows, path) = Box::pin(access.current_research_relation(
                 search,
-                (selection, attempt, run),
+                (selection, research),
                 &runtime.cas_dir,
                 archive,
             ))

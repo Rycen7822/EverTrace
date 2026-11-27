@@ -305,10 +305,45 @@ pub(crate) enum WorkRelation {
         ProcedureUsageRef,
         Option<ProcedureUsageEvidence>,
     ),
-    ResearchResult {
-        attempt: Option<evertrace_domain::ids::AttemptId>,
-        run: evertrace_domain::ids::ExperimentRunId,
-    },
+    Research(ResearchRelation),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResearchRelation {
+    AttemptRun(
+        evertrace_domain::ids::AttemptId,
+        evertrace_domain::ids::ExperimentRunId,
+    ),
+    RunResult(evertrace_domain::ids::ExperimentRunId),
+    AttemptRunResult(
+        evertrace_domain::ids::AttemptId,
+        evertrace_domain::ids::ExperimentRunId,
+    ),
+}
+
+impl ResearchRelation {
+    pub(crate) fn operands(
+        self,
+    ) -> (
+        Option<evertrace_domain::ids::AttemptId>,
+        evertrace_domain::ids::ExperimentRunId,
+    ) {
+        match self {
+            Self::AttemptRun(attempt, run) | Self::AttemptRunResult(attempt, run) => {
+                (Some(attempt), run)
+            }
+            Self::RunResult(run) => (None, run),
+        }
+    }
+
+    fn kinds(self) -> &'static [&'static str] {
+        use read_context::{ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION};
+        match self {
+            Self::AttemptRun(..) => &[ATTEMPT_RUN_RELATION],
+            Self::RunResult(_) => &[RUN_RESULT_RELATION],
+            Self::AttemptRunResult(..) => &[ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -399,21 +434,25 @@ impl WorkRelation {
         if phrase.eq_ignore_ascii_case("trace procedure usage") {
             return Self::procedure_usage(targets).map(Some);
         }
-        if phrase.eq_ignore_ascii_case("trace attempt result") {
+        let attempt_run = phrase.eq_ignore_ascii_case("trace attempt run");
+        if attempt_run || phrase.eq_ignore_ascii_case("trace attempt result") {
             let [attempt, run] = targets else {
                 return Err(());
             };
-            return Ok(Some(Self::ResearchResult {
-                attempt: Some(attempt.parse().map_err(|_| ())?),
-                run: run.parse().map_err(|_| ())?,
-            }));
+            let attempt = attempt.parse().map_err(|_| ())?;
+            let run = run.parse().map_err(|_| ())?;
+            let relation = if attempt_run {
+                ResearchRelation::AttemptRun(attempt, run)
+            } else {
+                ResearchRelation::AttemptRunResult(attempt, run)
+            };
+            return Ok(Some(Self::Research(relation)));
         }
         if phrase.eq_ignore_ascii_case("trace run result") {
             let [run] = targets else { return Err(()) };
-            return Ok(Some(Self::ResearchResult {
-                attempt: None,
-                run: run.parse().map_err(|_| ())?,
-            }));
+            return Ok(Some(Self::Research(ResearchRelation::RunResult(
+                run.parse().map_err(|_| ())?,
+            ))));
         }
         let relation = explicit_relation_target(input, targets, "trace task workstreams")
             .map(Self::TaskWorkstream)
@@ -463,23 +502,15 @@ impl WorkRelation {
                 evertrace_domain::query::USAGE_OUTCOME_RELATION,
             ],
             Self::ProcedureUsage(..) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
-            Self::ResearchResult {
-                attempt: Some(_), ..
-            } => &[
-                read_context::ATTEMPT_RUN_RELATION,
-                read_context::RUN_RESULT_RELATION,
-            ],
-            Self::ResearchResult { attempt: None, .. } => &[read_context::RUN_RESULT_RELATION],
+            Self::Research(relation) => relation.kinds(),
         }
     }
 
     pub(crate) fn hops(self) -> u8 {
         match self {
+            Self::Research(relation) => relation.kinds().len() as u8,
             Self::WorkstreamAttempt(_)
             | Self::OperationBinding(_)
-            | Self::ResearchResult {
-                attempt: Some(_), ..
-            }
             | Self::ProcedureUsage(_, _, Some(_))
             | Self::Transition {
                 verification: true, ..

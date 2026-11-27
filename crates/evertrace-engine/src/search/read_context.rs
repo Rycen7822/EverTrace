@@ -8,7 +8,7 @@ use std::{
 use evertrace_domain::{
     error::ErrorCode,
     evidence::{EvidenceSurface, SourceInstanceId, SourceReceipt, SourceRevision},
-    ids::{AttemptId, ExperimentRunId, SourceObservationId},
+    ids::{ExperimentRunId, SourceObservationId},
     query::{
         ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MemoryScopeSelection,
         MetadataReadOutcome, RevisionOrderPosition,
@@ -2094,14 +2094,11 @@ impl SearchReadAccess<'_> {
     pub(crate) async fn current_research_relation(
         &self,
         search: &evertrace_store::SearchIndex,
-        (selection, selected_attempt, run_id): (
-            MemoryScopeSelection,
-            Option<AttemptId>,
-            ExperimentRunId,
-        ),
+        (selection, relation): (MemoryScopeSelection, super::ResearchRelation),
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        let (selected_attempt, run_id) = relation.operands();
         let include_attempt = selected_attempt.is_some();
         let (attempt_id, preselected_run) = if let Some(id) = selected_attempt {
             (id, None)
@@ -2135,15 +2132,12 @@ impl SearchReadAccess<'_> {
             _ => return None,
         };
         let mut path = RelationRead {
-            missing: BTreeSet::from([RUN_RESULT_RELATION]),
+            missing: relation.kinds().iter().copied().collect(),
             ..Default::default()
         };
-        if include_attempt {
-            path.missing.insert(ATTEMPT_RUN_RELATION);
-            if let Some(tree) = worktree {
-                path.rows
-                    .push(evertrace_store::query::scoped_research_source(&root, &root, tree).ok()?);
-            }
+        if include_attempt && let Some(tree) = worktree {
+            path.rows
+                .push(evertrace_store::query::scoped_research_source(&root, &root, tree).ok()?);
         }
         let checked = async {
             let record = match preselected_run {
@@ -2162,6 +2156,9 @@ impl SearchReadAccess<'_> {
             path.edges
                 .push((run_key.clone(), attempt_key, ATTEMPT_RUN_RELATION.into()));
             path.missing.remove(ATTEMPT_RUN_RELATION);
+        }
+        if matches!(relation, super::ResearchRelation::AttemptRun(..)) {
+            return Some((vec![root, run_row], path));
         }
         let mut rows = vec![run_row];
         let nominees = async {
