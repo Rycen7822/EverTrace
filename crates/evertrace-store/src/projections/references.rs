@@ -755,9 +755,11 @@ impl JournalAdmissionState {
         {
             refs.remove(value);
         }
-        // A context projection's revision column is its Procedure input, not its own immutable revision.
-        if root.object_kind.as_deref() != Some("procedure_context_effect")
-            && let Some(value) = &root.current_revision_id
+        // These rows borrow their exact input revision; it is a parent link, not a self alias.
+        if !matches!(
+            root.object_kind.as_deref(),
+            Some("procedure_context_effect" | "work_checkpoint")
+        ) && let Some(value) = &root.current_revision_id
         {
             refs.remove(value);
         }
