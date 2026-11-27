@@ -1,6 +1,6 @@
 """Source reading projection and stateless UTF-8 pagination; authority remains in Native exact reads."""
+import asyncio
 import json
-import time
 
 from . import BackendError
 from .backend import _decode
@@ -153,38 +153,41 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
     state, record, total = meta["content_state"], None, None
     if state == "ready":
         maximum = {"recovery_bundle": 65536, "recovery_application_revision": 65536, "experiment_run": 524288}.get(object_kind, _LIMIT)
-        deadline, encoded = time.monotonic()+2, bytearray()
-        while True:
-            if time.monotonic() >= deadline:
-                state = "too_large"
-                break
-            reply = await backend.read_record_window(reference, revision, {"kind": "json"},
-                {"offset": len(encoded), "length": _LIMIT}, identity, selection)
-            if reply["kind"] == "conflict":
-                return reply
-            page = reply["page"]
-            state = page["content_state"]
-            if page["metadata"] != row or page["selection"] != selection:
-                return {"kind": "conflict"}
-            if state != "ready":
-                break
-            if page["info"] != meta["info"]:
-                return {"kind": "conflict"}
-            window = page["window"]
-            total = window["total_bytes"]
-            if total > maximum:
-                state = "too_large"
-                break
-            if window["start"] != len(encoded) or not window["start"] < window["end"] <= total:
-                raise BackendError("invalid_read_response")
-            encoded.extend(window["text"].encode())
-            if window["end"] != len(encoded):
-                raise BackendError("invalid_read_response")
-            if len(encoded) == total:
-                record = _decode(encoded)
-                if not isinstance(record, dict):
-                    raise BackendError("invalid_read_response")
-                break
+        encoded = bytearray()
+        try:
+            async with asyncio.timeout(2) as budget:
+                while True:
+                    reply = await backend.read_record_window(reference, revision, {"kind": "json"},
+                        {"offset": len(encoded), "length": _LIMIT}, identity, selection)
+                    if reply["kind"] == "conflict":
+                        return reply
+                    page = reply["page"]
+                    state = page["content_state"]
+                    if page["metadata"] != row or page["selection"] != selection:
+                        return {"kind": "conflict"}
+                    if state != "ready":
+                        break
+                    if page["info"] != meta["info"]:
+                        return {"kind": "conflict"}
+                    window = page["window"]
+                    total = window["total_bytes"]
+                    if total > maximum:
+                        state = "too_large"
+                        break
+                    if window["start"] != len(encoded) or not window["start"] < window["end"] <= total:
+                        raise BackendError("invalid_read_response")
+                    encoded.extend(window["text"].encode())
+                    if window["end"] != len(encoded):
+                        raise BackendError("invalid_read_response")
+                    if len(encoded) == total:
+                        record = _decode(encoded)
+                        if not isinstance(record, dict):
+                            raise BackendError("invalid_read_response")
+                        break
+                if asyncio.get_running_loop().time() >= budget.when():
+                    raise TimeoutError
+        except TimeoutError as error:
+            raise BackendError("read_deadline") from error
     # Recheck after decoding, under the same Native selection/watermark and current access rules.
     reply = await backend.read_record_window(reference, revision, data_identity=identity, selection=selection)
     if reply["kind"] == "conflict":

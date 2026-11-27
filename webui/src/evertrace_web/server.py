@@ -857,6 +857,8 @@ class App:
             else:
                 return JSONResponse({"error": "read_unavailable"}, status_code=400)
         except BackendError as error:
+            if error.code == "read_deadline":
+                return JSONResponse({"error": "read_deadline"}, status_code=504)
             code = 400 if error.code == "invalid_input" else 503
             return JSONResponse(
                 {"error": "invalid_read" if code == 400 else "daemon_unavailable"}, status_code=code
