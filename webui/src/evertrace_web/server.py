@@ -118,6 +118,8 @@ class App:
             return
         messages = asyncio.Queue(maxsize=1)
         disconnected = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
         started = False
 
         async def incoming():
@@ -131,6 +133,9 @@ class App:
         async def sending(message):
             nonlocal started
             if message["type"] == "http.response.start":
+                # Rendering can finish after the deadline before the event loop runs the timer.
+                if loop.time() >= deadline:
+                    raise TimeoutError
                 started = True
             await send(message)
 
@@ -149,7 +154,7 @@ class App:
         peer = asyncio.create_task(disconnected.wait())
         expired = False
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout_at(deadline):
                 done, _ = await asyncio.wait((operation, reader, peer), return_when=asyncio.FIRST_COMPLETED)
                 if operation in done:
                     await operation
