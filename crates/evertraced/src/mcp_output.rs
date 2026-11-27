@@ -24,9 +24,20 @@ pub(crate) fn present_result(
             .iter()
             .filter_map(|item| item.object_revision_ref.as_ref())
             .collect::<std::collections::BTreeSet<_>>();
+        // The engine can review a named sequence gap even when no operand is a match.
+        let gap_only = refs.is_empty()
+            && fallback.status == McpStatus::Partial
+            && view
+                .evidence_need
+                .temporal_scope
+                .qualifiers
+                .iter()
+                .any(|qualifier| qualifier.source_sequence_ref().is_some())
+            && view.unresolved_gaps.iter().any(|gap| gap.changes_result)
+            && view.validate().is_ok();
         if action == McpAction::Search
             && fallback.freshness == "current"
-            && !refs.is_empty()
+            && (!refs.is_empty() || gap_only)
             && refs.iter().all(|id| reviewed.contains(id))
             && let Ok(text) = serde_json::to_string(&view)
         {

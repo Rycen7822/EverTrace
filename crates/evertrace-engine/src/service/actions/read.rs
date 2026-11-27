@@ -1031,7 +1031,7 @@ impl McpActionService {
                 .collect::<BTreeSet<_>>();
             if relation_view {
                 if let Some(mut grounded) = page.grounded_view
-                    && !grounded.candidate_set.candidate_refs.is_empty()
+                    && (!grounded.candidate_set.candidate_refs.is_empty() || sequence_gaps_reviewed)
                     && grounded
                         .candidate_set
                         .candidate_refs
