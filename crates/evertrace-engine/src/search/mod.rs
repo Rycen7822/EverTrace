@@ -314,6 +314,10 @@ pub(crate) enum ResearchRelation {
         evertrace_domain::ids::AttemptId,
         evertrace_domain::ids::ExperimentRunId,
     ),
+    RecordedAttemptRun(
+        evertrace_domain::revision::RevisionId,
+        evertrace_domain::revision::RevisionId,
+    ),
     RunResult(evertrace_domain::ids::ExperimentRunId),
     AttemptRunResult(
         evertrace_domain::ids::AttemptId,
@@ -322,24 +326,25 @@ pub(crate) enum ResearchRelation {
 }
 
 impl ResearchRelation {
-    pub(crate) fn operands(
+    fn current_operands(
         self,
-    ) -> (
+    ) -> Option<(
         Option<evertrace_domain::ids::AttemptId>,
         evertrace_domain::ids::ExperimentRunId,
-    ) {
+    )> {
         match self {
             Self::AttemptRun(attempt, run) | Self::AttemptRunResult(attempt, run) => {
-                (Some(attempt), run)
+                Some((Some(attempt), run))
             }
-            Self::RunResult(run) => (None, run),
+            Self::RunResult(run) => Some((None, run)),
+            Self::RecordedAttemptRun(..) => None,
         }
     }
 
     fn kinds(self) -> &'static [&'static str] {
         use read_context::{ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION};
         match self {
-            Self::AttemptRun(..) => &[ATTEMPT_RUN_RELATION],
+            Self::AttemptRun(..) | Self::RecordedAttemptRun(..) => &[ATTEMPT_RUN_RELATION],
             Self::RunResult(_) => &[RUN_RESULT_RELATION],
             Self::AttemptRunResult(..) => &[ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION],
         }
@@ -439,12 +444,20 @@ impl WorkRelation {
             let [attempt, run] = targets else {
                 return Err(());
             };
-            let attempt = attempt.parse().map_err(|_| ())?;
-            let run = run.parse().map_err(|_| ())?;
             let relation = if attempt_run {
-                ResearchRelation::AttemptRun(attempt, run)
+                if let Ok(id) = run.parse() {
+                    ResearchRelation::AttemptRun(attempt.parse().map_err(|_| ())?, id)
+                } else {
+                    ResearchRelation::RecordedAttemptRun(
+                        attempt.parse().map_err(|_| ())?,
+                        run.parse().map_err(|_| ())?,
+                    )
+                }
             } else {
-                ResearchRelation::AttemptRunResult(attempt, run)
+                ResearchRelation::AttemptRunResult(
+                    attempt.parse().map_err(|_| ())?,
+                    run.parse().map_err(|_| ())?,
+                )
             };
             return Ok(Some(Self::Research(relation)));
         }

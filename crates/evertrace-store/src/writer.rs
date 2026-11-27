@@ -2004,19 +2004,45 @@ impl JournalWriter {
         evertrace_domain::query::MetadataReadOutcome<crate::projections::StoredFieldsContext>,
         StoreError,
     > {
+        use evertrace_domain::query::{ExactReadQuery, MetadataReadOutcome};
         let (before, state) = self.metadata_read_boundary(effective_config_hash)?;
-        let mut result = self.stored_fields_at_state(
-            query,
-            state,
-            cancelled,
-            deadline,
-            &mut crate::projections::ReadDependencyBudget::default(),
-        )?;
-        if let evertrace_domain::query::MetadataReadOutcome::Page(context) = &mut result
-            && let Some(entry) = &context.analysis_entry
-            && !self.lock_sqlite()?.same_journal_command(entry.cohort)?
-        {
-            context.analysis_entry = None;
+        let mut budget = crate::projections::ReadDependencyBudget::default();
+        let mut result =
+            self.stored_fields_at_state(query, state, cancelled, deadline, &mut budget)?;
+        if let MetadataReadOutcome::Page(context) = &mut result {
+            if let Some(entry) = &context.analysis_entry
+                && !self.lock_sqlite()?.same_journal_command(entry.cohort)?
+            {
+                context.analysis_entry = None;
+            }
+            if matches!(query, ExactReadQuery::Record(record) if record.reference.revision_ref.is_some())
+                && let Some(row) = context.selected.as_ref()
+                && row.object_kind.as_deref() == Some("experiment_run")
+            {
+                let json = row
+                    .payload_json
+                    .as_deref()
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let JournalPayload::ExperimentRunRecorded(run) =
+                    serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?
+                else {
+                    return Err(StoreError::StoreCorrupt);
+                };
+                if run.attempt_binding_status
+                    == evertrace_domain::work::AttemptBindingStatus::Resolved
+                {
+                    let fence = self
+                        .lock_sqlite()?
+                        .admission_command_end(row.source_event_seq)?;
+                    if !(row.source_event_seq..=context.state.frontier).contains(&fence) {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    // This request-local witness supplements, but does not change, the exact read's access inputs.
+                    context.run_attempt_at_admission = self
+                        .admission_state
+                        .run_attempt_at_admission(&run, fence, &mut budget, cancelled, deadline)?;
+                }
+            }
         }
         self.finish_metadata_read(before, cancelled)?;
         Ok(result)

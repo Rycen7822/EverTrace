@@ -242,6 +242,37 @@ impl JournalAdmissionState {
         Ok(Some((previous.revision_id, replacement.revision_id)))
     }
 
+    pub(crate) fn run_attempt_at_admission(
+        &self,
+        run: &evertrace_domain::work::ExperimentRun,
+        fence: u64,
+        budget: &mut ReadDependencyBudget,
+        cancelled: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<Option<RevisionId>, StoreError> {
+        if run.attempt_binding_status != evertrace_domain::work::AttemptBindingStatus::Resolved {
+            return Ok(None);
+        }
+        let id = run.attempt_id.ok_or(StoreError::StoreCorrupt)?;
+        let head = self.attempts.get(&id).ok_or(StoreError::StoreCorrupt)?;
+        let Some((attempt, _)) = revision_at(head, fence, budget, cancelled, deadline, |value| {
+            value
+                .predecessor_revision_id
+                .and_then(|parent| self.attempt_revisions.get(&parent))
+                .filter(|(prior, _)| prior.attempt_id == id)
+        })?
+        else {
+            return Ok(None);
+        };
+        if attempt.attempt_id != id
+            || attempt.workstream_id != run.workstream_id
+            || attempt.strategy_contract_fingerprint != run.strategy_contract_fingerprint
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        Ok(Some(attempt.revision_id))
+    }
+
     pub(crate) fn reference_metadata_context(
         &self,
         reference: &evertrace_domain::query::ExactRecordRef,
@@ -399,24 +430,12 @@ impl JournalAdmissionState {
             refs.remove(&id.to_string());
             if run.attempt_binding_status == evertrace_domain::work::AttemptBindingStatus::Resolved
             {
-                let head = self.attempts.get(&id).ok_or(StoreError::StoreCorrupt)?;
-                let Some((attempt, _)) =
-                    revision_at(head, fence()?, &mut budget, cancelled, deadline, |value| {
-                        value
-                            .predecessor_revision_id
-                            .and_then(|parent| self.attempt_revisions.get(&parent))
-                            .filter(|(prior, _)| prior.attempt_id == id)
-                    })?
+                let Some(attempt) =
+                    self.run_attempt_at_admission(run, fence()?, &mut budget, cancelled, deadline)?
                 else {
                     return Ok(O::TooLarge);
                 };
-                if attempt.attempt_id != id
-                    || attempt.workstream_id != run.workstream_id
-                    || attempt.strategy_contract_fingerprint != run.strategy_contract_fingerprint
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                refs.insert(attempt.revision_id.to_string());
+                refs.insert(attempt.to_string());
             }
         }
         let mut unrecorded_results = BTreeSet::new();

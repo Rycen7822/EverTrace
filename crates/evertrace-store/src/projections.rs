@@ -3113,6 +3113,7 @@ pub struct StoredFieldsContext {
     pub rows: Vec<ObjectRow>,
     pub source_suppressed: bool,
     pub(crate) analysis_entry: Option<autoresearch::AnalysisEntry>,
+    pub run_attempt_at_admission: Option<RevisionId>,
     pub selected_revision_current: Option<bool>,
     pub support_contract_ref: Option<RevisionId>,
     pub current_support_validation: Option<RevisionId>,
@@ -7622,6 +7623,7 @@ impl JournalAdmissionState {
             rows: Vec::new(),
             source_suppressed: false,
             analysis_entry: None,
+            run_attempt_at_admission: None,
             selected_revision_current: None,
             support_contract_ref: None,
             current_support_validation: None,
@@ -7664,6 +7666,14 @@ impl JournalAdmissionState {
                 semantic::{AtomScope, CoreScopeIdentity},
             };
             context.selected_revision_current = match &payload {
+                JournalPayload::AttemptRecorded(attempt) => self
+                    .attempts
+                    .get(&attempt.attempt_id)
+                    .map(|(head, _)| head.revision_id == attempt.revision_id),
+                JournalPayload::ExperimentRunRecorded(run) => self
+                    .experiment_runs
+                    .get(&run.run_id)
+                    .map(|(head, _)| head.revision_id == run.revision_id),
                 JournalPayload::ProcedureUsageRecorded(usage) => {
                     let current = self
                         .procedure

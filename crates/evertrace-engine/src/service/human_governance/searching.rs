@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 50;
+const SEARCH_HIT_ORDER_REVISION: u32 = 51;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -195,18 +195,18 @@ fn scoped_work_anchor(
                 .flatten()
                 .filter(|relation| kinds == relation.kinds());
         }
-        if facets.temporal_mode == TemporalMode::Current
-            && let [attempt, run] = facets.target_anchors.as_slice()
-        {
-            let attempt = attempt.parse().ok()?;
-            let run = run.parse().ok()?;
-            let relation = if attempt_run {
-                if facets.lifecycle_boundary != LifecycleBoundary::Any {
-                    return None;
+        if let [attempt, run] = facets.target_anchors.as_slice() {
+            let relation = match (attempt_run, facets.temporal_mode, facets.lifecycle_boundary) {
+                (true, TemporalMode::Current, LifecycleBoundary::Any) => {
+                    ResearchRelation::AttemptRun(attempt.parse().ok()?, run.parse().ok()?)
                 }
-                ResearchRelation::AttemptRun(attempt, run)
-            } else {
-                ResearchRelation::AttemptRunResult(attempt, run)
+                (true, TemporalMode::Any, LifecycleBoundary::Any) => {
+                    ResearchRelation::RecordedAttemptRun(attempt.parse().ok()?, run.parse().ok()?)
+                }
+                (false, TemporalMode::Current, _) => {
+                    ResearchRelation::AttemptRunResult(attempt.parse().ok()?, run.parse().ok()?)
+                }
+                _ => return None,
             };
             return Some(WorkRelation::Research(relation));
         }
@@ -1767,7 +1767,7 @@ impl HumanGovernanceService {
             });
         }
         if let WorkRelation::Research(research) = relation {
-            let (rows, path) = Box::pin(access.current_research_relation(
+            let (rows, path) = Box::pin(access.research_relation(
                 search,
                 (selection, research),
                 &runtime.cas_dir,
@@ -3133,7 +3133,7 @@ impl HumanGovernanceService {
             {
                 if let Some(tree) = research_worktree {
                     canonical_sources.push(
-                        evertrace_store::query::scoped_research_source(root, root, tree)
+                        evertrace_store::query::scoped_research_source(root, root, tree, true)
                             .map_err(|_| HumanGovernanceError::Store)?,
                     );
                 }
@@ -3154,7 +3154,7 @@ impl HumanGovernanceService {
                         continue;
                     };
                     canonical_sources.push(
-                        evertrace_store::query::scoped_research_source(row, root, tree)
+                        evertrace_store::query::scoped_research_source(row, root, tree, true)
                             .map_err(|_| HumanGovernanceError::Store)?,
                     );
                 }

@@ -241,6 +241,9 @@ impl McpActionService {
                     version: Some(_),
                     ..
                 } | WorkRelation::OperationEffects(_, Some(_), _)
+                    | WorkRelation::Research(crate::search::ResearchRelation::RecordedAttemptRun(
+                        ..
+                    ))
                     | WorkRelation::ProcedureUsage(..)
             )
         );
@@ -1448,7 +1451,7 @@ impl McpActionService {
                 .await
             }
             WorkRelation::Research(research) if slots > usize::from(relation.hops()) => {
-                Box::pin(access.current_research_relation(
+                Box::pin(access.research_relation(
                     &self.search_index,
                     (physical_selection()?, research),
                     &self.runtime_snapshot.cas_dir,

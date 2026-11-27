@@ -188,6 +188,7 @@ pub fn scoped_research_source(
     row: &crate::ObjectRow,
     attempt: &crate::ObjectRow,
     worktree: evertrace_domain::ids::WorktreeId,
+    current: bool,
 ) -> Result<SearchProjectionRow, StoreError> {
     let eligible = match row.object_kind.as_deref() {
         Some("attempt") => row == attempt,
@@ -197,8 +198,8 @@ pub fn scoped_research_source(
     if !eligible || attempt.object_kind.as_deref() != Some("attempt") {
         return Err(StoreError::InvalidInput);
     }
-    let mut source =
-        exact_identifier_row(row, row.source_event_seq, true)?.ok_or(StoreError::StoreCorrupt)?;
+    let mut source = exact_identifier_row(row, row.source_event_seq, current)?
+        .ok_or(StoreError::StoreCorrupt)?;
     source.task_id.clone_from(&attempt.task_id);
     source.repository_id.clone_from(&attempt.repository_id);
     source.worktree_id = Some(worktree.to_string());
