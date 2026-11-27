@@ -23,7 +23,7 @@ _REASON_LABELS = {
 }
 _DIMENSION_LABELS = {
     "code_snapshot": "代码快照", "data": "数据指纹", "fixed_config": "固定配置", "variables": "变量声明",
-    "seed_policy": "seed 策略", "metric": "指标定义", "extractor": "解析器版本",
+    "seed_policy": "seed 策略、取值或非确定性设置", "metric": "指标定义", "extractor": "解析器版本",
     "multi_cas": "多输入策略", "environment": "环境指纹", "comparison_execution_binding": "受控执行绑定",
 }
 

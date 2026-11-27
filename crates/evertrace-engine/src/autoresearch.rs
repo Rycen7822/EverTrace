@@ -5610,6 +5610,7 @@ fn cohort_member_issues(
     result: &ResultEvidence,
     run: &ExperimentRun,
     expected: (&ResultEvidence, &ExperimentRun),
+    seed_settings_differ: bool,
 ) -> impl Iterator<Item = ResultComparisonReason> {
     use ResultComparisonReason as R;
     fn uncontrolled_config(run: &ExperimentRun) -> impl Iterator<Item = &ContractField> {
@@ -5670,7 +5671,7 @@ fn cohort_member_issues(
             R::ExtractorMismatch,
         ),
         (
-            run.comparison_key != expected.1.comparison_key,
+            run.comparison_key != expected.1.comparison_key || seed_settings_differ,
             R::ComparisonContractMismatch,
         ),
         (
@@ -5710,7 +5711,11 @@ pub fn assess_result_cohort(
     let mut issues = Vec::new();
     let mut results = BTreeSet::new();
     let mut runs = BTreeSet::new();
+    let basis = members[0];
     for (index, (result, run)) in members.iter().enumerate() {
+        // The persisted comparison key groups seed policies, not their actual settings.
+        let seed_settings_differ = run.seed_values != basis.1.seed_values
+            || run.nondeterministic != basis.1.nondeterministic;
         let new_result = results.insert(result.result_evidence_id);
         let new_run = runs.insert(run.run_id);
         // Reparsing a single execution can produce another Result without producing another Run.
@@ -5721,10 +5726,16 @@ pub fn assess_result_cohort(
         } else {
             None
         };
-        let reasons = cohort_member_issues(result, run, members[0]).chain(duplicate);
+        let reasons =
+            cohort_member_issues(result, run, basis, seed_settings_differ).chain(duplicate);
         for reason in reasons {
             let dimensions = if reason == ResultComparisonReason::ComparisonContractMismatch {
-                members[0].1.comparison_mismatches(run)
+                let mut dimensions = basis.1.comparison_mismatches(run);
+                if seed_settings_differ && !dimensions.iter().any(|value| value == "seed_policy") {
+                    dimensions.push("seed_policy".into());
+                    dimensions.sort_unstable();
+                }
+                dimensions
             } else {
                 Vec::new()
             };
