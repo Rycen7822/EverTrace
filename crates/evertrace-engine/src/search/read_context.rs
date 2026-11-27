@@ -1659,21 +1659,19 @@ impl SearchReadAccess<'_> {
         verification: bool,
     ) -> Option<(LineageQuery, Vec<ObjectRow>, RelationRead)> {
         let key = id.to_string();
-        let head = self
-            .checked_current_reference(&key, None, "worktree_transition")
-            .await
-            .ok()?;
-        let head_revision = head.selected.as_ref()?.current_revision_id.as_ref()?;
-        let revision =
-            version.map_or_else(|| head_revision.clone(), |number| format!("{key}@{number}"));
-        let current = &revision == head_revision;
-        let context = if current {
-            head
+        // A correction can add separately protected evidence. The exact old
+        // revision is authorized against its own closure, not its successor's.
+        let context = if let Some(version) = version {
+            self.check_exact_record(&key, &format!("{key}@{version}"), "worktree_transition")
+                .await
+                .ok()?
         } else {
-            self.check_exact_record(&key, &revision, "worktree_transition")
+            self.checked_current_reference(&key, None, "worktree_transition")
                 .await
                 .ok()?
         };
+        let revision = context.selected.as_ref()?.current_revision_id.clone()?;
+        let current = context.selected_revision_current?;
         let query = LineageQuery {
             repository,
             worktree,

@@ -7614,20 +7614,25 @@ impl JournalAdmissionState {
                 procedure::ProcedureScope,
                 semantic::{AtomScope, CoreScopeIdentity},
             };
-            if let JournalPayload::ProcedureUsageRecorded(usage) = &payload {
-                let current = self
-                    .procedure
-                    .usage(usage.procedure_usage_id)
-                    .ok_or(StoreError::StoreCorrupt)?;
-                context.selected_revision_current =
-                    Some(current.usage_revision_id == usage.usage_revision_id);
-            } else if let JournalPayload::ProcedureRevisionRecorded(procedure) = &payload {
-                context.selected_revision_current = Some(
+            context.selected_revision_current = match &payload {
+                JournalPayload::ProcedureUsageRecorded(usage) => {
+                    let current = self
+                        .procedure
+                        .usage(usage.procedure_usage_id)
+                        .ok_or(StoreError::StoreCorrupt)?;
+                    Some(current.usage_revision_id == usage.usage_revision_id)
+                }
+                JournalPayload::ProcedureRevisionRecorded(procedure) => Some(
                     self.procedure
                         .current_revision(procedure.procedure_id)
                         .is_some_and(|current| current.revision_id == procedure.revision_id),
-                );
-            }
+                ),
+                JournalPayload::WorktreeTransitionRecorded(transition) => self
+                    .worktree_transitions
+                    .get(&transition.worktree_transition_id)
+                    .map(|(head, _)| head.transition_revision == transition.transition_revision),
+                _ => None,
+            };
             context.support_contract_ref = match &payload {
                 JournalPayload::CoreMembershipRecorded(member)
                     if member.scope_identity == CoreScopeIdentity::Global =>
