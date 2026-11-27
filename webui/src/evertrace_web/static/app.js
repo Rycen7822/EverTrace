@@ -270,20 +270,30 @@ function readComparisonSide(side) {
 }
 
 const detailDraftForms = ["[data-atom-correction]", "[data-support-replacement]", "[data-support-deprecation]"];
+const openDetailDrafts = detailDraftForms.map((selector) => `${selector}[open]`).join(", ");
+const waitingCondition = "[data-proposal-waiting]";
 function renderDetailDraft(body, html) {
   const fresh = htmlFragment(html);
   let restoreFocus;
-  for (const selector of detailDraftForms) {
+  for (const selector of [...detailDraftForms, "[data-disposition-fields]"]) {
     const current = body.querySelector(selector), next = fresh.querySelector(selector);
     if (!current || !next) continue;
     const oldAction = current.querySelector("button[data-request-id]").dataset;
-    const action = next.querySelector("button[data-request-id]").dataset;
-    const tuple = ["frontier", "atomId", "revision", "validationRevision"];
-    if (!tuple.every((key) => oldAction[key] === action[key])) continue;
-    const oldFields = current.querySelectorAll("input, textarea"), fields = next.querySelectorAll("input, textarea");
+    const buttons = next.querySelectorAll("button[data-request-id]");
+    const action = buttons[0]?.dataset;
+    const tuple = ["frontier", "atomId", "revision", "validationRevision", "proposalId", "reviewDigest"];
+    if (!action || !tuple.every((key) => oldAction[key] === action[key])) {
+      const status = next.querySelector("[data-disposition-status]");
+      if (status && current.querySelector(waitingCondition)?.value) {
+        status.textContent = "审核基准已更新，原等待条件已清除；请重新选择。";
+      }
+      continue;
+    }
+    const fieldSelector = `input, textarea, ${waitingCondition}`;
+    const oldFields = current.querySelectorAll(fieldSelector), fields = next.querySelectorAll(fieldSelector);
     if (fields.length !== oldFields.length || ![...fields].every((field, index) => field.name === oldFields[index].name)) continue;
-    action.requestId = oldAction.requestId;
-    next.open = current.open;
+    for (const button of buttons) button.dataset.requestId = oldAction.requestId;
+    if (next instanceof HTMLDetailsElement) next.open = current.open;
     for (const [index, input] of fields.entries()) {
       const previous = oldFields[index];
       input.value = previous.value;
@@ -291,7 +301,7 @@ function renderDetailDraft(body, html) {
         const { selectionStart, selectionEnd, selectionDirection } = previous;
         restoreFocus = () => {
           input.focus({ preventScroll: true });
-          if (selectionStart !== null) input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+          if (selectionStart != null) input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
         };
       }
     }
@@ -1337,7 +1347,7 @@ async function refresh() {
     // Recheck the exact frozen review without replacing the DOM while the user edits.
     if (state.route === "review" && await refreshProposalDraft(controller)) return;
     const detailBody = $("detail-body");
-    if (state.selected && detailDraftForms.some((form) => detailBody.querySelector(form + "[open]"))) {
+    if (state.selected && (detailBody.querySelector(openDetailDrafts) || detailBody.querySelector(waitingCondition)?.value)) {
       await detail(state.selected, state.frontier, controller, detailBody.scrollTop, true);
       return;
     }
@@ -1519,6 +1529,11 @@ function route(name) {
   refresh();
 }
 $("detail-body").oninput = (event) => {
+  if (event.target.matches(waitingCondition)) {
+    // An inbox refresh already in flight must not discard the user's choice.
+    cancel();
+    return;
+  }
   const editor = event.target.matches("[name]") && event.target.closest("[data-atom-edit], [data-procedure-edit]");
   if (!editor) return;
   const kind = editor.hasAttribute("data-atom-edit") ? "atom" : "procedure";
