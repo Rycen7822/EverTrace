@@ -1375,26 +1375,30 @@ impl EngineService {
                 };
                 members.push((result, run));
             }
-            let stop = cancelled.clone();
-            result_assessment = Some(
-                tokio::task::spawn_blocking(move || {
-                    let refs = members
-                        .iter()
-                        .map(|(result, run)| (result.as_ref(), run.as_ref()))
-                        .collect::<Vec<_>>();
-                    crate::autoresearch::read_result_cohort(&cas_dir, &refs, &mut || {
-                        if stop.load(std::sync::atomic::Ordering::SeqCst)
-                            || Instant::now() >= deadline
-                        {
+            let readers = writer.read_handle();
+            let reparse = readers.read_blocking(move |cancel| {
+                let refs = members
+                    .iter()
+                    .map(|(result, run)| (result.as_ref(), run.as_ref()))
+                    .collect::<Vec<_>>();
+                Ok(crate::autoresearch::read_result_cohort(
+                    &cas_dir,
+                    &refs,
+                    &mut || {
+                        if cancel.is_cancelled() || Instant::now() >= deadline {
                             Err(evertrace_capture::CasError::ReadCancelled)
                         } else {
                             Ok(())
                         }
-                    })
-                })
-                .await
-                .map_err(|_| ErrorCode::Internal)?
-                .map_err(|_| ErrorCode::StoreCorrupt)?,
+                    },
+                ))
+            });
+            result_assessment = Some(
+                tokio::time::timeout_at(deadline.into(), reparse)
+                    .await
+                    .map_err(|_| ErrorCode::ResourceExhausted)?
+                    .map_err(|_| ErrorCode::Internal)?
+                    .map_err(|_| ErrorCode::StoreCorrupt)?,
             );
         }
         let after = writer
