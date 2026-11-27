@@ -1837,23 +1837,27 @@ mod controlled_projection_proof {
         capture_and_ingest(&runtime, &store_root, vec![evidence]).await;
         let (evidence_observation_id, evidence_receipt_id) = captured_ids("procedure-evidence");
 
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let path = workspace.to_str().unwrap().to_owned();
+        let git_dir = format!("{path}/.git");
         let repository_id = RepositoryId::new_v7();
         let worktree_id = WorktreeId::new_v7();
         let snapshot_id = WorktreeSnapshotId::new_v7();
-        let mut repository = RepositoryInstance {
+        let repository = RepositoryInstance {
             user_disabled: false,
             capability_state: None,
             repository_id,
             repository_revision: 1,
             predecessor_revision: None,
-            current_path: "/tmp/s27-controlled".into(),
+            current_path: path.clone(),
             path_history: vec![PathObservation {
-                path: "/tmp/s27-controlled".into(),
+                path: path.clone(),
                 first_observed_at_us: 1,
                 last_observed_at_us: 1,
                 evidence_refs: vec![evidence_receipt_id.to_string()],
             }],
-            git_common_dir_path: Some("/tmp/s27-controlled/.git".into()),
+            git_common_dir_path: Some(git_dir.clone()),
             common_dir_filesystem: Some(FilesystemIdentity {
                 device: 27,
                 inode: 2,
@@ -1864,22 +1868,22 @@ mod controlled_projection_proof {
             identity_evidence_refs: vec![evidence_receipt_id.to_string()],
             recorded_at_us: 2,
         };
-        let mut worktree = WorktreeInstance {
+        let worktree = WorktreeInstance {
             worktree_instance_id: worktree_id,
             worktree_revision: 1,
             predecessor_revision: None,
             repository_instance_id: repository_id,
             kind: WorktreeKind::Main,
             lifecycle: WorktreeLifecycle::Active,
-            current_path: Some("/tmp/s27-controlled".into()),
+            current_path: Some(path.clone()),
             path_history: vec![PathObservation {
-                path: "/tmp/s27-controlled".into(),
+                path,
                 first_observed_at_us: 1,
                 last_observed_at_us: 1,
                 evidence_refs: vec![evidence_receipt_id.to_string()],
             }],
             git_admin_path_history: vec![PathObservation {
-                path: "/tmp/s27-controlled/.git".into(),
+                path: git_dir,
                 first_observed_at_us: 1,
                 last_observed_at_us: 1,
                 evidence_refs: vec![evidence_receipt_id.to_string()],
@@ -1891,14 +1895,6 @@ mod controlled_projection_proof {
             recreated_from_worktree_instance_id: None,
             recorded_at_us: 2,
         };
-        if consumer {
-            let workspace = temp.path().join("workspace");
-            std::fs::create_dir(&workspace).unwrap();
-            repository.current_path = workspace.to_str().unwrap().into();
-            repository.path_history[0].path = repository.current_path.clone();
-            worktree.current_path = Some(repository.current_path.clone());
-            worktree.path_history[0].path = repository.current_path.clone();
-        }
         let snapshot = WorktreeSnapshot {
             worktree_snapshot_id: snapshot_id,
             worktree_instance_id: worktree_id,
@@ -2294,7 +2290,7 @@ mod controlled_projection_proof {
     #[tokio::test]
     async fn controlled_writer_authority_uses_ingested_exact_surfaces_and_atomic_terminal() {
         let ControlledSetup {
-            temp: _temp,
+            temp,
             runtime,
             store_root,
             repository_id,
@@ -2762,9 +2758,20 @@ mod controlled_projection_proof {
             )
             .await
             .unwrap();
+        let report =
+            std::sync::Arc::new(tokio::sync::RwLock::new(Some(consumer_report(temp.path()))));
+        let governance = |writer| {
+            HumanGovernanceService::with_acceptance(
+                writer,
+                [27; 32],
+                runtime.clone(),
+                config.clone(),
+            )
+            .with_session_report(report.clone())
+        };
         let writer = reopened;
         let (handle, task_handle) = spawn_writer(writer, 8).unwrap();
-        let service = HumanGovernanceService::new(handle.clone(), [27; 32]);
+        let service = governance(handle.clone());
         let page = service
             .list(HumanSurface::Inbox, None, None, 64)
             .await
@@ -2850,7 +2857,7 @@ mod controlled_projection_proof {
         let reopened = JournalWriter::open(&store_root).await.unwrap();
         let journal_rows = reopened.journal_rows().await.unwrap().len();
         let (reopened_handle, reopened_task) = spawn_writer(reopened, 8).unwrap();
-        let reopened_service = HumanGovernanceService::new(reopened_handle.clone(), [27; 32]);
+        let reopened_service = governance(reopened_handle.clone());
         assert_eq!(
             reopened_service
                 .resolve_competing_selected(
