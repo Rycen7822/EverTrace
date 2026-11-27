@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 38;
+const SEARCH_HIT_ORDER_REVISION: u32 = 39;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -159,26 +159,44 @@ fn scoped_work_anchor(
     if let Some(task) = task_membership_anchor(selection, text, facets) {
         return Some(WorkRelation::TaskWorkstream(task));
     }
-    if facets.relation_requirements.first().map(String::as_str) == Some(PROCEDURE_USAGE_RELATION) {
-        return (matches!(selection, MemoryScopeSelection::Repository { .. })
-            && facets.temporal_mode == TemporalMode::Any
-            && facets.parse_status == FacetParseStatus::Complete
-            && facets.target_anchors == facets.exact_identifiers
-            && text == facets.target_anchors.join(" ")
-            && facets.temporal_qualifiers.is_empty()
-            && facets.statement_role == StatementRole::Unknown
-            && facets.answer_shape == Some(AnswerShape::SourceSnippet)
-            && facets.lifecycle_boundary == LifecycleBoundary::Any
-            && facets.polarity == Polarity::Positive
-            && facets.source_boundary.is_none()
-            && facets.condition_literals.is_empty()
-            && facets.explicit_exclusions.is_empty())
-        .then(|| WorkRelation::procedure_usage(&facets.target_anchors).ok())
-        .flatten()
-        .filter(|relation| facets.relation_requirements.as_slice() == relation.kinds());
+    let kinds = facets.relation_requirements.as_slice();
+    let usage = kinds.first().map(String::as_str) == Some(PROCEDURE_USAGE_RELATION);
+    let attempt_result = kinds == [ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
+        || kinds == [RUN_RESULT_RELATION, ATTEMPT_RUN_RELATION];
+    if usage || attempt_result {
+        if !matches!(selection, MemoryScopeSelection::Repository { .. })
+            || facets.parse_status != FacetParseStatus::Complete
+            || facets.target_anchors != facets.exact_identifiers
+            || text != facets.target_anchors.join(" ")
+            || !facets.temporal_qualifiers.is_empty()
+            || facets.statement_role != StatementRole::Unknown
+            || facets.answer_shape != Some(AnswerShape::SourceSnippet)
+            || facets.polarity != Polarity::Positive
+            || facets.source_boundary.is_some()
+            || !facets.condition_literals.is_empty()
+            || !facets.explicit_exclusions.is_empty()
+        {
+            return None;
+        }
+        if usage {
+            return (facets.temporal_mode == TemporalMode::Any
+                && facets.lifecycle_boundary == LifecycleBoundary::Any)
+                .then(|| WorkRelation::procedure_usage(&facets.target_anchors).ok())
+                .flatten()
+                .filter(|relation| kinds == relation.kinds());
+        }
+        if facets.temporal_mode == TemporalMode::Current
+            && let [attempt, run] = facets.target_anchors.as_slice()
+        {
+            return Some(WorkRelation::AttemptResult(
+                attempt.parse().ok()?,
+                run.parse().ok()?,
+            ));
+        }
+        // A single Attempt still uses the existing bounded multi-run research path.
+        return None;
     }
     let anchor = closed_exact_anchor(text, facets)?;
-    let kinds = facets.relation_requirements.as_slice();
     if kinds == [OPERATION_EFFECT_RELATION]
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -1633,6 +1651,23 @@ impl HumanGovernanceService {
                 archive,
             ))
             .await;
+        }
+        if let WorkRelation::AttemptResult(attempt, run) = relation {
+            let MemoryScopeSelection::Repository { repository_id } = selection else {
+                return None;
+            };
+            let (rows, path) = Box::pin(access.current_attempt_result(
+                search,
+                (repository_id, attempt, run),
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await?;
+            return Some(ScopedWorkRead {
+                rows,
+                path,
+                ..Default::default()
+            });
         }
         if let WorkRelation::ProcedureUsage(procedure, usage, evidence) = relation {
             let MemoryScopeSelection::Repository { repository_id } = selection else {
