@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 45;
+const SEARCH_HIT_ORDER_REVISION: u32 = 46;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -276,17 +276,16 @@ fn assignment_row_in_scope(row: &ObjectRow, selection: MemoryScopeSelection) -> 
     }
 }
 
-fn research_anchor<'a>(
+fn research_anchor(
     selection: MemoryScopeSelection,
     text: &str,
-    facets: &'a QueryFacetSet,
-) -> Option<&'a str> {
+    facets: &QueryFacetSet,
+) -> Option<evertrace_domain::ids::AttemptId> {
     let anchor = closed_exact_anchor(text, facets)?;
     (matches!(
         selection,
         MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
-    ) && anchor.parse::<evertrace_domain::ids::AttemptId>().is_ok()
-        && facets.temporal_mode == TemporalMode::Current
+    ) && facets.temporal_mode == TemporalMode::Current
         && (facets.relation_requirements.is_empty()
             || facets
                 .relation_requirements
@@ -296,14 +295,19 @@ fn research_anchor<'a>(
             .relation_requirements
             .iter()
             .all(|kind| matches!(kind.as_str(), ATTEMPT_RUN_RELATION | RUN_RESULT_RELATION)))
-    .then_some(anchor)
+    .then(|| anchor.parse().ok())
+    .flatten()
 }
 
 /// The index nominates access checks, not relations that are already authorized.
 async fn research_neighbours(
     search: &evertrace_store::SearchIndex,
     frontier: u64,
-    anchor: &str,
+    attempt: evertrace_domain::ids::AttemptId,
+    worktree: Option<(
+        evertrace_domain::ids::WorkstreamId,
+        evertrace_domain::ids::WorktreeId,
+    )>,
     results: bool,
 ) -> Result<(BTreeSet<String>, bool), HumanGovernanceError> {
     let unavailable = |_| HumanGovernanceError::Store;
@@ -311,37 +315,48 @@ async fn research_neighbours(
         .snapshot_after_validated_frontier(frontier)
         .await
         .map_err(unavailable)?;
-    let mut keys = BTreeSet::from([anchor.to_owned()]);
+    let anchor = attempt.to_string();
+    let mut keys = BTreeSet::from([anchor.clone()]);
     if snapshot.frontier() != frontier || snapshot.authoritative_frontier() != frontier {
         return Ok((keys, true));
     }
-    let runs = snapshot
-        .adjacent_relations(
-            &[anchor.to_owned()],
-            &[ATTEMPT_RUN_RELATION.into()],
-            RelationDirection::Adjacent,
-            32,
-        )
-        .await
-        .map_err(unavailable)?
-        .ok_or(HumanGovernanceError::Store)?
-        .edges;
-    let truncated = runs.len() >= 32;
-    let runs: Vec<_> = runs
-        .into_iter()
-        .take(31)
-        .filter_map(|edge| edge.source_id)
-        .collect();
+    let capacity = NATIVE_SEARCH_CANDIDATES as usize;
+    let mut runs = if let Some((stream, tree)) = worktree {
+        snapshot
+            .worktree_attempt_runs((attempt, stream, tree), capacity)
+            .await
+            .map_err(unavailable)?
+    } else {
+        snapshot
+            .adjacent_relations(
+                std::slice::from_ref(&anchor),
+                &[ATTEMPT_RUN_RELATION.into()],
+                RelationDirection::Incoming,
+                capacity,
+            )
+            .await
+            .map_err(unavailable)?
+            .map(|value| {
+                value
+                    .edges
+                    .into_iter()
+                    .filter_map(|edge| edge.source_id)
+                    .collect()
+            })
+    }
+    .ok_or(HumanGovernanceError::Store)?;
+    let truncated = runs.len() == capacity;
+    runs.truncate(capacity - 1);
     keys.extend(runs.iter().cloned());
-    if !results || keys.len() == 32 {
+    if !results || keys.len() == capacity {
         return Ok((keys, truncated || results));
     }
-    let limit = 32 - keys.len();
+    let limit = capacity - keys.len();
     let outcomes = snapshot
         .adjacent_relations(
             &runs,
             &[RUN_RESULT_RELATION.into()],
-            RelationDirection::Adjacent,
+            RelationDirection::Incoming,
             limit + 1,
         )
         .await
@@ -2293,15 +2308,16 @@ impl HumanGovernanceService {
                 MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
                 _ => None,
             };
-            let research = if let Some(anchor) =
+            let research = if let Some(attempt) =
                 research_anchor(query.selection, &protected.text, &protected.facets)
             {
+                let anchor = attempt.to_string();
                 let results = protected
                     .facets
                     .relation_requirements
                     .iter()
                     .any(|kind| kind == RUN_RESULT_RELATION);
-                let root = research_head(&index, anchor).filter(|row| {
+                let root = research_head(&index, &anchor).filter(|row| {
                     shard_repository.is_some_and(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
                         && research_worktree.is_none_or(|tree| {
                             matches!(row.payload_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok()),
@@ -2309,24 +2325,37 @@ impl HumanGovernanceService {
                                     if attempt.worktree_instance_ids.contains(&tree))
                         })
                 });
-                let (mut keys, truncated) = if root.is_none() {
-                    (BTreeSet::new(), false)
-                } else if protected.facets.relation_requirements.is_empty() {
-                    (BTreeSet::from([anchor.to_owned()]), false)
+                let (mut keys, truncated) = if let Some(root) = root {
+                    if protected.facets.relation_requirements.is_empty() {
+                        (BTreeSet::from([anchor.clone()]), false)
+                    } else {
+                        let worktree = if let Some(tree) = research_worktree {
+                            let stream = root
+                                .workstream_id
+                                .as_deref()
+                                .and_then(|id| id.parse().ok())
+                                .ok_or(HumanGovernanceError::Store)?;
+                            Some((stream, tree))
+                        } else {
+                            None
+                        };
+                        research_neighbours(&search, snapshot.frontier, attempt, worktree, results)
+                            .await?
+                    }
                 } else {
-                    research_neighbours(&search, snapshot.frontier, anchor, results).await?
+                    (BTreeSet::new(), false)
                 };
                 if let (Some(tree), Some(root)) = (research_worktree, root) {
                     // A same-repository Run is not necessarily in the selected Worktree.
                     keys.retain(|key| {
-                        key == anchor
+                        key == &anchor
                             || research_head(&index, key).is_some_and(|row| {
                                 research_endpoint_tree(row, root, &index, Some(tree), None)
                                     .is_some()
                             })
                     });
                 }
-                Some((anchor.to_owned(), root, keys, truncated))
+                Some((anchor, root, keys, truncated))
             } else {
                 None
             };

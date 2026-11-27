@@ -374,6 +374,28 @@ impl SearchSnapshot {
             .await
     }
 
+    /// Nominate current Run references through their frozen Snapshot, not through the Attempt's display scope.
+    pub async fn worktree_attempt_runs(
+        &self,
+        scope: (
+            evertrace_domain::ids::AttemptId,
+            evertrace_domain::ids::WorkstreamId,
+            evertrace_domain::ids::WorktreeId,
+        ),
+        limit: usize,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        if !(1..=32).contains(&limit) || self.frontier != self.authoritative_frontier {
+            return Err(StoreError::InvalidInput);
+        }
+        let frontier = self.frontier;
+        self.readers
+            .lease_read(&self._lease, move |connection, cancel| {
+                cancel.check()?;
+                crate::sqlite_state::read_worktree_attempt_runs(connection, frontier, scope, limit)
+            })
+            .await
+    }
+
     /// Current normative metadata for only the named Task and Worktree. No lexical channel is used.
     pub async fn scoped_rule_rows(
         &self,

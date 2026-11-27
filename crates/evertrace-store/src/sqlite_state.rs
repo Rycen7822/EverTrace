@@ -2356,6 +2356,68 @@ pub(crate) fn read_relation_neighbours(
     }))
 }
 
+/// Scope an Attempt's Run nominations before charging them to the neighbour window.
+pub(crate) fn read_worktree_attempt_runs(
+    connection: &Connection,
+    frontier: u64,
+    (attempt, workstream, worktree): (
+        evertrace_domain::ids::AttemptId,
+        evertrace_domain::ids::WorkstreamId,
+        evertrace_domain::ids::WorktreeId,
+    ),
+    limit: usize,
+) -> Result<Option<Vec<String>>, StoreError> {
+    let _transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    if !relations_at_frontier(connection, frontier)?
+        || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
+    {
+        return Ok(None);
+    }
+    // A Run's snapshot and Workstream never change. Historical rows locate the same Run,
+    // but only the current relation can nominate it; IN deduplicates revisions.
+    const KIND: &str = "run_to_attempt";
+    let prefix = format!("edge:{}:{KIND}", KIND.len());
+    let end = format!("{prefix}:");
+    let sql = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation
+        FROM relation_rows
+        WHERE row_id >= ?5 AND row_id < ?6 AND relation_kind = ?7 AND target_id = ?1
+        AND source_id IN (
+            SELECT run.object_id FROM object_rows run CROSS JOIN object_rows snapshot
+            ON snapshot.row_id = 'object:work:worktree_snapshot:' || json_extract(run.payload_json, '$.value.code_snapshot_id')
+            WHERE run.row_id >= 'object:work:experiment_run:' AND run.row_id < 'object:work:experiment_run;'
+            AND run.object_kind = 'experiment_run' AND run.workstream_id = ?2
+            AND snapshot.object_kind = 'worktree_snapshot'
+            AND json_extract(snapshot.payload_json, '$.value.worktree_instance_id') = ?3
+            AND json_extract(snapshot.payload_json, '$.value.capture_status') = 'complete'
+        ) ORDER BY row_id LIMIT ?4";
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = statement
+        .query(params![
+            attempt.to_string(),
+            workstream.to_string(),
+            worktree.to_string(),
+            limit as u16,
+            prefix,
+            end,
+            KIND,
+        ])
+        .map_err(|_| StoreError::Io)?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| StoreError::Io)? {
+        let edge = relation_row_from_sql(row)?;
+        edge.validate()?;
+        if edge.source_event_seq > frontier {
+            return Err(StoreError::StoreCorrupt);
+        }
+        runs.push(edge.source_id.ok_or(StoreError::StoreCorrupt)?);
+    }
+    Ok(Some(runs))
+}
+
 impl crate::StoreReadHandle {
     /// Nominate exact Result revisions for at most two pinned Snapshot operands.
     pub async fn snapshot_result_revisions(
