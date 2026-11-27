@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 48;
+const SEARCH_HIT_ORDER_REVISION: u32 = 49;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -197,10 +197,10 @@ fn scoped_work_anchor(
         if facets.temporal_mode == TemporalMode::Current
             && let [attempt, run] = facets.target_anchors.as_slice()
         {
-            return Some(WorkRelation::AttemptResult(
-                attempt.parse().ok()?,
-                run.parse().ok()?,
-            ));
+            return Some(WorkRelation::ResearchResult {
+                attempt: Some(attempt.parse().ok()?),
+                run: run.parse().ok()?,
+            });
         }
         // A single Attempt still uses the existing bounded multi-run research path.
         return None;
@@ -221,6 +221,20 @@ fn scoped_work_anchor(
         return Some(WorkRelation::SnapshotVerification {
             id: anchor.parse().ok()?,
             current_only: facets.temporal_mode == TemporalMode::Current,
+        });
+    }
+    if kinds == [RUN_RESULT_RELATION]
+        && facets.temporal_mode == TemporalMode::Current
+        && facets.lifecycle_boundary == LifecycleBoundary::Any
+        && facets.polarity == Polarity::Positive
+        && matches!(
+            selection,
+            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+        )
+    {
+        return Some(WorkRelation::ResearchResult {
+            attempt: None,
+            run: anchor.parse().ok()?,
         });
     }
     if kinds == [OPERATION_EFFECT_RELATION]
@@ -1745,8 +1759,8 @@ impl HumanGovernanceService {
                 ..Default::default()
             });
         }
-        if let WorkRelation::AttemptResult(attempt, run) = relation {
-            let (rows, path) = Box::pin(access.current_attempt_result(
+        if let WorkRelation::ResearchResult { attempt, run } = relation {
+            let (rows, path) = Box::pin(access.current_research_relation(
                 search,
                 (selection, attempt, run),
                 &runtime.cas_dir,

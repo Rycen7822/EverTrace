@@ -230,7 +230,7 @@ impl McpActionService {
                     | WorkRelation::SnapshotVerification { .. }
                     | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
-                    | WorkRelation::AttemptResult(..)
+                    | WorkRelation::ResearchResult { .. }
                     | WorkRelation::ProcedureUsage(..)
             )
         );
@@ -404,7 +404,7 @@ impl McpActionService {
                         || matches!(
                             work_relation,
                             Some(
-                                WorkRelation::AttemptResult(..)
+                                WorkRelation::ResearchResult { .. }
                                     | WorkRelation::SnapshotVerification { .. }
                             )
                         )
@@ -1447,8 +1447,10 @@ impl McpActionService {
                 ))
                 .await
             }
-            WorkRelation::AttemptResult(attempt, run) if slots >= 3 => {
-                Box::pin(access.current_attempt_result(
+            WorkRelation::ResearchResult { attempt, run }
+                if slots > usize::from(relation.hops()) =>
+            {
+                Box::pin(access.current_research_relation(
                     &self.search_index,
                     (physical_selection()?, attempt, run),
                     &self.runtime_snapshot.cas_dir,
@@ -1476,7 +1478,7 @@ impl McpActionService {
                 .await
             }
             WorkRelation::SnapshotVerification { .. }
-            | WorkRelation::AttemptResult(..)
+            | WorkRelation::ResearchResult { .. }
             | WorkRelation::ProcedureUsage(..) => None,
             WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,

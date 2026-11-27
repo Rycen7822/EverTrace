@@ -305,10 +305,10 @@ pub(crate) enum WorkRelation {
         ProcedureUsageRef,
         Option<ProcedureUsageEvidence>,
     ),
-    AttemptResult(
-        evertrace_domain::ids::AttemptId,
-        evertrace_domain::ids::ExperimentRunId,
-    ),
+    ResearchResult {
+        attempt: Option<evertrace_domain::ids::AttemptId>,
+        run: evertrace_domain::ids::ExperimentRunId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -403,10 +403,17 @@ impl WorkRelation {
             let [attempt, run] = targets else {
                 return Err(());
             };
-            return Ok(Some(Self::AttemptResult(
-                attempt.parse().map_err(|_| ())?,
-                run.parse().map_err(|_| ())?,
-            )));
+            return Ok(Some(Self::ResearchResult {
+                attempt: Some(attempt.parse().map_err(|_| ())?),
+                run: run.parse().map_err(|_| ())?,
+            }));
+        }
+        if phrase.eq_ignore_ascii_case("trace run result") {
+            let [run] = targets else { return Err(()) };
+            return Ok(Some(Self::ResearchResult {
+                attempt: None,
+                run: run.parse().map_err(|_| ())?,
+            }));
         }
         let relation = explicit_relation_target(input, targets, "trace task workstreams")
             .map(Self::TaskWorkstream)
@@ -456,10 +463,13 @@ impl WorkRelation {
                 evertrace_domain::query::USAGE_OUTCOME_RELATION,
             ],
             Self::ProcedureUsage(..) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
-            Self::AttemptResult(..) => &[
+            Self::ResearchResult {
+                attempt: Some(_), ..
+            } => &[
                 read_context::ATTEMPT_RUN_RELATION,
                 read_context::RUN_RESULT_RELATION,
             ],
+            Self::ResearchResult { attempt: None, .. } => &[read_context::RUN_RESULT_RELATION],
         }
     }
 
@@ -467,7 +477,9 @@ impl WorkRelation {
         match self {
             Self::WorkstreamAttempt(_)
             | Self::OperationBinding(_)
-            | Self::AttemptResult(..)
+            | Self::ResearchResult {
+                attempt: Some(_), ..
+            }
             | Self::ProcedureUsage(_, _, Some(_))
             | Self::Transition {
                 verification: true, ..
