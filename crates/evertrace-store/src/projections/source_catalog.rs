@@ -8,17 +8,63 @@ use evertrace_domain::{
 };
 
 impl JournalAdmissionState {
+    fn source_catalog_entry(
+        &self,
+        source: &str,
+    ) -> Option<(&String, &crate::SessionImportCurrent)> {
+        if let Some(session) = source.strip_prefix("codex-session:") {
+            // Old catalogue rows are keyed by Session, not the legacy source instance.
+            self.session_imports
+                .get_key_value(session)
+                .filter(|(_, current)| current.source_instance_id.is_none())
+        } else {
+            self.session_imports
+                .get_key_value(source)
+                .filter(|(_, current)| current.source_instance_id.as_deref() == Some(source))
+        }
+    }
+
     /// Archive visibility depends on the owning canonical catalogue fact, not a human page or current job.
     pub(super) fn source_catalog_current(
         &self,
         source: &str,
     ) -> Result<Option<&crate::SessionImportCurrent>, StoreError> {
-        for current in self.session_imports.values() {
-            if current.source_instance() == source && self.source_catalog_visible(current)? {
-                return Ok(Some(current));
-            }
-        }
-        Ok(None)
+        let Some((_, current)) = self.source_catalog_entry(source) else {
+            return Ok(None);
+        };
+        Ok(self.source_catalog_visible(current)?.then_some(current))
+    }
+
+    fn source_catalog_candidates(
+        &self,
+        query: &SourceCatalogQuery,
+    ) -> impl Iterator<Item = (&String, &crate::SessionImportCurrent)> {
+        let exact = query.source_instance_id.as_deref();
+        let session = query.session_id.as_deref().filter(|_| exact.is_none());
+        let prefix = session.map(|id| format!("session-rollout:{id}:"));
+        let legacy = session.and_then(|id| {
+            self.session_imports
+                .get_key_value(id)
+                .filter(|(_, current)| current.source_instance_id.is_none())
+        });
+        let (left, right) = if legacy.is_some_and(|(key, _)| Some(key.as_str()) < prefix.as_deref())
+        {
+            (legacy, None)
+        } else {
+            (None, legacy)
+        };
+        let rollouts = self
+            .session_imports
+            .range(prefix.clone().unwrap_or_default()..)
+            .take_while(move |(key, _)| {
+                exact.is_none() && prefix.as_ref().is_none_or(|prefix| key.starts_with(prefix))
+            });
+        exact
+            .and_then(|id| self.source_catalog_entry(id))
+            .into_iter()
+            .chain(left)
+            .chain(rollouts)
+            .chain(right)
     }
 
     fn source_catalog_visible(
@@ -284,7 +330,7 @@ impl JournalAdmissionState {
         // Only candidate catalogue sources need retained-scope proof. Reuse the source range index;
         // unrelated Hook/other evidence and protected presentations are never walked.
         if !matches!(query.selection, Selection::All | Selection::Global) {
-            for current in self.session_imports.values() {
+            for (_, current) in self.source_catalog_candidates(query) {
                 if !check()? {
                     return Ok(O::TooLarge);
                 }
@@ -373,7 +419,7 @@ impl JournalAdmissionState {
         }
         let mut selected = Vec::with_capacity(usize::from(limit) + 1);
         let mut matching_count = 0_u64;
-        for (key, current) in &self.session_imports {
+        for (key, current) in self.source_catalog_candidates(query) {
             if !check()? {
                 return Ok(O::TooLarge);
             }
