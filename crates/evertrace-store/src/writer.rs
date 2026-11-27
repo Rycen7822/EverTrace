@@ -1880,7 +1880,12 @@ impl JournalWriter {
             let command_end = if let Some(root) = source.selected.as_ref()
                 && matches!(
                     root.object_kind.as_deref(),
-                    Some("experiment_run" | "result_evidence" | "segmentation_correction")
+                    Some(
+                        "attempt"
+                            | "experiment_run"
+                            | "result_evidence"
+                            | "segmentation_correction"
+                    )
                 ) {
                 Some(
                     self.lock_sqlite()?

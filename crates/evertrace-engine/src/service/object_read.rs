@@ -1903,6 +1903,9 @@ impl EngineService {
                                     || (source_kind == Some("experiment_run")
                                         && record.stable_key.starts_with("object:work:attempt:"))
                             }
+                            Some("attempt") => record
+                                .stable_key
+                                .starts_with("object:work:result_evidence:"),
                             Some("segmentation_correction") => true,
                             _ => false,
                         }

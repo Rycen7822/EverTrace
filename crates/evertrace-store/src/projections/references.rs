@@ -419,6 +419,44 @@ impl JournalAdmissionState {
                 refs.insert(attempt.revision_id.to_string());
             }
         }
+        let mut unrecorded_results = BTreeSet::new();
+        if matches!(payload.as_ref(), Some(JournalPayload::AttemptRecorded(_))) {
+            let results: Vec<ResultEvidenceId> = refs
+                .iter()
+                .filter_map(|reference| reference.parse().ok())
+                .collect();
+            for id in results {
+                let Some(mut version) = self.result_evidence.get(&id) else {
+                    continue; // A declared but unresolved coordinate stays missing.
+                };
+                let reference = id.to_string();
+                let fence = fence()?;
+                loop {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(StoreError::Io);
+                    }
+                    budget.rows += 1;
+                    if budget.rows > READ_DEPENDENCY_LIMIT || std::time::Instant::now() >= deadline
+                    {
+                        return Ok(O::TooLarge);
+                    }
+                    if version.1 <= fence {
+                        refs.remove(&reference);
+                        refs.insert(version.0.revision_id.to_string());
+                        break;
+                    }
+                    let Some(parent) = version.0.parent_revision_id else {
+                        unrecorded_results.insert(reference);
+                        break;
+                    };
+                    version = self
+                        .result_evidence_revisions
+                        .get(&parent)
+                        .filter(|(prior, seq)| prior.result_evidence_id == id && *seq < version.1)
+                        .ok_or(StoreError::StoreCorrupt)?;
+                }
+            }
+        }
         if let Some(JournalPayload::SegmentationCorrectionRecorded(correction)) = payload.as_ref() {
             use evertrace_domain::work::CorrectionKind;
             if correction.kind != CorrectionKind::CaptureRevision {
@@ -735,8 +773,11 @@ impl JournalAdmissionState {
                 return Ok(O::TooLarge);
             }
             // A dependency subset may contain an old revision; resolve logical current from the canonical lookup.
-            let mut candidates =
-                self.capture_product_rows(self.stored_reference_rows(&reference)?)?;
+            let mut candidates = if unrecorded_results.contains(&reference) {
+                Vec::new()
+            } else {
+                self.capture_product_rows(self.stored_reference_rows(&reference)?)?
+            };
             if candidates.is_empty()
                 && let Some(row) = retained.iter().find(|row| {
                     row.row_id == reference
