@@ -2155,10 +2155,62 @@ impl SearchReadAccess<'_> {
             .then_some((row, run))
     }
 
-    /// Select frozen scorer outputs only for the exact snapshots already admitted at hop one.
+    pub(crate) async fn snapshot_verification(
+        &self,
+        selection: MemoryScopeSelection,
+        id: evertrace_domain::ids::WorktreeSnapshotId,
+        slots: usize,
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        let key = id.to_string();
+        let context = self
+            .check_exact_record(&key, &key, "worktree_snapshot")
+            .await
+            .ok()?;
+        let row = context.selected?;
+        let JournalPayload::WorktreeSnapshotRecorded(snapshot) = decode_search_work(&row).ok()?
+        else {
+            return None;
+        };
+        if snapshot.worktree_snapshot_id != id
+            || snapshot.capture_status
+                != evertrace_domain::repository::SnapshotCaptureStatus::Complete
+        {
+            return None;
+        }
+        let tree_id = snapshot.worktree_instance_id;
+        let tree_key = evertrace_store::repository::worktree_row_id(&tree_id);
+        let tree = context.rows.iter().find(|row| row.row_id == tree_key)?;
+        let JournalPayload::WorktreeInstanceRecorded(tree) = decode_search_work(tree).ok()? else {
+            return None;
+        };
+        let repository = tree.repository_instance_id;
+        if tree.worktree_instance_id != tree_id
+            || !matches!(selection,
+                MemoryScopeSelection::Repository { repository_id } if repository_id == repository)
+                && !matches!(selection, MemoryScopeSelection::Worktree { worktree_id } if worktree_id == tree_id)
+        {
+            return None;
+        }
+        let mut path = RelationRead {
+            rows: vec![
+                evertrace_store::query::canonical_lineage_source(&row, repository, true).ok()?,
+            ],
+            ..Default::default()
+        };
+        let mut rows = vec![row];
+        rows.extend(
+            self.verify_lineage((repository, true), &mut path, slots, cas_dir, budget)
+                .await,
+        );
+        Some((rows, path))
+    }
+
+    /// Select scorer outputs only for the exact snapshots already admitted to this path.
     pub(crate) async fn verify_lineage(
         &self,
-        query: &LineageQuery,
+        (repository, current_only): (evertrace_domain::ids::RepositoryId, bool),
         lineage: &mut RelationRead,
         slots: usize,
         cas_dir: &std::path::Path,
@@ -2184,7 +2236,7 @@ impl SearchReadAccess<'_> {
         let results = readers.snapshot_result_revisions(
             snapshots.keys().copied().collect(),
             self.frontier,
-            query.current_only,
+            current_only,
             remaining + 1,
         );
         let deadline = tokio::time::Instant::from_std(self.deadline);
@@ -2205,7 +2257,7 @@ impl SearchReadAccess<'_> {
                 continue;
             };
             let Ok(mut source) =
-                evertrace_store::query::canonical_lineage_source(&row, query.repository, current)
+                evertrace_store::query::canonical_lineage_source(&row, repository, current)
             else {
                 lineage.missing.insert(KIND);
                 continue;

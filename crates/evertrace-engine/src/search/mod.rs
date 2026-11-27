@@ -294,6 +294,7 @@ pub(crate) enum WorkRelation {
         version: Option<u32>,
         verification: bool,
     },
+    SnapshotVerification(evertrace_domain::ids::WorktreeSnapshotId),
     OperationEffects(evertrace_domain::ids::OperationId, Option<u32>),
     OperationBinding(evertrace_domain::ids::OperationId),
     ProcedureUsage(
@@ -372,6 +373,12 @@ impl WorkRelation {
                 verification,
             }));
         }
+        if phrase.eq_ignore_ascii_case("trace worktree snapshot verification") {
+            let [operand] = targets else { return Err(()) };
+            return Ok(Some(Self::SnapshotVerification(
+                operand.parse().map_err(|_| ())?,
+            )));
+        }
         if phrase.eq_ignore_ascii_case("trace operation effects") {
             let [operand] = targets else { return Err(()) };
             return evertrace_domain::query::parse_operation_revision(operand)
@@ -431,6 +438,9 @@ impl WorkRelation {
                 evertrace_domain::query::SNAPSHOT_VERIFICATION_RESULT,
             ],
             Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
+            Self::SnapshotVerification(_) => {
+                &[evertrace_domain::query::SNAPSHOT_VERIFICATION_RESULT]
+            }
             Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
             Self::ProcedureUsage(_, _, Some(ProcedureUsageEvidence::Negative(_))) => &[

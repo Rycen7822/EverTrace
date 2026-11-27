@@ -227,6 +227,7 @@ impl McpActionService {
             work_relation,
             Some(
                 WorkRelation::Transition { .. }
+                    | WorkRelation::SnapshotVerification(_)
                     | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
                     | WorkRelation::AttemptResult(..)
@@ -400,7 +401,13 @@ impl McpActionService {
                 lifecycle_boundary: filters.lifecycle.unwrap_or(
                     if atom_revision_history
                         || exact_work_relation
-                        || matches!(work_relation, Some(WorkRelation::AttemptResult(..)))
+                        || matches!(
+                            work_relation,
+                            Some(
+                                WorkRelation::AttemptResult(..)
+                                    | WorkRelation::SnapshotVerification(_)
+                            )
+                        )
                     {
                         LifecycleBoundary::Any
                     } else if episode_history {
@@ -1309,6 +1316,27 @@ impl McpActionService {
         archive: &mut RelationArchiveBudget,
     ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
         use crate::search::WorkRelation;
+        use evertrace_codex::binding::PublicWorkspace;
+        use evertrace_domain::query::MemoryScopeSelection as Scope;
+        let physical_selection = || {
+            if slots < 2 || access.selected_task.is_some() || scope.anchor.task_id.is_some() {
+                return None;
+            }
+            match scope.binding.workspace {
+                PublicWorkspace::Repository(repository_id)
+                    if scope.anchor.repository_id == Some(repository_id)
+                        && scope.anchor.worktree_id.is_none() =>
+                {
+                    Some(Scope::Repository { repository_id })
+                }
+                PublicWorkspace::Worktree(worktree_id)
+                    if scope.anchor.worktree_id == Some(worktree_id) =>
+                {
+                    Some(Scope::Worktree { worktree_id })
+                }
+                _ => None,
+            }
+        };
         match relation {
             WorkRelation::OperationEffects(operation, _)
             | WorkRelation::OperationBinding(operation) => {
@@ -1324,29 +1352,10 @@ impl McpActionService {
                 {
                     return Some(path);
                 }
-                use evertrace_codex::binding::PublicWorkspace;
-                use evertrace_domain::query::MemoryScopeSelection as Scope;
-                if slots < 2 || access.selected_task.is_some() || scope.anchor.task_id.is_some() {
-                    return None;
-                }
-                let selection = match scope.binding.workspace {
-                    PublicWorkspace::Repository(repository_id)
-                        if scope.anchor.repository_id == Some(repository_id)
-                            && scope.anchor.worktree_id.is_none() =>
-                    {
-                        Scope::Repository { repository_id }
-                    }
-                    PublicWorkspace::Worktree(worktree_id)
-                        if scope.anchor.worktree_id == Some(worktree_id) =>
-                    {
-                        Scope::Worktree { worktree_id }
-                    }
-                    _ => return None,
-                };
                 let mut proof = Box::pin(access.current_operation_effects(
                     operation,
                     revision,
-                    selection,
+                    physical_selection()?,
                     &self.runtime_snapshot.cas_dir,
                     archive,
                 ))
@@ -1385,7 +1394,7 @@ impl McpActionService {
                 if verification {
                     rows.extend(
                         Box::pin(access.verify_lineage(
-                            &query,
+                            (query.repository, query.current_only),
                             &mut path,
                             slots,
                             &self.runtime_snapshot.cas_dir,
@@ -1395,6 +1404,16 @@ impl McpActionService {
                     );
                 }
                 Some((rows, path))
+            }
+            WorkRelation::SnapshotVerification(snapshot) => {
+                Box::pin(access.snapshot_verification(
+                    physical_selection()?,
+                    snapshot,
+                    slots,
+                    &self.runtime_snapshot.cas_dir,
+                    archive,
+                ))
+                .await
             }
             WorkRelation::AttemptResult(..) | WorkRelation::ProcedureUsage(..) => {
                 let evertrace_codex::binding::PublicWorkspace::Repository(repository) =

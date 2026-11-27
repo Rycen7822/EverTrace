@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 42;
+const SEARCH_HIT_ORDER_REVISION: u32 = 43;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -204,6 +204,17 @@ fn scoped_work_anchor(
         return None;
     }
     let anchor = closed_exact_anchor(text, facets)?;
+    if kinds == [SNAPSHOT_VERIFICATION_RESULT]
+        && facets.polarity == Polarity::Positive
+        && facets.temporal_mode == TemporalMode::Current
+        && facets.lifecycle_boundary == LifecycleBoundary::Any
+        && matches!(
+            selection,
+            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+        )
+    {
+        return anchor.parse().ok().map(WorkRelation::SnapshotVerification);
+    }
     if kinds == [OPERATION_EFFECT_RELATION]
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -1564,7 +1575,7 @@ impl HumanGovernanceService {
         if query.verification {
             let runtime = self.runtime_snapshot.as_ref()?;
             Box::pin(access.verify_lineage(
-                query,
+                (query.repository, query.current_only),
                 &mut lineage,
                 NATIVE_SEARCH_CANDIDATES as usize,
                 &runtime.cas_dir,
@@ -1679,6 +1690,21 @@ impl HumanGovernanceService {
                 archive,
             ))
             .await;
+        }
+        if let WorkRelation::SnapshotVerification(snapshot) = relation {
+            let (rows, path) = Box::pin(access.snapshot_verification(
+                selection,
+                snapshot,
+                NATIVE_SEARCH_CANDIDATES as usize,
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await?;
+            return Some(ScopedWorkRead {
+                rows,
+                path,
+                ..Default::default()
+            });
         }
         if let WorkRelation::AttemptResult(attempt, run) = relation {
             let (rows, path) = Box::pin(access.current_attempt_result(
@@ -1904,15 +1930,17 @@ impl HumanGovernanceService {
             }
             let lineage_query =
                 lineage_anchor(query.selection, selected_repository, &query.facets, &index);
+            let work_relation = scoped_work_anchor(query.selection, &query.text, &query.facets);
             let mut lineage_checks = BTreeSet::new();
             for hit in cursor.after.iter().chain(&cursor.remaining) {
-                if matches!(
-                    hit.object_kind.as_deref(),
-                    Some("worktree_transition" | "worktree_snapshot")
-                ) || (hit.object_kind.as_deref() == Some("result_evidence")
-                    && lineage_query
-                        .as_ref()
-                        .is_some_and(|query| query.verification))
+                if !matches!(work_relation, Some(WorkRelation::SnapshotVerification(_)))
+                    && (matches!(
+                        hit.object_kind.as_deref(),
+                        Some("worktree_transition" | "worktree_snapshot")
+                    ) || (hit.object_kind.as_deref() == Some("result_evidence")
+                        && lineage_query
+                            .as_ref()
+                            .is_some_and(|query| query.verification)))
                 {
                     lineage_checks.insert(hit.access_reference());
                     continue;
@@ -1923,8 +1951,7 @@ impl HumanGovernanceService {
                     checks.insert(hit.access_reference().to_owned());
                 }
             }
-            if let Some(relation) = scoped_work_anchor(query.selection, &query.text, &query.facets)
-            {
+            if let Some(relation) = work_relation {
                 let runtime = self
                     .runtime_snapshot
                     .as_ref()
