@@ -151,6 +151,7 @@ pub fn source_references_for(row: &ObjectRow, payload: &JournalPayload) -> BTree
             refs.insert(value.workstream_id.to_string());
             refs.extend(value.episode_id.map(|id| id.to_string()));
             refs.extend(value.resumes_from_attempt_id.map(|id| id.to_string()));
+            refs.extend(value.integration_event_refs.iter().map(ToString::to_string));
             refs.extend(
                 value
                     .composed_from_attempt_ids

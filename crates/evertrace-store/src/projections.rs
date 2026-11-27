@@ -6677,6 +6677,19 @@ impl JournalAdmissionState {
         if let Some((value, seq)) = result {
             return Ok(vec![result_evidence_row(value.clone(), *seq)?]);
         }
+        if let Ok(id) = reference.parse::<IntegrationEventId>() {
+            let Some((value, seq)) = self.integration_events.get(&id) else {
+                return Ok(Vec::new());
+            };
+            return Ok(vec![physical_object_row(
+                ObjectFamily::Work,
+                "integration_event",
+                reference.into(),
+                reference.into(),
+                &JournalPayload::IntegrationEventRecorded(Box::new(value.clone())),
+                *seq,
+            )?]);
+        }
         let refs = BTreeSet::from([reference.to_owned()]);
         let mut rows = self.reference_rows_unfiltered(&refs, false)?;
         let burst_row = |value: &OperationBurst, seq| -> Result<ObjectRow, StoreError> {
@@ -6851,13 +6864,6 @@ impl JournalAdmissionState {
                 *seq,
             )?);
         }
-        exact_fact!(
-            IntegrationEventId,
-            integration_events,
-            IntegrationEventRecorded,
-            ObjectFamily::Work,
-            "integration_event"
-        );
         let occurrence =
             if let Some(key) = evertrace_domain::query::parse_host_occurrence_revision(reference) {
                 self.host_occurrence_revisions.get(&key)
