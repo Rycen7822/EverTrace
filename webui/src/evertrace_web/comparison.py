@@ -91,9 +91,12 @@ async def read_comparison(backend, query, frontier, after=None, limit=8):
         if not isinstance(cursor["after_path"], str) or len(cursor["after_path"].encode()) > 1024:
             raise BackendError("invalid_input")
     pair = await backend.read_pair(query)
+    state = pair["left"]["state"]
+    if state["frontier"] < frontier:
+        return {"kind": "conflict"}
     if pair["object_kind"] == "result":
         raise BackendError("invalid_input")
-    identity = pair["left"]["state"]["data_identity"]
+    identity = state["data_identity"]
     selection = _selection(pair)
     if cursor and (cursor["data_identity"] != identity or cursor["selection"] != selection):
         return {"kind": "conflict"}
@@ -127,7 +130,8 @@ async def read_comparison(backend, query, frontier, after=None, limit=8):
                         page.update(status="budget_exhausted", fields=[], changed_fields=None, next_cursor=None)
     # No SQL transaction, reader fence, Native snapshot or authorization ticket survives the Python calculation.
     current = await backend.read_pair(query)
-    if current["left"]["state"]["data_identity"] != identity:
+    current_state = current["left"]["state"]
+    if current_state["data_identity"] != identity or current_state["frontier"] < state["frontier"]:
         return {"kind": "conflict"}
     if any(current[name]["content_state"] != "ready" for name in ("left", "right")):
         page = _page(current)
@@ -136,7 +140,7 @@ async def read_comparison(backend, query, frontier, after=None, limit=8):
     elif any(current[name]["fields"] != pair[name]["fields"]
              or current[name]["fields_complete"] != pair[name]["fields_complete"] for name in ("left", "right")):
         return {"kind": "conflict"}
-    page["frontier"] = current["left"]["state"]["frontier"]
+    page["frontier"] = current_state["frontier"]
     if len(_json(page).encode()) > 64 * 1024:
         raise BackendError("resource_exhausted")
     return {"kind": "revision_comparison", "comparison": page}
