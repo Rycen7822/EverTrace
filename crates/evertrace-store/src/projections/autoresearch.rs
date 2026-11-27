@@ -323,13 +323,6 @@ pub(crate) fn validate_controlled_command<'a>(
     error: StoreError,
 ) -> Result<(), StoreError> {
     let payloads = payloads.into_iter().collect::<Vec<_>>();
-    for payload in &payloads {
-        if let JournalPayload::ResultEvidenceRecorded(result) = payload
-            && evertrace_domain::work::is_native_test_parser(&result.parser_receipt.parser_version)
-        {
-            validate_native_test_result(&view, result, &payloads, error)?;
-        }
-    }
     let runs = payloads
         .iter()
         .filter_map(|payload| match payload {
@@ -337,6 +330,29 @@ pub(crate) fn validate_controlled_command<'a>(
             _ => None,
         })
         .collect::<Vec<_>>();
+    for payload in &payloads {
+        let JournalPayload::ResultEvidenceRecorded(result) = payload else {
+            continue;
+        };
+        if evertrace_domain::work::is_native_test_parser(&result.parser_receipt.parser_version) {
+            validate_native_test_result(&view, result, &payloads, error)?;
+        }
+        // A controlled result requires its exact terminal Run in this command,
+        // including when the command contains no Run at all.
+        if view
+            .runs
+            .get(&result.experiment_run_id)
+            .is_some_and(|(run, _)| run.comparison_execution_binding.is_some())
+            && !runs.iter().any(|run| {
+                run.comparison_execution_binding.is_some()
+                    && !run.is_declaration_only()
+                    && run.run_id == result.experiment_run_id
+                    && run.revision_id == result.experiment_run_revision_id
+            })
+        {
+            return Err(error);
+        }
+    }
     let mut closing = payloads.iter().filter_map(|payload| match payload {
         JournalPayload::WorkEpisodeRecorded(episode)
             if !episode.experiment_run_refs.is_empty()
@@ -542,24 +558,6 @@ pub(crate) fn validate_controlled_command<'a>(
                     return Err(error);
                 }
             }
-        }
-    }
-    for result in results {
-        let controlled_in_command = payloads.iter().any(|payload| match payload {
-            JournalPayload::ExperimentRunRecorded(run) => {
-                run.comparison_execution_binding.is_some()
-                    && !run.is_declaration_only()
-                    && result.experiment_run_revision_id == run.revision_id
-            }
-            _ => false,
-        });
-        if view
-            .runs
-            .get(&result.experiment_run_id)
-            .is_some_and(|(run, _)| run.comparison_execution_binding.is_some())
-            && !controlled_in_command
-        {
-            return Err(error);
         }
     }
     Ok(())
