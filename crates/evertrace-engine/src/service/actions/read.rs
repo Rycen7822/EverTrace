@@ -240,7 +240,7 @@ impl McpActionService {
                 WorkRelation::Transition {
                     version: Some(_),
                     ..
-                } | WorkRelation::OperationEffects(_, Some(_))
+                } | WorkRelation::OperationEffects(_, Some(_), _)
                     | WorkRelation::ProcedureUsage(..)
             )
         );
@@ -1338,11 +1338,13 @@ impl McpActionService {
             }
         };
         match relation {
-            WorkRelation::OperationEffects(operation, _)
+            WorkRelation::OperationEffects(operation, ..)
             | WorkRelation::OperationBinding(operation) => {
-                let (wants_binding, revision) = match relation {
-                    WorkRelation::OperationEffects(_, revision) => (false, revision),
-                    _ => (true, None),
+                let (wants_binding, version) = match relation {
+                    WorkRelation::OperationEffects(_, revision, current_only) => {
+                        (false, (revision, current_only))
+                    }
+                    _ => (true, (None, true)),
                 };
                 if wants_binding
                     && slots >= 3
@@ -1355,9 +1357,9 @@ impl McpActionService {
                 if slots < 2 || scope.anchor.task_id.is_some() {
                     return None;
                 }
-                let mut proof = Box::pin(access.current_operation_effects(
+                let mut proof = Box::pin(access.selected_operation_effects(
                     operation,
-                    revision,
+                    version,
                     physical_selection()?,
                     &self.runtime_snapshot.cas_dir,
                     archive,

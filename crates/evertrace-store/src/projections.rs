@@ -6384,6 +6384,33 @@ impl JournalAdmissionState {
         Ok(Some(row))
     }
 
+    pub(crate) fn historical_operation_row(
+        &self,
+        reference: &evertrace_domain::query::ExactRecordRef,
+    ) -> Result<Option<ObjectRow>, StoreError> {
+        let Some(revision) = reference.revision_ref.as_deref() else {
+            return Ok(None);
+        };
+        let Some((id, version)) = evertrace_domain::query::parse_operation_revision(revision)
+        else {
+            return Ok(None);
+        };
+        if self
+            .operations
+            .get(&id)
+            .is_none_or(|(head, _)| head.operation_revision <= version)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .physical_binding_reference_row(revision)?
+            .filter(|row| {
+                row.object_id.as_deref() == Some(reference.stable_key.as_str())
+                    || row.row_id == reference.stable_key
+                    || revision == reference.stable_key
+            }))
+    }
+
     fn reference_rows_unfiltered(
         &self,
         references: &BTreeSet<String>,
@@ -7567,6 +7594,27 @@ impl JournalAdmissionState {
         budget: &mut ReadDependencyBudget,
         current_support_summary: bool,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<StoredFieldsContext>, StoreError> {
+        self.stored_fields_context_with_operation_fence(
+            selected,
+            state,
+            cancelled,
+            deadline,
+            budget,
+            current_support_summary,
+            None,
+        )
+    }
+
+    pub(crate) fn stored_fields_context_with_operation_fence(
+        &self,
+        selected: Option<ObjectRow>,
+        state: evertrace_domain::query::ObjectReadState,
+        cancelled: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+        budget: &mut ReadDependencyBudget,
+        current_support_summary: bool,
+        operation_command_end: Option<u64>,
+    ) -> Result<evertrace_domain::query::MetadataReadOutcome<StoredFieldsContext>, StoreError> {
         use evertrace_domain::query::MetadataReadOutcome as Outcome;
         let mut context = StoredFieldsContext {
             state,
@@ -7593,6 +7641,7 @@ impl JournalAdmissionState {
         let mut effect_scope = None;
         let mut cohort = None;
         let mut current_support = None;
+        let mut visited = BTreeSet::new();
         let mut pending = if let Some(value) = procedure_effect::restore(&root)? {
             if let evertrace_domain::procedure::ProcedureContextAnchor::Repository {
                 repository_id,
@@ -7627,6 +7676,10 @@ impl JournalAdmissionState {
                         .current_revision(procedure.procedure_id)
                         .is_some_and(|current| current.revision_id == procedure.revision_id),
                 ),
+                JournalPayload::OperationDerived(operation) => self
+                    .operations
+                    .get(&operation.operation_id)
+                    .map(|(head, _)| head.operation_revision == operation.operation_revision),
                 JournalPayload::WorktreeTransitionRecorded(transition) => self
                     .worktree_transitions
                     .get(&transition.worktree_transition_id)
@@ -7736,6 +7789,42 @@ impl JournalAdmissionState {
             else {
                 return Ok(Outcome::TooLarge);
             };
+            if let Some(fence) = operation_command_end {
+                let JournalPayload::OperationDerived(operation) = &payload else {
+                    return Err(StoreError::StoreCorrupt);
+                };
+                if context.selected_revision_current != Some(false)
+                    || !(root.source_event_seq..=context.state.frontier).contains(&fence)
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                let id = operation.host_occurrence_id;
+                let mut witness = None;
+                for (_, (occurrence, sequence)) in self
+                    .host_occurrence_revisions
+                    .range((id, 1)..=(id, u32::MAX))
+                    .rev()
+                {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(StoreError::Io);
+                    }
+                    budget.references += 1;
+                    if budget.references >= READ_DEPENDENCY_LIMIT
+                        || std::time::Instant::now() >= deadline
+                    {
+                        return Ok(Outcome::TooLarge);
+                    }
+                    if *sequence <= fence {
+                        witness = Some(occurrence);
+                        break;
+                    }
+                }
+                let witness = witness.ok_or(StoreError::StoreCorrupt)?;
+                // Inhibit current alias back-edges from the recorded effects. The
+                // original occurrence can be appended after the Operation in its command.
+                visited.extend([id.to_string(), operation.operation_id.to_string()]);
+                refs.insert(format!("{id}@{}", witness.normalization_revision));
+            }
             if let JournalPayload::WorkEpisodeRecorded(episode) = &payload
                 && let Some(entry) = self.experiment_analysis_entry(episode, cancelled, deadline)?
             {
@@ -7809,7 +7898,6 @@ impl JournalAdmissionState {
             }
             refs
         };
-        let mut visited = BTreeSet::new();
         let mut rows = BTreeMap::from([(root_id.clone(), root)]);
         budget.rows += 1;
         budget.bytes += rows

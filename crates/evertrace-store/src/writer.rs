@@ -2072,6 +2072,26 @@ impl JournalWriter {
                 .admission_state
                 .stored_fields_context_for_row(row, state, cancelled, deadline, budget, false);
         }
+        if let ExactReadQuery::Record(record) = query
+            && let Some(row) = self
+                .admission_state
+                .historical_operation_row(&record.reference)?
+        {
+            let fence = self
+                .lock_sqlite()?
+                .admission_command_end(row.source_event_seq)?;
+            return self
+                .admission_state
+                .stored_fields_context_with_operation_fence(
+                    Some(row),
+                    state,
+                    cancelled,
+                    deadline,
+                    budget,
+                    false,
+                    Some(fence),
+                );
+        }
         let current = self.admission_state.stored_fields_context(
             query,
             state.clone(),

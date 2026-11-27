@@ -295,7 +295,7 @@ pub(crate) enum WorkRelation {
         verification: bool,
     },
     SnapshotVerification(evertrace_domain::ids::WorktreeSnapshotId),
-    OperationEffects(evertrace_domain::ids::OperationId, Option<u32>),
+    OperationEffects(evertrace_domain::ids::OperationId, Option<u32>, bool),
     OperationBinding(evertrace_domain::ids::OperationId),
     ProcedureUsage(
         evertrace_domain::revision::RevisionId,
@@ -382,12 +382,12 @@ impl WorkRelation {
         if phrase.eq_ignore_ascii_case("trace operation effects") {
             let [operand] = targets else { return Err(()) };
             return evertrace_domain::query::parse_operation_revision(operand)
-                .map(|(id, revision)| Self::OperationEffects(id, Some(revision)))
+                .map(|(id, revision)| Self::OperationEffects(id, Some(revision), false))
                 .or_else(|| {
                     operand
                         .parse()
                         .ok()
-                        .map(|id| Self::OperationEffects(id, None))
+                        .map(|id| Self::OperationEffects(id, None, true))
                 })
                 .map(Some)
                 .ok_or(());

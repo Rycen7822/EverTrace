@@ -172,6 +172,7 @@ pub fn canonical_work_binding_source(
 /// Use the same bounded text and revision ID as the indexed physical object.
 pub fn canonical_physical_source(
     row: &crate::ObjectRow,
+    current: bool,
 ) -> Result<SearchProjectionRow, StoreError> {
     if !matches!(
         row.object_kind.as_deref(),
@@ -179,7 +180,7 @@ pub fn canonical_physical_source(
     ) {
         return Err(StoreError::InvalidInput);
     }
-    exact_identifier_row(row, row.source_event_seq, true)?.ok_or(StoreError::StoreCorrupt)
+    exact_identifier_row(row, row.source_event_seq, current)?.ok_or(StoreError::StoreCorrupt)
 }
 
 /// A request-local projection in an admitted Attempt member or a Run's verified snapshot scope.

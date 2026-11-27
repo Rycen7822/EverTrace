@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 46;
+const SEARCH_HIT_ORDER_REVISION: u32 = 47;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -226,12 +226,16 @@ fn scoped_work_anchor(
     {
         return match (facets.temporal_mode, parse_operation_revision(anchor)) {
             (TemporalMode::Any | TemporalMode::Current, Some((id, version))) => {
-                Some(WorkRelation::OperationEffects(id, Some(version)))
+                Some(WorkRelation::OperationEffects(
+                    id,
+                    Some(version),
+                    facets.temporal_mode == TemporalMode::Current,
+                ))
             }
             (TemporalMode::Current, None) => anchor
                 .parse()
                 .ok()
-                .map(|id| WorkRelation::OperationEffects(id, None)),
+                .map(|id| WorkRelation::OperationEffects(id, None, true)),
             _ => None,
         };
     }
@@ -1698,9 +1702,9 @@ impl HumanGovernanceService {
             {
                 return Some(proof);
             }
-            let mut proof = Box::pin(access.current_operation_effects(
+            let mut proof = Box::pin(access.selected_operation_effects(
                 operation,
-                None,
+                (None, true),
                 selection,
                 &runtime.cas_dir,
                 archive,
@@ -1709,10 +1713,10 @@ impl HumanGovernanceService {
             proof.path.missing.insert(BINDING_EFFECT_RELATION);
             return Some(proof);
         }
-        if let WorkRelation::OperationEffects(operation, revision) = relation {
-            return Box::pin(access.current_operation_effects(
+        if let WorkRelation::OperationEffects(operation, revision, current_only) = relation {
+            return Box::pin(access.selected_operation_effects(
                 operation,
-                revision,
+                (revision, current_only),
                 selection,
                 &runtime.cas_dir,
                 archive,
