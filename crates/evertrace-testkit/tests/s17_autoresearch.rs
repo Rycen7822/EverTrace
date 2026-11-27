@@ -546,10 +546,11 @@ fn result_parser_is_order_independent_revision_bound_and_conflicts_fail_closed()
     second_result.experiment_run_id = second_run.run_id;
     second_result.experiment_run_revision_id = second_run.revision_id;
     second_result.validate().unwrap();
-    let cohort = compatible_result_cohort(&[(&verified, &trusted), (&second_result, &second_run)])
-        .unwrap()
-        .unwrap();
-    assert_eq!(cohort.member_result_ids.len(), 2);
+    // A shared metric CAS proves the value can be reproduced, not which subset was measured.
+    assert!(matches!(
+        compatible_result_cohort(&[(&verified, &trusted), (&second_result, &second_run)]),
+        Err(AutoresearchError::IncompatibleComparison)
+    ));
 
     let mut failed_run = second_run.clone();
     failed_run.execution_status = RunExecutionStatus::Failed;
@@ -558,21 +559,28 @@ fn result_parser_is_order_independent_revision_bound_and_conflicts_fail_closed()
             .unwrap()
             .is_some()
     );
-    let mut complete_failed = second_result.clone();
-    complete_failed.result_scope = ResultScope::Complete;
-    complete_failed.validate().unwrap();
-    assert!(compatible_result_cohort(&[(&complete_failed, &failed_run)]).is_err());
+    // Use complete results for the remaining compatibility controls so that
+    // their contract differences are tested independently of partial coverage.
+    let mut complete = verified;
+    complete.result_scope = ResultScope::Complete;
+    second_result.result_scope = ResultScope::Complete;
+    second_result.validate().unwrap();
+    assert!(compatible_result_cohort(&[(&second_result, &failed_run)]).is_err());
+    let cohort = compatible_result_cohort(&[(&complete, &trusted), (&second_result, &second_run)])
+        .unwrap()
+        .unwrap();
+    assert_eq!(cohort.member_result_ids.len(), 2);
 
     let mut cross_attempt = second_run.clone();
     cross_attempt.attempt_id = Some(AttemptId::new_v7());
     assert!(
-        compatible_result_cohort(&[(&verified, &trusted), (&second_result, &cross_attempt),])
+        compatible_result_cohort(&[(&complete, &trusted), (&second_result, &cross_attempt),])
             .is_err()
     );
     let mut cross_workstream = second_run.clone();
     cross_workstream.workstream_id = WorkstreamId::new_v7();
     assert!(
-        compatible_result_cohort(&[(&verified, &trusted), (&second_result, &cross_workstream),])
+        compatible_result_cohort(&[(&complete, &trusted), (&second_result, &cross_workstream),])
             .is_err()
     );
     let mut cross_strategy = second_run;
@@ -581,7 +589,7 @@ fn result_parser_is_order_independent_revision_bound_and_conflicts_fail_closed()
         .recompute_exact_contract_fingerprint()
         .unwrap();
     assert!(
-        compatible_result_cohort(&[(&verified, &trusted), (&second_result, &cross_strategy),])
+        compatible_result_cohort(&[(&complete, &trusted), (&second_result, &cross_strategy),])
             .is_err()
     );
 }

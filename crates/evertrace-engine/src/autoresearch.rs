@@ -5712,6 +5712,11 @@ pub fn assess_result_cohort(
     let mut results = BTreeSet::new();
     let mut runs = BTreeSet::new();
     let basis = members[0];
+    let multiple_partial = members
+        .iter()
+        .filter(|(result, _)| result.result_scope == ResultScope::Partial)
+        .nth(1)
+        .is_some();
     for (index, (result, run)) in members.iter().enumerate() {
         // The persisted comparison key groups seed policies, not their actual settings.
         let seed_settings_differ = run.seed_values != basis.1.seed_values
@@ -5726,8 +5731,13 @@ pub fn assess_result_cohort(
         } else {
             None
         };
-        let reasons =
-            cohort_member_issues(result, run, basis, seed_settings_differ).chain(duplicate);
+        // Neither the configured dataset nor a reproducible scalar identifies the
+        // actual measured subset. This is a cohort gate, not a single-result reparse gate.
+        let coverage = (multiple_partial && result.result_scope == ResultScope::Partial)
+            .then_some(ResultComparisonReason::PartialCoverageUnproven);
+        let reasons = cohort_member_issues(result, run, basis, seed_settings_differ)
+            .chain(coverage)
+            .chain(duplicate);
         for reason in reasons {
             let dimensions = if reason == ResultComparisonReason::ComparisonContractMismatch {
                 let mut dimensions = basis.1.comparison_mismatches(run);

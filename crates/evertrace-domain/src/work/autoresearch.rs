@@ -120,6 +120,7 @@ pub enum ResultComparisonReason {
     ContractNotValid,
     ExecutionScopeMismatch,
     ResultScopeMismatch,
+    PartialCoverageUnproven,
     RunMismatch,
     RunRevisionMismatch,
     ExtractorMismatch,
