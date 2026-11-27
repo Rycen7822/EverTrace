@@ -20,6 +20,8 @@
   {% elif item.research_artifact_owner == 'experiment_run' %}Run 入账时的产物修订
   {% elif item.run_attempt_at_commit %}Run 入账时的 Attempt 修订
   {% elif item.attempt_result_at_commit %}此 Attempt 记录的结果证据（原修订）
+  {% elif item.operation_at_lane %}通道入账时的 Operation 修订
+  {% elif item.lane_at_receipt %}引用此凭证的原通道修订
   {% elif item.object_kind == 'integration_event' %}已记录的集成事件（不等于独立验收）
   {% elif item.get('correction_episode') == 'before' %}更正前的 Episode 修订
   {% elif item.get('correction_episode') == 'after' %}此次更正生成的 Episode 修订

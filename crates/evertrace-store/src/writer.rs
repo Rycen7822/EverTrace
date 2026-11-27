@@ -1885,6 +1885,8 @@ impl JournalWriter {
                             | "experiment_run"
                             | "result_evidence"
                             | "segmentation_correction"
+                            | "execution_lane"
+                            | "capture_receipt"
                     )
                 ) {
                 Some(

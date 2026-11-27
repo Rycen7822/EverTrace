@@ -3769,6 +3769,7 @@ impl MetadataReadQuery {
                             || revision.parse::<AnyPublicId>().is_ok()
                             || parse_operation_revision(revision).is_some()
                             || parse_host_occurrence_revision(revision).is_some()
+                            || parse_lane_revision(revision).is_some()
                             || parse_worktree_revision(revision).is_some()
                             || parse_transition_revision(revision).is_some()
                     })

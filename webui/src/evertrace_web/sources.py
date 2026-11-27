@@ -7,7 +7,7 @@ from .backend import BackendError, _decode, _read_boundary, normalize_source_que
 from .memories import _metadata_card
 from .content import _decode_cursor
 
-_REFERENCE_ALGORITHM = "source_revision_reference_metadata_v19"
+_REFERENCE_ALGORITHM = "source_revision_reference_metadata_v20"
 _ARCHIVE_ALGORITHM = "source_archive_metadata_v1"
 _CATALOG_ALGORITHM = "scoped_source_metadata_v1"
 _SOURCE_SELECTION_LABELS = {
@@ -251,11 +251,12 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
         return {"kind":"conflict"}
     page = current
     items, unavailable = [], []
+    selection = page["selection"]
+    owner = selection["object_kind"] if selection is not None else None
     for record in page["records"]:
         if record["content_state"] == "ready":
             row = _metadata_card(record["metadata"])
             row["declared_references"] = record["references"]
-            selection = page["selection"]
             row["phase_review"] = (selection is not None and selection["object_kind"] == "work_episode"
                 and row["object_kind"] == "work_artifact")
             row["research_artifact_owner"] = (selection["object_kind"] if selection is not None
@@ -264,6 +265,8 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
                 and row["object_kind"] == "attempt" and record["references"] == [row["revision_ref"]])
             row["attempt_result_at_commit"] = (selection is not None and selection["object_kind"] == "attempt"
                 and row["object_kind"] == "result_evidence" and record["references"] == [row["revision_ref"]])
+            row["lane_at_receipt"] = owner == "capture_receipt" and row["object_kind"] == "execution_lane"
+            row["operation_at_lane"] = owner == "execution_lane" and row["object_kind"] == "operation"
             if selection is not None and selection["object_kind"] == "segmentation_correction" and row["object_kind"] == "work_episode":
                 row["correction_episode"] = "before" if row["source_event_seq"] < selection["source_event_seq"] else "after"
             row["retry_parent"] = (selection is not None and selection["object_kind"] == row["object_kind"] == "experiment_run"

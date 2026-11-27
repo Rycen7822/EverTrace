@@ -599,7 +599,8 @@ impl SqliteState {
             let end: Vec<u8> = connection.query_row(
                 "SELECT seq FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
                      WHERE seq=?1 AND event_type IN ('attempt_recorded_v1','experiment_run_recorded_v1',
-                         'result_evidence_recorded_v1','segmentation_correction_recorded_v1','operation_derived_v1'))
+                         'result_evidence_recorded_v1','segmentation_correction_recorded_v1','operation_derived_v1',
+                         'execution_lane_recorded_v1','capture_receipt_recorded_v1'))
                  ORDER BY ordinal DESC LIMIT 1",
                 [seq.to_be_bytes().as_slice()], |row| row.get(0),
             ).map_err(|_| StoreError::StoreCorrupt)?;

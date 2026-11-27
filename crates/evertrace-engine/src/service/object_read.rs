@@ -1906,6 +1906,13 @@ impl EngineService {
                             Some("attempt") => record
                                 .stable_key
                                 .starts_with("object:work:result_evidence:"),
+                            Some("execution_lane") => record.references.iter().any(|reference| {
+                                evertrace_domain::query::parse_operation_revision(reference)
+                                    .is_some()
+                            }),
+                            Some("capture_receipt") => record.references.iter().any(|reference| {
+                                evertrace_domain::query::parse_lane_revision(reference).is_some()
+                            }),
                             Some("segmentation_correction") => true,
                             _ => false,
                         }

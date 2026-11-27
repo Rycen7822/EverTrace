@@ -68,7 +68,7 @@
   {{ text_list('终止证据', value.termination_evidence_refs) }}
   {{ text_list('存活探测引用', value.liveness_probe_refs) }}
   {{ text_list('adapter manifest', value.adapter_manifest_ids) }}
-  {{ text_list('关联操作', value.operation_ids, record_kind='operation') }}
+  <p>本修订记录的操作可在「查看来源与直接关联」中按原修订打开。</p>
 </details>
 {% elif content.kind == 'attempt' %}
 <h2>策略尝试</h2>

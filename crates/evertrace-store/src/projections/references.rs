@@ -348,6 +348,8 @@ impl JournalAdmissionState {
                     | "operation"
                     | "host_occurrence"
                     | "scope_effect"
+                    | "execution_lane"
+                    | "capture_receipt"
                     | "worktree"
                     | "worktree_snapshot"
                     | "worktree_transition"
@@ -404,6 +406,52 @@ impl JournalAdmissionState {
                 .filter(|end| (root.source_event_seq..=state.frontier).contains(end))
                 .ok_or(StoreError::StoreCorrupt)
         };
+        match payload.as_ref() {
+            Some(JournalPayload::ExecutionLaneRecorded(lane)) => {
+                refs.insert(lane.active_capture_receipt_revision_id.to_string());
+                refs.extend(
+                    lane.predecessor_revision
+                        .map(|version| format!("{}@{version}", lane.execution_lane_id)),
+                );
+                let fence = fence()?;
+                for id in &lane.operation_ids {
+                    refs.remove(&id.to_string());
+                    let head = self.operations.get(id).ok_or(StoreError::StoreCorrupt)?;
+                    let Some((operation, _)) =
+                        revision_at(head, fence, &mut budget, cancelled, deadline, |operation| {
+                            operation
+                                .previous_operation_revision
+                                .and_then(|version| self.operation_revisions.get(&(*id, version)))
+                        })?
+                    else {
+                        return Ok(O::TooLarge);
+                    };
+                    if operation.execution_lane_id == Some(lane.execution_lane_id) {
+                        refs.insert(format!("{id}@{}", operation.operation_revision));
+                    }
+                }
+            }
+            Some(JournalPayload::CaptureReceiptRecorded(receipt)) => {
+                refs.extend(receipt.predecessor_revision_id.map(|id| id.to_string()));
+                let id = receipt.execution_lane_id;
+                let head = self
+                    .execution_lanes
+                    .get(&id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let Some((lane, _)) =
+                    revision_at(head, fence()?, &mut budget, cancelled, deadline, |lane| {
+                        lane.predecessor_revision
+                            .and_then(|version| self.execution_lane_revisions.get(&(id, version)))
+                    })?
+                else {
+                    return Ok(O::TooLarge);
+                };
+                if lane.active_capture_receipt_revision_id == receipt.capture_receipt_revision_id {
+                    refs.insert(format!("{id}@{}", lane.lane_revision));
+                }
+            }
+            _ => {}
+        }
         for id in artifact_refs {
             refs.remove(&id.to_string());
             let head = self
