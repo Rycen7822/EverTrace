@@ -1733,7 +1733,7 @@ impl JournalWriter {
         reference: &evertrace_domain::query::ExactRecordRef,
         after: Option<&str>,
         limit: u16,
-        cancelled: &std::sync::atomic::AtomicBool,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         config_hash: [u8; 32],
     ) -> Result<
@@ -1992,7 +1992,7 @@ impl JournalWriter {
     pub fn stored_fields_context(
         &self,
         query: &evertrace_domain::query::ExactReadQuery,
-        cancelled: &std::sync::atomic::AtomicBool,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
         effective_config_hash: [u8; 32],
     ) -> Result<
@@ -2021,7 +2021,7 @@ impl JournalWriter {
         &self,
         query: &evertrace_domain::query::ExactReadQuery,
         state: evertrace_domain::query::ObjectReadState,
-        cancelled: &std::sync::atomic::AtomicBool,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
         budget: &mut crate::projections::ReadDependencyBudget,
     ) -> Result<
@@ -2090,7 +2090,7 @@ impl JournalWriter {
     fn historical_work_row(
         &self,
         reference: &str,
-        cancelled: &std::sync::atomic::AtomicBool,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<Option<ObjectRow>>, StoreError> {
         use evertrace_domain::query::MetadataReadOutcome as O;

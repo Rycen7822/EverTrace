@@ -681,12 +681,16 @@ impl SqliteState {
         &self,
         revision: &str,
         frontier: u64,
-        cancelled: &std::sync::atomic::AtomicBool,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<Option<JournalRow>>, StoreError> {
         use evertrace_domain::query::MetadataReadOutcome as O;
         self.with_connection(|connection| {
-            connection.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline))
+            let stop = Arc::clone(cancelled);
+            connection
+                .progress_handler(1000, Some(move || {
+                    stop.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline
+                }))
                 .map_err(|_| StoreError::Io)?;
             let result = (|| {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
