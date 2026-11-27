@@ -2480,13 +2480,6 @@ pub(crate) async fn check_source_access_split(
     Ok(())
 }
 
-pub(crate) fn source_receipt<'a>(
-    reference: &str,
-    find_row: impl Fn(&str) -> Option<&'a ObjectRow>,
-) -> Option<Box<evertrace_domain::evidence::SourceReceipt>> {
-    source_archive(reference, find_row).map(|(receipt, _)| receipt)
-}
-
 fn is_native_byte_position(receipt: &SourceReceipt) -> bool {
     receipt.source_kind == evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl
         && receipt.source_sequence_origin == Some(0)
@@ -2640,12 +2633,12 @@ pub(crate) fn source_replacement<'a>(
     previous
 }
 
-type SourceArchive = (
+pub(crate) type SourceArchive = (
     Box<evertrace_domain::evidence::SourceReceipt>,
     Box<evertrace_domain::evidence::SourceObservation>,
 );
 
-fn source_archive<'a>(
+pub(crate) fn source_archive<'a>(
     reference: &str,
     find_row: impl Fn(&str) -> Option<&'a ObjectRow>,
 ) -> Option<SourceArchive> {
@@ -3494,9 +3487,10 @@ impl SearchReadAccess<'_> {
         let context = self
             .check_record(source, source, "source_observation")
             .await?;
-        source_receipt(source, |key| {
+        source_archive(source, |key| {
             context.rows.iter().find(|row| row.row_id == key)
         })
+        .map(|(receipt, _)| receipt)
         .ok_or(ErrorCode::StoreCorrupt)
     }
 

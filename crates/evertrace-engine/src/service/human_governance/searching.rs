@@ -647,17 +647,25 @@ fn source_prefix_roots(
     Some(roots)
 }
 
-fn source_receipt(
+fn source_archive(
     index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
     reference: &str,
-) -> Option<Box<evertrace_domain::evidence::SourceReceipt>> {
-    crate::search::read_context::source_receipt(reference, |key| {
+) -> Option<crate::search::read_context::SourceArchive> {
+    crate::search::read_context::source_archive(reference, |key| {
         let [row] = index.get(key)?.as_slice() else {
             return None;
         };
         Some(*row)
     })
 }
+
+fn source_receipt(
+    index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
+    reference: &str,
+) -> Option<Box<evertrace_domain::evidence::SourceReceipt>> {
+    source_archive(index, reference).map(|(receipt, _)| receipt)
+}
+
 // Only an explicitly selected and readable source can explain absent searchable text.
 fn unavailable_exact_source_text(
     query: &HumanSearchQuery,
@@ -677,7 +685,13 @@ fn unavailable_exact_source_text(
     if !readable.contains(reference) {
         return None;
     }
-    let receipt = source_receipt(index, reference)?;
+    let (receipt, observation) = source_archive(index, reference)?;
+    if query.facets.source_boundary.is_some_and(|boundary| {
+        crate::search::evidence_source_role(boundary)
+            .is_none_or(|(role, _)| role != observation.source_role)
+    }) {
+        return None;
+    }
     let in_scope = match query.selection {
         MemoryScopeSelection::All => true,
         MemoryScopeSelection::Global => {
