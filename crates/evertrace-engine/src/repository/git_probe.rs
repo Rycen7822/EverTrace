@@ -2087,29 +2087,24 @@ fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut Gi
     };
     let exists = |name: &str| std::fs::metadata(git_dir.join(name)).is_ok();
     let deadline = Instant::now() + Duration::from_millis(limits.max_duration_ms);
-    let merge = with_probe_deadline(deadline, || {
-        merge_head_state(
-            canonical,
-            &git_dir.join("MERGE_HEAD"),
-            evidence.object_format,
-            limits,
-        )
+    evidence.git_operation = with_probe_deadline(deadline, || {
+        let head = |name, operation| {
+            commit_marker_state(
+                canonical,
+                &git_dir.join(name),
+                operation,
+                evidence.object_format,
+                limits,
+            )
+        };
+        head("MERGE_HEAD", GitOperation::Merge)
+            .or_else(|| exists("rebase-merge").then_some(GitOperation::Rebase))
+            .or_else(|| rebase_apply_state(&git_dir.join("rebase-apply")))
+            .or_else(|| head("CHERRY_PICK_HEAD", GitOperation::CherryPick))
+            .or_else(|| head("REVERT_HEAD", GitOperation::Revert))
+            .or_else(|| exists("BISECT_LOG").then_some(GitOperation::Bisect))
+            .unwrap_or(GitOperation::None)
     });
-    evidence.git_operation = if let Some(operation) = merge {
-        operation
-    } else if exists("rebase-merge") {
-        GitOperation::Rebase
-    } else if let Some(operation) = rebase_apply_state(&git_dir.join("rebase-apply")) {
-        operation
-    } else if exists("CHERRY_PICK_HEAD") {
-        GitOperation::CherryPick
-    } else if exists("REVERT_HEAD") {
-        GitOperation::Revert
-    } else if exists("BISECT_LOG") {
-        GitOperation::Bisect
-    } else {
-        GitOperation::None
-    };
 }
 
 /// Both git am and the apply backend of git rebase use this directory.
@@ -2147,10 +2142,11 @@ fn rebase_apply_state(path: &Path) -> Option<GitOperation> {
     Some(verified().unwrap_or(GitOperation::Other))
 }
 
-/// This classifies in-progress admin state only, never a completed merge or its actor.
-fn merge_head_state(
+/// A verified local marker describes in-progress state, not a completed operation or its actor.
+fn commit_marker_state(
     canonical: &Path,
     path: &Path,
+    operation: GitOperation,
     object_format: Option<GitObjectFormat>,
     limits: &ProbeLimits,
 ) -> Option<GitOperation> {
@@ -2171,7 +2167,14 @@ fn merge_head_state(
             GitObjectFormat::Sha1 => 40,
             GitObjectFormat::Sha256 => 64,
         };
-        let limit = ((width + 1) * limits.max_records.min(64)).min(limits.max_stdout_bytes) as u64;
+        // MERGE_HEAD can name several parents, unlike the single sequencer head.
+        let max_commits = if operation == GitOperation::Merge {
+            64
+        } else {
+            1
+        };
+        let limit =
+            ((width + 1) * limits.max_records.min(max_commits)).min(limits.max_stdout_bytes) as u64;
         if !opened.is_file() || opened.len() == 0 || opened.len() > limit {
             return None;
         }
@@ -2214,8 +2217,7 @@ fn merge_head_state(
                 meta.ctime_nsec(),
             )
         };
-        (stamp(&opened) == stamp(&std::fs::symlink_metadata(path).ok()?))
-            .then_some(GitOperation::Merge)
+        (stamp(&opened) == stamp(&std::fs::symlink_metadata(path).ok()?)).then_some(operation)
     };
     Some(verified().unwrap_or(GitOperation::Other))
 }
