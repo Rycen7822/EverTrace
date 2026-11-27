@@ -1,6 +1,7 @@
 //! Source-local archive reads over the existing rebuildable receipt/watermark index.
 use super::*;
 use evertrace_domain::{query::HumanContentState, source::*};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 /// Native-only authorization inputs; source receipt text/payloads never enter a metadata batch.
 #[derive(Debug)]
@@ -101,26 +102,26 @@ impl JournalAdmissionState {
                 let Some(source) = self.source_watermarks.get(source_instance_id) else {
                     return Ok(O::Page(Box::new(context)));
                 };
-                if let Some(SourceArchivePosition::Revision { revision }) = after
-                    && !source.revisions.contains_key(revision)
-                {
-                    return Err(StoreError::InvalidInput);
-                }
+                let start = match after {
+                    Some(SourceArchivePosition::Revision { revision })
+                        if source.revisions.contains_key(revision) =>
+                    {
+                        Excluded(revision)
+                    }
+                    Some(_) => return Err(StoreError::InvalidInput),
+                    None => Unbounded,
+                };
                 let mut selected = Vec::new();
-                for revision in source.revisions.keys() {
+                for (revision, _) in source
+                    .revisions
+                    .range((start, Unbounded))
+                    .take(usize::from(limit) + 1)
+                {
                     check()?;
                     if std::time::Instant::now() >= deadline {
                         return Ok(O::TooLarge);
                     }
-                    let is_after = match after {
-                        Some(SourceArchivePosition::Revision { revision: previous }) => {
-                            revision > previous
-                        }
-                        _ => true,
-                    };
-                    if is_after && selected.len() <= usize::from(limit) {
-                        selected.push(revision.clone());
-                    }
+                    selected.push(revision.clone());
                 }
                 if selected.len() > usize::from(limit) {
                     selected.truncate(usize::from(limit));
@@ -138,7 +139,8 @@ impl JournalAdmissionState {
             SourceArchiveQuery::Records {
                 source_instance_id,
                 source_revision,
-                ..
+                from_sequence,
+                until_sequence,
             } => {
                 let instance = SourceInstanceId::parse(source_instance_id.clone())
                     .map_err(|_| StoreError::StoreCorrupt)?;
@@ -166,13 +168,26 @@ impl JournalAdmissionState {
                     receipts: &self.source_receipts,
                     surfaces: &self.evidence_surfaces,
                 };
-                for (sequence, ids) in &known.receipt_ids {
+                // All rows inside the interval contribute to the exact count and permission closure,
+                // including rows before the keyset position. No other part of the revision is scanned.
+                let bounds = (
+                    from_sequence.map_or(Unbounded, Included),
+                    until_sequence.map_or(Unbounded, Excluded),
+                );
+                let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
+                let visible = |observation: &SourceObservation, seq| {
+                    filter_product_rows(
+                        vec![source_observation_row(observation, seq)?],
+                        &deletions,
+                        &self.scope_purges,
+                        self.repository_closures.values(),
+                    )
+                    .map(|rows| !rows.is_empty())
+                };
+                for (sequence, ids) in known.receipt_ids.range(bounds) {
                     check()?;
                     if std::time::Instant::now() >= deadline {
                         return Ok(O::TooLarge);
-                    }
-                    if !query.includes(*sequence) {
-                        continue;
                     }
                     for id in ids {
                         check()?;
@@ -196,13 +211,7 @@ impl JournalAdmissionState {
                         {
                             return Err(StoreError::StoreCorrupt);
                         }
-                        if self
-                            .capture_product_rows(vec![source_observation_row(
-                                observation.as_ref(),
-                                *seq,
-                            )?])?
-                            .is_empty()
-                        {
+                        if !visible(observation, *seq)? {
                             continue;
                         }
                         count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
@@ -266,13 +275,7 @@ impl JournalAdmissionState {
                         .source_observations
                         .get(&receipt.source_observation_id)
                         .ok_or(StoreError::StoreCorrupt)?;
-                    if self
-                        .capture_product_rows(vec![source_observation_row(
-                            observation.as_ref(),
-                            *seq,
-                        )?])?
-                        .is_empty()
-                    {
+                    if !visible(observation, *seq)? {
                         return Ok(O::Page(Box::new(context)));
                     }
                     let reference = evidence_object_row_fields(
