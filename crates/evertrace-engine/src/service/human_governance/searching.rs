@@ -21,7 +21,7 @@ use crate::search::{
     TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 41;
+const SEARCH_HIT_ORDER_REVISION: u32 = 42;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -269,8 +269,10 @@ fn research_anchor<'a>(
     facets: &'a QueryFacetSet,
 ) -> Option<&'a str> {
     let anchor = closed_exact_anchor(text, facets)?;
-    (matches!(selection, MemoryScopeSelection::Repository { .. })
-        && anchor.parse::<evertrace_domain::ids::AttemptId>().is_ok()
+    (matches!(
+        selection,
+        MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+    ) && anchor.parse::<evertrace_domain::ids::AttemptId>().is_ok()
         && facets.temporal_mode == TemporalMode::Current
         && (facets.relation_requirements.is_empty()
             || facets
@@ -356,7 +358,8 @@ fn research_endpoint_matches(
     row: &ObjectRow,
     root: &ObjectRow,
     index: &export::SearchReadIndex<'_>,
-    readable: &BTreeSet<String>,
+    worktree: Option<evertrace_domain::ids::WorktreeId>,
+    readable: Option<&BTreeSet<String>>,
 ) -> bool {
     fn decode(row: &ObjectRow) -> Option<evertrace_store::JournalPayload> {
         serde_json::from_str(row.payload_json.as_deref()?).ok()
@@ -370,7 +373,9 @@ fn research_endpoint_matches(
     use crate::search::read_context::{research_result_binds, research_run_binds};
     let binds = |run: &evertrace_domain::work::ExperimentRun| {
         matches!(research_head(index, &run.code_snapshot_id.to_string()).and_then(decode),
-            Some(WorktreeSnapshotRecorded(snapshot)) if research_run_binds(&attempt, run, &snapshot))
+            Some(WorktreeSnapshotRecorded(snapshot))
+                if worktree.is_none_or(|tree| tree == snapshot.worktree_instance_id)
+                    && research_run_binds(&attempt, run, &snapshot))
     };
     match decode(row) {
         Some(ExperimentRunRecorded(run)) => binds(&run),
@@ -379,7 +384,8 @@ fn research_endpoint_matches(
                 return false;
             };
             parent.current_revision_id.as_ref().is_some_and(|id| {
-                readable.contains(id) && *id == result.experiment_run_revision_id.to_string()
+                readable.is_none_or(|refs| refs.contains(id))
+                    && *id == result.experiment_run_revision_id.to_string()
             }) && matches!(decode(parent), Some(ExperimentRunRecorded(run)) if binds(&run) && research_result_binds(&result, &run))
         }
         _ => false,
@@ -2238,6 +2244,11 @@ impl HumanGovernanceService {
                 deadline,
             )
             .map_err(|_| HumanGovernanceError::Store)?;
+            let repository = selected_repository.ok().flatten();
+            let research_worktree = match query.selection {
+                MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
+                _ => None,
+            };
             let research = if let Some(anchor) =
                 research_anchor(query.selection, &protected.text, &protected.facets)
             {
@@ -2246,23 +2257,32 @@ impl HumanGovernanceService {
                     .relation_requirements
                     .iter()
                     .any(|kind| kind == RUN_RESULT_RELATION);
-                let repository = selected_repository.ok().flatten().map(|id| id.to_string());
-                let (keys, truncated) = if research_head(&index, anchor)
-                    .is_some_and(|root| repository.is_some() && root.repository_id == repository)
-                {
-                    if protected.facets.relation_requirements.is_empty() {
-                        (BTreeSet::from([anchor.to_owned()]), false)
-                    } else {
-                        research_neighbours(&search, snapshot.frontier, anchor, results).await?
-                    }
-                } else {
+                let root = research_head(&index, anchor).filter(|row| {
+                    assignment_row_in_scope(row, query.selection)
+                        && repository.is_some_and(|id| {
+                            row.repository_id.as_deref() == Some(id.to_string().as_str())
+                        })
+                });
+                let (mut keys, truncated) = if root.is_none() {
                     (BTreeSet::new(), false)
+                } else if protected.facets.relation_requirements.is_empty() {
+                    (BTreeSet::from([anchor.to_owned()]), false)
+                } else {
+                    research_neighbours(&search, snapshot.frontier, anchor, results).await?
                 };
-                Some((anchor.to_owned(), keys, truncated))
+                if let (Some(tree), Some(root)) = (research_worktree, root) {
+                    // A same-repository Run is not necessarily in the selected Worktree.
+                    keys.retain(|key| {
+                        key == anchor
+                            || research_head(&index, key).is_some_and(|row| {
+                                research_endpoint_matches(row, root, &index, Some(tree), None)
+                            })
+                    });
+                }
+                Some((anchor.to_owned(), root, keys, truncated))
             } else {
                 None
             };
-            let repository = selected_repository.ok().flatten();
             let pinned_lineage =
                 lineage_anchor(query.selection, repository, &protected.facets, &index);
             let exact_lineage = repository.is_some()
@@ -2297,7 +2317,7 @@ impl HumanGovernanceService {
             let mut proposals = BTreeSet::new();
             let mut unavailable = research
                 .as_ref()
-                .is_some_and(|(_, _, truncated)| *truncated);
+                .is_some_and(|(_, _, _, truncated)| *truncated);
             let mut relation_archive_budget = RelationArchiveBudget::default();
             let mut relation_archive_gap = false;
             let mut relation_archive_sources = BTreeSet::new();
@@ -2575,7 +2595,7 @@ impl HumanGovernanceService {
                                     && row.current_revision_id.as_deref() == Some(root)
                             }),
                     )
-                } else if let Some((_, keys, _)) = &research {
+                } else if let Some((_, _, keys, _)) = &research {
                     Box::new(keys.iter().filter_map(|key| research_head(&index, key)))
                 } else if exact_lineage || work_path.is_some() {
                     Box::new(std::iter::empty())
@@ -2995,10 +3015,7 @@ impl HumanGovernanceService {
                 )?
             };
             canonical_sources.extend(physical_operands);
-            if let Some((anchor, keys, _)) = &research
-                && let Some(root) = research_head(&index, anchor)
-                && root.repository_id.as_deref()
-                    == repository_id.map(|id| id.to_string()).as_deref()
+            if let Some((anchor, Some(root), keys, _)) = &research
                 && root
                     .current_revision_id
                     .as_ref()
@@ -3015,7 +3032,8 @@ impl HumanGovernanceService {
                     {
                         continue;
                     }
-                    if !research_endpoint_matches(row, root, &index, &refs) {
+                    if !research_endpoint_matches(row, root, &index, research_worktree, Some(&refs))
+                    {
                         continue;
                     }
                     canonical_sources.push(
