@@ -2375,18 +2375,27 @@ impl crate::StoreReadHandle {
             {
                 return Ok(None);
             }
-            // The Result's sealed Run revision is a primary-key lookup, not a join on a display ID.
-            let sql = "SELECT r.object_id, r.current_revision_id, NOT EXISTS (
-                    SELECT 1 FROM object_rows n WHERE n.row_id >= 'object:work:result_evidence:'
-                    AND n.row_id < 'object:work:result_evidence;' AND n.object_id = r.object_id
-                    AND n.source_event_seq > r.source_event_seq
-                ) AS current FROM object_rows r CROSS JOIN object_rows run
-                ON run.row_id = 'object:work:experiment_run:' || json_extract(r.payload_json, '$.value.experiment_run_revision_id')
-                WHERE r.row_id >= 'object:work:result_evidence:' AND r.row_id < 'object:work:result_evidence;'
-                AND r.object_kind = 'result_evidence' AND run.object_kind = 'experiment_run'
-                AND json_extract(r.payload_json, '$.value.result_scope') = 'complete'
-                AND json_extract(run.payload_json, '$.value.code_snapshot_id') IN (?1, ?2)
-                AND (NOT ?3 OR current) ORDER BY r.row_id LIMIT ?4";
+            // Nominate by the sealed Run revision. Resolve the heads once for those stable
+            // Result IDs, including newer revisions that the nomination predicates did not match.
+            let sql = "WITH pinned AS MATERIALIZED (
+                    SELECT r.row_id, r.object_id, r.current_revision_id, r.source_event_seq
+                    FROM object_rows r CROSS JOIN object_rows run
+                    ON run.row_id = 'object:work:experiment_run:' || json_extract(r.payload_json, '$.value.experiment_run_revision_id')
+                    WHERE r.row_id >= 'object:work:result_evidence:' AND r.row_id < 'object:work:result_evidence;'
+                    AND r.object_kind = 'result_evidence' AND run.object_kind = 'experiment_run'
+                    AND json_extract(r.payload_json, '$.value.result_scope') = 'complete'
+                    AND json_extract(run.payload_json, '$.value.code_snapshot_id') IN (?1, ?2)
+                    ORDER BY r.row_id LIMIT CASE WHEN ?3 THEN -1 ELSE ?4 END
+                ), heads AS (
+                    SELECT object_id, MAX(source_event_seq) AS seq
+                    FROM object_rows
+                    WHERE row_id >= 'object:work:result_evidence:' AND row_id < 'object:work:result_evidence;'
+                    AND EXISTS (SELECT 1 FROM pinned) AND object_id IN (SELECT object_id FROM pinned)
+                    GROUP BY object_id
+                )
+                SELECT p.object_id, p.current_revision_id, p.source_event_seq = h.seq AS current
+                FROM pinned p JOIN heads h ON h.object_id = p.object_id
+                WHERE NOT ?3 OR current ORDER BY p.row_id LIMIT ?4";
             let mut statement = connection.prepare(sql).map_err(|_| StoreError::StoreCorrupt)?;
             let params = rusqlite::params![
                 snapshots[0].to_string(),
