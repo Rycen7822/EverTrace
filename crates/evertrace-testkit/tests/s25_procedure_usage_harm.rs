@@ -6317,6 +6317,19 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
                 vec![],
             )
             .unwrap();
+            // This fixture already stored the activity open to establish the candidate's evidence.
+            // Close that committed burst with a successor, not a rewrite of the prepared revision.
+            let mut events = transition.events().to_vec();
+            for event in &mut events {
+                if let JournalPayload::OperationBurstRecorded(burst) = &mut event.payload
+                    && burst.revision_id == step.current_burst().revision_id
+                {
+                    burst.predecessor_revision_id = Some(burst.revision_id);
+                    burst.revision_id = RevisionId::new_v7();
+                    burst.revision_generation += 1;
+                }
+            }
+            let transition = JournalCommand::new(transition.command_id(), events).unwrap();
             writer
                 .commit(&transition, 20 + delivery as i64)
                 .await
