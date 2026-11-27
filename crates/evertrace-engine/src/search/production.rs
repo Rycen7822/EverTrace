@@ -28,6 +28,12 @@ use super::{
     retrieval::{ExactEvidence, ScopedCandidateRead},
 };
 
+#[derive(Default)]
+pub(crate) struct SequenceOperandReview {
+    pub nonmatches: BTreeSet<String>,
+    pub different_domain: BTreeSet<String>,
+}
+
 /// One canonical source revision, resolved after the native read gate.
 pub(crate) struct SourceSequenceScope {
     pub source_anchor: evertrace_domain::ids::SourceObservationId,
@@ -865,8 +871,8 @@ impl ProductionSearch {
         mut context: SearchContext,
         access: &super::read_context::SearchReadAccess<'_>,
         now_us: i64,
-    ) -> Result<(HumanSearchPage, BTreeSet<String>), SearchError> {
-        let without_scope = |result| (ungrounded(result), BTreeSet::new());
+    ) -> Result<(HumanSearchPage, SequenceOperandReview), SearchError> {
+        let without_scope = |result| (ungrounded(result), SequenceOperandReview::default());
         context.validate()?;
         if matches!(context.suppression, SuppressionSnapshot::Unavailable) {
             return self.search(context).await.map(without_scope);
@@ -1163,8 +1169,7 @@ impl ProductionSearch {
                 )));
             }
         }
-        let mut sequence_domain_mismatch = false;
-        let mut sequence_nonmatches = BTreeSet::new();
+        let mut sequence_operands = SequenceOperandReview::default();
         if let Some(qualifier) = sequence_qualifier
             && let Some(source_anchor) = qualifier.source_sequence_ref()
         {
@@ -1188,12 +1193,12 @@ impl ProductionSearch {
                 };
                 let same_domain = receipt.source_instance_id == anchor.source_instance_id
                     && receipt.source_revision == anchor.source_revision;
-                sequence_domain_mismatch |= !same_domain;
-                if same_domain && qualifier.matches_sequence(receipt.source_sequence) == Some(true)
-                {
+                if !same_domain {
+                    sequence_operands.different_domain.insert(reference.clone());
+                } else if qualifier.matches_sequence(receipt.source_sequence) == Some(true) {
                     positions.insert(reference.clone(), receipt.source_sequence);
                 } else {
-                    sequence_nonmatches.insert(reference.clone());
+                    sequence_operands.nonmatches.insert(reference.clone());
                 }
             }
             self.sequence_scope = Some(SourceSequenceScope {
@@ -1255,7 +1260,10 @@ impl ProductionSearch {
             (restricted, "source_read_restricted"),
             (exhausted, "search_access_window_exhausted"),
             (unavailable, "search_access_unavailable"),
-            (sequence_domain_mismatch, "source_sequence_domain_mismatch"),
+            (
+                !sequence_operands.different_domain.is_empty(),
+                "source_sequence_domain_mismatch",
+            ),
             (
                 source_order == Some(TemporalOrdering::SourceSequence)
                     && (temporal_positions.is_empty()
@@ -1312,14 +1320,14 @@ impl ProductionSearch {
                 access.deadline,
                 read,
                 time,
-                &mut sequence_nonmatches,
+                &mut sequence_operands.nonmatches,
             ))
             .await
             {
                 if page.grounded_view.is_none() {
-                    sequence_nonmatches.clear();
+                    sequence_operands = SequenceOperandReview::default();
                 }
-                return Ok((page, sequence_nonmatches));
+                return Ok((page, sequence_operands));
             }
             if dispute {
                 result

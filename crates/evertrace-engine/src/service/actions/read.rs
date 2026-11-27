@@ -597,7 +597,7 @@ impl McpActionService {
             }
         }
         // Keep nested archive and relation readers off the dispatch stack.
-        let (page, nonmatches) =
+        let (page, sequence_operands) =
             Box::pin(search.search_with_access(context.clone(), &read_access, now))
                 .await
                 .map_err(|_| McpServiceError::Store)?;
@@ -821,6 +821,7 @@ impl McpActionService {
             );
             let fresh_access = SearchReadAccess {
                 frontier: candidate_context.frontier,
+                authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
                 ..read_access
             };
             let mut reviewed_context = rule_context.clone();
@@ -951,21 +952,27 @@ impl McpActionService {
         // truncated rather than presenting it; keep that output contract
         // while sharing the selection and route implementation above.
         review.omitted.extend(review.unreadable_methods);
-        // Proved nonmatches do not need a citation. Every other operand still
-        // needs to survive the final authorized output review.
-        let targets_resolved = context.query_facets.target_anchors.iter().all(|target| {
-            nonmatches.contains(target)
-                || review.items.iter().any(|item| {
-                    [
-                        item.object_ref.as_ref(),
-                        item.object_revision_ref.as_ref(),
-                        item.source_revision_ref.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|reference| reference == target)
-                })
-        });
+        // Proved nonmatches do not need a citation. An independently readable
+        // operand outside the sequence domain remains a named gap, not a match or exclusion.
+        let unresolved = context
+            .query_facets
+            .target_anchors
+            .iter()
+            .filter(|target| {
+                !sequence_operands.nonmatches.contains(*target)
+                    && !review.items.iter().any(|item| {
+                        [
+                            item.object_ref.as_ref(),
+                            item.object_revision_ref.as_ref(),
+                            item.source_revision_ref.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|reference| reference == *target)
+                    })
+            })
+            .collect::<Vec<_>>();
+        let targets_resolved = unresolved.is_empty();
         if !targets_resolved {
             found
                 .degraded_reasons
@@ -988,9 +995,29 @@ impl McpActionService {
                     .any(|step| step.relation.as_deref() == Some("atom_contradicts"))
         });
         let relation_view = explicit_view || resolved_dispute;
+        let same_frontier = found.authoritative_frontier == review_frontier;
+        let mut sequence_gaps_reviewed = !targets_resolved
+            && source_sequence
+            && same_frontier
+            && page.grounded_view.as_ref().is_some_and(|view| {
+                unresolved.iter().all(|target| {
+                    sequence_operands.different_domain.contains(*target)
+                        && view.unresolved_gaps.iter().any(|gap| {
+                            gap.changes_result && gap.identifier.as_str() == target.as_str()
+                        })
+                })
+            });
+        if sequence_gaps_reviewed {
+            for target in unresolved {
+                if Box::pin(read_access.check_evidence(target)).await.is_err() {
+                    sequence_gaps_reviewed = false;
+                    break;
+                }
+            }
+        }
         let mut view = None;
-        if targets_resolved
-            && found.authoritative_frontier == review_frontier
+        if (targets_resolved || sequence_gaps_reviewed)
+            && same_frontier
             && (relation_view || overflowed || entity_list)
         {
             let reviewed = review
