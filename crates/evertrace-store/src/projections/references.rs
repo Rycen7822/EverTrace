@@ -646,6 +646,23 @@ impl JournalAdmissionState {
             refs.insert(validation.validation_revision_id.to_string());
         }
         if let Some(JournalPayload::OperationDerived(operation)) = payload.as_ref() {
+            if source.selected_revision_current == Some(false) {
+                // The exact reader already resolved the Occurrence at the Operation's admission boundary.
+                let id = operation.host_occurrence_id.to_string();
+                let mut witnesses = source.rows.iter().filter(|row| {
+                    row.object_kind.as_deref() == Some("host_occurrence")
+                        && row.object_id.as_deref() == Some(id.as_str())
+                });
+                let revision = witnesses
+                    .next()
+                    .and_then(|row| row.current_revision_id.as_ref())
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if witnesses.next().is_some() {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                refs.remove(&id);
+                refs.insert(revision.clone());
+            }
             // All recorded binding revisions, not a heuristic current owner or extra physical execution.
             for (binding, _) in self.work_bindings.values() {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {

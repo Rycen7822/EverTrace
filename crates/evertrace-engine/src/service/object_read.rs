@@ -1913,6 +1913,10 @@ impl EngineService {
                             Some("capture_receipt") => record.references.iter().any(|reference| {
                                 evertrace_domain::query::parse_lane_revision(reference).is_some()
                             }),
+                            Some("operation") => record.references.iter().any(|reference| {
+                                evertrace_domain::query::parse_host_occurrence_revision(reference)
+                                    .is_some()
+                            }),
                             Some("procedure_negative_evidence") => {
                                 record.stable_key.starts_with("object:procedure_usage:")
                                     || record

@@ -1762,6 +1762,7 @@ impl JournalWriter {
                 .is_some()
                 || evertrace_domain::query::procedure_effect_revision(&reference.stable_key)
                     .is_some()
+                || evertrace_domain::query::parse_operation_revision(query.lookup_ref()).is_some()
             {
                 self.stored_fields_at_state(
                     &query,
