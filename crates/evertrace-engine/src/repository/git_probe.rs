@@ -2097,8 +2097,10 @@ fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut Gi
     });
     evidence.git_operation = if let Some(operation) = merge {
         operation
-    } else if exists("rebase-merge") || exists("rebase-apply") {
+    } else if exists("rebase-merge") {
         GitOperation::Rebase
+    } else if let Some(operation) = rebase_apply_state(&git_dir.join("rebase-apply")) {
+        operation
     } else if exists("CHERRY_PICK_HEAD") {
         GitOperation::CherryPick
     } else if exists("REVERT_HEAD") {
@@ -2108,6 +2110,41 @@ fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut Gi
     } else {
         GitOperation::None
     };
+}
+
+/// Both git am and the apply backend of git rebase use this directory.
+fn rebase_apply_state(path: &Path) -> Option<GitOperation> {
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, open, statat};
+    use rustix::io::Errno;
+
+    let directory = match open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return None,
+        Err(_) => return Some(GitOperation::Other),
+    };
+    let verified = || {
+        let opened = fstat(&directory).ok()?;
+        let flags = AtFlags::SYMLINK_NOFOLLOW;
+        let rebasing = statat(&directory, "rebasing", flags).ok()?;
+        if FileType::from_raw_mode(rebasing.st_mode) != FileType::RegularFile
+            || statat(&directory, "applying", flags).err() != Some(Errno::NOENT)
+        {
+            return None;
+        }
+        let current = statat(CWD, path, flags).ok()?;
+        (opened.st_dev == current.st_dev
+            && opened.st_ino == current.st_ino
+            && opened.st_mtime == current.st_mtime
+            && opened.st_mtime_nsec == current.st_mtime_nsec
+            && opened.st_ctime == current.st_ctime
+            && opened.st_ctime_nsec == current.st_ctime_nsec)
+            .then_some(GitOperation::Rebase)
+    };
+    Some(verified().unwrap_or(GitOperation::Other))
 }
 
 /// This classifies in-progress admin state only, never a completed merge or its actor.
