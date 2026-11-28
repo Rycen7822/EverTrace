@@ -2111,6 +2111,9 @@ impl ProductionSearch {
             || exact_query_reference(&context).is_some()
             || closed_relation
             || exact_time_operands
+            || (human_window
+                && super::closed_exact_anchors(&context.protected_query, &context.query_facets)
+                    .is_some())
         {
             Ok(Vec::new())
         } else if force_fts_failure {

@@ -1139,6 +1139,7 @@ fn research_shard(
 ) -> Option<(RepositoryId, Option<WorktreeId>)> {
     let repository = row.repository_id.as_deref()?.parse().ok()?;
     match selection {
+        MemoryScopeSelection::All => Some((repository, None)),
         MemoryScopeSelection::Task { task_id }
             if attempt.task_id == task_id
                 && row.task_id.as_deref() == Some(task_id.to_string().as_str()) =>
@@ -1251,6 +1252,18 @@ pub(crate) async fn check_research_archive(
         }
         _ => false,
     }
+}
+
+// The ordinary native producer can record a parsed result without a complete execution contract.
+pub(crate) fn recorded_native_partial_result(
+    result: &evertrace_domain::semantic::ResultEvidence,
+) -> bool {
+    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
+    result.result_scope == ResultScope::Partial
+        && result.completeness == EvidenceCompleteness::Incomplete
+        && result.verifier_receipt.is_none()
+        && !result.raw_cas_refs.is_empty()
+        && evertrace_domain::work::is_native_test_parser(&result.parser_receipt.parser_version)
 }
 
 fn selected_result_inputs<'a>(
@@ -2331,7 +2344,7 @@ impl SearchReadAccess<'_> {
     }
 
     /// Exact result roots use the original Run and scorer even when no relation was requested.
-    pub(crate) async fn verified_result_lookup(
+    pub(crate) async fn named_result_lookup(
         &self,
         selection: MemoryScopeSelection,
         revision: RevisionId,
@@ -2353,13 +2366,21 @@ impl SearchReadAccess<'_> {
         }
         let row = context.selected.take()?;
         let (result, run_row, run) = selected_result_inputs(&row, &context.rows)?;
+        let partial = recorded_native_partial_result(&result);
+        if partial
+            && (!run.is_declaration_only()
+                || result.experiment_run_id != run.run_id
+                || result.parser_receipt.parser_version != run.metric_extractor_version)
+        {
+            return None;
+        }
         let unavailable_archive = || {
             Some(ScopedWorkRead {
                 archive_gap: true,
                 ..Default::default()
             })
         };
-        let (run, source) = if selection == MemoryScopeSelection::All {
+        let (run, mut source) = if selection == MemoryScopeSelection::All && !partial {
             let index = physical_read_index(&context.rows);
             if !check_research_archive(run_row, self.writer, cas_dir, &index, budget, self.deadline)
                 .await
@@ -2383,7 +2404,32 @@ impl SearchReadAccess<'_> {
             .ok()?;
             (pinned.run, Some(source))
         };
-        if !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline).await
+        if partial {
+            let refs = result.raw_cas_refs;
+            if !read_relation_archive(
+                self.writer,
+                cas_dir,
+                budget,
+                self.deadline,
+                move |cas, remaining, check| {
+                    for reference in refs {
+                        let digest =
+                            evertrace_domain::evidence::hex(&reference.as_digest()).parse()?;
+                        remaining.verify(cas, &digest, check, &mut |_| Ok(()))?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            {
+                return unavailable_archive();
+            }
+            source
+                .as_mut()?
+                .text
+                .push_str("\nrecorded partial result (not verified)");
+        } else if !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
+            .await
         {
             return unavailable_archive();
         }

@@ -13,8 +13,8 @@ use crate::search::read_context::{
     check_relation_archive, check_research_archive, current_operation_binding,
     current_search_revision, current_workstream_episode, episode_assignment_sources,
     global_support_path, operation_binding_read, operation_binding_references,
-    recorded_operation_correlation, repository_operation_read, search_observation_access,
-    select_operation_binding,
+    recorded_native_partial_result, recorded_operation_correlation, repository_operation_read,
+    search_observation_access, select_operation_binding,
 };
 
 use crate::search::{
@@ -154,7 +154,7 @@ fn task_membership_anchor(
 enum ScopedSearchPlan<'a> {
     Relation(WorkRelation),
     NamedResults {
-        verified: Vec<(RevisionId, bool)>,
+        results: Vec<(RevisionId, bool)>,
         ordinary: Vec<&'a ObjectRow>,
     },
 }
@@ -198,15 +198,18 @@ fn named_result_plan<'a>(
 ) -> Option<ScopedSearchPlan<'a>> {
     use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
     let typed = facets.object_kind.as_deref() == Some("result_evidence");
-    let mixed_source = matches!(
+    let allow_excerpts = matches!(
         facets.answer_shape,
         Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
     );
-    let mut verified = Vec::new();
+    // Counting object revisions does not certify the measurements in those revisions.
+    let allow_partial = allow_excerpts || facets.answer_shape == Some(AnswerShape::Count);
+    let mut results = Vec::new();
+    let mut recorded_partial = false;
     let mut ordinary = Vec::new();
     for anchor in anchors {
         if !typed && let Some(source) = source_target_observation(anchor) {
-            if !mixed_source {
+            if !allow_excerpts {
                 return None; // Source counts and temporal operands have their own read contract.
             }
             let id = source.to_string();
@@ -232,23 +235,31 @@ fn named_result_plan<'a>(
             if let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_state(row)
                 && row.current_revision_id.as_deref()
                     == Some(result.revision_id.to_string().as_str())
-                && result.result_scope == ResultScope::Complete
-                && result.completeness == EvidenceCompleteness::Complete
             {
-                verified.push((result.revision_id, current_only));
+                let partial = recorded_native_partial_result(&result);
+                recorded_partial |= partial;
+                if (result.result_scope == ResultScope::Complete
+                    && result.completeness == EvidenceCompleteness::Complete)
+                    || (allow_partial && partial)
+                {
+                    results.push((result.revision_id, current_only));
+                }
             }
         } else if !typed && row.object_kind.as_deref() != Some("wiki_projection") {
             ordinary.push(row);
         }
     }
-    if verified.is_empty() && (!typed || anchors.iter().any(|id| index.contains_key(id.as_str()))) {
+    if results.is_empty()
+        && !recorded_partial
+        && (!typed || anchors.iter().any(|id| index.contains_key(id.as_str())))
+    {
         return None;
     }
-    verified.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
-    verified.dedup_by_key(|(revision, _)| *revision);
+    results.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
+    results.dedup_by_key(|(revision, _)| *revision);
     ordinary.sort_unstable_by(|a, b| a.row_id.cmp(&b.row_id));
     ordinary.dedup_by(|a, b| a.row_id == b.row_id);
-    Some(ScopedSearchPlan::NamedResults { verified, ordinary })
+    Some(ScopedSearchPlan::NamedResults { results, ordinary })
 }
 
 fn scoped_search_plan<'a>(
@@ -2179,7 +2190,7 @@ impl HumanGovernanceService {
         };
         let relation = match plan {
             ScopedSearchPlan::Relation(relation) => *relation,
-            ScopedSearchPlan::NamedResults { verified, ordinary } => {
+            ScopedSearchPlan::NamedResults { results, ordinary } => {
                 let mut admitted = ScopedWorkRead::default();
                 for &row in ordinary {
                     match self
@@ -2191,8 +2202,8 @@ impl HumanGovernanceService {
                         Err(_) => admitted.access_gap = true,
                     }
                 }
-                for &(revision, current_only) in verified {
-                    if let Some(proof) = Box::pin(access.verified_result_lookup(
+                for &(revision, current_only) in results {
+                    if let Some(proof) = Box::pin(access.named_result_lookup(
                         selection,
                         revision,
                         current_only,
