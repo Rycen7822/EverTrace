@@ -107,6 +107,20 @@ pub(super) fn exact_identifier_row(
     source_event_seq: u64,
     is_current: bool,
 ) -> Result<Option<SearchProjectionRow>, StoreError> {
+    exact_identifier_row_at_search_generation(
+        row,
+        source_event_seq,
+        is_current,
+        SEARCH_PROJECTION_GENERATION,
+    )
+}
+
+pub(super) fn exact_identifier_row_at_search_generation(
+    row: &crate::ObjectRow,
+    source_event_seq: u64,
+    is_current: bool,
+    search_generation: u64,
+) -> Result<Option<SearchProjectionRow>, StoreError> {
     let Some(id) = row.object_id.as_ref() else {
         return Ok(None);
     };
@@ -119,6 +133,7 @@ pub(super) fn exact_identifier_row(
     let Some((semantic, event_time_us)) = allowlisted_object_text(
         &payload,
         (8_usize * 1024).saturating_sub(id.len().saturating_add(1)),
+        search_generation,
     ) else {
         return Ok(None);
     };
@@ -503,6 +518,7 @@ fn object_identifier_row(
 fn allowlisted_object_text(
     payload: &JournalPayload,
     max_text_bytes: usize,
+    search_generation: u64,
 ) -> Option<(Vec<String>, i64)> {
     match payload {
         JournalPayload::AtomRecorded(value) => {
@@ -596,7 +612,16 @@ fn allowlisted_object_text(
             Some((text, value.created_at_us))
         }
         JournalPayload::ProcedureRevisionRecorded(value) => {
-            Some((value.route_text_fields(max_text_bytes), value.created_at_us))
+            let mut fields = value.route_text_fields(max_text_bytes);
+            if search_generation >= 4 {
+                // ICU treats a colon between letters as part of the same word.
+                for field in &mut fields {
+                    if let Some(separator) = field.find(':') {
+                        field.replace_range(separator..=separator, " ");
+                    }
+                }
+            }
+            Some((fields, value.created_at_us))
         }
         JournalPayload::RevisionProposalRecorded(value) => {
             let evertrace_domain::semantic::ProposalPayload::Procedure(payload) = &value.payload

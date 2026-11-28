@@ -30,12 +30,12 @@ use crate::{
     },
     search::{
         SEARCH_PROJECTION_GENERATION, SearchProjectionRow, read_search_rows,
-        read_search_rows_for_rebuild, search_batch,
+        read_search_rows_for_rebuild, search_batch, supported_search_input_generation,
     },
     sqlite_state::SqliteHandle,
 };
 
-use super::derive::{exact_identifier_row, surface_row, wiki_search_row};
+use super::derive::{exact_identifier_row_at_search_generation, surface_row, wiki_search_row};
 use super::relation_assembly::{
     add_attempt, add_autoresearch, add_burst, add_capture, add_correction, add_episode,
     add_physical, add_recovery, add_repository, add_semantic, add_work_binding, add_work_identity,
@@ -131,26 +131,6 @@ pub fn object_projection_hash(objects: &ProjectionSnapshot) -> Result<[u8; 32], 
 }
 
 impl L0002ProjectionSnapshot {
-    /// Reproduce the known input compiler only for frozen-artifact validation.
-    /// Live publication always derives the current compiler.
-    pub(crate) fn at_search_generation(mut self, generation: u64) -> Result<Self, StoreError> {
-        if generation == SEARCH_PROJECTION_GENERATION {
-            return Ok(self);
-        }
-        if !crate::search::supported_search_input_generation(generation) {
-            return Err(StoreError::StoreCorrupt);
-        }
-        self.search.retain(|row| match row.object_kind.as_deref() {
-            Some("operation" | "scope_effect") => generation >= 3,
-            Some("work_episode") => generation >= 2,
-            _ => true,
-        });
-        for row in &mut self.search {
-            row.projection_generation = generation;
-        }
-        Ok(self)
-    }
-
     pub fn relation_hash(&self) -> Result<[u8; 32], StoreError> {
         canonical_hash(
             "evertrace_relations_projection",
@@ -330,6 +310,7 @@ impl L0002ProjectionWorker {
             objects.frontier(),
             objects.rows(),
             objects.current_facts(),
+            SEARCH_PROJECTION_GENERATION,
         )?;
         let (snapshot, versions) = self
             .commit_expected(handoff, expected, fail_relation_commit, fail_search_commit)
@@ -596,13 +577,25 @@ fn capture_delta_search(
 pub fn derive_l0002_projections(
     objects: &ProjectionSnapshot,
 ) -> Result<L0002ProjectionSnapshot, StoreError> {
-    derive_l0002_projection_rows(objects.frontier, &objects.rows, None)
+    derive_l0002_projections_at_search_generation(objects, SEARCH_PROJECTION_GENERATION)
+}
+
+/// Compile the generation declared by a frozen input without changing live publication.
+pub(crate) fn derive_l0002_projections_at_search_generation(
+    objects: &ProjectionSnapshot,
+    search_generation: u64,
+) -> Result<L0002ProjectionSnapshot, StoreError> {
+    if !supported_search_input_generation(search_generation) {
+        return Err(StoreError::StoreCorrupt);
+    }
+    derive_l0002_projection_rows(objects.frontier, &objects.rows, None, search_generation)
 }
 
 fn derive_l0002_projection_rows(
     frontier: u64,
     rows: &[ObjectRow],
     source_facts: Option<&CurrentFacts>,
+    search_generation: u64,
 ) -> Result<L0002ProjectionSnapshot, StoreError> {
     if rows
         .iter()
@@ -988,7 +981,12 @@ fn derive_l0002_projection_rows(
                 .get(object_id)
                 .is_some_and(|(_, revision)| row.current_revision_id.as_ref() == Some(revision))
         });
-        if let Some(candidate) = exact_identifier_row(row, row.source_event_seq, is_current)? {
+        if let Some(candidate) = exact_identifier_row_at_search_generation(
+            row,
+            row.source_event_seq,
+            is_current,
+            search_generation,
+        )? {
             exact_rows.insert(candidate.row_id.clone(), candidate);
         }
     }
@@ -1215,10 +1213,21 @@ fn derive_l0002_projection_rows(
         search.insert(surface_row(&surface, receipt, seq)?);
     }
     search.insert(SearchProjectionRow::checkpoint(frontier));
+    let mut search = search.into_iter().collect::<Vec<_>>();
+    if search_generation != SEARCH_PROJECTION_GENERATION {
+        search.retain(|row| match row.object_kind.as_deref() {
+            Some("operation" | "scope_effect") => search_generation >= 3,
+            Some("work_episode") => search_generation >= 2,
+            _ => true,
+        });
+        for row in &mut search {
+            row.projection_generation = search_generation;
+        }
+    }
     Ok(L0002ProjectionSnapshot {
         frontier,
         relations: relations.into_iter().collect(),
-        search: search.into_iter().collect(),
+        search,
     })
 }
 

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 pub const SEARCH_TABLE: &str = "evertrace_search";
 pub const SEARCH_CHECKPOINT_ID: &str = "checkpoint:evertrace_search";
-pub const SEARCH_PROJECTION_GENERATION: u64 = 3;
+pub const SEARCH_PROJECTION_GENERATION: u64 = 4;
 
 pub(crate) fn supported_search_input_generation(generation: u64) -> bool {
     matches!(generation, 1..=SEARCH_PROJECTION_GENERATION)

@@ -251,8 +251,8 @@ pub(crate) async fn read_conversion_input(
             return Err(StoreError::StoreCorrupt);
         }
         let objects_at = crate::projections::reduce_journal(&prefix_rows(&rows, checkpoint))?;
-        let derived = crate::query::derive_l0002_projections(&objects_at)?
-            .at_search_generation(generation)?;
+        let derived =
+            crate::query::derive_l0002_projections_at_search_generation(&objects_at, generation)?;
         if sort_relations(derived.relations) != sort_relations(relation_rows) {
             return Err(StoreError::StoreCorrupt);
         }
@@ -261,9 +261,11 @@ pub(crate) async fn read_conversion_input(
         } else {
             let search_objects =
                 crate::projections::reduce_journal(&prefix_rows(&rows, search_checkpoint))?;
-            crate::query::derive_l0002_projections(&search_objects)?
-                .at_search_generation(generation)?
-                .search
+            crate::query::derive_l0002_projections_at_search_generation(
+                &search_objects,
+                generation,
+            )?
+            .search
         };
         if sort_search(expected_search) != sort_search(search_rows) {
             return Err(StoreError::StoreCorrupt);

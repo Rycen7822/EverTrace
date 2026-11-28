@@ -444,7 +444,7 @@ pub(crate) async fn verify_native_store_tables(
         .and_then(|value| value.projection_generation)
         .ok_or(StoreError::StoreCorrupt)?;
     let derived =
-        crate::query::derive_l0002_projections(&expected)?.at_search_generation(generation)?;
+        crate::query::derive_l0002_projections_at_search_generation(&expected, generation)?;
     let actual = verified.projected;
     if actual.frontier != frontier
         || actual.relation_hash()? != derived.relation_hash()?

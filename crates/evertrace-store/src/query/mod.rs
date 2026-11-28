@@ -11,6 +11,7 @@ pub use derive::{
     canonical_work_episode_source, default_retrieval_suppression_ref_hash,
     scoped_procedure_usage_root, scoped_research_source,
 };
+pub(crate) use projection::derive_l0002_projections_at_search_generation;
 pub use projection::{
     L0002ProjectionSnapshot, L0002ProjectionWorker, derive_l0002_projections,
     object_projection_hash,
