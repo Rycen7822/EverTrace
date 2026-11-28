@@ -2489,6 +2489,7 @@ impl HumanGovernanceService {
                 requested_ordering(&facets.temporal_qualifiers),
                 Some(TemporalOrdering::EventTime | TemporalOrdering::SourceSequence)
             );
+            let validity_query = matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
             let exact_sources = exact_sequence.or_else(|| {
                 crate::search::exact_source_count_refs(
                     &query.text,
@@ -2509,6 +2510,7 @@ impl HumanGovernanceService {
                 )
             })
             .flatten();
+            let closed_validity = validity_query && time_targets.is_some();
             let source_comparison = time_targets
                 .and_then(|_| crate::search::read_context::source_bridge_targets(facets));
             // Descriptors only decide which reads to offer. They grant no access.
@@ -3105,7 +3107,7 @@ impl HumanGovernanceService {
                 }
             }
             let (recall_sources, recall_incomplete, matched) =
-                if exact_atom_history || work_path.is_some() || closed_sources {
+                if exact_atom_history || work_path.is_some() || closed_sources || closed_validity {
                     // A closed operand path does not ask for live Recall or cue matches.
                     Default::default()
                 } else {
@@ -3196,7 +3198,6 @@ impl HumanGovernanceService {
                 }
                 Ok(sources)
             };
-            let validity_query = matches!(context.query_facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
             let validity_timeline = context.query_facets.answer_shape
                 == Some(AnswerShape::Timeline)
                 && context.query_facets.temporal_qualifiers.is_empty();

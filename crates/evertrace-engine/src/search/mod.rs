@@ -122,11 +122,27 @@ pub(crate) fn nominated_time_refs<'a>(
     protected: &std::collections::BTreeSet<ProtectedFacet>,
 ) -> Option<&'a [String]> {
     let targets = &facets.target_anchors;
+    let exact_validity = facets.temporal_mode.has_temporal_predicate()
+        && matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity())
+        && facets.parse_status == FacetParseStatus::Complete
+        && facets.polarity == Polarity::Positive
+        && facets.statement_role == StatementRole::Unknown
+        && facets.relation_requirements.is_empty()
+        && facets.explicit_exclusions.is_empty()
+        && !targets.is_empty()
+        && targets
+            .iter()
+            .all(|id| id.parse::<evertrace_domain::revision::RevisionId>().is_ok());
     let exact = match facets.answer_shape {
         Some(AnswerShape::TemporalComparison) => targets.len() == 2,
         Some(AnswerShape::Timeline | AnswerShape::Latest) => {
-            evertrace_domain::query::requested_ordering(&facets.temporal_qualifiers).is_some()
-                && !targets.is_empty()
+            exact_validity
+                || (!targets.is_empty()
+                    && evertrace_domain::query::requested_ordering(&facets.temporal_qualifiers)
+                        .is_some())
+        }
+        Some(AnswerShape::Count) => {
+            exact_validity && facets.count_unit() == Some(CountUnit::ObjectRevision)
         }
         _ => false,
     };
