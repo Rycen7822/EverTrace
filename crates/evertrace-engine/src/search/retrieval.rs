@@ -1464,7 +1464,7 @@ impl<'a> NativeRetrieval<'a> {
             ordered.extend(
                 quoted_candidates
                     .into_iter()
-                    .filter(|candidate| candidate.is_source_order_context(qualifiers)),
+                    .filter(|candidate| candidate.timeline_context_role(qualifiers).is_some()),
             );
             quoted_candidates = ordered;
         }
@@ -1522,7 +1522,7 @@ impl<'a> NativeRetrieval<'a> {
                 derivation_kind: DerivationKind::Quoted,
                 ordering_basis: if timeline {
                     ordering_basis
-                        .filter(|_| !candidate.is_source_order_context(qualifiers))
+                        .filter(|_| candidate.timeline_context_role(qualifiers).is_none())
                         .unwrap_or(OrderingBasis::Unknown)
                 } else if qualifiers
                     .iter()

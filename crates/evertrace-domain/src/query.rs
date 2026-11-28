@@ -1231,6 +1231,7 @@ impl GroundedEvidenceView {
                 {
                     return candidates
                         .iter()
+                        .filter(|candidate| candidate.timeline_context_role(qualifiers).is_none())
                         .map(|candidate| candidate.source_ref.clone())
                         .collect();
                 }
@@ -2530,6 +2531,22 @@ impl SearchCandidate {
                 ))
     }
 
+    /// A proven nonmember may be cited, but has no rank in this timeline.
+    pub fn timeline_context_role(&self, qualifiers: &[TemporalQualifier]) -> Option<EvidenceRole> {
+        (self.is_source_order_context(qualifiers) || self.temporal_match(qualifiers) == Some(false))
+            .then(|| {
+                if self.semantic_resolution
+                    == Some(crate::semantic::SemanticResolution::Normative(
+                        crate::semantic::NormativeResolutionState::Active,
+                    ))
+                {
+                    EvidenceRole::ConstraintSupport
+                } else {
+                    EvidenceRole::Contrast
+                }
+            })
+    }
+
     /// Multiple quotes in one source revision share one coverage gap.
     fn source_coverage_gap(&self) -> Option<String> {
         if self.row_variant != SearchCandidateVariant::EvidenceSurface {
@@ -2800,10 +2817,10 @@ pub fn timeline_order<'a>(
         .and_then(TemporalQualifier::source_sequence_ref);
     let mut ordered = candidates
         .iter()
-        .filter(|candidate| !candidate.is_source_order_context(qualifiers))
+        .filter(|candidate| candidate.timeline_context_role(qualifiers).is_none())
         .collect::<Vec<_>>();
     let Some(&first) = ordered.first() else {
-        // Rules outside the source sequence do not turn an empty timeline into an ordering failure.
+        // Evidence outside the timeline does not turn an empty timeline into a sorting failure.
         return Some((OrderingBasis::Unknown, ordered));
     };
     if allows(OrderingBasis::SourceSequence)
@@ -2837,12 +2854,12 @@ pub fn timeline_order<'a>(
         return None;
     }
     if allows(OrderingBasis::Supersession)
-        && candidates[0].revision_order.is_some()
-        && candidates.iter().all(|candidate| {
+        && first.revision_order.is_some()
+        && ordered.iter().all(|candidate| {
             candidate
                 .revision_order
                 .as_ref()
-                .zip(candidates[0].revision_order.as_ref())
+                .zip(first.revision_order.as_ref())
                 .is_some_and(|(a, b)| a.anchor == b.anchor)
         })
     {
@@ -2889,7 +2906,7 @@ pub fn timeline_order<'a>(
             });
     }
     if allows(OrderingBasis::Validity)
-        && candidates.iter().all(|candidate| {
+        && ordered.iter().all(|candidate| {
             candidate
                 .validity_interval
                 .as_ref()
@@ -2908,7 +2925,7 @@ pub fn timeline_order<'a>(
         return Some((OrderingBasis::Validity, ordered));
     }
     if !allows(OrderingBasis::EventTime)
-        || !candidates.iter().all(|candidate| {
+        || !ordered.iter().all(|candidate| {
             candidate
                 .source_time
                 .as_ref()
@@ -4759,13 +4776,12 @@ impl HumanSearchPage {
                 .iter()
                 .position(|candidate| statement.support_refs.contains(&candidate.candidate_id))
             else {
-                if step.role == EvidenceRole::ConstraintSupport
-                    && statement.ordering_basis == OrderingBasis::Unknown
+                if statement.ordering_basis == OrderingBasis::Unknown
                     && self.result.candidates.iter().any(|candidate| {
                         statement.support_refs.contains(&candidate.candidate_id)
-                            && candidate.is_source_order_context(
+                            && candidate.timeline_context_role(
                                 &view.evidence_need.temporal_scope.qualifiers,
-                            )
+                            ) == Some(step.role)
                     })
                 {
                     continue;

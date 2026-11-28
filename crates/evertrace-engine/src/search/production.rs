@@ -681,7 +681,10 @@ impl ProductionSearch {
             excluded_identifiers: context.query_facets.explicit_exclusions.clone(),
             procedure_revisions: self.procedure_revisions.clone(),
             method_proposal_revisions: self.method_proposal_revisions.clone(),
-            object_kind: self.exact_object_kind.map(str::to_owned),
+            object_kind: self
+                .exact_object_kind
+                .or_else(|| validity_query(context).then_some("atom_revision"))
+                .map(str::to_owned),
             object_access: self
                 .candidate_grants
                 .as_ref()
@@ -2402,7 +2405,14 @@ fn primary_query(context: &SearchContext) -> &str {
     protected_search_filters(context).map_or(context.protected_query.as_str(), |(query, _)| query)
 }
 
+fn validity_query(context: &SearchContext) -> bool {
+    matches!(context.query_facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity())
+}
+
 fn allows_raw_sources(context: &SearchContext) -> bool {
+    if validity_query(context) {
+        return false;
+    }
     match context.query_facets.lifecycle_boundary {
         LifecycleBoundary::Any => true,
         LifecycleBoundary::Terminal => false,
@@ -2758,6 +2768,9 @@ fn temporal_compatible(
     context: &SearchContext,
     time_scope: Option<&TemporalReadScope<'_>>,
 ) -> Result<bool, QueryError> {
+    if validity_query(context) && row.object_kind.as_deref() != Some("atom_revision") {
+        return Ok(false);
+    }
     if row.row_variant == "object"
         && context
             .query_facets
