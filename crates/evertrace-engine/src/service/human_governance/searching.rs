@@ -202,7 +202,6 @@ fn named_result_plan<'a>(
         facets.answer_shape,
         Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
     );
-    let allow_mixed = allow_excerpts && !facets.temporal_mode.has_temporal_predicate();
     // A time filter may cite a partial record as contrast without confirming its event time.
     let allow_partial = allow_excerpts
         || facets.answer_shape == Some(AnswerShape::Count)
@@ -216,8 +215,8 @@ fn named_result_plan<'a>(
     let mut ordinary = Vec::new();
     for anchor in anchors {
         if !typed && let Some(source) = source_target_observation(anchor) {
-            if !allow_mixed {
-                return None; // Source counts and temporal operands have their own read contract.
+            if !allow_excerpts {
+                return None; // Source counts and ordering keep their own operand contract.
             }
             let id = source.to_string();
             if let Some(rows) = index.get(id.as_str()) {
