@@ -985,6 +985,8 @@ async function select(item, restore = null) {
   }
 }
 async function readSelection(item, controller, scroll = 0) {
+  // With no preceding list, an exact read has no minimum frontier. Continuations keep their pinned boundary.
+  state.frontier ??= "0";
   if (item.kind === "compiled_projection") await readCompiledEntries(item, controller, scroll);
   else if (item.surface === "inbox" || item.surface === "system")
     await detail(item, state.frontier, controller, scroll);
@@ -1152,8 +1154,6 @@ $("source-record-lookup").onsubmit = (event) => {
   event.preventDefault();
   const key = $("source-record-id").value.trim();
   if (!key) return;
-  // An exact read needs no previous catalogue page; zero is only its minimum frontier.
-  state.frontier ??= "0";
   archive = null;
   select({ key, kind: $("source-record-kind").value, revision: null, object: null, path: [] });
 };
@@ -1174,7 +1174,6 @@ async function readWork(controller) {
   const research = state.route === "research", usage = state.route === "usage";
   const scroll = $("detail-body").scrollTop;
   clear();
-  state.frontier ??= "0";
   if (!research && !usage && !state.selected && state.query.selection.kind === "task") {
     state.selected = { key: state.query.selection.task_id, kind: "task", revision: null, object: null, path: [] };
   }
