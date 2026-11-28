@@ -663,6 +663,25 @@ fn source_target(reference: &str) -> bool {
     source_target_observation(reference).is_some()
 }
 
+/// Named clock operands are checked against their original archives, not just the projected timestamp.
+pub(crate) fn named_clock_sources(facets: &QueryFacetSet) -> std::collections::BTreeSet<String> {
+    if facets.parse_status != FacetParseStatus::Complete
+        || facets.polarity != Polarity::Positive
+        || !facets.relation_requirements.is_empty()
+        || !matches!(facets.temporal_qualifiers.as_slice(), [qualifier]
+            if qualifier.is_event_time() || matches!(qualifier,
+                TemporalQualifier::OrderBy { domain: TemporalOrdering::EventTime }))
+    {
+        return Default::default();
+    }
+    facets
+        .target_anchors
+        .iter()
+        .map(|reference| source_target_observation(reference).map(|id| id.to_string()))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
 /// Ordinary MCP uses exact Atom revision operands for these coordinates.
 pub(crate) fn mcp_atom_temporal(qualifiers: &[TemporalQualifier], targets: &[String]) -> bool {
     matches!(qualifiers, [qualifier] if qualifier.is_validity()

@@ -1121,6 +1121,10 @@ impl ProductionSearch {
         let mut temporal_positions = BTreeMap::new();
         let mut supported = BTreeSet::new();
         let mut restricted = false;
+        let clock_sources = super::named_clock_sources(&context.query_facets);
+        let cas_dir = access.writer.read_handle().data_dir().join("cas");
+        let mut archive_budget = super::read_context::RelationArchiveBudget::default();
+        let mut archive_gap = false;
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
         let exhausted = offered.len() > SEARCH_ACCESS_WINDOW;
         let mut episode_source = None;
@@ -1173,7 +1177,10 @@ impl ProductionSearch {
                 OfferedRead::Evidence(source) => {
                     let verified = if source_time {
                         async {
-                            let receipt = access.checked_source_receipt(&source).await?;
+                            let archive = clock_sources
+                                .contains(&source)
+                                .then_some((cas_dir.as_path(), &mut archive_budget));
+                            let receipt = access.checked_source_receipt(&source, archive).await?;
                             let coverage_complete = source_order
                                 == Some(TemporalOrdering::SourceSequence)
                                 && access.checked_source_coverage(&receipt, None).await;
@@ -1200,6 +1207,9 @@ impl ProductionSearch {
                     target.insert(reference);
                 }
                 Err(ErrorCode::Untrusted) => restricted = true,
+                Err(ErrorCode::NotFound) if clock_sources.contains(&reference) => {
+                    archive_gap = true
+                }
                 Err(_) => unavailable = true,
             }
             if Instant::now() >= access.deadline {
@@ -1302,6 +1312,7 @@ impl ProductionSearch {
             (restricted, "source_read_restricted"),
             (exhausted, "search_access_window_exhausted"),
             (unavailable, "search_access_unavailable"),
+            (archive_gap, "search_relation_source_unavailable"),
             (
                 !sequence_operands.different_domain.is_empty(),
                 "source_sequence_domain_mismatch",
@@ -1574,7 +1585,7 @@ impl ProductionSearch {
                     let mut proved = BTreeMap::new();
                     for id in ids {
                         let reference = id.to_string();
-                        let receipt = match read.checked_source_receipt(&reference).await {
+                        let receipt = match read.checked_source_receipt(&reference, None).await {
                             Ok(receipt) => receipt,
                             Err(ErrorCode::Untrusted) => continue,
                             Err(_) => return None,

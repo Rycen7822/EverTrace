@@ -93,7 +93,6 @@ pub(crate) async fn check_relation_archive(
     budget: &mut RelationArchiveBudget,
     deadline: Instant,
 ) -> bool {
-    use evertrace_capture::cas::SourceArchiveVerifier;
     use evertrace_domain::ids::SourceObservationId;
     let archives = || {
         sources
@@ -111,6 +110,17 @@ pub(crate) async fn check_relation_archive(
     let Some(archives) = archives() else {
         return false;
     };
+    verify_source_archives(archives, writer, cas_dir, budget, deadline).await
+}
+
+async fn verify_source_archives(
+    archives: Vec<SourceArchive>,
+    writer: &WriterHandle,
+    cas_dir: &std::path::Path,
+    budget: &mut RelationArchiveBudget,
+    deadline: Instant,
+) -> bool {
+    use evertrace_capture::cas::SourceArchiveVerifier;
     if archives.is_empty()
         || archives.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT)
     {
@@ -4426,15 +4436,28 @@ impl SearchReadAccess<'_> {
     pub(super) async fn checked_source_receipt(
         &self,
         source: &str,
+        archive: Option<(&std::path::Path, &mut RelationArchiveBudget)>,
     ) -> Result<Box<evertrace_domain::evidence::SourceReceipt>, ErrorCode> {
         let context = self
             .check_record(source, source, "source_observation")
             .await?;
-        source_archive(source, |key| {
+        let (receipt, observation) = source_archive(source, |key| {
             context.rows.iter().find(|row| row.row_id == key)
         })
-        .map(|(receipt, _)| receipt)
-        .ok_or(ErrorCode::StoreCorrupt)
+        .ok_or(ErrorCode::StoreCorrupt)?;
+        if let Some((cas_dir, budget)) = archive
+            && !verify_source_archives(
+                vec![(receipt.clone(), observation)],
+                self.writer,
+                cas_dir,
+                budget,
+                self.deadline,
+            )
+            .await
+        {
+            return Err(ErrorCode::NotFound);
+        }
+        Ok(receipt)
     }
 
     /// The caller holds a same-frontier exact source grant; this read supplies coverage, not permission.

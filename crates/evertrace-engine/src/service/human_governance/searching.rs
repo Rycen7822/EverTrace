@@ -4459,6 +4459,30 @@ impl HumanGovernanceService {
                 Err(_) => unavailable = true,
             }
         }
+        let clock_sources = crate::search::named_clock_sources(facets);
+        if work_path.is_none() && !clock_sources.is_empty() {
+            for reference in clock_sources
+                .intersection(&refs)
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                let source = BTreeSet::from([reference.clone()]);
+                if self
+                    .retained_relation_archive(
+                        &source,
+                        &index,
+                        &mut relation_archive_budget,
+                        deadline,
+                    )
+                    .await
+                {
+                    relation_archive_sources.insert(reference);
+                } else {
+                    refs.remove(&reference);
+                    relation_archive_gap = true;
+                }
+            }
+        }
         if prefix.is_some() && refs.is_empty() {
             let mut page = cursor_unavailable(snapshot.frontier, "count_domain_unverified");
             page.result.projection_frontier = state.0;
