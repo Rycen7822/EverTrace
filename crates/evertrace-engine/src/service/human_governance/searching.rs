@@ -672,7 +672,9 @@ fn scoped_work_anchor(
         && facets.polarity == Polarity::Positive
         && matches!(
             selection,
-            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+            MemoryScopeSelection::Task { .. }
+                | MemoryScopeSelection::Repository { .. }
+                | MemoryScopeSelection::Worktree { .. }
         )
     {
         return anchor.parse().ok().map(WorkRelation::OperationBinding);
@@ -2735,6 +2737,16 @@ impl HumanGovernanceService {
                     {
                         return Some(proof);
                     }
+                }
+                if effect.is_none() && matches!(selection, MemoryScopeSelection::Task { .. }) {
+                    // A physical hop on its own is not an admitted result for a Task's assignment trace.
+                    return Some(ScopedWorkRead {
+                        path: RelationRead {
+                            missing: relation.kinds().iter().copied().collect(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
                 }
                 let mut proof = Box::pin(access.selected_operation_effects(
                     operation,

@@ -1021,7 +1021,15 @@ impl<'a> NativeRetrieval<'a> {
             } else {
                 Vec::new()
             };
-            if closed_proof {
+            // The Task assignment trace also records when a hop returns to its named Operation.
+            let task_assignment = self.context.task_id.is_some()
+                && kinds
+                    .iter()
+                    .any(|kind| kind == super::OPERATION_EFFECT_RELATION)
+                && kinds
+                    .iter()
+                    .any(|kind| kind == super::BINDING_EFFECT_RELATION);
+            if closed_proof && !task_assignment {
                 let admitted = self.references();
                 targets.retain(|target| !admitted.contains(target));
             }
