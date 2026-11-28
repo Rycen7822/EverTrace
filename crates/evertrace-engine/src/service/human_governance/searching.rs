@@ -167,54 +167,96 @@ fn task_membership_anchor(
     .then_some(task)
 }
 
-enum ScopedSearchPlan {
+enum ScopedSearchPlan<'a> {
     Relation(WorkRelation),
-    VerifiedResults(Vec<(RevisionId, bool)>),
+    NamedResults {
+        verified: Vec<(RevisionId, bool)>,
+        ordinary: Vec<&'a ObjectRow>,
+    },
 }
 
-impl ScopedSearchPlan {
+impl ScopedSearchPlan<'_> {
     fn kinds(&self) -> &'static [&'static str] {
         match self {
             Self::Relation(relation) => relation.kinds(),
-            Self::VerifiedResults(_) => &[],
+            Self::NamedResults { .. } => &[],
         }
     }
 }
 
-fn verified_result_revision(
+fn named_search_object<'a>(
     anchor: &str,
     mode: TemporalMode,
-    index: &export::SearchReadIndex<'_>,
-) -> Option<(RevisionId, bool)> {
-    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
-    let (revision, current_only) = if anchor.parse::<RevisionId>().is_ok() {
-        (anchor, mode == TemporalMode::Current)
-    } else {
-        (current_search_revision(index, anchor)?, true)
-    };
-    let mut rows = index.get(revision)?.iter().filter(|row| {
-        row.object_kind.as_deref() == Some("result_evidence")
+    index: &export::SearchReadIndex<'a>,
+) -> Option<(&'a ObjectRow, bool)> {
+    let alias = (anchor.parse::<RevisionId>().is_err())
+        .then(|| current_search_revision(index, anchor))
+        .flatten();
+    let revision = alias.unwrap_or(anchor);
+    let mut rows = index.get(revision)?.iter().copied().filter(|row| {
+        row.row_class == Some(ObjectRowClass::Object)
+            && row
+                .object_kind
+                .as_deref()
+                .is_some_and(is_searchable_object_kind)
             && row.current_revision_id.as_deref() == Some(revision)
     });
     let row = rows.next()?;
-    if rows.next().is_some() {
-        return None;
-    }
-    let JournalPayload::ResultEvidenceRecorded(result) = decode_search_state(row).ok()? else {
-        return None;
-    };
-    (result.revision_id == revision.parse().ok()?
-        && result.result_scope == ResultScope::Complete
-        && result.completeness == EvidenceCompleteness::Complete)
-        .then_some((result.revision_id, current_only))
+    rows.next()
+        .is_none()
+        .then_some((row, alias.is_some() || mode == TemporalMode::Current))
 }
 
-fn scoped_search_plan(
+fn named_result_plan<'a>(
+    anchors: &[String],
+    facets: &QueryFacetSet,
+    index: &export::SearchReadIndex<'a>,
+) -> Option<ScopedSearchPlan<'a>> {
+    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
+    let typed = facets.object_kind.as_deref() == Some("result_evidence");
+    if !typed
+        && anchors
+            .iter()
+            .any(|id| crate::search::source_target_observation(id).is_some())
+    {
+        return None; // Original source operands have their own typed read path.
+    }
+    let mut verified = Vec::new();
+    let mut ordinary = Vec::new();
+    for anchor in anchors {
+        let Some((row, current_only)) = named_search_object(anchor, facets.temporal_mode, index)
+        else {
+            continue; // The original anchor stays in the facets as a named gap.
+        };
+        if row.object_kind.as_deref() == Some("result_evidence") {
+            if let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_state(row)
+                && row.current_revision_id.as_deref()
+                    == Some(result.revision_id.to_string().as_str())
+                && result.result_scope == ResultScope::Complete
+                && result.completeness == EvidenceCompleteness::Complete
+            {
+                verified.push((result.revision_id, current_only));
+            }
+        } else if !typed && row.object_kind.as_deref() != Some("wiki_projection") {
+            ordinary.push(row);
+        }
+    }
+    if verified.is_empty() && (!typed || anchors.iter().any(|id| index.contains_key(id.as_str()))) {
+        return None;
+    }
+    verified.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
+    verified.dedup_by_key(|(revision, _)| *revision);
+    ordinary.sort_unstable_by(|a, b| a.row_id.cmp(&b.row_id));
+    ordinary.dedup_by(|a, b| a.row_id == b.row_id);
+    Some(ScopedSearchPlan::NamedResults { verified, ordinary })
+}
+
+fn scoped_search_plan<'a>(
     selection: MemoryScopeSelection,
     text: &str,
     facets: &QueryFacetSet,
-    index: &export::SearchReadIndex<'_>,
-) -> Option<ScopedSearchPlan> {
+    index: &export::SearchReadIndex<'a>,
+) -> Option<ScopedSearchPlan<'a>> {
     let object_kind = facets.object_kind.as_deref();
     let uses_result_endpoints = match (facets.answer_shape, facets.temporal_qualifiers.as_slice()) {
         (Some(AnswerShape::SourceSnippet | AnswerShape::EntityList), []) => true,
@@ -238,16 +280,9 @@ fn scoped_search_plan(
         && facets.relation_requirements.is_empty()
         && object_kind.is_none_or(|kind| kind == "result_evidence")
         && let Some(anchors) = closed_exact_anchors(text, facets)
-        && let Some(mut targets) = anchors
-            .iter()
-            // A missing ID in a typed query is still a named gap, not permission to broaden the search.
-            .filter(|anchor| object_kind.is_none() || index.contains_key(anchor.as_str()))
-            .map(|anchor| verified_result_revision(anchor, facets.temporal_mode, index))
-            .collect::<Option<Vec<_>>>()
+        && let Some(plan) = named_result_plan(anchors, facets, index)
     {
-        targets.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
-        targets.dedup_by_key(|(revision, _)| *revision);
-        return Some(ScopedSearchPlan::VerifiedResults(targets));
+        return Some(plan);
     }
     scoped_work_anchor(selection, text, facets).map(ScopedSearchPlan::Relation)
 }
@@ -2111,7 +2146,7 @@ impl HumanGovernanceService {
     async fn read_scoped_work(
         &self,
         search: &evertrace_store::SearchIndex,
-        plan: &ScopedSearchPlan,
+        plan: &ScopedSearchPlan<'_>,
         (selection, shard_repository): (MemoryScopeSelection, Option<RepositoryId>),
         snapshot: &ProjectionSnapshot,
         index: &export::SearchReadIndex<'_>,
@@ -2144,9 +2179,19 @@ impl HumanGovernanceService {
         };
         let relation = match plan {
             ScopedSearchPlan::Relation(relation) => *relation,
-            ScopedSearchPlan::VerifiedResults(targets) => {
+            ScopedSearchPlan::NamedResults { verified, ordinary } => {
                 let mut admitted = ScopedWorkRead::default();
-                for &(revision, current_only) in targets {
+                for &row in ordinary {
+                    match self
+                        .readable_search_row(snapshot, row, index, None, deadline)
+                        .await
+                    {
+                        Ok(()) => admitted.rows.push(row.clone()),
+                        Err(export::Failure::Denied) => {}
+                        Err(_) => admitted.access_gap = true,
+                    }
+                }
+                for &(revision, current_only) in verified {
                     if let Some(proof) = Box::pin(access.verified_result_lookup(
                         selection,
                         revision,
@@ -2912,7 +2957,14 @@ impl HumanGovernanceService {
                 ))
                 .await;
                 let path = if let Some(proof) = &work_proof {
-                    refs.extend(proof.revisions().cloned());
+                    for row in &proof.rows {
+                        if let Some(revision) = &row.current_revision_id {
+                            refs.insert(revision.clone());
+                            if row.object_kind.as_deref() == Some("revision_proposal_revision") {
+                                proposals.insert(revision.clone());
+                            }
+                        }
+                    }
                     relation_archive_gap = proof.archive_gap;
                     relation_archive_sources.extend(proof.archive_sources.iter().cloned());
                     unavailable |= proof.access_gap;
@@ -3762,7 +3814,7 @@ impl HumanGovernanceService {
                     && !sequence_query
                     && !matches!(
                         work_plan.as_ref(),
-                        Some(ScopedSearchPlan::VerifiedResults(_))
+                        Some(ScopedSearchPlan::NamedResults { .. })
                     ),
             });
             if let Some(root) = support_request {
