@@ -733,7 +733,13 @@ impl<'a> NativeRetrieval<'a> {
         let had_room = self.remaining() != 0;
         self.read_exact_evidence(snapshot, identifiers, ExactEvidence::Lexical)
             .await?;
-        if had_room && let Some(filter) = self.evidence.clone() {
+        let closed =
+            super::closed_exact_anchors(&self.context.protected_query, &self.context.query_facets)
+                .is_some();
+        if had_room
+            && !closed
+            && let Some(filter) = self.evidence.clone()
+        {
             if let Some(mut preferred) = preferred_evidence_filter(self.context, &filter) {
                 if preferred.capture_completeness.is_none() {
                     preferred.capture_completeness = Some("complete".into());

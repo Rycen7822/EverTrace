@@ -20,6 +20,7 @@ use crate::search::read_context::{
 use crate::search::{
     BINDING_EFFECT_RELATION, EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION, ResearchRelation,
     SearchStateSelection, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
+    closed_exact_anchors, source_target_observation,
 };
 
 const SEARCH_HIT_ORDER_REVISION: u32 = 54;
@@ -101,23 +102,6 @@ fn lineage_anchor(
             .any(|kind| kind == SNAPSHOT_VERIFICATION_RESULT),
         current_only: facets.temporal_mode == TemporalMode::Current,
     })
-}
-
-fn closed_exact_anchors<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a [String]> {
-    let anchors = facets.target_anchors.as_slice();
-    let same_text = match anchors {
-        [] => false,
-        [anchor] => text == anchor,
-        _ => text == anchors.join(" "),
-    };
-    (same_text
-        && anchors == facets.exact_identifiers
-        && facets.parse_status == FacetParseStatus::Complete
-        && facets.statement_role == StatementRole::Unknown
-        && facets.source_boundary.is_none()
-        && facets.condition_literals.is_empty()
-        && facets.explicit_exclusions.is_empty())
-    .then_some(anchors)
 }
 
 fn closed_exact_anchor<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a str> {
@@ -214,16 +198,32 @@ fn named_result_plan<'a>(
 ) -> Option<ScopedSearchPlan<'a>> {
     use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
     let typed = facets.object_kind.as_deref() == Some("result_evidence");
-    if !typed
-        && anchors
-            .iter()
-            .any(|id| crate::search::source_target_observation(id).is_some())
-    {
-        return None; // Original source operands have their own typed read path.
-    }
+    let mixed_source = matches!(
+        facets.answer_shape,
+        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
+    );
     let mut verified = Vec::new();
     let mut ordinary = Vec::new();
     for anchor in anchors {
+        if !typed && let Some(source) = source_target_observation(anchor) {
+            if !mixed_source {
+                return None; // Source counts and temporal operands have their own read contract.
+            }
+            let id = source.to_string();
+            if let Some(rows) = index.get(id.as_str()) {
+                let mut observations = rows.iter().copied().filter(|row| {
+                    row.object_kind.as_deref() == Some("source_observation")
+                        && row.object_id.as_deref() == Some(id.as_str())
+                        && row.current_revision_id == row.object_id
+                });
+                if let Some(row) = observations.next()
+                    && observations.next().is_none()
+                {
+                    ordinary.push(row);
+                }
+            }
+            continue;
+        }
         let Some((row, current_only)) = named_search_object(anchor, facets.temporal_mode, index)
         else {
             continue; // The original anchor stays in the facets as a named gap.

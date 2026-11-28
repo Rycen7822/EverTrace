@@ -33,6 +33,26 @@ pub(crate) const ATOM_SUPERSEDES: &str = "atom_supersedes";
 
 const FILTER_SEPARATOR: &str = "; filter ";
 
+pub(crate) fn closed_exact_anchors<'a>(
+    text: &str,
+    facets: &'a QueryFacetSet,
+) -> Option<&'a [String]> {
+    let anchors = facets.target_anchors.as_slice();
+    let same_text = match anchors {
+        [] => false,
+        [anchor] => text == anchor,
+        _ => text == anchors.join(" "),
+    };
+    (same_text
+        && anchors == facets.exact_identifiers
+        && facets.parse_status == FacetParseStatus::Complete
+        && facets.statement_role == StatementRole::Unknown
+        && facets.source_boundary.is_none()
+        && facets.condition_literals.is_empty()
+        && facets.explicit_exclusions.is_empty())
+    .then_some(anchors)
+}
+
 /// A Count of explicit source coordinates is closed only when nothing requires a wider retrieval.
 pub(crate) fn exact_source_count_refs<'a>(
     raw: &str,
