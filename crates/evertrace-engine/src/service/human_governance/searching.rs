@@ -367,7 +367,9 @@ fn scoped_search_plan<'a>(
         && facets.polarity == Polarity::Positive
         && matches!(
             selection,
-            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+            MemoryScopeSelection::Task { .. }
+                | MemoryScopeSelection::Repository { .. }
+                | MemoryScopeSelection::Worktree { .. }
         )
         && let Some(effect) = closed_exact_anchor(text, facets).and_then(|id| id.parse().ok())
     {
