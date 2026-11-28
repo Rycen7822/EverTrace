@@ -1629,29 +1629,30 @@ impl HumanGovernanceService {
         validation: RevisionId,
         refs: Vec<RevisionId>,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        if let Some(outcome) = self
-            .web_support_replacement_outcome(request_id, frontier, validation, &refs)
-            .await?
-        {
+        let committed =
+            || self.web_support_replacement_outcome(request_id, frontier, validation, &refs);
+        if let Some(outcome) = committed().await? {
             return Ok(outcome);
         }
+        let conflict_or_receipt = || async {
+            Ok(committed().await?.unwrap_or(HumanActionOutcome::Conflict {
+                current_revision_ref: None,
+            }))
+        };
         let snapshot = self
             .writer
             .project_objects()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        let conflict = HumanActionOutcome::Conflict {
-            current_revision_ref: None,
-        };
         let unavailable = HumanActionOutcome::Unavailable {
             reason: "support_replacement_unavailable",
         };
         if snapshot.frontier != frontier {
-            return Ok(conflict);
+            return conflict_or_receipt().await;
         }
         let selection = match select_support_replacement(&snapshot, validation) {
             Ok(SupportReplacementLookup::Available(selection)) => selection,
-            Ok(SupportReplacementLookup::Conflict { .. }) => return Ok(conflict),
+            Ok(SupportReplacementLookup::Conflict { .. }) => return conflict_or_receipt().await,
             Ok(_) | Err(crate::semantic::SemanticServiceError::InvalidInput) => {
                 return Ok(unavailable);
             }
@@ -1745,10 +1746,7 @@ impl HumanGovernanceService {
             Err(
                 crate::WriterActorError::StaleFrontier
                 | crate::WriterActorError::IdempotencyConflict,
-            ) => Ok(self
-                .web_support_replacement_outcome(request_id, frontier, validation, &refs)
-                .await?
-                .unwrap_or(conflict)),
+            ) => conflict_or_receipt().await,
             Err(_) => Err(HumanGovernanceError::Store),
         }
     }
