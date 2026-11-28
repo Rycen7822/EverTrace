@@ -1756,7 +1756,7 @@ impl SearchReadAccess<'_> {
         })
     }
 
-    /// Shared read proof for a nominated current binding; the caller chooses the scope, never the endpoints.
+    /// Read a nominated current binding in the caller's scope. An archive gap carries no endpoints.
     pub(crate) async fn verified_operation_binding(
         &self,
         nominated: &ObjectRow,
@@ -1820,7 +1820,17 @@ impl SearchReadAccess<'_> {
                 )
                 .await)
         {
-            return None;
+            return Some(ScopedWorkRead {
+                path: RelationRead {
+                    missing: BTreeSet::from([
+                        super::OPERATION_EFFECT_RELATION,
+                        super::BINDING_EFFECT_RELATION,
+                    ]),
+                    ..Default::default()
+                },
+                archive_gap: true,
+                ..Default::default()
+            });
         }
         let archive_sources = proof.sources.clone();
         let (mut rows, mut path) = proof.effect_path(operands)?;

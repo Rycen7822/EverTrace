@@ -2363,6 +2363,7 @@ impl HumanGovernanceService {
         };
         if let WorkRelation::OperationBinding(operation) = relation {
             let key = operation.to_string();
+            let mut binding_archive_gap = false;
             if let Some(references) =
                 operation_binding_references(search, &key, snapshot.frontier).await
                 && let Some(row) = select_operation_binding(
@@ -2380,12 +2381,17 @@ impl HumanGovernanceService {
                     archive,
                 ))
                 .await
-                && let Some(proof) = match effect.as_deref() {
-                    Some(id) => scope_effect_binding_path(proof, id),
-                    None => Some(proof),
-                }
             {
-                return Some(proof);
+                binding_archive_gap = proof.archive_gap;
+                // A named Task has no independently scoped physical prefix.
+                if (!binding_archive_gap || matches!(selection, MemoryScopeSelection::Task { .. }))
+                    && let Some(proof) = match effect.as_deref() {
+                        Some(id) => scope_effect_binding_path(proof, id),
+                        None => Some(proof),
+                    }
+                {
+                    return Some(proof);
+                }
             }
             let mut proof = Box::pin(access.selected_operation_effects(
                 operation,
@@ -2395,6 +2401,7 @@ impl HumanGovernanceService {
                 archive,
             ))
             .await?;
+            proof.archive_gap |= binding_archive_gap;
             proof.path.missing.insert(BINDING_EFFECT_RELATION);
             return match effect.as_deref() {
                 Some(id) => scope_effect_binding_path(proof, id),

@@ -1843,6 +1843,7 @@ impl McpActionService {
                     archive_budget,
                 )
                 .await
+                .filter(|proof| !proof.archive_gap)
                 .map(|proof| (proof.rows, proof.path))
         };
         tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), read)
