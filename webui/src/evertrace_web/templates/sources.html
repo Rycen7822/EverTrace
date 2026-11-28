@@ -20,6 +20,7 @@
   {% elif item.research_artifact_owner == 'experiment_run' %}Run 入账时的产物修订
   {% elif item.run_attempt_at_commit %}Run 入账时的 Attempt 修订
   {% elif item.attempt_result_at_commit %}此 Attempt 记录的结果证据（原修订）
+  {% elif item.attempt_transition_at_commit %}此 Attempt 入账时的工作树谱系判断
   {% elif item.operation_at_lane %}通道入账时的 Operation 修订
   {% elif item.occurrence_at_operation %}操作入账时的物理归一化修订
   {% elif item.lane_at_receipt %}引用此凭证的原通道修订

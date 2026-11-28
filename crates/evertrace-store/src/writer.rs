@@ -1909,9 +1909,10 @@ impl JournalWriter {
                 limit,
                 source,
                 budget,
-                &retained,
+                retained,
                 &checkpoint_tools,
                 command_end,
+                |revision| self.historical_work_row(revision, cancelled, deadline),
                 cancelled,
                 deadline,
             )

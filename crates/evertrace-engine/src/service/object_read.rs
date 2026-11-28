@@ -1967,9 +1967,17 @@ impl EngineService {
                                     || (source_kind == Some("experiment_run")
                                         && record.stable_key.starts_with("object:work:attempt:"))
                             }
-                            Some("attempt") => record
-                                .stable_key
-                                .starts_with("object:work:result_evidence:"),
+                            Some("attempt") => {
+                                record
+                                    .stable_key
+                                    .starts_with("object:work:result_evidence:")
+                                    || record.references.iter().any(|reference| {
+                                        evertrace_domain::query::parse_transition_revision(
+                                            reference,
+                                        )
+                                        .is_some()
+                                    })
+                            }
                             Some("execution_lane") => record.references.iter().any(|reference| {
                                 evertrace_domain::query::parse_operation_revision(reference)
                                     .is_some()

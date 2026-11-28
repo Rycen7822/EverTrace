@@ -1,3 +1,5 @@
+use evertrace_domain::query::MetadataReadOutcome;
+
 use super::*;
 
 pub fn select_object_row_rows<'a>(
@@ -280,9 +282,10 @@ impl JournalAdmissionState {
         limit: u16,
         source: StoredFieldsContext,
         mut budget: ReadDependencyBudget,
-        retained: &[ObjectRow],
+        mut retained: Vec<ObjectRow>,
         checkpoint_tools: &[RevisionId],
         command_end: Option<u64>,
+        historical_work_row: impl Fn(&str) -> Result<MetadataReadOutcome<Option<ObjectRow>>, StoreError>,
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<ReferenceReadContext>, StoreError>
@@ -530,7 +533,50 @@ impl JournalAdmissionState {
             }
         }
         let mut unrecorded_results = BTreeSet::new();
-        if matches!(payload.as_ref(), Some(JournalPayload::AttemptRecorded(_))) {
+        if let Some(JournalPayload::AttemptRecorded(attempt)) = payload.as_ref() {
+            let fence = fence()?;
+            for id in &attempt.worktree_transition_refs {
+                refs.remove(&id.to_string()); // One exact revision per declared transition, never the live alias.
+                let (head, seq) = self
+                    .worktree_transitions
+                    .get(id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let mut revision = head.transition_revision;
+                if *seq <= fence {
+                    refs.insert(format!("{id}@{revision}"));
+                    continue;
+                }
+                // A correction or replay after this Attempt must not change its recorded read boundary.
+                loop {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(StoreError::Io);
+                    }
+                    if budget.rows >= READ_DEPENDENCY_LIMIT || std::time::Instant::now() >= deadline
+                    {
+                        return Ok(O::TooLarge);
+                    }
+                    budget.rows += 1;
+                    let reference = format!("{id}@{revision}");
+                    let row = match historical_work_row(&reference)? {
+                        O::Page(row) => row.ok_or(StoreError::StoreCorrupt)?,
+                        O::TooLarge => return Ok(O::TooLarge),
+                        O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
+                    };
+                    budget.bytes += row.payload_json.as_ref().map_or(0, |value| value.len()) as u64;
+                    if budget.bytes > READ_DEPENDENCY_BYTES {
+                        return Ok(O::TooLarge);
+                    }
+                    if row.source_event_seq <= fence {
+                        refs.insert(reference);
+                        retained.push(row);
+                        break;
+                    }
+                    revision = revision
+                        .checked_sub(1)
+                        .filter(|value| *value != 0)
+                        .ok_or(StoreError::StoreCorrupt)?;
+                }
+            }
             let results: Vec<ResultEvidenceId> = refs
                 .iter()
                 .filter_map(|reference| reference.parse().ok())
@@ -540,7 +586,6 @@ impl JournalAdmissionState {
                     continue; // A declared but unresolved coordinate stays missing.
                 };
                 let reference = id.to_string();
-                let fence = fence()?;
                 loop {
                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err(StoreError::Io);

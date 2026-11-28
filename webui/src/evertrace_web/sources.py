@@ -7,7 +7,7 @@ from .backend import BackendError, _decode, _read_boundary, normalize_source_que
 from .memories import _metadata_card
 from .content import _decode_cursor
 
-_REFERENCE_ALGORITHM = "source_revision_reference_metadata_v22"
+_REFERENCE_ALGORITHM = "source_revision_reference_metadata_v23"
 _ARCHIVE_ALGORITHM = "source_archive_metadata_v1"
 _CATALOG_ALGORITHM = "scoped_source_metadata_v1"
 _SOURCE_SELECTION_LABELS = {
@@ -264,8 +264,10 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
                 and selection["object_kind"] in ("experiment_run", "result_evidence") and row["object_kind"] == "work_artifact" else None)
             row["run_attempt_at_commit"] = (selection is not None and selection["object_kind"] == "experiment_run"
                 and row["object_kind"] == "attempt" and record["references"] == [row["revision_ref"]])
-            row["attempt_result_at_commit"] = (selection is not None and selection["object_kind"] == "attempt"
-                and row["object_kind"] == "result_evidence" and record["references"] == [row["revision_ref"]])
+            row["attempt_result_at_commit"] = (owner == "attempt" and row["object_kind"] == "result_evidence"
+                and record["references"] == [row["revision_ref"]])
+            row["attempt_transition_at_commit"] = (owner == "attempt" and row["object_kind"] == "worktree_transition"
+                and record["references"] == [row["revision_ref"]])
             row["lane_at_receipt"] = owner == "capture_receipt" and row["object_kind"] == "execution_lane"
             row["operation_at_lane"] = owner == "execution_lane" and row["object_kind"] == "operation"
             row["occurrence_at_operation"] = (owner == "operation" and row["object_kind"] == "host_occurrence"
