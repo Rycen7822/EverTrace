@@ -2452,28 +2452,59 @@ pub(crate) fn read_worktree_attempt_runs(
     Ok(Some(runs))
 }
 
+fn read_search_scope_row(
+    connection: &Connection,
+    selection: evertrace_domain::query::MemoryScopeSelection,
+) -> Result<Option<ObjectRow>, StoreError> {
+    use evertrace_domain::query::MemoryScopeSelection;
+    let key = match selection {
+        MemoryScopeSelection::Task { task_id } => format!("object:work:task:{task_id}"),
+        MemoryScopeSelection::Worktree { worktree_id } => {
+            crate::repository::worktree_row_id(&worktree_id)
+        }
+        _ => return Ok(None),
+    };
+    read_object_row(connection, &key)
+}
+
+fn has_search_object_frontier(connection: &Connection, frontier: u64) -> Result<bool, StoreError> {
+    Ok(read_persisted_frontier(connection)? == frontier
+        && read_object_checkpoint(connection)?.is_some_and(|(current, _)| current == frontier))
+}
+
 impl crate::StoreReadHandle {
-    /// Read only the deletion ledger and optional Task scope at the Search frontier.
-    /// The Task row is scope metadata, not an access grant for any endpoint.
-    pub async fn task_search_controls(
+    /// Read the one Task or Worktree row used for scope, without granting access to any endpoint.
+    pub async fn search_scope_row(
         &self,
         frontier: u64,
-        task: Option<evertrace_domain::ids::TaskId>,
+        selection: evertrace_domain::query::MemoryScopeSelection,
+    ) -> Result<Option<ObjectRow>, StoreError> {
+        self.read(move |connection, _| {
+            let _transaction = connection
+                .unchecked_transaction()
+                .map_err(|_| StoreError::Io)?;
+            if !has_search_object_frontier(connection, frontier)? {
+                return Ok(None);
+            }
+            read_search_scope_row(connection, selection)
+        })
+        .await
+    }
+
+    /// Read only the deletion ledger and one optional scope row at the Search frontier.
+    pub async fn search_controls(
+        &self,
+        frontier: u64,
+        selection: evertrace_domain::query::MemoryScopeSelection,
     ) -> Result<Option<(crate::ObjectDeletionCurrentView, Option<ObjectRow>)>, StoreError> {
         self.read(move |connection, cancel| {
             let _transaction = connection
                 .unchecked_transaction()
                 .map_err(|_| StoreError::Io)?;
-            if read_persisted_frontier(connection)? != frontier
-                || read_object_checkpoint(connection)?
-                    .is_none_or(|(current, _)| current != frontier)
-            {
+            if !has_search_object_frontier(connection, frontier)? {
                 return Ok(None);
             }
-            let task = task
-                .map(|id| read_object_row(connection, &format!("object:work:task:{id}")))
-                .transpose()?
-                .flatten();
+            let scope = read_search_scope_row(connection, selection)?;
             let mut statement = connection
                 .prepare(SELECT_PROJECTION_OBJECTS)
                 .map_err(|_| StoreError::StoreCorrupt)?;
@@ -2492,7 +2523,7 @@ impl crate::StoreReadHandle {
             }
             let deletion = crate::ObjectDeletionCurrentView::from_rows(frontier, &ledger)?;
             cancel.check()?;
-            Ok(Some((deletion, task)))
+            Ok(Some((deletion, scope)))
         })
         .await
     }

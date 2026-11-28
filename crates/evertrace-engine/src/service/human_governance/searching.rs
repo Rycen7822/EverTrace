@@ -187,6 +187,38 @@ impl TaskRelation {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ClosedWorkRelation {
+    Task(TaskRelation),
+    Research(ResearchRelation),
+}
+
+impl ClosedWorkRelation {
+    fn from_query(
+        selection: MemoryScopeSelection,
+        text: &str,
+        facets: &QueryFacetSet,
+    ) -> Option<Self> {
+        if facets.polarity != Polarity::Positive || facets.record_states.is_some() {
+            return None;
+        }
+        if let Some(task) = TaskRelation::from_query(selection, text, facets) {
+            return Some(Self::Task(task));
+        }
+        match scoped_work_anchor(selection, text, facets)? {
+            WorkRelation::Research(research) => Some(Self::Research(research)),
+            _ => None,
+        }
+    }
+
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Task(relation) => relation.kinds(),
+            Self::Research(relation) => WorkRelation::Research(relation).kinds(),
+        }
+    }
+}
+
 enum ScopedSearchPlan<'a> {
     Relation(WorkRelation),
     Task(TaskRelation),
@@ -1270,6 +1302,26 @@ async fn objects_unavailable(
     })
 }
 
+async fn search_scope_unavailable(
+    search: &evertrace_store::SearchIndex,
+    frontier: u64,
+    reason: &str,
+) -> Result<HumanSearchPage, HumanGovernanceError> {
+    // Report inaccessible selection, not whether any hidden candidate matches the query.
+    let pinned = search
+        .snapshot_after_validated_frontier(frontier)
+        .await
+        .map_err(|_| HumanGovernanceError::Store)?;
+    let mut page = cursor_unavailable(pinned.authoritative_frontier(), reason);
+    page.result.projection_frontier = pinned.frontier();
+    if pinned.frontier() != pinned.authoritative_frontier() {
+        page.result
+            .degraded_reasons
+            .insert("search_projection_stale".into());
+    }
+    Ok(page)
+}
+
 fn cursor_unavailable(frontier: u64, reason: &str) -> HumanSearchPage {
     HumanSearchPage {
         result: SearchResult {
@@ -1888,20 +1940,47 @@ fn selected_shard_repository(
             if rows.next().is_some() {
                 return Err(UNRESOLVED);
             }
-            let JournalPayload::WorktreeInstanceRecorded(tree) =
-                serde_json::from_str(row.payload_json.as_deref().ok_or(UNRESOLVED)?)
-                    .map_err(|_| UNRESOLVED)?
-            else {
-                return Err(UNRESOLVED);
-            };
-            if tree.worktree_instance_id != worktree_id || tree.validate().is_err() {
-                return Err(UNRESOLVED);
-            }
-            // The retained identity authorizes the scope only. It says nothing about live Git state.
-            Ok(Some(tree.repository_instance_id))
+            worktree_scope_repository(row, worktree_id)
+                .map(Some)
+                .ok_or(UNRESOLVED)
         }
         _ => Ok(None),
     }
+}
+
+fn worktree_scope_repository(row: &ObjectRow, id: WorktreeId) -> Option<RepositoryId> {
+    let JournalPayload::WorktreeInstanceRecorded(tree) =
+        serde_json::from_str(row.payload_json.as_deref()?).ok()?
+    else {
+        return None;
+    };
+    // This identifies the retained scope, not live Git state or access to its content.
+    (tree.worktree_instance_id == id && tree.validate().is_ok())
+        .then_some(tree.repository_instance_id)
+}
+
+fn selected_scope_row_repository(
+    selection: MemoryScopeSelection,
+    row: Option<&ObjectRow>,
+) -> Result<Option<RepositoryId>, &'static str> {
+    match selection {
+        MemoryScopeSelection::Repository { repository_id } => Ok(Some(repository_id)),
+        MemoryScopeSelection::Worktree { worktree_id } => row
+            .and_then(|row| worktree_scope_repository(row, worktree_id))
+            .map(Some)
+            .ok_or("scope_unresolved"),
+        _ => Ok(None),
+    }
+}
+
+fn selected_task_scope(
+    selection: MemoryScopeSelection,
+    row: Option<&ObjectRow>,
+) -> Option<Vec<RepositoryId>> {
+    let MemoryScopeSelection::Task { task_id } = selection else {
+        return None;
+    };
+    task_row_shards(row?, task_id)
 }
 
 fn task_search_shards(
@@ -1935,6 +2014,26 @@ fn task_row_shards(
 }
 
 impl HumanGovernanceService {
+    async fn search_scope_gap(
+        &self,
+        repository: Result<Option<RepositoryId>, &'static str>,
+        report: Option<&evertrace_codex::HostProbeReport>,
+        deadline: std::time::Instant,
+    ) -> Result<Option<&'static str>, HumanGovernanceError> {
+        Ok(match repository {
+            Err(reason) => Some(reason),
+            Ok(Some(repository)) => (!self
+                .search_shards_readable(
+                    &[repository],
+                    RepositoryReadAuthority::retained(report),
+                    deadline,
+                )
+                .await?)
+                .then_some("source_read_restricted"),
+            Ok(None) => None,
+        })
+    }
+
     async fn search_shards_readable(
         &self,
         repositories: &[evertrace_domain::ids::RepositoryId],
@@ -2455,41 +2554,59 @@ impl HumanGovernanceService {
         Some(lineage)
     }
 
-    async fn read_task_relation(
+    async fn read_closed_work(
         &self,
         search: &evertrace_store::SearchIndex,
-        relation: TaskRelation,
+        (selection, relation): (MemoryScopeSelection, ClosedWorkRelation),
         frontier: u64,
         report: Option<&evertrace_codex::HostProbeReport>,
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<ScopedWorkRead> {
         let runtime = self.runtime_snapshot.as_ref()?;
+        let selected_task = match (relation, selection) {
+            (ClosedWorkRelation::Task(relation), _) => Some(relation.task),
+            (_, MemoryScopeSelection::Task { task_id }) => Some(task_id),
+            _ => None,
+        };
         let access = SearchReadAccess {
             writer: &self.writer,
             authority: RepositoryReadAuthority::retained(report),
-            selected_task: Some(relation.task),
+            selected_task,
             frontier,
             config_hash: self.effective_config_hash,
             deadline,
         };
-        if let Some(stream) = relation.workstream {
-            return Box::pin(access.current_task_workstream_episode(
-                relation.task,
-                stream,
-                &runtime.cas_dir,
-                archive,
-            ))
-            .await;
+        match relation {
+            ClosedWorkRelation::Task(relation) => {
+                if let Some(stream) = relation.workstream {
+                    return Box::pin(access.current_task_workstream_episode(
+                        relation.task,
+                        stream,
+                        &runtime.cas_dir,
+                        archive,
+                    ))
+                    .await;
+                }
+                Box::pin(access.current_task_workstreams(
+                    search,
+                    relation.task,
+                    NATIVE_SEARCH_CANDIDATES as usize,
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await
+            }
+            ClosedWorkRelation::Research(relation) => {
+                Box::pin(access.research_relation(
+                    search,
+                    (selection, relation),
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await
+            }
         }
-        Box::pin(access.current_task_workstreams(
-            search,
-            relation.task,
-            NATIVE_SEARCH_CANDIDATES as usize,
-            &runtime.cas_dir,
-            archive,
-        ))
-        .await
     }
 
     async fn read_scoped_work(
@@ -2518,9 +2635,9 @@ impl HumanGovernanceService {
         let (relation, effect) = match plan {
             ScopedSearchPlan::Relation(relation) => (*relation, None),
             ScopedSearchPlan::Task(relation) => {
-                return Box::pin(self.read_task_relation(
+                return Box::pin(self.read_closed_work(
                     search,
-                    *relation,
+                    (selection, ClosedWorkRelation::Task(*relation)),
                     snapshot.frontier,
                     report,
                     archive,
@@ -2647,11 +2764,13 @@ impl HumanGovernanceService {
             });
         }
         if let WorkRelation::Research(research) = relation {
-            return Box::pin(access.research_relation(
+            return Box::pin(self.read_closed_work(
                 search,
-                (selection, research),
-                &runtime.cas_dir,
+                (selection, ClosedWorkRelation::Research(research)),
+                snapshot.frontier,
+                report,
                 archive,
+                deadline,
             ))
             .await;
         }
@@ -2795,10 +2914,9 @@ impl HumanGovernanceService {
         Some(proof)
     }
 
-    async fn check_task_cursor(
+    async fn check_closed_work_cursor(
         &self,
-        selection: MemoryScopeSelection,
-        relation: TaskRelation,
+        (selection, relation): (MemoryScopeSelection, ClosedWorkRelation),
         cursor: &mut SearchHitCursor,
         report: Option<&evertrace_codex::HostProbeReport>,
         deadline: std::time::Instant,
@@ -2815,9 +2933,22 @@ impl HumanGovernanceService {
         )
         .await
         .map_err(|_| HumanGovernanceError::Store)?;
-        let Some(proof) = Box::pin(self.read_task_relation(
+        let scope_row = search
+            .read_handle()
+            .search_scope_row(cursor.frontier, selection)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let repository = selected_scope_row_repository(selection, scope_row.as_ref());
+        if self
+            .search_scope_gap(repository, report, deadline)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(proof) = Box::pin(self.read_closed_work(
             &search,
-            relation,
+            (selection, relation),
             cursor.frontier,
             report,
             &mut cursor.relation_archive_budget,
@@ -2838,28 +2969,22 @@ impl HumanGovernanceService {
             return Ok(false);
         }
         let current_report = self.search_report().await;
-        if search_policy(current_report.as_ref()) != cursor.policy {
+        if search_policy(current_report.as_ref()) != cursor.policy
+            || self
+                .search_scope_gap(repository, current_report.as_ref(), deadline)
+                .await?
+                .is_some()
+        {
             return Ok(false);
         }
-        // Keep the scope decision for sibling shards, including shards absent from the page.
-        let blocked = if let MemoryScopeSelection::Task { task_id } = selection {
-            let Some(shards) = proof
-                .rows
-                .iter()
-                .find(|row| row.object_kind.as_deref() == Some("task"))
-                .and_then(|row| task_row_shards(row, task_id))
-            else {
-                return Ok(false);
-            };
-            self.blocked_search_shards(
-                &shards,
-                RepositoryReadAuthority::retained(current_report.as_ref()),
-                deadline,
-            )
-            .await?
-        } else {
-            None
-        };
+        // Shards absent from the page still contribute to the scope decision.
+        let shards = selected_task_scope(selection, scope_row.as_ref());
+        if matches!(selection, MemoryScopeSelection::Task { .. }) && shards.is_none() {
+            return Ok(false);
+        }
+        let blocked = self
+            .blocked_task_shard_list(shards.as_deref(), current_report.as_ref(), deadline)
+            .await?;
         Ok(blocked == cursor.blocked_task_shards)
     }
 
@@ -3078,19 +3203,17 @@ impl HumanGovernanceService {
             if search_policy(report.as_ref()) != cursor.policy {
                 return conflict();
             }
-            let task_relation =
-                TaskRelation::from_query(query.selection, &query.text, &query.facets)
-                    // Other routes retain their canonical checks if a cursor carries extra interpretation dependencies.
-                    .filter(|_| {
-                        query.facets.record_states.is_none()
-                            && cursor.wiki_inputs.is_empty()
+            let closed =
+                ClosedWorkRelation::from_query(query.selection, &query.text, &query.facets).filter(
+                    |_| {
+                        cursor.wiki_inputs.is_empty()
                             && cursor.assignment_inputs.is_empty()
                             && cursor.inherited_repository.is_none()
-                    });
-            let readable = if let Some(relation) = task_relation {
-                Box::pin(self.check_task_cursor(
-                    query.selection,
-                    relation,
+                    },
+                );
+            let readable = if let Some(relation) = closed {
+                Box::pin(self.check_closed_work_cursor(
+                    (query.selection, relation),
                     &mut cursor,
                     report.as_ref(),
                     deadline,
@@ -3167,39 +3290,41 @@ impl HumanGovernanceService {
         }
     }
 
-    async fn search_task_relation(
+    async fn search_closed_work(
         &self,
         search: &evertrace_store::SearchIndex,
         state: (u64, ReadDataIdentity),
         query: &HumanSearchQuery,
         prepared: crate::search::protection::PreparedQuery,
-        relation: TaskRelation,
+        relation: ClosedWorkRelation,
         paging: Option<(&HumanSearchPaging, &[u8])>,
         key: &evertrace_capture::DeviceKey,
         deadline: std::time::Instant,
     ) -> Result<HumanSearchPage, HumanGovernanceError> {
         let (frontier, _) = state;
-        let task = match query.selection {
-            MemoryScopeSelection::Task { task_id } => Some(task_id),
-            _ => None,
-        };
         let reader = search.read_handle();
-        let Some((deletion, task_row)) = reader
-            .task_search_controls(frontier, task)
+        let Some((deletion, scope_row)) = reader
+            .search_controls(frontier, query.selection)
             .await
             .map_err(|_| HumanGovernanceError::Store)?
         else {
             return objects_unavailable(search, deadline).await;
         };
-        let shards = task_row
-            .as_ref()
-            .zip(task)
-            .and_then(|(row, id)| task_row_shards(row, id));
         let report = self.search_report().await;
+        let selected_repository =
+            selected_scope_row_repository(query.selection, scope_row.as_ref());
+        if let Some(reason) = self
+            .search_scope_gap(selected_repository, report.as_ref(), deadline)
+            .await?
+        {
+            return search_scope_unavailable(search, frontier, reason).await;
+        }
+        let repository = selected_repository.ok().flatten();
+        let shards = selected_task_scope(query.selection, scope_row.as_ref());
         let mut archive = RelationArchiveBudget::default();
-        let proof = Box::pin(self.read_task_relation(
+        let proof = Box::pin(self.read_closed_work(
             search,
-            relation,
+            (query.selection, relation),
             frontier,
             report.as_ref(),
             &mut archive,
@@ -3229,9 +3354,18 @@ impl HumanGovernanceService {
             protected_query: prepared.text,
             protected_facets: prepared.protected_facets,
             query_facets: prepared.facets,
-            task_id: task,
-            repository_id: None,
-            worktree_id: None,
+            task_id: match query.selection {
+                MemoryScopeSelection::Task { task_id } => Some(task_id),
+                _ => None,
+            },
+            repository_id: match query.selection {
+                MemoryScopeSelection::Repository { repository_id } => Some(repository_id),
+                _ => None,
+            },
+            worktree_id: match query.selection {
+                MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
+                _ => None,
+            },
             suppression: SuppressionSnapshot::Current {
                 generation: deletion.generation,
                 ref_hashes: deletion.suppression_ref_hashes(),
@@ -3249,15 +3383,19 @@ impl HumanGovernanceService {
                 .await
                 .map_err(|_| HumanGovernanceError::Store)?;
         let current_report = self.search_report().await;
-        let current = Box::pin(self.read_task_relation(
+        let current = Box::pin(self.read_closed_work(
             search,
-            relation,
+            (query.selection, relation),
             frontier,
             current_report.as_ref(),
             &mut archive,
             deadline,
         ))
         .await;
+        let scope_changed = self
+            .search_scope_gap(Ok(repository), current_report.as_ref(), deadline)
+            .await?
+            .is_some();
         let policy = search_policy(current_report.as_ref());
         let blocked = self
             .blocked_task_shard_list(shards.as_deref(), current_report.as_ref(), deadline)
@@ -3279,6 +3417,7 @@ impl HumanGovernanceService {
             ));
         }
         let changed = current != proof
+            || scope_changed
             || blocked != blocked_task_shards
             || policy != search_policy(report.as_ref())
             || observed != state
@@ -3290,7 +3429,7 @@ impl HumanGovernanceService {
         let projection_gap = proof.as_ref().is_none_or(|proof| proof.access_gap);
         let archive_gap = proof.as_ref().is_some_and(|proof| proof.archive_gap);
         let restricted = !changed
-            && task.is_some()
+            && matches!(query.selection, MemoryScopeSelection::Task { .. })
             && blocked_task_shards
                 .as_ref()
                 .is_none_or(|blocked| !blocked.is_empty());
@@ -3393,13 +3532,14 @@ impl HumanGovernanceService {
                 page.result.projection_frontier = projection_frontier;
                 return Ok(page);
             }
-            if protected.facets.polarity == Polarity::Positive
-                && protected.facets.record_states.is_none()
-                && protected.protected_facets.is_empty()
-                && let Some(relation) =
-                    TaskRelation::from_query(query.selection, &protected.text, &protected.facets)
+            if protected.protected_facets.is_empty()
+                && let Some(relation) = ClosedWorkRelation::from_query(
+                    query.selection,
+                    &protected.text,
+                    &protected.facets,
+                )
             {
-                return Box::pin(self.search_task_relation(
+                return Box::pin(self.search_closed_work(
                     &search,
                     state,
                     &query,
@@ -3450,32 +3590,11 @@ impl HumanGovernanceService {
         };
         let report = self.search_report().await;
         let selected_repository = selected_shard_repository(query.selection, &snapshot);
-        let scope_gap = match selected_repository {
-            Err(reason) => Some(reason),
-            Ok(Some(repository)) => (!self
-                .search_shards_readable(
-                    &[repository],
-                    RepositoryReadAuthority::retained(report.as_ref()),
-                    deadline,
-                )
-                .await?)
-                .then_some("source_read_restricted"),
-            Ok(None) => None,
-        };
-        if let Some(reason) = scope_gap {
-            // Report inaccessible selection, not whether any hidden candidate matches the query.
-            let pinned = search
-                .snapshot_after_validated_frontier(snapshot.frontier)
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let mut page = cursor_unavailable(pinned.authoritative_frontier(), reason);
-            page.result.projection_frontier = pinned.frontier();
-            if pinned.frontier() != pinned.authoritative_frontier() {
-                page.result
-                    .degraded_reasons
-                    .insert("search_projection_stale".into());
-            }
-            return Ok(page);
+        if let Some(reason) = self
+            .search_scope_gap(selected_repository, report.as_ref(), deadline)
+            .await?
+        {
+            return search_scope_unavailable(search, snapshot.frontier, reason).await;
         }
         let index =
             export::SearchReadIndex::new(&snapshot, &protected.facets, query.selection, deadline)
