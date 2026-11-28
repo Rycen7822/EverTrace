@@ -840,9 +840,24 @@ impl<'a> NativeRetrieval<'a> {
             }
         }
         if kinds.is_empty() {
-            self.result
-                .candidates
-                .retain(|candidate| matches_hit(context, candidate));
+            let review_result_literals = self.include_hit_window
+                && facets.object_kind.as_deref() == Some("result_evidence")
+                && !facets.condition_literals.is_empty()
+                && !context.unverified_hard_constraint();
+            self.result.candidates.retain(|candidate| {
+                let matches = matches_hit(context, candidate);
+                if !matches && review_result_literals {
+                    // The admitted exact Result exists; its text did not pass the answer filter.
+                    self.confirmed_nonmatches.extend(
+                        facets
+                            .target_anchors
+                            .iter()
+                            .filter(|reference| candidate.matches_reference(reference))
+                            .cloned(),
+                    );
+                }
+                matches
+            });
         }
         if kinds.iter().any(|kind| !relation_allowed(kind)) {
             self.degraded("relation_not_allowlisted");

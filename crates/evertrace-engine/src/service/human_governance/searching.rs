@@ -271,6 +271,36 @@ fn named_result_plan<'a>(
     Some(ScopedSearchPlan::NamedResults { results, ordinary })
 }
 
+fn result_query_anchors<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a [String]> {
+    if facets.object_kind.as_deref() != Some("result_evidence")
+        || facets.condition_literals.is_empty()
+    {
+        return closed_exact_anchors(text, facets);
+    }
+    let anchors = facets.target_anchors.as_slice();
+    if anchors.is_empty()
+        || anchors != facets.exact_identifiers
+        || facets.parse_status != FacetParseStatus::Complete
+        || facets.statement_role != StatementRole::Unknown
+        || facets.source_boundary.is_some()
+        || !facets.explicit_exclusions.is_empty()
+    {
+        return None;
+    }
+    // A closed Result query can append its explicit literals, but not unparsed prose.
+    let literals = facets.condition_literals.iter().filter(|literal| {
+        !anchors
+            .iter()
+            .any(|anchor| anchor.contains(literal.as_str()))
+    });
+    text.split_whitespace()
+        .eq(anchors
+            .iter()
+            .map(String::as_str)
+            .chain(literals.flat_map(|literal| literal.split_whitespace())))
+        .then_some(anchors)
+}
+
 fn scoped_search_plan<'a>(
     selection: MemoryScopeSelection,
     text: &str,
@@ -308,7 +338,7 @@ fn scoped_search_plan<'a>(
         && facets.polarity == Polarity::Positive
         && facets.relation_requirements.is_empty()
         && object_kind.is_none_or(|kind| kind == "result_evidence")
-        && let Some(anchors) = closed_exact_anchors(text, facets)
+        && let Some(anchors) = result_query_anchors(text, facets)
         && let Some(plan) = named_result_plan(anchors, facets, index)
     {
         return Some(plan);
@@ -3289,7 +3319,9 @@ impl HumanGovernanceService {
                 };
             for row in rows {
                 let kind = row.object_kind.as_deref().unwrap_or_default();
+                // Named or related Results require their pinned Run and archive, not just a projection ID.
                 if kind == "wiki_projection"
+                    || (kind == "result_evidence" && research.is_none())
                     || !matches!(kind, "source_observation" | "work_episode")
                         && !evertrace_domain::query::is_searchable_object_kind(kind)
                 {
