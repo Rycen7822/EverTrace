@@ -1783,7 +1783,7 @@ impl JournalWriter {
                     cancelled,
                     deadline,
                     &mut budget,
-                    false,
+                    crate::projections::SupportRead::Frozen,
                 )?
             };
             let source = if matches!(&cached, O::Page(context) if context.selected.is_none())
@@ -2104,9 +2104,14 @@ impl JournalWriter {
                 }
                 row
             };
-            return self
-                .admission_state
-                .stored_fields_context_for_row(row, state, cancelled, deadline, budget, false);
+            return self.admission_state.stored_fields_context_for_row(
+                row,
+                state,
+                cancelled,
+                deadline,
+                budget,
+                crate::projections::SupportRead::Frozen,
+            );
         }
         if let ExactReadQuery::Record(record) = query
             && let Some(row) = self
@@ -2124,7 +2129,7 @@ impl JournalWriter {
                     cancelled,
                     deadline,
                     budget,
-                    false,
+                    crate::projections::SupportRead::Frozen,
                     Some(fence),
                 );
         }
@@ -2139,9 +2144,14 @@ impl JournalWriter {
             return Ok(current);
         }
         match self.historical_work_row(query.lookup_ref(), cancelled, deadline)? {
-            O::Page(row) if row.is_some() => self
-                .admission_state
-                .stored_fields_context_for_row(*row, state, cancelled, deadline, budget, false),
+            O::Page(row) if row.is_some() => self.admission_state.stored_fields_context_for_row(
+                *row,
+                state,
+                cancelled,
+                deadline,
+                budget,
+                crate::projections::SupportRead::Frozen,
+            ),
             O::Page(_) => Ok(current),
             O::TooLarge => Ok(O::TooLarge),
             O::Conflict(frontier) => Ok(O::Conflict(frontier)),

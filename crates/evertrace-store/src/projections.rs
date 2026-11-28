@@ -3101,6 +3101,13 @@ pub(crate) struct ReadDependencyBudget {
     bytes: u64,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum SupportRead {
+    Frozen,
+    Summary,
+    ExactWindow,
+}
+
 /// Request-local repository restrictions derived from already admitted source/Work facts.
 pub type SourceRepositoryScopes = BTreeMap<String, BTreeSet<RepositoryId>>;
 pub type ObservationRepositoryScopes = BTreeMap<SourceObservationId, BTreeSet<RepositoryId>>;
@@ -7047,8 +7054,14 @@ impl JournalAdmissionState {
                     &JournalPayload::WorkCheckpointRecorded(Box::new(checkpoint.clone())),
                     *seq,
                 )?;
-                return self
-                    .stored_fields_context_for_row(row, state, cancelled, deadline, budget, false);
+                return self.stored_fields_context_for_row(
+                    row,
+                    state,
+                    cancelled,
+                    deadline,
+                    budget,
+                    SupportRead::Frozen,
+                );
             }
             let recall_key = key.strip_prefix("runtime:recall_need:").unwrap_or(key);
             if let Ok(id) = recall_key.parse::<evertrace_domain::ids::RecallNeedId>() {
@@ -7064,8 +7077,14 @@ impl JournalAdmissionState {
                         state.frontier,
                     ));
                 }
-                return self
-                    .stored_fields_context_for_row(row, state, cancelled, deadline, budget, false);
+                return self.stored_fields_context_for_row(
+                    row,
+                    state,
+                    cancelled,
+                    deadline,
+                    budget,
+                    SupportRead::Frozen,
+                );
             }
         }
         // Bind a typed public ID using its existing canonical-current owner, then read that immutable revision.
@@ -7169,7 +7188,15 @@ impl JournalAdmissionState {
             cancelled,
             deadline,
             budget,
-            matches!(query, evertrace_domain::query::ExactReadQuery::Record(record) if record.field.is_none()),
+            match query {
+                evertrace_domain::query::ExactReadQuery::Record(record)
+                    if record.field.is_none() =>
+                {
+                    SupportRead::Summary
+                }
+                evertrace_domain::query::ExactReadQuery::Record(_) => SupportRead::ExactWindow,
+                _ => SupportRead::Frozen,
+            },
         )
     }
 
@@ -7395,7 +7422,7 @@ impl JournalAdmissionState {
                 cancelled,
                 deadline,
                 &mut budget,
-                false,
+                SupportRead::Frozen,
             )? {
                 Outcome::Page(context) => sides.push(*context),
                 Outcome::TooLarge => return Ok(Outcome::TooLarge),
@@ -7412,7 +7439,7 @@ impl JournalAdmissionState {
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
         budget: &mut ReadDependencyBudget,
-        current_support_summary: bool,
+        support_read: SupportRead,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<StoredFieldsContext>, StoreError> {
         let selected = self
             .stored_reference_rows(revision_ref)?
@@ -7471,7 +7498,7 @@ impl JournalAdmissionState {
             cancelled,
             deadline,
             budget,
-            current_support_summary,
+            support_read,
         )
     }
 
@@ -7594,7 +7621,7 @@ impl JournalAdmissionState {
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
         budget: &mut ReadDependencyBudget,
-        current_support_summary: bool,
+        support_read: SupportRead,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<StoredFieldsContext>, StoreError> {
         self.stored_fields_context_with_operation_fence(
             selected,
@@ -7602,7 +7629,7 @@ impl JournalAdmissionState {
             cancelled,
             deadline,
             budget,
-            current_support_summary,
+            support_read,
             None,
         )
     }
@@ -7614,7 +7641,7 @@ impl JournalAdmissionState {
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
         budget: &mut ReadDependencyBudget,
-        current_support_summary: bool,
+        support_read: SupportRead,
         operation_command_end: Option<u64>,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<StoredFieldsContext>, StoreError> {
         use evertrace_domain::query::MetadataReadOutcome as Outcome;
@@ -7734,12 +7761,20 @@ impl JournalAdmissionState {
             context.current_support_validation =
                 validation.map(|event| event.validation_revision_id);
             use evertrace_domain::semantic::GlobalSupportState;
-            // Only the current record may expose the summary. Full fields still bind frozen provenance.
+            let summary = support_read == SupportRead::Summary;
+            // Repair review can open the held Procedure and the current insufficient event,
+            // not the frozen contract body or the old event that declared the support valid.
+            let review_window = support_read == SupportRead::ExactWindow
+                && matches!(
+                    &payload,
+                    JournalPayload::ProcedureRevisionRecorded(_)
+                        | JournalPayload::GlobalSupportValidationRecorded(_)
+                );
             let current_selection = !matches!(&payload, JournalPayload::GlobalSupportValidationRecorded(value)
                 if Some(value.validation_revision_id) != context.current_support_validation);
-            if current_support_summary && current_selection {
+            if (summary || review_window) && current_selection {
                 current_support =
-                    validation.filter(|event| event.state == GlobalSupportState::Valid);
+                    validation.filter(|event| summary && event.state == GlobalSupportState::Valid);
                 // The membership's one direct support is its Atom. Traverse that Atom's own cohort,
                 // but report the selected membership contract's validation rather than the Atom's.
                 let member = match &payload {
@@ -7772,25 +7807,34 @@ impl JournalAdmissionState {
                 cohort = atom_contract
                     .or(contract)
                     .or(context.support_contract_ref)
-                    .and_then(|id| self.scenario_core.degraded_support(id))
-                    .filter(|(contract, _)| {
+                    .and_then(|id| self.scenario_core.degraded_support_for_exact_read(id))
+                    .filter(|(contract, validation)| {
                         let Ok(revision) = contract.successor_revision_or_membership_ref.parse()
                         else {
                             return false;
                         };
-                        self.atom_revisions.get(&revision).is_some_and(|(atom, _)| {
-                            atom.scope == AtomScope::Global
-                                && self
-                                    .atoms
-                                    .get(&atom.atom_id)
-                                    .is_some_and(|(current, _)| current.revision_id == revision)
-                        }) || self.procedure.revision(revision).is_some_and(|procedure| {
-                            procedure.draft.scope == ProcedureScope::Global
-                                && self
-                                    .procedure
-                                    .current_revision(procedure.procedure_id)
-                                    .is_some_and(|current| current.revision_id == revision)
-                        })
+                        let valid = summary && validation.state == GlobalSupportState::Valid;
+                        let current_atom = valid
+                            && self.atom_revisions.get(&revision).is_some_and(|(atom, _)| {
+                                atom.scope == AtomScope::Global
+                                    && self
+                                        .atoms
+                                        .get(&atom.atom_id)
+                                        .is_some_and(|(current, _)| current.revision_id == revision)
+                            });
+                        // A held Procedure can be reviewed against its independent provenance.
+                        // Only tombstoned, invalid support edges are omitted; direct evidence stays in the closure.
+                        let reviewable = validation.state == GlobalSupportState::Insufficient
+                            && self.procedure.procedure_support_repair_ready(revision);
+                        current_atom
+                            || (valid || reviewable)
+                                && self.procedure.revision(revision).is_some_and(|procedure| {
+                                    procedure.draft.scope == ProcedureScope::Global
+                                        && self
+                                            .procedure
+                                            .current_revision(procedure.procedure_id)
+                                            .is_some_and(|current| current.revision_id == revision)
+                                })
                     });
             }
             let Some(mut refs) = self.stored_read_dependencies(
@@ -7913,6 +7957,9 @@ impl JournalAdmissionState {
             }
             refs
         };
+        let repair_review = cohort.is_some_and(|(_, event)| {
+            event.state == evertrace_domain::semantic::GlobalSupportState::Insufficient
+        });
         let mut rows = BTreeMap::from([(root_id.clone(), root)]);
         budget.rows += 1;
         budget.bytes += rows
@@ -7937,7 +7984,9 @@ impl JournalAdmissionState {
             {
                 return Ok(Outcome::TooLarge);
             }
-            for row in self.stored_reference_rows(&reference)? {
+            let dependencies = self.stored_reference_rows(&reference)?;
+            context.source_suppressed |= repair_review && dependencies.is_empty();
+            for row in dependencies {
                 if rows.contains_key(&row.row_id) {
                     continue;
                 }
@@ -8065,12 +8114,15 @@ impl JournalAdmissionState {
             };
             row.repository_id = Some(repository.to_string());
         }
+        let dependency_count = rows.len();
         context.rows = filter_product_rows(
             rows.into_values().collect(),
             &product_deletion_ids(&self.deletions, &self.scenario_core),
             &self.scope_purges,
             self.repository_closures.values(),
         )?;
+        // An omitted support edge is not permission to ignore missing or removed provenance.
+        context.source_suppressed |= repair_review && context.rows.len() != dependency_count;
         // Keep the anchor's read gate even if its Worktree/Task dependencies were removed by scope purge.
         // Apply transient scope only after canonical projection filtering/restore has finished.
         if let Some((repository, worktree)) = effect_scope

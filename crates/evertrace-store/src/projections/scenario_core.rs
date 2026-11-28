@@ -757,7 +757,7 @@ impl ScenarioCoreState {
         (validation.state == GlobalSupportState::Valid).then_some(validation.dependency_generation)
     }
 
-    pub(super) fn degraded_support(
+    pub(super) fn degraded_support_for_exact_read(
         &self,
         id: RevisionId,
     ) -> Option<(
@@ -766,7 +766,8 @@ impl ScenarioCoreState {
     )> {
         let (contract, _) = self.contracts.get(&id)?;
         let validation = self.current_validation(id)?;
-        (validation.state == GlobalSupportState::Valid && validation.provenance_degraded)
+        validation
+            .provenance_degraded
             .then_some((contract, validation))
     }
 
@@ -780,12 +781,13 @@ impl ScenarioCoreState {
         let (Some(contract), None) = (contracts.next(), contracts.next()) else {
             return false;
         };
-        self.degraded_support(contract)
+        self.degraded_support_for_exact_read(contract)
             .is_some_and(|(_, validation)| {
-                validation
-                    .invalid_or_missing_refs
-                    .binary_search(&missing)
-                    .is_ok()
+                validation.state == GlobalSupportState::Valid
+                    && validation
+                        .invalid_or_missing_refs
+                        .binary_search(&missing)
+                        .is_ok()
             })
     }
 
