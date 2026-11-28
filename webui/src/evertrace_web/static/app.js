@@ -1152,6 +1152,8 @@ $("source-record-lookup").onsubmit = (event) => {
   event.preventDefault();
   const key = $("source-record-id").value.trim();
   if (!key) return;
+  // An exact read needs no previous catalogue page; zero is only its minimum frontier.
+  state.frontier ??= "0";
   archive = null;
   select({ key, kind: $("source-record-kind").value, revision: null, object: null, path: [] });
 };
