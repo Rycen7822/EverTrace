@@ -2490,6 +2490,7 @@ impl HumanGovernanceService {
                 Some(TemporalOrdering::EventTime | TemporalOrdering::SourceSequence)
             );
             let validity_query = matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
+            let event_time = matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_event_time());
             let exact_sources = exact_sequence.or_else(|| {
                 crate::search::exact_source_count_refs(
                     &query.text,
@@ -3106,21 +3107,25 @@ impl HumanGovernanceService {
                     checks.extend(scope.positions.keys().cloned());
                 }
             }
-            let (recall_sources, recall_incomplete, matched) =
-                if exact_atom_history || work_path.is_some() || closed_sources || closed_validity {
-                    // A closed operand path does not ask for live Recall or cue matches.
-                    Default::default()
-                } else {
-                    let (sources, recall_checks, incomplete) = self
-                        .recall_source_refs(&snapshot, &index, &refs, deadline)
-                        .await?;
-                    let matched = self
-                        .matched_cue_sources(&snapshot, &index, &refs, &context, deadline)
-                        .await?;
-                    checks.extend(recall_checks);
-                    checks.extend(matched.checks.iter().cloned());
-                    (sources, incomplete, matched)
-                };
+            let (recall_sources, recall_incomplete, matched) = if event_time
+                || exact_atom_history
+                || work_path.is_some()
+                || closed_sources
+                || closed_validity
+            {
+                // Event clocks and closed operands do not come from live Recall or cue matches.
+                Default::default()
+            } else {
+                let (sources, recall_checks, incomplete) = self
+                    .recall_source_refs(&snapshot, &index, &refs, deadline)
+                    .await?;
+                let matched = self
+                    .matched_cue_sources(&snapshot, &index, &refs, &context, deadline)
+                    .await?;
+                checks.extend(recall_checks);
+                checks.extend(matched.checks.iter().cloned());
+                (sources, incomplete, matched)
+            };
             let mut source_references = context.query_facets.target_anchors.clone();
             source_references.extend(context.query_facets.exact_identifiers.iter().cloned());
             if index.contains_key(context.protected_query.as_str()) {

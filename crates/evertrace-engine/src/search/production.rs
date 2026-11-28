@@ -666,16 +666,21 @@ impl ProductionSearch {
             None => (context.task_id, context.repository_id, context.worktree_id),
         };
         SearchHardFilter {
-            readable_refs: time_scope
-                .and_then(|scope| scope.readable_refs)
-                .or_else(|| self.readable_refs.as_ref().map(|(_, refs)| refs))
-                .map(|refs| {
-                    // Evidence is granted by observation ID; searchable objects use their own revisions.
-                    refs.iter()
-                        .filter(|id| id.parse::<SourceObservationId>().is_ok() != object_only)
-                        .cloned()
-                        .collect()
-                }),
+            readable_refs: if object_only && event_time_query(context, time_scope) {
+                // Object metadata does not attest the occurrence or clock of its sources.
+                Some(BTreeSet::new())
+            } else {
+                time_scope
+                    .and_then(|scope| scope.readable_refs)
+                    .or_else(|| self.readable_refs.as_ref().map(|(_, refs)| refs))
+                    .map(|refs| {
+                        // Evidence is granted by observation ID; objects use their own revisions.
+                        refs.iter()
+                            .filter(|id| id.parse::<SourceObservationId>().is_ok() != object_only)
+                            .cloned()
+                            .collect()
+                    })
+            },
             // A is a candidate channel; C owns positive facet compatibility.
             condition_literals: Vec::new(),
             excluded_identifiers: context.query_facets.explicit_exclusions.clone(),
@@ -1905,6 +1910,8 @@ impl ProductionSearch {
             limit.saturating_mul(4).min(32)
         };
         let exact_time_operands = identifier_only_temporal_query(&context);
+        let event_time = event_time_query(&context, time_scope);
+        let include_object_context = !exact_time_operands && !event_time;
         let closed_relation = self.closed_relation_operands(&context);
         // The anchor lookup already selects every exact identifier of a closed path.
         let exact_identifiers =
@@ -1922,9 +1929,9 @@ impl ProductionSearch {
             degraded_reasons.insert("protected_facet_unverifiable".into());
         }
         let mut omitted_refs = BTreeSet::new();
-        // A coordinate-only request orders the nominated operands, not inherited guidance.
+        // Exact operands and event-time requests do not need inherited object context.
         if let Some(semantics) = &self.semantics
-            && !exact_time_operands
+            && include_object_context
         {
             if semantics.incomplete {
                 degraded_reasons.insert("normative_resolution_incomplete".into());
@@ -1972,7 +1979,7 @@ impl ProductionSearch {
                 .cloned()
                 .collect(),
         ] {
-            if exact_time_operands || source_rows.len() == 33 {
+            if !include_object_context || source_rows.len() == 33 {
                 break;
             }
             if references.is_empty() {
@@ -2053,7 +2060,8 @@ impl ProductionSearch {
                 }
             }
         }
-        let fts_result = if exact_atom_only
+        let fts_result = if event_time
+            || exact_atom_only
             || self.exact_object_kind.is_some()
             || exact_query_reference(&context).is_some()
             || closed_relation
@@ -2407,6 +2415,12 @@ fn primary_query(context: &SearchContext) -> &str {
 
 fn validity_query(context: &SearchContext) -> bool {
     matches!(context.query_facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity())
+}
+
+fn event_time_query(context: &SearchContext, scope: Option<&TemporalReadScope<'_>>) -> bool {
+    // A validated source-time read is distinct from the projection-only history lookup.
+    scope.is_some_and(|scope| scope.source_domain)
+        && matches!(context.query_facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_event_time())
 }
 
 fn allows_raw_sources(context: &SearchContext) -> bool {
@@ -2768,7 +2782,9 @@ fn temporal_compatible(
     context: &SearchContext,
     time_scope: Option<&TemporalReadScope<'_>>,
 ) -> Result<bool, QueryError> {
-    if validity_query(context) && row.object_kind.as_deref() != Some("atom_revision") {
+    if validity_query(context) && row.object_kind.as_deref() != Some("atom_revision")
+        || event_time_query(context, time_scope) && row.row_variant == "object"
+    {
         return Ok(false);
     }
     if row.row_variant == "object"
