@@ -80,6 +80,7 @@ fn exact_source_refs<'a>(
     (facets.parse_status == FacetParseStatus::Complete
         && facets.statement_role == StatementRole::Unknown
         && facets.polarity == Polarity::Positive
+        && facets.object_kind.is_none()
         && facets.condition_literals.is_empty()
         && facets.relation_requirements.is_empty()
         && facets.explicit_exclusions.is_empty()

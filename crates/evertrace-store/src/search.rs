@@ -3,6 +3,7 @@ use evertrace_domain::evidence::{
     SourceObservation, SourceReceipt, SourceRevision, UnsupportedRecordClassification,
     evidence_span_hash, hex,
 };
+use evertrace_domain::query::is_searchable_object_kind;
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,6 +84,8 @@ pub struct SearchHardFilter {
     pub method_proposal_revisions: BTreeSet<String>,
     /// A scoped lexical discovery can select one kind without changing its grants.
     pub object_kind: Option<String>,
+    /// An explicit query restriction also applies when an internal selector narrows the kind.
+    pub requested_object_kind: Option<String>,
     pub object_access: Option<SearchObjectAccess>,
     pub task_id: Option<String>,
     pub repository_id: Option<String>,
@@ -1008,7 +1011,13 @@ fn filter_sql_dialect(filter: &SearchHardFilter, dialect: FilterDialect) -> Opti
             "(object_kind IS NULL OR object_kind != 'procedure_revision' OR {allowed})"
         ));
     }
-    if let Some(kind) = &filter.object_kind {
+    for kind in [
+        filter.object_kind.as_ref(),
+        filter.requested_object_kind.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         clauses.push(format!("object_kind = {}", sql_literal(kind)));
     }
     if let Some(access) = &filter.object_access {
@@ -1387,30 +1396,6 @@ fn valid_capture_completeness(value: Option<&str>) -> bool {
 
 fn is_hex_64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-pub fn is_searchable_object_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "atom_revision"
-            | "work_episode"
-            | "task"
-            | "workstream"
-            | "attempt"
-            | "operation"
-            | "scope_effect"
-            | "experiment_run"
-            | "result_evidence"
-            | "work_artifact"
-            | "scenario"
-            | "core_membership"
-            | "global_support_contract"
-            | "global_support_validation"
-            | "procedure_revision"
-            | "revision_proposal_revision"
-            | "semantic_digest"
-            | "wiki_projection"
-    )
 }
 
 fn valid_entity_ref(value: &str) -> bool {

@@ -689,8 +689,9 @@ fn source_prefix_bound(
     else {
         return None;
     };
-    // This exact metadata domain has no lexical, relation, lifecycle, or shard predicate.
+    // This exact metadata domain cannot answer a filtered object query.
     (selection == MemoryScopeSelection::All
+        && facets.object_kind.is_none()
         && facets.count_unit() == Some(CountUnit::SourceObservation)
         && text == source_ref.to_string()
         && facets.parse_status == FacetParseStatus::Complete
@@ -771,6 +772,7 @@ fn unavailable_exact_source_text(
     index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
 ) -> Option<String> {
     if query.facets.answer_shape != Some(AnswerShape::SourceSnippet)
+        || query.facets.object_kind.is_some()
         || query.facets.lifecycle_boundary != LifecycleBoundary::Any
     {
         return None;
@@ -941,7 +943,7 @@ fn object_revision_order(
             && row
                 .object_kind
                 .as_deref()
-                .is_some_and(evertrace_store::search::is_searchable_object_kind)
+                .is_some_and(evertrace_domain::query::is_searchable_object_kind)
     });
     let row = rows.next()?;
     if rows.any(|other| other.row_id != row.row_id) {
@@ -2733,7 +2735,7 @@ impl HumanGovernanceService {
                 let kind = row.object_kind.as_deref().unwrap_or_default();
                 if kind == "wiki_projection"
                     || !matches!(kind, "source_observation" | "work_episode")
-                        && !evertrace_store::search::is_searchable_object_kind(kind)
+                        && !evertrace_domain::query::is_searchable_object_kind(kind)
                 {
                     continue;
                 }

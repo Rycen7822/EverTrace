@@ -690,6 +690,7 @@ impl ProductionSearch {
                 .exact_object_kind
                 .or_else(|| validity_query(context).then_some("atom_revision"))
                 .map(str::to_owned),
+            requested_object_kind: context.query_facets.object_kind.clone(),
             object_access: self
                 .candidate_grants
                 .as_ref()
@@ -2424,7 +2425,7 @@ fn event_time_query(context: &SearchContext, scope: Option<&TemporalReadScope<'_
 }
 
 fn allows_raw_sources(context: &SearchContext) -> bool {
-    if validity_query(context) {
+    if context.query_facets.object_kind.is_some() || validity_query(context) {
         return false;
     }
     match context.query_facets.lifecycle_boundary {
@@ -2667,6 +2668,11 @@ fn hard_compatible_with_inheritance(
             .worktree_id
             .is_some_and(|id| row.worktree_id.as_deref() == Some(id.to_string().as_str()));
     if !inherited_global_constraint && has_route && !route_matches
+        || context
+            .query_facets
+            .object_kind
+            .as_ref()
+            .is_some_and(|kind| row.object_kind.as_ref() != Some(kind))
         || !source_compatible(row, context.query_facets.source_boundary)
         || row.row_variant == "evidence_surface" && !allows_raw_sources(context)
         || row.row_variant == "object"

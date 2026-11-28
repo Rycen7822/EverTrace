@@ -422,6 +422,31 @@ pub enum CountUnit {
     SourceObservation,
 }
 
+/// The kinds that have an ordinary searchable projection.
+pub fn is_searchable_object_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "atom_revision"
+            | "work_episode"
+            | "task"
+            | "workstream"
+            | "attempt"
+            | "operation"
+            | "scope_effect"
+            | "experiment_run"
+            | "result_evidence"
+            | "work_artifact"
+            | "scenario"
+            | "core_membership"
+            | "global_support_contract"
+            | "global_support_validation"
+            | "procedure_revision"
+            | "revision_proposal_revision"
+            | "semantic_digest"
+            | "wiki_projection"
+    )
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryFacetSet {
@@ -440,6 +465,8 @@ pub struct QueryFacetSet {
     pub answer_shape: Option<AnswerShape>,
     pub statement_role: StatementRole,
     pub lifecycle_boundary: LifecycleBoundary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_kind: Option<String>,
 }
 
 impl QueryFacetSet {
@@ -453,6 +480,13 @@ impl QueryFacetSet {
     }
 
     pub fn validate(&self) -> Result<(), QueryError> {
+        if self
+            .object_kind
+            .as_deref()
+            .is_some_and(|kind| !is_searchable_object_kind(kind))
+        {
+            return Err(QueryError::Invalid);
+        }
         for values in [
             &self.target_anchors,
             &self.exact_identifiers,

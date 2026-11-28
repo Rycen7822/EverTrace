@@ -24,6 +24,7 @@ mod tests {
             protected_query: "needle".into(),
             protected_facets: Default::default(),
             query_facets: QueryFacetSet {
+                object_kind: None,
                 parse_status: FacetParseStatus::Complete,
                 target_anchors: Vec::new(),
                 exact_identifiers: Vec::new(),
