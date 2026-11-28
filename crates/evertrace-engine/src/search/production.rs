@@ -517,7 +517,8 @@ enum OfferedRead {
 pub(crate) struct SearchStateSelection {
     pub frontier: u64,
     pub revisions: std::sync::Arc<BTreeSet<String>>,
-    pub exact_nonmatches: BTreeSet<String>,
+    /// Named operands rejected by a state predicate, with the exact revision used to decide.
+    pub exact_nonmatches: BTreeMap<String, String>,
     pub degraded_reasons: BTreeSet<String>,
 }
 
@@ -871,7 +872,7 @@ impl ProductionSearch {
         let mut confirmed_nonmatches = self
             .state_selection
             .as_ref()
-            .map(|selection| selection.exact_nonmatches.clone())
+            .map(|selection| selection.exact_nonmatches.keys().cloned().collect())
             .unwrap_or_default();
         let retrieval = super::retrieval::NativeRetrieval {
             context: &context,

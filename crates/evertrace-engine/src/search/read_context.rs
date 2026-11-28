@@ -214,40 +214,48 @@ async fn read_relation_archive(
     }
 }
 
+fn current_search_row<'a>(
+    index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
+    reference: &str,
+    accepts_kind: impl Fn(&str) -> bool,
+) -> Option<&'a ObjectRow> {
+    let rows = index.get(reference)?;
+    if rows.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
+        return None;
+    }
+    rows.iter()
+        .copied()
+        .filter(|row| {
+            row.row_class == Some(ObjectRowClass::Object)
+                && row.object_kind.as_deref().is_some_and(&accepts_kind)
+                && row.object_id.as_deref() == Some(reference)
+        })
+        .max_by_key(|row| row.source_event_seq)
+}
+
 fn current_search_fact<'a>(
     index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
     reference: &str,
     kind: &str,
 ) -> Option<(&'a ObjectRow, JournalPayload)> {
-    let rows = index.get(reference)?;
-    if rows.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
-        return None;
-    }
-    let head = rows
-        .iter()
-        .copied()
-        .filter(|row| {
-            row.row_class == Some(ObjectRowClass::Object)
-                && row.object_kind.as_deref() == Some(kind)
-                && row.object_id.as_deref() == Some(reference)
-        })
-        .max_by_key(|row| row.source_event_seq)?;
+    let head = current_search_row(index, reference, |actual| actual == kind)?;
     let payload: JournalPayload = serde_json::from_str(head.payload_json.as_deref()?).ok()?;
     payload.validate().ok()?;
     Some((head, payload))
 }
 
-pub(crate) fn current_operation_revision<'a>(
+pub(crate) fn current_search_revision<'a>(
     index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
     reference: &str,
 ) -> Option<&'a str> {
-    let id = reference.parse::<OperationId>().ok()?;
-    let (row, JournalPayload::OperationDerived(operation)) =
-        current_search_fact(index, reference, "operation")?
-    else {
-        return None;
-    };
-    (id == operation.operation_id).then_some(row.current_revision_id.as_deref()?)
+    let row = current_search_row(
+        index,
+        reference,
+        evertrace_domain::query::is_searchable_object_kind,
+    )?;
+    row.current_revision_id
+        .as_deref()
+        .filter(|revision| *revision != reference)
 }
 
 /// A validated HostOccurrence identity includes its correlation class. Do not time-slice that immutable field by

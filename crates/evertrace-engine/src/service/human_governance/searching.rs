@@ -11,7 +11,7 @@ use crate::search::read_context::{
     ATTEMPT_RUN_RELATION, LINEAGE_RELATIONS, LineageQuery, OperationRead, RUN_RESULT_RELATION,
     RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchAssignments, SearchReadAccess,
     check_relation_archive, check_research_archive, current_operation_binding,
-    current_operation_revision, current_workstream_episode, episode_assignment_sources,
+    current_search_revision, current_workstream_episode, episode_assignment_sources,
     global_support_path, operation_binding_read, operation_binding_references,
     recorded_operation_correlation, repository_operation_read, search_observation_access,
     select_operation_binding,
@@ -598,12 +598,12 @@ async fn search_state_selection(
     let aliases = nominated
         .iter()
         .filter_map(|alias| {
-            current_operation_revision(index, alias).map(|revision| (revision, *alias))
+            current_search_revision(index, alias).map(|revision| (revision, *alias))
         })
         .collect::<std::collections::BTreeMap<_, _>>();
     let explicit_targets = !nominated.is_empty();
     let mut matching = BTreeSet::new();
-    let mut nonmatches = BTreeSet::new();
+    let mut nonmatches = std::collections::BTreeMap::new();
     let mut degraded_reasons = BTreeSet::new();
     let needs_payload = states.applicability_context.is_some()
         || states.operation_pairing.is_some()
@@ -628,9 +628,12 @@ async fn search_state_selection(
         let is_target = exact_revision || current_alias.is_some();
         let readable_in_scope = || readable.contains(revision) && in_scope(row);
         let mut record_nonmatch = || {
-            // Recheck the exact record, not every revision behind the alias.
-            nonmatches.insert(revision.clone());
-            nonmatches.extend(current_alias.map(str::to_owned));
+            if exact_revision {
+                nonmatches.insert(revision.clone(), revision.clone());
+            }
+            if let Some(alias) = current_alias {
+                nonmatches.insert(alias.to_owned(), revision.clone());
+            }
         };
         if !comparisons
             .iter()
@@ -3660,14 +3663,8 @@ impl HumanGovernanceService {
                     deadline,
                 ))
                 .await?;
-                // A named Operation can affect the answer even when it proves a nonmatch.
-                checks.extend(
-                    selection
-                        .exact_nonmatches
-                        .iter()
-                        .filter(|id| parse_operation_revision(id).is_some())
-                        .cloned(),
-                );
+                // A nonmatch still contributes to the answer. Recheck the exact revision, not its history.
+                checks.extend(selection.exact_nonmatches.values().cloned());
                 assignment_inputs = inputs;
                 production = production.with_state_selection(selection);
             }
