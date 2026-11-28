@@ -2793,10 +2793,6 @@ pub fn timeline_order<'a>(
     qualifiers: &[TemporalQualifier],
     relations: &[GroundedRelationStatement],
 ) -> Option<(OrderingBasis, Vec<&'a SearchCandidate>)> {
-    if candidates.is_empty() {
-        // An empty timeline needs no ordering proof. Missing operands and incomplete reads are checked separately.
-        return Some((OrderingBasis::Unknown, Vec::new()));
-    }
     let requested = requested_ordering(qualifiers);
     let allows = |basis| requested.is_none_or(|domain| domain.basis() == basis);
     let scoped_source = qualifiers
@@ -2806,7 +2802,10 @@ pub fn timeline_order<'a>(
         .iter()
         .filter(|candidate| !candidate.is_source_order_context(qualifiers))
         .collect::<Vec<_>>();
-    let first = *ordered.first()?;
+    let Some(&first) = ordered.first() else {
+        // Rules outside the source sequence do not turn an empty timeline into an ordering failure.
+        return Some((OrderingBasis::Unknown, ordered));
+    };
     if allows(OrderingBasis::SourceSequence)
         && let Some(anchor) = first
             .source_sequence
