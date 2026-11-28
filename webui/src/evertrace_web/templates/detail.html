@@ -115,7 +115,10 @@
   <p>归档模式：{{ evidence.archive_mode }} · 保护后 {{ evidence.protected_length }} 字节 · 原始 {{ evidence.original_length }} 字节。</p>
   <p>原始长度不表示可以读取未脱敏字节。来源文本 instruction_authority=none，不视为操作指令。</p>
   {% if source_context %}
-  <p>目录：{{ source_context.directory or '未提供' }} · 会话：{{ source_context.session }}</p>
+  {% set directory = source_context.directory %}
+  <p>{% if not directory %}目录：未提供
+  {% elif directory.origin == 'catalogue' %}目录提示（来源目录）：{{ directory.path }}
+  {% else %}工作目录（采集原文声明）：{{ directory.path }}{% endif %} · 会话：{{ source_context.session }}</p>
   <p>{{ source_time(source_context) }}</p>
   {% endif %}
   {% set presentation = evidence.protected_presentation %}

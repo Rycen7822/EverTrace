@@ -190,10 +190,11 @@ async def read_source_detail(backend, reference, frontier, revision, object_kind
             if catalog["kind"] == "conflict":
                 return catalog
             records = catalog["page"]["items"][0]["page"]["records"]
-            if len(records) == 1 and records[0]["source_revision"] == source["source_revision"]:
-                directory = records[0]["workspace_hint"]
-            if directory is None and text is not None:
-                directory = _inline_directory(text, info, total)
+            if (len(records) == 1 and records[0]["source_revision"] == source["source_revision"]
+                and (path := records[0]["workspace_hint"]) is not None):
+                directory = {"path":path, "origin":"catalogue"}
+            if directory is None and text is not None and (path := _inline_directory(text, info, total)) is not None:
+                directory = {"path":path, "origin":"record"}
             context = {"directory":directory, "session":info["source_session_ref"], "event_time_us":record["event_time_us"],
                 "recorded_at_us":record["recorded_at_us"], "event_time_provenance":record.get("event_time_provenance")}
             evidence = {"source_kind":info["source_kind"], "observation_role":record["observation_role"],
