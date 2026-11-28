@@ -266,7 +266,7 @@ pub struct BackupManifest {
     pub files: Vec<BackupFileManifest>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BackupSummary {
     pub backup_job_id: JobId,
     pub frontier: u64,
@@ -1132,6 +1132,17 @@ pub fn read_backup_summary(
     data_dir: &Path,
     backup_job_id: JobId,
 ) -> Result<BackupSummary, BackupError> {
+    read_backup_summary_checked(data_dir, backup_job_id, || true)
+}
+
+pub fn read_backup_summary_checked(
+    data_dir: &Path,
+    backup_job_id: JobId,
+    active: impl Fn() -> bool,
+) -> Result<BackupSummary, BackupError> {
+    if !active() {
+        return Err(BackupError::Io);
+    }
     validate_private_directory(data_dir)?;
     let directory = data_dir
         .join("backups")
@@ -1142,9 +1153,20 @@ pub fn read_backup_summary(
     if manifest_before.size > MAX_MANIFEST_BYTES {
         return Err(BackupError::ResourceExhausted);
     }
-    let mut manifest_file = open_exact_file(&manifest_path, manifest_before)?;
+    let mut manifest_file =
+        open_exact_file(&manifest_path, manifest_before)?.take(manifest_before.size);
+    let checked = |buffer: &mut [u8]| {
+        if !active() {
+            return Err(io::Error::other("backup summary read cancelled"));
+        }
+        manifest_file.read(buffer)
+    };
     let manifest: BackupManifest =
-        serde_json::from_reader(&mut manifest_file).map_err(|_| BackupError::Corrupt)?;
+        serde_json::from_reader(io::BufReader::new(CheckedRead(checked)))
+            .map_err(|_| BackupError::Corrupt)?;
+    if !active() {
+        return Err(BackupError::Io);
+    }
     validate_manifest(&manifest)?;
     if manifest.backup_job_id != backup_job_id
         || private_file_identity(&manifest_path)? != manifest_before
@@ -1158,6 +1180,14 @@ pub fn read_backup_summary(
             .ok_or(BackupError::ResourceExhausted)
     })?;
     summary_from_manifest(&manifest, total_bytes)
+}
+
+struct CheckedRead<F>(F);
+
+impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for CheckedRead<F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.0)(buffer)
+    }
 }
 
 pub(crate) fn prepare_verification_directory(

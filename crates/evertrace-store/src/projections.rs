@@ -5643,6 +5643,7 @@ impl JournalAdmissionState {
             }),
             records: Vec::new(),
             next_cursor: None,
+            result: None,
         };
         let mut last = None;
         let mut bytes = 0;

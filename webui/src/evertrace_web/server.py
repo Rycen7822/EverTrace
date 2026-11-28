@@ -16,7 +16,7 @@ import orjson
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .backend import Backend, BackendError, _decode, _request_id, valid_procedure_usage_cursor, verify_peer
-from .jobs import read_jobs
+from .jobs import read_job, read_jobs
 from .comparison import read_comparison
 from .research import read_research_comparison
 from .review import draft_changes, read_base_comparison, read_core_review_pair
@@ -515,10 +515,7 @@ class App:
                         "degraded": result["status"] != "ready",
                     }
             elif payload.get("kind") == "job" and set(payload) == {"kind", "job_id", "frontier"}:
-                result = await self.backend.job(
-                    payload["job_id"], parse_frontier(payload["frontier"])
-                )
-                data = present_detail(self.templates, result, "system")
+                data = await read_job(self.backend, self.templates, payload["job_id"], parse_frontier(payload["frontier"]))
             elif payload.get("kind") == "source_archive" and not (
                 set(payload) - {"kind", "query", "after", "expected_frontier", "limit"}
             ):
@@ -807,6 +804,8 @@ class App:
                     or not valid_ref(payload["revision"], optional=True)
                 ):
                     return JSONResponse({"error": "invalid_read"}, status_code=400)
+                if kind == "job" or payload["reference"].startswith("runtime:job:"):
+                    raise BackendError("invalid_input")
                 if payload["object_kind"] in ("source_receipt", "source_observation"):
                     result = await read_source_detail(self.backend, payload["reference"], frontier,
                         payload["revision"], payload["object_kind"])

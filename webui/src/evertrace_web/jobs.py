@@ -35,3 +35,26 @@ async def read_jobs(backend, after=None, expected_frontier=None):
         "kind": "jobs", "records": page["records"], "frontier": state["frontier"],
         "total_count": page["record_count"], "next_cursor": next_cursor,
     }
+
+
+async def read_job(backend, templates, job_id, minimum_frontier):
+    if not isinstance(job_id, str):
+        raise BackendError("invalid_input")
+    reply = await backend.jobs({"job_id": job_id})
+    if reply["kind"] == "conflict":
+        return {"conflict": True}
+    page = reply["page"]
+    if page["state"]["frontier"] < minimum_frontier:
+        return {"conflict": True}
+    rows = page["records"]
+    if len(rows) != page["record_count"] or len(rows) > 1 or page["next_cursor"] is not None:
+        raise BackendError("invalid_read_response")
+    job = rows[0] if rows else None
+    selection = None
+    if job is not None:
+        if job["job_id"] != job_id:
+            raise BackendError("invalid_read_response")
+        key = f"runtime:job:{job_id}"
+        selection = {"key": key, "revision": None, "object": key, "kind": "job", "surface": "system"}
+    return {"html": templates.get_template("job_detail.html").render(job=job, result=page.get("result")),
+            "selection": selection}

@@ -969,7 +969,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }));
                         }
                         if let HumanGovernanceRequest::Read { request: HumanReadRequest::Jobs { query } } = &command {
-                            let page = EngineService::read_jobs(writer.clone(), query.clone(), config_snapshot.hash())
+                            let data_dir = runtime_snapshot.data_dir().map_err(|_| ErrorCode::Internal)?;
+                            let page = EngineService::read_jobs(writer.clone(), query.clone(), config_snapshot.hash(), data_dir)
                                 .await.map_err(|_| ErrorCode::Internal)?;
                             use evertrace_protocol::dto::MetadataReadOutcome;
                             return Ok(Response::HumanGovernance(match page {

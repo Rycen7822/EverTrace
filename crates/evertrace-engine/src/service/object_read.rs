@@ -12,6 +12,70 @@ use evertrace_store::ObjectRow;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+async fn read_job_result(
+    writer: &crate::WriterHandle,
+    data_dir: &std::path::Path,
+    job: evertrace_store::DurableJob,
+) -> Result<Option<evertrace_domain::query::JobReadResult>, crate::WriterActorError> {
+    use evertrace_domain::query::JobReadResult as ResultKind;
+    use evertrace_store::{
+        JobStatus, JobTerminalReason, QUIESCED_BACKUP_CREATE_JOB_KIND as CREATE,
+        QUIESCED_BACKUP_VERIFY_JOB_KIND as VERIFY, optimize,
+    };
+    if job.algorithm_revision == evertrace_store::purge::OBJECT_DELETION_ALGORITHM_REVISION
+        || job.kind == evertrace_store::REPOSITORY_SCOPE_PURGE_JOB_KIND
+    {
+        return Ok(Some(ResultKind::HistoryCleanupUnverified));
+    }
+    let completed = job.state == JobStatus::Succeeded
+        && job
+            .terminal
+            .as_ref()
+            .is_some_and(|audit| audit.reason == JobTerminalReason::Completed);
+    let backup = match job.kind.as_str() {
+        CREATE if completed => Some((job.job_id, false)),
+        VERIFY if completed => {
+            let Ok(id) = job.target_revision.parse() else {
+                return Ok(Some(ResultKind::Unavailable));
+            };
+            Some((id, true))
+        }
+        optimize::GC_ALGORITHM_REVISION if job.terminal.is_some() => None,
+        _ => return Ok(None),
+    };
+    let root = data_dir.to_owned();
+    writer
+        .read_handle()
+        .read_blocking(move |cancel| {
+            if let Some((id, verify_job)) = backup {
+                let summary = evertrace_store::backup::read_backup_summary_checked(&root, id, || !cancel.is_cancelled());
+                cancel.check()?;
+                let Ok(summary) = summary else {
+                    return Ok(ResultKind::Unavailable);
+                };
+                let summary = serde_json::to_value(summary).map_err(|_| evertrace_store::StoreError::Serialization)?;
+                return Ok(ResultKind::Backup { summary, verify_job });
+            }
+            let report = optimize::read_gc_report(&root, job.job_id);
+            cancel.check()?;
+            let Ok(report) = report else {
+                return Ok(ResultKind::Unavailable);
+            };
+            // The summary excludes per-file CAS identities.
+            let summary = serde_json::json!({
+                "examined_files": report.examined_files, "marked_candidates": report.marked_candidates,
+                "deleted_count": report.deleted_count(), "deleted_bytes": report.deleted_bytes(),
+                "unknown_count": report.unknown_count(), "mark_watermark": report.mark_watermark,
+                "sweep_watermark": report.sweep_watermark, "checksum": report.checksum,
+                "conservative_prune": report.conservative_prune,
+            });
+            Ok(ResultKind::Gc { summary })
+        })
+        .await
+        .map(Some)
+        .map_err(|_| crate::WriterActorError::Store)
+}
+
 /// Canonical read-only source/repository assessment, shared with existing detail/export readers.
 pub(super) async fn check_source_access(
     writer: &crate::WriterHandle,
@@ -2659,14 +2723,42 @@ impl EngineService {
         writer: crate::WriterHandle,
         query: Box<evertrace_domain::query::JobsReadQuery>,
         effective_config_hash: [u8; 32],
+        data_dir: &std::path::Path,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadJobs>,
         crate::WriterActorError,
     > {
-        let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
-        writer
+        use evertrace_domain::query::MetadataReadOutcome as Outcome;
+        use evertrace_store::StoreReadHandle;
+        let exact = query.job_id;
+        let (cancelled, _cancel_on_drop) = StoreReadHandle::cancellation_scope();
+        let mut outcome = writer
             .read_jobs(query, cancelled, effective_config_hash)
-            .await
+            .await?;
+        if let (Some(id), Outcome::Page(page)) = (exact, &mut outcome)
+            && let [row] = page.records.as_slice()
+        {
+            let job: evertrace_store::DurableJob = serde_json::from_value(row.clone())
+                .map_err(|_| crate::WriterActorError::StoreCorrupt)?;
+            if job.job_id != id {
+                return Err(crate::WriterActorError::StoreCorrupt);
+            }
+            page.result = read_job_result(&writer, data_dir, job).await?;
+            if page.result.is_some() {
+                let (frontier, identity) = writer
+                    .read_handle()
+                    .state()
+                    .await
+                    .map_err(|_| crate::WriterActorError::Store)?;
+                if frontier != page.state.frontier || identity != page.state.data_identity {
+                    return Ok(Outcome::Conflict(frontier));
+                }
+            }
+            if !page.validate() {
+                return Ok(Outcome::TooLarge);
+            }
+        }
+        Ok(outcome)
     }
 
     pub async fn read_automatic_acceptances(

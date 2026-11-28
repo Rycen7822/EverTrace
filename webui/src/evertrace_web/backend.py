@@ -743,19 +743,6 @@ class Backend:
             reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
-    async def job(self, job_id, frontier):
-        if not isinstance(job_id, str):
-            raise BackendError("invalid_input")
-        try:
-            parsed = uuid.UUID(job_id)
-        except ValueError as error:
-            raise BackendError("invalid_input") from error
-        if str(parsed) != job_id or parsed.version != 7 or parsed.variant != uuid.RFC_4122:
-            raise BackendError("invalid_input")
-        # This is the native closed job locator, never a filesystem path or an
-        # inferred current job. The native Detail owner revalidates the record.
-        return await self.detail(f"runtime:job:{job_id}", frontier, None, "system")
-
     @staticmethod
     def _comparison_query(query):
         if (

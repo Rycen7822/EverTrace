@@ -313,19 +313,18 @@ function renderDetailDraft(body, html) {
   restoreFocus?.();
 }
 async function detail(item, frontier, controller, scroll = 0, preserveDraft = false) {
-  const result = await api(
-    "read",
-    {
-      kind: "detail",
-      reference: item.surface === "inbox" && item.kind === "revision_proposal_revision" ? item.object : item.key,
-      frontier: item.usagePage?.after ? item.usagePage.frontier : frontier,
-      revision: item.revision || null,
-      surface: item.surface || "explorer",
-      object_kind: item.kind,
-      ...(item.usagePage ? { usage_after: item.usagePage.after } : {}),
-    },
-    controller.signal,
-  );
+  const request = item.kind === "job" && item.surface === "system"
+    ? { kind: "job", job_id: item.key.slice("runtime:job:".length), frontier }
+    : {
+        kind: "detail",
+        reference: item.surface === "inbox" && item.kind === "revision_proposal_revision" ? item.object : item.key,
+        frontier: item.usagePage?.after ? item.usagePage.frontier : frontier,
+        revision: item.revision || null,
+        surface: item.surface || "explorer",
+        object_kind: item.kind,
+        ...(item.usagePage ? { usage_after: item.usagePage.after } : {}),
+      };
+  const result = await api("read", request, controller.signal);
   if (state.controller !== controller || document.hidden) return;
   if (result.conflict) {
     $("detail-body").textContent = "记录已变化，请重新选择；没有改用当前版本。";

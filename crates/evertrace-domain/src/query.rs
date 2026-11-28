@@ -3067,6 +3067,22 @@ pub struct ObjectReadJobs {
     pub record_count: u64,
     pub records: Vec<serde_json::Value>,
     pub next_cursor: Option<JobId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<JobReadResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JobReadResult {
+    Backup {
+        summary: serde_json::Value,
+        verify_job: bool,
+    },
+    Gc {
+        summary: serde_json::Value,
+    },
+    HistoryCleanupUnverified,
+    Unavailable,
 }
 
 /// Native outcome before encoding the existing read response or typed wire error.
@@ -3083,6 +3099,17 @@ impl ObjectReadJobs {
             && self.records.len() <= usize::from(METADATA_READ_LIMIT)
             && self.record_count >= self.records.len() as u64
             && self.records.iter().all(serde_json::Value::is_object)
+            && self.result.as_ref().is_none_or(|result| {
+                self.record_count == 1
+                    && self.records.len() == 1
+                    && self.next_cursor.is_none()
+                    && match result {
+                        JobReadResult::Backup { summary, .. } | JobReadResult::Gc { summary } => {
+                            summary.is_object()
+                        }
+                        _ => true,
+                    }
+            })
             && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= METADATA_REPLY_BYTES)
     }
 }
