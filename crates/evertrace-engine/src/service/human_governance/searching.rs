@@ -11,9 +11,10 @@ use crate::search::read_context::{
     ATTEMPT_RUN_RELATION, LINEAGE_RELATIONS, LineageQuery, OperationRead, RUN_RESULT_RELATION,
     RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchAssignments, SearchReadAccess,
     check_relation_archive, check_research_archive, current_operation_binding,
-    current_workstream_episode, episode_assignment_sources, global_support_path,
-    operation_binding_read, operation_binding_references, recorded_operation_correlation,
-    repository_operation_read, search_observation_access, select_operation_binding,
+    current_operation_revision, current_workstream_episode, episode_assignment_sources,
+    global_support_path, operation_binding_read, operation_binding_references,
+    recorded_operation_correlation, repository_operation_read, search_observation_access,
+    select_operation_binding,
 };
 
 use crate::search::{
@@ -598,8 +599,13 @@ async fn search_state_selection(
         }
         _ => assignment_row_in_scope(row, selection),
     };
-    let explicit_targets = !context.query_facets.target_anchors.is_empty()
-        || !context.query_facets.exact_identifiers.is_empty();
+    let aliases = nominated
+        .iter()
+        .filter_map(|alias| {
+            current_operation_revision(index, alias).map(|revision| (revision, *alias))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let explicit_targets = !nominated.is_empty();
     let mut matching = BTreeSet::new();
     let mut nonmatches = BTreeSet::new();
     let mut degraded_reasons = BTreeSet::new();
@@ -621,19 +627,26 @@ async fn search_state_selection(
             (support.as_deref(), row.support_state.as_deref()),
             (authority, row.authority.as_deref()),
         ];
-        let nominated = nominated.contains(revision.as_str());
+        let exact_revision = nominated.contains(revision.as_str());
+        let current_alias = aliases.get(revision.as_str()).copied();
+        let is_target = exact_revision || current_alias.is_some();
         let readable_in_scope = || readable.contains(revision) && in_scope(row);
+        let mut record_nonmatch = || {
+            // Recheck the exact record, not every revision behind the alias.
+            nonmatches.insert(revision.clone());
+            nonmatches.extend(current_alias.map(str::to_owned));
+        };
         if !comparisons
             .iter()
             .all(|(want, actual)| want.is_none() || want == actual)
         {
-            if nominated
+            if is_target
                 && readable_in_scope()
                 && comparisons
                     .iter()
                     .any(|(want, actual)| want.is_some() && actual.is_some() && want != actual)
             {
-                nonmatches.insert(revision.clone());
+                record_nonmatch();
             }
             continue;
         }
@@ -649,7 +662,7 @@ async fn search_state_selection(
             };
             let current = context.query_facets.temporal_mode == TemporalMode::Current
                 && context.query_facets.temporal_qualifiers.is_empty()
-                && !nominated;
+                && !exact_revision;
             let through = if current {
                 snapshot.frontier
             } else {
@@ -683,7 +696,7 @@ async fn search_state_selection(
                     ConstraintTruth::from(same_operation && status == filter.status)
                 }
                 _ => {
-                    if (!explicit_targets || nominated) && readable_in_scope() {
+                    if (!explicit_targets || is_target) && readable_in_scope() {
                         degraded_reasons.insert("search_work_assignment_unproven".into());
                     }
                     continue;
@@ -694,10 +707,8 @@ async fn search_state_selection(
             ConstraintTruth::True => {
                 matching.insert(revision.clone());
             }
-            ConstraintTruth::False if nominated && readable_in_scope() => {
-                nonmatches.insert(revision.clone());
-            }
-            ConstraintTruth::Unknown if (!explicit_targets || nominated) && readable_in_scope() => {
+            ConstraintTruth::False if is_target && readable_in_scope() => record_nonmatch(),
+            ConstraintTruth::Unknown if (!explicit_targets || is_target) && readable_in_scope() => {
                 let reason = if states.operation_correlation.is_some() {
                     "search_operation_correlation_unavailable"
                 } else {
@@ -3653,6 +3664,14 @@ impl HumanGovernanceService {
                     deadline,
                 ))
                 .await?;
+                // A named Operation can affect the answer even when it proves a nonmatch.
+                checks.extend(
+                    selection
+                        .exact_nonmatches
+                        .iter()
+                        .filter(|id| parse_operation_revision(id).is_some())
+                        .cloned(),
+                );
                 assignment_inputs = inputs;
                 production = production.with_state_selection(selection);
             }

@@ -247,6 +247,19 @@ fn search_fact_through<'a>(
     Some((head, payload))
 }
 
+pub(crate) fn current_operation_revision<'a>(
+    index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
+    reference: &str,
+) -> Option<&'a str> {
+    let id = reference.parse::<OperationId>().ok()?;
+    let (row, JournalPayload::OperationDerived(operation)) =
+        current_search_fact(index, reference, "operation")?
+    else {
+        return None;
+    };
+    (id == operation.operation_id).then_some(row.current_revision_id.as_deref()?)
+}
+
 pub(crate) fn recorded_operation_correlation(
     index: &BTreeMap<&str, Vec<&ObjectRow>>,
     occurrence_id: evertrace_domain::ids::HostOccurrenceId,
