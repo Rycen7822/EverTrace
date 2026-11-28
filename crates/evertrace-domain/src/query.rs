@@ -2573,7 +2573,8 @@ impl SearchCandidate {
         }
     }
 
-    fn satisfies_temporal_scope(&self, qualifiers: &[TemporalQualifier]) -> bool {
+    /// Ordering alone is not a filter. A time predicate needs confirmed membership.
+    pub fn satisfies_temporal_scope(&self, qualifiers: &[TemporalQualifier]) -> bool {
         qualifiers.is_empty() || self.temporal_match(qualifiers) == Some(true)
     }
 

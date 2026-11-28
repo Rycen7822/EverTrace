@@ -1724,12 +1724,16 @@ impl<'a> NativeRetrieval<'a> {
             });
         }
         if let Some(window) = hit_window {
-            // Relation witnesses remain in GEV, but cannot create a nonmatching hit or an extra page.
+            // Keep readable contrast and relation witnesses in GEV, separate from matching hits.
+            let qualifiers = &self.context.query_facets.temporal_qualifiers;
             window.extend(
                 self.result
                     .candidates
                     .iter()
-                    .filter(|candidate| matches_hit(self.context, candidate))
+                    .filter(|candidate| {
+                        matches_hit(self.context, candidate)
+                            && candidate.satisfies_temporal_scope(qualifiers)
+                    })
                     .map(HumanSearchHit::from_candidate),
             );
         }
