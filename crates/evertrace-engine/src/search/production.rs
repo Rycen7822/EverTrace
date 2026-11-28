@@ -514,6 +514,12 @@ enum OfferedRead {
     Evidence(String),
 }
 
+struct SearchStateSelection {
+    frontier: u64,
+    revisions: std::sync::Arc<BTreeSet<String>>,
+    exact_nonmatches: BTreeSet<String>,
+}
+
 pub struct ProductionSearch {
     index: SearchIndex,
     exact_object_kind: Option<&'static str>,
@@ -523,6 +529,7 @@ pub struct ProductionSearch {
     method_proposal_revisions: BTreeSet<String>,
     validated_frontier: Option<u64>,
     readable_refs: Option<(u64, BTreeSet<String>)>,
+    state_selection: Option<SearchStateSelection>,
     candidate_grants: Option<CandidateGrants>,
     semantics: Option<std::sync::Arc<super::resolution::SemanticSearchResolution>>,
     canonical_sources: Option<(u64, Vec<SearchProjectionRow>)>,
@@ -543,6 +550,7 @@ impl ProductionSearch {
             method_proposal_revisions: BTreeSet::new(),
             validated_frontier: None,
             readable_refs: None,
+            state_selection: None,
             candidate_grants: None,
             semantics: None,
             canonical_sources: None,
@@ -587,6 +595,20 @@ impl ProductionSearch {
     #[must_use]
     pub fn with_readable_refs(mut self, frontier: u64, refs: BTreeSet<String>) -> Self {
         self.readable_refs = Some((frontier, refs));
+        self
+    }
+
+    pub(crate) fn with_state_selection(
+        mut self,
+        frontier: u64,
+        revisions: BTreeSet<String>,
+        exact_nonmatches: BTreeSet<String>,
+    ) -> Self {
+        self.state_selection = Some(SearchStateSelection {
+            frontier,
+            revisions: std::sync::Arc::new(revisions),
+            exact_nonmatches,
+        });
         self
     }
 
@@ -691,6 +713,10 @@ impl ProductionSearch {
                 .or_else(|| validity_query(context).then_some("atom_revision"))
                 .map(str::to_owned),
             requested_object_kind: context.query_facets.object_kind.clone(),
+            state_revisions: self
+                .state_selection
+                .as_ref()
+                .map(|selection| selection.revisions.clone()),
             object_access: self
                 .candidate_grants
                 .as_ref()
@@ -850,6 +876,11 @@ impl ProductionSearch {
                 .saturating_sub(result.candidates.len()),
             dispute: None,
         });
+        let mut confirmed_nonmatches = self
+            .state_selection
+            .as_ref()
+            .map(|selection| selection.exact_nonmatches.clone())
+            .unwrap_or_default();
         let retrieval = super::retrieval::NativeRetrieval {
             context: &context,
             result,
@@ -858,7 +889,7 @@ impl ProductionSearch {
             deadline: &deadline,
             semantics: self.semantics.as_deref(),
             sequence_scope: self.sequence_scope.as_ref(),
-            sequence_nonmatches: &mut BTreeSet::new(),
+            confirmed_nonmatches: &mut confirmed_nonmatches,
             time_scope,
             relation_sources: Some(relation_sources),
             relation_read: self.relation_read.as_deref(),
@@ -1627,7 +1658,7 @@ impl ProductionSearch {
             deadline: &deadline,
             semantics: None,
             sequence_scope: self.sequence_scope.as_ref(),
-            sequence_nonmatches,
+            confirmed_nonmatches: sequence_nonmatches,
             time_scope,
             relation_sources: None,
             relation_read: None,
@@ -1753,7 +1784,7 @@ impl ProductionSearch {
             deadline: &deadline,
             semantics: self.semantics.as_deref(),
             sequence_scope: self.sequence_scope.as_ref(),
-            sequence_nonmatches: &mut BTreeSet::new(),
+            confirmed_nonmatches: &mut BTreeSet::new(),
             time_scope: None,
             relation_sources: None,
             relation_read: None,
@@ -1821,6 +1852,14 @@ impl ProductionSearch {
                 .is_some_and(|value| value.frontier != snapshot.frontier())
         {
             changed_frontiers.insert("read_access_frontier_changed".into());
+        }
+        if context.query_facets.record_states.is_some()
+            && self
+                .state_selection
+                .as_ref()
+                .is_none_or(|selection| (selection.frontier, selection.frontier) != frontiers)
+        {
+            changed_frontiers.insert("search_state_selection_unavailable".into());
         }
         if self
             .canonical_sources
@@ -2425,7 +2464,10 @@ fn event_time_query(context: &SearchContext, scope: Option<&TemporalReadScope<'_
 }
 
 fn allows_raw_sources(context: &SearchContext) -> bool {
-    if context.query_facets.object_kind.is_some() || validity_query(context) {
+    if context.query_facets.object_kind.is_some()
+        || context.query_facets.record_states.is_some()
+        || validity_query(context)
+    {
         return false;
     }
     match context.query_facets.lifecycle_boundary {

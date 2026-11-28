@@ -86,6 +86,8 @@ pub struct SearchHardFilter {
     pub object_kind: Option<String>,
     /// An explicit query restriction also applies when an internal selector narrows the kind.
     pub requested_object_kind: Option<String>,
+    /// A state predicate resolved against the authoritative Object snapshot.
+    pub state_revisions: Option<Arc<BTreeSet<String>>>,
     pub object_access: Option<SearchObjectAccess>,
     pub task_id: Option<String>,
     pub repository_id: Option<String>,
@@ -958,6 +960,17 @@ fn filter_sql_dialect(filter: &SearchHardFilter, dialect: FilterDialect) -> Opti
                 clauses.push(format!("(candidate_id IN ({values}) OR row_variant = 'evidence_surface' AND source_ref IN ({values}))"));
             }
         }
+    }
+    if let Some(revisions) = &filter.state_revisions {
+        clauses.push(if revisions.is_empty() {
+            "FALSE".into()
+        } else {
+            let values = revisions
+                .iter()
+                .map(|id| sql_literal(id))
+                .collect::<Vec<_>>();
+            format!("candidate_id IN ({})", values.join(", "))
+        });
     }
     for literal in &filter.condition_literals {
         // Match the native post-read substring check without interpreting the

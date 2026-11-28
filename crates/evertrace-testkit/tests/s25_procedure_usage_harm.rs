@@ -958,6 +958,7 @@ async fn prepare_usage_evidence(
         protected_facets: Default::default(),
         query_facets: QueryFacetSet {
             object_kind: None,
+            record_states: None,
             statement_role: evertrace_domain::query::StatementRole::Unknown,
             parse_status: FacetParseStatus::Complete,
             target_anchors: Vec::new(),
@@ -3667,6 +3668,7 @@ async fn prepare_real_router_usage_stage() -> RealUsageStage {
         protected_facets: Default::default(),
         query_facets: QueryFacetSet {
             object_kind: None,
+            record_states: None,
             statement_role: evertrace_domain::query::StatementRole::Unknown,
             parse_status: FacetParseStatus::Complete,
             target_anchors: Vec::new(),

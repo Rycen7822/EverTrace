@@ -3992,6 +3992,7 @@ fn f_off_is_identical_and_trusted_controlled_effects_only_tie_break_or_suppress(
         protected_facets: Default::default(),
         query_facets: QueryFacetSet {
             object_kind: None,
+            record_states: None,
             parse_status: FacetParseStatus::Complete,
             target_anchors: Vec::new(),
             exact_identifiers: Vec::new(),

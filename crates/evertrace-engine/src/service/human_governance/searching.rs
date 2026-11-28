@@ -476,6 +476,72 @@ fn research_endpoint_tree(
     }
 }
 
+fn state_label(value: impl serde::Serialize) -> Result<String, HumanGovernanceError> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(value)) => Ok(value),
+        _ => Err(HumanGovernanceError::Store),
+    }
+}
+
+/// Match each exact revision's state at the pinned frontier, without changing its read grants.
+fn search_state_selection(
+    snapshot: &ProjectionSnapshot,
+    context: &SearchContext,
+    states: SearchRecordStates,
+    selection: MemoryScopeSelection,
+    readable: &BTreeSet<String>,
+    deadline: std::time::Instant,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), HumanGovernanceError> {
+    let publication = states.publication.map(state_label).transpose()?;
+    let support = states.support.map(state_label).transpose()?;
+    let selected_kind = context.query_facets.object_kind.as_deref();
+    let nominated = context
+        .query_facets
+        .target_anchors
+        .iter()
+        .chain(&context.query_facets.exact_identifiers)
+        .map(String::as_str)
+        .chain(std::iter::once(context.protected_query.trim()))
+        .collect::<BTreeSet<_>>();
+    let in_scope = |row: &ObjectRow| match selection {
+        MemoryScopeSelection::Global => {
+            row.task_id.is_none() && row.repository_id.is_none() && row.worktree_id.is_none()
+        }
+        _ => assignment_row_in_scope(row, selection),
+    };
+    let mut matching = BTreeSet::new();
+    let mut nonmatches = BTreeSet::new();
+    for row in snapshot.data_rows() {
+        export::check_deadline(deadline).map_err(|_| HumanGovernanceError::Store)?;
+        let Some(revision) = row.current_revision_id.as_ref().filter(|_| {
+            row.object_kind.as_deref().is_some_and(|kind| {
+                is_searchable_object_kind(kind) && selected_kind.is_none_or(|wanted| wanted == kind)
+            })
+        }) else {
+            continue;
+        };
+        let comparisons = [
+            (publication.as_deref(), row.publication_state.as_deref()),
+            (support.as_deref(), row.support_state.as_deref()),
+        ];
+        if comparisons
+            .iter()
+            .all(|(want, actual)| want.is_none() || want == actual)
+        {
+            matching.insert(revision.clone());
+        } else if nominated.contains(revision.as_str())
+            && readable.contains(revision)
+            && in_scope(row)
+            && comparisons
+                .iter()
+                .any(|(want, actual)| want.is_some() && actual.is_some() && want != actual)
+        {
+            nonmatches.insert(revision.clone());
+        }
+    }
+    Ok((matching, nonmatches))
+}
+
 type SearchPolicy = Option<(String, Option<evertrace_codex::policy::PolicyEvidence>)>;
 
 fn search_policy(report: Option<&evertrace_codex::HostProbeReport>) -> SearchPolicy {
@@ -692,6 +758,7 @@ fn source_prefix_bound(
     // This exact metadata domain cannot answer a filtered object query.
     (selection == MemoryScopeSelection::All
         && facets.object_kind.is_none()
+        && facets.record_states.is_none()
         && facets.count_unit() == Some(CountUnit::SourceObservation)
         && text == source_ref.to_string()
         && facets.parse_status == FacetParseStatus::Complete
@@ -773,6 +840,7 @@ fn unavailable_exact_source_text(
 ) -> Option<String> {
     if query.facets.answer_shape != Some(AnswerShape::SourceSnippet)
         || query.facets.object_kind.is_some()
+        || query.facets.record_states.is_some()
         || query.facets.lifecycle_boundary != LifecycleBoundary::Any
     {
         return None;
@@ -3085,6 +3153,7 @@ impl HumanGovernanceService {
             let facets = &context.query_facets;
             let wiki = if query.selection == MemoryScopeSelection::All
                 && facets.answer_shape.is_none()
+                && facets.record_states.is_none()
                 && facets.relation_requirements.is_empty()
                 && facets.temporal_qualifiers.is_empty()
                 && !facets.temporal_mode.has_temporal_predicate()
@@ -3338,8 +3407,20 @@ impl HumanGovernanceService {
                 .with_sequence_scope(sequence_scope)
                 .with_semantic_resolution(std::sync::Arc::clone(&semantics))
                 .with_validated_frontier(snapshot.frontier)
-                .with_method_proposals(proposals)
-                .with_readable_refs(snapshot.frontier, refs);
+                .with_method_proposals(proposals);
+            if let Some(states) = facets.record_states {
+                let (matching, nonmatches) = search_state_selection(
+                    &snapshot,
+                    &context,
+                    states,
+                    query.selection,
+                    &refs,
+                    deadline,
+                )?;
+                production =
+                    production.with_state_selection(snapshot.frontier, matching, nonmatches);
+            }
+            production = production.with_readable_refs(snapshot.frontier, refs);
             if exact_atom_history {
                 production = production.with_exact_object_kind("atom_revision");
             }

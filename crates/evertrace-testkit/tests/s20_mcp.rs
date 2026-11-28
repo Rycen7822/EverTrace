@@ -932,6 +932,7 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
             protected_facets: Default::default(),
             query_facets: QueryFacetSet {
                 object_kind: None,
+                record_states: None,
                 parse_status: FacetParseStatus::Complete,
                 target_anchors: Vec::new(),
                 exact_identifiers: Vec::new(),

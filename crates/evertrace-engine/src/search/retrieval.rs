@@ -75,8 +75,8 @@ pub(super) struct NativeRetrieval<'a> {
     pub deadline: &'a RequestDeadline,
     pub semantics: Option<&'a super::resolution::SemanticSearchResolution>,
     pub sequence_scope: Option<&'a super::SourceSequenceScope>,
-    /// Exact authorized references proved outside the predicate, not missing evidence.
-    pub sequence_nonmatches: &'a mut BTreeSet<String>,
+    /// Exact authorized references proved outside a predicate, not missing evidence.
+    pub confirmed_nonmatches: &'a mut BTreeSet<String>,
     pub time_scope: Option<&'a super::TemporalReadScope<'a>>,
     pub relation_sources: Option<RelationSources<'a>>,
     pub relation_read: Option<&'a super::read_context::RelationRead>,
@@ -539,7 +539,7 @@ impl<'a> NativeRetrieval<'a> {
             )
             .collect::<BTreeSet<_>>();
         for reference in references {
-            if excluded(reference) || self.sequence_nonmatches.contains(reference) {
+            if excluded(reference) || self.confirmed_nonmatches.contains(reference) {
                 continue;
             }
             if !self
@@ -680,7 +680,7 @@ impl<'a> NativeRetrieval<'a> {
                                 let position = scope.position(row)?.ok_or(SearchError::Corrupt)?;
                                 if qualifier.matches_sequence(position.sequence) == Some(false) {
                                     // A failed bound proves only the exact authorized references that resolved.
-                                    self.sequence_nonmatches.extend(
+                                    self.confirmed_nonmatches.extend(
                                         identifiers
                                             .iter()
                                             .filter(|id| matches_ref(row, id))

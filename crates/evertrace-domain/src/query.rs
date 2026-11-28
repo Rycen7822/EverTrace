@@ -447,6 +447,15 @@ pub fn is_searchable_object_kind(kind: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRecordStates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<crate::procedure::ProcedurePublicationState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<crate::semantic::GlobalSupportState>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryFacetSet {
@@ -467,6 +476,8 @@ pub struct QueryFacetSet {
     pub lifecycle_boundary: LifecycleBoundary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_states: Option<SearchRecordStates>,
 }
 
 impl QueryFacetSet {
@@ -484,6 +495,9 @@ impl QueryFacetSet {
             .object_kind
             .as_deref()
             .is_some_and(|kind| !is_searchable_object_kind(kind))
+            || self
+                .record_states
+                .is_some_and(|states| states.publication.is_none() && states.support.is_none())
         {
             return Err(QueryError::Invalid);
         }
