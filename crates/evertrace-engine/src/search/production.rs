@@ -35,6 +35,15 @@ pub(crate) struct TemporalOperandReview {
     pub unavailable_archives: BTreeSet<String>,
 }
 
+pub(crate) struct NativeSearchRead<'a> {
+    pub access: super::read_context::SearchReadAccess<'a>,
+    pub archive: (
+        &'a std::path::Path,
+        &'a mut super::read_context::RelationArchiveBudget,
+    ),
+    pub discover_atom_revisions: bool,
+}
+
 /// One canonical source revision, resolved after the native read gate.
 pub(crate) struct SourceSequenceScope {
     pub source_anchor: evertrace_domain::ids::SourceObservationId,
@@ -822,7 +831,7 @@ impl ProductionSearch {
         global_only: bool,
         time_scope: Option<&TemporalReadScope<'_>>,
         relation_sources: RelationSources<'_>,
-        atom_access: Option<&super::read_context::SearchReadAccess<'_>>,
+        mut read: Option<NativeSearchRead<'_>>,
     ) -> Result<(HumanSearchPage, Option<u64>), SearchError> {
         context.validate()?;
         if self.readable_refs.is_none() {
@@ -870,11 +879,13 @@ impl ProductionSearch {
         ))
         .await?;
         let version = snapshot.version();
-        let access = atom_access.map(|access| ScopedCandidateRead {
+        let access = read.as_mut().map(|read| ScopedCandidateRead {
             index: &self.index,
-            access,
+            access: &read.access,
             checks_remaining: (context.budget.candidates_remaining as usize)
                 .saturating_sub(result.candidates.len()),
+            discover: read.discover_atom_revisions,
+            archive: (read.archive.0, &mut *read.archive.1),
             dispute: None,
         });
         let mut confirmed_nonmatches = self
@@ -1365,6 +1376,8 @@ impl ProductionSearch {
                     index: &self.index,
                     access,
                     checks_remaining,
+                    discover: true,
+                    archive: (&cas_dir, &mut archive_budget),
                     dispute: dispute.then_some((now_us, supported)),
                 });
             let time = (atom_time || (source_time && sequence_qualifier.is_none()))

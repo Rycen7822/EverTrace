@@ -5072,14 +5072,23 @@ impl HumanGovernanceService {
                 .collect::<BTreeSet<_>>();
             refs.retain(|reference| operands.contains(reference.as_str()));
         }
-        let atom_access =
-            exact_atom_history.then(|| crate::search::read_context::SearchReadAccess {
-                writer: &self.writer,
-                authority: RepositoryReadAuthority::retained(report.as_ref()),
-                frontier: snapshot.frontier,
-                config_hash: self.effective_config_hash,
-                deadline,
-                selected_task: None,
+        let follow_up = context.budget.follow_ups_remaining > 0
+            && facets
+                .exact_identifiers
+                .iter()
+                .any(|id| !valid_target_reference(id));
+        let scoped_read =
+            (exact_atom_history || follow_up).then_some(crate::search::NativeSearchRead {
+                access: SearchReadAccess {
+                    writer: &self.writer,
+                    authority: RepositoryReadAuthority::retained(report.as_ref()),
+                    frontier: snapshot.frontier,
+                    config_hash: self.effective_config_hash,
+                    deadline,
+                    selected_task: None,
+                },
+                archive: (&runtime.cas_dir, &mut relation_archive_budget),
+                discover_atom_revisions: exact_atom_history,
             });
         let mut production = crate::search::ProductionSearch::new(search.clone())
             .with_source_candidates(facets.lifecycle_boundary == LifecycleBoundary::Any)
@@ -5134,7 +5143,7 @@ impl HumanGovernanceService {
             query.selection == MemoryScopeSelection::Global,
             time_scope.as_ref(),
             &relation_sources,
-            atom_access.as_ref(),
+            scoped_read,
         ))
         .await
         .map_err(|_| HumanGovernanceError::Store)?;

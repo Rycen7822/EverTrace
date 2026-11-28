@@ -13,13 +13,18 @@ use super::{
         RelationSources, RequestDeadline, candidate_limit, exact_query_reference,
         exact_slot_primary, hard_compatible, identifier_only_temporal_query,
     },
-    read_context::{ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION, SearchReadAccess},
+    read_context::{
+        ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION, RelationArchiveBudget, SearchReadAccess,
+    },
 };
 
 pub(super) struct ScopedCandidateRead<'a> {
     pub index: &'a SearchIndex,
     pub access: &'a SearchReadAccess<'a>,
     pub checks_remaining: usize,
+    /// May offer rows beyond the references admitted for the base search.
+    pub discover: bool,
+    pub archive: (&'a std::path::Path, &'a mut RelationArchiveBudget),
     /// Current supported descriptive roots and admitted endpoints, evaluated at one clock.
     pub dispute: Option<(i64, BTreeSet<String>)>,
 }
@@ -422,7 +427,12 @@ impl<'a> NativeRetrieval<'a> {
             self.degraded("search_access_window_exhausted");
         }
         let Some((snapshot, admitted)) = self
-            .scope_rows(snapshot, access, rows.into_iter().take(cap).collect())
+            .scope_rows(
+                snapshot,
+                access,
+                rows.into_iter().take(cap).collect(),
+                false,
+            )
             .await?
         else {
             return Ok(None);
@@ -436,6 +446,7 @@ impl<'a> NativeRetrieval<'a> {
         snapshot: SearchSnapshot,
         access: &mut ScopedCandidateRead<'_>,
         rows: Vec<SearchProjectionRow>,
+        verify_source_archive: bool,
     ) -> Result<Option<(SearchSnapshot, Vec<SearchProjectionRow>)>, SearchError> {
         if rows.len() > access.checks_remaining {
             self.degraded("search_access_window_exhausted");
@@ -452,7 +463,14 @@ impl<'a> NativeRetrieval<'a> {
             access.checks_remaining -= 1;
             let source = row.source_ref.as_deref().ok_or(SearchError::Corrupt)?;
             let verified = if row.row_variant == "evidence_surface" {
-                access.access.check_evidence(source).await
+                if verify_source_archive {
+                    let archive = (access.archive.0, &mut *access.archive.1);
+                    Box::pin(access.access.checked_source_receipt(source, Some(archive)))
+                        .await
+                        .map(drop)
+                } else {
+                    access.access.check_evidence(source).await
+                }
             } else if row.object_kind.as_deref() == Some("atom_revision") {
                 let revision = row.candidate_id.as_deref().ok_or(SearchError::Corrupt)?;
                 if let Some((now_us, supported)) = &mut access.dispute {
@@ -488,6 +506,9 @@ impl<'a> NativeRetrieval<'a> {
             match verified {
                 Ok(()) => admitted.push(row),
                 Err(ErrorCode::Untrusted) => self.degraded("source_read_restricted"),
+                Err(ErrorCode::NotFound) if verify_source_archive => {
+                    self.degraded("search_relation_source_unavailable")
+                }
                 Err(_) => self.degraded("search_access_unavailable"),
             }
             if self.deadline.remaining().is_none() {
@@ -808,6 +829,7 @@ impl<'a> NativeRetrieval<'a> {
                 .candidates
                 .iter()
                 .all(|candidate| candidate.row_variant == SearchCandidateVariant::Object);
+        let discover = access.as_ref().is_some_and(|access| access.discover);
         let dispute = access.as_ref().and_then(|access| access.dispute.as_ref());
         let ordinary_dispute = dispute.is_some();
         let mut kinds = facets.relation_requirements.clone();
@@ -1034,7 +1056,7 @@ impl<'a> NativeRetrieval<'a> {
                 targets.retain(|target| !admitted.contains(target));
             }
             if !fixed_revision_operands && !targets.is_empty() {
-                if let Some(access) = access.as_mut() {
+                if let Some(access) = access.as_mut().filter(|access| access.discover) {
                     // The scoped index lookup nests the SQL planner under the relation reader.
                     let Some(reopened) =
                         Box::pin(self.admit_scoped_targets(snapshot, access, targets)).await?
@@ -1080,7 +1102,7 @@ impl<'a> NativeRetrieval<'a> {
                         }
                     }
                 } else if let Some(kind) = &edge.relation_kind {
-                    if access.is_some()
+                    if discover
                         || matches!(
                             kind.as_str(),
                             "episode_to_attempt"
@@ -1231,7 +1253,7 @@ impl<'a> NativeRetrieval<'a> {
             // Packing must not manufacture a missing operand or a unique delta.
             && (hit_window.is_none() || self.result.omitted_refs.is_empty())
             && self.result.budget.follow_ups_remaining > 0
-            && access.as_ref().is_none_or(|access| {
+            && access.as_ref().filter(|access| access.discover).is_none_or(|access| {
                 access.checks_remaining >= 2
                     && ![
                         "search_access_window_exhausted",
@@ -1244,7 +1266,7 @@ impl<'a> NativeRetrieval<'a> {
             && self.remaining()
                 >= (if gap.kind == NamedGapKind::TemporalEvidence {
                     1 // Metadata locators describe the same middle revision; fetch at most one candidate body.
-                } else if access.is_none() && self.evidence.is_some() {
+                } else if !discover && self.evidence.is_some() {
                     4
                 } else {
                     2
@@ -1260,8 +1282,8 @@ impl<'a> NativeRetrieval<'a> {
             let mut matches = Vec::new();
             let mut complete_lookup = true;
             let mut objects = self.objects.clone();
-            if access.is_some() {
-                // Scoped E may discover new rows only in native channels with a live admission check.
+            if discover {
+                // Newly discovered rows must pass the live admission check.
                 objects.object_kind = Some("atom_revision".into());
                 objects.object_access = None;
             }
@@ -1269,7 +1291,7 @@ impl<'a> NativeRetrieval<'a> {
                 if let Some(witnesses) = revision_witnesses {
                     // These refs already crossed the live source gate; keep all other hard filters.
                     filter.readable_refs = Some(witnesses.clone());
-                } else if access.is_some() {
+                } else if discover {
                     filter.readable_refs = None; // Admit any newly discovered source before interpretation.
                 }
                 filter
@@ -1332,9 +1354,18 @@ impl<'a> NativeRetrieval<'a> {
             if !complete_lookup {
                 matches.clear();
             }
-            if let Some(access) = access.as_mut() {
+            // A projected excerpt is not enough to fill a gap. Check the original only
+            // after finding a unique witness, without spending the archive budget on ambiguous hits.
+            let verify_source_archive = gap.kind == NamedGapKind::ExactIdentifier
+                && matches!(matches.as_slice(), [row] if row.row_variant == "evidence_surface");
+            if let Some(access) = access
+                .as_mut()
+                .filter(|access| access.discover || verify_source_archive)
+            {
                 let offered = matches.len();
-                let Some((reopened, allowed)) = self.scope_rows(snapshot, access, matches).await?
+                let Some((reopened, allowed)) =
+                    Box::pin(self.scope_rows(snapshot, access, matches, verify_source_archive))
+                        .await?
                 else {
                     return Ok(self.invalidated("canonical_frontier_changed"));
                 };
@@ -1345,6 +1376,9 @@ impl<'a> NativeRetrieval<'a> {
                 } else {
                     Vec::new()
                 };
+            } else if verify_source_archive {
+                matches.clear();
+                self.degraded("search_relation_source_unavailable");
             }
             if matches.len() == 1 {
                 // Do not admit a candidate if packaging would alter the frozen base.
