@@ -85,6 +85,19 @@ pub(super) struct NativeRetrieval<'a> {
     pub include_hit_window: bool,
 }
 
+fn matches_answer_literals(context: &SearchContext, candidate: &SearchCandidate) -> bool {
+    !context.unverified_hard_constraint()
+        && context
+            .query_facets
+            .condition_literals
+            .iter()
+            .all(|literal| candidate.text.contains(literal))
+}
+
+fn matches_hit(context: &SearchContext, candidate: &SearchCandidate) -> bool {
+    super::resolution::active_rule(candidate) || matches_answer_literals(context, candidate)
+}
+
 const SOURCE_SNIPPET_BYTES: usize = 512;
 // Reserve room for the third source and its temporal proof before freezing the two operands.
 const SOURCE_REVISION_COMPARISON_SNIPPET_BYTES: usize = 192;
@@ -776,17 +789,8 @@ impl<'a> NativeRetrieval<'a> {
         // C: preserve permission-checked bridge rows for D. Literal conditions
         // constrain answer evidence, not the existence of a connecting object.
         self.result.layer = RetrievalLayer::C;
-        let facet_match = |candidate: &SearchCandidate| {
-            super::resolution::active_rule(candidate)
-                || (!self.context.unverified_hard_constraint()
-                    && self
-                        .context
-                        .query_facets
-                        .condition_literals
-                        .iter()
-                        .all(|literal| candidate.text.contains(literal)))
-        };
-        let facets = &self.context.query_facets;
+        let context = self.context;
+        let facets = &context.query_facets;
         let fixed_revision_operands = requested_ordering(&facets.temporal_qualifiers)
             == Some(TemporalOrdering::Supersession)
             && (identifier_only_temporal_query(self.context)
@@ -828,7 +832,9 @@ impl<'a> NativeRetrieval<'a> {
             }
         }
         if kinds.is_empty() {
-            self.result.candidates.retain(facet_match);
+            self.result
+                .candidates
+                .retain(|candidate| matches_hit(context, candidate));
         }
         if kinds.iter().any(|kind| !relation_allowed(kind)) {
             self.degraded("relation_not_allowlisted");
@@ -1473,13 +1479,7 @@ impl<'a> NativeRetrieval<'a> {
                 continue; // A compiled navigation page is not a direct evidence statement.
             }
             let rule = super::resolution::active_rule(candidate);
-            let compatible = !self.context.unverified_hard_constraint()
-                && self
-                    .context
-                    .query_facets
-                    .condition_literals
-                    .iter()
-                    .all(|literal| candidate.text.contains(literal));
+            let compatible = matches_answer_literals(self.context, candidate);
             let revision_bridge = !self.context.unverified_hard_constraint()
                 && self
                     .time_scope
@@ -1724,10 +1724,12 @@ impl<'a> NativeRetrieval<'a> {
             });
         }
         if let Some(window) = hit_window {
+            // Relation witnesses remain in GEV, but cannot create a nonmatching hit or an extra page.
             window.extend(
                 self.result
                     .candidates
                     .iter()
+                    .filter(|candidate| matches_hit(self.context, candidate))
                     .map(HumanSearchHit::from_candidate),
             );
         }
