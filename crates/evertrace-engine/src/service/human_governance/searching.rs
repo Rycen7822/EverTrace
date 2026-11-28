@@ -14,6 +14,7 @@ use crate::search::read_context::{
     current_search_revision, current_workstream_episode, global_support_path,
     operation_binding_read, recorded_native_partial_result, recorded_operation_correlation,
     repository_operation_read, search_observation_access, support_observation_roots,
+    support_snapshot_dependencies,
 };
 
 use crate::search::{
@@ -135,6 +136,21 @@ fn support_anchor<'a>(
             )
         }))
     .then_some(anchor)
+}
+
+fn closed_support_snapshot_anchor<'a>(
+    selection: MemoryScopeSelection,
+    (raw, text): (&str, &str),
+    facets: &'a QueryFacetSet,
+    protected: &BTreeSet<ProtectedFacet>,
+) -> Option<&'a str> {
+    (raw == text
+        && protected.is_empty()
+        && facets.polarity == Polarity::Positive
+        && facets.scope_boundary.is_none()
+        && facets.record_states.is_none())
+    .then(|| support_anchor(selection, text, facets))
+    .flatten()
 }
 
 #[derive(Clone, Copy)]
@@ -3153,6 +3169,21 @@ impl HumanGovernanceService {
         if facets.record_states.is_some() || selection == MemoryScopeSelection::Unassigned {
             return None;
         }
+        if let Some(successor) =
+            closed_support_snapshot_anchor(selection, (raw, text), facets, protected)
+        {
+            return tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.writer.read_handle().search_support_inputs(
+                    frontier,
+                    successor.parse().ok()?,
+                    support_snapshot_dependencies,
+                ),
+            )
+            .await
+            .ok()?
+            .ok()?;
+        }
         let sources = crate::search::exact_source_count_refs(raw, text, facets, protected)
             .or_else(|| crate::search::exact_source_event_refs(raw, text, facets, protected))
             .or_else(|| {
@@ -4239,18 +4270,15 @@ impl HumanGovernanceService {
             .relation_requirements
             .iter()
             .any(|kind| kind == SUPPORT_CONTRACT_EVIDENCE);
-        let support_sources = support_request
-            .as_deref()
-            .filter(|_| {
-                facets.polarity == Polarity::Positive
-                    && facets.scope_boundary.is_none()
-                    && facets.record_states.is_none()
-                    && protected.protected_facets.is_empty()
-                    && query.text == protected.text
-            })
-            .and_then(|root| {
-                support_observation_roots(&snapshot, &index, root, support_evidence, deadline)
-            });
+        let support_sources = closed_support_snapshot_anchor(
+            selection,
+            (&query.text, &protected.text),
+            facets,
+            &protected.protected_facets,
+        )
+        .and_then(|root| {
+            support_observation_roots(&snapshot, &index, root, support_evidence, deadline)
+        });
         let offered_source = |row: &ObjectRow| {
             row.object_kind.as_deref() != Some("source_observation")
                 || if let Some(sources) = &support_sources {

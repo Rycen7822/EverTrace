@@ -2472,7 +2472,175 @@ fn has_search_object_frontier(connection: &Connection, frontier: u64) -> Result<
         && read_object_checkpoint(connection)?.is_some_and(|(current, _)| current == frontier))
 }
 
+const SUPPORT_INPUT_FIELDS: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, \
+ current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
+ worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows";
+
+fn add_support_inputs(
+    mut input: rusqlite::Rows<'_>,
+    rows: &mut std::collections::BTreeMap<String, ObjectRow>,
+    remaining: &mut u64,
+    cancel: &crate::connection::ReadCancel,
+) -> Result<Option<Vec<String>>, StoreError> {
+    use crate::projections::READ_DEPENDENCY_LIMIT;
+    let mut added = Vec::new();
+    while let Some(row) = input.next().map_err(|_| StoreError::StoreCorrupt)? {
+        cancel.check()?;
+        let key: String = sql_value(row, 0)?;
+        if rows.contains_key(&key) {
+            continue;
+        }
+        let row = object_row_from_sql(row)?;
+        let Some(bytes) = row
+            .payload_json
+            .as_ref()
+            .and_then(|payload| remaining.checked_sub(payload.len() as u64))
+        else {
+            return Ok(None);
+        };
+        if rows.len() >= READ_DEPENDENCY_LIMIT {
+            return Ok(None);
+        }
+        *remaining = bytes;
+        added.push(key.clone());
+        rows.insert(key, row);
+    }
+    Ok(Some(added))
+}
+
 impl crate::StoreReadHandle {
+    /// A closed support query needs semantic peers and their declared read dependencies,
+    /// not unrelated Work and source rows. This snapshot is not an access grant.
+    pub async fn search_support_inputs(
+        &self,
+        frontier: u64,
+        successor: evertrace_domain::revision::RevisionId,
+        dependencies: fn(
+            &ObjectRow,
+            &crate::JournalPayload,
+        ) -> Option<std::collections::BTreeSet<String>>,
+    ) -> Result<Option<crate::ProjectionSnapshot>, StoreError> {
+        use crate::projections::{READ_DEPENDENCY_BYTES, READ_DEPENDENCY_LIMIT};
+        self.read(move |connection, cancel| {
+            let _transaction = connection
+                .unchecked_transaction()
+                .map_err(|_| StoreError::Io)?;
+            if !has_search_object_frontier(connection, frontier)? {
+                return Ok(None);
+            }
+            let mut exists = connection
+                .prepare("SELECT 1 FROM object_rows WHERE row_id > ?1 AND row_id < ?2 LIMIT 1")
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            // Recall evaluates readable revisions outside the named trace in their own execution scope.
+            for (start, end) in [
+                ("projection:recall_trigger:", "projection:recall_trigger;"),
+                ("runtime:recall_need:", "runtime:recall_need;"),
+            ] {
+                if exists
+                    .exists(params![start, end])
+                    .map_err(|_| StoreError::StoreCorrupt)?
+                {
+                    return Ok(None);
+                }
+            }
+            let mut rows = std::collections::BTreeMap::new();
+            let mut remaining = READ_DEPENDENCY_BYTES;
+            let mut prefix = connection
+                .prepare(&format!(
+                    "{SUPPORT_INPUT_FIELDS} WHERE row_id > ?1 AND row_id < ?2 LIMIT ?3"
+                ))
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let limit = (READ_DEPENDENCY_LIMIT + 1) as i64;
+            let mut added = Vec::new();
+            for (start, end) in [
+                ("object:atom:", "object:atom;"),
+                ("object:revision_proposal:", "object:revision_proposal;"),
+                ("projection:core:", "projection:core;"),
+                ("projection:object_deletion:", "projection:object_deletion;"),
+            ] {
+                let input = prefix
+                    .query(params![start, end, limit])
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let Some(keys) = add_support_inputs(input, &mut rows, &mut remaining, cancel)?
+                else {
+                    return Ok(None);
+                };
+                added.extend(keys);
+            }
+            // These lookups include every row claiming an alias, just like the presentation index.
+            let mut aliases = connection
+                .prepare(&format!(
+                    "WITH refs(id) AS (SELECT value FROM json_each(?1)) {SUPPORT_INPUT_FIELDS}
+                     WHERE row_kind = 'data' AND
+                       (row_id IN refs OR object_id IN refs OR current_revision_id IN refs)
+                     LIMIT ?2"
+                ))
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let successor = successor.to_string();
+            let mut pending = std::collections::BTreeSet::from([successor.clone()]);
+            let mut visited = std::collections::BTreeSet::new();
+            // Exhaust the bounded closure or leave selection to the ordinary corpus reader.
+            for _ in 0..8 {
+                cancel.check()?;
+                for key in added.drain(..) {
+                    let row = &rows[&key];
+                    if row.row_class == Some(ObjectRowClass::Projection)
+                        && matches!(
+                            row.object_kind.as_deref(),
+                            Some("l3_core_projection" | crate::purge::OBJECT_DELETION_LEDGER_KIND)
+                        )
+                    {
+                        continue;
+                    }
+                    let payload = serde_json::from_str(
+                        row.payload_json
+                            .as_deref()
+                            .ok_or(StoreError::StoreCorrupt)?,
+                    )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                    let Some(refs) = dependencies(row, &payload) else {
+                        return Ok(None);
+                    };
+                    pending.extend(refs.into_iter().filter(|key| !visited.contains(key)));
+                    if pending.len() + visited.len() > READ_DEPENDENCY_LIMIT {
+                        return Ok(None);
+                    }
+                }
+                if pending.is_empty() {
+                    let mut roots = rows
+                        .values()
+                        .filter(|row| row.current_revision_id.as_deref() == Some(&successor));
+                    if roots.next().is_none_or(|row| {
+                        !matches!(
+                            row.object_kind.as_deref(),
+                            Some("atom_revision" | "procedure_revision" | "core_membership")
+                        )
+                    }) || roots.next().is_some()
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(crate::ProjectionSnapshot {
+                        frontier,
+                        rows: rows.into_values().collect(),
+                    }));
+                }
+                let refs =
+                    serde_json::to_string(&pending).map_err(|_| StoreError::Serialization)?;
+                visited.append(&mut pending);
+                let input = aliases
+                    .query(params![refs, limit])
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let Some(keys) = add_support_inputs(input, &mut rows, &mut remaining, cancel)?
+                else {
+                    return Ok(None);
+                };
+                added = keys;
+            }
+            Ok(None)
+        })
+        .await
+    }
+
     /// Read the one Task or Worktree row used for scope, without granting access to any endpoint.
     pub async fn search_scope_row(
         &self,

@@ -256,7 +256,7 @@ where
                     continue 'candidates;
                 };
                 required.push(authorization);
-                sources.insert(acceptance_source(acceptance.authority_basis).to_string());
+                sources.insert(acceptance_source(&acceptance.authority_basis).to_string());
             }
             if !required.iter().all(|id| readable.contains(id)) {
                 continue;
@@ -277,8 +277,8 @@ where
     Ok(state)
 }
 
-fn acceptance_source(
-    authority: ProposalAcceptanceAuthority,
+pub(super) fn acceptance_source(
+    authority: &ProposalAcceptanceAuthority,
 ) -> evertrace_domain::ids::SourceObservationId {
     match authority {
         ProposalAcceptanceAuthority::CurrentTaskExactMessage {
@@ -298,7 +298,7 @@ fn acceptance_source(
         | ProposalAcceptanceAuthority::CoreAutomatic {
             user_source_observation_ref,
             ..
-        } => user_source_observation_ref,
+        } => *user_source_observation_ref,
     }
 }
 
@@ -684,7 +684,7 @@ pub(crate) async fn checked_core_rule(
             else {
                 return None;
             };
-            approvals.insert(acceptance_source(proposal.acceptance?.authority_basis));
+            approvals.insert(acceptance_source(&proposal.acceptance?.authority_basis));
         }
         for id in &contract.support_revision_refs {
             find(&id.to_string())?;

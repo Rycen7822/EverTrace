@@ -1365,6 +1365,25 @@ impl ScopedWorkRead {
     }
 }
 
+/// Read the same object dependencies as corpus admission, plus Core's acknowledgement source.
+pub(crate) fn support_snapshot_dependencies(
+    row: &ObjectRow,
+    payload: &JournalPayload,
+) -> Option<BTreeSet<String>> {
+    // A source summary's authorization covers a receipt range, not just its named operands.
+    if matches!(payload, JournalPayload::SemanticDigestRecorded(digest) if digest.source_target.is_some())
+    {
+        return None;
+    }
+    let mut refs = evertrace_store::projections::read_dependencies_for(row, payload);
+    if let JournalPayload::RevisionProposalRecorded(proposal) = payload
+        && let Some(acceptance) = &proposal.acceptance
+    {
+        refs.insert(super::resolution::acceptance_source(&acceptance.authority_basis).to_string());
+    }
+    Some(refs)
+}
+
 /// Nominate direct observations for a closed support trace, not its authority closure.
 pub(crate) fn support_observation_roots(
     snapshot: &evertrace_store::ProjectionSnapshot,
