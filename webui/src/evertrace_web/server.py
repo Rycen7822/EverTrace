@@ -507,7 +507,8 @@ class App:
                 else:
                     data = {
                         "html": self.templates.get_template("observations.html").render(
-                            items=result["items"], surface=surface, automatic=automatic
+                            items=result["items"], surface=surface, automatic=automatic,
+                            continued=after is not None or result["next_cursor"] is not None,
                         ),
                         "frontier": str(result["frontier"]),
                         "next_cursor": result["next_cursor"],
