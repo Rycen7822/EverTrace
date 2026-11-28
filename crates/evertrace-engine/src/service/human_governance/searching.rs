@@ -1,7 +1,7 @@
 use super::*;
 use crate::repository::RepositoryReadAuthority;
 use evertrace_domain::{
-    evidence::SourceRole,
+    evidence::{SourceObservation, SourceRole},
     query::*,
     semantic::{ConstraintTruth, NormativeResolutionState, SemanticResolution},
 };
@@ -1665,6 +1665,21 @@ fn source_receipt_in_scope(
     }
 }
 
+fn source_facet_mismatch(facets: &QueryFacetSet, observation: &SourceObservation) -> Option<bool> {
+    let wrong_role = match facets.source_boundary {
+        Some(boundary) => {
+            crate::search::evidence_source_role(boundary)?.0 != observation.source_role
+        }
+        None => false,
+    };
+    Some(
+        wrong_role
+            || facets
+                .capture_completeness
+                .is_some_and(|wanted| wanted != observation.capture_completeness),
+    )
+}
+
 enum ExactSourceReview {
     Filtered,
     TextUnavailable,
@@ -1672,10 +1687,14 @@ enum ExactSourceReview {
 
 fn source_review_operands(context: &SearchContext) -> impl Iterator<Item = &str> {
     let facets = &context.query_facets;
-    let allowed = matches!(
+    let timed_source_count = facets.answer_shape == Some(AnswerShape::Count)
+        && facets.count_unit() == Some(CountUnit::SourceObservation)
+        && matches!(facets.temporal_qualifiers.as_slice(), [q] if q.is_event_time());
+    let allowed = (matches!(
         facets.answer_shape,
         Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
-    ) && facets.object_kind.is_none()
+    ) || timed_source_count)
+        && facets.object_kind.is_none()
         && facets.record_states.is_none()
         && facets.lifecycle_boundary == LifecycleBoundary::Any
         && !context.unverified_hard_constraint();
@@ -1717,17 +1736,7 @@ fn review_exact_source(
     {
         return None;
     }
-    let wrong_role = match facets.source_boundary {
-        Some(boundary) => {
-            crate::search::evidence_source_role(boundary)?.0 != observation.source_role
-        }
-        None => false,
-    };
-    if wrong_role
-        || facets
-            .capture_completeness
-            .is_some_and(|wanted| wanted != observation.capture_completeness)
-    {
+    if source_facet_mismatch(facets, &observation)? {
         return Some(ExactSourceReview::Filtered);
     }
     use evertrace_domain::evidence::ProtectedPresentation;
@@ -4493,16 +4502,25 @@ impl HumanGovernanceService {
         }
         let clock_sources = crate::search::named_clock_sources(facets);
         if work_path.is_none() && !clock_sources.is_empty() {
+            let check_metadata = query.selection != MemoryScopeSelection::All
+                || facets.source_boundary.is_some()
+                || facets.capture_completeness.is_some();
             for reference in clock_sources
                 .intersection(&refs)
                 .cloned()
                 .collect::<Vec<_>>()
             {
-                // Out-of-scope sources must not consume archive budget or bind the cursor.
-                if query.selection != MemoryScopeSelection::All
-                    && source_receipt(&index, &reference)
-                        .is_some_and(|receipt| !source_receipt_in_scope(&receipt, query.selection))
-                {
+                // Proven nonmatches cannot consume archive budget or bind the cursor.
+                if facets.explicit_exclusions.contains(&reference) {
+                    continue;
+                }
+                let filtered = check_metadata
+                    && source_archive(&index, &reference).is_some_and(|(receipt, observation)| {
+                        !source_receipt_in_scope(&receipt, query.selection)
+                            || (receipt.capture_completeness == observation.capture_completeness
+                                && source_facet_mismatch(facets, &observation) == Some(true))
+                    });
+                if filtered {
                     continue;
                 }
                 let source = BTreeSet::from([reference.clone()]);
