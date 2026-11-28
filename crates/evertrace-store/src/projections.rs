@@ -13879,6 +13879,40 @@ impl JournalAdmissionState {
         derive_object_deletion_preview_from_inputs(self.object_deletion_inputs(), target)
     }
 
+    pub(crate) fn restored_deletion_support<'a>(
+        &self,
+        deletions: impl Iterator<Item = &'a evertrace_domain::purge::ObjectDeletionLedgerEvent>,
+        at: i64,
+        config_hash: [u8; 32],
+    ) -> Result<Vec<JournalPayload>, StoreError> {
+        let mut revisions = BTreeSet::new();
+        let mut memberships = BTreeSet::new();
+        for deletion in deletions.filter(|event| self.deletions.current(event.target).is_none()) {
+            revisions.extend(deletion.exact_revision_ids.iter().copied());
+            if let ObjectDeletionTarget::CoreMembership { core_membership_id } = deletion.target {
+                memberships.insert(core_membership_id);
+            }
+        }
+        if revisions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.scenario_core
+            .close_replaced_memberships(&mut revisions, &mut memberships);
+        let contracts = self
+            .scenario_core
+            .scope_purge_support_impacts(&revisions, &memberships)?;
+        let procedures = self.procedure.deletion_procedure_impacts(&revisions);
+        let mut payloads = Vec::new();
+        crate::purge::append_deletion_support(
+            &mut payloads,
+            &contracts,
+            &procedures,
+            at,
+            config_hash,
+        )?;
+        Ok(payloads)
+    }
+
     fn validate_object_deletion_command(
         &self,
         rows: &[&JournalRow],

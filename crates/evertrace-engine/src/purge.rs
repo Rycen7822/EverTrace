@@ -9,14 +9,13 @@ use evertrace_domain::{
 use evertrace_store::{
     DurableJob, EventScope, JobStatus, JournalCommand, JournalEventDraft, JournalPayload,
     OBJECT_DELETION_ALGORITHM_REVISION, ObjectDeletionCurrentView, ObjectDeletionPreview,
-    ObjectDeletionProcedureImpact, ObjectDeletionSupportImpact, ProjectionSnapshot,
-    REPOSITORY_SCOPE_PURGE_JOB_KIND, RepositoryScopePurgePreview, ScopePurgeCurrentView,
-    SourceKind, StoreError, advance_repository_scope_purge, bind_deletion_procedure_holds,
+    ProjectionSnapshot, REPOSITORY_SCOPE_PURGE_JOB_KIND, RepositoryScopePurgePreview,
+    ScopePurgeCurrentView, SourceKind, StoreError, advance_repository_scope_purge,
     object_deletion_preview, pending_object_deletion, pending_repository_scope_purge,
     purged_object_deletion, repository_scope_purge_preview, terminal_repository_scope_purge_job,
 };
 
-use crate::{procedure::mark_procedure_support_review_hold, semantic::mark_support_pending};
+use evertrace_store::purge::append_deletion_support;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ObjectForgetLookup {
@@ -115,33 +114,6 @@ pub fn pending_object_forget_command(
             })
             .collect(),
     )
-}
-
-fn append_deletion_support(
-    payloads: &mut Vec<JournalPayload>,
-    support: &[ObjectDeletionSupportImpact],
-    procedures: &[ObjectDeletionProcedureImpact],
-    occurred_at_us: i64,
-    effective_config_hash: [u8; 32],
-) -> Result<(), StoreError> {
-    for impact in support {
-        payloads.extend(
-            mark_support_pending(
-                &impact.current_validation,
-                impact.trigger_refs.clone(),
-                effective_config_hash,
-                occurred_at_us,
-            )
-            .map_err(|_| StoreError::InvalidInput)?,
-        );
-    }
-    for impact in bind_deletion_procedure_holds(procedures, payloads.iter())? {
-        payloads.push(
-            mark_procedure_support_review_hold(&impact, occurred_at_us)
-                .map_err(|_| StoreError::InvalidInput)?,
-        );
-    }
-    Ok(())
 }
 
 pub fn complete_object_forget_command(

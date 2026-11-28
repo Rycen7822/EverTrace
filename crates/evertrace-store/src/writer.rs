@@ -1336,7 +1336,12 @@ impl JournalWriter {
         current: &crate::restore::CurrentLedger,
         occurred_at_us: i64,
         config_hash: [u8; 32],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<JournalPayload>, StoreError> {
+        let support = self.admission_state.restored_deletion_support(
+            current.object_deletions(),
+            occurred_at_us,
+            config_hash,
+        )?;
         *self
             .projection_validation
             .lock()
@@ -1354,7 +1359,7 @@ impl JournalWriter {
             self._lock.validate_held()?;
             self.admission_state = admission;
         }
-        Ok(())
+        Ok(support)
     }
 
     pub async fn commit(

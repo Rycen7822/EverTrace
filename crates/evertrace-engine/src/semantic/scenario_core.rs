@@ -39,7 +39,7 @@ use super::{
     },
 };
 
-const SCENARIO_CORE_ALGORITHM: &str = "s23-scenario-core-v1";
+use evertrace_store::purge::SUPPORT_CLOSURE_ALGORITHM as SCENARIO_CORE_ALGORITHM;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SupportReplacementSelection {
@@ -1505,66 +1505,8 @@ pub fn mark_support_pending(
     config_hash: [u8; 32],
     occurred_at_us: i64,
 ) -> Result<Vec<JournalPayload>, SemanticServiceError> {
-    let generation = current
-        .dependency_generation
-        .checked_add(1)
-        .ok_or(SemanticServiceError::InvalidInput)?;
-    let pending = GlobalSupportValidationEvent {
-        validation_revision_id: RevisionId::new_v7(),
-        support_contract_ref: current.support_contract_ref,
-        successor_ref: current.successor_ref.clone(),
-        dependency_generation: generation,
-        state: GlobalSupportState::RevalidationPending,
-        provenance_degraded: current.provenance_degraded,
-        surviving_support_refs: current.surviving_support_refs.clone(),
-        invalid_or_missing_refs: Vec::new(),
-        trigger_refs,
-        validator_revision: 1,
-        created_at_us: occurred_at_us,
-    };
-    pending
-        .validate()
-        .map_err(|_| SemanticServiceError::InvalidInput)?;
-    let dirty = DirtyTarget {
-        target_kind: DirtyTargetKind::RuntimeJob,
-        target_id: current.support_contract_ref.to_string(),
-        algorithm_revision: SCENARIO_CORE_ALGORITHM.into(),
-        source_watermark: generation,
-    };
-    let job = DurableJob {
-        job_id: JobId::new_v7(),
-        idempotency_key: format!("support:{}:{generation}", current.support_contract_ref),
-        target_revision: current.successor_ref.clone(),
-        target_watermark: generation,
-        target_generation: generation,
-        kind: "support_closure".into(),
-        algorithm_revision: SCENARIO_CORE_ALGORITHM.into(),
-        model_id: None,
-        priority: 0,
-        state: JobStatus::Queued,
-        attempt: 1,
-        backoff_until_us: None,
-        config_hash,
-        budget: JobBudget {
-            max_items: 1,
-            max_bytes: None,
-            max_input_tokens: None,
-            max_output_tokens: None,
-            max_calls: None,
-            max_wall_time_ms: 250,
-        },
-        terminal: None,
-        lease_until_us: None,
-    };
-    Ok(vec![
-        JournalPayload::GlobalSupportValidationRecorded(Box::new(pending)),
-        JournalPayload::DirtyTarget(dirty.clone()),
-        JournalPayload::OutboxEnqueued(OutboxEntry {
-            outbox_id: format!("support:{}:{generation}", current.support_contract_ref),
-            dirty,
-        }),
-        JournalPayload::JobState(job),
-    ])
+    evertrace_store::purge::mark_support_pending(current, trigger_refs, config_hash, occurred_at_us)
+        .map_err(|_| SemanticServiceError::InvalidInput)
 }
 
 fn draft(at: i64, config: [u8; 32], payload: JournalPayload) -> JournalEventDraft {

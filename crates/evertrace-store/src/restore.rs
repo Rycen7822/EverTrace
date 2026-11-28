@@ -1468,9 +1468,12 @@ pub async fn prepare(
                 )
                 .await?;
                 let physical = candidate_scope_refs(&writer, &ledger).await?;
-                writer
+                let support = writer
                     .import_restore_ledger(&ledger, occurred_at_us, config_hash)
                     .await?;
+                if !support.is_empty() {
+                    restore_commit(&mut writer, support, occurred_at_us, config_hash).await?;
+                }
                 complete_candidate_deletions(
                     &mut writer,
                     &path,
@@ -1498,9 +1501,13 @@ pub async fn prepare(
             .open_restore_candidate(&path)
             .await?;
         let physical = candidate_scope_refs(&writer, &ledger).await?;
-        writer
+        let support = writer
             .import_restore_ledger(&ledger, occurred_at_us, config_hash)
             .await?;
+        // An older snapshot may still count erased supports; close those gates before candidate publication.
+        if !support.is_empty() {
+            restore_commit(&mut writer, support, occurred_at_us, config_hash).await?;
+        }
         complete_candidate_deletions(
             &mut writer,
             &path,
@@ -1723,6 +1730,12 @@ impl CurrentLedger {
                 .insert(progress.target.repository_id(), plan.exclusive_cas_refs);
         }
         Ok(())
+    }
+
+    pub(crate) fn object_deletions(
+        &self,
+    ) -> impl Iterator<Item = &evertrace_domain::purge::ObjectDeletionLedgerEvent> {
+        self.object.events.values()
     }
 
     pub(crate) fn commands(
