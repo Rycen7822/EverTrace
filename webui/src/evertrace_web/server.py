@@ -825,13 +825,6 @@ class App:
                         reader = read_support_detail
                     result = await reader(self.backend, payload["reference"], frontier,
                         payload["revision"], payload["object_kind"])
-                    if payload["object_kind"] == "global_support_validation" and result.get("items"):
-                        detail = result["items"][0]["semantic_detail"]
-                        content = detail.get("content") if detail["state"] == "ready" else None
-                        event = content.get("contract_now") if content else None
-                        if event and event["state"] == "ready" and event["value"] == content["value"]:
-                            validation = content["value"]["validation_revision_id"]
-                            result["support_actions"] = await self.backend.web_support_actions(validation, result["frontier"])
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")

@@ -361,11 +361,17 @@ async def _read_support(backend, reference, frontier, revision, object_kind):
             if latest["support_contract_ref"] != contract or latest["validation_revision_id"] != selected:
                 raise BackendError("invalid_read_response")
             event["value"] = latest
+    observed = max(result["read_boundary"][0], *(page["state"]["frontier"] for _, _, page in seals))
+    actions = {}
+    if object_kind == "global_support_validation" and event.get("value") == value:
+        actions = await backend.web_support_actions(value["validation_revision_id"], observed)
     for key, selected_revision, before in seals:
         reply = await backend.read_record_window(key, selected_revision, data_identity=identity, selection=before["selection"])
         if reply["kind"] == "conflict" or not _same_page(before, reply["page"]):
             return {"kind":"conflict"}
+        # Preserve immutable detail across unrelated appends, but not its old action coordinates.
+        if reply["page"]["state"]["frontier"] != observed:
+            actions = {}
     content.update({"asset_now":current, "contract_now":event})
-    # A later write must compare the frontier that this exact event was read against.
-    result["frontier"] = origin["state"]["frontier"]
+    result.update({"frontier":observed, "support_actions":actions})
     return result
