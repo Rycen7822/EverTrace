@@ -186,335 +186,12 @@ pub(super) async fn source_operation_activity(
     .map_err(|_| Error::Io)?
 }
 
-/// A current native completion can name this Phase only when its exact goal is the root goal.
-/// It still needs a preceding candidate, a full new contract and later distinct compatible work.
-async fn phase_completion(
-    current: &CurrentFacts,
-    selected: &SegmentationReadContext,
-    runtime: &evertrace_capture::RuntimeSnapshot,
-    phase: Option<&evertrace_domain::work::PhaseContract>,
-    anchored: Option<&evertrace_domain::work::PhaseContract>,
-) -> Result<Option<SourceObservationId>, evertrace_capture::CasError> {
-    use evertrace_domain::work::{BoundaryCandidateKind, PhaseKind};
-    let state = &selected.state;
-    let Some(episode) = state.episode(selected.episode_id) else {
-        return Ok(None);
-    };
-    let Some(candidate) = &episode.boundary_candidate else {
-        return Ok(None);
-    };
-    let Some(phase) = phase.filter(|phase| {
-        phase.local_goal != episode.phase_contract.local_goal
-            || (phase.phase_kind != PhaseKind::Unknown
-                && phase.phase_kind != episode.phase_contract.phase_kind)
-    }) else {
-        return Ok(None);
-    };
-    let Some(stream) = state.authority().workstream(episode.workstream_id) else {
-        return Ok(None);
-    };
-    if !anchored.is_some_and(|anchor| anchor.same_proposal(phase))
-        || stream.root_goal != episode.phase_contract.local_goal
-        || candidate.candidate_phase_kind != Some(phase.phase_kind)
-    {
-        return Ok(None);
-    }
-    let bursts = state
-        .boundary_bursts(episode)
-        .map_err(|_| evertrace_capture::CasError::StoreCorrupt)?;
-    let Some(anchor) = bursts
-        .iter()
-        .flat_map(|burst| &burst.members)
-        .find(|member| member.source_watermark == candidate.candidate_watermark)
-    else {
-        return Ok(None);
-    };
-    if anchor.operation_id == selected.operation_id {
-        return Ok(None);
-    }
-    let Some((_, anchor_binding)) =
-        selected
-            .boundary_operation
-            .as_ref()
-            .filter(|(operation, binding)| {
-                operation.operation_id == anchor.operation_id
-                    && binding.work_binding_revision_id == anchor.work_binding_revision_id
-            })
-    else {
-        return Ok(None);
-    };
-    let Some(binding) = state.authority().binding(selected.operation_id) else {
-        return Ok(None);
-    };
-    let roots = binding
-        .evidence_refs
-        .iter()
-        .filter_map(|reference| {
-            let id = reference.parse().ok()?;
-            let (observation, seq) = current.source_observation(id)?;
-            let receipt = current.source_receipt(observation.source_receipt_ref)?.0;
-            let after_phase_input = bursts
-                .iter()
-                .flat_map(|burst| &burst.members)
-                .flat_map(|member| &member.source_observation_refs)
-                .any(|id| {
-                    current
-                        .source_observation(*id)
-                        .is_some_and(|(input, input_seq)| {
-                            input_seq < seq
-                                && input.observation_role
-                                    == evertrace_domain::evidence::ObservationRole::Intent
-                                && current
-                                    .source_receipt(input.source_receipt_ref)
-                                    .is_some_and(|(receipt, _)| {
-                                        evertrace_capture::execution_source::is_execution(
-                                            input, receipt,
-                                        )
-                                    })
-                        })
-                });
-            (evertrace_capture::goal_source::is_source_revision(receipt.source_revision.as_str())
-                && selected.root_refs.contains(&receipt.source_ref)
-                && (after_phase_input
-                    || (candidate.kind == BoundaryCandidateKind::Objective
-                        && anchor_binding.evidence_refs.contains(reference))))
-            .then(|| (observation.clone(), receipt.clone(), seq))
-        })
-        .collect::<Vec<_>>();
-    if roots.is_empty() {
-        return Ok(None);
-    }
-    let prior = selected
-        .source_refs
-        .iter()
-        .filter_map(|id| {
-            let (observation, seq) = current.source_observation(*id)?;
-            let receipt = current.source_receipt(observation.source_receipt_ref)?.0;
-            evertrace_capture::goal_source::is_source_revision(receipt.source_revision.as_str())
-                .then(|| (receipt.clone(), seq))
-        })
-        .collect::<Vec<_>>();
-    let objective_candidate = candidate.kind == BoundaryCandidateKind::Objective;
-    let anchor_roots = anchor_binding.evidence_refs.clone();
-    let cas_dir = runtime.cas_dir.clone();
-    let key_dir = runtime.device_key_dir.clone();
-    let goal = stream.root_goal.clone();
-    tokio::task::spawn_blocking(move || {
-        use crate::autoresearch::{AutoresearchError, ControlledRunResolver};
-        use evertrace_capture::CasError;
-        let cas = evertrace_capture::CasStore::open_existing(cas_dir)?;
-        let resolver = ControlledRunResolver::new(cas);
-        let mut completed = Vec::new();
-        for (observation, receipt, current_sequence) in roots {
-            let root = match resolver.verified_root_goal(&receipt, &observation, Some(&key_dir)) {
-                Ok(root) => root,
-                Err(AutoresearchError::RootGoalCas(error)) => return Err(error),
-                Err(_) => continue,
-            };
-            if root.objective() != goal || !root.completion_intent() {
-                continue;
-            }
-            let mut grounded = false;
-            let mut missing_prior = false;
-            for (old, seq) in &prior {
-                if old.source_ref != receipt.source_ref || *seq > current_sequence {
-                    continue;
-                }
-                let carried_completion = objective_candidate
-                    && anchor_roots.contains(&old.source_observation_id.to_string());
-                let matches = if old.source_observation_id == observation.source_observation_id {
-                    carried_completion
-                } else {
-                    match resolver.root_goal_bytes(old) {
-                        Ok(bytes) => {
-                            root.matches_bound_state(&bytes, false)
-                                || (carried_completion && root.matches_bound_state(&bytes, true))
-                        }
-                        Err(CasError::NotFound) => {
-                            missing_prior = true;
-                            false
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                if matches {
-                    grounded = true;
-                    break;
-                }
-            }
-            if grounded {
-                completed.push(observation.source_observation_id);
-            } else if missing_prior {
-                return Err(CasError::NotFound);
-            }
-        }
-        Ok((completed.len() == 1).then(|| completed[0]))
-    })
-    .await
-    .map_err(|_| evertrace_capture::CasError::Io)?
-}
-
-struct CodeBoundarySnapshot {
-    id: evertrace_domain::ids::WorktreeSnapshotId,
-    payloads: Vec<evertrace_store::JournalPayload>,
-}
-
-/// Capture the current coherent worktree state at confirmation, never a retroactive tool-exit snapshot.
-async fn code_boundary_snapshot(
-    writer: &crate::WriterHandle,
-    current: &CurrentFacts,
-    selected: &SegmentationReadContext,
-    completion: SourceObservationId,
-) -> Result<Option<CodeBoundarySnapshot>, crate::maintenance::BackgroundSchedulerError> {
-    use crate::maintenance::BackgroundSchedulerError as Error;
-    use crate::repository::{GitOid, HostTrustDecision, ProbeLimits, RepositoryResolveInput};
-    use evertrace_codex::policy::RepositoryTrustState::Trusted;
-    use evertrace_domain::repository::SnapshotCaptureStatus;
-    let Some((identity, repository, worktree)) =
-        selected.boundary_repository_identity.and_then(|identity| {
-            let episode = selected.state.episode(selected.episode_id)?;
-            let worktree = episode.worktree_instance_id?;
-            let stream = selected
-                .state
-                .authority()
-                .workstream(episode.workstream_id)?;
-            (stream.active_worktree_instance_id == Some(worktree)).then_some((
-                identity,
-                episode.repository_instance_id?,
-                worktree,
-            ))
-        })
-    else {
-        return Ok(None);
-    };
-    let Some(policy) = source_policy(current, selected)
-        .await
-        .map_err(|_| Error::Store)?
-    else {
-        return Ok(None);
-    };
-    let (view, purged) = writer
-        .repository_resolution_context(identity)
-        .await
-        .map_err(|_| Error::Writer)?;
-    if view.frontier != current.frontier()
-        || !view.repositories.contains_key(&repository)
-        || view.repositories.values().any(|row| {
-            !crate::repository::repository_read_gate(row, purged.contains(&row.repository_id))
-        })
-    {
-        return Ok(None);
-    }
-    let Some(operation) = selected.state.authority().operation(selected.operation_id) else {
-        return Ok(None);
-    };
-    let reference = completion.to_string();
-    let mut references = vec![reference.clone()];
-    references.extend(
-        operation
-            .input_source_observation_refs
-            .iter()
-            .map(ToString::to_string),
-    );
-    tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        let path = view.worktrees.get(&worktree)?.current_path.as_deref()?;
-        let locator = std::path::Path::new(path);
-        let trust = policy.trust(Some(path), deadline);
-        if trust.state != Trusted {
-            return None;
-        }
-        let location = crate::repository::workspace_git_location(locator, deadline).ok()??;
-        if location.worktree_path != locator || location.common_dir_filesystem != identity {
-            return None;
-        }
-        references.extend(trust.evidence_refs);
-        let root = evertrace_capture::ConfinedRoot::open_external_source(locator).ok()?;
-        let pinned_cwd = root.proc_cwd_path().ok()?;
-        let root_identity = evertrace_domain::repository::FilesystemIdentity {
-            device: root.identity().device,
-            inode: root.identity().inode,
-        };
-        let heads = view
-            .snapshots
-            .values()
-            .filter_map(|snapshot| snapshot.head_oid.as_deref())
-            .map(GitOid::parse)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        let now = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_micros(),
-        )
-        .ok()?;
-        let mut evidence = crate::repository::with_probe_deadline(deadline, || {
-            crate::repository::probe_repository_pinned(
-                &pinned_cwd,
-                locator,
-                root_identity,
-                HostTrustDecision::Trusted,
-                &references,
-                now,
-                &ProbeLimits::default(),
-                &[],
-                &heads,
-            )
-        })
-        .ok()?;
-        root.revalidate().ok()?;
-        if evidence.unavailable_reason.is_some()
-            || evidence.worktree_root.as_deref() != Some(path)
-            || evidence.worktree_root_filesystem != Some(root_identity)
-            || evidence.common_dir_filesystem != Some(identity)
-            || evidence.git_dir.as_deref().map(std::path::Path::new)
-                != Some(location.git_dir.as_path())
-            || policy.trust(Some(path), deadline).state != Trusted
-        {
-            return None;
-        }
-        // The pinned probe does not traverse sibling worktrees. Only this entry has witnessed admin identity.
-        let entry = evidence
-            .worktree_entries
-            .iter_mut()
-            .find(|entry| entry.path == path)?;
-        entry.gitdir = Some(location.git_dir.to_str()?.to_owned());
-        evidence.git_dir = entry.gitdir.clone();
-        evidence.common_dir = Some(location.common_dir.to_str()?.to_owned());
-        let input = RepositoryResolveInput {
-            view: &view,
-            evidence: &evidence,
-            derived_from_hint: None,
-        };
-        let resolved = input
-            .resolve_with_incomplete_history(&view.repositories.keys().copied().collect())
-            .ok()?;
-        let resolved =
-            crate::repository::complete_repository_source_start(&input, &reference, resolved)
-                .ok()?;
-        let snapshot = resolved.snapshots.iter().find(|snapshot| {
-            snapshot.worktree_instance_id == worktree
-                && snapshot.captured_at_us == now
-                && snapshot.capture_status == SnapshotCaptureStatus::Complete
-                && snapshot.evidence_refs.contains(&reference)
-        })?;
-        Some(CodeBoundarySnapshot {
-            id: snapshot.worktree_snapshot_id,
-            payloads: resolved.payloads(),
-        })
-    })
-    .await
-    .map_err(|_| Error::Store)
-}
-
 /// A nonzero physical exit is an operation failure, not a verifier result or semantic boundary.
 fn derive_activity(
     selected: &SegmentationReadContext,
     exit: Option<i32>,
     declared_phase: Option<&evertrace_domain::work::PhaseContract>,
     anchored: Option<&evertrace_domain::work::PhaseContract>,
-    completion: Option<SourceObservationId>,
 ) -> Result<SegmentOutcome, DetectorError> {
     let state = &selected.state;
     let episode = state
@@ -542,9 +219,8 @@ fn derive_activity(
             .map(|code| format!("process_exit:{code}")),
         verifier_transition: super::VerifierTransition::None,
         observed_phase_kind: declared_phase.as_ref().map(|phase| phase.phase_kind),
-        boundary_evidence: completion.map_or(BoundaryEvidence::None, |_| {
-            BoundaryEvidence::ExplicitPhaseComplete
-        }),
+        // The available goal observations identify a thread, not a goal instance.
+        boundary_evidence: BoundaryEvidence::None,
         evidence_refs: operation
             .input_source_observation_refs
             .iter()
@@ -860,62 +536,16 @@ pub(crate) async fn advance_activity(
         if std::time::Instant::now() >= deadline {
             continue;
         }
-        let completion = match phase_completion(
-            current,
+        let step = match derive_activity(
             &selected,
-            runtime,
+            activity.exit_code,
             activity.phase.as_ref(),
             anchored.as_ref(),
-        )
-        .await
-        {
-            Ok(value) => value,
-            // Do not consume this operation as a non-objective step while its completion is undecidable.
-            Err(evertrace_capture::CasError::NotFound) => continue,
-            Err(evertrace_capture::CasError::LockBusy) => {
-                *after = previous;
-                progress.retryable = true;
-                return Ok(progress);
-            }
-            Err(_) => return Err(Error::Store),
-        };
-        let derive = |completion| {
-            derive_activity(
-                &selected,
-                activity.exit_code,
-                activity.phase.as_ref(),
-                anchored.as_ref(),
-                completion,
-            )
-        };
-        let mut step = match derive(completion) {
+        ) {
             Ok(SegmentOutcome::Delta(step)) => step,
             Ok(SegmentOutcome::NoDelta) | Err(DetectorError::Ineligible) => continue,
             Err(_) => return Err(Error::Store),
         };
-        let mut boundary_snapshot = None;
-        if let Some(completion) = completion {
-            let code_scope = selected
-                .state
-                .episode(selected.episode_id)
-                .ok_or(Error::Store)?
-                .repository_instance_id
-                .is_some();
-            if code_scope
-                && step.detector().boundary_status()
-                    == evertrace_domain::work::BoundaryStatus::Confirmed
-            {
-                boundary_snapshot =
-                    code_boundary_snapshot(writer, current, &selected, completion).await?;
-                if boundary_snapshot.is_none() {
-                    step = match derive(None) {
-                        Ok(SegmentOutcome::Delta(step)) => step,
-                        Ok(SegmentOutcome::NoDelta) | Err(DetectorError::Ineligible) => continue,
-                        Err(_) => return Err(Error::Store),
-                    };
-                }
-            }
-        }
         let episode = selected
             .state
             .episode(selected.episode_id)
@@ -981,45 +611,7 @@ pub(crate) async fn advance_activity(
         } else {
             Vec::new()
         };
-        let confirmed =
-            step.detector().boundary_status() == evertrace_domain::work::BoundaryStatus::Confirmed;
-        let cause = if confirmed {
-            Some(completion.ok_or(Error::Store)?)
-        } else {
-            None
-        };
-        let command = if confirmed {
-            let stream = selected
-                .state
-                .authority()
-                .workstream(episode.workstream_id)
-                .ok_or(Error::Store)?;
-            let closed = crate::work::episode::confirm_episode_boundary(
-                episode,
-                &step,
-                boundary_snapshot.as_ref().map(|snapshot| snapshot.id),
-                &receipts,
-            )
-            .map_err(|_| Error::Store)?;
-            let next = crate::work::episode::next_episode(
-                stream,
-                episode,
-                activity.phase.ok_or(Error::Store)?,
-                boundary_snapshot.as_ref().map(|snapshot| snapshot.id),
-                closed.source_watermark,
-            )
-            .map_err(|_| Error::Store)?;
-            crate::work::episode::close_episode_and_optionally_open(
-                context,
-                stream,
-                episode,
-                closed,
-                Some(&step),
-                Some(next),
-                vec![],
-                vec![],
-            )
-        } else if needs_checkpoint {
+        let command = if needs_checkpoint {
             let attempts = episode
                 .attempt_ids
                 .iter()
@@ -1044,51 +636,22 @@ pub(crate) async fn advance_activity(
             crate::work::episode::save_segmentation_update(context, episode, &step, &receipts)
         }
         .map_err(|_| Error::Store)?;
-        let command = if !artifacts.is_empty() || boundary_snapshot.is_some() || cause.is_some() {
-            let mut events = boundary_snapshot
-                .into_iter()
-                .flat_map(|snapshot| snapshot.payloads)
-                .map(|payload| {
-                    evertrace_store::JournalEventDraft::runtime(
-                        occurred_at_us,
-                        runtime.effective_config_hash,
-                        "phase-boundary-snapshot-v1",
-                        payload,
-                    )
-                })
-                .collect::<Vec<_>>();
-            events.extend_from_slice(command.events());
-            if let Some(source) = cause {
-                let cause = source.to_string();
-                for event in &mut events {
-                    event.causation_id = Some(cause.clone());
-                }
-            }
-            for artifact in artifacts {
-                events.push(evertrace_store::JournalEventDraft::runtime(
+        let command = if artifacts.is_empty() {
+            command
+        } else {
+            let mut events = command.events().to_vec();
+            events.extend(artifacts.into_iter().map(|artifact| {
+                evertrace_store::JournalEventDraft::runtime(
                     occurred_at_us,
                     runtime.effective_config_hash,
                     "tool_request_v1",
                     evertrace_store::JournalPayload::WorkArtifactRecorded(Box::new(artifact)),
-                ));
-            }
+                )
+            }));
             evertrace_store::JournalCommand::new(command.command_id(), events)
                 .map_err(|_| Error::Store)?
-        } else {
-            command
         };
-        if let Some(source) = cause
-            && crate::autoresearch::read_live_root_goal(current, source, runtime)
-                .await
-                .map_err(|_| Error::Store)?
-                .is_none_or(|root| !root.completion_intent())
-        {
-            *after = previous;
-            progress.retryable = true;
-            return Ok(progress);
-        }
-        // After the independent publisher check, re-read access before publishing protected Phase facts.
-        if (completion.is_some() || needs_checkpoint)
+        if needs_checkpoint
             && readable_context(writer, current, &selected, runtime)
                 .await?
                 .is_none()

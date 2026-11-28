@@ -170,7 +170,6 @@ pub struct SegmentationReadContext {
     pub root_refs: Vec<String>,
     pub boundary_operation: Option<(Operation, WorkBindingRevision)>,
     pub alignment_alternative: Option<WorkstreamAlignment>,
-    pub boundary_repository_identity: Option<evertrace_domain::repository::FilesystemIdentity>,
     pub source_refs: Vec<evertrace_domain::ids::SourceObservationId>,
     pub repository_ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
     pub snapshot: Option<evertrace_domain::repository::WorktreeSnapshot>,
@@ -705,12 +704,6 @@ impl JournalAdmissionState {
                     .ok_or(StoreError::StoreCorrupt)
             })
             .transpose()?;
-        let boundary_repository_identity = episode.boundary_candidate.as_ref().and_then(|_| {
-            self.repositories
-                .get(&episode.repository_instance_id?)?
-                .0
-                .common_dir_filesystem
-        });
         let candidate_checkpointed = if let Some(candidate) = &episode.boundary_candidate {
             let mut saved = false;
             for key in &episode.checkpoint_refs {
@@ -747,7 +740,6 @@ impl JournalAdmissionState {
             root_refs: task.request_root_refs.clone(),
             boundary_operation,
             alignment_alternative,
-            boundary_repository_identity,
             source_refs: source_refs.into_iter().collect(),
             repository_ids,
             snapshot,

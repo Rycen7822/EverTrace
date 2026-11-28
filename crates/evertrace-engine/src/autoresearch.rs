@@ -1648,7 +1648,6 @@ pub(crate) fn controlled_source_snapshot(
                         .iter()
                         .map(ToString::to_string),
                 );
-                refs.extend(resume_checkpoint_refs(phase).cloned());
             } else if !(ordinary_work
                 && matches!(payload, JournalPayload::WorkCheckpointRecorded(_)))
             {
@@ -2157,7 +2156,7 @@ impl ControlledRunResolver {
             }
             match self.resolve_root_goal(snapshot, facts, goal_id, context, key_dir) {
                 Ok((command, Some(policy))) => {
-                    verified.push((command, policy, native_id, effect, goal_id, raw))
+                    verified.push((command, policy, native_id, effect, goal_id))
                 }
                 Err(AutoresearchError::Store(error)) => {
                     return Err(AutoresearchError::Store(error));
@@ -2168,7 +2167,7 @@ impl ControlledRunResolver {
         if verified.len() != 1 {
             return Ok((ControlledRunCommand::NoDelta, None));
         }
-        let (command, policy, native, effect, goal, goal_raw) = verified
+        let (command, policy, native, effect, goal) = verified
             .pop()
             .ok_or(AutoresearchError::EvidenceIncomplete)?;
         if !matches!(command, ControlledRunCommand::NoDelta) {
@@ -2369,8 +2368,6 @@ impl ControlledRunResolver {
             effect,
             root_source: native,
             goal_source: goal,
-            goal_raw: &goal_raw,
-            resolver: self,
             ordinary_work: work,
         };
         let command = process_work_command(
@@ -4243,97 +4240,7 @@ struct ProcessWorkAnchor<'a> {
     effect: &'a evertrace_domain::evidence::ScopeEffect,
     root_source: SourceObservationId,
     goal_source: SourceObservationId,
-    goal_raw: &'a [u8],
-    resolver: &'a ControlledRunResolver,
     ordinary_work: bool,
-}
-
-impl ProcessWorkAnchor<'_> {
-    fn matches_checkpoint_goal(
-        &self,
-        snapshot: &ProjectionSnapshot,
-        facts: &ControlledFacts,
-        stream: &Workstream,
-        prior: &str,
-        watermark: u64,
-    ) -> Result<bool, AutoresearchError> {
-        use evertrace_capture::goal_source;
-        // A later binding may accumulate the recreated goal. Only the earliest accepted
-        // binding for the prior declaration, within the checkpoint prefix, can anchor it.
-        let opening = snapshot
-            .data_rows()
-            .filter_map(|row| {
-                if row.object_kind.as_deref() != Some("work_binding")
-                    || row.source_event_seq > watermark
-                {
-                    return None;
-                }
-                let JournalPayload::WorkBindingRecorded(binding) =
-                    serde_json::from_str(row.payload_json.as_deref()?).ok()?
-                else {
-                    return None;
-                };
-                source_owns_stream(&binding, stream, prior)
-                    .then_some((row.source_event_seq, binding))
-            })
-            .min_by_key(|(sequence, _)| *sequence);
-        let Some((_, opening)) = opening else {
-            return Ok(false);
-        };
-        let reference = &facts.receipt(self.goal_source)?.source_ref;
-        let mut roots = opening.evidence_refs.iter().filter_map(|value| {
-            let id = value.parse::<SourceObservationId>().ok()?;
-            let receipt = facts.receipt(id).ok()?;
-            (receipt.source_ref == *reference
-                && goal_source::is_source_revision(receipt.source_revision.as_str()))
-            .then_some(id)
-        });
-        let Some(root) = roots.next().filter(|_| roots.next().is_none()) else {
-            return Ok(false);
-        };
-        let raw = self.resolver.protected_source(facts, root)?;
-        Ok(goal_source::same_goal_epoch(&raw, self.goal_raw))
-    }
-}
-
-fn resume_checkpoint_refs(
-    phase: &evertrace_domain::work::WorkEpisode,
-) -> impl Iterator<Item = &String> {
-    // Select only SessionEnd at the still-current operation prefix; stable keys end in algorithm revision.
-    let prefix = format!(
-        "{}:{}:{}:",
-        phase.episode_id,
-        phase.source_watermark,
-        evertrace_domain::work::CheckpointReason::SessionEnd.as_str()
-    );
-    phase
-        .checkpoint_refs
-        .iter()
-        .filter(move |key| key.starts_with(&prefix))
-}
-
-fn resume_checkpoint<'a>(
-    snapshot: &ProjectionSnapshot,
-    phase: &'a evertrace_domain::work::WorkEpisode,
-    basis: Option<evertrace_domain::ids::WorktreeSnapshotId>,
-) -> Option<&'a String> {
-    use evertrace_domain::work::CheckpointReason;
-    resume_checkpoint_refs(phase).find(|key| {
-        snapshot.data_rows().any(|row| {
-            row.object_kind.as_deref() == Some("work_checkpoint")
-                && row.object_id.as_ref() == Some(*key)
-                && matches!(row.payload_json.as_deref().and_then(|json| serde_json::from_str(json).ok()),
-                    Some(JournalPayload::WorkCheckpointRecorded(checkpoint))
-                    if checkpoint.episode_id == phase.episode_id
-                        && checkpoint.source_watermark == phase.source_watermark
-                        && checkpoint.created_reason == CheckpointReason::SessionEnd
-                        && checkpoint.continuation_candidate
-                        && checkpoint.phase_contract == phase.phase_contract
-                        && checkpoint.open_loops == phase.open_loops
-                        && checkpoint.capture_receipt_revision_ids == phase.capture_receipt_revision_ids
-                        && checkpoint.current_worktree_snapshot_id == basis)
-        })
-    })
 }
 
 fn process_work_command(
@@ -4451,43 +4358,18 @@ fn process_work_command(
                 .ok_or(AutoresearchError::EvidenceIncomplete)?;
             let mut events = Vec::new();
             let same_phase = phase.phase_contract.same_proposal(&plan.phase);
-            let new_lane = root_lane.filter(|lane| {
-                !phase.execution_lane_ids.is_empty() && !phase.execution_lane_ids.contains(lane)
-            });
+            // A SessionEnd checkpoint records state, but does not identify the goal instance after a lane change.
+            if root_lane.is_some_and(|lane| {
+                !phase.execution_lane_ids.is_empty() && !phase.execution_lane_ids.contains(&lane)
+            }) {
+                return Ok(None);
+            }
             let known_strategy = phase.attempt_ids.iter().any(|id| {
                 facts
                     .attempts
                     .get(id)
                     .is_some_and(|attempt| attempt.strategy_contract == plan.strategy)
             });
-            if new_lane.is_some() {
-                let basis = worktree
-                    .and_then(|id| facts.worktrees.get(&id))
-                    .and_then(|value| value.current_snapshot_id);
-                let Some(prior) = prior else {
-                    return Ok(None);
-                };
-                if !phase.session_ids.iter().any(|id| id == anchor.session)
-                    || !same_phase
-                    || !known_strategy
-                    || (repository.is_some() && basis.is_none())
-                {
-                    return Ok(None);
-                }
-                let Some(checkpoint) = resume_checkpoint(snapshot, phase, basis) else {
-                    return Ok(None);
-                };
-                if !anchor.matches_checkpoint_goal(
-                    snapshot,
-                    facts,
-                    stream,
-                    prior,
-                    phase.source_watermark,
-                )? {
-                    return Ok(None);
-                }
-                sources.push(checkpoint.clone());
-            }
             if prior.is_none() && (!same_phase || !known_strategy) {
                 return Err(AutoresearchError::ImmutableConflict);
             }
@@ -4512,27 +4394,6 @@ fn process_work_command(
             });
             if owned.is_none() {
                 return Ok(None);
-            }
-            if let Some(lane) = new_lane.filter(|id| !stream.execution_lane_ids.contains(id)) {
-                let mut next = (*stream).clone();
-                next.revision_id = RevisionId::new_v7();
-                next.predecessor_revision_id = Some(stream.revision_id);
-                next.source_watermark = snapshot.frontier;
-                next.execution_lane_ids.push(lane);
-                next.execution_lane_ids.sort();
-                let repositories =
-                    evertrace_store::repository::RepositoryCurrentView::from_snapshot(snapshot)?;
-                let command = workstream::revise_workstream(
-                    context,
-                    task,
-                    &repositories,
-                    stream,
-                    next,
-                    crate::work::TypedWorkstreamChange::StructuredRevision,
-                    &sources,
-                )
-                .map_err(map_error)?;
-                events.extend_from_slice(command.events());
             }
             let mut proposal = None;
             if !known_strategy && same_phase {
