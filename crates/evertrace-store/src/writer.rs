@@ -1654,7 +1654,18 @@ impl JournalWriter {
     }
 
     /// Read the already-validated current objects, without advancing a lagging projection.
-    pub fn current_objects_for_read(&self) -> Result<Option<ProjectionSnapshot>, StoreError> {
+    pub fn current_objects_for_read(
+        &self,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Option<ProjectionSnapshot>, StoreError> {
+        let check = || {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) || Instant::now() >= deadline {
+                return Err(StoreError::Io);
+            }
+            Ok(())
+        };
+        check()?;
         self.validate_projection_directories(false)?;
         let live = self.physical_stamp()?;
         let source_prefix_proven = self
@@ -1667,7 +1678,20 @@ impl JournalWriter {
         let Some(source_prefix_proven) = source_prefix_proven else {
             return Ok(None);
         };
-        let snapshot = self.load_validated_objects(live.frontier, source_prefix_proven)?;
+        let rows =
+            self.lock_sqlite()?
+                .search_object_rows(source_prefix_proven, cancelled, deadline)?;
+        let snapshot = if source_prefix_proven {
+            self.admission_state
+                .source_facts()
+                .snapshot_with_checked_source_prefix(rows, live.frontier, &check)?
+        } else {
+            ProjectionSnapshot {
+                frontier: live.frontier,
+                rows,
+            }
+        };
+        check()?;
         self.validate_projection_directories(false)?;
         if self.physical_stamp()? != live {
             return Err(StoreError::StoreCorrupt);

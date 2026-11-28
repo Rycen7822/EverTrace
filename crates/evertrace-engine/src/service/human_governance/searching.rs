@@ -2667,7 +2667,7 @@ impl HumanGovernanceService {
             let conflict = || Ok(cursor_unavailable(observed.0, CONFLICT));
             let Some(snapshot) = self
                 .writer
-                .current_objects_for_read()
+                .current_objects_for_read(deadline)
                 .await
                 .map_err(|_| HumanGovernanceError::Store)?
             else {
@@ -2982,7 +2982,7 @@ impl HumanGovernanceService {
             let start_state = binding.is_some().then_some(state);
             let snapshot = self
                 .writer
-                .current_objects_for_read()
+                .current_objects_for_read(deadline)
                 .await
                 .map_err(|_| HumanGovernanceError::Store)?;
             let budget = || RetrievalBudget {

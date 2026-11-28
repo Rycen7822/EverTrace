@@ -14,9 +14,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use evertrace_domain::ids::CommandId;
@@ -1124,6 +1124,34 @@ impl SqliteState {
         self.with_connection(read_object_rows_without_source_facts)
     }
 
+    pub(crate) fn search_object_rows(
+        &self,
+        source_prefix_proven: bool,
+        cancelled: &Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Vec<ObjectRow>, StoreError> {
+        let flag = Arc::clone(cancelled);
+        let stop = move || flag.load(Ordering::SeqCst) || Instant::now() >= deadline;
+        let check = || if stop() { Err(StoreError::Io) } else { Ok(()) };
+        let query = if source_prefix_proven {
+            SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS
+        } else {
+            SELECT_OBJECT_ROWS
+        };
+        self.with_connection(|connection| {
+            check()?;
+            connection
+                .progress_handler(1000, Some(stop.clone()))
+                .map_err(|_| StoreError::Io)?;
+            let result = read_object_rows_query(connection, query, &check);
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            check()?;
+            result
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn object_checkpoint(&self) -> (u64, u64) {
         (self.object_checkpoint, self.object_generation)
@@ -2036,18 +2064,21 @@ pub(crate) fn read_all_rows(connection: &Connection) -> Result<Vec<JournalRow>, 
 }
 
 fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>, StoreError> {
-    read_object_rows_query(connection, SELECT_OBJECT_ROWS)
+    read_object_rows_query(connection, SELECT_OBJECT_ROWS, &|| Ok(()))
 }
 
 fn read_object_rows_without_source_facts(
     connection: &Connection,
 ) -> Result<Vec<ObjectRow>, StoreError> {
-    read_object_rows_query(connection, SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS)
+    read_object_rows_query(connection, SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS, &|| {
+        Ok(())
+    })
 }
 
 fn read_object_rows_query(
     connection: &Connection,
     query: &str,
+    check: impl Fn() -> Result<(), StoreError>,
 ) -> Result<Vec<ObjectRow>, StoreError> {
     let mut statement = connection
         .prepare(query)
@@ -2056,9 +2087,11 @@ fn read_object_rows_query(
     let mut rows = Vec::new();
     let mut payload_blocks = crate::objects::RowPayloadBlockBuilder::default();
     while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+        check()?;
         let row = object_row_from_sql(sql_row)?;
         payload_blocks.push_row(&mut rows, row)?;
     }
+    check()?;
     payload_blocks.finish(&mut rows)?;
     rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
     Ok(rows)

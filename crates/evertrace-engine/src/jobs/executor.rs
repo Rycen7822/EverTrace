@@ -268,6 +268,8 @@ enum WriterRequest {
         reply: oneshot::Sender<Result<ProjectionSnapshot, WriterActorError>>,
     },
     CurrentObjectsForRead {
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: Instant,
         reply: oneshot::Sender<Result<Option<ProjectionSnapshot>, WriterActorError>>,
     },
     ProjectCurrent {
@@ -1308,10 +1310,16 @@ impl WriterHandle {
 
     pub(crate) async fn current_objects_for_read(
         &self,
+        deadline: Instant,
     ) -> Result<Option<ProjectionSnapshot>, WriterActorError> {
+        let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(WriterRequest::CurrentObjectsForRead { reply })
+            .send(WriterRequest::CurrentObjectsForRead {
+                cancelled,
+                deadline,
+                reply,
+            })
             .await
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)?
@@ -2454,12 +2462,19 @@ async fn run_writer(
                         return Err(WriterActorError::Store);
                     }
                 }
-                WriterRequest::CurrentObjectsForRead { reply } => {
+                WriterRequest::CurrentObjectsForRead {
+                    cancelled,
+                    deadline,
+                    reply,
+                } => {
                     if reply.is_closed() {
                         continue;
                     }
                     let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let _ = reply.send(writer.current_objects_for_read().map_err(map_store_error));
+                    let result = writer
+                        .current_objects_for_read(&cancelled, deadline)
+                        .map_err(map_store_error);
+                    let _ = reply.send(result);
                 }
                 WriterRequest::ProjectCurrent { indexes, reply } => {
                     if reply.is_closed() {

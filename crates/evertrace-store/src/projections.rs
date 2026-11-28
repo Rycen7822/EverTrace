@@ -10357,8 +10357,17 @@ impl SourceFactsRef<'_> {
 
     fn snapshot_with_source_prefix(
         &self,
+        rows: Vec<ObjectRow>,
+        checkpoint: u64,
+    ) -> Result<ProjectionSnapshot, StoreError> {
+        self.snapshot_with_checked_source_prefix(rows, checkpoint, &|| Ok(()))
+    }
+
+    pub(crate) fn snapshot_with_checked_source_prefix(
+        &self,
         mut rows: Vec<ObjectRow>,
         checkpoint: u64,
+        check: impl Fn() -> Result<(), StoreError>,
     ) -> Result<ProjectionSnapshot, StoreError> {
         let mut payload_blocks = crate::objects::RowPayloadBlockBuilder::default();
         let mut scratch = Vec::new();
@@ -10367,6 +10376,7 @@ impl SourceFactsRef<'_> {
             .values()
             .filter(|(_, seq)| *seq <= checkpoint)
         {
+            check()?;
             let (fields, payload) = source_receipt_parts(value.as_ref());
             push_canonical_row(
                 &mut rows,
@@ -10381,6 +10391,7 @@ impl SourceFactsRef<'_> {
             .values()
             .filter(|(_, seq)| *seq <= checkpoint)
         {
+            check()?;
             let (fields, payload) = source_observation_parts(value.as_ref());
             push_canonical_row(
                 &mut rows,
@@ -10395,10 +10406,12 @@ impl SourceFactsRef<'_> {
             .values()
             .filter(|(_, seq)| *seq <= checkpoint)
         {
+            check()?;
             let (row, payload) =
                 surface_row_parts(value.source_observation_revision_ref, value.as_ref(), *seq);
             push_canonical_row(&mut rows, &mut payload_blocks, row, &payload, &mut scratch)?;
         }
+        check()?;
         payload_blocks.finish(&mut rows)?;
         rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
         Ok(ProjectionSnapshot {
