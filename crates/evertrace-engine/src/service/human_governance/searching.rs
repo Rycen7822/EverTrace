@@ -494,6 +494,7 @@ fn search_state_selection(
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), HumanGovernanceError> {
     let publication = states.publication.map(state_label).transpose()?;
     let support = states.support.map(state_label).transpose()?;
+    let authority = states.authority.map(|value| value.as_str());
     let selected_kind = context.query_facets.object_kind.as_deref();
     let nominated = context
         .query_facets
@@ -523,6 +524,7 @@ fn search_state_selection(
         let comparisons = [
             (publication.as_deref(), row.publication_state.as_deref()),
             (support.as_deref(), row.support_state.as_deref()),
+            (authority, row.authority.as_deref()),
         ];
         if comparisons
             .iter()

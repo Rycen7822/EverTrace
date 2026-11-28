@@ -454,6 +454,9 @@ pub struct SearchRecordStates {
     pub publication: Option<crate::procedure::ProcedurePublicationState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support: Option<crate::semantic::GlobalSupportState>,
+    /// Recorded authority, not a source role or an access grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<crate::semantic::AtomAuthority>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -495,9 +498,11 @@ impl QueryFacetSet {
             .object_kind
             .as_deref()
             .is_some_and(|kind| !is_searchable_object_kind(kind))
-            || self
-                .record_states
-                .is_some_and(|states| states.publication.is_none() && states.support.is_none())
+            || self.record_states.is_some_and(|states| {
+                states.publication.is_none()
+                    && states.support.is_none()
+                    && states.authority.is_none()
+            })
         {
             return Err(QueryError::Invalid);
         }
