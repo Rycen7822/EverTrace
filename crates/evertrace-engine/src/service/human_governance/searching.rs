@@ -416,6 +416,11 @@ fn scoped_work_anchor(
         return Some(WorkRelation::TaskWorkstream(task));
     }
     let kinds = facets.relation_requirements.as_slice();
+    let physical_scope = matches!(
+        selection,
+        MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+    );
+    let research_scope = physical_scope || matches!(selection, MemoryScopeSelection::Task { .. });
     let usage = kinds.first().map(String::as_str) == Some(PROCEDURE_USAGE_RELATION);
     let attempt_run = kinds == [ATTEMPT_RUN_RELATION];
     let attempt_result = kinds == [ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
@@ -423,10 +428,11 @@ fn scoped_work_anchor(
     let recorded_run_result =
         kinds == [RUN_RESULT_RELATION] && facets.temporal_mode == TemporalMode::Any;
     if usage || attempt_run || attempt_result || recorded_run_result {
-        let scoped = matches!(
-            selection,
-            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
-        );
+        let scoped = if usage {
+            physical_scope
+        } else {
+            research_scope
+        };
         if !scoped
             || facets.parse_status != FacetParseStatus::Complete
             || facets.target_anchors != facets.exact_identifiers
@@ -500,10 +506,7 @@ fn scoped_work_anchor(
         && facets.temporal_mode == TemporalMode::Current
         && facets.lifecycle_boundary == LifecycleBoundary::Any
         && facets.polarity == Polarity::Positive
-        && matches!(
-            selection,
-            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
-        )
+        && research_scope
     {
         return Some(WorkRelation::Research(ResearchRelation::RunResult(
             anchor.parse().ok()?,
