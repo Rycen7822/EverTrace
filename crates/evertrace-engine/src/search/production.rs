@@ -29,9 +29,10 @@ use super::{
 };
 
 #[derive(Default)]
-pub(crate) struct SequenceOperandReview {
+pub(crate) struct TemporalOperandReview {
     pub nonmatches: BTreeSet<String>,
     pub different_domain: BTreeSet<String>,
+    pub unavailable_archives: BTreeSet<String>,
 }
 
 /// One canonical source revision, resolved after the native read gate.
@@ -913,8 +914,8 @@ impl ProductionSearch {
         mut context: SearchContext,
         access: &super::read_context::SearchReadAccess<'_>,
         now_us: i64,
-    ) -> Result<(HumanSearchPage, SequenceOperandReview), SearchError> {
-        let without_scope = |result| (ungrounded(result), SequenceOperandReview::default());
+    ) -> Result<(HumanSearchPage, TemporalOperandReview), SearchError> {
+        let without_scope = |result| (ungrounded(result), TemporalOperandReview::default());
         context.validate()?;
         if matches!(context.suppression, SuppressionSnapshot::Unavailable) {
             return self.search(context).await.map(without_scope);
@@ -1124,7 +1125,7 @@ impl ProductionSearch {
         let clock_sources = super::named_clock_sources(&context.query_facets);
         let cas_dir = access.writer.read_handle().data_dir().join("cas");
         let mut archive_budget = super::read_context::RelationArchiveBudget::default();
-        let mut archive_gap = false;
+        let mut temporal_operands = TemporalOperandReview::default();
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
         let exhausted = offered.len() > SEARCH_ACCESS_WINDOW;
         let mut episode_source = None;
@@ -1208,7 +1209,7 @@ impl ProductionSearch {
                 }
                 Err(ErrorCode::Untrusted) => restricted = true,
                 Err(ErrorCode::NotFound) if clock_sources.contains(&reference) => {
-                    archive_gap = true
+                    temporal_operands.unavailable_archives.insert(reference);
                 }
                 Err(_) => unavailable = true,
             }
@@ -1221,7 +1222,6 @@ impl ProductionSearch {
                 )));
             }
         }
-        let mut sequence_operands = SequenceOperandReview::default();
         if let Some(qualifier) = sequence_qualifier
             && let Some(source_anchor) = qualifier.source_sequence_ref()
         {
@@ -1246,11 +1246,11 @@ impl ProductionSearch {
                 let same_domain = receipt.source_instance_id == anchor.source_instance_id
                     && receipt.source_revision == anchor.source_revision;
                 if !same_domain {
-                    sequence_operands.different_domain.insert(reference.clone());
+                    temporal_operands.different_domain.insert(reference.clone());
                 } else if qualifier.matches_sequence(receipt.source_sequence) == Some(true) {
                     positions.insert(reference.clone(), receipt.source_sequence);
                 } else {
-                    sequence_operands.nonmatches.insert(reference.clone());
+                    temporal_operands.nonmatches.insert(reference.clone());
                 }
             }
             self.sequence_scope = Some(SourceSequenceScope {
@@ -1312,9 +1312,12 @@ impl ProductionSearch {
             (restricted, "source_read_restricted"),
             (exhausted, "search_access_window_exhausted"),
             (unavailable, "search_access_unavailable"),
-            (archive_gap, "search_relation_source_unavailable"),
             (
-                !sequence_operands.different_domain.is_empty(),
+                !temporal_operands.unavailable_archives.is_empty(),
+                "search_relation_source_unavailable",
+            ),
+            (
+                !temporal_operands.different_domain.is_empty(),
                 "source_sequence_domain_mismatch",
             ),
             (
@@ -1373,14 +1376,14 @@ impl ProductionSearch {
                 access.deadline,
                 read,
                 time,
-                &mut sequence_operands.nonmatches,
+                &mut temporal_operands.nonmatches,
             ))
             .await
             {
                 if page.grounded_view.is_none() {
-                    sequence_operands = SequenceOperandReview::default();
+                    temporal_operands = TemporalOperandReview::default();
                 }
-                return Ok((page, sequence_operands));
+                return Ok((page, temporal_operands));
             }
             if dispute {
                 result

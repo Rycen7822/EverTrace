@@ -600,7 +600,7 @@ impl McpActionService {
             }
         }
         // Keep nested archive and relation readers off the dispatch stack.
-        let (page, sequence_operands) =
+        let (page, temporal_operands) =
             Box::pin(search.search_with_access(context.clone(), &read_access, now))
                 .await
                 .map_err(|_| McpServiceError::Store)?;
@@ -962,7 +962,7 @@ impl McpActionService {
             .target_anchors
             .iter()
             .filter(|target| {
-                !sequence_operands.nonmatches.contains(*target)
+                !temporal_operands.nonmatches.contains(*target)
                     && !review.items.iter().any(|item| {
                         [
                             item.object_ref.as_ref(),
@@ -999,27 +999,42 @@ impl McpActionService {
         });
         let relation_view = explicit_view || resolved_dispute;
         let same_frontier = found.authoritative_frontier == review_frontier;
-        let mut sequence_gaps_reviewed = !targets_resolved
-            && source_sequence
+        let mut operand_gaps_reviewed = !targets_resolved
             && same_frontier
             && page.grounded_view.as_ref().is_some_and(|view| {
                 unresolved.iter().all(|target| {
-                    sequence_operands.different_domain.contains(*target)
+                    let outside_sequence =
+                        source_sequence && temporal_operands.different_domain.contains(*target);
+                    let archive_unavailable = crate::search::source_target_observation(target)
+                        .is_some_and(|id| {
+                            temporal_operands
+                                .unavailable_archives
+                                .contains(&id.to_string())
+                        });
+                    (outside_sequence || archive_unavailable)
                         && view.unresolved_gaps.iter().any(|gap| {
                             gap.changes_result && gap.identifier.as_str() == target.as_str()
                         })
                 })
             });
-        if sequence_gaps_reviewed {
+        if operand_gaps_reviewed {
+            // Archive loss does not grant access. Recheck sources named only as gaps.
             for target in unresolved {
-                if Box::pin(read_access.check_evidence(target)).await.is_err() {
-                    sequence_gaps_reviewed = false;
+                let Some(source) = crate::search::source_target_observation(target) else {
+                    operand_gaps_reviewed = false;
+                    break;
+                };
+                if Box::pin(read_access.check_evidence(&source.to_string()))
+                    .await
+                    .is_err()
+                {
+                    operand_gaps_reviewed = false;
                     break;
                 }
             }
         }
         let mut view = None;
-        if (targets_resolved || sequence_gaps_reviewed)
+        if (targets_resolved || operand_gaps_reviewed)
             && same_frontier
             && (relation_view || overflowed || entity_list)
         {
@@ -1034,7 +1049,8 @@ impl McpActionService {
                 .collect::<BTreeSet<_>>();
             if relation_view {
                 if let Some(mut grounded) = page.grounded_view
-                    && (!grounded.candidate_set.candidate_refs.is_empty() || sequence_gaps_reviewed)
+                    && (!grounded.candidate_set.candidate_refs.is_empty()
+                        || (source_sequence && operand_gaps_reviewed))
                     && grounded
                         .candidate_set
                         .candidate_refs
