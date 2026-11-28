@@ -345,6 +345,10 @@ pub(crate) enum ResearchRelation {
     RecordedAttemptRun(RevisionId, RevisionId),
     RunResult(evertrace_domain::ids::ExperimentRunId),
     RecordedRunResult(RevisionId, RevisionId),
+    VerifiedResult {
+        revision: RevisionId,
+        current_only: bool,
+    },
     RecordedAttemptRunResult(RevisionId, RevisionId, RevisionId),
     AttemptRunResult(
         evertrace_domain::ids::AttemptId,
@@ -388,6 +392,7 @@ impl ResearchRelation {
         match self {
             Self::AttemptRun(..) | Self::RecordedAttemptRun(..) => &[ATTEMPT_RUN_RELATION],
             Self::RunResult(_) | Self::RecordedRunResult(..) => &[RUN_RESULT_RELATION],
+            Self::VerifiedResult { .. } => &[],
             Self::AttemptRunResult(..) | Self::RecordedAttemptRunResult(..) => {
                 &[ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
             }

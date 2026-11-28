@@ -1363,6 +1363,15 @@ impl RelationRead {
     }
 }
 
+struct RecordedResearchRun {
+    attempt: ObjectRow,
+    attempt_current: bool,
+    row: ObjectRow,
+    run: Box<ExperimentRun>,
+    current: bool,
+    tree: WorktreeId,
+}
+
 #[derive(Default, PartialEq)]
 pub(crate) struct ScopedWorkRead {
     pub rows: Vec<ObjectRow>,
@@ -2311,17 +2320,78 @@ impl SearchReadAccess<'_> {
         Some((rows, path))
     }
 
-    async fn recorded_research_relation(
+    /// Exact result roots use the original Run and scorer even when no relation was requested.
+    pub(crate) async fn verified_result_lookup(
         &self,
         selection: MemoryScopeSelection,
-        (named_attempt, run_revision, result_revision): (
-            Option<RevisionId>,
-            RevisionId,
-            Option<RevisionId>,
-        ),
+        revision: RevisionId,
+        current_only: bool,
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+    ) -> Option<ScopedWorkRead> {
+        if selection == MemoryScopeSelection::Global {
+            return None;
+        }
+        let key = revision.to_string();
+        let mut context = self
+            .check_exact_record(&key, &key, "result_evidence")
+            .await
+            .ok()?;
+        let current = context.selected_revision_current?;
+        if current_only && !current {
+            return None;
+        }
+        let row = context.selected.take()?;
+        let (result, run_row, run) = selected_result_inputs(&row, &context.rows)?;
+        let unavailable_archive = || {
+            Some(ScopedWorkRead {
+                archive_gap: true,
+                ..Default::default()
+            })
+        };
+        let (run, source) = if selection == MemoryScopeSelection::All {
+            let index = physical_read_index(&context.rows);
+            if !check_research_archive(run_row, self.writer, cas_dir, &index, budget, self.deadline)
+                .await
+            {
+                return unavailable_archive();
+            }
+            (run, None)
+        } else {
+            let pinned = self
+                .recorded_research_run(selection, None, run.revision_id, cas_dir, budget)
+                .await?;
+            let source = evertrace_store::query::scoped_research_source(
+                &row,
+                &pinned.attempt,
+                pinned.tree,
+                current,
+            )
+            .ok()?;
+            (pinned.run, Some(source))
+        };
+        if !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline).await
+        {
+            return unavailable_archive();
+        }
+        Some(ScopedWorkRead {
+            rows: vec![row],
+            path: RelationRead {
+                rows: source.into_iter().collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn recorded_research_run(
+        &self,
+        selection: MemoryScopeSelection,
+        named_attempt: Option<RevisionId>,
+        run_revision: RevisionId,
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<RecordedResearchRun> {
         let run_key = run_revision.to_string();
         let run_record = self
             .check_exact_record(&run_key, &run_key, "experiment_run")
@@ -2357,18 +2427,53 @@ impl SearchReadAccess<'_> {
                 budget,
             )
             .await?;
+        Some(RecordedResearchRun {
+            attempt: root,
+            attempt_current,
+            row: run_row,
+            run,
+            current: run_current,
+            tree,
+        })
+    }
+
+    async fn recorded_research_relation(
+        &self,
+        selection: MemoryScopeSelection,
+        (named_attempt, run_revision, result_revision): (
+            Option<RevisionId>,
+            RevisionId,
+            Option<RevisionId>,
+        ),
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
+        let RecordedResearchRun {
+            attempt,
+            attempt_current,
+            row,
+            run,
+            current,
+            tree,
+        } = self
+            .recorded_research_run(selection, named_attempt, run_revision, cas_dir, budget)
+            .await?;
         use evertrace_store::query::scoped_research_source;
+        let run_key = run_revision.to_string();
         let mut path = RelationRead::default();
         let mut rows = Vec::with_capacity(3);
-        if named_attempt.is_some() {
+        if let Some(named) = named_attempt {
             path.rows
-                .push(scoped_research_source(&root, &root, tree, attempt_current).ok()?);
-            path.edges
-                .push((run_key.clone(), attempt_key, ATTEMPT_RUN_RELATION.into()));
+                .push(scoped_research_source(&attempt, &attempt, tree, attempt_current).ok()?);
+            path.edges.push((
+                run_key.clone(),
+                named.to_string(),
+                ATTEMPT_RUN_RELATION.into(),
+            ));
         }
         path.rows
-            .push(scoped_research_source(&run_row, &root, tree, run_current).ok()?);
-        rows.push(run_row);
+            .push(scoped_research_source(&row, &attempt, tree, current).ok()?);
+        rows.push(row);
         if let Some(result_revision) = result_revision {
             path.missing.insert(RUN_RESULT_RELATION);
             let result_key = result_revision.to_string();
@@ -2383,7 +2488,7 @@ impl SearchReadAccess<'_> {
                     .await
             {
                 path.rows
-                    .push(scoped_research_source(&row, &root, tree, current).ok()?);
+                    .push(scoped_research_source(&row, &attempt, tree, current).ok()?);
                 path.edges
                     .push((result_key, run_key, RUN_RESULT_RELATION.into()));
                 path.missing.remove(RUN_RESULT_RELATION);
@@ -2391,7 +2496,7 @@ impl SearchReadAccess<'_> {
             }
         }
         if named_attempt.is_some() {
-            rows.insert(0, root);
+            rows.insert(0, attempt);
         }
         Some((rows, path))
     }

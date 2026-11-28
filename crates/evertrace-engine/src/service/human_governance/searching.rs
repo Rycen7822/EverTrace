@@ -157,10 +157,57 @@ fn task_membership_anchor(
     .then_some(task)
 }
 
+fn verified_result_anchor(
+    anchor: &str,
+    selection: MemoryScopeSelection,
+    facets: &QueryFacetSet,
+    index: &export::SearchReadIndex<'_>,
+) -> Option<ResearchRelation> {
+    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
+    if matches!(selection, MemoryScopeSelection::Task { .. })
+        || !matches!(
+            facets.temporal_mode,
+            TemporalMode::Any | TemporalMode::Current
+        )
+        || facets.polarity != Polarity::Positive
+        || !facets.relation_requirements.is_empty()
+        || facets
+            .object_kind
+            .as_deref()
+            .is_some_and(|kind| kind != "result_evidence")
+    {
+        return None;
+    }
+    let (revision, current_only) = if anchor.parse::<RevisionId>().is_ok() {
+        (anchor, facets.temporal_mode == TemporalMode::Current)
+    } else {
+        (current_search_revision(index, anchor)?, true)
+    };
+    let mut rows = index.get(revision)?.iter().filter(|row| {
+        row.object_kind.as_deref() == Some("result_evidence")
+            && row.current_revision_id.as_deref() == Some(revision)
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    let JournalPayload::ResultEvidenceRecorded(result) = decode_search_state(row).ok()? else {
+        return None;
+    };
+    (result.revision_id == revision.parse().ok()?
+        && result.result_scope == ResultScope::Complete
+        && result.completeness == EvidenceCompleteness::Complete)
+        .then_some(ResearchRelation::VerifiedResult {
+            revision: result.revision_id,
+            current_only,
+        })
+}
+
 fn scoped_work_anchor(
     selection: MemoryScopeSelection,
     text: &str,
     facets: &QueryFacetSet,
+    index: &export::SearchReadIndex<'_>,
 ) -> Option<WorkRelation> {
     if let Some(task) = task_membership_anchor(selection, text, facets) {
         return Some(WorkRelation::TaskWorkstream(task));
@@ -229,6 +276,9 @@ fn scoped_work_anchor(
         return Some(WorkRelation::Research(relation));
     }
     let anchor = closed_exact_anchor(text, facets)?;
+    if let Some(result) = verified_result_anchor(anchor, selection, facets, index) {
+        return Some(WorkRelation::Research(result));
+    }
     if kinds == [SNAPSHOT_VERIFICATION_RESULT]
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -2106,6 +2156,20 @@ impl HumanGovernanceService {
                 ..Default::default()
             });
         }
+        if let WorkRelation::Research(ResearchRelation::VerifiedResult {
+            revision,
+            current_only,
+        }) = relation
+        {
+            return Box::pin(access.verified_result_lookup(
+                selection,
+                revision,
+                current_only,
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await;
+        }
         if let WorkRelation::Research(research) = relation {
             let (rows, path) = Box::pin(access.research_relation(
                 search,
@@ -2334,7 +2398,8 @@ impl HumanGovernanceService {
             }
             let lineage_query =
                 lineage_anchor(query.selection, selected_repository, &query.facets, &index);
-            let work_relation = scoped_work_anchor(query.selection, &query.text, &query.facets);
+            let work_relation =
+                scoped_work_anchor(query.selection, &query.text, &query.facets, &index);
             let mut lineage_checks = BTreeSet::new();
             for hit in cursor.after.iter().chain(&cursor.remaining) {
                 if !matches!(
@@ -2778,7 +2843,7 @@ impl HumanGovernanceService {
             let mut relation_archive_gap = false;
             let mut relation_archive_sources = BTreeSet::new();
             let work_relation =
-                scoped_work_anchor(query.selection, &protected.text, &protected.facets);
+                scoped_work_anchor(query.selection, &protected.text, &protected.facets, &index);
             let mut work_proof = None;
             let work_path = if let Some(relation) = work_relation {
                 work_proof = Box::pin(self.read_scoped_work(
@@ -2799,7 +2864,8 @@ impl HumanGovernanceService {
                     unavailable |= proof.access_gap;
                     proof.path.clone()
                 } else {
-                    unavailable = true;
+                    // An exact root whose scope cannot be proved is not a missing relation.
+                    unavailable |= !relation.kinds().is_empty();
                     RelationRead {
                         missing: relation.kinds().iter().copied().collect(),
                         ..Default::default()
