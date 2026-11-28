@@ -513,7 +513,7 @@ function showAcceptanceReceipt() {
   $("acceptance-lookup").hidden = receipt?.status !== "unknown";
   const coordinates = $("acceptance-coordinates");
   const operation = receipt && proposalOperation(receipt);
-  coordinates.hidden = !receipt || !["applied", "no_delta", "unknown"].includes(receipt.status);
+  coordinates.hidden = !receipt || !["pending", "applied", "no_delta", "unknown"].includes(receipt.status);
   if (coordinates.hidden) coordinates.open = false;
   $("acceptance-operation").textContent = coordinates.hidden ? "" : proposalOperations[operation][0];
   $("acceptance-query").value = coordinates.hidden ? "" : JSON.stringify(receipt.input);
