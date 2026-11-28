@@ -1038,8 +1038,12 @@ impl GroundedEvidenceView {
         if self.evidence_need.answer_shape != Some(AnswerShape::EntityList) {
             return None;
         }
-        // Normative context alone is not an entity returned by the ordinary answer.
+        // Normative context and unproven temporal matches are not list members.
+        let qualifiers = &self.evidence_need.temporal_scope.qualifiers;
         let mut operands = self.quoted_operands(candidates, &BTreeSet::new())?;
+        operands.retain(|(_, candidate)| {
+            qualifiers.is_empty() || candidate.temporal_match(qualifiers) == Some(true)
+        });
         operands.sort_unstable_by_key(|(index, _)| *index);
         let mut entities: Vec<GroundedEntity> = Vec::new();
         for (index, candidate) in operands {
@@ -1444,10 +1448,13 @@ impl GroundedEvidenceView {
             .into_iter()
             .filter(|(_, candidate)| !candidate.is_source_order_context(qualifiers))
             .unzip();
+        // A fallback can order known members, but cannot prove membership at a cutoff.
+        let membership_known = qualifiers.is_empty()
+            || operands
+                .iter()
+                .all(|candidate| candidate.temporal_match(qualifiers) == Some(true));
         let relations = self.relation_clauses();
-        let order = self
-            .conflicts
-            .is_empty()
+        let order = (self.conflicts.is_empty() && membership_known)
             .then(|| latest_order(&operands, candidates, qualifiers, &relations))
             .flatten();
         Some(GroundedLatest {
