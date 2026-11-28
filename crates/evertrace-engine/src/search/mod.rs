@@ -33,10 +33,7 @@ pub(crate) const ATOM_SUPERSEDES: &str = "atom_supersedes";
 
 const FILTER_SEPARATOR: &str = "; filter ";
 
-pub(crate) fn closed_exact_anchors<'a>(
-    text: &str,
-    facets: &'a QueryFacetSet,
-) -> Option<&'a [String]> {
+pub(crate) fn exact_anchor_text<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a [String]> {
     let anchors = facets.target_anchors.as_slice();
     let same_text = match anchors {
         [] => false,
@@ -45,12 +42,22 @@ pub(crate) fn closed_exact_anchors<'a>(
     };
     (same_text
         && anchors == facets.exact_identifiers
-        && facets.parse_status == FacetParseStatus::Complete
-        && facets.statement_role == StatementRole::Unknown
-        && facets.source_boundary.is_none()
-        && facets.condition_literals.is_empty()
-        && facets.explicit_exclusions.is_empty())
-    .then_some(anchors)
+        && facets.parse_status == FacetParseStatus::Complete)
+        .then_some(anchors)
+}
+
+pub(crate) fn closed_exact_anchors<'a>(
+    text: &str,
+    facets: &'a QueryFacetSet,
+) -> Option<&'a [String]> {
+    if facets.statement_role != StatementRole::Unknown
+        || facets.source_boundary.is_some()
+        || !facets.condition_literals.is_empty()
+        || !facets.explicit_exclusions.is_empty()
+    {
+        return None;
+    }
+    exact_anchor_text(text, facets)
 }
 
 /// A Count of explicit source coordinates is closed only when nothing requires a wider retrieval.

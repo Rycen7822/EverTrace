@@ -1187,27 +1187,44 @@ fn source_receipt(
 }
 
 enum ExactSourceReview {
-    Filtered(String),
-    TextUnavailable(String),
+    Filtered,
+    TextUnavailable,
 }
 
-// A readable archive can explain an empty result even when it has no searchable text.
+fn source_review_operands(context: &SearchContext) -> impl Iterator<Item = &str> {
+    let facets = &context.query_facets;
+    let allowed = matches!(
+        facets.answer_shape,
+        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
+    ) && facets.object_kind.is_none()
+        && facets.record_states.is_none()
+        && facets.lifecycle_boundary == LifecycleBoundary::Any
+        && !context.unverified_hard_constraint();
+    let single = allowed
+        .then(|| crate::search::exact_query_reference(context))
+        .flatten();
+    let named = (allowed
+        && single.is_none()
+        && facets.relation_requirements.is_empty()
+        && facets.condition_literals.is_empty()
+        && facets
+            .temporal_qualifiers
+            .iter()
+            .all(|qualifier| qualifier.source_sequence_ref().is_none()))
+    .then(|| crate::search::exact_anchor_text(&context.protected_query, facets))
+    .flatten()
+    .unwrap_or_default();
+    single.into_iter().chain(named.iter().map(String::as_str))
+}
+
+// A readable archive can explain a missing excerpt even if its text was never indexed.
 fn review_exact_source(
-    context: &SearchContext,
+    reference: &str,
+    facets: &QueryFacetSet,
     selection: MemoryScopeSelection,
     readable: &BTreeSet<String>,
     index: &export::SearchReadIndex<'_>,
 ) -> Option<ExactSourceReview> {
-    let facets = &context.query_facets;
-    if facets.answer_shape != Some(AnswerShape::SourceSnippet)
-        || facets.object_kind.is_some()
-        || facets.record_states.is_some()
-        || facets.lifecycle_boundary != LifecycleBoundary::Any
-        || context.unverified_hard_constraint()
-    {
-        return None;
-    }
-    let reference = crate::search::exact_query_reference(context)?;
     reference
         .parse::<evertrace_domain::ids::SourceObservationId>()
         .ok()?;
@@ -1246,7 +1263,7 @@ fn review_exact_source(
             .capture_completeness
             .is_some_and(|wanted| wanted != observation.capture_completeness)
     {
-        return Some(ExactSourceReview::Filtered(reference.to_owned()));
+        return Some(ExactSourceReview::Filtered);
     }
     use evertrace_domain::evidence::ProtectedPresentation;
     (receipt.unsupported_record_classification.is_some()
@@ -1254,7 +1271,7 @@ fn review_exact_source(
             receipt.protected_presentation,
             Some(ProtectedPresentation::Unavailable { .. })
         ))
-    .then(|| ExactSourceReview::TextUnavailable(reference.to_owned()))
+    .then_some(ExactSourceReview::TextUnavailable)
 }
 
 fn source_predecessor(
@@ -3887,16 +3904,21 @@ impl HumanGovernanceService {
                 .with_semantic_resolution(std::sync::Arc::clone(&semantics))
                 .with_validated_frontier(snapshot.frontier)
                 .with_method_proposals(proposals);
-            let exact_text_gap = match review_exact_source(&context, query.selection, &refs, &index)
-            {
-                Some(ExactSourceReview::Filtered(reference)) => {
-                    checks.insert(reference.clone());
-                    production = production.with_exact_source_nonmatch(reference);
-                    None
+            let mut source_nonmatches = BTreeSet::new();
+            let mut exact_text_gaps = Vec::new();
+            for reference in source_review_operands(&context) {
+                match review_exact_source(reference, facets, query.selection, &refs, &index) {
+                    Some(ExactSourceReview::Filtered) => {
+                        checks.insert(reference.to_owned());
+                        source_nonmatches.insert(reference.to_owned());
+                    }
+                    Some(ExactSourceReview::TextUnavailable) => {
+                        exact_text_gaps.push(reference.to_owned())
+                    }
+                    None => (),
                 }
-                Some(ExactSourceReview::TextUnavailable(reference)) => Some(reference),
-                None => None,
-            };
+            }
+            production = production.with_exact_source_nonmatches(source_nonmatches);
             let mut assignment_inputs = AssignmentInputs::new();
             if let Some(states) = &facets.record_states {
                 let (selection, inputs) = Box::pin(search_state_selection(
@@ -3942,12 +3964,20 @@ impl HumanGovernanceService {
                     .omitted_refs
                     .extend(matched.omitted.iter().cloned());
             }
-            // The empty-result explanation is neither a hit nor a paging operand.
-            let exact_text_gap = exact_text_gap.filter(|_| {
-                page.result.candidates.is_empty()
-                    && page.hit_window.as_ref().is_none_or(Vec::is_empty)
+            // A missing excerpt stays a gap even if a different named source has a hit.
+            exact_text_gaps.retain(|id| {
+                !page
+                    .result
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.matches_reference(id))
+                    && !page
+                        .hit_window
+                        .iter()
+                        .flatten()
+                        .any(|hit| hit.access_reference() == id)
             });
-            checks.extend(exact_text_gap.iter().cloned());
+            checks.extend(exact_text_gaps.iter().cloned());
             // Trust/report state can change without a new journal event. Recheck
             // returned and interpretation dependencies before exposing fields.
             let mut recheck = |id: &str| {
@@ -4103,7 +4133,7 @@ impl HumanGovernanceService {
                     .degraded_reasons
                     .insert("some_projection_access_unavailable".into());
             }
-            let text_gap = !boundary_changed && exact_text_gap.is_some();
+            let text_gap = !boundary_changed && !exact_text_gaps.is_empty();
             if text_gap {
                 page.result
                     .degraded_reasons

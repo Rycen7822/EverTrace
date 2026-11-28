@@ -532,7 +532,7 @@ pub struct ProductionSearch {
     validated_frontier: Option<u64>,
     readable_refs: Option<(u64, BTreeSet<String>)>,
     state_selection: Option<SearchStateSelection>,
-    exact_source_nonmatch: Option<String>,
+    exact_source_nonmatches: BTreeSet<String>,
     candidate_grants: Option<CandidateGrants>,
     semantics: Option<std::sync::Arc<super::resolution::SemanticSearchResolution>>,
     canonical_sources: Option<(u64, Vec<SearchProjectionRow>)>,
@@ -554,7 +554,7 @@ impl ProductionSearch {
             validated_frontier: None,
             readable_refs: None,
             state_selection: None,
-            exact_source_nonmatch: None,
+            exact_source_nonmatches: BTreeSet::new(),
             candidate_grants: None,
             semantics: None,
             canonical_sources: None,
@@ -607,8 +607,8 @@ impl ProductionSearch {
         self
     }
 
-    pub(crate) fn with_exact_source_nonmatch(mut self, reference: String) -> Self {
-        self.exact_source_nonmatch = Some(reference);
+    pub(crate) fn with_exact_source_nonmatches(mut self, references: BTreeSet<String>) -> Self {
+        self.exact_source_nonmatches = references;
         self
     }
 
@@ -880,7 +880,7 @@ impl ProductionSearch {
             .state_selection
             .iter()
             .flat_map(|selection| selection.exact_nonmatches.keys())
-            .chain(self.exact_source_nonmatch.iter())
+            .chain(&self.exact_source_nonmatches)
             .cloned()
             .collect();
         let retrieval = super::retrieval::NativeRetrieval {
