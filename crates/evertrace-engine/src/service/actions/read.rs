@@ -2194,6 +2194,14 @@ impl McpActionService {
             McpServiceStatus::Conflict
         } else if found.degraded_reasons.is_empty() {
             McpServiceStatus::Ok
+        } else if found.degraded_reasons.len() == 1
+            && found.degraded_reasons.contains("source_retrieval_partial")
+        {
+            // An incomplete source in a healthy index is still readable evidence.
+            if completeness == "complete" {
+                completeness = "partial";
+            }
+            McpServiceStatus::Partial
         } else {
             McpServiceStatus::DegradedIndex
         };
