@@ -3,7 +3,7 @@ use crate::repository::RepositoryReadAuthority;
 use evertrace_domain::{
     evidence::SourceRole,
     query::*,
-    semantic::{NormativeResolutionState, SemanticResolution},
+    semantic::{ConstraintTruth, NormativeResolutionState, SemanticResolution},
 };
 use evertrace_store::search::RelationDirection;
 
@@ -18,7 +18,7 @@ use crate::search::read_context::{
 
 use crate::search::{
     BINDING_EFFECT_RELATION, EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION, ResearchRelation,
-    TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
+    SearchStateSelection, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
 };
 
 const SEARCH_HIT_ORDER_REVISION: u32 = 54;
@@ -483,15 +483,46 @@ fn state_label(value: impl serde::Serialize) -> Result<String, HumanGovernanceEr
     }
 }
 
-/// Match each exact revision's state at the pinned frontier, without changing its read grants.
+fn recorded_applicability(
+    row: &ObjectRow,
+    context: &SearchApplicabilityContext,
+) -> Result<ConstraintTruth, HumanGovernanceError> {
+    let kind = row.object_kind.as_deref();
+    if !matches!(kind, Some("atom_revision" | "procedure_revision")) {
+        return Ok(ConstraintTruth::False);
+    }
+    let payload = serde_json::from_str(
+        row.payload_json
+            .as_deref()
+            .ok_or(HumanGovernanceError::Store)?,
+    )
+    .map_err(|_| HumanGovernanceError::Store)?;
+    let previous = context.previous.as_ref();
+    match payload {
+        JournalPayload::AtomRecorded(atom) if kind == Some("atom_revision") => {
+            Ok(atom.applicability_expr.evaluate(&context.current, previous))
+        }
+        JournalPayload::ProcedureRevisionRecorded(procedure)
+            if kind == Some("procedure_revision") =>
+        {
+            Ok(procedure
+                .draft
+                .applicability_expr
+                .evaluate(&context.current, previous))
+        }
+        _ => Err(HumanGovernanceError::Store),
+    }
+}
+
+/// Filter immutable record conditions at the pinned frontier, without supplying execution or granting access.
 fn search_state_selection(
     snapshot: &ProjectionSnapshot,
     context: &SearchContext,
-    states: SearchRecordStates,
+    states: &SearchRecordStates,
     selection: MemoryScopeSelection,
     readable: &BTreeSet<String>,
     deadline: std::time::Instant,
-) -> Result<(BTreeSet<String>, BTreeSet<String>), HumanGovernanceError> {
+) -> Result<SearchStateSelection, HumanGovernanceError> {
     let publication = states.publication.map(state_label).transpose()?;
     let support = states.support.map(state_label).transpose()?;
     let authority = states.authority.map(|value| value.as_str());
@@ -510,8 +541,11 @@ fn search_state_selection(
         }
         _ => assignment_row_in_scope(row, selection),
     };
+    let explicit_targets = !context.query_facets.target_anchors.is_empty()
+        || !context.query_facets.exact_identifiers.is_empty();
     let mut matching = BTreeSet::new();
     let mut nonmatches = BTreeSet::new();
+    let mut applicability_gap = false;
     for row in snapshot.data_rows() {
         export::check_deadline(deadline).map_err(|_| HumanGovernanceError::Store)?;
         let Some(revision) = row.current_revision_id.as_ref().filter(|_| {
@@ -526,22 +560,46 @@ fn search_state_selection(
             (support.as_deref(), row.support_state.as_deref()),
             (authority, row.authority.as_deref()),
         ];
-        if comparisons
+        let nominated = nominated.contains(revision.as_str());
+        let readable_in_scope = || readable.contains(revision) && in_scope(row);
+        if !comparisons
             .iter()
             .all(|(want, actual)| want.is_none() || want == actual)
         {
-            matching.insert(revision.clone());
-        } else if nominated.contains(revision.as_str())
-            && readable.contains(revision)
-            && in_scope(row)
-            && comparisons
-                .iter()
-                .any(|(want, actual)| want.is_some() && actual.is_some() && want != actual)
-        {
-            nonmatches.insert(revision.clone());
+            if nominated
+                && readable_in_scope()
+                && comparisons
+                    .iter()
+                    .any(|(want, actual)| want.is_some() && actual.is_some() && want != actual)
+            {
+                nonmatches.insert(revision.clone());
+            }
+            continue;
+        }
+        let applicability = match &states.applicability_context {
+            Some(context) if readable.contains(revision) => recorded_applicability(row, context)?,
+            Some(_) => continue,
+            None => ConstraintTruth::True,
+        };
+        match applicability {
+            ConstraintTruth::True => {
+                matching.insert(revision.clone());
+            }
+            ConstraintTruth::False if nominated && readable_in_scope() => {
+                nonmatches.insert(revision.clone());
+            }
+            ConstraintTruth::Unknown if (!explicit_targets || nominated) && readable_in_scope() => {
+                applicability_gap = true;
+            }
+            _ => {}
         }
     }
-    Ok((matching, nonmatches))
+    Ok(SearchStateSelection {
+        frontier: snapshot.frontier,
+        revisions: std::sync::Arc::new(matching),
+        exact_nonmatches: nonmatches,
+        applicability_gap,
+    })
 }
 
 type SearchPolicy = Option<(String, Option<evertrace_codex::policy::PolicyEvidence>)>;
@@ -3410,17 +3468,15 @@ impl HumanGovernanceService {
                 .with_semantic_resolution(std::sync::Arc::clone(&semantics))
                 .with_validated_frontier(snapshot.frontier)
                 .with_method_proposals(proposals);
-            if let Some(states) = facets.record_states {
-                let (matching, nonmatches) = search_state_selection(
+            if let Some(states) = &facets.record_states {
+                production = production.with_state_selection(search_state_selection(
                     &snapshot,
                     &context,
                     states,
                     query.selection,
                     &refs,
                     deadline,
-                )?;
-                production =
-                    production.with_state_selection(snapshot.frontier, matching, nonmatches);
+                )?);
             }
             production = production.with_readable_refs(snapshot.frontier, refs);
             if exact_atom_history {

@@ -514,10 +514,11 @@ enum OfferedRead {
     Evidence(String),
 }
 
-struct SearchStateSelection {
-    frontier: u64,
-    revisions: std::sync::Arc<BTreeSet<String>>,
-    exact_nonmatches: BTreeSet<String>,
+pub(crate) struct SearchStateSelection {
+    pub frontier: u64,
+    pub revisions: std::sync::Arc<BTreeSet<String>>,
+    pub exact_nonmatches: BTreeSet<String>,
+    pub applicability_gap: bool,
 }
 
 pub struct ProductionSearch {
@@ -598,17 +599,8 @@ impl ProductionSearch {
         self
     }
 
-    pub(crate) fn with_state_selection(
-        mut self,
-        frontier: u64,
-        revisions: BTreeSet<String>,
-        exact_nonmatches: BTreeSet<String>,
-    ) -> Self {
-        self.state_selection = Some(SearchStateSelection {
-            frontier,
-            revisions: std::sync::Arc::new(revisions),
-            exact_nonmatches,
-        });
+    pub(crate) fn with_state_selection(mut self, selection: SearchStateSelection) -> Self {
+        self.state_selection = Some(selection);
         self
     }
 
@@ -1967,6 +1959,13 @@ impl ProductionSearch {
         }
         if !context.protected_facets.is_empty() {
             degraded_reasons.insert("protected_facet_unverifiable".into());
+        }
+        if self
+            .state_selection
+            .as_ref()
+            .is_some_and(|selection| selection.applicability_gap)
+        {
+            degraded_reasons.insert("search_applicability_context_incomplete".into());
         }
         let mut omitted_refs = BTreeSet::new();
         // Exact operands and event-time requests do not need inherited object context.

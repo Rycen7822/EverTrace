@@ -36,7 +36,32 @@ pub(crate) fn prepare(
     if text.len() > MAX_QUERY_BYTES {
         return Err(QueryError::Invalid);
     }
+    let protected = |value: &str| -> Result<bool, QueryError> {
+        let own = protect(value.as_bytes(), key).map_err(|_| QueryError::Invalid)?;
+        Ok(touches(raw.as_bytes(), value.as_bytes(), &ranges)
+            || payload.spans().iter().any(|span| {
+                let secret = &raw.as_bytes()[span.start() as usize..span.end() as usize];
+                token_starts(value.as_bytes(), secret).next().is_some()
+            })
+            || own.protected_bytes() != value.as_bytes())
+    };
     let mut facets = facets.clone();
+    if let Some(context) = facets
+        .record_states
+        .as_ref()
+        .and_then(|states| states.applicability_context.as_ref())
+    {
+        for state in std::iter::once(&context.current).chain(context.previous.as_ref()) {
+            for binding in &state.bindings {
+                if let evertrace_domain::semantic::ConstraintValue::Text(value) = &binding.value
+                    && protected(value)?
+                {
+                    // Dropping an operand could turn the user's filter into a broader query.
+                    return Err(QueryError::Invalid);
+                }
+            }
+        }
+    }
     let mut protected_facets = BTreeSet::new();
     for (kind, values) in [
         (
@@ -58,14 +83,7 @@ pub(crate) fn prepare(
     ] {
         let mut retained = Vec::with_capacity(values.len());
         for (position, value) in values.drain(..).enumerate() {
-            let own = protect(value.as_bytes(), key).map_err(|_| QueryError::Invalid)?;
-            if touches(raw.as_bytes(), value.as_bytes(), &ranges)
-                || payload.spans().iter().any(|span| {
-                    let secret = &raw.as_bytes()[span.start() as usize..span.end() as usize];
-                    token_starts(value.as_bytes(), secret).next().is_some()
-                })
-                || own.protected_bytes() != value.as_bytes()
-            {
+            if protected(&value)? {
                 protected_facets.insert(ProtectedFacet {
                     kind,
                     position: position as u16,

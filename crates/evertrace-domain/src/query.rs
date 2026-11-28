@@ -447,7 +447,24 @@ pub fn is_searchable_object_kind(kind: &str) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Hypothetical inputs for filtering readable records, not observed execution state.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchApplicabilityContext {
+    pub current: crate::semantic::ConstraintState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<crate::semantic::ConstraintState>,
+}
+
+impl std::fmt::Debug for SearchApplicabilityContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SearchApplicabilityContext")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRecordStates {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,6 +474,8 @@ pub struct SearchRecordStates {
     /// Recorded authority, not a source role or an access grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority: Option<crate::semantic::AtomAuthority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability_context: Option<SearchApplicabilityContext>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -498,10 +517,18 @@ impl QueryFacetSet {
             .object_kind
             .as_deref()
             .is_some_and(|kind| !is_searchable_object_kind(kind))
-            || self.record_states.is_some_and(|states| {
-                states.publication.is_none()
-                    && states.support.is_none()
-                    && states.authority.is_none()
+            || self.record_states.as_ref().is_some_and(|states| {
+                if let Some(context) = &states.applicability_context {
+                    context.current.validate().is_err()
+                        || context
+                            .previous
+                            .as_ref()
+                            .is_some_and(|state| state.validate().is_err())
+                } else {
+                    states.publication.is_none()
+                        && states.support.is_none()
+                        && states.authority.is_none()
+                }
             })
         {
             return Err(QueryError::Invalid);
