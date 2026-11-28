@@ -2590,6 +2590,44 @@ impl SearchReadAccess<'_> {
         })
     }
 
+    /// A run named without a relation still needs its admitted Attempt and original source bytes.
+    pub(crate) async fn named_run_lookup(
+        &self,
+        selection: MemoryScopeSelection,
+        revision: RevisionId,
+        current_only: bool,
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<ScopedWorkRead> {
+        let run = self
+            .recorded_research_run(selection, None, revision, cas_dir, budget)
+            .await?;
+        if current_only && !run.current {
+            return None;
+        }
+        if !run.archive_intact {
+            return Some(ScopedWorkRead {
+                archive_gap: true,
+                ..Default::default()
+            });
+        }
+        let source = evertrace_store::query::scoped_research_source(
+            &run.row,
+            &run.attempt,
+            run.tree,
+            run.current,
+        )
+        .ok()?;
+        Some(ScopedWorkRead {
+            rows: vec![run.row],
+            path: RelationRead {
+                rows: vec![source],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
     /// Exact result roots use the original Run and scorer even when no relation was requested.
     pub(crate) async fn named_result_lookup(
         &self,

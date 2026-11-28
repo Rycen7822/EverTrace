@@ -291,7 +291,8 @@ enum ScopedSearchPlan<'a> {
     Relation(WorkRelation),
     Task(TaskRelation),
     ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
-    NamedResults {
+    NamedResearch {
+        runs: Vec<(RevisionId, bool)>,
         results: Vec<(RevisionId, bool)>,
         ordinary: Vec<&'a ObjectRow>,
     },
@@ -303,7 +304,7 @@ impl ScopedSearchPlan<'_> {
             Self::Relation(relation) => relation.kinds(),
             Self::Task(relation) => relation.kinds(),
             Self::ScopeEffectBinding(_) => &[BINDING_EFFECT_RELATION],
-            Self::NamedResults { .. } => &[],
+            Self::NamedResearch { .. } => &[],
         }
     }
 }
@@ -331,13 +332,17 @@ fn named_search_object<'a>(
         .then_some((row, alias.is_some() || mode == TemporalMode::Current))
 }
 
-fn named_result_plan<'a>(
+fn named_research_plan<'a>(
     anchors: &[String],
     facets: &QueryFacetSet,
     index: &export::SearchReadIndex<'a>,
 ) -> Option<ScopedSearchPlan<'a>> {
-    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
-    let typed = facets.object_kind.as_deref() == Some("result_evidence");
+    use evertrace_domain::{
+        semantic::{EvidenceCompleteness, ResultScope},
+        work::AttemptBindingStatus,
+    };
+    let requested_kind = facets.object_kind.as_deref();
+    let typed = requested_kind.is_some();
     let allow_excerpts = matches!(
         facets.answer_shape,
         None | Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
@@ -350,6 +355,7 @@ fn named_result_plan<'a>(
             Some(AnswerShape::Timeline | AnswerShape::Latest)
         ) && facets.temporal_mode.has_temporal_predicate()
             && matches!(facets.temporal_qualifiers.as_slice(), [q] if q.is_event_time()));
+    let mut runs = Vec::new();
     let mut results = Vec::new();
     let mut recorded_partial = false;
     let mut ordinary = Vec::new();
@@ -377,7 +383,17 @@ fn named_result_plan<'a>(
         else {
             continue; // The original anchor stays in the facets as a named gap.
         };
-        if row.object_kind.as_deref() == Some("result_evidence") {
+        let kind = row.object_kind.as_deref();
+        if requested_kind.is_some() && requested_kind != kind {
+            continue;
+        }
+        if kind == Some("experiment_run")
+            && let Ok(JournalPayload::ExperimentRunRecorded(run)) = decode_search_state(row)
+            && run.attempt_binding_status == AttemptBindingStatus::Resolved
+            && !run.source_receipt_refs.is_empty()
+        {
+            runs.push((run.revision_id, current_only));
+        } else if kind == Some("result_evidence") {
             if let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_state(row)
                 && row.current_revision_id.as_deref()
                     == Some(result.revision_id.to_string().as_str())
@@ -407,17 +423,24 @@ fn named_result_plan<'a>(
     {
         return None; // Keep mixed default time queries on the general operand path.
     }
-    if results.is_empty()
+    if runs.is_empty()
+        && results.is_empty()
         && !recorded_partial
         && (!typed || anchors.iter().any(|id| index.contains_key(id.as_str())))
     {
         return None;
     }
-    results.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
-    results.dedup_by_key(|(revision, _)| *revision);
+    for operands in [&mut runs, &mut results] {
+        operands.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
+        operands.dedup_by_key(|(revision, _)| *revision);
+    }
     ordinary.sort_unstable_by(|a, b| a.row_id.cmp(&b.row_id));
     ordinary.dedup_by(|a, b| a.row_id == b.row_id);
-    Some(ScopedSearchPlan::NamedResults { results, ordinary })
+    Some(ScopedSearchPlan::NamedResearch {
+        runs,
+        results,
+        ordinary,
+    })
 }
 
 fn result_query_anchors<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a [String]> {
@@ -450,12 +473,13 @@ fn result_query_anchors<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a
         .then_some(anchors)
 }
 
-fn named_result_targets<'a>(
+fn named_research_targets<'a>(
     text: &'a str,
     facets: &'a QueryFacetSet,
 ) -> Option<std::borrow::Cow<'a, [String]>> {
     let object_kind = facets.object_kind.as_deref();
-    let uses_result_endpoints = match (facets.answer_shape, facets.temporal_qualifiers.as_slice()) {
+    let uses_research_endpoints = match (facets.answer_shape, facets.temporal_qualifiers.as_slice())
+    {
         (
             None
             | Some(
@@ -489,10 +513,10 @@ fn named_result_targets<'a>(
         ) => qualifier.is_event_time(),
         _ => false,
     };
-    if !uses_result_endpoints
+    if !uses_research_endpoints
         || facets.polarity != Polarity::Positive
         || !facets.relation_requirements.is_empty()
-        || object_kind.is_some_and(|kind| kind != "result_evidence")
+        || object_kind.is_some_and(|kind| !matches!(kind, "result_evidence" | "experiment_run"))
     {
         return None;
     }
@@ -502,7 +526,7 @@ fn named_result_targets<'a>(
         return Some(std::borrow::Cow::Borrowed(anchors));
     }
     let text = text.trim();
-    // A bare ID is an exact lookup even without parsed facets. The stored row still has to be a Result.
+    // A bare Result or Run ID can nominate an exact lookup without parsed facets.
     (matches!(facets.answer_shape, None | Some(AnswerShape::SourceSnippet))
         && facets.temporal_qualifiers.is_empty()
         && facets.parse_status != FacetParseStatus::Partial
@@ -512,7 +536,11 @@ fn named_result_targets<'a>(
         && facets.explicit_exclusions.is_empty()
         && facets.source_boundary.is_none()
         && facets.statement_role == StatementRole::Unknown
-        && (text.parse::<ResultEvidenceId>().is_ok() || text.parse::<RevisionId>().is_ok()))
+        && (text.parse::<ResultEvidenceId>().is_ok()
+            || text
+                .parse::<evertrace_domain::ids::ExperimentRunId>()
+                .is_ok()
+            || text.parse::<RevisionId>().is_ok()))
     .then(|| std::borrow::Cow::Owned(vec![text.to_owned()]))
 }
 
@@ -522,8 +550,8 @@ fn scoped_search_plan<'a>(
     facets: &QueryFacetSet,
     index: &export::SearchReadIndex<'a>,
 ) -> Option<ScopedSearchPlan<'a>> {
-    if let Some(anchors) = named_result_targets(text, facets)
-        && let Some(plan) = named_result_plan(&anchors, facets, index)
+    if let Some(anchors) = named_research_targets(text, facets)
+        && let Some(plan) = named_research_plan(&anchors, facets, index)
     {
         return Some(plan);
     }
@@ -3025,7 +3053,7 @@ impl HumanGovernanceService {
             ScopedSearchPlan::ScopeEffectBinding(effect) => {
                 Some(ClosedWorkRelation::ScopeEffectBinding(*effect))
             }
-            ScopedSearchPlan::NamedResults { .. } => None,
+            ScopedSearchPlan::NamedResearch { .. } => None,
         };
         if let Some(closed) = closed {
             return Box::pin(self.read_closed_work(
@@ -3038,7 +3066,12 @@ impl HumanGovernanceService {
             ))
             .await;
         }
-        let ScopedSearchPlan::NamedResults { results, ordinary } = plan else {
+        let ScopedSearchPlan::NamedResearch {
+            runs,
+            results,
+            ordinary,
+        } = plan
+        else {
             return None;
         };
         let runtime = self.runtime_snapshot.as_ref()?;
@@ -3062,6 +3095,21 @@ impl HumanGovernanceService {
                 Ok(()) => admitted.rows.push(row.clone()),
                 Err(export::Failure::Denied) => {}
                 Err(_) => admitted.access_gap = true,
+            }
+        }
+        for &(revision, current_only) in runs {
+            if let Some(proof) = Box::pin(access.named_run_lookup(
+                selection,
+                revision,
+                current_only,
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await
+            {
+                admitted.rows.extend(proof.rows);
+                admitted.path.rows.extend(proof.path.rows);
+                admitted.archive_gap |= proof.archive_gap;
             }
         }
         for &(revision, current_only) in results {
@@ -3202,22 +3250,22 @@ impl HumanGovernanceService {
                     .map(|id| source_target_observation(id).map(|id| id.to_string()))
                     .collect::<Option<BTreeSet<_>>>()
             });
-        let (kind, anchors) = if let Some(sources) = sources {
-            (
-                "source_observation",
-                sources.into_iter().collect::<Vec<_>>(),
-            )
+        let (anchors, source_only) = if let Some(sources) = sources {
+            (sources.into_iter().collect::<Vec<_>>(), true)
         } else {
+            use evertrace_domain::ids::ExperimentRunId;
             if selection == MemoryScopeSelection::Global {
                 return None;
             }
-            let results = named_result_targets(text, facets)?;
-            if results.iter().any(|id| {
-                id.parse::<RevisionId>().is_err() && id.parse::<ResultEvidenceId>().is_err()
+            let anchors = named_research_targets(text, facets)?;
+            if anchors.iter().any(|id| {
+                id.parse::<RevisionId>().is_err()
+                    && id.parse::<ResultEvidenceId>().is_err()
+                    && id.parse::<ExperimentRunId>().is_err()
             }) {
                 return None;
             }
-            ("result_evidence", results.into_owned())
+            (anchors.into_owned(), false)
         };
         let mut rows = std::collections::BTreeMap::new();
         for key in &anchors {
@@ -3247,18 +3295,21 @@ impl HumanGovernanceService {
                 return None;
             };
             let row = context.selected?;
-            if context.state.frontier != frontier || row.object_kind.as_deref() != Some(kind) {
+            let kind = row.object_kind.as_deref();
+            if context.state.frontier != frontier {
                 return None;
             }
-            if kind == "result_evidence" {
-                rows.insert(row.row_id.clone(), row);
-            } else {
+            if source_only && kind == Some("source_observation") {
                 rows.extend(
                     context
                         .rows
                         .into_iter()
                         .map(|row| (row.row_id.clone(), row)),
                 );
+            } else if !source_only && matches!(kind, Some("experiment_run" | "result_evidence")) {
+                rows.insert(row.row_id.clone(), row);
+            } else {
+                return None;
             }
         }
         let (ledger, scope) = self
@@ -3274,11 +3325,11 @@ impl HumanGovernanceService {
             frontier,
             rows: rows.into_values().chain(ledger).collect(),
         };
-        if kind == "result_evidence" {
-            // Incomplete records outside the named-result plan still use the corpus route.
+        if !source_only {
+            // Other research records still use the regular corpus route.
             let index =
                 export::SearchReadIndex::new(&snapshot, facets, selection, deadline).ok()?;
-            named_result_plan(&anchors, facets, &index)?;
+            named_research_plan(&anchors, facets, &index)?;
         }
         Some(snapshot)
     }
@@ -4819,10 +4870,10 @@ impl HumanGovernanceService {
             && context.query_facets.temporal_qualifiers.is_empty();
         let latest = context.query_facets.answer_shape == Some(AnswerShape::Latest);
         let unqualified_latest = latest && context.query_facets.temporal_qualifiers.is_empty();
-        let result_timeline = validity_timeline
+        let research_timeline = validity_timeline
             && matches!(
                 work_plan.as_ref(),
-                Some(ScopedSearchPlan::NamedResults { .. })
+                Some(ScopedSearchPlan::NamedResearch { .. })
             );
         let ordering = requested_ordering(&context.query_facets.temporal_qualifiers);
         let supersession_order = ordering == Some(TemporalOrdering::Supersession);
@@ -4870,7 +4921,7 @@ impl HumanGovernanceService {
             let validity = (validity_query || validity_timeline)
                 .then(|| atom_validity(&index, reference))
                 .flatten();
-            let revision_order = (unqualified_latest || supersession_order || result_timeline)
+            let revision_order = (unqualified_latest || supersession_order || research_timeline)
                 .then(|| object_revision_order(&index, reference))
                 .flatten();
             (validity.is_some() || revision_order.is_some()).then(|| {
@@ -4919,12 +4970,12 @@ impl HumanGovernanceService {
             frontier: snapshot.frontier,
             read: &time_reader,
             readable_refs: time_refs.as_ref(),
-            // A named Result is an object operand, not a source-clock observation.
+            // A named Run or Result is an object operand, not a source-clock observation.
             source_domain: !validity_query
                 && !sequence_query
                 && !matches!(
                     work_plan.as_ref(),
-                    Some(ScopedSearchPlan::NamedResults { .. })
+                    Some(ScopedSearchPlan::NamedResearch { .. })
                 ),
         });
         if let Some(root) = support_request.as_deref() {
