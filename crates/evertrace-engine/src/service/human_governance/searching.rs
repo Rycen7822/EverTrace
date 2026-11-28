@@ -255,6 +255,7 @@ impl ClosedWorkRelation {
                 | WorkRelation::WorkstreamEpisode(_)
                 | WorkRelation::EpisodeAttempt(_)
                 | WorkRelation::WorkstreamAttempt(_)
+                | WorkRelation::ProcedureUsage(..)
         )
         .then_some(Self::Relation(relation))
     }
@@ -2789,6 +2790,29 @@ impl HumanGovernanceService {
                     ..Default::default()
                 })
             }
+            ClosedWorkRelation::Relation(WorkRelation::ProcedureUsage(
+                procedure,
+                usage,
+                evidence,
+            )) => {
+                let worktree = match selection {
+                    MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
+                    _ => None,
+                };
+                let (rows, path) = Box::pin(access.selected_procedure_usage(
+                    (repository?, worktree),
+                    procedure,
+                    usage,
+                    evidence,
+                    (&runtime.cas_dir, archive),
+                ))
+                .await?;
+                Some(ScopedWorkRead {
+                    rows,
+                    path,
+                    ..Default::default()
+                })
+            }
             ClosedWorkRelation::Relation(relation) => {
                 Box::pin(self.read_episode_relation(
                     search,
@@ -2929,18 +2953,6 @@ impl HumanGovernanceService {
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<ScopedWorkRead> {
-        let runtime = self.runtime_snapshot.as_ref()?;
-        let access = SearchReadAccess {
-            writer: &self.writer,
-            authority: RepositoryReadAuthority::retained(report),
-            selected_task: match selection {
-                MemoryScopeSelection::Task { task_id } => Some(task_id),
-                _ => None,
-            },
-            frontier: snapshot.frontier,
-            config_hash: self.effective_config_hash,
-            deadline,
-        };
         let closed = match plan {
             ScopedSearchPlan::Task(relation) => Some(ClosedWorkRelation::Task(*relation)),
             ScopedSearchPlan::Relation(relation) => ClosedWorkRelation::bounded(*relation),
@@ -2960,62 +2972,48 @@ impl HumanGovernanceService {
             ))
             .await;
         }
-        let relation = match plan {
-            ScopedSearchPlan::Relation(relation) => *relation,
-            ScopedSearchPlan::NamedResults { results, ordinary } => {
-                let mut admitted = ScopedWorkRead::default();
-                for &row in ordinary {
-                    match self
-                        .readable_search_row(snapshot, row, index, None, deadline)
-                        .await
-                    {
-                        Ok(()) => admitted.rows.push(row.clone()),
-                        Err(export::Failure::Denied) => {}
-                        Err(_) => admitted.access_gap = true,
-                    }
-                }
-                for &(revision, current_only) in results {
-                    if let Some(proof) = Box::pin(access.named_result_lookup(
-                        selection,
-                        revision,
-                        current_only,
-                        &runtime.cas_dir,
-                        archive,
-                    ))
-                    .await
-                    {
-                        admitted.rows.extend(proof.rows);
-                        admitted.path.rows.extend(proof.path.rows);
-                        admitted.archive_gap |= proof.archive_gap;
-                    }
-                }
-                return Some(admitted);
-            }
-            _ => return None,
+        let ScopedSearchPlan::NamedResults { results, ordinary } = plan else {
+            return None;
         };
-        if let WorkRelation::ProcedureUsage(procedure, usage, evidence) = relation {
-            let shard = match selection {
-                MemoryScopeSelection::Repository { repository_id } => (repository_id, None),
-                MemoryScopeSelection::Worktree { worktree_id } => {
-                    (shard_repository?, Some(worktree_id))
-                }
-                _ => return None,
-            };
-            let (rows, path) = Box::pin(access.selected_procedure_usage(
-                shard,
-                procedure,
-                usage,
-                evidence,
-                (&runtime.cas_dir, archive),
-            ))
-            .await?;
-            return Some(ScopedWorkRead {
-                rows,
-                path,
-                ..Default::default()
-            });
+        let runtime = self.runtime_snapshot.as_ref()?;
+        let access = SearchReadAccess {
+            writer: &self.writer,
+            authority: RepositoryReadAuthority::retained(report),
+            selected_task: match selection {
+                MemoryScopeSelection::Task { task_id } => Some(task_id),
+                _ => None,
+            },
+            frontier: snapshot.frontier,
+            config_hash: self.effective_config_hash,
+            deadline,
+        };
+        let mut admitted = ScopedWorkRead::default();
+        for &row in ordinary {
+            match self
+                .readable_search_row(snapshot, row, index, None, deadline)
+                .await
+            {
+                Ok(()) => admitted.rows.push(row.clone()),
+                Err(export::Failure::Denied) => {}
+                Err(_) => admitted.access_gap = true,
+            }
         }
-        None
+        for &(revision, current_only) in results {
+            if let Some(proof) = Box::pin(access.named_result_lookup(
+                selection,
+                revision,
+                current_only,
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await
+            {
+                admitted.rows.extend(proof.rows);
+                admitted.path.rows.extend(proof.path.rows);
+                admitted.archive_gap |= proof.archive_gap;
+            }
+        }
+        Some(admitted)
     }
 
     async fn check_closed_work_cursor(
