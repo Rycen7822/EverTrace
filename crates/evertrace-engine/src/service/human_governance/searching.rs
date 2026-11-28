@@ -1023,36 +1023,37 @@ fn source_receipt(
     source_archive(index, reference).map(|(receipt, _)| receipt)
 }
 
-// Only an explicitly selected and readable source can explain absent searchable text.
-fn unavailable_exact_source_text(
-    query: &HumanSearchQuery,
-    protected_query: &str,
+enum ExactSourceReview {
+    Filtered(String),
+    TextUnavailable(String),
+}
+
+// A readable archive can explain an empty result even when it has no searchable text.
+fn review_exact_source(
+    context: &SearchContext,
+    selection: MemoryScopeSelection,
     readable: &BTreeSet<String>,
-    index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
-) -> Option<String> {
-    if query.facets.answer_shape != Some(AnswerShape::SourceSnippet)
-        || query.facets.object_kind.is_some()
-        || query.facets.record_states.is_some()
-        || query.facets.lifecycle_boundary != LifecycleBoundary::Any
+    index: &export::SearchReadIndex<'_>,
+) -> Option<ExactSourceReview> {
+    let facets = &context.query_facets;
+    if facets.answer_shape != Some(AnswerShape::SourceSnippet)
+        || facets.object_kind.is_some()
+        || facets.record_states.is_some()
+        || facets.lifecycle_boundary != LifecycleBoundary::Any
+        || context.unverified_hard_constraint()
     {
         return None;
     }
-    let reference = protected_query.trim();
+    let reference = crate::search::exact_query_reference(context)?;
     reference
         .parse::<evertrace_domain::ids::SourceObservationId>()
         .ok()?;
-    let exclusions = &query.facets.explicit_exclusions;
-    if !readable.contains(reference) || exclusions.iter().any(|excluded| excluded == reference) {
+    if !readable.contains(reference) || facets.explicit_exclusions.iter().any(|id| id == reference)
+    {
         return None;
     }
     let (receipt, observation) = source_archive(index, reference)?;
-    if query.facets.source_boundary.is_some_and(|boundary| {
-        crate::search::evidence_source_role(boundary)
-            .is_none_or(|(role, _)| role != observation.source_role)
-    }) {
-        return None;
-    }
-    let in_scope = match query.selection {
+    let in_scope = match selection {
         MemoryScopeSelection::All => true,
         MemoryScopeSelection::Global => {
             receipt.task_id.is_none()
@@ -1068,14 +1069,29 @@ fn unavailable_exact_source_text(
         }
         MemoryScopeSelection::Unassigned => false,
     };
+    if !in_scope || receipt.capture_completeness != observation.capture_completeness {
+        return None;
+    }
+    let wrong_role = match facets.source_boundary {
+        Some(boundary) => {
+            crate::search::evidence_source_role(boundary)?.0 != observation.source_role
+        }
+        None => false,
+    };
+    if wrong_role
+        || facets
+            .capture_completeness
+            .is_some_and(|wanted| wanted != observation.capture_completeness)
+    {
+        return Some(ExactSourceReview::Filtered(reference.to_owned()));
+    }
     use evertrace_domain::evidence::ProtectedPresentation;
-    (in_scope
-        && (receipt.unsupported_record_classification.is_some()
-            || matches!(
-                receipt.protected_presentation,
-                Some(ProtectedPresentation::Unavailable { .. })
-            )))
-    .then(|| reference.to_owned())
+    (receipt.unsupported_record_classification.is_some()
+        || matches!(
+            receipt.protected_presentation,
+            Some(ProtectedPresentation::Unavailable { .. })
+        ))
+    .then(|| ExactSourceReview::TextUnavailable(reference.to_owned()))
 }
 
 fn source_predecessor(
@@ -3266,8 +3282,6 @@ impl HumanGovernanceService {
             if budget.latency_us_remaining == 0 {
                 return Err(HumanGovernanceError::Store);
             }
-            let exact_text_gap =
-                unavailable_exact_source_text(&query, &protected.text, &refs, &index);
             let context = SearchContext {
                 query_anchor: QueryAnchor::unavailable(),
                 execution: None,
@@ -3650,6 +3664,16 @@ impl HumanGovernanceService {
                 .with_semantic_resolution(std::sync::Arc::clone(&semantics))
                 .with_validated_frontier(snapshot.frontier)
                 .with_method_proposals(proposals);
+            let exact_text_gap = match review_exact_source(&context, query.selection, &refs, &index)
+            {
+                Some(ExactSourceReview::Filtered(reference)) => {
+                    checks.insert(reference.clone());
+                    production = production.with_exact_source_nonmatch(reference);
+                    None
+                }
+                Some(ExactSourceReview::TextUnavailable(reference)) => Some(reference),
+                None => None,
+            };
             let mut assignment_inputs = AssignmentInputs::new();
             if let Some(states) = &facets.record_states {
                 let (selection, inputs) = Box::pin(search_state_selection(
