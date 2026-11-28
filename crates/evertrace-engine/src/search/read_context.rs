@@ -984,8 +984,8 @@ pub(crate) fn operation_binding_read<'a>(
     .then_some(read)
 }
 
-/// Nominate one recorded physical shard independently of WorkBinding. The caller rechecks
-/// access and archive closure. The persisted relation channel covers the current physical revision only.
+/// Nominate the current physical revision in one recorded shard, independently of WorkBinding.
+/// The caller rechecks access and archive closure.
 pub(crate) fn repository_operation_read<'a>(
     selection: evertrace_domain::query::MemoryScopeSelection,
     facets: &evertrace_domain::query::QueryFacetSet,
@@ -994,19 +994,13 @@ pub(crate) fn repository_operation_read<'a>(
     use evertrace_domain::query::{
         MemoryScopeSelection as Scope, TemporalMode, parse_operation_revision,
     };
-    let relation = facets
-        .relation_requirements
-        .iter()
-        .any(|kind| kind == super::OPERATION_EFFECT_RELATION);
-    let state_lookup = facets.relation_requirements.is_empty()
-        && facets.record_states.as_ref().is_some_and(|states| {
-            states.operation_pairing.is_some()
-                || states.operation_correlation.is_some()
-                || states.work_assignment.is_some()
-        });
     if !matches!(selection, Scope::Repository { .. } | Scope::Worktree { .. })
         || !facets.temporal_qualifiers.is_empty()
-        || !(relation || state_lookup)
+        || (!facets.relation_requirements.is_empty()
+            && !facets
+                .relation_requirements
+                .iter()
+                .any(|kind| kind == super::OPERATION_EFFECT_RELATION))
     {
         return None;
     }
