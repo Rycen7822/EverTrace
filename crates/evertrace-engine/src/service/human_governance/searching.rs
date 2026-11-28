@@ -382,6 +382,15 @@ fn named_result_plan<'a>(
             ordinary.push(row);
         }
     }
+    if facets.temporal_qualifiers.is_empty()
+        && matches!(
+            facets.answer_shape,
+            Some(AnswerShape::Timeline | AnswerShape::Latest)
+        )
+        && !ordinary.is_empty()
+    {
+        return None; // Keep mixed default time queries on the general operand path.
+    }
     if results.is_empty()
         && !recorded_partial
         && (!typed || anchors.iter().any(|id| index.contains_key(id.as_str())))
@@ -431,7 +440,16 @@ fn named_result_targets<'a>(
 ) -> Option<std::borrow::Cow<'a, [String]>> {
     let object_kind = facets.object_kind.as_deref();
     let uses_result_endpoints = match (facets.answer_shape, facets.temporal_qualifiers.as_slice()) {
-        (None | Some(AnswerShape::SourceSnippet | AnswerShape::EntityList), []) => true,
+        (
+            None
+            | Some(
+                AnswerShape::SourceSnippet
+                | AnswerShape::EntityList
+                | AnswerShape::Timeline
+                | AnswerShape::Latest,
+            ),
+            [],
+        ) => true,
         (Some(AnswerShape::Count), []) => facets.count_unit() == Some(CountUnit::ObjectRevision),
         (
             Some(AnswerShape::Timeline | AnswerShape::Latest | AnswerShape::TemporalComparison),
@@ -4759,6 +4777,11 @@ impl HumanGovernanceService {
             && context.query_facets.temporal_qualifiers.is_empty();
         let latest = context.query_facets.answer_shape == Some(AnswerShape::Latest);
         let unqualified_latest = latest && context.query_facets.temporal_qualifiers.is_empty();
+        let result_timeline = validity_timeline
+            && matches!(
+                work_plan.as_ref(),
+                Some(ScopedSearchPlan::NamedResults { .. })
+            );
         let ordering = requested_ordering(&context.query_facets.temporal_qualifiers);
         let supersession_order = ordering == Some(TemporalOrdering::Supersession);
         let sequence_order = ordering == Some(TemporalOrdering::SourceSequence);
@@ -4805,7 +4828,7 @@ impl HumanGovernanceService {
             let validity = (validity_query || validity_timeline)
                 .then(|| atom_validity(&index, reference))
                 .flatten();
-            let revision_order = (unqualified_latest || supersession_order)
+            let revision_order = (unqualified_latest || supersession_order || result_timeline)
                 .then(|| object_revision_order(&index, reference))
                 .flatten();
             (validity.is_some() || revision_order.is_some()).then(|| {

@@ -1564,8 +1564,19 @@ impl GroundedEvidenceView {
         let membership_known = operands
             .iter()
             .all(|candidate| candidate.satisfies_temporal_scope(qualifiers));
+        // The surviving members cannot settle Latest if a named operand was lost.
+        let named_domain_known = self.evidence_need.target.iter().all(|target| {
+            operands
+                .iter()
+                .any(|candidate| candidate.matches_reference(target))
+                || candidates.iter().any(|candidate| {
+                    candidate.matches_reference(target)
+                        && !candidate.conflicted
+                        && candidate.temporal_match(qualifiers) == Some(false)
+                })
+        });
         let relations = self.relation_clauses();
-        let order = (self.conflicts.is_empty() && membership_known)
+        let order = (self.conflicts.is_empty() && membership_known && named_domain_known)
             .then(|| latest_order(&operands, candidates, qualifiers, &relations))
             .flatten();
         Some(GroundedLatest {
@@ -4946,8 +4957,10 @@ impl HumanSearchPage {
                         matches!(
                             view.evidence_need.answer_shape,
                             Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
-                        ) || requested_ordering(&view.evidence_need.temporal_scope.qualifiers)
-                            == Some(TemporalOrdering::Supersession)
+                        ) || (view.evidence_need.answer_shape == Some(AnswerShape::Timeline)
+                            && candidate.object_kind.as_deref() == Some("result_evidence"))
+                            || requested_ordering(&view.evidence_need.temporal_scope.qualifiers)
+                                == Some(TemporalOrdering::Supersession)
                     });
                 let source = candidate.row_variant == SearchCandidateVariant::EvidenceSurface
                     && position.sequence
