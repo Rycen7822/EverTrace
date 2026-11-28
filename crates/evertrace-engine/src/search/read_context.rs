@@ -1900,14 +1900,14 @@ impl SearchReadAccess<'_> {
 
     pub(crate) async fn selected_lineage(
         &self,
-        id: evertrace_domain::ids::WorktreeTransitionId,
-        version: Option<u32>,
+        (id, version): (evertrace_domain::ids::WorktreeTransitionId, Option<u32>),
         (repository, worktree): (
             evertrace_domain::ids::RepositoryId,
             Option<evertrace_domain::ids::WorktreeId>,
         ),
-        verification: bool,
-    ) -> Option<(LineageQuery, Vec<ObjectRow>, RelationRead)> {
+        requested: [bool; 2],
+        current_only: bool,
+    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
         let key = id.to_string();
         // A correction can add separately protected evidence. The exact old
         // revision is authorized against its own closure, not its successor's.
@@ -1922,17 +1922,19 @@ impl SearchReadAccess<'_> {
         };
         let revision = context.selected.as_ref()?.current_revision_id.clone()?;
         let current = context.selected_revision_current?;
+        if current_only && !current {
+            return None;
+        }
         let query = LineageQuery {
             repository,
             worktree,
             revision,
             current,
-            requested: [!verification, true],
-            verification,
-            current_only: version.is_none(),
+            requested,
+            verification: false,
+            current_only,
         };
-        let (rows, path) = self.lineage_operands(&query, context).await?;
-        Some((query, rows, path))
+        self.lineage_operands(&query, context).await
     }
 
     /// Read only the nominated Transition and its immutable snapshot coordinates, not Worktree current pointers.

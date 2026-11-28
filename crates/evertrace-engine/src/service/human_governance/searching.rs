@@ -191,6 +191,13 @@ enum ClosedWorkRelation {
     Task(TaskRelation),
     Relation(WorkRelation),
     ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
+    Transition {
+        id: evertrace_domain::ids::WorktreeTransitionId,
+        version: Option<u32>,
+        requested: [bool; 2],
+        verification: bool,
+        current_only: bool,
+    },
 }
 
 impl ClosedWorkRelation {
@@ -207,6 +214,33 @@ impl ClosedWorkRelation {
         }
         if let Some(effect) = scope_effect_binding_anchor(selection, text, facets) {
             return Some(Self::ScopeEffectBinding(effect));
+        }
+        let kinds = &facets.relation_requirements;
+        let requested = LINEAGE_RELATIONS.map(|kind| kinds.iter().any(|value| value == kind));
+        if matches!(
+            selection,
+            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+        ) && matches!(
+            facets.temporal_mode,
+            TemporalMode::Current | TemporalMode::Any
+        ) && requested.into_iter().any(|included| included)
+            && kinds.iter().all(|kind| {
+                LINEAGE_RELATIONS.contains(&kind.as_str()) || kind == SNAPSHOT_VERIFICATION_RESULT
+            })
+        {
+            let anchor = closed_exact_anchor(text, facets)?;
+            let (id, version) = parse_transition_revision(anchor)
+                .map(|(id, version)| (id, Some(version)))
+                .or_else(|| anchor.parse().ok().map(|id| (id, None)))?;
+            return Some(Self::Transition {
+                id,
+                version,
+                requested,
+                verification: kinds
+                    .iter()
+                    .any(|kind| kind == SNAPSHOT_VERIFICATION_RESULT),
+                current_only: facets.temporal_mode == TemporalMode::Current,
+            });
         }
         Self::bounded(scoped_work_anchor(selection, text, facets)?)
     }
@@ -230,6 +264,7 @@ impl ClosedWorkRelation {
             Self::Task(relation) => relation.kinds(),
             Self::Relation(relation) => relation.kinds(),
             Self::ScopeEffectBinding(_) => &[BINDING_EFFECT_RELATION],
+            Self::Transition { .. } => &[],
         }
     }
 }
@@ -2581,7 +2616,7 @@ impl HumanGovernanceService {
         &self,
         search: &evertrace_store::SearchIndex,
         (selection, relation): (MemoryScopeSelection, ClosedWorkRelation),
-        frontier: u64,
+        (frontier, repository): (u64, Option<RepositoryId>),
         report: Option<&evertrace_codex::HostProbeReport>,
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
@@ -2713,6 +2748,46 @@ impl HumanGovernanceService {
                     Some(id) => scope_effect_binding_path(proof, id),
                     None => Some(proof),
                 }
+            }
+            ClosedWorkRelation::Transition {
+                id,
+                version,
+                requested,
+                verification,
+                current_only,
+            } => {
+                let repository = repository?;
+                let worktree = match selection {
+                    MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
+                    _ => None,
+                };
+                let Some((mut rows, mut path)) = Box::pin(access.selected_lineage(
+                    (id, version),
+                    (repository, worktree),
+                    requested,
+                    current_only,
+                ))
+                .await
+                else {
+                    return Some(ScopedWorkRead::default());
+                };
+                if verification {
+                    rows.extend(
+                        Box::pin(access.verify_lineage(
+                            (repository, current_only),
+                            &mut path,
+                            NATIVE_SEARCH_CANDIDATES as usize,
+                            &runtime.cas_dir,
+                            archive,
+                        ))
+                        .await,
+                    );
+                }
+                Some(ScopedWorkRead {
+                    rows,
+                    path,
+                    ..Default::default()
+                })
             }
             ClosedWorkRelation::Relation(relation) => {
                 Box::pin(self.read_episode_relation(
@@ -2878,7 +2953,7 @@ impl HumanGovernanceService {
             return Box::pin(self.read_closed_work(
                 search,
                 (selection, closed),
-                snapshot.frontier,
+                (snapshot.frontier, shard_repository),
                 report,
                 archive,
                 deadline,
@@ -2978,7 +3053,7 @@ impl HumanGovernanceService {
         let Some(proof) = Box::pin(self.read_closed_work(
             &search,
             (selection, relation),
-            cursor.frontier,
+            (cursor.frontier, repository.ok().flatten()),
             report,
             &mut cursor.relation_archive_budget,
             deadline,
@@ -3354,7 +3429,7 @@ impl HumanGovernanceService {
         let proof = Box::pin(self.read_closed_work(
             search,
             (query.selection, relation),
-            frontier,
+            (frontier, repository),
             report.as_ref(),
             &mut archive,
             deadline,
@@ -3415,7 +3490,7 @@ impl HumanGovernanceService {
         let current = Box::pin(self.read_closed_work(
             search,
             (query.selection, relation),
-            frontier,
+            (frontier, repository),
             current_report.as_ref(),
             &mut archive,
             deadline,

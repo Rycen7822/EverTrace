@@ -1421,12 +1421,18 @@ impl McpActionService {
                     }
                     _ => return None,
                 };
-                let (query, mut rows, mut path) =
-                    Box::pin(access.selected_lineage(id, version, shard, verification)).await?;
+                let current_only = version.is_none();
+                let (mut rows, mut path) = Box::pin(access.selected_lineage(
+                    (id, version),
+                    shard,
+                    [!verification, true],
+                    current_only,
+                ))
+                .await?;
                 if verification {
                     rows.extend(
                         Box::pin(access.verify_lineage(
-                            (query.repository, query.current_only),
+                            (shard.0, current_only),
                             &mut path,
                             slots,
                             &self.runtime_snapshot.cas_dir,
