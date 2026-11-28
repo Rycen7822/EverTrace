@@ -13,7 +13,7 @@ use crate::search::read_context::{
     check_relation_archive, check_research_archive, current_operation_binding,
     current_search_revision, current_workstream_episode, global_support_path,
     operation_binding_read, recorded_native_partial_result, recorded_operation_correlation,
-    repository_operation_read, search_observation_access,
+    repository_operation_read, search_observation_access, support_observation_roots,
 };
 
 use crate::search::{
@@ -4234,11 +4234,34 @@ impl HumanGovernanceService {
             }
             Some(offered)
         };
+        let support_request = support_anchor(selection, &protected.text, facets).map(str::to_owned);
+        let support_evidence = facets
+            .relation_requirements
+            .iter()
+            .any(|kind| kind == SUPPORT_CONTRACT_EVIDENCE);
+        let support_sources = support_request
+            .as_deref()
+            .filter(|_| {
+                facets.polarity == Polarity::Positive
+                    && facets.scope_boundary.is_none()
+                    && facets.record_states.is_none()
+                    && protected.protected_facets.is_empty()
+                    && query.text == protected.text
+            })
+            .and_then(|root| {
+                support_observation_roots(&snapshot, &index, root, support_evidence, deadline)
+            });
         let offered_source = |row: &ObjectRow| {
             row.object_kind.as_deref() != Some("source_observation")
-                || match &lexical_sources {
-                    Some(sources) => sources.contains(row.row_id.as_str()),
-                    None => !scoped_lexical || surface_for(row).is_none_or(in_scope),
+                || if let Some(sources) = &support_sources {
+                    row.object_id
+                        .as_ref()
+                        .is_some_and(|id| sources.contains(id))
+                } else {
+                    match &lexical_sources {
+                        Some(sources) => sources.contains(row.row_id.as_str()),
+                        None => !scoped_lexical || surface_for(row).is_none_or(in_scope),
+                    }
                 }
         };
         let candidates = || Box::new(snapshot.data_rows().filter(|row| offered_source(row)));
@@ -4571,12 +4594,7 @@ impl HumanGovernanceService {
             )
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        let support_request = support_anchor(
-            query.selection,
-            &context.protected_query,
-            &context.query_facets,
-        );
-        let support_read = if let Some(anchor) = support_request {
+        let support_read = if let Some(anchor) = support_request.as_deref() {
             let access = crate::search::read_context::SearchReadAccess {
                 writer: &self.writer,
                 authority: RepositoryReadAuthority::retained(report.as_ref()),
@@ -4589,11 +4607,7 @@ impl HumanGovernanceService {
                 &index,
                 &refs,
                 anchor,
-                context
-                    .query_facets
-                    .relation_requirements
-                    .iter()
-                    .any(|kind| kind == SUPPORT_CONTRACT_EVIDENCE),
+                support_evidence,
                 context.budget.candidates_remaining as usize,
                 &access,
             )
@@ -4885,7 +4899,7 @@ impl HumanGovernanceService {
                     Some(ScopedSearchPlan::NamedResults { .. })
                 ),
         });
-        if let Some(root) = support_request {
+        if let Some(root) = support_request.as_deref() {
             // An exact support trace admits only the nominated operand and proven edge endpoints.
             let operands = support
                 .iter()

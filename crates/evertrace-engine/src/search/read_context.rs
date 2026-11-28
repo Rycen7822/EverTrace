@@ -1365,6 +1365,64 @@ impl ScopedWorkRead {
     }
 }
 
+/// Nominate direct observations for a closed support trace, not its authority closure.
+pub(crate) fn support_observation_roots(
+    snapshot: &evertrace_store::ProjectionSnapshot,
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+    successor: &str,
+    include_evidence: bool,
+    deadline: Instant,
+) -> Option<BTreeSet<String>> {
+    use evertrace_domain::query::METADATA_READ_LIMIT;
+    let root = exact_support_revision(index, successor)?;
+    if !matches!(
+        root.object_kind.as_deref(),
+        Some("atom_revision" | "procedure_revision" | "core_membership")
+    ) {
+        return None;
+    }
+    let mut sources = BTreeSet::new();
+    for row in snapshot.data_rows() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match row.object_kind.as_deref() {
+            // Recall may interpret other readable revisions in their original execution context.
+            Some("recall_need" | evertrace_store::projections::RECALL_TRIGGER_INDEX_KIND) => {
+                return None;
+            }
+            Some("global_support_contract") if include_evidence => {
+                let JournalPayload::GlobalSupportContractRecorded(contract) =
+                    serde_json::from_str(row.payload_json.as_deref()?).ok()?
+                else {
+                    return None;
+                };
+                if contract.successor_revision_or_membership_ref != successor {
+                    continue;
+                }
+                for revision in &contract.support_revision_refs {
+                    let Some(row) = exact_support_revision(index, &revision.to_string())
+                        .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))
+                    else {
+                        continue;
+                    };
+                    let JournalPayload::AtomRecorded(atom) =
+                        serde_json::from_str(row.payload_json.as_deref()?).ok()?
+                    else {
+                        return None;
+                    };
+                    sources.extend(atom.source_observation_refs.iter().map(ToString::to_string));
+                    if sources.len() > usize::from(METADATA_READ_LIMIT) {
+                        return None;
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Some(sources)
+}
+
 /// Resolve the frozen contract and current validation for one explicitly selected successor.
 /// The caller still checks the archive of every eligible support revision before exposing hop two.
 pub(crate) async fn global_support_path(
@@ -1407,13 +1465,20 @@ fn exact_support_operand<'a>(
     readable: &BTreeSet<String>,
     revision: &str,
 ) -> Option<&'a ObjectRow> {
+    exact_support_revision(index, revision).filter(|_| readable.contains(revision))
+}
+
+fn exact_support_revision<'a>(
+    index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
+    revision: &str,
+) -> Option<&'a ObjectRow> {
     let mut rows = index
         .get(revision)?
         .iter()
         .copied()
         .filter(|row| row.current_revision_id.as_deref() == Some(revision));
     let row = rows.next()?;
-    (readable.contains(revision) && rows.next().is_none()).then_some(row)
+    rows.next().is_none().then_some(row)
 }
 
 fn support_relations(
