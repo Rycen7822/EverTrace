@@ -11,9 +11,9 @@ use crate::search::read_context::{
     ATTEMPT_RUN_RELATION, LINEAGE_RELATIONS, LineageQuery, OperationRead, RUN_RESULT_RELATION,
     RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchAssignments, SearchReadAccess,
     check_relation_archive, check_research_archive, current_operation_binding,
-    current_search_revision, current_workstream_episode, episode_assignment_sources,
-    global_support_path, operation_binding_read, recorded_native_partial_result,
-    recorded_operation_correlation, repository_operation_read, search_observation_access,
+    current_search_revision, current_workstream_episode, global_support_path,
+    operation_binding_read, recorded_native_partial_result, recorded_operation_correlation,
+    repository_operation_read, search_observation_access,
 };
 
 use crate::search::{
@@ -218,6 +218,9 @@ impl ClosedWorkRelation {
                 | WorkRelation::OperationEffects(..)
                 | WorkRelation::OperationBinding(_)
                 | WorkRelation::SnapshotVerification { .. }
+                | WorkRelation::WorkstreamEpisode(_)
+                | WorkRelation::EpisodeAttempt(_)
+                | WorkRelation::WorkstreamAttempt(_)
         )
         .then_some(Self::Relation(relation))
     }
@@ -2711,8 +2714,133 @@ impl HumanGovernanceService {
                     None => Some(proof),
                 }
             }
-            ClosedWorkRelation::Relation(_) => None,
+            ClosedWorkRelation::Relation(relation) => {
+                Box::pin(self.read_episode_relation(
+                    search,
+                    &access,
+                    (selection, relation),
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await
+            }
         }
+    }
+
+    async fn read_episode_relation(
+        &self,
+        search: &evertrace_store::SearchIndex,
+        access: &SearchReadAccess<'_>,
+        (selection, relation): (MemoryScopeSelection, WorkRelation),
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<ScopedWorkRead> {
+        use crate::search::read_context::named_assignment_attempt;
+        use evertrace_domain::error::ErrorCode;
+        let mut proof = ScopedWorkRead::default();
+        proof.path.missing.extend(relation.kinds());
+        let (episode_id, workstream) = match relation {
+            WorkRelation::EpisodeAttempt(id) => (id, None),
+            WorkRelation::WorkstreamEpisode(id) | WorkRelation::WorkstreamAttempt(id) => {
+                let (row, stream, sources) =
+                    match Box::pin(access.checked_workstream(id, cas_dir, archive)).await {
+                        Ok(checked) => checked,
+                        Err(evertrace_domain::error::ErrorCode::NotFound) => {
+                            proof.archive_gap = true;
+                            return Some(proof);
+                        }
+                        Err(_) => return None,
+                    };
+                if !assignment_row_in_scope(&row, selection) {
+                    return None;
+                }
+                proof.archive_sources = sources;
+                proof.rows.push(row);
+                let Some(id) = stream.active_episode_id else {
+                    return Some(proof);
+                };
+                (id, Some(stream))
+            }
+            _ => return None,
+        };
+        let episode_ref = episode_id.to_string();
+        let Some((row, episode)) = Box::pin(access.checked_work_episode(episode_id))
+            .await
+            .filter(|(row, _)| assignment_row_in_scope(row, selection))
+        else {
+            return Some(proof);
+        };
+        if let Some(stream) = workstream {
+            if !current_workstream_episode(&stream, &episode) {
+                return Some(proof);
+            }
+            proof.path.edges.push((
+                episode_ref.clone(),
+                stream.workstream_id.to_string(),
+                WORKSTREAM_EPISODE_RELATION.into(),
+            ));
+            proof.path.missing.remove(WORKSTREAM_EPISODE_RELATION);
+        }
+        proof
+            .path
+            .rows
+            .push(evertrace_store::query::canonical_work_episode_source(&row, true).ok()?);
+        proof.rows.push(row);
+        if matches!(relation, WorkRelation::WorkstreamEpisode(_)) {
+            return Some(proof);
+        }
+        let slots = (NATIVE_SEARCH_CANDIDATES as usize).saturating_sub(proof.rows.len());
+        let mut admitted = 0;
+        for id in episode.attempt_ids.iter().take(slots) {
+            if std::time::Instant::now() >= access.deadline {
+                return None;
+            }
+            let key = id.to_string();
+            let member =
+                match Box::pin(access.checked_current_reference(&key, None, "attempt")).await {
+                    Ok(member) => member.selected,
+                    Err(_) => {
+                        proof.access_gap = true;
+                        continue;
+                    }
+                };
+            let Some(row) = member.filter(|row| assignment_row_in_scope(row, selection)) else {
+                continue;
+            };
+            let JournalPayload::AttemptRecorded(attempt) = decode_search_state(&row).ok()? else {
+                return None;
+            };
+            if attempt.attempt_id != *id || !named_assignment_attempt(&attempt, episode_id) {
+                continue;
+            }
+            match Box::pin(access.assigned_attempt_sources(
+                search,
+                &attempt,
+                &proof.archive_sources,
+                cas_dir,
+                archive,
+            ))
+            .await
+            {
+                Ok(Some(sources)) => {
+                    proof.archive_sources.extend(sources);
+                    proof.path.edges.push((
+                        episode_ref.clone(),
+                        key,
+                        EPISODE_ATTEMPT_RELATION.into(),
+                    ));
+                    proof.rows.push(row);
+                    admitted += 1;
+                }
+                Ok(None) => (),
+                Err(ErrorCode::NotFound) => proof.archive_gap = true,
+                Err(_) => proof.access_gap = true,
+            }
+        }
+        if admitted > 0 && admitted == episode.attempt_ids.len() {
+            proof.path.missing.remove(EPISODE_ATTEMPT_RELATION);
+        }
+        Some(proof)
     }
 
     async fn read_scoped_work(
@@ -2812,122 +2940,7 @@ impl HumanGovernanceService {
                 ..Default::default()
             });
         }
-        let mut proof = ScopedWorkRead::default();
-        proof.path.missing.extend(plan.kinds());
-        let (episode_id, workstream) =
-            match relation {
-                WorkRelation::EpisodeAttempt(id) => (id, None),
-                WorkRelation::WorkstreamEpisode(id) | WorkRelation::WorkstreamAttempt(id) => {
-                    let (row, stream, sources) =
-                        match Box::pin(access.checked_workstream(id, &runtime.cas_dir, archive))
-                            .await
-                        {
-                            Ok(checked) => checked,
-                            Err(evertrace_domain::error::ErrorCode::NotFound) => {
-                                proof.archive_gap = true;
-                                return Some(proof);
-                            }
-                            Err(_) => return None,
-                        };
-                    if !assignment_row_in_scope(&row, selection) {
-                        return None;
-                    }
-                    proof.archive_sources = sources;
-                    proof.rows.push(row);
-                    let Some(id) = stream.active_episode_id else {
-                        return Some(proof);
-                    };
-                    (id, Some(stream))
-                }
-                _ => return None,
-            };
-        let episode_ref = episode_id.to_string();
-        let Some((row, episode)) = Box::pin(access.checked_work_episode(episode_id))
-            .await
-            .filter(|(row, _)| assignment_row_in_scope(row, selection))
-        else {
-            return Some(proof);
-        };
-        if let Some(stream) = workstream {
-            if !current_workstream_episode(&stream, &episode) {
-                return Some(proof);
-            }
-            proof.path.edges.push((
-                episode_ref.clone(),
-                stream.workstream_id.to_string(),
-                WORKSTREAM_EPISODE_RELATION.into(),
-            ));
-            proof.path.missing.remove(WORKSTREAM_EPISODE_RELATION);
-        }
-        proof
-            .path
-            .rows
-            .push(evertrace_store::query::canonical_work_episode_source(&row, true).ok()?);
-        proof.rows.push(row);
-        if matches!(relation, WorkRelation::WorkstreamEpisode(_)) {
-            return Some(proof);
-        }
-        let mut count = 0;
-        let slots = (NATIVE_SEARCH_CANDIDATES as usize).saturating_sub(proof.rows.len());
-        for id in episode.attempt_ids.iter().take(slots) {
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            let key = id.to_string();
-            let Some(row) =
-                research_head(index, &key).filter(|row| assignment_row_in_scope(row, selection))
-            else {
-                continue;
-            };
-            let Some(sources) = Box::pin(episode_assignment_sources(
-                search,
-                index,
-                row,
-                &episode_ref,
-                snapshot.frontier,
-                deadline,
-            ))
-            .await
-            else {
-                continue;
-            };
-            let pending: BTreeSet<_> = sources
-                .difference(&proof.archive_sources)
-                .cloned()
-                .collect();
-            if Box::pin(self.readable_search_row(snapshot, row, index, None, deadline))
-                .await
-                .is_err()
-                || !Box::pin(self.search_checks_readable(
-                    snapshot, index, &pending, archive, false, None, deadline,
-                ))
-                .await
-            {
-                proof.access_gap = true;
-                continue;
-            }
-            if pending.iter().any(|id| {
-                id.parse::<evertrace_domain::ids::SourceObservationId>()
-                    .is_ok()
-            }) && !self
-                .retained_relation_archive(&pending, index, archive, deadline)
-                .await
-            {
-                proof.archive_gap = true;
-                continue;
-            }
-            proof.archive_sources.extend(pending);
-            proof
-                .path
-                .edges
-                .push((episode_ref.clone(), key, EPISODE_ATTEMPT_RELATION.into()));
-            proof.rows.push(row.clone());
-            count += 1;
-        }
-        if count > 0 && count == episode.attempt_ids.len() {
-            proof.path.missing.remove(EPISODE_ATTEMPT_RELATION);
-        }
-        Some(proof)
+        None
     }
 
     async fn check_closed_work_cursor(

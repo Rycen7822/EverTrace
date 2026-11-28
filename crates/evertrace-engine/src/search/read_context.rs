@@ -598,50 +598,6 @@ impl LiveEpisodeRead {
     }
 }
 
-/// Explicit Episode membership is not an execution grant. Resolve a currently assigned physical witness.
-pub(crate) async fn episode_assignment_sources(
-    search: &evertrace_store::SearchIndex,
-    index: &BTreeMap<&str, Vec<&ObjectRow>>,
-    attempt_row: &ObjectRow,
-    episode_key: &str,
-    frontier: u64,
-    deadline: Instant,
-) -> Option<BTreeSet<String>> {
-    let fact = |reference: &str, kind: &str| current_search_fact(index, reference, kind);
-    let (head, JournalPayload::AttemptRecorded(attempt)) =
-        fact(attempt_row.object_id.as_deref()?, "attempt")?
-    else {
-        return None;
-    };
-    if head.row_id != attempt_row.row_id
-        || !named_assignment_attempt(&attempt, episode_key.parse().ok()?)
-    {
-        return None;
-    }
-    for reference in &attempt.work_binding_revision_refs {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        let key = reference.to_string();
-        let (_, JournalPayload::WorkBindingRecorded(binding)) = fact(&key, "work_binding")? else {
-            return None;
-        };
-        let operation_key = binding.operation_id.to_string();
-        let revisions = operation_binding_references(search, &operation_key, frontier).await?;
-        let Some(current) =
-            select_operation_binding(binding.operation_id, &revisions, index, frontier, deadline)
-        else {
-            continue;
-        };
-        if current.object_id.as_deref() == Some(key.as_str())
-            && let Some(sources) = current_assignment_witness(index, &attempt, &binding, deadline)
-        {
-            return Some(sources);
-        }
-    }
-    None
-}
-
 pub(crate) fn named_assignment_attempt(
     attempt: &evertrace_domain::work::Attempt,
     episode: evertrace_domain::ids::WorkEpisodeId,
@@ -1756,15 +1712,11 @@ impl SearchReadAccess<'_> {
         })
     }
 
-    /// Use the bounded relation index to nominate a lineage, then verify the selected head.
-    pub(crate) async fn selected_operation_binding(
+    async fn nominated_operation_binding(
         &self,
         search: &evertrace_store::SearchIndex,
         operation: evertrace_domain::ids::OperationId,
-        selection: MemoryScopeSelection,
-        cas_dir: &std::path::Path,
-        archive: &mut RelationArchiveBudget,
-    ) -> Option<ScopedWorkRead> {
+    ) -> Option<ObjectRow> {
         let refs =
             operation_binding_references(search, &operation.to_string(), self.frontier).await?;
         let ids = refs
@@ -1779,9 +1731,78 @@ impl SearchReadAccess<'_> {
             .await
             .ok()??;
         let index = physical_read_index(&rows);
-        let row = select_operation_binding(operation, &refs, &index, self.frontier, self.deadline)?;
-        Box::pin(self.verified_operation_binding(row, selection, (None, None), cas_dir, archive))
+        select_operation_binding(operation, &refs, &index, self.frontier, self.deadline).cloned()
+    }
+
+    /// Use the bounded relation index to nominate a lineage, then verify the selected head.
+    pub(crate) async fn selected_operation_binding(
+        &self,
+        search: &evertrace_store::SearchIndex,
+        operation: evertrace_domain::ids::OperationId,
+        selection: MemoryScopeSelection,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<ScopedWorkRead> {
+        let row = self.nominated_operation_binding(search, operation).await?;
+        Box::pin(self.verified_operation_binding(&row, selection, (None, None), cas_dir, archive))
             .await
+    }
+
+    /// The exact binding supplies the physical and source closure, not a membership assertion.
+    pub(crate) async fn assigned_attempt_sources(
+        &self,
+        search: &evertrace_store::SearchIndex,
+        attempt: &evertrace_domain::work::Attempt,
+        verified: &BTreeSet<String>,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Result<Option<BTreeSet<String>>, ErrorCode> {
+        for id in &attempt.work_binding_revision_refs {
+            let reference = id.to_string();
+            let closure = self
+                .check_record(&reference, &reference, "work_binding")
+                .await?;
+            let row = closure.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
+            let JournalPayload::WorkBindingRecorded(binding) = decode_search_work(row)? else {
+                return Err(ErrorCode::StoreCorrupt);
+            };
+            let Some(current) = self
+                .nominated_operation_binding(search, binding.operation_id)
+                .await
+            else {
+                continue;
+            };
+            if current.object_id.as_deref() != Some(reference.as_str()) {
+                continue;
+            }
+            let index = physical_read_index(&closure.rows);
+            let Some(sources) =
+                current_assignment_witness(&index, attempt, &binding, self.deadline)
+            else {
+                continue;
+            };
+            let pending = sources
+                .difference(verified)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if pending.iter().any(|id| {
+                id.parse::<evertrace_domain::ids::SourceObservationId>()
+                    .is_ok()
+            }) && !check_relation_archive(
+                &pending,
+                self.writer,
+                cas_dir,
+                &index,
+                archive,
+                self.deadline,
+            )
+            .await
+            {
+                return Err(ErrorCode::NotFound);
+            }
+            return Ok(Some(sources));
+        }
+        Ok(None)
     }
 
     /// Read a nominated current binding in the caller's scope. An archive gap carries no endpoints.
