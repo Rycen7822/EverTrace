@@ -1019,7 +1019,8 @@ async function readArchive(controller, scroll = 0) {
       kind: "source_archive",
       query: current.query,
       after: current.after,
-      expected_frontier: current.after ? current.frontier : state.frontier,
+      // Restart the exact archive independently of the catalogue; only a continuation pins the old frontier.
+      expected_frontier: current.after ? current.frontier : null,
     },
     controller.signal,
   );
@@ -1049,7 +1050,7 @@ async function openArchive(query, after = null, parent = null, scroll = 0, front
   state.links = null;
   state.revisions = null;
   state.comparison = null;
-  archive = { query, after, parent, frontier: frontier || state.frontier, next: null };
+  archive = { query, after, parent, frontier, next: null };
   $("detail-body").replaceChildren();
   $("detail-ref").textContent = "";
   try {
