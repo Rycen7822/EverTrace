@@ -1874,14 +1874,14 @@ impl HumanGovernanceService {
         frontier: u64,
         revision: RevisionId,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        if let Some(outcome) = self
-            .web_procedure_suspend_outcome(request, frontier, revision)
-            .await?
-        {
+        let committed = || self.web_procedure_suspend_outcome(request, frontier, revision);
+        if let Some(outcome) = committed().await? {
             return Ok(outcome);
         }
-        let conflict = HumanActionOutcome::Conflict {
-            current_revision_ref: None,
+        let conflict_or_receipt = || async {
+            Ok(committed().await?.unwrap_or(HumanActionOutcome::Conflict {
+                current_revision_ref: None,
+            }))
         };
         let unavailable = HumanActionOutcome::Unavailable {
             reason: "procedure_suspend_unavailable",
@@ -1892,7 +1892,7 @@ impl HumanGovernanceService {
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
         if snapshot.frontier != frontier {
-            return Ok(conflict);
+            return conflict_or_receipt().await;
         }
         let reference = revision.to_string();
         let Some((row, current)) = super::actions::select_object_row(&snapshot, &reference)
@@ -1900,17 +1900,28 @@ impl HumanGovernanceService {
         else {
             return Ok(unavailable);
         };
-        if !current
-            || row.object_kind.as_deref() != Some("procedure_revision")
-            || !self
-                .work_action_record_readable(
-                    frontier,
-                    "procedure_revision",
-                    &reference,
-                    std::time::Instant::now() + presentation::READ_DEADLINE,
-                )
-                .await?
+        if !current || row.object_kind.as_deref() != Some("procedure_revision") {
+            return Ok(unavailable);
+        }
+        if !self
+            .work_action_record_readable(
+                frontier,
+                "procedure_revision",
+                &reference,
+                std::time::Instant::now() + presentation::READ_DEADLINE,
+            )
+            .await?
         {
+            // Another request may commit after the snapshot but before the exact read.
+            let (observed, _) = self
+                .writer
+                .read_handle()
+                .state()
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?;
+            if observed != frontier {
+                return conflict_or_receipt().await;
+            }
             return Ok(unavailable);
         }
         let (state, _) =
@@ -1961,12 +1972,10 @@ impl HumanGovernanceService {
             JournalCommand::new(id, vec![event]).map_err(|_| HumanGovernanceError::Store)?;
         let applied = match self.writer.commit_if_frontier(command, now, frontier).await {
             Ok(result) => result,
-            Err(crate::WriterActorError::StaleFrontier) => {
-                return Ok(self
-                    .web_procedure_suspend_outcome(request, frontier, revision)
-                    .await?
-                    .unwrap_or(conflict));
-            }
+            Err(
+                crate::WriterActorError::StaleFrontier
+                | crate::WriterActorError::IdempotencyConflict,
+            ) => return conflict_or_receipt().await,
             Err(_) => return Err(HumanGovernanceError::Store),
         };
         let [audit] = applied.event_ids.as_slice() else {
