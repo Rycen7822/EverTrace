@@ -103,20 +103,29 @@ fn lineage_anchor(
     })
 }
 
-fn closed_exact_anchor<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a str> {
-    let [anchor] = facets.target_anchors.as_slice() else {
-        return None;
+fn closed_exact_anchors<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a [String]> {
+    let anchors = facets.target_anchors.as_slice();
+    let same_text = match anchors {
+        [] => false,
+        [anchor] => text == anchor,
+        _ => text == anchors.join(" "),
     };
-    (text == anchor
-        && matches!(facets.exact_identifiers.as_slice(), [exact] if exact == anchor)
+    (same_text
+        && anchors == facets.exact_identifiers
         && facets.parse_status == FacetParseStatus::Complete
         && facets.temporal_qualifiers.is_empty()
         && facets.statement_role == StatementRole::Unknown
-        && facets.answer_shape == Some(AnswerShape::SourceSnippet)
         && facets.source_boundary.is_none()
         && facets.condition_literals.is_empty()
         && facets.explicit_exclusions.is_empty())
-    .then_some(anchor)
+    .then_some(anchors)
+}
+
+fn closed_exact_anchor<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a str> {
+    let [anchor] = closed_exact_anchors(text, facets)? else {
+        return None;
+    };
+    (facets.answer_shape == Some(AnswerShape::SourceSnippet)).then_some(anchor)
 }
 
 fn support_anchor<'a>(
@@ -157,26 +166,28 @@ fn task_membership_anchor(
     .then_some(task)
 }
 
-fn verified_result_anchor(
-    anchor: &str,
-    facets: &QueryFacetSet,
-    index: &export::SearchReadIndex<'_>,
-) -> Option<ResearchRelation> {
-    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
-    if !matches!(
-        facets.temporal_mode,
-        TemporalMode::Any | TemporalMode::Current
-    ) || facets.polarity != Polarity::Positive
-        || !facets.relation_requirements.is_empty()
-        || facets
-            .object_kind
-            .as_deref()
-            .is_some_and(|kind| kind != "result_evidence")
-    {
-        return None;
+enum ScopedSearchPlan {
+    Relation(WorkRelation),
+    VerifiedResults(Vec<(RevisionId, bool)>),
+}
+
+impl ScopedSearchPlan {
+    fn kinds(&self) -> &'static [&'static str] {
+        match self {
+            Self::Relation(relation) => relation.kinds(),
+            Self::VerifiedResults(_) => &[],
+        }
     }
+}
+
+fn verified_result_revision(
+    anchor: &str,
+    mode: TemporalMode,
+    index: &export::SearchReadIndex<'_>,
+) -> Option<(RevisionId, bool)> {
+    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
     let (revision, current_only) = if anchor.parse::<RevisionId>().is_ok() {
-        (anchor, facets.temporal_mode == TemporalMode::Current)
+        (anchor, mode == TemporalMode::Current)
     } else {
         (current_search_revision(index, anchor)?, true)
     };
@@ -194,17 +205,44 @@ fn verified_result_anchor(
     (result.revision_id == revision.parse().ok()?
         && result.result_scope == ResultScope::Complete
         && result.completeness == EvidenceCompleteness::Complete)
-        .then_some(ResearchRelation::VerifiedResult {
-            revision: result.revision_id,
-            current_only,
-        })
+        .then_some((result.revision_id, current_only))
+}
+
+fn scoped_search_plan(
+    selection: MemoryScopeSelection,
+    text: &str,
+    facets: &QueryFacetSet,
+    index: &export::SearchReadIndex<'_>,
+) -> Option<ScopedSearchPlan> {
+    let object_kind = facets.object_kind.as_deref();
+    if matches!(
+        facets.answer_shape,
+        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
+    ) && matches!(
+        facets.temporal_mode,
+        TemporalMode::Any | TemporalMode::Current
+    ) && facets.polarity == Polarity::Positive
+        && facets.relation_requirements.is_empty()
+        && object_kind.is_none_or(|kind| kind == "result_evidence")
+        && let Some(anchors) = closed_exact_anchors(text, facets)
+        && let Some(mut targets) = anchors
+            .iter()
+            // A missing ID in a typed query is still a named gap, not permission to broaden the search.
+            .filter(|anchor| object_kind.is_none() || index.contains_key(anchor.as_str()))
+            .map(|anchor| verified_result_revision(anchor, facets.temporal_mode, index))
+            .collect::<Option<Vec<_>>>()
+    {
+        targets.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
+        targets.dedup_by_key(|(revision, _)| *revision);
+        return Some(ScopedSearchPlan::VerifiedResults(targets));
+    }
+    scoped_work_anchor(selection, text, facets).map(ScopedSearchPlan::Relation)
 }
 
 fn scoped_work_anchor(
     selection: MemoryScopeSelection,
     text: &str,
     facets: &QueryFacetSet,
-    index: &export::SearchReadIndex<'_>,
 ) -> Option<WorkRelation> {
     if let Some(task) = task_membership_anchor(selection, text, facets) {
         return Some(WorkRelation::TaskWorkstream(task));
@@ -273,9 +311,6 @@ fn scoped_work_anchor(
         return Some(WorkRelation::Research(relation));
     }
     let anchor = closed_exact_anchor(text, facets)?;
-    if let Some(result) = verified_result_anchor(anchor, facets, index) {
-        return Some(WorkRelation::Research(result));
-    }
     if kinds == [SNAPSHOT_VERIFICATION_RESULT]
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -2063,7 +2098,7 @@ impl HumanGovernanceService {
     async fn read_scoped_work(
         &self,
         search: &evertrace_store::SearchIndex,
-        relation: WorkRelation,
+        plan: &ScopedSearchPlan,
         (selection, shard_repository): (MemoryScopeSelection, Option<RepositoryId>),
         snapshot: &ProjectionSnapshot,
         index: &export::SearchReadIndex<'_>,
@@ -2071,10 +2106,10 @@ impl HumanGovernanceService {
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<ScopedWorkRead> {
-        if let WorkRelation::TaskWorkstream(task) = relation {
+        if let ScopedSearchPlan::Relation(WorkRelation::TaskWorkstream(task)) = plan {
             return Box::pin(self.read_task_membership(
                 search,
-                task,
+                *task,
                 snapshot.frontier,
                 report,
                 archive,
@@ -2093,6 +2128,28 @@ impl HumanGovernanceService {
             frontier: snapshot.frontier,
             config_hash: self.effective_config_hash,
             deadline,
+        };
+        let relation = match plan {
+            ScopedSearchPlan::Relation(relation) => *relation,
+            ScopedSearchPlan::VerifiedResults(targets) => {
+                let mut admitted = ScopedWorkRead::default();
+                for &(revision, current_only) in targets {
+                    if let Some(proof) = Box::pin(access.verified_result_lookup(
+                        selection,
+                        revision,
+                        current_only,
+                        &runtime.cas_dir,
+                        archive,
+                    ))
+                    .await
+                    {
+                        admitted.rows.extend(proof.rows);
+                        admitted.path.rows.extend(proof.path.rows);
+                        admitted.archive_gap |= proof.archive_gap;
+                    }
+                }
+                return Some(admitted);
+            }
         };
         if let WorkRelation::OperationBinding(operation) = relation {
             let key = operation.to_string();
@@ -2152,20 +2209,6 @@ impl HumanGovernanceService {
                 path,
                 ..Default::default()
             });
-        }
-        if let WorkRelation::Research(ResearchRelation::VerifiedResult {
-            revision,
-            current_only,
-        }) = relation
-        {
-            return Box::pin(access.verified_result_lookup(
-                selection,
-                revision,
-                current_only,
-                &runtime.cas_dir,
-                archive,
-            ))
-            .await;
         }
         if let WorkRelation::Research(research) = relation {
             let (rows, path) = Box::pin(access.research_relation(
@@ -2395,13 +2438,14 @@ impl HumanGovernanceService {
             }
             let lineage_query =
                 lineage_anchor(query.selection, selected_repository, &query.facets, &index);
-            let work_relation =
-                scoped_work_anchor(query.selection, &query.text, &query.facets, &index);
+            let work_plan = scoped_search_plan(query.selection, &query.text, &query.facets, &index);
             let mut lineage_checks = BTreeSet::new();
             for hit in cursor.after.iter().chain(&cursor.remaining) {
                 if !matches!(
-                    work_relation,
-                    Some(WorkRelation::SnapshotVerification { .. })
+                    work_plan.as_ref(),
+                    Some(ScopedSearchPlan::Relation(
+                        WorkRelation::SnapshotVerification { .. }
+                    ))
                 ) && (matches!(
                     hit.object_kind.as_deref(),
                     Some("worktree_transition" | "worktree_snapshot")
@@ -2419,7 +2463,7 @@ impl HumanGovernanceService {
                     checks.insert(hit.access_reference().to_owned());
                 }
             }
-            if let Some(relation) = work_relation {
+            if let Some(plan) = work_plan.as_ref() {
                 let runtime = self
                     .runtime_snapshot
                     .as_ref()
@@ -2434,7 +2478,7 @@ impl HumanGovernanceService {
                 .map_err(|_| HumanGovernanceError::Store)?;
                 let proof = Box::pin(self.read_scoped_work(
                     &search,
-                    relation,
+                    plan,
                     (query.selection, selected_repository),
                     &snapshot,
                     &index,
@@ -2839,13 +2883,13 @@ impl HumanGovernanceService {
             let mut relation_archive_budget = RelationArchiveBudget::default();
             let mut relation_archive_gap = false;
             let mut relation_archive_sources = BTreeSet::new();
-            let work_relation =
-                scoped_work_anchor(query.selection, &protected.text, &protected.facets, &index);
+            let work_plan =
+                scoped_search_plan(query.selection, &protected.text, &protected.facets, &index);
             let mut work_proof = None;
-            let work_path = if let Some(relation) = work_relation {
+            let work_path = if let Some(plan) = work_plan.as_ref() {
                 work_proof = Box::pin(self.read_scoped_work(
                     &search,
-                    relation,
+                    plan,
                     (query.selection, shard_repository),
                     &snapshot,
                     &index,
@@ -2861,10 +2905,9 @@ impl HumanGovernanceService {
                     unavailable |= proof.access_gap;
                     proof.path.clone()
                 } else {
-                    // An exact root whose scope cannot be proved is not a missing relation.
-                    unavailable |= !relation.kinds().is_empty();
+                    unavailable = true;
                     RelationRead {
-                        missing: relation.kinds().iter().copied().collect(),
+                        missing: plan.kinds().iter().copied().collect(),
                         ..Default::default()
                     }
                 };
@@ -3833,10 +3876,10 @@ impl HumanGovernanceService {
                 }
             }
             let current_report = self.search_report().await;
-            let mut access_changed = if let Some(relation) = work_relation {
+            let mut access_changed = if let Some(plan) = work_plan.as_ref() {
                 let current = Box::pin(self.read_scoped_work(
                     &search,
-                    relation,
+                    plan,
                     (query.selection, shard_repository),
                     &snapshot,
                     &index,
