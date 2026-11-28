@@ -82,25 +82,31 @@ async def _run_conditions(backend, result, frontier, identity):
     value = record["content"]["value"]
     if (item["object_ref"], item["revision_ref"], value["run_id"], value["revision_id"]) != (run_id, revision, run_id, revision):
         raise BackendError("invalid_read_response")
-    return value
+    observed, _ = detail["read_boundary"]
+    return (value, observed) if observed >= frontier else None
 
 
 async def read_research_comparison(backend, query, frontier):
     query = backend._comparison_query(query)
     pair = await backend.read_pair(query)
-    if pair["left"]["state"]["frontier"] < frontier:
+    state = pair["left"]["state"]
+    identity, minimum = state["data_identity"], state["frontier"]
+    if minimum < frontier:
         return {"kind": "conflict"}
     if pair["object_kind"] not in (None, "result"):
         raise BackendError("invalid_input")
     page = _page(pair)
-    identity, selection = pair["left"]["state"]["data_identity"], _selection(pair)
+    selection = _selection(pair)
     sides = ("left", "right")
-    conditions = {
-        name: await _run_conditions(backend, page[name]["result"], page["frontier"], identity) for name in sides
-    }
-    # This rechecks the results and the exact Run dependencies after collecting both condition sets.
+    conditions = dict.fromkeys(sides)
+    for name in sides:
+        read = await _run_conditions(backend, page[name]["result"], minimum, identity)
+        if read is not None:
+            conditions[name], minimum = read
+    # Recheck both results and their exact Run dependencies at or past the conditions just read.
     current = await backend.read_pair(query)
-    if current["left"]["state"]["data_identity"] != identity:
+    current_state = current["left"]["state"]
+    if current_state["data_identity"] != identity or current_state["frontier"] < minimum:
         return {"kind": "conflict"}
     if any(pair[name]["content_state"] != current[name]["content_state"] for name in sides):
         page = _page(current)  # Never attach conditions read before a change in access.
@@ -110,5 +116,5 @@ async def read_research_comparison(backend, query, frontier):
     else:
         for name, run in conditions.items():
             page[name]["conditions"] = run
-    page["frontier"] = current["left"]["state"]["frontier"]
+    page["frontier"] = current_state["frontier"]
     return {"kind": "research_comparison", "comparison": page}
