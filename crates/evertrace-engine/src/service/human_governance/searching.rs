@@ -483,22 +483,29 @@ fn state_label(value: impl serde::Serialize) -> Result<String, HumanGovernanceEr
     }
 }
 
-fn recorded_applicability(
+fn recorded_condition(
     row: &ObjectRow,
-    context: &SearchApplicabilityContext,
+    states: &SearchRecordStates,
 ) -> Result<ConstraintTruth, HumanGovernanceError> {
+    if let Some(pairing) = states.operation_pairing {
+        if row.object_kind.as_deref() != Some("operation") || states.applicability_context.is_some()
+        {
+            return Ok(ConstraintTruth::False);
+        }
+        let JournalPayload::OperationDerived(operation) = decode_search_state(row)? else {
+            return Err(HumanGovernanceError::Store);
+        };
+        return Ok(ConstraintTruth::from(operation.pairing_state == pairing));
+    }
+    let Some(context) = &states.applicability_context else {
+        return Ok(ConstraintTruth::True);
+    };
     let kind = row.object_kind.as_deref();
     if !matches!(kind, Some("atom_revision" | "procedure_revision")) {
         return Ok(ConstraintTruth::False);
     }
-    let payload = serde_json::from_str(
-        row.payload_json
-            .as_deref()
-            .ok_or(HumanGovernanceError::Store)?,
-    )
-    .map_err(|_| HumanGovernanceError::Store)?;
     let previous = context.previous.as_ref();
-    match payload {
+    match decode_search_state(row)? {
         JournalPayload::AtomRecorded(atom) if kind == Some("atom_revision") => {
             Ok(atom.applicability_expr.evaluate(&context.current, previous))
         }
@@ -512,6 +519,15 @@ fn recorded_applicability(
         }
         _ => Err(HumanGovernanceError::Store),
     }
+}
+
+fn decode_search_state(row: &ObjectRow) -> Result<JournalPayload, HumanGovernanceError> {
+    serde_json::from_str(
+        row.payload_json
+            .as_deref()
+            .ok_or(HumanGovernanceError::Store)?,
+    )
+    .map_err(|_| HumanGovernanceError::Store)
 }
 
 /// Filter immutable record conditions at the pinned frontier, without supplying execution or granting access.
@@ -576,12 +592,12 @@ fn search_state_selection(
             }
             continue;
         }
-        let applicability = match &states.applicability_context {
-            Some(context) if readable.contains(revision) => recorded_applicability(row, context)?,
-            Some(_) => continue,
-            None => ConstraintTruth::True,
-        };
-        match applicability {
+        if (states.applicability_context.is_some() || states.operation_pairing.is_some())
+            && !readable.contains(revision)
+        {
+            continue;
+        }
+        match recorded_condition(row, states)? {
             ConstraintTruth::True => {
                 matching.insert(revision.clone());
             }

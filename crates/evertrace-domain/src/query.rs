@@ -476,6 +476,9 @@ pub struct SearchRecordStates {
     pub authority: Option<crate::semantic::AtomAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applicability_context: Option<SearchApplicabilityContext>,
+    /// Physical pairing recorded by an exact Operation revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_pairing: Option<crate::evidence::PairingState>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -531,6 +534,7 @@ impl QueryFacetSet {
                     states.publication.is_none()
                         && states.support.is_none()
                         && states.authority.is_none()
+                        && states.operation_pairing.is_none()
                 }
             })
         {
