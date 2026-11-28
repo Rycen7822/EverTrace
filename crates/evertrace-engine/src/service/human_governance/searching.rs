@@ -215,13 +215,17 @@ fn scoped_search_plan(
     index: &export::SearchReadIndex<'_>,
 ) -> Option<ScopedSearchPlan> {
     let object_kind = facets.object_kind.as_deref();
-    if matches!(
-        facets.answer_shape,
-        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
-    ) && matches!(
-        facets.temporal_mode,
-        TemporalMode::Any | TemporalMode::Current
-    ) && facets.polarity == Polarity::Positive
+    let uses_result_endpoints = match facets.answer_shape {
+        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList) => true,
+        Some(AnswerShape::Count) => facets.count_unit() == Some(CountUnit::ObjectRevision),
+        _ => false,
+    };
+    if uses_result_endpoints
+        && matches!(
+            facets.temporal_mode,
+            TemporalMode::Any | TemporalMode::Current
+        )
+        && facets.polarity == Polarity::Positive
         && facets.relation_requirements.is_empty()
         && object_kind.is_none_or(|kind| kind == "result_evidence")
         && let Some(anchors) = closed_exact_anchors(text, facets)
