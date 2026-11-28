@@ -3975,7 +3975,7 @@ impl SearchReadAccess<'_> {
         Ok((row, work, sources))
     }
 
-    pub(crate) async fn checked_task_root(
+    async fn checked_task_root(
         &self,
         task: evertrace_domain::ids::TaskId,
         cas_dir: &std::path::Path,
@@ -4006,6 +4006,80 @@ impl SearchReadAccess<'_> {
             )
             .await?;
         Ok((row, sources))
+    }
+
+    pub(crate) async fn checked_work_episode(
+        &self,
+        id: evertrace_domain::ids::WorkEpisodeId,
+    ) -> Option<(ObjectRow, Box<evertrace_domain::work::WorkEpisode>)> {
+        let mut context =
+            Box::pin(self.checked_current_reference(&id.to_string(), None, "work_episode"))
+                .await
+                .ok()?;
+        let row = context.selected.take()?;
+        let JournalPayload::WorkEpisodeRecorded(episode) = decode_search_work(&row).ok()? else {
+            return None;
+        };
+        (episode.episode_id == id).then_some((row, episode))
+    }
+
+    pub(crate) async fn current_task_workstream_episode(
+        &self,
+        task: evertrace_domain::ids::TaskId,
+        stream: evertrace_domain::ids::WorkstreamId,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<ScopedWorkRead> {
+        use super::{TASK_WORKSTREAM_RELATION as FIRST, WORKSTREAM_EPISODE_RELATION as NEXT};
+        let mut proof = ScopedWorkRead::default();
+        proof.path.missing.extend([FIRST, NEXT]);
+        match Box::pin(self.checked_task_root(task, cas_dir, archive)).await {
+            Ok((row, sources)) => {
+                proof.rows.push(row);
+                proof.archive_sources = sources;
+            }
+            Err(ErrorCode::NotFound) => {
+                proof.archive_gap = true;
+                return Some(proof);
+            }
+            Err(_) => return None,
+        }
+        let work = match Box::pin(self.checked_workstream(stream, cas_dir, archive)).await {
+            Ok((row, work, sources)) if work.task_id == task => {
+                proof.rows.push(row);
+                proof.archive_sources.extend(sources);
+                proof
+                    .path
+                    .edges
+                    .push((task.to_string(), stream.to_string(), FIRST.into()));
+                proof.path.missing.remove(FIRST);
+                work
+            }
+            Err(ErrorCode::NotFound) => {
+                proof.archive_gap = true;
+                return Some(proof);
+            }
+            _ => return None,
+        };
+        let Some(id) = work.active_episode_id else {
+            return Some(proof);
+        };
+        let Some((row, episode)) = Box::pin(self.checked_work_episode(id)).await else {
+            return Some(proof);
+        };
+        if current_workstream_episode(&work, &episode) {
+            proof
+                .path
+                .edges
+                .push((id.to_string(), stream.to_string(), NEXT.into()));
+            proof.path.missing.remove(NEXT);
+            proof
+                .path
+                .rows
+                .push(evertrace_store::query::canonical_work_episode_source(&row, true).ok()?);
+            proof.rows.push(row);
+        }
+        Some(proof)
     }
 
     pub(crate) async fn current_task_workstreams(

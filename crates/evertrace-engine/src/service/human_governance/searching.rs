@@ -138,25 +138,50 @@ fn support_anchor<'a>(
     .then_some(anchor)
 }
 
-fn task_membership_anchor(
-    selection: MemoryScopeSelection,
-    text: &str,
-    facets: &QueryFacetSet,
-) -> Option<evertrace_domain::ids::TaskId> {
-    let task = closed_exact_anchor(text, facets)?.parse().ok()?;
-    (facets.temporal_mode == TemporalMode::Current
-        && facets.relation_requirements.as_slice() == [TASK_WORKSTREAM_RELATION]
-        && (selection == MemoryScopeSelection::All
-            || selection == MemoryScopeSelection::Task { task_id: task }))
-    .then_some(task)
+#[derive(Clone, Copy)]
+struct TaskRelation {
+    task: evertrace_domain::ids::TaskId,
+    workstream: Option<evertrace_domain::ids::WorkstreamId>,
+}
+
+impl TaskRelation {
+    fn from_query(
+        selection: MemoryScopeSelection,
+        text: &str,
+        facets: &QueryFacetSet,
+    ) -> Option<Self> {
+        if facets.temporal_mode != TemporalMode::Current {
+            return None;
+        }
+        let anchor = closed_exact_anchor(text, facets)?;
+        let kinds = facets.relation_requirements.as_slice();
+        if kinds == [TASK_WORKSTREAM_RELATION] {
+            let task = anchor.parse().ok()?;
+            if selection == MemoryScopeSelection::All
+                || selection == (MemoryScopeSelection::Task { task_id: task })
+            {
+                return Some(Self {
+                    task,
+                    workstream: None,
+                });
+            }
+        } else if let MemoryScopeSelection::Task { task_id } = selection
+            && facets.polarity == Polarity::Positive
+            && (kinds == [TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION]
+                || kinds == [WORKSTREAM_EPISODE_RELATION, TASK_WORKSTREAM_RELATION])
+        {
+            return Some(Self {
+                task: task_id,
+                workstream: Some(anchor.parse().ok()?),
+            });
+        }
+        None
+    }
 }
 
 enum ScopedSearchPlan<'a> {
     Relation(WorkRelation),
-    TaskWorkstreamEpisode(
-        evertrace_domain::ids::TaskId,
-        evertrace_domain::ids::WorkstreamId,
-    ),
+    Task(TaskRelation),
     ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
     NamedResults {
         results: Vec<(RevisionId, bool)>,
@@ -168,8 +193,12 @@ impl ScopedSearchPlan<'_> {
     fn kinds(&self) -> &'static [&'static str] {
         match self {
             Self::Relation(relation) => relation.kinds(),
-            Self::TaskWorkstreamEpisode(..) => {
-                &[TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION]
+            Self::Task(relation) => {
+                if relation.workstream.is_some() {
+                    &[TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION]
+                } else {
+                    &[TASK_WORKSTREAM_RELATION]
+                }
             }
             Self::ScopeEffectBinding(_) => &[BINDING_EFFECT_RELATION],
             Self::NamedResults { .. } => &[],
@@ -369,17 +398,10 @@ fn scoped_search_plan<'a>(
             return Some(plan);
         }
     }
-    let kinds = facets.relation_requirements.as_slice();
-    if let MemoryScopeSelection::Task { task_id } = selection
-        && (kinds == [TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION]
-            || kinds == [WORKSTREAM_EPISODE_RELATION, TASK_WORKSTREAM_RELATION])
-        && facets.temporal_mode == TemporalMode::Current
-        && facets.polarity == Polarity::Positive
-    {
-        let stream = closed_exact_anchor(text, facets)?.parse().ok()?;
-        return Some(ScopedSearchPlan::TaskWorkstreamEpisode(task_id, stream));
+    if let Some(relation) = TaskRelation::from_query(selection, text, facets) {
+        return Some(ScopedSearchPlan::Task(relation));
     }
-    if kinds == [BINDING_EFFECT_RELATION]
+    if facets.relation_requirements.as_slice() == [BINDING_EFFECT_RELATION]
         && facets.temporal_mode == TemporalMode::Current
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -429,9 +451,6 @@ fn scoped_work_anchor(
     text: &str,
     facets: &QueryFacetSet,
 ) -> Option<WorkRelation> {
-    if let Some(task) = task_membership_anchor(selection, text, facets) {
-        return Some(WorkRelation::TaskWorkstream(task));
-    }
     let kinds = facets.relation_requirements.as_slice();
     let physical_scope = matches!(
         selection,
@@ -1752,6 +1771,13 @@ fn task_search_shards(
     let [row] = index.get(id.to_string().as_str())?.as_slice() else {
         return None;
     };
+    task_row_shards(row, id)
+}
+
+fn task_row_shards(
+    row: &ObjectRow,
+    id: evertrace_domain::ids::TaskId,
+) -> Option<Vec<evertrace_domain::ids::RepositoryId>> {
     let JournalPayload::TaskRecorded(task) =
         serde_json::from_str(row.payload_json.as_deref()?).ok()?
     else {
@@ -2272,10 +2298,10 @@ impl HumanGovernanceService {
         Some(lineage)
     }
 
-    async fn read_task_membership(
+    async fn read_task_relation(
         &self,
         search: &evertrace_store::SearchIndex,
-        task: evertrace_domain::ids::TaskId,
+        relation: TaskRelation,
         frontier: u64,
         report: Option<&evertrace_codex::HostProbeReport>,
         archive: &mut RelationArchiveBudget,
@@ -2285,14 +2311,23 @@ impl HumanGovernanceService {
         let access = SearchReadAccess {
             writer: &self.writer,
             authority: RepositoryReadAuthority::retained(report),
-            selected_task: Some(task),
+            selected_task: Some(relation.task),
             frontier,
             config_hash: self.effective_config_hash,
             deadline,
         };
+        if let Some(stream) = relation.workstream {
+            return Box::pin(access.current_task_workstream_episode(
+                relation.task,
+                stream,
+                &runtime.cas_dir,
+                archive,
+            ))
+            .await;
+        }
         Box::pin(access.current_task_workstreams(
             search,
-            task,
+            relation.task,
             NATIVE_SEARCH_CANDIDATES as usize,
             &runtime.cas_dir,
             archive,
@@ -2311,17 +2346,6 @@ impl HumanGovernanceService {
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<ScopedWorkRead> {
-        if let ScopedSearchPlan::Relation(WorkRelation::TaskWorkstream(task)) = plan {
-            return Box::pin(self.read_task_membership(
-                search,
-                *task,
-                snapshot.frontier,
-                report,
-                archive,
-                deadline,
-            ))
-            .await;
-        }
         let runtime = self.runtime_snapshot.as_ref()?;
         let access = SearchReadAccess {
             writer: &self.writer,
@@ -2336,8 +2360,16 @@ impl HumanGovernanceService {
         };
         let (relation, effect) = match plan {
             ScopedSearchPlan::Relation(relation) => (*relation, None),
-            ScopedSearchPlan::TaskWorkstreamEpisode(_, stream) => {
-                (WorkRelation::WorkstreamEpisode(*stream), None)
+            ScopedSearchPlan::Task(relation) => {
+                return Box::pin(self.read_task_relation(
+                    search,
+                    *relation,
+                    snapshot.frontier,
+                    report,
+                    archive,
+                    deadline,
+                ))
+                .await;
             }
             ScopedSearchPlan::ScopeEffectBinding(id) => {
                 let reference = id.to_string();
@@ -2490,22 +2522,6 @@ impl HumanGovernanceService {
         }
         let mut proof = ScopedWorkRead::default();
         proof.path.missing.extend(plan.kinds());
-        let task = if let &ScopedSearchPlan::TaskWorkstreamEpisode(task, _) = plan {
-            match Box::pin(access.checked_task_root(task, &runtime.cas_dir, archive)).await {
-                Ok((row, sources)) => {
-                    proof.rows.push(row);
-                    proof.archive_sources = sources;
-                }
-                Err(evertrace_domain::error::ErrorCode::NotFound) => {
-                    proof.archive_gap = true;
-                    return Some(proof);
-                }
-                Err(_) => return None,
-            }
-            Some(task)
-        } else {
-            None
-        };
         let (episode_id, workstream) =
             match relation {
                 WorkRelation::EpisodeAttempt(id) => (id, None),
@@ -2524,18 +2540,7 @@ impl HumanGovernanceService {
                     if !assignment_row_in_scope(&row, selection) {
                         return None;
                     }
-                    if let Some(task) = task {
-                        if stream.task_id != task {
-                            return None;
-                        }
-                        proof.path.edges.push((
-                            task.to_string(),
-                            id.to_string(),
-                            TASK_WORKSTREAM_RELATION.into(),
-                        ));
-                        proof.path.missing.remove(TASK_WORKSTREAM_RELATION);
-                    }
-                    proof.archive_sources.extend(sources);
+                    proof.archive_sources = sources;
                     proof.rows.push(row);
                     let Some(id) = stream.active_episode_id else {
                         return Some(proof);
@@ -2545,19 +2550,11 @@ impl HumanGovernanceService {
                 _ => return None,
             };
         let episode_ref = episode_id.to_string();
-        let Some(row) =
-            Box::pin(access.checked_current_reference(&episode_ref, None, "work_episode"))
-                .await
-                .ok()
-                .and_then(|mut known| known.selected.take())
-                .filter(|row| assignment_row_in_scope(row, selection))
+        let Some((row, episode)) = Box::pin(access.checked_work_episode(episode_id))
+            .await
+            .filter(|(row, _)| assignment_row_in_scope(row, selection))
         else {
             return Some(proof);
-        };
-        let JournalPayload::WorkEpisodeRecorded(episode) =
-            serde_json::from_str(row.payload_json.as_deref()?).ok()?
-        else {
-            return None;
         };
         if let Some(stream) = workstream {
             if !current_workstream_episode(&stream, &episode) {
@@ -2641,6 +2638,261 @@ impl HumanGovernanceService {
         Some(proof)
     }
 
+    async fn check_task_cursor(
+        &self,
+        selection: MemoryScopeSelection,
+        relation: TaskRelation,
+        cursor: &mut SearchHitCursor,
+        report: Option<&evertrace_codex::HostProbeReport>,
+        deadline: std::time::Instant,
+    ) -> Result<bool, HumanGovernanceError> {
+        let runtime = self
+            .runtime_snapshot
+            .as_ref()
+            .ok_or(HumanGovernanceError::Store)?;
+        let search = evertrace_store::SearchIndex::open_with_read_handle(
+            runtime
+                .data_dir()
+                .map_err(|_| HumanGovernanceError::Store)?,
+            self.writer.read_handle(),
+        )
+        .await
+        .map_err(|_| HumanGovernanceError::Store)?;
+        let Some(proof) = Box::pin(self.read_task_relation(
+            &search,
+            relation,
+            cursor.frontier,
+            report,
+            &mut cursor.relation_archive_budget,
+            deadline,
+        ))
+        .await
+        else {
+            return Ok(false);
+        };
+        let revisions: BTreeSet<_> = proof.revisions().map(String::as_str).collect();
+        if proof.archive_sources != cursor.relation_archive_sources
+            || !cursor
+                .after
+                .iter()
+                .chain(&cursor.remaining)
+                .all(|hit| revisions.contains(hit.access_reference()))
+        {
+            return Ok(false);
+        }
+        let current_report = self.search_report().await;
+        if search_policy(current_report.as_ref()) != cursor.policy {
+            return Ok(false);
+        }
+        // Keep the scope decision for sibling shards, including shards absent from the page.
+        let blocked = if let MemoryScopeSelection::Task { task_id } = selection {
+            let Some(shards) = proof
+                .rows
+                .iter()
+                .find(|row| row.object_kind.as_deref() == Some("task"))
+                .and_then(|row| task_row_shards(row, task_id))
+            else {
+                return Ok(false);
+            };
+            self.blocked_search_shards(
+                &shards,
+                RepositoryReadAuthority::retained(current_report.as_ref()),
+                deadline,
+            )
+            .await?
+        } else {
+            None
+        };
+        Ok(blocked == cursor.blocked_task_shards)
+    }
+
+    async fn check_corpus_cursor(
+        &self,
+        query: &HumanSearchQuery,
+        cursor: &mut SearchHitCursor,
+        report: Option<&evertrace_codex::HostProbeReport>,
+        deadline: std::time::Instant,
+    ) -> Result<bool, HumanGovernanceError> {
+        let reader = self.writer.read_handle();
+        let Some(snapshot) = self
+            .writer
+            .current_objects_for_read(deadline)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(false);
+        };
+        if snapshot.frontier != cursor.frontier {
+            return Ok(false);
+        }
+        let Ok(selected_repository) = selected_shard_repository(query.selection, &snapshot) else {
+            return Ok(false);
+        };
+        if let Some(repository) = selected_repository
+            && !self
+                .search_shards_readable(
+                    &[repository],
+                    RepositoryReadAuthority::retained(report),
+                    deadline,
+                )
+                .await?
+        {
+            return Ok(false);
+        }
+        let index =
+            export::SearchReadIndex::new(&snapshot, &query.facets, query.selection, deadline)
+                .map_err(|_| HumanGovernanceError::Store)?;
+        let mut checks = BTreeSet::new();
+        // A named sequence anchor may never be a hit, but still authorizes the page's basis.
+        if let [qualifier] = query.facets.temporal_qualifiers.as_slice()
+            && let Some(anchor) = qualifier.source_sequence_ref()
+        {
+            checks.insert(anchor.to_string());
+        }
+        let lineage_query =
+            lineage_anchor(query.selection, selected_repository, &query.facets, &index);
+        let work_plan = scoped_search_plan(query.selection, &query.text, &query.facets, &index);
+        let mut lineage_checks = BTreeSet::new();
+        for hit in cursor.after.iter().chain(&cursor.remaining) {
+            if !matches!(
+                work_plan.as_ref(),
+                Some(ScopedSearchPlan::Relation(
+                    WorkRelation::SnapshotVerification { .. }
+                ))
+            ) && (matches!(
+                hit.object_kind.as_deref(),
+                Some("worktree_transition" | "worktree_snapshot")
+            ) || (hit.object_kind.as_deref() == Some("result_evidence")
+                && lineage_query
+                    .as_ref()
+                    .is_some_and(|query| query.verification)))
+            {
+                lineage_checks.insert(hit.access_reference());
+                continue;
+            }
+            if let Some(deps) = cursor.wiki_inputs.get(&hit.candidate_id) {
+                checks.extend(deps.iter().cloned());
+            } else {
+                checks.insert(hit.access_reference().to_owned());
+            }
+        }
+        if let Some(plan) = work_plan.as_ref() {
+            let runtime = self
+                .runtime_snapshot
+                .as_ref()
+                .ok_or(HumanGovernanceError::Store)?;
+            let search = evertrace_store::SearchIndex::open_with_read_handle(
+                runtime
+                    .data_dir()
+                    .map_err(|_| HumanGovernanceError::Store)?,
+                reader.clone(),
+            )
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+            let proof = Box::pin(self.read_scoped_work(
+                &search,
+                plan,
+                (query.selection, selected_repository),
+                &snapshot,
+                &index,
+                report,
+                &mut cursor.relation_archive_budget,
+                deadline,
+            ))
+            .await;
+            if !proof.is_some_and(|proof| {
+                proof.archive_sources == cursor.relation_archive_sources
+                    && checks.is_subset(&proof.revisions().cloned().collect())
+            }) {
+                return Ok(false);
+            }
+        } else {
+            checks.extend(cursor.relation_archive_sources.iter().cloned());
+            let physical = repository_operation_read(query.selection, &query.facets, &index);
+            if !self
+                .search_checks_readable(
+                    &snapshot,
+                    &index,
+                    &checks,
+                    &mut cursor.relation_archive_budget,
+                    research_anchor(query.selection, &query.text, &query.facets).is_some(),
+                    physical.as_ref(),
+                    deadline,
+                )
+                .await
+                || !cursor.relation_archive_sources.is_empty()
+                    && !self
+                        .retained_relation_archive(
+                            &cursor.relation_archive_sources,
+                            &index,
+                            &mut cursor.relation_archive_budget,
+                            deadline,
+                        )
+                        .await
+            {
+                return Ok(false);
+            }
+        }
+        if !self
+            .search_assignments_readable(&snapshot, &index, &cursor.assignment_inputs, deadline)
+            .await
+        {
+            return Ok(false);
+        }
+        if !cursor.wiki_inputs.is_empty() {
+            let readable =
+                wiki_navigation_sources(&snapshot, &index, &checks, now_us()?, deadline)?;
+            if cursor
+                .wiki_inputs
+                .iter()
+                .any(|(id, inputs)| readable.get(id) != Some(inputs))
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(repository) = cursor.inherited_repository
+            && !self
+                .search_shards_readable(
+                    &[repository],
+                    RepositoryReadAuthority::observed(report),
+                    deadline,
+                )
+                .await?
+        {
+            return Ok(false);
+        }
+        let current_report = self.search_report().await;
+        if !lineage_checks.is_empty() {
+            let Some(query) = &lineage_query else {
+                return Ok(false);
+            };
+            let Some(lineage) = Box::pin(self.read_lineage(
+                query,
+                cursor.frontier,
+                current_report.as_ref(),
+                &mut cursor.relation_archive_budget,
+                deadline,
+            ))
+            .await
+            else {
+                return Ok(false);
+            };
+            if !lineage_checks.into_iter().all(|id| lineage.covers(id)) {
+                return Ok(false);
+            }
+        }
+        // Hit checks cannot detect changes to shards that contributed no hits.
+        if search_policy(current_report.as_ref()) != cursor.policy
+            || self
+                .blocked_task_shards(&index, query.selection, current_report.as_ref(), deadline)
+                .await?
+                != cursor.blocked_task_shards
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     async fn resume_hits(
         &self,
         query: &HumanSearchQuery,
@@ -2665,185 +2917,33 @@ impl HumanGovernanceService {
                 return Ok(cursor_unavailable(observed.0, CONFLICT));
             }
             let conflict = || Ok(cursor_unavailable(observed.0, CONFLICT));
-            let Some(snapshot) = self
-                .writer
-                .current_objects_for_read(deadline)
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?
-            else {
-                return conflict();
-            };
-            if snapshot.frontier != cursor.frontier {
-                return conflict();
-            }
             let report = self.search_report().await;
             if search_policy(report.as_ref()) != cursor.policy {
                 return conflict();
             }
-            let Ok(selected_repository) = selected_shard_repository(query.selection, &snapshot)
-            else {
-                return conflict();
-            };
-            if let Some(repository) = selected_repository
-                && !self
-                    .search_shards_readable(
-                        &[repository],
-                        RepositoryReadAuthority::retained(report.as_ref()),
-                        deadline,
-                    )
-                    .await?
-            {
-                return conflict();
-            }
-            let index =
-                export::SearchReadIndex::new(&snapshot, &query.facets, query.selection, deadline)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-            let mut checks = BTreeSet::new();
-            // A named sequence anchor may never be a hit, but still authorizes the page's basis.
-            if let [qualifier] = query.facets.temporal_qualifiers.as_slice()
-                && let Some(anchor) = qualifier.source_sequence_ref()
-            {
-                checks.insert(anchor.to_string());
-            }
-            let lineage_query =
-                lineage_anchor(query.selection, selected_repository, &query.facets, &index);
-            let work_plan = scoped_search_plan(query.selection, &query.text, &query.facets, &index);
-            let mut lineage_checks = BTreeSet::new();
-            for hit in cursor.after.iter().chain(&cursor.remaining) {
-                if !matches!(
-                    work_plan.as_ref(),
-                    Some(ScopedSearchPlan::Relation(
-                        WorkRelation::SnapshotVerification { .. }
-                    ))
-                ) && (matches!(
-                    hit.object_kind.as_deref(),
-                    Some("worktree_transition" | "worktree_snapshot")
-                ) || (hit.object_kind.as_deref() == Some("result_evidence")
-                    && lineage_query
-                        .as_ref()
-                        .is_some_and(|query| query.verification)))
-                {
-                    lineage_checks.insert(hit.access_reference());
-                    continue;
-                }
-                if let Some(deps) = cursor.wiki_inputs.get(&hit.candidate_id) {
-                    checks.extend(deps.iter().cloned());
-                } else {
-                    checks.insert(hit.access_reference().to_owned());
-                }
-            }
-            if let Some(plan) = work_plan.as_ref() {
-                let runtime = self
-                    .runtime_snapshot
-                    .as_ref()
-                    .ok_or(HumanGovernanceError::Store)?;
-                let search = evertrace_store::SearchIndex::open_with_read_handle(
-                    runtime
-                        .data_dir()
-                        .map_err(|_| HumanGovernanceError::Store)?,
-                    reader.clone(),
-                )
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
-                let proof = Box::pin(self.read_scoped_work(
-                    &search,
-                    plan,
-                    (query.selection, selected_repository),
-                    &snapshot,
-                    &index,
+            let task_relation =
+                TaskRelation::from_query(query.selection, &query.text, &query.facets)
+                    // Other routes retain their canonical checks if a cursor carries extra interpretation dependencies.
+                    .filter(|_| {
+                        query.facets.record_states.is_none()
+                            && cursor.wiki_inputs.is_empty()
+                            && cursor.assignment_inputs.is_empty()
+                            && cursor.inherited_repository.is_none()
+                    });
+            let readable = if let Some(relation) = task_relation {
+                Box::pin(self.check_task_cursor(
+                    query.selection,
+                    relation,
+                    &mut cursor,
                     report.as_ref(),
-                    &mut cursor.relation_archive_budget,
                     deadline,
                 ))
-                .await;
-                if !proof.is_some_and(|proof| {
-                    proof.archive_sources == cursor.relation_archive_sources
-                        && checks.is_subset(&proof.revisions().cloned().collect())
-                }) {
-                    return conflict();
-                }
+                .await?
             } else {
-                checks.extend(cursor.relation_archive_sources.iter().cloned());
-                let physical = repository_operation_read(query.selection, &query.facets, &index);
-                if !self
-                    .search_checks_readable(
-                        &snapshot,
-                        &index,
-                        &checks,
-                        &mut cursor.relation_archive_budget,
-                        research_anchor(query.selection, &query.text, &query.facets).is_some(),
-                        physical.as_ref(),
-                        deadline,
-                    )
-                    .await
-                    || !cursor.relation_archive_sources.is_empty()
-                        && !self
-                            .retained_relation_archive(
-                                &cursor.relation_archive_sources,
-                                &index,
-                                &mut cursor.relation_archive_budget,
-                                deadline,
-                            )
-                            .await
-                {
-                    return conflict();
-                }
-            }
-            if !self
-                .search_assignments_readable(&snapshot, &index, &cursor.assignment_inputs, deadline)
-                .await
-            {
-                return conflict();
-            }
-            if !cursor.wiki_inputs.is_empty() {
-                let readable =
-                    wiki_navigation_sources(&snapshot, &index, &checks, now_us()?, deadline)?;
-                if cursor
-                    .wiki_inputs
-                    .iter()
-                    .any(|(id, inputs)| readable.get(id) != Some(inputs))
-                {
-                    return conflict();
-                }
-            }
-            if let Some(repository) = cursor.inherited_repository
-                && !self
-                    .search_shards_readable(
-                        &[repository],
-                        RepositoryReadAuthority::observed(report.as_ref()),
-                        deadline,
-                    )
+                Box::pin(self.check_corpus_cursor(query, &mut cursor, report.as_ref(), deadline))
                     .await?
-            {
-                return conflict();
-            }
-            let current_report = self.search_report().await;
-            if !lineage_checks.is_empty() {
-                let Some(query) = &lineage_query else {
-                    return conflict();
-                };
-                let Some(lineage) = Box::pin(self.read_lineage(
-                    query,
-                    cursor.frontier,
-                    current_report.as_ref(),
-                    &mut cursor.relation_archive_budget,
-                    deadline,
-                ))
-                .await
-                else {
-                    return conflict();
-                };
-                if !lineage_checks.into_iter().all(|id| lineage.covers(id)) {
-                    return conflict();
-                }
-            }
-            // Hit checks cannot detect changes to shards that contributed no hits.
-            if search_policy(current_report.as_ref()) != cursor.policy
-                || self
-                    .blocked_task_shards(&index, query.selection, current_report.as_ref(), deadline)
-                    .await?
-                    != cursor.blocked_task_shards
-            {
+            };
+            if !readable {
                 return conflict();
             }
             if reader
