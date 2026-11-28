@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 54;
+const SEARCH_HIT_ORDER_REVISION: u32 = 55;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -200,7 +200,7 @@ fn named_result_plan<'a>(
     let typed = facets.object_kind.as_deref() == Some("result_evidence");
     let allow_excerpts = matches!(
         facets.answer_shape,
-        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
+        None | Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
     );
     // A time filter may cite a partial record as contrast without confirming its event time.
     let allow_partial = allow_excerpts
@@ -309,7 +309,7 @@ fn scoped_search_plan<'a>(
 ) -> Option<ScopedSearchPlan<'a>> {
     let object_kind = facets.object_kind.as_deref();
     let uses_result_endpoints = match (facets.answer_shape, facets.temporal_qualifiers.as_slice()) {
-        (Some(AnswerShape::SourceSnippet | AnswerShape::EntityList), []) => true,
+        (None | Some(AnswerShape::SourceSnippet | AnswerShape::EntityList), []) => true,
         (Some(AnswerShape::Count), []) => facets.count_unit() == Some(CountUnit::ObjectRevision),
         (
             Some(AnswerShape::Timeline | AnswerShape::Latest | AnswerShape::TemporalComparison),
@@ -334,14 +334,31 @@ fn scoped_search_plan<'a>(
         _ => false,
     };
     if uses_result_endpoints
-        && facets.temporal_mode != TemporalMode::Unknown
         && facets.polarity == Polarity::Positive
         && facets.relation_requirements.is_empty()
         && object_kind.is_none_or(|kind| kind == "result_evidence")
-        && let Some(anchors) = result_query_anchors(text, facets)
-        && let Some(plan) = named_result_plan(anchors, facets, index)
     {
-        return Some(plan);
+        let explicit = (facets.temporal_mode != TemporalMode::Unknown)
+            .then(|| result_query_anchors(text, facets))
+            .flatten();
+        let text = text.trim();
+        // A bare ID is an exact lookup even without parsed facets. The stored row still has to be a Result.
+        let bare = (matches!(facets.answer_shape, None | Some(AnswerShape::SourceSnippet))
+            && facets.temporal_qualifiers.is_empty()
+            && facets.parse_status != FacetParseStatus::Partial
+            && facets.target_anchors.is_empty()
+            && facets.exact_identifiers.is_empty()
+            && facets.condition_literals.is_empty()
+            && facets.explicit_exclusions.is_empty()
+            && facets.source_boundary.is_none()
+            && facets.statement_role == StatementRole::Unknown
+            && (text.parse::<ResultEvidenceId>().is_ok() || text.parse::<RevisionId>().is_ok()))
+        .then(|| text.to_owned());
+        if let Some(anchors) = explicit.or_else(|| bare.as_ref().map(std::slice::from_ref))
+            && let Some(plan) = named_result_plan(anchors, facets, index)
+        {
+            return Some(plan);
+        }
     }
     scoped_work_anchor(selection, text, facets).map(ScopedSearchPlan::Relation)
 }
