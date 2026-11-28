@@ -1482,6 +1482,12 @@ impl<'a> NativeRetrieval<'a> {
             );
             quoted_candidates = ordered;
         }
+        let event_predicate = self
+            .context
+            .query_facets
+            .temporal_mode
+            .has_temporal_predicate()
+            && matches!(qualifiers.as_slice(), [qualifier] if qualifier.is_event_time());
         for candidate in quoted_candidates {
             if candidate.object_kind.as_deref() == Some("wiki_projection") {
                 continue; // A compiled navigation page is not a direct evidence statement.
@@ -1500,13 +1506,14 @@ impl<'a> NativeRetrieval<'a> {
             let timeline_context = timeline
                 .then(|| candidate.timeline_context_role(qualifiers))
                 .flatten();
+            let time_match = candidate.temporal_match(qualifiers);
             let role = if let Some(role) = timeline_context {
                 role
             } else if rule {
                 EvidenceRole::ConstraintSupport
             } else if dispute_witness
-                || candidate.temporal_match(&self.context.query_facets.temporal_qualifiers)
-                    == Some(false)
+                || time_match == Some(false)
+                || (event_predicate && time_match.is_none())
             {
                 EvidenceRole::Contrast
             } else if revision_bridge
@@ -1519,8 +1526,8 @@ impl<'a> NativeRetrieval<'a> {
             };
             if rule
                 && compatible
-                && candidate.temporal_match(&self.context.query_facets.temporal_qualifiers)
-                    != Some(false)
+                && time_match != Some(false)
+                && (!event_predicate || time_match.is_some())
             {
                 matching_constraints.insert(active_evidence.len() as u32);
             }
@@ -1836,12 +1843,9 @@ impl<'a> NativeRetrieval<'a> {
                     .is_none()
             })
         {
-            let reason = if self.time_scope.is_some_and(|scope| !scope.source_domain) {
-                "validity_interval_unverified"
-            } else {
-                "event_clock_provenance_unverified"
-            };
-            self.degraded(reason);
+            self.degraded(super::temporal_provenance_gap(
+                &self.context.query_facets.temporal_qualifiers,
+            ));
         }
         match self.context.query_facets.answer_shape {
             Some(AnswerShape::Count) if self.context.query_facets.count_unit().is_none() => {

@@ -202,6 +202,7 @@ fn named_result_plan<'a>(
         facets.answer_shape,
         Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
     );
+    let allow_mixed = allow_excerpts && !facets.temporal_mode.has_temporal_predicate();
     // Counting object revisions does not certify the measurements in those revisions.
     let allow_partial = allow_excerpts || facets.answer_shape == Some(AnswerShape::Count);
     let mut results = Vec::new();
@@ -209,7 +210,7 @@ fn named_result_plan<'a>(
     let mut ordinary = Vec::new();
     for anchor in anchors {
         if !typed && let Some(source) = source_target_observation(anchor) {
-            if !allow_excerpts {
+            if !allow_mixed {
                 return None; // Source counts and temporal operands have their own read contract.
             }
             let id = source.to_string();
@@ -246,6 +247,9 @@ fn named_result_plan<'a>(
                 }
             }
         } else if !typed && row.object_kind.as_deref() != Some("wiki_projection") {
+            if facets.temporal_mode.has_temporal_predicate() {
+                return None; // Leave non-Result time evidence to its existing reader.
+            }
             ordinary.push(row);
         }
     }
@@ -280,13 +284,22 @@ fn scoped_search_plan<'a>(
                 },
             ],
         ) => true,
+        (Some(AnswerShape::Count), [qualifier]) if qualifier.is_event_time() => {
+            facets.count_unit() == Some(CountUnit::ObjectRevision)
+        }
+        (
+            Some(
+                AnswerShape::SourceSnippet
+                | AnswerShape::EntityList
+                | AnswerShape::Timeline
+                | AnswerShape::Latest,
+            ),
+            [qualifier],
+        ) => qualifier.is_event_time(),
         _ => false,
     };
     if uses_result_endpoints
-        && matches!(
-            facets.temporal_mode,
-            TemporalMode::Any | TemporalMode::Current
-        )
+        && facets.temporal_mode != TemporalMode::Unknown
         && facets.polarity == Polarity::Positive
         && facets.relation_requirements.is_empty()
         && object_kind.is_none_or(|kind| kind == "result_evidence")

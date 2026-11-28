@@ -2825,12 +2825,9 @@ pub(super) fn temporal_is_partial(
                 .is_none()
         });
         if partial {
-            let reason = if time_scope.is_some_and(|scope| !scope.source_domain) {
-                "validity_interval_unverified"
-            } else {
-                "event_clock_provenance_unverified"
-            };
-            degraded.insert(reason.into());
+            degraded.insert(
+                super::temporal_provenance_gap(&context.query_facets.temporal_qualifiers).into(),
+            );
         }
         return partial;
     }

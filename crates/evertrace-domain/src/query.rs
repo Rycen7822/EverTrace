@@ -5002,9 +5002,12 @@ impl HumanSearchPage {
                 }
             }
             if let Some(view) = view {
-                if candidate.temporal_match(&view.evidence_need.temporal_scope.qualifiers)
-                    == Some(false)
-                {
+                let scope = &view.evidence_need.temporal_scope;
+                let membership = candidate.temporal_match(&scope.qualifiers);
+                let missing_event_proof = membership.is_none()
+                    && scope.mode.has_temporal_predicate()
+                    && matches!(scope.qualifiers.as_slice(), [qualifier] if qualifier.is_event_time());
+                if membership == Some(false) || missing_event_proof {
                     let active = candidate.semantic_resolution
                         == Some(crate::semantic::SemanticResolution::Normative(
                             crate::semantic::NormativeResolutionState::Active,
@@ -5012,7 +5015,7 @@ impl HumanSearchPage {
                     let target = view.evidence_need.target.iter().any(|reference| {
                         *reference == candidate.candidate_id || *reference == candidate.source_ref
                     });
-                    if !active && !target {
+                    if membership == Some(false) && !active && !target {
                         return false;
                     }
                     if view.trace.iter().any(|step| {

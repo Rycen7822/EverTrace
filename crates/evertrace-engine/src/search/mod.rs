@@ -139,6 +139,14 @@ pub(crate) fn lexical_answer_literals(
     }
 }
 
+fn temporal_provenance_gap(qualifiers: &[TemporalQualifier]) -> &'static str {
+    if matches!(qualifiers, [qualifier] if qualifier.is_validity()) {
+        "validity_interval_unverified"
+    } else {
+        "event_clock_provenance_unverified"
+    }
+}
+
 /// Explicit temporal operands, with no remaining question text to use as lexical terms.
 pub(crate) fn nominated_time_refs<'a>(
     text: &str,
