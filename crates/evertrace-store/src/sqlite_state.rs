@@ -2453,6 +2453,50 @@ pub(crate) fn read_worktree_attempt_runs(
 }
 
 impl crate::StoreReadHandle {
+    /// Read only the deletion ledger and optional Task scope at the Search frontier.
+    /// The Task row is scope metadata, not an access grant for any endpoint.
+    pub async fn task_search_controls(
+        &self,
+        frontier: u64,
+        task: Option<evertrace_domain::ids::TaskId>,
+    ) -> Result<Option<(crate::ObjectDeletionCurrentView, Option<ObjectRow>)>, StoreError> {
+        self.read(move |connection, cancel| {
+            let _transaction = connection
+                .unchecked_transaction()
+                .map_err(|_| StoreError::Io)?;
+            if read_persisted_frontier(connection)? != frontier
+                || read_object_checkpoint(connection)?
+                    .is_none_or(|(current, _)| current != frontier)
+            {
+                return Ok(None);
+            }
+            let task = task
+                .map(|id| read_object_row(connection, &format!("object:work:task:{id}")))
+                .transpose()?
+                .flatten();
+            let mut statement = connection
+                .prepare(SELECT_PROJECTION_OBJECTS)
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut rows = statement
+                .query(rusqlite::params![
+                    crate::purge::OBJECT_DELETION_LEDGER_KIND,
+                    "projection:object_deletion:",
+                    "projection:object_deletion;",
+                    i64::MAX,
+                ])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut ledger = Vec::new();
+            while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                cancel.check()?;
+                ledger.push(object_row_from_sql(row)?);
+            }
+            let deletion = crate::ObjectDeletionCurrentView::from_rows(frontier, &ledger)?;
+            cancel.check()?;
+            Ok(Some((deletion, task)))
+        })
+        .await
+    }
+
     /// Nominate exact Result revisions for at most two pinned Snapshot operands.
     pub async fn snapshot_result_revisions(
         &self,
