@@ -1254,8 +1254,7 @@ async function readObservations(controller, health) {
 $("review-view").onchange = () => route("review");
 $("job-lookup").onsubmit = async (event) => {
   event.preventDefault();
-  if (!state.active || document.hidden || state.route !== "system" || state.frontier === null)
-    return;
+  if (!state.active || document.hidden || state.route !== "system") return;
   const jobId = $("job-id").value.trim();
   cancel();
   const controller = new AbortController();
@@ -1266,7 +1265,7 @@ $("job-lookup").onsubmit = async (event) => {
   try {
     const result = await api(
       "read",
-      { kind: "job", job_id: jobId, frontier: state.frontier },
+      { kind: "job", job_id: jobId, frontier: state.frontier ?? "0" },
       controller.signal,
     );
     if (state.controller !== controller || document.hidden || state.route !== "system") return;
