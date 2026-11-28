@@ -8,13 +8,13 @@ use std::{
 use evertrace_domain::{
     error::ErrorCode,
     evidence::{EvidenceSurface, SourceInstanceId, SourceReceipt, SourceRevision},
-    ids::{ExperimentRunId, RepositoryId, SourceObservationId, WorktreeId},
+    ids::{ExperimentRunId, OperationId, RepositoryId, SourceObservationId, WorktreeId},
     query::{
         ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MemoryScopeSelection,
         MetadataReadOutcome, RevisionOrderPosition,
     },
     revision::RevisionId,
-    work::{Attempt, ExperimentRun},
+    work::{AssignmentStatus, Attempt, ExperimentRun},
 };
 use evertrace_store::{
     JournalPayload, ObjectRow, ObjectRowClass, projections::StoredFieldsContext,
@@ -262,6 +262,55 @@ pub(crate) fn recorded_operation_correlation(
         return None;
     };
     (occurrence.host_occurrence_id == occurrence_id).then_some(occurrence.correlation_strength)
+}
+
+/// Index the already validated binding history for one search, not the Operation's physical lineage.
+#[derive(Default)]
+pub(crate) struct SearchAssignments<'a> {
+    history: BTreeMap<(OperationId, u64), (&'a ObjectRow, AssignmentStatus)>,
+}
+
+impl<'a> SearchAssignments<'a> {
+    pub(crate) fn at_frontier(
+        snapshot: &'a evertrace_store::ProjectionSnapshot,
+        deadline: Instant,
+    ) -> Option<Self> {
+        let mut history = BTreeMap::new();
+        let mut bytes = evertrace_store::projections::READ_DEPENDENCY_BYTES;
+        for row in snapshot.data_rows() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if row.object_kind.as_deref() != Some("work_binding") {
+                continue;
+            }
+            let raw = row.payload_json.as_deref()?;
+            bytes = bytes.checked_sub(raw.len() as u64)?;
+            let JournalPayload::WorkBindingRecorded(binding) = serde_json::from_str(raw).ok()?
+            else {
+                return None;
+            };
+            let key = (binding.operation_id, row.source_event_seq);
+            if history
+                .insert(key, (row, binding.assignment_status))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self { history })
+    }
+
+    pub(crate) fn through(
+        &self,
+        operation: OperationId,
+        through: u64,
+    ) -> Option<(&'a ObjectRow, AssignmentStatus)> {
+        self.history
+            .range((operation, 0)..=(operation, through))
+            .next_back()
+            .map(|(_, fact)| *fact)
+    }
 }
 
 /// The current pointer and the Episode's parent must agree. This is not evidence of completed work.

@@ -2522,7 +2522,7 @@ pub(super) fn exact_slot_primary(context: &SearchContext) -> &str {
     }
 }
 
-pub(super) fn exact_query_reference(context: &SearchContext) -> Option<&str> {
+pub(crate) fn exact_query_reference(context: &SearchContext) -> Option<&str> {
     let reference = primary_query(context).trim();
     // A matching sequence anchor binds the source domain, not an implicit answer operand.
     (valid_target_reference(reference)

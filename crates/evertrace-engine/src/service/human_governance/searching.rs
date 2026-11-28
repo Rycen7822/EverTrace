@@ -9,11 +9,11 @@ use evertrace_store::search::RelationDirection;
 
 use crate::search::read_context::{
     ATTEMPT_RUN_RELATION, LINEAGE_RELATIONS, LineageQuery, OperationRead, RUN_RESULT_RELATION,
-    RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchReadAccess, check_relation_archive,
-    check_research_archive, current_operation_binding, current_workstream_episode,
-    episode_assignment_sources, global_support_path, operation_binding_read,
-    operation_binding_references, recorded_operation_correlation, repository_operation_read,
-    search_observation_access, select_operation_binding,
+    RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchAssignments, SearchReadAccess,
+    check_relation_archive, check_research_archive, current_operation_binding,
+    current_workstream_episode, episode_assignment_sources, global_support_path,
+    operation_binding_read, operation_binding_references, recorded_operation_correlation,
+    repository_operation_read, search_observation_access, select_operation_binding,
 };
 
 use crate::search::{
@@ -488,7 +488,10 @@ fn recorded_condition(
     states: &SearchRecordStates,
     index: &export::SearchReadIndex<'_>,
 ) -> Result<ConstraintTruth, HumanGovernanceError> {
-    if states.operation_pairing.is_some() || states.operation_correlation.is_some() {
+    if states.operation_pairing.is_some()
+        || states.operation_correlation.is_some()
+        || states.work_assignment.is_some()
+    {
         if row.object_kind.as_deref() != Some("operation") || states.applicability_context.is_some()
         {
             return Ok(ConstraintTruth::False);
@@ -547,8 +550,11 @@ fn decode_search_state(row: &ObjectRow) -> Result<JournalPayload, HumanGovernanc
     .map_err(|_| HumanGovernanceError::Store)
 }
 
+type AssignmentInputs = std::collections::BTreeMap<String, String>;
+
 /// Filter immutable record conditions at the pinned frontier, without supplying execution or granting access.
-fn search_state_selection(
+async fn search_state_selection(
+    service: &HumanGovernanceService,
     snapshot: &ProjectionSnapshot,
     context: &SearchContext,
     states: &SearchRecordStates,
@@ -556,7 +562,24 @@ fn search_state_selection(
     selection: MemoryScopeSelection,
     readable: &BTreeSet<String>,
     deadline: std::time::Instant,
-) -> Result<SearchStateSelection, HumanGovernanceError> {
+) -> Result<(SearchStateSelection, AssignmentInputs), HumanGovernanceError> {
+    let assignment = states.work_assignment;
+    let assignments = assignment
+        .filter(|filter| filter.revision.is_none())
+        .and_then(|_| SearchAssignments::at_frontier(snapshot, deadline));
+    let exact_assignment = assignment
+        .and_then(|filter| filter.revision)
+        .and_then(|id| {
+            let [row] = index.get(id.to_string().as_str())?.as_slice() else {
+                return None;
+            };
+            let JournalPayload::WorkBindingRecorded(binding) = decode_search_state(row).ok()?
+            else {
+                return None;
+            };
+            (binding.work_binding_revision_id == id).then_some((*row, binding))
+        });
+    let mut assignment_inputs = AssignmentInputs::new();
     let publication = states.publication.map(state_label).transpose()?;
     let support = states.support.map(state_label).transpose()?;
     let authority = states.authority.map(|value| value.as_str());
@@ -567,7 +590,7 @@ fn search_state_selection(
         .iter()
         .chain(&context.query_facets.exact_identifiers)
         .map(String::as_str)
-        .chain(std::iter::once(context.protected_query.trim()))
+        .chain(crate::search::exact_query_reference(context))
         .collect::<BTreeSet<_>>();
     let in_scope = |row: &ObjectRow| match selection {
         MemoryScopeSelection::Global => {
@@ -582,7 +605,8 @@ fn search_state_selection(
     let mut degraded_reasons = BTreeSet::new();
     let needs_payload = states.applicability_context.is_some()
         || states.operation_pairing.is_some()
-        || states.operation_correlation.is_some();
+        || states.operation_correlation.is_some()
+        || assignment.is_some();
     for row in snapshot.data_rows() {
         export::check_deadline(deadline).map_err(|_| HumanGovernanceError::Store)?;
         let Some(revision) = row.current_revision_id.as_ref().filter(|_| {
@@ -616,7 +640,57 @@ fn search_state_selection(
         if needs_payload && !readable.contains(revision) {
             continue;
         }
-        match recorded_condition(row, states, index)? {
+        let mut result = recorded_condition(row, states, index)?;
+        if result == ConstraintTruth::True
+            && let Some(filter) = assignment
+        {
+            let JournalPayload::OperationDerived(operation) = decode_search_state(row)? else {
+                return Err(HumanGovernanceError::Store);
+            };
+            let current = context.query_facets.temporal_mode == TemporalMode::Current
+                && context.query_facets.temporal_qualifiers.is_empty()
+                && !nominated;
+            let through = if current {
+                snapshot.frontier
+            } else {
+                row.source_event_seq
+            };
+            let record = if filter.revision.is_some() {
+                exact_assignment.as_ref().map(|(row, binding)| {
+                    (
+                        *row,
+                        binding.assignment_status,
+                        binding.operation_id == operation.operation_id,
+                    )
+                })
+            } else {
+                assignments
+                    .as_ref()
+                    .and_then(|history| history.through(operation.operation_id, through))
+                    .map(|(row, status)| (row, status, true))
+            };
+            result = match record {
+                Some((row, status, same_operation))
+                    if service
+                        .search_assignment_readable(snapshot, index, row, deadline)
+                        .await =>
+                {
+                    let input = row
+                        .current_revision_id
+                        .as_ref()
+                        .ok_or(HumanGovernanceError::Store)?;
+                    assignment_inputs.insert(revision.clone(), input.clone());
+                    ConstraintTruth::from(same_operation && status == filter.status)
+                }
+                _ => {
+                    if (!explicit_targets || nominated) && readable_in_scope() {
+                        degraded_reasons.insert("search_work_assignment_unproven".into());
+                    }
+                    continue;
+                }
+            };
+        }
+        match result {
             ConstraintTruth::True => {
                 matching.insert(revision.clone());
             }
@@ -634,12 +708,15 @@ fn search_state_selection(
             _ => {}
         }
     }
-    Ok(SearchStateSelection {
-        frontier: snapshot.frontier,
-        revisions: std::sync::Arc::new(matching),
-        exact_nonmatches: nonmatches,
-        degraded_reasons,
-    })
+    Ok((
+        SearchStateSelection {
+            frontier: snapshot.frontier,
+            revisions: std::sync::Arc::new(matching),
+            exact_nonmatches: nonmatches,
+            degraded_reasons,
+        },
+        assignment_inputs,
+    ))
 }
 
 type SearchPolicy = Option<(String, Option<evertrace_codex::policy::PolicyEvidence>)>;
@@ -665,6 +742,8 @@ struct SearchHitCursor {
     relation_archive_budget: RelationArchiveBudget,
     relation_archive_sources: BTreeSet<String>,
     wiki_inputs: std::collections::BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "AssignmentInputs::is_empty")]
+    assignment_inputs: AssignmentInputs,
     after: Option<HumanSearchHit>,
     remaining: Vec<HumanSearchHit>,
     layer: RetrievalLayer,
@@ -711,12 +790,14 @@ impl SearchHitCursor {
         let rest = self.remaining.split_off(split);
         let hits = std::mem::replace(&mut self.remaining, rest);
         self.after = hits.last().cloned();
-        self.wiki_inputs.retain(|id, _| {
+        let pending = |id: &String| {
             self.after
                 .iter()
                 .chain(&self.remaining)
                 .any(|hit| hit.candidate_id == *id)
-        });
+        };
+        self.wiki_inputs.retain(|id, _| pending(id));
+        self.assignment_inputs.retain(|id, _| pending(id));
         let next_cursor = if self.remaining.is_empty() {
             None
         } else {
@@ -1771,6 +1852,50 @@ impl HumanGovernanceService {
         true
     }
 
+    async fn search_assignment_readable(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        index: &export::SearchReadIndex<'_>,
+        row: &ObjectRow,
+        deadline: std::time::Instant,
+    ) -> bool {
+        let Ok(JournalPayload::WorkBindingRecorded(binding)) = decode_search_state(row) else {
+            return false;
+        };
+        row.object_kind.as_deref() == Some("work_binding")
+            && row.current_revision_id.as_deref()
+                == Some(binding.work_binding_revision_id.to_string().as_str())
+            && binding
+                .evidence_refs
+                .iter()
+                .all(|reference| index.contains_key(reference.as_str()))
+            && self
+                .readable_search_row(snapshot, row, index, None, deadline)
+                .await
+                .is_ok()
+    }
+
+    async fn search_assignments_readable(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        index: &export::SearchReadIndex<'_>,
+        inputs: &AssignmentInputs,
+        deadline: std::time::Instant,
+    ) -> bool {
+        for id in inputs.values().map(String::as_str).collect::<BTreeSet<_>>() {
+            let Some([row]) = index.get(id).map(Vec::as_slice) else {
+                return false;
+            };
+            if !self
+                .search_assignment_readable(snapshot, index, row, deadline)
+                .await
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     async fn retained_relation_archive(
         &self,
         sources: &BTreeSet<String>,
@@ -2258,6 +2383,12 @@ impl HumanGovernanceService {
                 {
                     return conflict();
                 }
+            }
+            if !self
+                .search_assignments_readable(&snapshot, &index, &cursor.assignment_inputs, deadline)
+                .await
+            {
+                return conflict();
             }
             if !cursor.wiki_inputs.is_empty() {
                 let readable =
@@ -3509,8 +3640,10 @@ impl HumanGovernanceService {
                 .with_semantic_resolution(std::sync::Arc::clone(&semantics))
                 .with_validated_frontier(snapshot.frontier)
                 .with_method_proposals(proposals);
+            let mut assignment_inputs = AssignmentInputs::new();
             if let Some(states) = &facets.record_states {
-                production = production.with_state_selection(search_state_selection(
+                let (selection, inputs) = Box::pin(search_state_selection(
+                    self,
                     &snapshot,
                     &context,
                     states,
@@ -3518,7 +3651,10 @@ impl HumanGovernanceService {
                     query.selection,
                     &refs,
                     deadline,
-                )?);
+                ))
+                .await?;
+                assignment_inputs = inputs;
+                production = production.with_state_selection(selection);
             }
             production = production.with_readable_refs(snapshot.frontier, refs);
             if exact_atom_history {
@@ -3624,6 +3760,11 @@ impl HumanGovernanceService {
                             )
                             .await
             };
+            if !access_changed {
+                access_changed = !self
+                    .search_assignments_readable(&snapshot, &index, &assignment_inputs, deadline)
+                    .await;
+            }
             if let (Some(lineage), Some(query)) = (&lineage, &pinned_lineage) {
                 access_changed |= Box::pin(self.read_lineage(
                     query,
@@ -3771,6 +3912,7 @@ impl HumanGovernanceService {
                     relation_archive_budget,
                     relation_archive_sources,
                     wiki_inputs,
+                    assignment_inputs,
                     after: None,
                     remaining,
                     layer: page.result.layer,

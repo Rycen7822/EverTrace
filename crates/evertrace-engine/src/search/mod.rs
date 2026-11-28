@@ -18,7 +18,7 @@ mod retrieval;
 
 pub(crate) use production::{
     SearchStateSelection, SourceSequenceScope, TemporalPosition, TemporalReadScope,
-    evidence_source_role,
+    evidence_source_role, exact_query_reference,
 };
 pub(crate) use resolution::{
     CurrentRule, SemanticSearchResolution, checked_core_rule, current_rule_precondition,

@@ -464,6 +464,15 @@ impl std::fmt::Debug for SearchApplicabilityContext {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchWorkAssignment {
+    pub status: crate::work::AssignmentStatus,
+    /// Select this immutable binding instead of resolving one at the query's journal position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<crate::ids::WorkBindingRevisionId>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRecordStates {
@@ -482,6 +491,9 @@ pub struct SearchRecordStates {
     /// Physical correlation of the HostOccurrence at the Operation revision's journal position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_correlation: Option<crate::evidence::CorrelationStrength>,
+    /// An Operation's recorded work assignment, not proof of physical execution or work ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_assignment: Option<SearchWorkAssignment>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -539,6 +551,7 @@ impl QueryFacetSet {
                         && states.authority.is_none()
                         && states.operation_pairing.is_none()
                         && states.operation_correlation.is_none()
+                        && states.work_assignment.is_none()
                 }
             })
         {
