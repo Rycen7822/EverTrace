@@ -425,12 +425,10 @@ fn result_query_anchors<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a
         .then_some(anchors)
 }
 
-fn scoped_search_plan<'a>(
-    selection: MemoryScopeSelection,
-    text: &str,
-    facets: &QueryFacetSet,
-    index: &export::SearchReadIndex<'a>,
-) -> Option<ScopedSearchPlan<'a>> {
+fn named_result_targets<'a>(
+    text: &'a str,
+    facets: &'a QueryFacetSet,
+) -> Option<std::borrow::Cow<'a, [String]>> {
     let object_kind = facets.object_kind.as_deref();
     let uses_result_endpoints = match (facets.answer_shape, facets.temporal_qualifiers.as_slice()) {
         (None | Some(AnswerShape::SourceSnippet | AnswerShape::EntityList), []) => true,
@@ -457,32 +455,43 @@ fn scoped_search_plan<'a>(
         ) => qualifier.is_event_time(),
         _ => false,
     };
-    if uses_result_endpoints
-        && facets.polarity == Polarity::Positive
-        && facets.relation_requirements.is_empty()
-        && object_kind.is_none_or(|kind| kind == "result_evidence")
+    if !uses_result_endpoints
+        || facets.polarity != Polarity::Positive
+        || !facets.relation_requirements.is_empty()
+        || object_kind.is_some_and(|kind| kind != "result_evidence")
     {
-        let explicit = (facets.temporal_mode != TemporalMode::Unknown)
-            .then(|| result_query_anchors(text, facets))
-            .flatten();
-        let text = text.trim();
-        // A bare ID is an exact lookup even without parsed facets. The stored row still has to be a Result.
-        let bare = (matches!(facets.answer_shape, None | Some(AnswerShape::SourceSnippet))
-            && facets.temporal_qualifiers.is_empty()
-            && facets.parse_status != FacetParseStatus::Partial
-            && facets.target_anchors.is_empty()
-            && facets.exact_identifiers.is_empty()
-            && facets.condition_literals.is_empty()
-            && facets.explicit_exclusions.is_empty()
-            && facets.source_boundary.is_none()
-            && facets.statement_role == StatementRole::Unknown
-            && (text.parse::<ResultEvidenceId>().is_ok() || text.parse::<RevisionId>().is_ok()))
-        .then(|| text.to_owned());
-        if let Some(anchors) = explicit.or_else(|| bare.as_ref().map(std::slice::from_ref))
-            && let Some(plan) = named_result_plan(anchors, facets, index)
-        {
-            return Some(plan);
-        }
+        return None;
+    }
+    if facets.temporal_mode != TemporalMode::Unknown
+        && let Some(anchors) = result_query_anchors(text, facets)
+    {
+        return Some(std::borrow::Cow::Borrowed(anchors));
+    }
+    let text = text.trim();
+    // A bare ID is an exact lookup even without parsed facets. The stored row still has to be a Result.
+    (matches!(facets.answer_shape, None | Some(AnswerShape::SourceSnippet))
+        && facets.temporal_qualifiers.is_empty()
+        && facets.parse_status != FacetParseStatus::Partial
+        && facets.target_anchors.is_empty()
+        && facets.exact_identifiers.is_empty()
+        && facets.condition_literals.is_empty()
+        && facets.explicit_exclusions.is_empty()
+        && facets.source_boundary.is_none()
+        && facets.statement_role == StatementRole::Unknown
+        && (text.parse::<ResultEvidenceId>().is_ok() || text.parse::<RevisionId>().is_ok()))
+    .then(|| std::borrow::Cow::Owned(vec![text.to_owned()]))
+}
+
+fn scoped_search_plan<'a>(
+    selection: MemoryScopeSelection,
+    text: &str,
+    facets: &QueryFacetSet,
+    index: &export::SearchReadIndex<'a>,
+) -> Option<ScopedSearchPlan<'a>> {
+    if let Some(anchors) = named_result_targets(text, facets)
+        && let Some(plan) = named_result_plan(&anchors, facets, index)
+    {
+        return Some(plan);
     }
     if let Some(relation) = TaskRelation::from_query(selection, text, facets) {
         return Some(ScopedSearchPlan::Task(relation));
@@ -3113,6 +3122,105 @@ impl HumanGovernanceService {
         Ok(blocked == cursor.blocked_task_shards)
     }
 
+    /// A selected Result row nominates an operand; the scoped reader still grants each candidate.
+    async fn result_search_snapshot(
+        &self,
+        frontier: u64,
+        selection: MemoryScopeSelection,
+        text: &str,
+        facets: &QueryFacetSet,
+        deadline: std::time::Instant,
+    ) -> Option<(ProjectionSnapshot, ObjectDeletionCurrentView)> {
+        if facets.record_states.is_some()
+            || !matches!(
+                selection,
+                MemoryScopeSelection::All
+                    | MemoryScopeSelection::Repository { .. }
+                    | MemoryScopeSelection::Worktree { .. }
+                    | MemoryScopeSelection::Task { .. }
+            )
+        {
+            return None;
+        }
+        let anchors = named_result_targets(text, facets)?;
+        if anchors.len() > NATIVE_SEARCH_CANDIDATES as usize
+            || anchors.iter().any(|id| {
+                id.parse::<RevisionId>().is_err() && id.parse::<ResultEvidenceId>().is_err()
+            })
+        {
+            return None;
+        }
+        let reader = self.writer.read_handle();
+        let mut rows = std::collections::BTreeMap::new();
+        for key in anchors.iter().collect::<BTreeSet<_>>() {
+            let revision_ref = key.parse::<RevisionId>().ok().map(|id| id.to_string());
+            let query = ExactReadQuery::Record(ExactRecordQuery {
+                reference: ExactRecordRef {
+                    stable_key: key.clone(),
+                    revision_ref,
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            });
+            let (cancel, _on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
+            let MetadataReadOutcome::Page(context) = self
+                .writer
+                .read_stored_fields_context(
+                    Box::new(query),
+                    cancel,
+                    deadline,
+                    self.effective_config_hash,
+                )
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            let row = context.selected?;
+            if context.state.frontier != frontier
+                || row.object_kind.as_deref() != Some("result_evidence")
+            {
+                return None;
+            }
+            rows.insert(row.row_id.clone(), row);
+        }
+        let (suppression, scope) = reader.search_controls(frontier, selection).await.ok()??;
+        let snapshot = ProjectionSnapshot {
+            frontier,
+            rows: rows.into_values().chain(scope).collect(),
+        };
+        // Incomplete records outside the named-result plan still use the corpus route.
+        let index = export::SearchReadIndex::new(&snapshot, facets, selection, deadline).ok()?;
+        matches!(
+            named_result_plan(&anchors, facets, &index),
+            Some(ScopedSearchPlan::NamedResults { .. })
+        )
+        .then_some((snapshot, suppression))
+    }
+
+    async fn search_snapshot(
+        &self,
+        frontier: u64,
+        selection: MemoryScopeSelection,
+        text: &str,
+        facets: &QueryFacetSet,
+        deadline: std::time::Instant,
+    ) -> Result<Option<(ProjectionSnapshot, Option<ObjectDeletionCurrentView>)>, HumanGovernanceError>
+    {
+        if let Some((snapshot, suppression)) =
+            Box::pin(self.result_search_snapshot(frontier, selection, text, facets, deadline)).await
+        {
+            return Ok(Some((snapshot, Some(suppression))));
+        }
+        self.writer
+            .current_objects_for_read(deadline)
+            .await
+            .map(|snapshot| snapshot.map(|snapshot| (snapshot, None)))
+            .map_err(|_| HumanGovernanceError::Store)
+    }
+
     async fn check_corpus_cursor(
         &self,
         query: &HumanSearchQuery,
@@ -3121,11 +3229,14 @@ impl HumanGovernanceService {
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         let reader = self.writer.read_handle();
-        let Some(snapshot) = self
-            .writer
-            .current_objects_for_read(deadline)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
+        let Some((snapshot, _)) = Box::pin(self.search_snapshot(
+            cursor.frontier,
+            query.selection,
+            &query.text,
+            &query.facets,
+            deadline,
+        ))
+        .await?
         else {
             return Ok(false);
         };
@@ -3719,12 +3830,15 @@ impl HumanGovernanceService {
             .as_ref()
             .ok_or(HumanGovernanceError::Store)?;
         let start_state = binding.is_some().then_some(state);
-        let snapshot = self
-            .writer
-            .current_objects_for_read(deadline)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let Some(snapshot) = snapshot else {
+        let Some((snapshot, suppression)) = Box::pin(self.search_snapshot(
+            state.0,
+            query.selection,
+            &protected.text,
+            &protected.facets,
+            deadline,
+        ))
+        .await?
+        else {
             return objects_unavailable(&search, deadline).await;
         };
         let report = self.search_report().await;
@@ -4336,8 +4450,11 @@ impl HumanGovernanceService {
                     .filter_map(|row| row.candidate_id.clone()),
             );
         }
-        let suppression = ObjectDeletionCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
+        let suppression = match suppression {
+            Some(view) => view,
+            None => ObjectDeletionCurrentView::from_snapshot(&snapshot)
+                .map_err(|_| HumanGovernanceError::Store)?,
+        };
         let blocked_task_shards = self
             .blocked_task_shards(&index, query.selection, report.as_ref(), deadline)
             .await?;
