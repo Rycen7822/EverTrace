@@ -2927,7 +2927,16 @@ pub fn timeline_order<'a>(
         .iter()
         .map(|candidate| candidate.source_time.as_ref()?.event_window())
         .collect::<Option<Vec<_>>>();
-    if windows.is_some_and(|windows| windows.windows(2).all(|pair| pair[0].1 <= pair[1].0)) {
+    if windows.is_some_and(|windows| {
+        windows
+            .array_windows()
+            .all(|&[(left_min, left_max), (right_min, right_max)]| {
+                matches!(
+                    delta_relation(right_min - left_max, right_max - left_min),
+                    TemporalComparisonRelation::Before | TemporalComparisonRelation::Equal
+                )
+            })
+    }) {
         return Some((OrderingBasis::EventTime, ordered));
     }
     ordered.sort_by_key(|candidate| {
