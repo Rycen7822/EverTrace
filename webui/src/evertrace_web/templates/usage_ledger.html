@@ -65,7 +65,11 @@
     {{ text_list(labels[choice.decision] ~ ' · 精确结果证据', choice.result_revisions, record_kind='result_evidence', exact_revision=true) }}
   {% else %}<p>没有当前可读且符合复核条件的决策。</p>{% endfor %}
   {% else %}<p>当前复核不可读或水位已变化；未用历史状态推定决策。</p>{% endif %}
-  <p>此处只核对原生证据，不提交审核决定。</p>
+  {% if negative_revision_request_id and review %}
+  <button type="button" class="button" data-request-negative-revision data-request-id="{{ negative_revision_request_id }}"
+    data-negative-evidence-id="{{ value.negative_evidence_id }}" data-review-revision="{{ review.review_revision_id }}"
+    data-frontier="{{ content.negative_revision_frontier }}">请求修订</button>
+  {% endif %}
 </section>
 {% else %}
 <h2>负面复核 · 所选事件</h2>

@@ -2594,6 +2594,7 @@ fn human_action_label(action: &evertrace_protocol::dto::HumanActionRequest) -> &
         | HumanActionRequest::WebProposalDisposition { .. }
         | HumanActionRequest::WebSupportReplace { .. }
         | HumanActionRequest::WebSupportDeprecate { .. }
+        | HumanActionRequest::WebNegativeRevision { .. }
         | HumanActionRequest::WebProcedureSuspend { .. } => "unavailable action",
     }
 }

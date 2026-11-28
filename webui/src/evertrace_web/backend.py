@@ -679,6 +679,16 @@ class Backend:
             raise BackendError("invalid_read_response")
         return result["review"]
 
+    async def web_negative_revision(self, request_id, negative, review, frontier, *, lookup):
+        target = {"negative_evidence_id": negative, "expected_review_revision_id": review}
+        if lookup:
+            reply = await self._request({"kind": "web_negative_revision_outcome", "request_id": request_id,
+                "expected_frontier": frontier, **target})
+        else:
+            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": "web_negative_revision", **target}}
+            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+        return proposal_action_result(reply)
+
     async def web_support_actions(self, validation, frontier):
         if self.confirmation_channel is None:
             return {}
@@ -852,7 +862,8 @@ class Backend:
                 result = response["human_governance"]
                 if read["kind"] in ("web_acceptance_outcome", "web_proposal_disposition_outcome",
                                     "web_correction_outcome", "web_creation_outcome", "web_support_deprecation_outcome",
-                                    "web_support_replacement_outcome", "web_procedure_suspend_outcome"):
+                                    "web_support_replacement_outcome", "web_procedure_suspend_outcome",
+                                    "web_negative_revision_outcome"):
                     return result
                 if result.get("kind") not in (
                     "state",

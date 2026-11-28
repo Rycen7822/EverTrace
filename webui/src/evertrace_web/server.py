@@ -225,6 +225,8 @@ class App:
             "/api/proposal-support-replace-result": "POST",
             "/api/proposal-support-deprecate": "POST",
             "/api/proposal-support-deprecate-result": "POST",
+            "/api/negative-revision": "POST",
+            "/api/negative-revision-result": "POST",
             "/api/procedure-suspend": "POST",
             "/api/procedure-suspend-result": "POST",
             "/api/proposal-correction": "POST",
@@ -319,6 +321,19 @@ class App:
                     raise BackendError("invalid_input")
                 try:
                     data = await self.backend.web_atom_authoring(payload["request_id"], target, frontier=frontier, content=content, kind=kind)
+                except BackendError:
+                    data = {"status": "unknown"}
+            elif path in ("/api/negative-revision", "/api/negative-revision-result"):
+                if set(payload) != {"request_id", "negative_evidence_id", "review_revision", "frontier"}:
+                    raise BackendError("invalid_input")
+                negative, review = payload["negative_evidence_id"], payload["review_revision"]
+                frontier = parse_frontier(payload["frontier"])
+                if (not frontier or not _uuid7(payload["request_id"]) or not _uuid7(review)
+                    or not isinstance(negative, str) or not negative.startswith("pneg:") or not _uuid7(negative[5:])):
+                    raise BackendError("invalid_input")
+                try:
+                    data = await self.backend.web_negative_revision(payload["request_id"], negative, review, frontier,
+                        lookup=path.endswith("-result"))
                 except BackendError:
                     data = {"status": "unknown"}
             elif path in ("/api/procedure-suspend", "/api/procedure-suspend-result"):
@@ -1036,6 +1051,7 @@ def present_detail(templates, result, surface):
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),
             correction_frontier=correction_frontier, correction_request_id=_request_id() if correction_frontier else None,
             suspend_frontier=suspend_frontier, suspend_request_id=_request_id() if suspend_frontier else None,
+            negative_revision_request_id=_request_id() if content and content.get("negative_revision_frontier") else None,
             support_replace_request_id=_request_id() if result.get("support_actions", {}).get("replace") else None,
             support_deprecate_request_id=_request_id() if result.get("support_actions", {}).get("deprecate") else None),
         "source_preview": preview,

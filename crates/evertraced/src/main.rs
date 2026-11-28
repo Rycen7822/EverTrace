@@ -1197,6 +1197,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         })),
                                     }
                                 }
+                                HumanReadRequest::WebNegativeRevisionOutcome {
+                                    request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                } => {
+                                    if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
+                                    let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
+                                        .reviewed_web_negative_revision_outcome(
+                                            request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                        )).await.map_err(map_human_error)?;
+                                    HumanGovernanceResponse::Action { result: map_human_action(outcome) }
+                                }
                                 HumanReadRequest::WebProcedureSuspendOutcome { request_id, expected_frontier, expected_revision_id } => {
                                     if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
                                     let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
@@ -1392,6 +1402,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             )
                                             .await
                                     }
+                                    HumanActionRequest::WebNegativeRevision { negative_evidence_id, expected_review_revision_id } => Box::pin(
+                                        human_governance.with_session_report(retained_read_report)
+                                            .submit_web_negative_revision(
+                                                request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                            )
+                                    ).await,
                                     HumanActionRequest::WebProcedureSuspend { expected_revision_id } => Box::pin(
                                         human_governance.with_session_report(retained_read_report)
                                             .submit_web_procedure_suspend(request_id, expected_frontier, expected_revision_id)

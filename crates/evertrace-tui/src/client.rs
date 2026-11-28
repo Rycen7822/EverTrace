@@ -126,6 +126,7 @@ async fn send_human(
             | HumanReadRequest::WebCorrectionOutcome { .. }
             | HumanReadRequest::WebProposalDispositionOutcome { .. }
             | HumanReadRequest::WebNegativeReviewEvidence { .. }
+            | HumanReadRequest::WebNegativeRevisionOutcome { .. }
             | HumanReadRequest::WebSupportActionEligibility { .. }
             | HumanReadRequest::WebSupportReplacementOutcome { .. }
             | HumanReadRequest::WebSupportDeprecationOutcome { .. }

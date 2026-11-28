@@ -285,7 +285,11 @@ async def _read_usage(backend, reference, frontier, revision, object_kind):
     content["procedure_now"] = context
     if object_kind == "procedure_negative_evidence":
         content["current_review"] = item.get("lifecycle")
-        content["review_evidence"] = await backend.web_negative_review_evidence(value["negative_evidence_id"], frontier)
+        review = await backend.web_negative_review_evidence(value["negative_evidence_id"], frontier)
+        content["review_evidence"] = review
+        if (backend.confirmation_channel is not None and context["recorded_state"] == "ready"
+            and review and any(choice["decision"] == "request_revision" for choice in review["choices"])):
+            content["negative_revision_frontier"] = frontier
     return result
 
 

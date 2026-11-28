@@ -184,6 +184,12 @@ pub enum HumanReadRequest {
         negative_evidence_id: ProcedureNegativeEvidenceId,
         expected_frontier: u64,
     },
+    WebNegativeRevisionOutcome {
+        request_id: RequestId,
+        expected_frontier: u64,
+        negative_evidence_id: ProcedureNegativeEvidenceId,
+        expected_review_revision_id: RevisionId,
+    },
     WebProcedureSuspendOutcome {
         request_id: RequestId,
         expected_frontier: u64,
@@ -299,6 +305,10 @@ pub enum HumanActionRequest {
     WebSupportDeprecate {
         expected_validation_revision_id: RevisionId,
         reason: String,
+    },
+    WebNegativeRevision {
+        negative_evidence_id: ProcedureNegativeEvidenceId,
+        expected_review_revision_id: RevisionId,
     },
     WebProcedureSuspend {
         expected_revision_id: RevisionId,
@@ -1127,6 +1137,7 @@ impl HumanGovernanceRequest {
                     | HumanActionRequest::WebProposalDisposition { .. }
                     | HumanActionRequest::WebSupportReplace { .. }
                     | HumanActionRequest::WebSupportDeprecate { .. }
+                    | HumanActionRequest::WebNegativeRevision { .. }
                     | HumanActionRequest::WebProcedureSuspend { .. },
                 ..
             }
@@ -1221,6 +1232,9 @@ impl HumanReadRequest {
                 expected_frontier, ..
             }
             | Self::WebNegativeReviewEvidence {
+                expected_frontier, ..
+            }
+            | Self::WebNegativeRevisionOutcome {
                 expected_frontier, ..
             }
             | Self::WebSupportActionEligibility {
@@ -1321,7 +1335,9 @@ impl HumanActionRequest {
                         | ProposalHumanDecision::Reject => edited_payload.is_none(),
                     }
             }
-            Self::NegativeReview { .. } | Self::WebProcedureSuspend { .. } => true,
+            Self::NegativeReview { .. }
+            | Self::WebNegativeRevision { .. }
+            | Self::WebProcedureSuspend { .. } => true,
             Self::SupportReplacement { edited_payload, .. } => {
                 matches!(
                     edited_payload.as_ref(),
