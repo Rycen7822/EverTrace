@@ -3023,14 +3023,23 @@ impl HumanGovernanceService {
             );
             let validity_query = matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity());
             let event_time = matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_event_time());
-            let exact_sources = exact_sequence.or_else(|| {
-                crate::search::exact_source_count_refs(
-                    &query.text,
-                    &protected.text,
-                    &protected.facets,
-                    &protected.protected_facets,
-                )
-            });
+            let exact_sources = exact_sequence
+                .or_else(|| {
+                    crate::search::exact_source_count_refs(
+                        &query.text,
+                        &protected.text,
+                        facets,
+                        &protected.protected_facets,
+                    )
+                })
+                .or_else(|| {
+                    crate::search::exact_source_event_refs(
+                        &query.text,
+                        &protected.text,
+                        facets,
+                        &protected.protected_facets,
+                    )
+                });
             let time_targets = (facets.parse_status == FacetParseStatus::Complete
                 && facets.polarity == Polarity::Positive
                 && facets.relation_requirements.is_empty()

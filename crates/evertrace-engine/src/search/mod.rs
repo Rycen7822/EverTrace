@@ -92,6 +92,32 @@ pub(crate) fn exact_source_sequence_refs<'a>(
     exact_source_refs(raw, text, facets, protected)
 }
 
+pub(crate) fn exact_source_event_refs<'a>(
+    raw: &str,
+    text: &str,
+    facets: &'a QueryFacetSet,
+    protected: &std::collections::BTreeSet<ProtectedFacet>,
+) -> Option<&'a [String]> {
+    let [qualifier] = facets.temporal_qualifiers.as_slice() else {
+        return None;
+    };
+    if !facets.temporal_mode.has_temporal_predicate() || !qualifier.is_event_time() {
+        return None;
+    }
+    match facets.answer_shape {
+        Some(
+            AnswerShape::SourceSnippet
+            | AnswerShape::EntityList
+            | AnswerShape::Timeline
+            | AnswerShape::Latest,
+        ) => {}
+        Some(AnswerShape::Count) if facets.count_unit() == Some(CountUnit::SourceObservation) => {}
+        _ => return None,
+    }
+    closed_exact_anchors(text, facets)?;
+    exact_source_refs(raw, text, facets, protected)
+}
+
 fn exact_source_refs<'a>(
     raw: &str,
     text: &str,
