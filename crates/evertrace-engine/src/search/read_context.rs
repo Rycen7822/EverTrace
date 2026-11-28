@@ -219,15 +219,6 @@ fn current_search_fact<'a>(
     reference: &str,
     kind: &str,
 ) -> Option<(&'a ObjectRow, JournalPayload)> {
-    search_fact_through(index, reference, kind, u64::MAX)
-}
-
-fn search_fact_through<'a>(
-    index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
-    reference: &str,
-    kind: &str,
-    through: u64,
-) -> Option<(&'a ObjectRow, JournalPayload)> {
     let rows = index.get(reference)?;
     if rows.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
         return None;
@@ -239,7 +230,6 @@ fn search_fact_through<'a>(
             row.row_class == Some(ObjectRowClass::Object)
                 && row.object_kind.as_deref() == Some(kind)
                 && row.object_id.as_deref() == Some(reference)
-                && row.source_event_seq <= through
         })
         .max_by_key(|row| row.source_event_seq)?;
     let payload: JournalPayload = serde_json::from_str(head.payload_json.as_deref()?).ok()?;
@@ -260,17 +250,14 @@ pub(crate) fn current_operation_revision<'a>(
     (id == operation.operation_id).then_some(row.current_revision_id.as_deref()?)
 }
 
+/// A validated HostOccurrence identity includes its correlation class. Do not time-slice that immutable field by
+/// event ordinal: a valid Operation and its occurrence may appear in either order within their atomic command.
 pub(crate) fn recorded_operation_correlation(
     index: &BTreeMap<&str, Vec<&ObjectRow>>,
     occurrence_id: evertrace_domain::ids::HostOccurrenceId,
-    through: u64,
 ) -> Option<evertrace_domain::evidence::CorrelationStrength> {
-    let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) = search_fact_through(
-        index,
-        &occurrence_id.to_string(),
-        "host_occurrence",
-        through,
-    )?
+    let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) =
+        current_search_fact(index, &occurrence_id.to_string(), "host_occurrence")?
     else {
         return None;
     };

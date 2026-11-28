@@ -507,11 +507,7 @@ fn recorded_condition(
             return Ok(ConstraintTruth::False);
         }
         if let Some(wanted) = states.operation_correlation {
-            let actual = recorded_operation_correlation(
-                index,
-                operation.host_occurrence_id,
-                row.source_event_seq,
-            );
+            let actual = recorded_operation_correlation(index, operation.host_occurrence_id);
             return Ok(actual.map_or(ConstraintTruth::Unknown, |actual| {
                 ConstraintTruth::from(actual == wanted)
             }));
