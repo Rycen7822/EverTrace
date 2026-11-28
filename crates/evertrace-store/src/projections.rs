@@ -3108,6 +3108,12 @@ pub(crate) enum SupportRead {
     ExactWindow,
 }
 
+struct RepairedSupportAuthority {
+    proposal_revision: RevisionId,
+    review_cause: RevisionId,
+    approval: SourceObservationId,
+}
+
 /// Request-local repository restrictions derived from already admitted source/Work facts.
 pub type SourceRepositoryScopes = BTreeMap<String, BTreeSet<RepositoryId>>;
 pub type ObservationRepositoryScopes = BTreeMap<SourceObservationId, BTreeSet<RepositoryId>>;
@@ -7502,6 +7508,63 @@ impl JournalAdmissionState {
         )
     }
 
+    fn repaired_support_authority(
+        &self,
+        contract_id: RevisionId,
+    ) -> Option<RepairedSupportAuthority> {
+        let contract = self.scenario_core.contract(contract_id)?;
+        let current = self.scenario_core.current_validation(contract_id)?;
+        if current.state != GlobalSupportState::Valid
+            || current.provenance_degraded
+            || contract.authorization_revision_refs != [contract.promotion_proposal_revision_id]
+        {
+            return None;
+        }
+        let (proposal, _) = self
+            .proposal_revisions
+            .get(&contract.promotion_proposal_revision_id)?;
+        let (review_cause, draft) = proposal.procedure_support_replacement()?;
+        let audit = proposal.acceptance.as_ref()?;
+        let AcceptedProposalTarget::Procedure {
+            procedure_id,
+            procedure_revision_id,
+            ..
+        } = &audit.accepted_target
+        else {
+            return None;
+        };
+        let ProposalAcceptanceAuthority::WebAcceptance {
+            user_source_observation_ref: approval,
+            ..
+        } = &audit.authority_basis
+        else {
+            return None;
+        };
+        let successor = self.procedure.current_revision(*procedure_id)?;
+        let cause = self.scenario_core.validation(review_cause)?;
+        if proposal.status != ProposalStatus::Accepted
+            || successor.revision_id != *procedure_revision_id
+            || contract.successor_revision_or_membership_ref != successor.revision_id.to_string()
+            || successor.parent_revision_id != proposal.base_revision_id
+            || &successor.draft != draft
+            || draft.support_revision_refs != contract.support_revision_refs
+            || cause.state != GlobalSupportState::Insufficient
+            || Some(cause.successor_ref.parse::<RevisionId>().ok()?) != successor.parent_revision_id
+            || !cause
+                .invalid_or_missing_refs
+                .iter()
+                .any(|id| semantic::is_forgotten_atom(self.deletions.events(), id))
+        {
+            return None;
+        }
+        // Journal admission already bound the protected Web approval to this accepted draft.
+        Some(RepairedSupportAuthority {
+            proposal_revision: proposal.proposal_revision_id,
+            review_cause,
+            approval: *approval,
+        })
+    }
+
     fn stored_read_dependencies(
         &self,
         row: &ObjectRow,
@@ -7671,6 +7734,7 @@ impl JournalAdmissionState {
         let mut effect_scope = None;
         let mut cohort = None;
         let mut current_support = None;
+        let mut repaired_authority = None;
         let mut visited = BTreeSet::new();
         let mut pending = if let Some(value) = procedure_effect::restore(&root)? {
             if let evertrace_domain::procedure::ProcedureContextAnchor::Repository {
@@ -7772,6 +7836,9 @@ impl JournalAdmissionState {
                 );
             let current_selection = !matches!(&payload, JournalPayload::GlobalSupportValidationRecorded(value)
                 if Some(value.validation_revision_id) != context.current_support_validation);
+            if support_read != SupportRead::Frozen && current_selection {
+                repaired_authority = contract.and_then(|id| self.repaired_support_authority(id));
+            }
             if (summary || review_window) && current_selection {
                 current_support =
                     validation.filter(|event| summary && event.state == GlobalSupportState::Valid);
@@ -7957,9 +8024,8 @@ impl JournalAdmissionState {
             }
             refs
         };
-        let repair_review = cohort.is_some_and(|(_, event)| {
-            event.state == evertrace_domain::semantic::GlobalSupportState::Insufficient
-        });
+        let requires_complete_provenance = repaired_authority.is_some()
+            || cohort.is_some_and(|(_, event)| event.state == GlobalSupportState::Insufficient);
         let mut rows = BTreeMap::from([(root_id.clone(), root)]);
         budget.rows += 1;
         budget.bytes += rows
@@ -7985,7 +8051,7 @@ impl JournalAdmissionState {
                 return Ok(Outcome::TooLarge);
             }
             let dependencies = self.stored_reference_rows(&reference)?;
-            context.source_suppressed |= repair_review && dependencies.is_empty();
+            context.source_suppressed |= requires_complete_provenance && dependencies.is_empty();
             for row in dependencies {
                 if rows.contains_key(&row.row_id) {
                     continue;
@@ -8021,7 +8087,7 @@ impl JournalAdmissionState {
                                 | JournalPayload::EvidenceSurfaceRecorded(_)
                         ))
                 {
-                    let Some(dependencies) = self.stored_read_dependencies(
+                    let Some(mut dependencies) = self.stored_read_dependencies(
                         &row,
                         &payload,
                         cancelled,
@@ -8032,6 +8098,14 @@ impl JournalAdmissionState {
                     else {
                         return Ok(Outcome::TooLarge);
                     };
+                    if let Some(repair) = &repaired_authority
+                        && matches!(&payload, JournalPayload::RevisionProposalRecorded(proposal)
+                            if proposal.proposal_revision_id == repair.proposal_revision)
+                    {
+                        // The old validation explains the proposal. The new approval authorizes it.
+                        dependencies.remove(&repair.review_cause.to_string());
+                        dependencies.insert(repair.approval.to_string());
+                    }
                     pending.extend(dependencies);
                 }
                 budget.rows += 1;
@@ -8122,7 +8196,8 @@ impl JournalAdmissionState {
             self.repository_closures.values(),
         )?;
         // An omitted support edge is not permission to ignore missing or removed provenance.
-        context.source_suppressed |= repair_review && context.rows.len() != dependency_count;
+        context.source_suppressed |=
+            requires_complete_provenance && context.rows.len() != dependency_count;
         // Keep the anchor's read gate even if its Worktree/Task dependencies were removed by scope purge.
         // Apply transient scope only after canonical projection filtering/restore has finished.
         if let Some((repository, worktree)) = effect_scope

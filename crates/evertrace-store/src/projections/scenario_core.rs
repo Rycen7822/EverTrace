@@ -484,6 +484,10 @@ impl ScenarioCoreState {
             .transpose()
     }
 
+    pub(super) fn contract(&self, id: RevisionId) -> Option<&GlobalSuccessorSupportContract> {
+        self.contracts.get(&id).map(|(contract, _)| contract)
+    }
+
     pub(super) fn validation(
         &self,
         revision_id: RevisionId,
