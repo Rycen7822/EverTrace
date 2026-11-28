@@ -1139,6 +1139,12 @@ fn research_shard(
 ) -> Option<(RepositoryId, Option<WorktreeId>)> {
     let repository = row.repository_id.as_deref()?.parse().ok()?;
     match selection {
+        MemoryScopeSelection::Task { task_id }
+            if attempt.task_id == task_id
+                && row.task_id.as_deref() == Some(task_id.to_string().as_str()) =>
+        {
+            Some((repository, None))
+        }
         MemoryScopeSelection::Repository { repository_id } if repository == repository_id => {
             Some((repository, None))
         }
@@ -1370,6 +1376,7 @@ struct RecordedResearchRun {
     run: Box<ExperimentRun>,
     current: bool,
     tree: WorktreeId,
+    archive_intact: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -2187,14 +2194,17 @@ impl SearchReadAccess<'_> {
             return None;
         }
         let record = self.current_research_run(result.experiment_run_id).await?;
-        let (_, run, worktree) = self
-            .checked_research_run(
+        let (_, run, worktree, true) = self
+            .research_run_in_scope(
                 (repository, usage.local_context.worktree_id, &attempt),
                 record,
                 cas_dir,
                 budget,
             )
-            .await?;
+            .await?
+        else {
+            return None;
+        };
         if !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline).await
         {
             return None;
@@ -2253,10 +2263,10 @@ impl SearchReadAccess<'_> {
                 Some(record) => record,
                 None => self.current_research_run(run_id).await?,
             };
-            self.checked_research_run((repository, worktree, &attempt), record, cas_dir, budget)
+            self.research_run_in_scope((repository, worktree, &attempt), record, cas_dir, budget)
                 .await
         };
-        let Some((run_row, run, run_tree)) = checked.await else {
+        let Some((run_row, run, run_tree, true)) = checked.await else {
             return include_attempt.then(|| (vec![root], path));
         };
         path.rows.push(
@@ -2361,6 +2371,9 @@ impl SearchReadAccess<'_> {
             let pinned = self
                 .recorded_research_run(selection, None, run.revision_id, cas_dir, budget)
                 .await?;
+            if !pinned.archive_intact {
+                return unavailable_archive();
+            }
             let source = evertrace_store::query::scoped_research_source(
                 &row,
                 &pinned.attempt,
@@ -2419,8 +2432,8 @@ impl SearchReadAccess<'_> {
             return None;
         };
         let (repository, worktree) = research_shard(selection, &root, &attempt)?;
-        let (run_row, run, tree) = self
-            .checked_research_run(
+        let (run_row, run, tree, archive_intact) = self
+            .research_run_in_scope(
                 (repository, worktree, &attempt),
                 (run_record, run),
                 cas_dir,
@@ -2434,6 +2447,7 @@ impl SearchReadAccess<'_> {
             run,
             current: run_current,
             tree,
+            archive_intact,
         })
     }
 
@@ -2455,9 +2469,13 @@ impl SearchReadAccess<'_> {
             run,
             current,
             tree,
+            archive_intact: true,
         } = self
             .recorded_research_run(selection, named_attempt, run_revision, cas_dir, budget)
-            .await?;
+            .await?
+        else {
+            return None;
+        };
         use evertrace_store::query::scoped_research_source;
         let run_key = run_revision.to_string();
         let mut path = RelationRead::default();
@@ -2517,21 +2535,14 @@ impl SearchReadAccess<'_> {
         (run.run_id == id).then_some((context, run))
     }
 
-    async fn checked_research_run(
+    /// Keep scope qualification separate from the archive check so an authorized missing source is not a scope mismatch.
+    async fn research_run_in_scope(
         &self,
-        (repository, expected_tree, attempt): (
-            evertrace_domain::ids::RepositoryId,
-            Option<evertrace_domain::ids::WorktreeId>,
-            &evertrace_domain::work::Attempt,
-        ),
+        (repository, expected_tree, attempt): (RepositoryId, Option<WorktreeId>, &Attempt),
         (mut closure, run): (Box<StoredFieldsContext>, Box<ExperimentRun>),
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
-    ) -> Option<(
-        ObjectRow,
-        Box<ExperimentRun>,
-        evertrace_domain::ids::WorktreeId,
-    )> {
+    ) -> Option<(ObjectRow, Box<ExperimentRun>, WorktreeId, bool)> {
         let row = closure.selected.take()?;
         // The Run's existing exact read includes its pinned Snapshot and source receipts.
         let index = physical_read_index(&closure.rows);
@@ -2557,13 +2568,16 @@ impl SearchReadAccess<'_> {
         else {
             return None;
         };
-        (worktree.worktree_instance_id == snapshot.worktree_instance_id
-            && worktree.repository_instance_id == repository
-            && expected_tree.is_none_or(|id| id == snapshot.worktree_instance_id)
-            && research_run_binds(attempt, &run, &snapshot)
-            && check_research_archive(&row, self.writer, cas_dir, &index, budget, self.deadline)
-                .await)
-            .then_some((row, run, snapshot.worktree_instance_id))
+        if worktree.worktree_instance_id != snapshot.worktree_instance_id
+            || worktree.repository_instance_id != repository
+            || expected_tree.is_some_and(|id| id != snapshot.worktree_instance_id)
+            || !research_run_binds(attempt, &run, &snapshot)
+        {
+            return None;
+        }
+        let archive_intact =
+            check_research_archive(&row, self.writer, cas_dir, &index, budget, self.deadline).await;
+        Some((row, run, snapshot.worktree_instance_id, archive_intact))
     }
 
     pub(crate) async fn snapshot_verification(

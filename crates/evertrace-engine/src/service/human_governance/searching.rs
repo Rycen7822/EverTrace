@@ -159,17 +159,14 @@ fn task_membership_anchor(
 
 fn verified_result_anchor(
     anchor: &str,
-    selection: MemoryScopeSelection,
     facets: &QueryFacetSet,
     index: &export::SearchReadIndex<'_>,
 ) -> Option<ResearchRelation> {
     use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
-    if matches!(selection, MemoryScopeSelection::Task { .. })
-        || !matches!(
-            facets.temporal_mode,
-            TemporalMode::Any | TemporalMode::Current
-        )
-        || facets.polarity != Polarity::Positive
+    if !matches!(
+        facets.temporal_mode,
+        TemporalMode::Any | TemporalMode::Current
+    ) || facets.polarity != Polarity::Positive
         || !facets.relation_requirements.is_empty()
         || facets
             .object_kind
@@ -276,7 +273,7 @@ fn scoped_work_anchor(
         return Some(WorkRelation::Research(relation));
     }
     let anchor = closed_exact_anchor(text, facets)?;
-    if let Some(result) = verified_result_anchor(anchor, selection, facets, index) {
+    if let Some(result) = verified_result_anchor(anchor, facets, index) {
         return Some(WorkRelation::Research(result));
     }
     if kinds == [SNAPSHOT_VERIFICATION_RESULT]
