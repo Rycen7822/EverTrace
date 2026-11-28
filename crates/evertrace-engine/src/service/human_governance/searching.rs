@@ -557,6 +557,7 @@ async fn search_state_selection(
     states: &SearchRecordStates,
     index: &export::SearchReadIndex<'_>,
     selection: MemoryScopeSelection,
+    scoped_operation: Option<&str>,
     readable: &BTreeSet<String>,
     deadline: std::time::Instant,
 ) -> Result<(SearchStateSelection, AssignmentInputs), HumanGovernanceError> {
@@ -626,7 +627,10 @@ async fn search_state_selection(
         let exact_revision = nominated.contains(revision.as_str());
         let current_alias = aliases.get(revision.as_str()).copied();
         let is_target = exact_revision || current_alias.is_some();
-        let readable_in_scope = || readable.contains(revision) && in_scope(row);
+        let readable_in_scope = || {
+            readable.contains(revision)
+                && (in_scope(row) || scoped_operation == Some(revision.as_str()))
+        };
         let mut record_nonmatch = || {
             if exact_revision {
                 nonmatches.insert(revision.clone(), revision.clone());
@@ -3472,6 +3476,10 @@ impl HumanGovernanceService {
                     false,
                 )?
             };
+            let scoped_operation = physical_operands
+                .first()
+                .filter(|row| row.object_kind.as_deref() == Some("operation"))
+                .and_then(|row| row.candidate_id.clone());
             canonical_sources.extend(physical_operands);
             if let Some((anchor, Some(root), keys, _)) = &research
                 && root
@@ -3683,6 +3691,7 @@ impl HumanGovernanceService {
                     states,
                     &index,
                     query.selection,
+                    scoped_operation.as_deref(),
                     &refs,
                     deadline,
                 ))
