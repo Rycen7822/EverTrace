@@ -3122,37 +3122,56 @@ impl HumanGovernanceService {
         Ok(blocked == cursor.blocked_task_shards)
     }
 
-    /// A selected Result row nominates an operand; the scoped reader still grants each candidate.
-    async fn result_search_snapshot(
+    // The inputs are only nominations. The existing retrieval and cursor paths still recheck access.
+    async fn exact_search_snapshot(
         &self,
         frontier: u64,
         selection: MemoryScopeSelection,
-        text: &str,
+        (raw, text): (&str, &str),
         facets: &QueryFacetSet,
+        protected: &BTreeSet<ProtectedFacet>,
         deadline: std::time::Instant,
-    ) -> Option<(ProjectionSnapshot, ObjectDeletionCurrentView)> {
-        if facets.record_states.is_some()
-            || !matches!(
-                selection,
-                MemoryScopeSelection::All
-                    | MemoryScopeSelection::Repository { .. }
-                    | MemoryScopeSelection::Worktree { .. }
-                    | MemoryScopeSelection::Task { .. }
-            )
-        {
+    ) -> Option<ProjectionSnapshot> {
+        if facets.record_states.is_some() || selection == MemoryScopeSelection::Unassigned {
             return None;
         }
-        let anchors = named_result_targets(text, facets)?;
-        if anchors.len() > NATIVE_SEARCH_CANDIDATES as usize
-            || anchors.iter().any(|id| {
-                id.parse::<RevisionId>().is_err() && id.parse::<ResultEvidenceId>().is_err()
+        let sources = crate::search::exact_source_count_refs(raw, text, facets, protected)
+            .or_else(|| crate::search::exact_source_event_refs(raw, text, facets, protected))
+            .or_else(|| {
+                (raw == text
+                    && facets.parse_status == FacetParseStatus::Complete
+                    && facets.polarity == Polarity::Positive
+                    && facets.relation_requirements.is_empty()
+                    && facets.explicit_exclusions.is_empty()
+                    && requested_ordering(&facets.temporal_qualifiers)
+                        == Some(TemporalOrdering::EventTime))
+                .then(|| crate::search::nominated_time_refs(text, facets, protected))
+                .flatten()
             })
-        {
-            return None;
-        }
-        let reader = self.writer.read_handle();
+            .and_then(|refs| {
+                refs.iter()
+                    .map(|id| source_target_observation(id).map(|id| id.to_string()))
+                    .collect::<Option<BTreeSet<_>>>()
+            });
+        let (kind, anchors) = if let Some(sources) = sources {
+            (
+                "source_observation",
+                sources.into_iter().collect::<Vec<_>>(),
+            )
+        } else {
+            if selection == MemoryScopeSelection::Global {
+                return None;
+            }
+            let results = named_result_targets(text, facets)?;
+            if results.iter().any(|id| {
+                id.parse::<RevisionId>().is_err() && id.parse::<ResultEvidenceId>().is_err()
+            }) {
+                return None;
+            }
+            ("result_evidence", results.into_owned())
+        };
         let mut rows = std::collections::BTreeMap::new();
-        for key in anchors.iter().collect::<BTreeSet<_>>() {
+        for key in &anchors {
             let revision_ref = key.parse::<RevisionId>().ok().map(|id| id.to_string());
             let query = ExactReadQuery::Record(ExactRecordQuery {
                 reference: ExactRecordRef {
@@ -3179,45 +3198,61 @@ impl HumanGovernanceService {
                 return None;
             };
             let row = context.selected?;
-            if context.state.frontier != frontier
-                || row.object_kind.as_deref() != Some("result_evidence")
-            {
+            if context.state.frontier != frontier || row.object_kind.as_deref() != Some(kind) {
                 return None;
             }
+            if kind == "result_evidence" {
+                rows.insert(row.row_id.clone(), row);
+            } else {
+                rows.extend(
+                    context
+                        .rows
+                        .into_iter()
+                        .map(|row| (row.row_id.clone(), row)),
+                );
+            }
+        }
+        let (ledger, scope) = self
+            .writer
+            .read_handle()
+            .search_controls(frontier, selection)
+            .await
+            .ok()??;
+        if let Some(row) = scope {
             rows.insert(row.row_id.clone(), row);
         }
-        let (suppression, scope) = reader.search_controls(frontier, selection).await.ok()??;
         let snapshot = ProjectionSnapshot {
             frontier,
-            rows: rows.into_values().chain(scope).collect(),
+            rows: rows.into_values().chain(ledger).collect(),
         };
-        // Incomplete records outside the named-result plan still use the corpus route.
-        let index = export::SearchReadIndex::new(&snapshot, facets, selection, deadline).ok()?;
-        matches!(
-            named_result_plan(&anchors, facets, &index),
-            Some(ScopedSearchPlan::NamedResults { .. })
-        )
-        .then_some((snapshot, suppression))
+        if kind == "result_evidence" {
+            // Incomplete records outside the named-result plan still use the corpus route.
+            let index =
+                export::SearchReadIndex::new(&snapshot, facets, selection, deadline).ok()?;
+            named_result_plan(&anchors, facets, &index)?;
+        }
+        Some(snapshot)
     }
 
     async fn search_snapshot(
         &self,
         frontier: u64,
         selection: MemoryScopeSelection,
-        text: &str,
+        text: (&str, &str),
         facets: &QueryFacetSet,
+        protected: &BTreeSet<ProtectedFacet>,
         deadline: std::time::Instant,
-    ) -> Result<Option<(ProjectionSnapshot, Option<ObjectDeletionCurrentView>)>, HumanGovernanceError>
-    {
-        if let Some((snapshot, suppression)) =
-            Box::pin(self.result_search_snapshot(frontier, selection, text, facets, deadline)).await
+    ) -> Result<Option<ProjectionSnapshot>, HumanGovernanceError> {
+        if let Some(snapshot) = Box::pin(
+            self.exact_search_snapshot(frontier, selection, text, facets, protected, deadline),
+        )
+        .await
         {
-            return Ok(Some((snapshot, Some(suppression))));
+            return Ok(Some(snapshot));
         }
         self.writer
             .current_objects_for_read(deadline)
             .await
-            .map(|snapshot| snapshot.map(|snapshot| (snapshot, None)))
             .map_err(|_| HumanGovernanceError::Store)
     }
 
@@ -3229,11 +3264,12 @@ impl HumanGovernanceService {
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         let reader = self.writer.read_handle();
-        let Some((snapshot, _)) = Box::pin(self.search_snapshot(
+        let Some(snapshot) = Box::pin(self.search_snapshot(
             cursor.frontier,
             query.selection,
-            &query.text,
+            (&query.text, &query.text),
             &query.facets,
+            &BTreeSet::new(),
             deadline,
         ))
         .await?
@@ -3553,13 +3589,15 @@ impl HumanGovernanceService {
     ) -> Result<HumanSearchPage, HumanGovernanceError> {
         let (frontier, _) = state;
         let reader = search.read_handle();
-        let Some((deletion, scope_row)) = reader
+        let Some((ledger, scope_row)) = reader
             .search_controls(frontier, query.selection)
             .await
             .map_err(|_| HumanGovernanceError::Store)?
         else {
             return objects_unavailable(search, deadline).await;
         };
+        let deletion = ObjectDeletionCurrentView::from_rows(frontier, &ledger)
+            .map_err(|_| HumanGovernanceError::Store)?;
         let report = self.search_report().await;
         let selected_repository =
             selected_scope_row_repository(query.selection, scope_row.as_ref());
@@ -3830,11 +3868,12 @@ impl HumanGovernanceService {
             .as_ref()
             .ok_or(HumanGovernanceError::Store)?;
         let start_state = binding.is_some().then_some(state);
-        let Some((snapshot, suppression)) = Box::pin(self.search_snapshot(
+        let Some(snapshot) = Box::pin(self.search_snapshot(
             state.0,
             query.selection,
-            &protected.text,
+            (&query.text, &protected.text),
             &protected.facets,
+            &protected.protected_facets,
             deadline,
         ))
         .await?
@@ -4450,11 +4489,8 @@ impl HumanGovernanceService {
                     .filter_map(|row| row.candidate_id.clone()),
             );
         }
-        let suppression = match suppression {
-            Some(view) => view,
-            None => ObjectDeletionCurrentView::from_snapshot(&snapshot)
-                .map_err(|_| HumanGovernanceError::Store)?,
-        };
+        let suppression = ObjectDeletionCurrentView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
         let blocked_task_shards = self
             .blocked_task_shards(&index, query.selection, report.as_ref(), deadline)
             .await?;

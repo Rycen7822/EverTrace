@@ -2496,7 +2496,7 @@ impl crate::StoreReadHandle {
         &self,
         frontier: u64,
         selection: evertrace_domain::query::MemoryScopeSelection,
-    ) -> Result<Option<(crate::ObjectDeletionCurrentView, Option<ObjectRow>)>, StoreError> {
+    ) -> Result<Option<(Vec<ObjectRow>, Option<ObjectRow>)>, StoreError> {
         self.read(move |connection, cancel| {
             let _transaction = connection
                 .unchecked_transaction()
@@ -2521,9 +2521,8 @@ impl crate::StoreReadHandle {
                 cancel.check()?;
                 ledger.push(object_row_from_sql(row)?);
             }
-            let deletion = crate::ObjectDeletionCurrentView::from_rows(frontier, &ledger)?;
             cancel.check()?;
-            Ok(Some((deletion, scope)))
+            Ok(Some((ledger, scope)))
         })
         .await
     }
