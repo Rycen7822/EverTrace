@@ -735,9 +735,11 @@ impl<'a> NativeRetrieval<'a> {
             .await?;
         if had_room && let Some(filter) = self.evidence.clone() {
             if let Some(mut preferred) = preferred_evidence_filter(self.context, &filter) {
-                preferred.capture_completeness = Some("complete".into());
-                self.evidence_fts(snapshot, text, &preferred).await?;
-                preferred.capture_completeness = None;
+                if preferred.capture_completeness.is_none() {
+                    preferred.capture_completeness = Some("complete".into());
+                    self.evidence_fts(snapshot, text, &preferred).await?;
+                    preferred.capture_completeness = None;
+                }
                 self.evidence_fts(snapshot, text, &preferred).await?;
             }
             let lexical = self

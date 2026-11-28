@@ -149,6 +149,7 @@ fn context(query: &str, exact: &[&str], suppression: SuppressionSnapshot) -> Sea
         query_facets: QueryFacetSet {
             object_kind: None,
             record_states: None,
+            capture_completeness: None,
             parse_status: FacetParseStatus::Complete,
             target_anchors: Vec::new(),
             exact_identifiers: exact.iter().map(|value| (*value).into()).collect(),

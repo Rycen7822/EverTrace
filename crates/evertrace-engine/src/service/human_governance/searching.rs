@@ -815,10 +815,11 @@ fn source_prefix_bound(
     else {
         return None;
     };
-    // This exact metadata domain cannot answer a filtered object query.
+    // An unfiltered metadata prefix cannot prove membership in a narrower source or object query.
     (selection == MemoryScopeSelection::All
         && facets.object_kind.is_none()
         && facets.record_states.is_none()
+        && facets.capture_completeness.is_none()
         && facets.count_unit() == Some(CountUnit::SourceObservation)
         && text == source_ref.to_string()
         && facets.parse_status == FacetParseStatus::Complete

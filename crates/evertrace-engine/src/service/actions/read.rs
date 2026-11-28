@@ -345,6 +345,7 @@ impl McpActionService {
             query_facets: QueryFacetSet {
                 object_kind: None,
                 record_states: None,
+                capture_completeness: filters.capture_completeness,
                 statement_role: filters
                     .statement
                     .unwrap_or(evertrace_domain::query::StatementRole::Unknown),
@@ -2260,6 +2261,7 @@ impl McpActionService {
             query_facets: QueryFacetSet {
                 object_kind: None,
                 record_states: None,
+                capture_completeness: None,
                 statement_role: evertrace_domain::query::StatementRole::Unknown,
                 parse_status: FacetParseStatus::Unknown,
                 target_anchors: Vec::new(),
@@ -3021,6 +3023,7 @@ impl McpActionService {
                 query_facets: QueryFacetSet {
                     object_kind: None,
                     record_states: None,
+                    capture_completeness: None,
                     statement_role: evertrace_domain::query::StatementRole::Unknown,
                     parse_status: FacetParseStatus::Complete,
                     target_anchors: Vec::new(),

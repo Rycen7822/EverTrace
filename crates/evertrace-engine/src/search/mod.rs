@@ -1,5 +1,6 @@
 //! Bounded production retrieval and separate request-local diagnostics.
 
+use evertrace_domain::evidence::CaptureCompleteness;
 use evertrace_domain::query::{
     AnswerShape, CountUnit, FacetParseStatus, LifecycleBoundary, Polarity, ProtectedFacet,
     QueryError, QueryFacetSet, ScopeBoundary, SourceBoundary, StatementRole, TemporalMode,
@@ -168,6 +169,7 @@ pub(crate) struct ExplicitSearchFilters {
     pub statement: Option<StatementRole>,
     pub scope: Option<ScopeBoundary>,
     pub lifecycle: Option<LifecycleBoundary>,
+    pub capture_completeness: Option<CaptureCompleteness>,
 }
 
 pub(crate) fn has_search_filter(input: &str) -> bool {
@@ -219,6 +221,12 @@ pub(crate) fn explicit_search_filters(
             }
             "lifecycle" if filters.lifecycle.is_none() => {
                 filters.lifecycle = Some(
+                    serde_json::from_value(serde_json::Value::String(value.into()))
+                        .map_err(|_| QueryError::Invalid)?,
+                );
+            }
+            "capture" if filters.capture_completeness.is_none() => {
+                filters.capture_completeness = Some(
                     serde_json::from_value(serde_json::Value::String(value.into()))
                         .map_err(|_| QueryError::Invalid)?,
                 );

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    evidence::EvidenceSurface,
+    evidence::{CaptureCompleteness, EvidenceSurface},
     ids::{
         AnyPublicId, ExecutionLaneId, JobId, OperationId, RepositoryId, SourceObservationId,
         TaskId, WorkEpisodeId, WorkstreamId, WorktreeId,
@@ -500,6 +500,9 @@ pub struct QueryFacetSet {
     pub object_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_states: Option<SearchRecordStates>,
+    /// The source observation's recorded completeness, not inferred object or lane coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_completeness: Option<CaptureCompleteness>,
 }
 
 impl QueryFacetSet {

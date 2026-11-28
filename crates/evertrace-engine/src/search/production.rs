@@ -14,7 +14,7 @@ use evertrace_domain::query::{
 };
 use evertrace_domain::{
     error::ErrorCode,
-    evidence::{SourceInstanceId, SourceRevision, SourceRole},
+    evidence::{CaptureCompleteness, SourceInstanceId, SourceRevision, SourceRole},
     ids::SourceObservationId,
 };
 use evertrace_store::{
@@ -725,7 +725,7 @@ impl ProductionSearch {
             source_role,
             source_roles: BTreeSet::new(),
             content_trust: None,
-            capture_completeness: None,
+            capture_completeness: capture_label(context).map(str::to_owned),
             authority,
             lifecycle: match context.query_facets.lifecycle_boundary {
                 LifecycleBoundary::Active => Some("active".into()),
@@ -2440,6 +2440,7 @@ fn protected_search_filters(
     let filters = filters?;
     let facets = &context.query_facets;
     (filters.source == facets.source_boundary
+        && filters.capture_completeness == facets.capture_completeness
         && filters.scope == facets.scope_boundary
         && filters.statement.unwrap_or(StatementRole::Unknown) == facets.statement_role
         && filters
@@ -2649,6 +2650,17 @@ pub(crate) fn evidence_source_role(boundary: SourceBoundary) -> Option<(SourceRo
     })
 }
 
+fn capture_label(context: &SearchContext) -> Option<&'static str> {
+    context
+        .query_facets
+        .capture_completeness
+        .map(|state| match state {
+            CaptureCompleteness::Complete => "complete",
+            CaptureCompleteness::Partial => "partial",
+            CaptureCompleteness::Opaque => "opaque",
+        })
+}
+
 fn source_filter(boundary: Option<SourceBoundary>) -> (Option<String>, Option<String>) {
     match boundary {
         None => (None, None),
@@ -2715,6 +2727,8 @@ fn hard_compatible_with_inheritance(
             .as_ref()
             .is_some_and(|kind| row.object_kind.as_ref() != Some(kind))
         || !source_compatible(row, context.query_facets.source_boundary)
+        || capture_label(context)
+            .is_some_and(|label| row.capture_completeness.as_deref() != Some(label))
         || row.row_variant == "evidence_surface" && !allows_raw_sources(context)
         || row.row_variant == "object"
             && requires_current_objects(context)

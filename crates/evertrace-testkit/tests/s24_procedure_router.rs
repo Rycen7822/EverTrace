@@ -1116,6 +1116,7 @@ fn eligibility_publication_and_router_gates_are_closed_and_bounded() {
         query_facets: QueryFacetSet {
             object_kind: None,
             record_states: None,
+            capture_completeness: None,
             parse_status: FacetParseStatus::Complete,
             target_anchors: Vec::new(),
             exact_identifiers: Vec::new(),
