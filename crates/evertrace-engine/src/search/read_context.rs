@@ -735,7 +735,7 @@ pub(crate) async fn operation_binding_references(
             .adjacent_relations(
                 &[operation.to_owned()],
                 &["operation_to_binding_revision".into()],
-                RelationDirection::Adjacent,
+                RelationDirection::Outgoing,
                 65,
             )
             .await
@@ -1754,6 +1754,34 @@ impl SearchReadAccess<'_> {
             archive_sources,
             ..Default::default()
         })
+    }
+
+    /// Use the bounded relation index to nominate a lineage, then verify the selected head.
+    pub(crate) async fn selected_operation_binding(
+        &self,
+        search: &evertrace_store::SearchIndex,
+        operation: evertrace_domain::ids::OperationId,
+        selection: MemoryScopeSelection,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Option<ScopedWorkRead> {
+        let refs =
+            operation_binding_references(search, &operation.to_string(), self.frontier).await?;
+        let ids = refs
+            .iter()
+            .map(|id| id.parse())
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let rows = self
+            .writer
+            .read_handle()
+            .search_binding_rows(self.frontier, ids)
+            .await
+            .ok()??;
+        let index = physical_read_index(&rows);
+        let row = select_operation_binding(operation, &refs, &index, self.frontier, self.deadline)?;
+        Box::pin(self.verified_operation_binding(row, selection, (None, None), cas_dir, archive))
+            .await
     }
 
     /// Read a nominated current binding in the caller's scope. An archive gap carries no endpoints.

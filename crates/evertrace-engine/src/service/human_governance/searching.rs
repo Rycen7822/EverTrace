@@ -12,9 +12,8 @@ use crate::search::read_context::{
     RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchAssignments, SearchReadAccess,
     check_relation_archive, check_research_archive, current_operation_binding,
     current_search_revision, current_workstream_episode, episode_assignment_sources,
-    global_support_path, operation_binding_read, operation_binding_references,
-    recorded_native_partial_result, recorded_operation_correlation, repository_operation_read,
-    search_observation_access, select_operation_binding,
+    global_support_path, operation_binding_read, recorded_native_partial_result,
+    recorded_operation_correlation, repository_operation_read, search_observation_access,
 };
 
 use crate::search::{
@@ -190,7 +189,8 @@ impl TaskRelation {
 #[derive(Clone, Copy)]
 enum ClosedWorkRelation {
     Task(TaskRelation),
-    Research(ResearchRelation),
+    Relation(WorkRelation),
+    ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
 }
 
 impl ClosedWorkRelation {
@@ -205,16 +205,28 @@ impl ClosedWorkRelation {
         if let Some(task) = TaskRelation::from_query(selection, text, facets) {
             return Some(Self::Task(task));
         }
-        match scoped_work_anchor(selection, text, facets)? {
-            WorkRelation::Research(research) => Some(Self::Research(research)),
-            _ => None,
+        if let Some(effect) = scope_effect_binding_anchor(selection, text, facets) {
+            return Some(Self::ScopeEffectBinding(effect));
         }
+        Self::bounded(scoped_work_anchor(selection, text, facets)?)
+    }
+
+    fn bounded(relation: WorkRelation) -> Option<Self> {
+        matches!(
+            relation,
+            WorkRelation::Research(_)
+                | WorkRelation::OperationEffects(..)
+                | WorkRelation::OperationBinding(_)
+                | WorkRelation::SnapshotVerification { .. }
+        )
+        .then_some(Self::Relation(relation))
     }
 
     fn kinds(self) -> &'static [&'static str] {
         match self {
             Self::Task(relation) => relation.kinds(),
-            Self::Research(relation) => WorkRelation::Research(relation).kinds(),
+            Self::Relation(relation) => relation.kinds(),
+            Self::ScopeEffectBinding(_) => &[BINDING_EFFECT_RELATION],
         }
     }
 }
@@ -435,7 +447,18 @@ fn scoped_search_plan<'a>(
     if let Some(relation) = TaskRelation::from_query(selection, text, facets) {
         return Some(ScopedSearchPlan::Task(relation));
     }
-    if facets.relation_requirements.as_slice() == [BINDING_EFFECT_RELATION]
+    if let Some(effect) = scope_effect_binding_anchor(selection, text, facets) {
+        return Some(ScopedSearchPlan::ScopeEffectBinding(effect));
+    }
+    scoped_work_anchor(selection, text, facets).map(ScopedSearchPlan::Relation)
+}
+
+fn scope_effect_binding_anchor(
+    selection: MemoryScopeSelection,
+    text: &str,
+    facets: &QueryFacetSet,
+) -> Option<evertrace_domain::ids::ScopeEffectId> {
+    (facets.relation_requirements.as_slice() == [BINDING_EFFECT_RELATION]
         && facets.temporal_mode == TemporalMode::Current
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -443,12 +466,9 @@ fn scoped_search_plan<'a>(
             MemoryScopeSelection::Task { .. }
                 | MemoryScopeSelection::Repository { .. }
                 | MemoryScopeSelection::Worktree { .. }
-        )
-        && let Some(effect) = closed_exact_anchor(text, facets).and_then(|id| id.parse().ok())
-    {
-        return Some(ScopedSearchPlan::ScopeEffectBinding(effect));
-    }
-    scoped_work_anchor(selection, text, facets).map(ScopedSearchPlan::Relation)
+        ))
+    .then(|| closed_exact_anchor(text, facets)?.parse().ok())
+    .flatten()
 }
 
 fn scope_effect_binding_path(mut proof: ScopedWorkRead, effect: &str) -> Option<ScopedWorkRead> {
@@ -2597,7 +2617,7 @@ impl HumanGovernanceService {
                 ))
                 .await
             }
-            ClosedWorkRelation::Research(relation) => {
+            ClosedWorkRelation::Relation(WorkRelation::Research(relation)) => {
                 Box::pin(access.research_relation(
                     search,
                     (selection, relation),
@@ -2606,6 +2626,92 @@ impl HumanGovernanceService {
                 ))
                 .await
             }
+            ClosedWorkRelation::Relation(WorkRelation::OperationEffects(
+                operation,
+                revision,
+                current_only,
+            )) => {
+                Box::pin(access.selected_operation_effects(
+                    operation,
+                    (revision, current_only),
+                    selection,
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await
+            }
+            ClosedWorkRelation::Relation(WorkRelation::SnapshotVerification {
+                id,
+                current_only,
+            }) => {
+                let (rows, path) = Box::pin(access.snapshot_verification(
+                    selection,
+                    id,
+                    current_only,
+                    NATIVE_SEARCH_CANDIDATES as usize,
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await?;
+                Some(ScopedWorkRead {
+                    rows,
+                    path,
+                    ..Default::default()
+                })
+            }
+            ClosedWorkRelation::ScopeEffectBinding(_)
+            | ClosedWorkRelation::Relation(WorkRelation::OperationBinding(_)) => {
+                let (operation, effect) = match relation {
+                    ClosedWorkRelation::ScopeEffectBinding(id) => {
+                        let operation = search
+                            .read_handle()
+                            .search_effect_operation(frontier, id)
+                            .await
+                            .ok()??;
+                        (operation, Some(id.to_string()))
+                    }
+                    ClosedWorkRelation::Relation(WorkRelation::OperationBinding(operation)) => {
+                        (operation, None)
+                    }
+                    _ => return None,
+                };
+                let mut archive_gap = false;
+                if let Some(proof) = Box::pin(access.selected_operation_binding(
+                    search,
+                    operation,
+                    selection,
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await
+                {
+                    archive_gap = proof.archive_gap;
+                    // A Task cannot use the physical prefix as proof of assignment.
+                    if (!archive_gap || matches!(selection, MemoryScopeSelection::Task { .. }))
+                        && let Some(proof) = match effect.as_deref() {
+                            Some(id) => scope_effect_binding_path(proof, id),
+                            None => Some(proof),
+                        }
+                    {
+                        return Some(proof);
+                    }
+                }
+                let mut proof = Box::pin(access.selected_operation_effects(
+                    operation,
+                    (None, true),
+                    selection,
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await?;
+                proof.archive_gap |= archive_gap;
+                proof.path.missing.insert(BINDING_EFFECT_RELATION);
+                match effect.as_deref() {
+                    Some(id) => scope_effect_binding_path(proof, id),
+                    None => Some(proof),
+                }
+            }
+            ClosedWorkRelation::Relation(_) => None,
         }
     }
 
@@ -2632,34 +2738,27 @@ impl HumanGovernanceService {
             config_hash: self.effective_config_hash,
             deadline,
         };
-        let (relation, effect) = match plan {
-            ScopedSearchPlan::Relation(relation) => (*relation, None),
-            ScopedSearchPlan::Task(relation) => {
-                return Box::pin(self.read_closed_work(
-                    search,
-                    (selection, ClosedWorkRelation::Task(*relation)),
-                    snapshot.frontier,
-                    report,
-                    archive,
-                    deadline,
-                ))
-                .await;
+        let closed = match plan {
+            ScopedSearchPlan::Task(relation) => Some(ClosedWorkRelation::Task(*relation)),
+            ScopedSearchPlan::Relation(relation) => ClosedWorkRelation::bounded(*relation),
+            ScopedSearchPlan::ScopeEffectBinding(effect) => {
+                Some(ClosedWorkRelation::ScopeEffectBinding(*effect))
             }
-            ScopedSearchPlan::ScopeEffectBinding(id) => {
-                let reference = id.to_string();
-                let (row, _) = named_search_object(&reference, TemporalMode::Current, index)?;
-                let JournalPayload::ScopeEffectDerived(effect) = decode_search_state(row).ok()?
-                else {
-                    return None;
-                };
-                if effect.scope_effect_id != *id {
-                    return None;
-                }
-                (
-                    WorkRelation::OperationBinding(effect.operation_id),
-                    Some(reference),
-                )
-            }
+            ScopedSearchPlan::NamedResults { .. } => None,
+        };
+        if let Some(closed) = closed {
+            return Box::pin(self.read_closed_work(
+                search,
+                (selection, closed),
+                snapshot.frontier,
+                report,
+                archive,
+                deadline,
+            ))
+            .await;
+        }
+        let relation = match plan {
+            ScopedSearchPlan::Relation(relation) => *relation,
             ScopedSearchPlan::NamedResults { results, ordinary } => {
                 let mut admitted = ScopedWorkRead::default();
                 for &row in ordinary {
@@ -2689,91 +2788,8 @@ impl HumanGovernanceService {
                 }
                 return Some(admitted);
             }
+            _ => return None,
         };
-        if let WorkRelation::OperationBinding(operation) = relation {
-            let key = operation.to_string();
-            let mut binding_archive_gap = false;
-            if let Some(references) =
-                operation_binding_references(search, &key, snapshot.frontier).await
-                && let Some(row) = select_operation_binding(
-                    operation,
-                    &references,
-                    index,
-                    snapshot.frontier,
-                    deadline,
-                )
-                && let Some(proof) = Box::pin(access.verified_operation_binding(
-                    row,
-                    selection,
-                    (None, None),
-                    &runtime.cas_dir,
-                    archive,
-                ))
-                .await
-            {
-                binding_archive_gap = proof.archive_gap;
-                // A named Task has no independently scoped physical prefix.
-                if (!binding_archive_gap || matches!(selection, MemoryScopeSelection::Task { .. }))
-                    && let Some(proof) = match effect.as_deref() {
-                        Some(id) => scope_effect_binding_path(proof, id),
-                        None => Some(proof),
-                    }
-                {
-                    return Some(proof);
-                }
-            }
-            let mut proof = Box::pin(access.selected_operation_effects(
-                operation,
-                (None, true),
-                selection,
-                &runtime.cas_dir,
-                archive,
-            ))
-            .await?;
-            proof.archive_gap |= binding_archive_gap;
-            proof.path.missing.insert(BINDING_EFFECT_RELATION);
-            return match effect.as_deref() {
-                Some(id) => scope_effect_binding_path(proof, id),
-                None => Some(proof),
-            };
-        }
-        if let WorkRelation::OperationEffects(operation, revision, current_only) = relation {
-            return Box::pin(access.selected_operation_effects(
-                operation,
-                (revision, current_only),
-                selection,
-                &runtime.cas_dir,
-                archive,
-            ))
-            .await;
-        }
-        if let WorkRelation::SnapshotVerification { id, current_only } = relation {
-            let (rows, path) = Box::pin(access.snapshot_verification(
-                selection,
-                id,
-                current_only,
-                NATIVE_SEARCH_CANDIDATES as usize,
-                &runtime.cas_dir,
-                archive,
-            ))
-            .await?;
-            return Some(ScopedWorkRead {
-                rows,
-                path,
-                ..Default::default()
-            });
-        }
-        if let WorkRelation::Research(research) = relation {
-            return Box::pin(self.read_closed_work(
-                search,
-                (selection, ClosedWorkRelation::Research(research)),
-                snapshot.frontier,
-                report,
-                archive,
-                deadline,
-            ))
-            .await;
-        }
         if let WorkRelation::ProcedureUsage(procedure, usage, evidence) = relation {
             let shard = match selection {
                 MemoryScopeSelection::Repository { repository_id } => (repository_id, None),

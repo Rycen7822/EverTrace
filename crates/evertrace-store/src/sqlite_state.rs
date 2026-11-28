@@ -2528,6 +2528,82 @@ impl crate::StoreReadHandle {
         .await
     }
 
+    /// The physical effect names an Operation; it does not grant access to it.
+    pub async fn search_effect_operation(
+        &self,
+        frontier: u64,
+        id: evertrace_domain::ids::ScopeEffectId,
+    ) -> Result<Option<evertrace_domain::ids::OperationId>, StoreError> {
+        self.read(move |connection, _| {
+            let _transaction = connection
+                .unchecked_transaction()
+                .map_err(|_| StoreError::Io)?;
+            if !has_search_object_frontier(connection, frontier)? {
+                return Ok(None);
+            }
+            let Some(row) = read_object_row(connection, &format!("object:work:scope_effect:{id}"))?
+            else {
+                return Ok(None);
+            };
+            let payload: crate::command::JournalPayload = serde_json::from_str(
+                row.payload_json
+                    .as_deref()
+                    .ok_or(StoreError::StoreCorrupt)?,
+            )
+            .map_err(|_| StoreError::StoreCorrupt)?;
+            payload.validate()?;
+            let crate::command::JournalPayload::ScopeEffectDerived(effect) = payload else {
+                return Err(StoreError::StoreCorrupt);
+            };
+            if effect.scope_effect_id != id {
+                return Err(StoreError::StoreCorrupt);
+            }
+            Ok(Some(effect.operation_id))
+        })
+        .await
+    }
+
+    /// Exact history nominations from the canonical relation index. The consumer must reduce
+    /// the full bounded lineage and separately authorize its selected head.
+    pub async fn search_binding_rows(
+        &self,
+        frontier: u64,
+        ids: Vec<evertrace_domain::ids::WorkBindingRevisionId>,
+    ) -> Result<Option<Vec<ObjectRow>>, StoreError> {
+        if ids.is_empty() || ids.len() > 64 {
+            return Err(StoreError::InvalidInput);
+        }
+        self.read(move |connection, cancel| {
+            let _transaction = connection
+                .unchecked_transaction()
+                .map_err(|_| StoreError::Io)?;
+            if !has_search_object_frontier(connection, frontier)? {
+                return Ok(None);
+            }
+            let mut rows = Vec::with_capacity(ids.len());
+            let mut remaining = crate::projections::READ_DEPENDENCY_BYTES;
+            for id in ids {
+                cancel.check()?;
+                let Some(row) =
+                    read_object_row(connection, &format!("object:work:work_binding:{id}"))?
+                else {
+                    return Ok(None);
+                };
+                let Some(bytes) = row
+                    .payload_json
+                    .as_ref()
+                    .and_then(|payload| remaining.checked_sub(payload.len() as u64))
+                else {
+                    return Ok(None);
+                };
+                remaining = bytes;
+                rows.push(row);
+            }
+            Ok(Some(rows))
+        })
+        .await
+    }
+
     /// Nominate exact Result revisions for at most two pinned Snapshot operands.
     pub async fn snapshot_result_revisions(
         &self,
