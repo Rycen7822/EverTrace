@@ -4498,6 +4498,13 @@ impl HumanGovernanceService {
                 .cloned()
                 .collect::<Vec<_>>()
             {
+                // Out-of-scope sources must not consume archive budget or bind the cursor.
+                if query.selection != MemoryScopeSelection::All
+                    && source_receipt(&index, &reference)
+                        .is_some_and(|receipt| !source_receipt_in_scope(&receipt, query.selection))
+                {
+                    continue;
+                }
                 let source = BTreeSet::from([reference.clone()]);
                 if self
                     .retained_relation_archive(
