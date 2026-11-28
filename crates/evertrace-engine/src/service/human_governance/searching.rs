@@ -113,7 +113,6 @@ fn closed_exact_anchors<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a
     (same_text
         && anchors == facets.exact_identifiers
         && facets.parse_status == FacetParseStatus::Complete
-        && facets.temporal_qualifiers.is_empty()
         && facets.statement_role == StatementRole::Unknown
         && facets.source_boundary.is_none()
         && facets.condition_literals.is_empty()
@@ -125,7 +124,9 @@ fn closed_exact_anchor<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a 
     let [anchor] = closed_exact_anchors(text, facets)? else {
         return None;
     };
-    (facets.answer_shape == Some(AnswerShape::SourceSnippet)).then_some(anchor)
+    (facets.answer_shape == Some(AnswerShape::SourceSnippet)
+        && facets.temporal_qualifiers.is_empty())
+    .then_some(anchor)
 }
 
 fn support_anchor<'a>(
@@ -215,9 +216,17 @@ fn scoped_search_plan(
     index: &export::SearchReadIndex<'_>,
 ) -> Option<ScopedSearchPlan> {
     let object_kind = facets.object_kind.as_deref();
-    let uses_result_endpoints = match facets.answer_shape {
-        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList) => true,
-        Some(AnswerShape::Count) => facets.count_unit() == Some(CountUnit::ObjectRevision),
+    let uses_result_endpoints = match (facets.answer_shape, facets.temporal_qualifiers.as_slice()) {
+        (Some(AnswerShape::SourceSnippet | AnswerShape::EntityList), []) => true,
+        (Some(AnswerShape::Count), []) => facets.count_unit() == Some(CountUnit::ObjectRevision),
+        (
+            Some(AnswerShape::Timeline | AnswerShape::Latest | AnswerShape::TemporalComparison),
+            [
+                TemporalQualifier::OrderBy {
+                    domain: TemporalOrdering::EventTime | TemporalOrdering::Supersession,
+                },
+            ],
+        ) => true,
         _ => false,
     };
     if uses_result_endpoints
@@ -3748,7 +3757,13 @@ impl HumanGovernanceService {
                 frontier: snapshot.frontier,
                 read: &time_reader,
                 readable_refs: time_refs.as_ref(),
-                source_domain: !validity_query && !sequence_query,
+                // A named Result is an object operand, not a source-clock observation.
+                source_domain: !validity_query
+                    && !sequence_query
+                    && !matches!(
+                        work_plan.as_ref(),
+                        Some(ScopedSearchPlan::VerifiedResults(_))
+                    ),
             });
             if let Some(root) = support_request {
                 // An exact support trace admits only the nominated operand and proven edge endpoints.
