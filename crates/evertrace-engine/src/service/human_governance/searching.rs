@@ -2438,18 +2438,13 @@ impl HumanGovernanceService {
             });
         }
         if let WorkRelation::Research(research) = relation {
-            let (rows, path) = Box::pin(access.research_relation(
+            return Box::pin(access.research_relation(
                 search,
                 (selection, research),
                 &runtime.cas_dir,
                 archive,
             ))
-            .await?;
-            return Some(ScopedWorkRead {
-                rows,
-                path,
-                ..Default::default()
-            });
+            .await;
         }
         if let WorkRelation::ProcedureUsage(procedure, usage, evidence) = relation {
             let shard = match selection {

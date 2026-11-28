@@ -1458,6 +1458,8 @@ impl McpActionService {
                     archive,
                 ))
                 .await
+                .filter(|proof| !proof.rows.is_empty())
+                .map(|proof| (proof.rows, proof.path))
             }
             WorkRelation::ProcedureUsage(procedure, usage, evidence)
                 if slots > usize::from(relation.hops()) =>
