@@ -822,6 +822,7 @@ pub struct GroundedEvidenceView {
 pub struct GroundedCount {
     pub operator_revision: u32,
     pub value: Option<u32>,
+    /// Quotes for confirmed members, even when the exact count is unknown.
     pub statement_indices: BTreeSet<u32>,
     /// Consecutive, authorized receipt byte ranges from zero; metadata, not body matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1041,9 +1042,7 @@ impl GroundedEvidenceView {
         // Normative context and unproven temporal matches are not list members.
         let qualifiers = &self.evidence_need.temporal_scope.qualifiers;
         let mut operands = self.quoted_operands(candidates, &BTreeSet::new())?;
-        operands.retain(|(_, candidate)| {
-            qualifiers.is_empty() || candidate.temporal_match(qualifiers) == Some(true)
-        });
+        operands.retain(|(_, candidate)| candidate.satisfies_temporal_scope(qualifiers));
         operands.sort_unstable_by_key(|(index, _)| *index);
         let mut entities: Vec<GroundedEntity> = Vec::new();
         for (index, candidate) in operands {
@@ -1087,16 +1086,12 @@ impl GroundedEvidenceView {
         let unit = self.evidence_need.count_unit?;
         let mut identities = BTreeSet::new();
         let mut statement_indices = BTreeSet::new();
-        let targets = &self.evidence_need.target;
+        let qualifiers = &self.evidence_need.temporal_scope.qualifiers;
         for (index, candidate) in self.quoted_operands(candidates, matching_constraints)? {
-            if !targets.is_empty()
-                && !targets
-                    .iter()
-                    .any(|target| candidate.matches_reference(target))
-            {
+            if !candidate.satisfies_temporal_scope(qualifiers) {
                 continue;
             }
-            let Some(identity) = unit.identity(candidate) else {
+            let Some(identity) = self.count_operand_identity(unit, candidate) else {
                 continue;
             };
             identities.insert(identity);
@@ -1171,27 +1166,40 @@ impl GroundedEvidenceView {
         })
     }
 
+    fn count_operand_identity<'a>(
+        &self,
+        unit: CountUnit,
+        candidate: &'a SearchCandidate,
+    ) -> Option<&'a str> {
+        let targets = &self.evidence_need.target;
+        if !targets.is_empty()
+            && !targets
+                .iter()
+                .any(|target| candidate.matches_reference(target))
+        {
+            return None;
+        }
+        unit.identity(candidate)
+    }
+
     pub fn count_temporal_gaps(&self, candidates: &[SearchCandidate]) -> BTreeSet<String> {
-        let mut gaps = BTreeSet::new();
-        if self.evidence_need.temporal_scope.qualifiers.is_empty() {
-            return gaps;
-        }
-        if let Some(count) = &self.candidate_count {
-            for index in &count.statement_indices {
-                if let Some(statement) = self.active_evidence.get(*index as usize) {
-                    for candidate in candidates {
-                        if statement.support_refs.contains(&candidate.candidate_id)
-                            && candidate
-                                .temporal_match(&self.evidence_need.temporal_scope.qualifiers)
-                                .is_none()
-                        {
-                            gaps.insert(candidate.source_ref.clone());
-                        }
-                    }
-                }
-            }
-        }
-        gaps
+        let qualifiers = &self.evidence_need.temporal_scope.qualifiers;
+        let Some(unit) = self
+            .evidence_need
+            .count_unit
+            .filter(|_| !qualifiers.is_empty())
+        else {
+            return BTreeSet::new();
+        };
+        // An unresolved member is in the candidate boundary, not in the count's witnesses.
+        candidates
+            .iter()
+            .filter(|candidate| {
+                self.count_operand_identity(unit, candidate).is_some()
+                    && candidate.temporal_match(qualifiers).is_none()
+            })
+            .map(|candidate| candidate.source_ref.clone())
+            .collect()
     }
 
     pub fn ordering_temporal_gaps(&self, candidates: &[SearchCandidate]) -> BTreeSet<String> {
@@ -1449,10 +1457,9 @@ impl GroundedEvidenceView {
             .filter(|(_, candidate)| !candidate.is_source_order_context(qualifiers))
             .unzip();
         // A fallback can order known members, but cannot prove membership at a cutoff.
-        let membership_known = qualifiers.is_empty()
-            || operands
-                .iter()
-                .all(|candidate| candidate.temporal_match(qualifiers) == Some(true));
+        let membership_known = operands
+            .iter()
+            .all(|candidate| candidate.satisfies_temporal_scope(qualifiers));
         let relations = self.relation_clauses();
         let order = (self.conflicts.is_empty() && membership_known)
             .then(|| latest_order(&operands, candidates, qualifiers, &relations))
@@ -2540,19 +2547,18 @@ impl SearchCandidate {
 
     /// Cite records outside the time predicate or with unproven membership without ranking them.
     pub fn timeline_context_role(&self, qualifiers: &[TemporalQualifier]) -> Option<EvidenceRole> {
-        (self.is_source_order_context(qualifiers)
-            || (!qualifiers.is_empty() && self.temporal_match(qualifiers) != Some(true)))
-        .then(|| {
-            if self.semantic_resolution
-                == Some(crate::semantic::SemanticResolution::Normative(
-                    crate::semantic::NormativeResolutionState::Active,
-                ))
-            {
-                EvidenceRole::ConstraintSupport
-            } else {
-                EvidenceRole::Contrast
-            }
-        })
+        (self.is_source_order_context(qualifiers) || !self.satisfies_temporal_scope(qualifiers))
+            .then(|| {
+                if self.semantic_resolution
+                    == Some(crate::semantic::SemanticResolution::Normative(
+                        crate::semantic::NormativeResolutionState::Active,
+                    ))
+                {
+                    EvidenceRole::ConstraintSupport
+                } else {
+                    EvidenceRole::Contrast
+                }
+            })
     }
 
     /// Multiple quotes in one source revision share one coverage gap.
@@ -2565,6 +2571,10 @@ impl SearchCandidate {
             Some(position) => Some(position.source_anchor.to_string()),
             None => Some(self.source_ref.clone()),
         }
+    }
+
+    fn satisfies_temporal_scope(&self, qualifiers: &[TemporalQualifier]) -> bool {
+        qualifiers.is_empty() || self.temporal_match(qualifiers) == Some(true)
     }
 
     pub fn temporal_match(&self, qualifiers: &[TemporalQualifier]) -> Option<bool> {
