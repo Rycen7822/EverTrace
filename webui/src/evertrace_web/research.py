@@ -55,7 +55,7 @@ def _page(pair):
         # Native reports the pair kind only when both sides are ready.
         if ready and (selection is None or selection["object_kind"] != "result_evidence"):
             raise BackendError("invalid_input")
-        page[name] = {"state": side["content_state"], "selection": selection,
+        page[name] = {"state": side["content_state"], "selection": selection, "conditions": None,
             "result": side["fields"] if ready and side["fields_complete"] else None}
     if assessment:
         page["issues"] = [{"member": issue["member"], "label": _REASON_LABELS.get(issue["reason"], issue["reason"]),
