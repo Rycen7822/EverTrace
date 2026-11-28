@@ -2320,17 +2320,22 @@ impl HumanGovernanceService {
         reason: String,
         web: bool,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        if let Some(outcome) = self
-            .support_deprecation_outcome(
+        let committed = || {
+            self.support_deprecation_outcome(
                 request_id,
                 web.then_some(expected_frontier),
                 expected_validation_revision_id,
                 Some(&reason),
             )
-            .await?
-        {
+        };
+        if let Some(outcome) = committed().await? {
             return Ok(outcome);
         }
+        let web_conflict = || async {
+            Ok(committed().await?.unwrap_or(HumanActionOutcome::Conflict {
+                current_revision_ref: None,
+            }))
+        };
 
         let snapshot = self
             .writer
@@ -2339,9 +2344,7 @@ impl HumanGovernanceService {
             .map_err(|_| HumanGovernanceError::Store)?;
         if snapshot.frontier != expected_frontier {
             if web {
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: None,
-                });
+                return web_conflict().await;
             }
             let current_revision_ref =
                 match select_support_deprecate(&snapshot, expected_validation_revision_id) {
@@ -2462,11 +2465,7 @@ impl HumanGovernanceService {
                     Err(
                         crate::WriterActorError::StaleFrontier
                         | crate::WriterActorError::IdempotencyConflict,
-                    ) if web => {
-                        return Ok(HumanActionOutcome::Conflict {
-                            current_revision_ref: None,
-                        });
-                    }
+                    ) if web => return web_conflict().await,
                     Err(crate::WriterActorError::StaleFrontier) => {
                         let latest = self
                             .writer
