@@ -4675,10 +4675,11 @@ impl HumanSearchPage {
         {
             return false;
         }
-        let delta = self
-            .grounded_view
-            .as_ref()
-            .and_then(|view| view.candidate_set.added_candidate_refs.first());
+        let view = self.grounded_view.as_ref();
+        let delta = view.and_then(|view| view.candidate_set.added_candidate_refs.first());
+        let qualifiers = view
+            .map(|view| view.evidence_need.temporal_scope.qualifiers.as_slice())
+            .unwrap_or_default();
         let mut seen = BTreeSet::new();
         let mut ordered = window.iter();
         window.iter().all(|hit| {
@@ -4701,8 +4702,14 @@ impl HumanSearchPage {
             .candidates
             .iter()
             .filter(|candidate| Some(&candidate.candidate_id) != delta)
-            .filter(|candidate| self.hit_page.is_none() || seen.contains(&candidate.candidate_id))
-            .all(|candidate| ordered.any(|hit| hit.matches(candidate)))
+            .all(|candidate| {
+                let present = seen.contains(&candidate.candidate_id);
+                if !candidate.satisfies_temporal_scope(qualifiers) {
+                    // A readable contrast may be cited without being a matching hit.
+                    return !present;
+                }
+                (!present && self.hit_page.is_some()) || ordered.any(|hit| hit.matches(candidate))
+            })
     }
 
     fn follow_up_boundary_valid(&self, view: &GroundedEvidenceView) -> bool {
