@@ -4108,15 +4108,24 @@ impl HumanGovernanceService {
         {
             return Ok(outcome);
         }
-        self.review_negative_inner(
-            request,
-            frontier,
-            negative,
-            review,
-            HumanNegativeDecision::RequestRevision,
-            true,
-        )
-        .await
+        let outcome = self
+            .review_negative_inner(
+                request,
+                frontier,
+                negative,
+                review,
+                HumanNegativeDecision::RequestRevision,
+                true,
+            )
+            .await?;
+        if matches!(outcome, HumanActionOutcome::Conflict { .. })
+            && let Some(committed) = self
+                .web_negative_revision_outcome(request, frontier, negative, review)
+                .await?
+        {
+            return Ok(committed);
+        }
+        Ok(outcome)
     }
 
     pub async fn review_negative(
@@ -4288,19 +4297,26 @@ impl HumanGovernanceService {
                         .await
                     {
                         Ok(outcome) => outcome,
-                        Err(crate::WriterActorError::StaleFrontier) => {
-                            let current_revision_ref = if web {
-                                None
-                            } else {
-                                let latest = self
-                                    .writer
-                                    .project()
-                                    .await
-                                    .map_err(|_| HumanGovernanceError::Store)?;
-                                current_negative_review_revision(&latest, negative_evidence_id)
-                            };
+                        Err(
+                            crate::WriterActorError::StaleFrontier
+                            | crate::WriterActorError::IdempotencyConflict,
+                        ) if web => {
+                            // A concurrent retry can compile a different draft before the original commits.
                             return Ok(HumanActionOutcome::Conflict {
-                                current_revision_ref,
+                                current_revision_ref: None,
+                            });
+                        }
+                        Err(crate::WriterActorError::StaleFrontier) => {
+                            let latest = self
+                                .writer
+                                .project()
+                                .await
+                                .map_err(|_| HumanGovernanceError::Store)?;
+                            return Ok(HumanActionOutcome::Conflict {
+                                current_revision_ref: current_negative_review_revision(
+                                    &latest,
+                                    negative_evidence_id,
+                                ),
                             });
                         }
                         Err(_) => return Err(HumanGovernanceError::Store),
