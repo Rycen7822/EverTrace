@@ -203,8 +203,14 @@ fn named_result_plan<'a>(
         Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
     );
     let allow_mixed = allow_excerpts && !facets.temporal_mode.has_temporal_predicate();
-    // Counting object revisions does not certify the measurements in those revisions.
-    let allow_partial = allow_excerpts || facets.answer_shape == Some(AnswerShape::Count);
+    // A time filter may cite a partial record as contrast without confirming its event time.
+    let allow_partial = allow_excerpts
+        || facets.answer_shape == Some(AnswerShape::Count)
+        || (matches!(
+            facets.answer_shape,
+            Some(AnswerShape::Timeline | AnswerShape::Latest)
+        ) && facets.temporal_mode.has_temporal_predicate()
+            && matches!(facets.temporal_qualifiers.as_slice(), [q] if q.is_event_time()));
     let mut results = Vec::new();
     let mut recorded_partial = false;
     let mut ordinary = Vec::new();
