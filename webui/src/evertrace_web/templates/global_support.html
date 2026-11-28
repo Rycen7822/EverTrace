@@ -1,11 +1,4 @@
-{% from 'semantic_content.html' import exact_work_link %}
-{% macro support_refs(label, refs, link_atoms=false) %}
-<h3>{{ label }}</h3>
-{% if refs %}<ul>{% for ref in refs %}
-  <li>{{ exact_work_link('atom_revision', ref) if link_atoms else ref }}</li>
-{% endfor %}</ul>
-{% else %}<p class="muted">空列表（0 项）。</p>{% endif %}
-{% endmacro %}
+{% from 'semantic_content.html' import text_list %}
 {% set value = content.value %}
 {% if content.kind == 'support_contract' %}
 <h2>全局支持 · 原合同</h2>
@@ -18,8 +11,8 @@
   <dd>{{ value.support_threshold_snapshot.minimum_surviving_support }} / {{ value.support_threshold_snapshot.require_authorization }}</dd>
   <dt>原 validator revision / 时间</dt><dd>{{ value.promotion_validator_revision }} / {{ value.created_at_us }}</dd>
 </dl>
-{{ support_refs('原支持修订', value.support_revision_refs) }}
-{{ support_refs('原授权修订', value.authorization_revision_refs) }}
+{{ text_list('原支持修订', value.support_revision_refs, record_kind='atom_revision', exact_revision=true) }}
+{{ text_list('原授权修订', value.authorization_revision_refs) }}
 {% else %}
 <h2>全局支持 · 所选校验事件</h2>
 <p>这是 append-only 原事件。原状态和 dependency generation 不能代替当下支持状态，也不按时间挑选“最新”。</p>
@@ -31,9 +24,9 @@
   <dt>原 provenance degraded</dt><dd>{{ value.provenance_degraded }}</dd>
   <dt>原 validator revision / 时间</dt><dd>{{ value.validator_revision }} / {{ value.created_at_us }}</dd>
 </dl>
-{{ support_refs('事件记录的 surviving support', value.surviving_support_refs) }}
-{{ support_refs('事件记录的 invalid / missing refs', value.invalid_or_missing_refs) }}
-{{ support_refs('原触发引用', value.trigger_refs) }}
+{{ text_list('所选事件的存活支持', value.surviving_support_refs, record_kind='atom_revision', exact_revision=true) }}
+{{ text_list('所选事件的失效或缺失支持', value.invalid_or_missing_refs, record_kind='atom_revision', exact_revision=true) }}
+{{ text_list('原触发引用', value.trigger_refs) }}
 <button class="button" type="button" data-link-key="{{ value.support_contract_ref }}"
   data-revision="{{ value.support_contract_ref }}" data-object="{{ value.support_contract_ref }}"
   data-kind="global_support_contract">读取原支持合同</button>
@@ -53,8 +46,8 @@
   <button class="button" type="button" data-link-key="{{ event_ref }}" data-revision="{{ event_ref }}"
     data-object="{{ event_ref }}" data-kind="global_support_validation">读取该校验事件的原修订</button>
   {% endif %}
-  {{ support_refs('当前事件记录的 surviving support', current.value.surviving_support_refs, current.value.state == 'valid') }}
-  {{ support_refs('当前事件记录的 invalid / missing refs', current.value.invalid_or_missing_refs) }}
+  {{ text_list('当前事件的存活支持', current.value.surviving_support_refs, record_kind='atom_revision', exact_revision=true) }}
+  {{ text_list('当前事件的失效或缺失支持', current.value.invalid_or_missing_refs, record_kind='atom_revision', exact_revision=true) }}
   {% else %}<p>读取状态：{{ current.state }}。没有用所选旧事件、空列表或计数代替当前校验。</p>{% endif %}
 </section>
 {% set now = content.asset_now %}
