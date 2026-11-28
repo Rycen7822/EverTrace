@@ -1523,24 +1523,74 @@ fn support_relations(
     Some((path, archives))
 }
 
+type SupportShard = (
+    evertrace_domain::ids::RepositoryId,
+    Option<evertrace_domain::ids::WorktreeId>,
+    Option<evertrace_domain::ids::TaskId>,
+);
+
 #[derive(PartialEq)]
 pub(crate) struct ScopedSupportTrace {
     pub path: RelationRead,
     pub rows: Vec<ObjectRow>,
     pub omitted: BTreeSet<String>,
     pub archive_gap: bool,
+    archive_sources: BTreeSet<String>,
 }
 
 impl SearchReadAccess<'_> {
+    /// Recheck only the facts carried by a sealed human support continuation.
+    pub(crate) async fn support_cursor_trace(
+        &self,
+        successor: &str,
+        include_evidence: bool,
+        candidate_limit: usize,
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<ScopedWorkRead> {
+        let trace = Box::pin(self.read_support_trace(
+            successor,
+            None,
+            include_evidence,
+            candidate_limit,
+            cas_dir,
+            budget,
+        ))
+        .await?;
+        Some(ScopedWorkRead {
+            rows: trace.rows,
+            path: trace.path,
+            archive_sources: trace.archive_sources,
+            archive_gap: trace.archive_gap,
+            ..Default::default()
+        })
+    }
+
     /// MCP verifies the finite closure in its own scope before offering any Global operands.
     pub(crate) async fn scoped_support_trace(
         &self,
         successor: &str,
-        shard: (
-            evertrace_domain::ids::RepositoryId,
-            Option<evertrace_domain::ids::WorktreeId>,
-            Option<evertrace_domain::ids::TaskId>,
-        ),
+        shard: SupportShard,
+        candidate_limit: usize,
+        cas_dir: &std::path::Path,
+        budget: &mut RelationArchiveBudget,
+    ) -> Option<ScopedSupportTrace> {
+        Box::pin(self.read_support_trace(
+            successor,
+            Some(shard),
+            true,
+            candidate_limit,
+            cas_dir,
+            budget,
+        ))
+        .await
+    }
+
+    async fn read_support_trace(
+        &self,
+        successor: &str,
+        shard: Option<SupportShard>,
+        include_evidence: bool,
         candidate_limit: usize,
         cas_dir: &std::path::Path,
         budget: &mut RelationArchiveBudget,
@@ -1548,13 +1598,15 @@ impl SearchReadAccess<'_> {
         use evertrace_domain::query::{METADATA_READ_LIMIT, SUPPORT_CONTRACT_EVIDENCE};
         let root = Box::pin(self.checked_support_root(successor, None)).await?;
         let row = root.selected.as_ref()?;
-        Box::pin(self.check_current(
-            row.object_id.as_deref()?,
-            successor,
-            row.object_kind.as_deref()?,
-        ))
-        .await
-        .ok()?;
+        if shard.is_some() {
+            Box::pin(self.check_current(
+                row.object_id.as_deref()?,
+                successor,
+                row.object_kind.as_deref()?,
+            ))
+            .await
+            .ok()?;
+        }
         let contract = root.support_contract_ref?;
         let key = contract.to_string();
         let proof = self
@@ -1562,7 +1614,9 @@ impl SearchReadAccess<'_> {
             .await
             .ok()?;
         let selected = proof.selected.as_ref()?;
-        let head = proof.current_support_validation;
+        let head = proof
+            .current_support_validation
+            .filter(|_| include_evidence);
         let validation = if let Some(revision) = head {
             let id = revision.to_string();
             self.check_exact_record(&id, &id, "global_support_validation")
@@ -1586,7 +1640,7 @@ impl SearchReadAccess<'_> {
             }
         }
         let dependencies = rows.into_values().cloned().collect::<Vec<_>>();
-        if !support_closure_in_shard(&dependencies, shard) {
+        if shard.is_some_and(|scope| !support_closure_in_shard(&dependencies, scope)) {
             return None;
         }
         let index = physical_read_index(&dependencies);
@@ -1594,33 +1648,65 @@ impl SearchReadAccess<'_> {
             .keys()
             .map(|reference| (*reference).to_owned())
             .collect();
-        let lookahead = usize::from(METADATA_READ_LIMIT) + 2;
+        let lookahead = if shard.is_some() {
+            usize::from(METADATA_READ_LIMIT) + 2
+        } else {
+            candidate_limit
+        };
         let (mut path, archives) = support_relations(
-            &index, &readable, successor, contract, head, true, lookahead,
+            &index,
+            &readable,
+            successor,
+            contract,
+            head,
+            include_evidence,
+            lookahead,
         )?;
         let mut kept = vec![row.clone(), selected.clone()];
         let mut omitted = BTreeSet::new();
         let mut archive_gap = false;
+        let mut archive_sources = BTreeSet::new();
         for (reference, sources) in archives {
             // Only verified endpoints occupy candidate slots. Stop reading archives once those slots are full.
             let admitted = if kept.len() >= candidate_limit {
                 omitted.insert(reference.clone());
                 false
-            } else if check_relation_archive(
-                &sources,
-                self.writer,
-                cas_dir,
-                &index,
-                budget,
-                self.deadline,
-            )
-            .await
-            {
-                kept.push(exact_support_operand(&index, &readable, &reference)?.clone());
-                true
             } else {
-                archive_gap = true;
-                false
+                let leaf = if shard.is_none() {
+                    // An All-scope cursor does not inherit authority from a particular shard.
+                    self.check_exact_record(&reference, &reference, "atom_revision")
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let allowed = shard.is_some() || leaf.is_some();
+                let leaf_index = leaf.as_ref().map(|ctx| physical_read_index(&ctx.rows));
+                let pending = if shard.is_none() {
+                    sources.difference(&archive_sources).cloned().collect()
+                } else {
+                    sources
+                };
+                let verified = allowed
+                    && (pending.is_empty()
+                        || check_relation_archive(
+                            &pending,
+                            self.writer,
+                            cas_dir,
+                            leaf_index.as_ref().unwrap_or(&index),
+                            budget,
+                            self.deadline,
+                        )
+                        .await);
+                if verified {
+                    kept.push(exact_support_operand(&index, &readable, &reference)?.clone());
+                    if shard.is_none() {
+                        archive_sources.extend(pending);
+                    }
+                } else if allowed {
+                    archive_gap = true;
+                }
+                verified
             };
             if !admitted {
                 path.edges.retain(|(_, target, kind)| {
@@ -1645,6 +1731,7 @@ impl SearchReadAccess<'_> {
             rows: kept,
             omitted,
             archive_gap,
+            archive_sources,
         })
     }
 

@@ -191,6 +191,7 @@ enum ClosedWorkRelation {
     Task(TaskRelation),
     Relation(WorkRelation),
     ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
+    Support(RevisionId, bool),
     Transition {
         id: evertrace_domain::ids::WorktreeTransitionId,
         version: Option<u32>,
@@ -265,7 +266,7 @@ impl ClosedWorkRelation {
             Self::Task(relation) => relation.kinds(),
             Self::Relation(relation) => relation.kinds(),
             Self::ScopeEffectBinding(_) => &[BINDING_EFFECT_RELATION],
-            Self::Transition { .. } => &[],
+            Self::Support(..) | Self::Transition { .. } => &[],
         }
     }
 }
@@ -2750,6 +2751,16 @@ impl HumanGovernanceService {
                     None => Some(proof),
                 }
             }
+            ClosedWorkRelation::Support(root, include_evidence) => {
+                Box::pin(access.support_cursor_trace(
+                    &root.to_string(),
+                    include_evidence,
+                    NATIVE_SEARCH_CANDIDATES as usize,
+                    &runtime.cas_dir,
+                    archive,
+                ))
+                .await
+            }
             ClosedWorkRelation::Transition {
                 id,
                 version,
@@ -3306,13 +3317,27 @@ impl HumanGovernanceService {
                 return conflict();
             }
             let closed =
-                ClosedWorkRelation::from_query(query.selection, &query.text, &query.facets).filter(
-                    |_| {
+                ClosedWorkRelation::from_query(query.selection, &query.text, &query.facets)
+                    .or_else(|| {
+                        // The first page owns semantic resolution; a sealed support continuation carries only hit identities.
+                        let facets = &query.facets;
+                        if facets.polarity != Polarity::Positive || facets.record_states.is_some() {
+                            return None;
+                        }
+                        let root = support_anchor(query.selection, &query.text, facets)?
+                            .parse()
+                            .ok()?;
+                        let include_evidence = facets
+                            .relation_requirements
+                            .iter()
+                            .any(|kind| kind == SUPPORT_CONTRACT_EVIDENCE);
+                        Some(ClosedWorkRelation::Support(root, include_evidence))
+                    })
+                    .filter(|_| {
                         cursor.wiki_inputs.is_empty()
                             && cursor.assignment_inputs.is_empty()
                             && cursor.inherited_repository.is_none()
-                    },
-                );
+                    });
             let readable = if let Some(relation) = closed {
                 Box::pin(self.check_closed_work_cursor(
                     (query.selection, relation),
