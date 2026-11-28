@@ -5624,8 +5624,11 @@ pub fn assess_result_cohort(
 }
 
 const RESULT_REPARSE_INPUT_BYTES: u64 = 64 * 1024;
-pub(crate) const RESULT_REPARSE_DECODED_BYTES: u64 = 16 * RESULT_REPARSE_INPUT_BYTES;
-pub(crate) const RESULT_REPARSE_ENCODED_BYTES: u64 = 2 * RESULT_REPARSE_DECODED_BYTES;
+
+pub(crate) fn result_reparse_limits(input_count: usize) -> (u64, u64) {
+    let decoded = input_count.min(16) as u64 * RESULT_REPARSE_INPUT_BYTES;
+    (2 * decoded, decoded)
+}
 
 /// Reparse only an otherwise eligible cohort using the original parser and verified protected inputs.
 /// CAS enforces the request-local decode budget (64 KiB per input, 1 MiB per member) before reading payloads.
@@ -5654,8 +5657,8 @@ pub fn read_result_cohort(
     };
     for (index, (result, run)) in members.iter().enumerate() {
         let mut inputs = Vec::new();
-        let mut decoded_budget = RESULT_REPARSE_DECODED_BYTES;
-        let mut encoded_budget = RESULT_REPARSE_ENCODED_BYTES;
+        let (mut encoded_budget, mut decoded_budget) =
+            result_reparse_limits(result.raw_cas_refs.len());
         let mut reason = None;
         for id in &result.raw_cas_refs {
             match cas.read_bounded_checked(

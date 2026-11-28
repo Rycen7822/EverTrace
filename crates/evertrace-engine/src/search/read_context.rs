@@ -1302,16 +1302,16 @@ async fn reparse_research_result(
     budget: &mut RelationArchiveBudget,
     deadline: Instant,
 ) -> bool {
-    use crate::autoresearch::{
-        RESULT_REPARSE_DECODED_BYTES, RESULT_REPARSE_ENCODED_BYTES, read_result_cohort,
-    };
+    use crate::autoresearch::{read_result_cohort, result_reparse_limits};
     if !research_result_binds(&result, &run) {
         return false;
     }
-    let Some(encoded) = budget.encoded.checked_sub(RESULT_REPARSE_ENCODED_BYTES) else {
+    // Reserve the parser's bound for this result's inputs, not a full sixteen-input member.
+    let (encoded_limit, decoded_limit) = result_reparse_limits(result.raw_cas_refs.len());
+    let Some(encoded) = budget.encoded.checked_sub(encoded_limit) else {
         return false;
     };
-    let Some(decoded) = budget.decoded.checked_sub(RESULT_REPARSE_DECODED_BYTES) else {
+    let Some(decoded) = budget.decoded.checked_sub(decoded_limit) else {
         return false;
     };
     *budget = RelationArchiveBudget { encoded, decoded };
