@@ -1489,7 +1489,12 @@ impl<'a> NativeRetrieval<'a> {
             if !rule && !compatible && !revision_bridge && !dispute_witness {
                 continue;
             }
-            let role = if rule {
+            let timeline_context = timeline
+                .then(|| candidate.timeline_context_role(qualifiers))
+                .flatten();
+            let role = if let Some(role) = timeline_context {
+                role
+            } else if rule {
                 EvidenceRole::ConstraintSupport
             } else if dispute_witness
                 || candidate.temporal_match(&self.context.query_facets.temporal_qualifiers)
@@ -1522,7 +1527,7 @@ impl<'a> NativeRetrieval<'a> {
                 derivation_kind: DerivationKind::Quoted,
                 ordering_basis: if timeline {
                     ordering_basis
-                        .filter(|_| candidate.timeline_context_role(qualifiers).is_none())
+                        .filter(|_| timeline_context.is_none())
                         .unwrap_or(OrderingBasis::Unknown)
                 } else if qualifiers
                     .iter()

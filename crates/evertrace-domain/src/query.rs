@@ -2538,20 +2538,21 @@ impl SearchCandidate {
                 ))
     }
 
-    /// A proven nonmember may be cited, but has no rank in this timeline.
+    /// Cite records outside the time predicate or with unproven membership without ranking them.
     pub fn timeline_context_role(&self, qualifiers: &[TemporalQualifier]) -> Option<EvidenceRole> {
-        (self.is_source_order_context(qualifiers) || self.temporal_match(qualifiers) == Some(false))
-            .then(|| {
-                if self.semantic_resolution
-                    == Some(crate::semantic::SemanticResolution::Normative(
-                        crate::semantic::NormativeResolutionState::Active,
-                    ))
-                {
-                    EvidenceRole::ConstraintSupport
-                } else {
-                    EvidenceRole::Contrast
-                }
-            })
+        (self.is_source_order_context(qualifiers)
+            || (!qualifiers.is_empty() && self.temporal_match(qualifiers) != Some(true)))
+        .then(|| {
+            if self.semantic_resolution
+                == Some(crate::semantic::SemanticResolution::Normative(
+                    crate::semantic::NormativeResolutionState::Active,
+                ))
+            {
+                EvidenceRole::ConstraintSupport
+            } else {
+                EvidenceRole::Contrast
+            }
+        })
     }
 
     /// Multiple quotes in one source revision share one coverage gap.
