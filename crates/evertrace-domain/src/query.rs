@@ -479,6 +479,9 @@ pub struct SearchRecordStates {
     /// Physical pairing recorded by an exact Operation revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_pairing: Option<crate::evidence::PairingState>,
+    /// Physical correlation of the HostOccurrence at the Operation revision's journal position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_correlation: Option<crate::evidence::CorrelationStrength>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -535,6 +538,7 @@ impl QueryFacetSet {
                         && states.support.is_none()
                         && states.authority.is_none()
                         && states.operation_pairing.is_none()
+                        && states.operation_correlation.is_none()
                 }
             })
         {

@@ -518,7 +518,7 @@ pub(crate) struct SearchStateSelection {
     pub frontier: u64,
     pub revisions: std::sync::Arc<BTreeSet<String>>,
     pub exact_nonmatches: BTreeSet<String>,
-    pub applicability_gap: bool,
+    pub degraded_reasons: BTreeSet<String>,
 }
 
 pub struct ProductionSearch {
@@ -1960,12 +1960,8 @@ impl ProductionSearch {
         if !context.protected_facets.is_empty() {
             degraded_reasons.insert("protected_facet_unverifiable".into());
         }
-        if self
-            .state_selection
-            .as_ref()
-            .is_some_and(|selection| selection.applicability_gap)
-        {
-            degraded_reasons.insert("search_applicability_context_incomplete".into());
+        if let Some(selection) = &self.state_selection {
+            degraded_reasons.extend(selection.degraded_reasons.iter().cloned());
         }
         let mut omitted_refs = BTreeSet::new();
         // Exact operands and event-time requests do not need inherited object context.

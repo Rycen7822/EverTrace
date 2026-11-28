@@ -219,6 +219,15 @@ fn current_search_fact<'a>(
     reference: &str,
     kind: &str,
 ) -> Option<(&'a ObjectRow, JournalPayload)> {
+    search_fact_through(index, reference, kind, u64::MAX)
+}
+
+fn search_fact_through<'a>(
+    index: &BTreeMap<&str, Vec<&'a ObjectRow>>,
+    reference: &str,
+    kind: &str,
+    through: u64,
+) -> Option<(&'a ObjectRow, JournalPayload)> {
     let rows = index.get(reference)?;
     if rows.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
         return None;
@@ -230,11 +239,29 @@ fn current_search_fact<'a>(
             row.row_class == Some(ObjectRowClass::Object)
                 && row.object_kind.as_deref() == Some(kind)
                 && row.object_id.as_deref() == Some(reference)
+                && row.source_event_seq <= through
         })
         .max_by_key(|row| row.source_event_seq)?;
     let payload: JournalPayload = serde_json::from_str(head.payload_json.as_deref()?).ok()?;
     payload.validate().ok()?;
     Some((head, payload))
+}
+
+pub(crate) fn recorded_operation_correlation(
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+    occurrence_id: evertrace_domain::ids::HostOccurrenceId,
+    through: u64,
+) -> Option<evertrace_domain::evidence::CorrelationStrength> {
+    let (_, JournalPayload::HostOccurrenceNormalized(occurrence)) = search_fact_through(
+        index,
+        &occurrence_id.to_string(),
+        "host_occurrence",
+        through,
+    )?
+    else {
+        return None;
+    };
+    (occurrence.host_occurrence_id == occurrence_id).then_some(occurrence.correlation_strength)
 }
 
 /// The current pointer and the Episode's parent must agree. This is not evidence of completed work.

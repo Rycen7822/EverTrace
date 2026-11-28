@@ -12,8 +12,8 @@ use crate::search::read_context::{
     RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchReadAccess, check_relation_archive,
     check_research_archive, current_operation_binding, current_workstream_episode,
     episode_assignment_sources, global_support_path, operation_binding_read,
-    operation_binding_references, repository_operation_read, search_observation_access,
-    select_operation_binding,
+    operation_binding_references, recorded_operation_correlation, repository_operation_read,
+    search_observation_access, select_operation_binding,
 };
 
 use crate::search::{
@@ -486,8 +486,9 @@ fn state_label(value: impl serde::Serialize) -> Result<String, HumanGovernanceEr
 fn recorded_condition(
     row: &ObjectRow,
     states: &SearchRecordStates,
+    index: &export::SearchReadIndex<'_>,
 ) -> Result<ConstraintTruth, HumanGovernanceError> {
-    if let Some(pairing) = states.operation_pairing {
+    if states.operation_pairing.is_some() || states.operation_correlation.is_some() {
         if row.object_kind.as_deref() != Some("operation") || states.applicability_context.is_some()
         {
             return Ok(ConstraintTruth::False);
@@ -495,7 +496,23 @@ fn recorded_condition(
         let JournalPayload::OperationDerived(operation) = decode_search_state(row)? else {
             return Err(HumanGovernanceError::Store);
         };
-        return Ok(ConstraintTruth::from(operation.pairing_state == pairing));
+        if states
+            .operation_pairing
+            .is_some_and(|pairing| operation.pairing_state != pairing)
+        {
+            return Ok(ConstraintTruth::False);
+        }
+        if let Some(wanted) = states.operation_correlation {
+            let actual = recorded_operation_correlation(
+                index,
+                operation.host_occurrence_id,
+                row.source_event_seq,
+            );
+            return Ok(actual.map_or(ConstraintTruth::Unknown, |actual| {
+                ConstraintTruth::from(actual == wanted)
+            }));
+        }
+        return Ok(ConstraintTruth::True);
     }
     let Some(context) = &states.applicability_context else {
         return Ok(ConstraintTruth::True);
@@ -535,6 +552,7 @@ fn search_state_selection(
     snapshot: &ProjectionSnapshot,
     context: &SearchContext,
     states: &SearchRecordStates,
+    index: &export::SearchReadIndex<'_>,
     selection: MemoryScopeSelection,
     readable: &BTreeSet<String>,
     deadline: std::time::Instant,
@@ -561,7 +579,10 @@ fn search_state_selection(
         || !context.query_facets.exact_identifiers.is_empty();
     let mut matching = BTreeSet::new();
     let mut nonmatches = BTreeSet::new();
-    let mut applicability_gap = false;
+    let mut degraded_reasons = BTreeSet::new();
+    let needs_payload = states.applicability_context.is_some()
+        || states.operation_pairing.is_some()
+        || states.operation_correlation.is_some();
     for row in snapshot.data_rows() {
         export::check_deadline(deadline).map_err(|_| HumanGovernanceError::Store)?;
         let Some(revision) = row.current_revision_id.as_ref().filter(|_| {
@@ -592,12 +613,10 @@ fn search_state_selection(
             }
             continue;
         }
-        if (states.applicability_context.is_some() || states.operation_pairing.is_some())
-            && !readable.contains(revision)
-        {
+        if needs_payload && !readable.contains(revision) {
             continue;
         }
-        match recorded_condition(row, states)? {
+        match recorded_condition(row, states, index)? {
             ConstraintTruth::True => {
                 matching.insert(revision.clone());
             }
@@ -605,7 +624,12 @@ fn search_state_selection(
                 nonmatches.insert(revision.clone());
             }
             ConstraintTruth::Unknown if (!explicit_targets || nominated) && readable_in_scope() => {
-                applicability_gap = true;
+                let reason = if states.operation_correlation.is_some() {
+                    "search_operation_correlation_unavailable"
+                } else {
+                    "search_applicability_context_incomplete"
+                };
+                degraded_reasons.insert(reason.into());
             }
             _ => {}
         }
@@ -614,7 +638,7 @@ fn search_state_selection(
         frontier: snapshot.frontier,
         revisions: std::sync::Arc::new(matching),
         exact_nonmatches: nonmatches,
-        applicability_gap,
+        degraded_reasons,
     })
 }
 
@@ -3490,6 +3514,7 @@ impl HumanGovernanceService {
                     &snapshot,
                     &context,
                     states,
+                    &index,
                     query.selection,
                     &refs,
                     deadline,
