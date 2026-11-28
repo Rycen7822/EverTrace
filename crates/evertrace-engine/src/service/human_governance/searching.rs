@@ -295,6 +295,7 @@ enum ScopedSearchPlan<'a> {
         runs: Vec<(RevisionId, bool)>,
         results: Vec<(RevisionId, bool)>,
         ordinary: Vec<&'a ObjectRow>,
+        require_source_archive: bool,
     },
 }
 
@@ -440,6 +441,7 @@ fn named_research_plan<'a>(
         runs,
         results,
         ordinary,
+        require_source_archive: matches!(facets.temporal_qualifiers.as_slice(), [q] if q.is_event_time()),
     })
 }
 
@@ -1641,6 +1643,28 @@ fn source_receipt(
     source_archive(index, reference).map(|(receipt, _)| receipt)
 }
 
+fn source_receipt_in_scope(
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+    selection: MemoryScopeSelection,
+) -> bool {
+    match selection {
+        MemoryScopeSelection::All => true,
+        MemoryScopeSelection::Global => {
+            receipt.task_id.is_none()
+                && receipt.repository_instance_id.is_none()
+                && receipt.worktree_instance_id.is_none()
+        }
+        MemoryScopeSelection::Task { task_id } => receipt.task_id == Some(task_id),
+        MemoryScopeSelection::Repository { repository_id } => {
+            receipt.repository_instance_id == Some(repository_id)
+        }
+        MemoryScopeSelection::Worktree { worktree_id } => {
+            receipt.worktree_instance_id == Some(worktree_id)
+        }
+        MemoryScopeSelection::Unassigned => false,
+    }
+}
+
 enum ExactSourceReview {
     Filtered,
     TextUnavailable,
@@ -1688,23 +1712,9 @@ fn review_exact_source(
         return None;
     }
     let (receipt, observation) = source_archive(index, reference)?;
-    let in_scope = match selection {
-        MemoryScopeSelection::All => true,
-        MemoryScopeSelection::Global => {
-            receipt.task_id.is_none()
-                && receipt.repository_instance_id.is_none()
-                && receipt.worktree_instance_id.is_none()
-        }
-        MemoryScopeSelection::Task { task_id } => receipt.task_id == Some(task_id),
-        MemoryScopeSelection::Repository { repository_id } => {
-            receipt.repository_instance_id == Some(repository_id)
-        }
-        MemoryScopeSelection::Worktree { worktree_id } => {
-            receipt.worktree_instance_id == Some(worktree_id)
-        }
-        MemoryScopeSelection::Unassigned => false,
-    };
-    if !in_scope || receipt.capture_completeness != observation.capture_completeness {
+    if !source_receipt_in_scope(&receipt, selection)
+        || receipt.capture_completeness != observation.capture_completeness
+    {
         return None;
     }
     let wrong_role = match facets.source_boundary {
@@ -3070,6 +3080,7 @@ impl HumanGovernanceService {
             runs,
             results,
             ordinary,
+            require_source_archive,
         } = plan
         else {
             return None;
@@ -3092,7 +3103,28 @@ impl HumanGovernanceService {
                 .readable_search_row(snapshot, row, index, None, deadline)
                 .await
             {
-                Ok(()) => admitted.rows.push(row.clone()),
+                Ok(()) => {
+                    if *require_source_archive
+                        && row.object_kind.as_deref() == Some("source_observation")
+                    {
+                        let id = row.object_id.as_ref()?;
+                        if source_receipt(index, id)
+                            .is_some_and(|receipt| !source_receipt_in_scope(&receipt, selection))
+                        {
+                            continue;
+                        }
+                        let sources = BTreeSet::from([id.clone()]);
+                        if !self
+                            .retained_relation_archive(&sources, index, archive, deadline)
+                            .await
+                        {
+                            admitted.archive_gap = true;
+                            continue;
+                        }
+                        admitted.archive_sources.insert(id.clone());
+                    }
+                    admitted.rows.push(row.clone());
+                }
                 Err(export::Failure::Denied) => {}
                 Err(_) => admitted.access_gap = true,
             }
