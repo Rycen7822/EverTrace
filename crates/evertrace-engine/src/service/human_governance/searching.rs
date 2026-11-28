@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 55;
+const SEARCH_HIT_ORDER_REVISION: u32 = 56;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -153,6 +153,7 @@ fn task_membership_anchor(
 
 enum ScopedSearchPlan<'a> {
     Relation(WorkRelation),
+    ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
     NamedResults {
         results: Vec<(RevisionId, bool)>,
         ordinary: Vec<&'a ObjectRow>,
@@ -163,6 +164,7 @@ impl ScopedSearchPlan<'_> {
     fn kinds(&self) -> &'static [&'static str] {
         match self {
             Self::Relation(relation) => relation.kinds(),
+            Self::ScopeEffectBinding(_) => &[BINDING_EFFECT_RELATION],
             Self::NamedResults { .. } => &[],
         }
     }
@@ -360,7 +362,47 @@ fn scoped_search_plan<'a>(
             return Some(plan);
         }
     }
+    if facets.relation_requirements.as_slice() == [BINDING_EFFECT_RELATION]
+        && facets.temporal_mode == TemporalMode::Current
+        && facets.polarity == Polarity::Positive
+        && matches!(
+            selection,
+            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
+        )
+        && let Some(effect) = closed_exact_anchor(text, facets).and_then(|id| id.parse().ok())
+    {
+        return Some(ScopedSearchPlan::ScopeEffectBinding(effect));
+    }
     scoped_work_anchor(selection, text, facets).map(ScopedSearchPlan::Relation)
+}
+
+fn scope_effect_binding_path(mut proof: ScopedWorkRead, effect: &str) -> Option<ScopedWorkRead> {
+    if !proof.path.covers(effect) && !proof.archive_gap {
+        return None;
+    }
+    proof
+        .path
+        .edges
+        .retain(|(_, to, kind)| to == effect && kind == BINDING_EFFECT_RELATION);
+    let binding = match proof.path.edges.as_slice() {
+        [] => {
+            proof.path.missing.insert(BINDING_EFFECT_RELATION.into());
+            None
+        }
+        [(binding, _, _)] => Some(binding.as_str()),
+        _ => return None,
+    };
+    // The Operation proves the edge but is not an answer operand for this one-hop query.
+    let selected = |id: &str| id == effect || binding == Some(id);
+    proof
+        .path
+        .rows
+        .retain(|row| row.candidate_id.as_deref().is_some_and(selected));
+    proof
+        .rows
+        .retain(|row| row.current_revision_id.as_deref().is_some_and(selected));
+    proof.path.missing.remove(OPERATION_EFFECT_RELATION);
+    Some(proof)
 }
 
 fn scoped_work_anchor(
@@ -2270,8 +2312,23 @@ impl HumanGovernanceService {
             config_hash: self.effective_config_hash,
             deadline,
         };
-        let relation = match plan {
-            ScopedSearchPlan::Relation(relation) => *relation,
+        let (relation, effect) = match plan {
+            ScopedSearchPlan::Relation(relation) => (*relation, None),
+            ScopedSearchPlan::ScopeEffectBinding(id) => {
+                let reference = id.to_string();
+                let (row, _) = named_search_object(&reference, TemporalMode::Current, index)?;
+                let JournalPayload::ScopeEffectDerived(effect) = decode_search_state(row).ok()?
+                else {
+                    return None;
+                };
+                if effect.scope_effect_id != *id {
+                    return None;
+                }
+                (
+                    WorkRelation::OperationBinding(effect.operation_id),
+                    Some(reference),
+                )
+            }
             ScopedSearchPlan::NamedResults { results, ordinary } => {
                 let mut admitted = ScopedWorkRead::default();
                 for &row in ordinary {
@@ -2321,6 +2378,10 @@ impl HumanGovernanceService {
                     archive,
                 ))
                 .await
+                && let Some(proof) = match effect.as_deref() {
+                    Some(id) => scope_effect_binding_path(proof, id),
+                    None => Some(proof),
+                }
             {
                 return Some(proof);
             }
@@ -2333,7 +2394,10 @@ impl HumanGovernanceService {
             ))
             .await?;
             proof.path.missing.insert(BINDING_EFFECT_RELATION);
-            return Some(proof);
+            return match effect.as_deref() {
+                Some(id) => scope_effect_binding_path(proof, id),
+                None => Some(proof),
+            };
         }
         if let WorkRelation::OperationEffects(operation, revision, current_only) = relation {
             return Box::pin(access.selected_operation_effects(

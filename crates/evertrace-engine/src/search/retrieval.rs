@@ -914,7 +914,10 @@ impl<'a> NativeRetrieval<'a> {
             frontier.retain(|id| self.context.query_facets.target_anchors.contains(id));
         }
         self.result.layer = RetrievalLayer::D;
-        let hops = if ordinary_dispute || kinds.as_slice() == [super::TASK_WORKSTREAM_RELATION] {
+        let hops = if ordinary_dispute
+            || kinds.as_slice() == [super::TASK_WORKSTREAM_RELATION]
+            || kinds.as_slice() == [super::BINDING_EFFECT_RELATION]
+        {
             self.result.budget.hops_remaining.min(1)
         } else {
             self.result.budget.hops_remaining
