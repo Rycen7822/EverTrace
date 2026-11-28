@@ -3975,6 +3975,39 @@ impl SearchReadAccess<'_> {
         Ok((row, work, sources))
     }
 
+    pub(crate) async fn checked_task_root(
+        &self,
+        task: evertrace_domain::ids::TaskId,
+        cas_dir: &std::path::Path,
+        archive: &mut RelationArchiveBudget,
+    ) -> Result<(ObjectRow, BTreeSet<String>), ErrorCode> {
+        if self.selected_task != Some(task) {
+            return Err(ErrorCode::Untrusted);
+        }
+        let mut context = Box::pin(self.checked_current_reference(&task.to_string(), None, "task"))
+            .await
+            .map_err(|error| match error {
+                ErrorCode::NotFound => ErrorCode::Untrusted,
+                other => other,
+            })?;
+        let row = context.selected.take().ok_or(ErrorCode::StoreCorrupt)?;
+        let JournalPayload::TaskRecorded(task_record) = decode_search_work(&row)? else {
+            return Err(ErrorCode::StoreCorrupt);
+        };
+        if task_record.task_id != task {
+            return Err(ErrorCode::StoreCorrupt);
+        }
+        let sources = self
+            .checked_work_archive(
+                &task_record.request_root_refs,
+                &context.rows,
+                cas_dir,
+                archive,
+            )
+            .await?;
+        Ok((row, sources))
+    }
+
     pub(crate) async fn current_task_workstreams(
         &self,
         search: &evertrace_store::SearchIndex,
@@ -3984,33 +4017,21 @@ impl SearchReadAccess<'_> {
         archive: &mut RelationArchiveBudget,
     ) -> Option<ScopedWorkRead> {
         use super::TASK_WORKSTREAM_RELATION as KIND;
-        if self.selected_task != Some(task) || !(2..=32).contains(&slots) {
+        if !(2..=32).contains(&slots) {
             return None;
         }
         let key = task.to_string();
-        let mut root = Box::pin(self.checked_current_reference(&key, None, "task"))
-            .await
-            .ok()?;
-        let row = root.selected.take()?;
-        let JournalPayload::TaskRecorded(fact) = decode_search_work(&row).ok()? else {
-            return None;
-        };
-        if fact.task_id != task {
-            return None;
-        }
         let mut proof = ScopedWorkRead::default();
-        match self
-            .checked_work_archive(&fact.request_root_refs, &root.rows, cas_dir, archive)
-            .await
-        {
-            Ok(sources) => proof.archive_sources = sources,
+        let (row, sources) = match Box::pin(self.checked_task_root(task, cas_dir, archive)).await {
+            Ok(root) => root,
             Err(ErrorCode::NotFound) => {
                 proof.archive_gap = true;
                 proof.path.missing.insert(KIND);
                 return Some(proof);
             }
             Err(_) => return None,
-        }
+        };
+        proof.archive_sources = sources;
         let read = async {
             let snapshot = search
                 .snapshot_after_validated_frontier(self.frontier)

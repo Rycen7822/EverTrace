@@ -153,6 +153,10 @@ fn task_membership_anchor(
 
 enum ScopedSearchPlan<'a> {
     Relation(WorkRelation),
+    TaskWorkstreamEpisode(
+        evertrace_domain::ids::TaskId,
+        evertrace_domain::ids::WorkstreamId,
+    ),
     ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
     NamedResults {
         results: Vec<(RevisionId, bool)>,
@@ -164,6 +168,9 @@ impl ScopedSearchPlan<'_> {
     fn kinds(&self) -> &'static [&'static str] {
         match self {
             Self::Relation(relation) => relation.kinds(),
+            Self::TaskWorkstreamEpisode(..) => {
+                &[TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION]
+            }
             Self::ScopeEffectBinding(_) => &[BINDING_EFFECT_RELATION],
             Self::NamedResults { .. } => &[],
         }
@@ -362,7 +369,17 @@ fn scoped_search_plan<'a>(
             return Some(plan);
         }
     }
-    if facets.relation_requirements.as_slice() == [BINDING_EFFECT_RELATION]
+    let kinds = facets.relation_requirements.as_slice();
+    if let MemoryScopeSelection::Task { task_id } = selection
+        && (kinds == [TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION]
+            || kinds == [WORKSTREAM_EPISODE_RELATION, TASK_WORKSTREAM_RELATION])
+        && facets.temporal_mode == TemporalMode::Current
+        && facets.polarity == Polarity::Positive
+    {
+        let stream = closed_exact_anchor(text, facets)?.parse().ok()?;
+        return Some(ScopedSearchPlan::TaskWorkstreamEpisode(task_id, stream));
+    }
+    if kinds == [BINDING_EFFECT_RELATION]
         && facets.temporal_mode == TemporalMode::Current
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -2319,6 +2336,9 @@ impl HumanGovernanceService {
         };
         let (relation, effect) = match plan {
             ScopedSearchPlan::Relation(relation) => (*relation, None),
+            ScopedSearchPlan::TaskWorkstreamEpisode(_, stream) => {
+                (WorkRelation::WorkstreamEpisode(*stream), None)
+            }
             ScopedSearchPlan::ScopeEffectBinding(id) => {
                 let reference = id.to_string();
                 let (row, _) = named_search_object(&reference, TemporalMode::Current, index)?;
@@ -2469,7 +2489,23 @@ impl HumanGovernanceService {
             });
         }
         let mut proof = ScopedWorkRead::default();
-        proof.path.missing.extend(relation.kinds());
+        proof.path.missing.extend(plan.kinds());
+        let task = if let &ScopedSearchPlan::TaskWorkstreamEpisode(task, _) = plan {
+            match Box::pin(access.checked_task_root(task, &runtime.cas_dir, archive)).await {
+                Ok((row, sources)) => {
+                    proof.rows.push(row);
+                    proof.archive_sources = sources;
+                }
+                Err(evertrace_domain::error::ErrorCode::NotFound) => {
+                    proof.archive_gap = true;
+                    return Some(proof);
+                }
+                Err(_) => return None,
+            }
+            Some(task)
+        } else {
+            None
+        };
         let (episode_id, workstream) =
             match relation {
                 WorkRelation::EpisodeAttempt(id) => (id, None),
@@ -2488,7 +2524,18 @@ impl HumanGovernanceService {
                     if !assignment_row_in_scope(&row, selection) {
                         return None;
                     }
-                    proof.archive_sources = sources;
+                    if let Some(task) = task {
+                        if stream.task_id != task {
+                            return None;
+                        }
+                        proof.path.edges.push((
+                            task.to_string(),
+                            id.to_string(),
+                            TASK_WORKSTREAM_RELATION.into(),
+                        ));
+                        proof.path.missing.remove(TASK_WORKSTREAM_RELATION);
+                    }
+                    proof.archive_sources.extend(sources);
                     proof.rows.push(row);
                     let Some(id) = stream.active_episode_id else {
                         return Some(proof);
