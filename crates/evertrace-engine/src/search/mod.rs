@@ -752,10 +752,7 @@ pub(crate) fn explicit_temporal_query(
             return Err(QueryError::Invalid);
         };
         let source_ref = anchor.parse().map_err(|_| QueryError::Invalid)?;
-        if !rest.iter().all(|id| {
-            id.parse::<evertrace_domain::ids::SourceObservationId>()
-                .is_ok()
-        }) {
+        if !rest.iter().all(|id| source_target(id)) {
             return Err(QueryError::Invalid);
         }
         let (mode, qualifier) = match domain_word.as_str() {

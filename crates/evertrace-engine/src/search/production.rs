@@ -990,7 +990,7 @@ impl ProductionSearch {
                 .await?;
             let frontiers = (snapshot.frontier(), snapshot.authoritative_frontier());
             if frontiers.1 != access.frontier {
-                return Ok((frontiers, Vec::new(), false));
+                return Ok((frontiers, Vec::new(), false, BTreeMap::new()));
             }
             let mut objects = self.hard_filter(&context, true, None);
             objects.object_access = Some(SearchObjectAccess {
@@ -1022,6 +1022,7 @@ impl ProductionSearch {
             identifiers.sort();
             identifiers.dedup();
             let mut offered = Vec::new();
+            let mut sequence_span_sources = BTreeMap::new();
             let mut incomplete = false;
             if frontiers.0 == frontiers.1
                 && let Some(read) = &bound_episode
@@ -1089,6 +1090,12 @@ impl ProductionSearch {
                                 kind: row.object_kind.ok_or(StoreError::StoreCorrupt)?,
                             }
                         } else {
+                            if sequence_qualifier.is_some()
+                                && let Some(span) = row.candidate_id
+                                && identifiers.binary_search(&span).is_ok()
+                            {
+                                sequence_span_sources.insert(span, reference.clone());
+                            }
                             OfferedRead::Evidence(reference)
                         };
                         offered.push((order, read));
@@ -1104,7 +1111,7 @@ impl ProductionSearch {
                 .filter(|read| seen.insert(read.clone()))
                 .take(limit)
                 .collect();
-            Ok::<_, StoreError>((frontiers, ordered, incomplete))
+            Ok::<_, StoreError>((frontiers, ordered, incomplete, sequence_span_sources))
         };
         let Ok(discovered) =
             tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), discover)
@@ -1117,7 +1124,7 @@ impl ProductionSearch {
                 0,
             )));
         };
-        let (frontiers, offered, mut unavailable) = discovered?;
+        let (frontiers, offered, mut unavailable, sequence_span_sources) = discovered?;
         if frontiers.1 != access.frontier {
             return Ok(without_scope(deadline_result(
                 context,
@@ -1262,6 +1269,14 @@ impl ProductionSearch {
                     positions.insert(reference.clone(), receipt.source_sequence);
                 } else {
                     temporal_operands.nonmatches.insert(reference.clone());
+                }
+            }
+            // A receipt identifies the sequence coordinate, but does not prove an arbitrary span exists.
+            for (span, source) in sequence_span_sources {
+                if temporal_operands.different_domain.contains(&source) {
+                    temporal_operands.different_domain.insert(span);
+                } else if temporal_operands.nonmatches.contains(&source) {
+                    temporal_operands.nonmatches.insert(span);
                 }
             }
             self.sequence_scope = Some(SourceSequenceScope {
