@@ -4433,7 +4433,7 @@ impl SearchReadAccess<'_> {
             .map(drop)
     }
 
-    pub(super) async fn checked_source_receipt(
+    pub(crate) async fn checked_source_receipt(
         &self,
         source: &str,
         archive: Option<(&std::path::Path, &mut RelationArchiveBudget)>,

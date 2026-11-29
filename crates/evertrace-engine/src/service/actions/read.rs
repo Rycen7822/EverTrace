@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 use evertrace_domain::{
+    evidence::EvidenceSurface,
     query::{
         ScopeBoundary, SearchCandidate, SearchCandidateVariant, TemporalOrdering, TemporalQualifier,
     },
@@ -596,8 +597,9 @@ impl McpActionService {
             }
         }
         // Keep nested archive and relation readers off the dispatch stack.
+        let mut archive_budget = RelationArchiveBudget::default();
         let (page, temporal_operands) =
-            Box::pin(search.search_with_access(context.clone(), &read_access, now))
+            Box::pin(search.search_with_access(context.clone(), &read_access, now, &mut archive_budget))
                 .await
                 .map_err(|_| McpServiceError::Store)?;
         let mut found = page.result;
@@ -630,7 +632,9 @@ impl McpActionService {
             .omitted_refs
             .iter()
             .filter(|reference| {
-                !candidate_ids.contains(*reference) && reference.parse::<RevisionId>().is_ok()
+                !candidate_ids.contains(*reference)
+                    && (reference.parse::<RevisionId>().is_ok()
+                        || EvidenceSurface::parse_candidate_ref(reference).is_some())
             })
             .take(3)
             .cloned()
@@ -641,7 +645,10 @@ impl McpActionService {
                 .iter()
                 .map(|candidate| candidate.source_ref.clone()),
         );
-        candidate_references.extend(continuation_refs.iter().cloned());
+        candidate_references.extend(continuation_refs.iter().map(|reference| {
+            crate::search::source_target_observation(reference)
+                .map_or_else(|| reference.clone(), |source| source.to_string())
+        }));
         let has_procedure = selected_candidates
             .iter()
             .any(|candidate| candidate.object_kind.as_deref() == Some("procedure_revision"));
@@ -1116,23 +1123,15 @@ impl McpActionService {
                 && found.projection_frontier == review_frontier
             {
                 for reference in continuation_refs {
-                    let Ok(Some((row, _))) = select_object_row_rows(review_rows, &reference) else {
-                        continue;
-                    };
-                    if row.object_kind.as_deref() != Some("atom_revision")
-                        || row.current_revision_id.as_deref() != Some(reference.as_str())
+                    if Box::pin(check_search_continuation(
+                        &read_access,
+                        review_rows,
+                        &reference,
+                        atom_revision_history,
+                        (&self.runtime_snapshot.cas_dir, &mut archive_budget),
+                    ))
+                    .await
                     {
-                        continue;
-                    }
-                    let Some(atom) = row.object_id.as_deref() else {
-                        continue;
-                    };
-                    let readable = if atom_revision_history {
-                        Box::pin(read_access.check_revision(&reference)).await
-                    } else {
-                        Box::pin(read_access.check_current(atom, &reference, "atom_revision")).await
-                    };
-                    if readable.is_ok() {
                         found.omitted_refs.insert(reference);
                     }
                 }
@@ -3064,15 +3063,54 @@ fn normal_search_candidate_matches_row(
             let excerpt = follow_up
                 .filter(|(added, _)| *added == candidate.candidate_id)
                 .map(|(_, identifier)| identifier);
-            row.object_kind.as_deref() == Some("evidence_surface")
-                && row.current_revision_id.as_deref() == Some(candidate.source_ref.as_str())
-                && matches!(
-                    row.payload_json.as_deref().and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
-                    Some(JournalPayload::EvidenceSurfaceRecorded(surface))
-                        if surface.candidate_ref() == candidate.candidate_id
-                            && crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text, excerpt, quote_facets)
-                )
+            search_surface(row, &candidate.source_ref, &candidate.candidate_id).is_some_and(|surface| {
+                crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text, excerpt, quote_facets)
+            })
         }
+    }
+}
+
+fn search_surface(row: &ObjectRow, source: &str, reference: &str) -> Option<Box<EvidenceSurface>> {
+    if row.object_kind.as_deref() != Some("evidence_surface")
+        || row.current_revision_id.as_deref() != Some(source)
+    {
+        return None;
+    }
+    let JournalPayload::EvidenceSurfaceRecorded(surface) =
+        serde_json::from_str(row.payload_json.as_deref()?).ok()?
+    else {
+        return None;
+    };
+    (surface.candidate_ref() == reference).then_some(surface)
+}
+
+async fn check_search_continuation(
+    access: &SearchReadAccess<'_>,
+    rows: &[ObjectRow],
+    reference: &str,
+    historical_atoms: bool,
+    archive: (&std::path::Path, &mut RelationArchiveBudget),
+) -> bool {
+    if let Some((source, _, _)) = EvidenceSurface::parse_candidate_ref(reference) {
+        let source = source.to_string();
+        return rows.iter().any(|row| search_surface(row, &source, reference).is_some())
+            && access.checked_source_receipt(&source, Some(archive)).await.is_ok();
+    }
+    let Ok(Some((row, _))) = select_object_row_rows(rows, reference) else {
+        return false;
+    };
+    if row.object_kind.as_deref() != Some("atom_revision")
+        || row.current_revision_id.as_deref() != Some(reference)
+    {
+        return false;
+    }
+    let Some(atom) = row.object_id.as_deref() else {
+        return false;
+    };
+    if historical_atoms {
+        access.check_revision(reference).await.is_ok()
+    } else {
+        access.check_current(atom, reference, "atom_revision").await.is_ok()
     }
 }
 

@@ -925,6 +925,7 @@ impl ProductionSearch {
         mut context: SearchContext,
         access: &super::read_context::SearchReadAccess<'_>,
         now_us: i64,
+        archive_budget: &mut super::read_context::RelationArchiveBudget,
     ) -> Result<(HumanSearchPage, TemporalOperandReview), SearchError> {
         let without_scope = |result| (ungrounded(result), TemporalOperandReview::default());
         context.validate()?;
@@ -1135,7 +1136,6 @@ impl ProductionSearch {
         let mut restricted = false;
         let clock_sources = super::named_clock_sources(&context.query_facets);
         let cas_dir = access.writer.read_handle().data_dir().join("cas");
-        let mut archive_budget = super::read_context::RelationArchiveBudget::default();
         let mut temporal_operands = TemporalOperandReview::default();
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
         let exhausted = offered.len() > SEARCH_ACCESS_WINDOW;
@@ -1191,7 +1191,7 @@ impl ProductionSearch {
                         async {
                             let archive = clock_sources
                                 .contains(&source)
-                                .then_some((cas_dir.as_path(), &mut archive_budget));
+                                .then_some((cas_dir.as_path(), &mut *archive_budget));
                             let receipt = access.checked_source_receipt(&source, archive).await?;
                             let coverage_complete = source_order
                                 == Some(TemporalOrdering::SourceSequence)
@@ -1377,7 +1377,7 @@ impl ProductionSearch {
                     access,
                     checks_remaining,
                     discover: true,
-                    archive: (&cas_dir, &mut archive_budget),
+                    archive: (&cas_dir, archive_budget),
                     dispute: dispute.then_some((now_us, supported)),
                 });
             let time = (atom_time || (source_time && sequence_qualifier.is_none()))
