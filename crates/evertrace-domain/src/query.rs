@@ -1407,34 +1407,49 @@ impl GroundedEvidenceView {
         self.validate_inner(Some(frontier))
     }
 
-    /// Shorten only context quotes on a typed bridge view, without altering its proof.
+    /// Shorten excerpts without changing the typed relationship or merging conflicting claims.
     pub fn shorten_relation_context(&mut self, quote_bytes: usize) -> Option<BTreeSet<String>> {
-        if self.evidence_need.answer_shape != Some(AnswerShape::SourceSnippet)
-            || !self.evidence_need.temporal_scope.qualifiers.is_empty()
-            || self.follow_up_gap.is_some()
-            || !self.conflicts.is_empty()
-            || !self
-                .trace
-                .iter()
-                .any(|step| step.role == EvidenceRole::Bridge && step.relation.is_some())
+        if !self.evidence_need.temporal_scope.qualifiers.is_empty() || self.follow_up_gap.is_some()
         {
             return None;
         }
+        let has_edge = |role| {
+            self.trace
+                .iter()
+                .any(|step| step.role == role && step.relation.is_some())
+        };
+        let conflict = self.completeness == RetrievalCompleteness::Conflicted
+            && !self.conflicts.is_empty()
+            && has_edge(EvidenceRole::Contrast);
+        let bridge = self.conflicts.is_empty() && has_edge(EvidenceRole::Bridge);
+        let quote_limit = match self.evidence_need.answer_shape {
+            Some(AnswerShape::SourceSnippet) if bridge => quote_bytes,
+            // Conflicting claims need more context than a quote next to a bridge.
+            Some(AnswerShape::SourceSnippet) | None if conflict => quote_bytes.saturating_mul(2),
+            _ => return None,
+        };
         self.validate().ok()?;
         let mut shortened = BTreeSet::new();
         for step in &self.trace {
-            if step.role != EvidenceRole::Direct || step.relation.is_some() {
+            if step.relation.is_some() {
                 continue;
             }
             let quote = &mut self.active_evidence[step.statement_index as usize];
-            if quote.derivation_kind != DerivationKind::Quoted
-                || quote.statement.len() <= quote_bytes
+            let shortenable = if conflict {
+                step.role != EvidenceRole::ConstraintSupport
+                    && quote.support_refs.is_subset(&self.conflicts)
+            } else {
+                step.role == EvidenceRole::Direct
+            };
+            if !shortenable
+                || quote.derivation_kind != DerivationKind::Quoted
+                || quote.statement.len() <= quote_limit
             {
                 continue;
             }
             quote
                 .statement
-                .truncate(quote.statement.floor_char_boundary(quote_bytes));
+                .truncate(quote.statement.floor_char_boundary(quote_limit));
             quote.statement.push('…');
             shortened.extend(quote.support_refs.iter().cloned());
         }
