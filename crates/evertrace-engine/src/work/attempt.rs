@@ -181,11 +181,19 @@ pub fn revise_execution(
     explicit_abandon_refs: Vec<String>,
     source_watermark: u64,
 ) -> Result<AttemptResolution<Attempt>, WorkIdentityError> {
+    let interruption_reason = interruption_reason.or(current.interruption_reason);
+    // Observations only add evidence. Repeating a subset does not change the Attempt.
     if current.execution_status == status
-        && current.execution_lane_ids == lane_ids
-        && current.interruption_refs == interruption_refs
-        && current.interruption_reason == interruption_reason
-        && current.explicit_abandon_refs == explicit_abandon_refs
+        && interruption_reason == current.interruption_reason
+        && lane_ids
+            .iter()
+            .all(|id| current.execution_lane_ids.contains(id))
+        && interruption_refs
+            .iter()
+            .all(|reference| current.interruption_refs.contains(reference))
+        && explicit_abandon_refs
+            .iter()
+            .all(|reference| current.explicit_abandon_refs.contains(reference))
     {
         return Ok(AttemptResolution::NoDelta);
     }
@@ -217,7 +225,7 @@ pub fn revise_execution(
     next.interruption_refs.extend(interruption_refs);
     next.interruption_refs.sort();
     next.interruption_refs.dedup();
-    next.interruption_reason = interruption_reason.or(current.interruption_reason);
+    next.interruption_reason = interruption_reason;
     next.explicit_abandon_refs.extend(explicit_abandon_refs);
     next.explicit_abandon_refs.sort();
     next.explicit_abandon_refs.dedup();
