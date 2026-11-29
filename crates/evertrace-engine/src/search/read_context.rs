@@ -4030,6 +4030,80 @@ impl SearchReadAccess<'_> {
             .await
     }
 
+    /// Exact Procedure inspection can read history but must still verify its source closure.
+    pub(crate) async fn check_procedure_revision(
+        &self,
+        key: &str,
+        revision: &str,
+    ) -> Result<(), ErrorCode> {
+        let context = self
+            .check_exact_record(key, revision, "procedure_revision")
+            .await?;
+        if context
+            .selected
+            .as_ref()
+            .and_then(|row| row.object_id.as_deref())
+            != Some(key)
+        {
+            return Err(ErrorCode::StoreCorrupt);
+        }
+        Self::check_compiled_sources(&context)
+    }
+
+    fn check_compiled_sources(context: &StoredFieldsContext) -> Result<(), ErrorCode> {
+        let row = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
+        // A missing or suppressed dependency is not permission to use compiled text.
+        let present = |reference: &str| {
+            context.rows.iter().any(|fact| {
+                fact.object_id.as_deref() == Some(reference)
+                    || fact.current_revision_id.as_deref() == Some(reference)
+            })
+        };
+        let payload =
+            serde_json::from_str(row.payload_json.as_deref().ok_or(ErrorCode::StoreCorrupt)?)
+                .map_err(|_| ErrorCode::StoreCorrupt)?;
+        let draft = match &payload {
+            JournalPayload::ProcedureRevisionRecorded(procedure) => &procedure.draft,
+            JournalPayload::RevisionProposalRecorded(proposal) => {
+                let evertrace_domain::semantic::ProposalPayload::Procedure(method) =
+                    &proposal.payload
+                else {
+                    return Err(ErrorCode::Untrusted);
+                };
+                if !proposal
+                    .source_cohort_refs
+                    .iter()
+                    .chain(&proposal.evidence_refs)
+                    .all(|id| present(id))
+                {
+                    return Err(ErrorCode::Untrusted);
+                }
+                method.draft()
+            }
+            JournalPayload::SemanticDigestRecorded(digest) => {
+                return if digest.selected_direct_refs.iter().all(|id| present(id))
+                    && digest
+                        .episode_revision_id
+                        .is_none_or(|id| present(&id.to_string()))
+                {
+                    Ok(())
+                } else {
+                    Err(ErrorCode::Untrusted)
+                };
+            }
+            _ => return Err(ErrorCode::StoreCorrupt),
+        };
+        if draft.evidence_refs.iter().any(|id| !present(id))
+            || draft
+                .support_revision_refs
+                .iter()
+                .any(|id| !present(&id.to_string()))
+        {
+            return Err(ErrorCode::Untrusted);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn checked_current_reference(
         &self,
         key: &str,
@@ -4045,55 +4119,7 @@ impl SearchReadAccess<'_> {
             kind,
             "procedure_revision" | "revision_proposal_revision" | "semantic_digest"
         ) {
-            // A missing or suppressed dependency is not permission to use compiled text.
-            let present = |reference: &str| {
-                context.rows.iter().any(|fact| {
-                    fact.object_id.as_deref() == Some(reference)
-                        || fact.current_revision_id.as_deref() == Some(reference)
-                })
-            };
-            let payload =
-                serde_json::from_str(row.payload_json.as_deref().ok_or(ErrorCode::StoreCorrupt)?)
-                    .map_err(|_| ErrorCode::StoreCorrupt)?;
-            let draft = match &payload {
-                JournalPayload::ProcedureRevisionRecorded(procedure) => &procedure.draft,
-                JournalPayload::RevisionProposalRecorded(proposal) => {
-                    let evertrace_domain::semantic::ProposalPayload::Procedure(method) =
-                        &proposal.payload
-                    else {
-                        return Err(ErrorCode::Untrusted);
-                    };
-                    if !proposal
-                        .source_cohort_refs
-                        .iter()
-                        .chain(&proposal.evidence_refs)
-                        .all(|id| present(id))
-                    {
-                        return Err(ErrorCode::Untrusted);
-                    }
-                    method.draft()
-                }
-                JournalPayload::SemanticDigestRecorded(digest) => {
-                    return if digest.selected_direct_refs.iter().all(|id| present(id))
-                        && digest
-                            .episode_revision_id
-                            .is_none_or(|id| present(&id.to_string()))
-                    {
-                        Ok(context)
-                    } else {
-                        Err(ErrorCode::Untrusted)
-                    };
-                }
-                _ => return Err(ErrorCode::StoreCorrupt),
-            };
-            if draft.evidence_refs.iter().any(|id| !present(id))
-                || draft
-                    .support_revision_refs
-                    .iter()
-                    .any(|id| !present(&id.to_string()))
-            {
-                return Err(ErrorCode::Untrusted);
-            }
+            Self::check_compiled_sources(&context)?;
         }
         if kind == "work_episode" {
             let JournalPayload::WorkEpisodeRecorded(episode) =

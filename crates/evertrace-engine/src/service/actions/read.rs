@@ -2651,21 +2651,24 @@ impl McpActionService {
         let field_restricted = if restricted {
             true
         } else if let Some(
-            kind @ ("atom_revision" | "revision_proposal_revision" | "semantic_digest"),
+            kind @ ("atom_revision"
+            | "procedure_revision"
+            | "revision_proposal_revision"
+            | "semantic_digest"),
         ) = row.object_kind.as_deref()
         {
             let revision = row
                 .current_revision_id
                 .as_deref()
                 .ok_or(McpServiceError::Store)?;
-            if kind == "atom_revision" {
-                read_access.check_revision(revision).await.is_err()
-            } else {
-                let key = row.object_id.as_deref().ok_or(McpServiceError::Store)?;
-                read_access
-                    .check_current(key, revision, kind)
+            let key = row.object_id.as_deref().ok_or(McpServiceError::Store)?;
+            match kind {
+                "atom_revision" => read_access.check_revision(revision).await.is_err(),
+                "procedure_revision" if !is_current => read_access
+                    .check_procedure_revision(key, revision)
                     .await
-                    .is_err()
+                    .is_err(),
+                _ => read_access.check_current(key, revision, kind).await.is_err(),
             }
         } else {
             false
@@ -3107,7 +3110,7 @@ async fn check_search_continuation(
     };
     match row.object_kind.as_deref() {
         Some("atom_revision") if historical_atoms => access.check_revision(reference).await.is_ok(),
-        Some(kind @ ("atom_revision" | "attempt" | "work_episode"))
+        Some(kind @ ("atom_revision" | "attempt" | "procedure_revision" | "work_episode"))
             if kind != "work_episode" || episode_search_prefix(rows, row).is_some() =>
         {
             access.check_current(key, reference, kind).await.is_ok()
