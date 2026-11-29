@@ -1534,6 +1534,10 @@ impl McpActionService {
                 {
                     Some(Scope::Worktree { worktree_id })
                 }
+                PublicWorkspace::PathHint(_) => scope
+                    .anchor
+                    .worktree_id
+                    .map(|worktree_id| Scope::Worktree { worktree_id }),
                 _ => None,
             }
         };
