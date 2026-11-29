@@ -4013,6 +4013,7 @@ impl HumanGovernanceService {
         }
         let protected = crate::search::protection::prepare(&query.text, &query.facets, &key)
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
+        let mut observed_frontiers = None;
         let future = async {
             let readers = self.writer.read_handle();
             let (search, projection_frontier) = evertrace_store::SearchIndex::open_with_checkpoint(
@@ -4027,12 +4028,12 @@ impl HumanGovernanceService {
                 .state()
                 .await
                 .map_err(|_| HumanGovernanceError::Store)?;
+            if projection_frontier > state.0 {
+                return Err(HumanGovernanceError::Store);
+            }
+            observed_frontiers = Some((projection_frontier, state.0));
             if projection_frontier != state.0 {
-                // This search only publishes at a common frontier. A lagging index cannot
-                // answer, so don't queue for the writer or start candidate authorization.
-                if projection_frontier > state.0 {
-                    return Err(HumanGovernanceError::Store);
-                }
+                // A lagging index cannot answer. Do not start candidate authorization.
                 let mut page = cursor_unavailable(state.0, "search_projection_stale");
                 page.result.projection_frontier = projection_frontier;
                 return Ok(page);
@@ -4066,9 +4067,15 @@ impl HumanGovernanceService {
             ))
             .await
         };
-        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future).await {
+            Ok(result) => result,
+            Err(_) => {
+                let (projection, authority) = observed_frontiers.unwrap_or_default();
+                let mut page = cursor_unavailable(authority, "search_deadline_exhausted");
+                page.result.projection_frontier = projection;
+                Ok(page)
+            }
+        }
     }
 
     async fn search_corpus(
