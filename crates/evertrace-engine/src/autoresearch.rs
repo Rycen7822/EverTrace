@@ -1891,11 +1891,8 @@ impl ControlledRunResolver {
                 .observations
                 .get(&source)
                 .ok_or(AutoresearchError::EvidenceIncomplete)?;
-            if evertrace_domain::work::NativeTestResult::decode(
-                &self.protected_source(&facts, source)?,
-            )
-            .is_some()
-            {
+            let raw = self.protected_source(&facts, source)?;
+            if evertrace_domain::work::NativeTestResult::decode(&raw).is_some() {
                 return self.resolve_process_result(
                     snapshot,
                     &facts,
@@ -1904,12 +1901,7 @@ impl ControlledRunResolver {
                     goal_key_dir,
                 );
             }
-            if ProcessTrialDeclaration::decode(
-                &self.protected_source(&facts, source)?,
-                observation,
-                facts.receipt(source)?,
-            )
-            .is_some()
+            if ProcessTrialDeclaration::decode(&raw, observation, facts.receipt(source)?).is_some()
             {
                 return self.resolve_process_trial(snapshot, &facts, source, context, goal_key_dir);
             }
@@ -2413,14 +2405,8 @@ impl ControlledRunResolver {
         if !matches!(command, ControlledRunCommand::NoDelta) || policy.is_none() {
             return Ok((command, policy));
         }
-        self.declare(
-            snapshot,
-            RunSourceRequest::SourceBound {
-                source_observation_id: source,
-            },
-            context.clone(),
-        )
-        .map(|command| (command, policy))
+        self.declare_process_trial(facts, snapshot.frontier, source, context)
+            .map(|command| (command, policy))
     }
 
     fn resolve_process_result(
@@ -2857,22 +2843,22 @@ impl ControlledRunResolver {
 
     fn declare_process_trial(
         &self,
-        snapshot: &ProjectionSnapshot,
+        facts: &ControlledFacts,
+        frontier: u64,
         source: SourceObservationId,
         context: &AutoresearchCommandContext,
     ) -> Result<ControlledRunCommand, AutoresearchError> {
-        let facts = ControlledFacts::from_snapshot(snapshot)?;
         let observation = facts
             .observations
             .get(&source)
             .ok_or(AutoresearchError::EvidenceIncomplete)?;
         let opening_source = facts.process_opening(source)?.source_observation_id;
-        let launch_raw = self.protected_source(&facts, source)?;
+        let launch_raw = self.protected_source(facts, source)?;
         let trial =
             ProcessTrialDeclaration::decode(&launch_raw, observation, facts.receipt(source)?)
                 .ok_or(AutoresearchError::EvidenceIncomplete)?;
         let plan = ProcessWorkDeclaration::decode(
-            &self.protected_source(&facts, opening_source)?,
+            &self.protected_source(facts, opening_source)?,
             facts.receipt(opening_source)?,
         )
         .ok_or(AutoresearchError::EvidenceIncomplete)?;
@@ -2914,7 +2900,7 @@ impl ControlledRunResolver {
                 .filter(|id| !expected.contains(id))
                 .collect::<Vec<_>>();
             if !native.is_empty() {
-                let (fingerprint, receipts) = self.process_runtime_environment(&facts, &trial)?;
+                let (fingerprint, receipts) = self.process_runtime_environment(facts, &trial)?;
                 if run.environment_fingerprint != fingerprint
                     || native.iter().any(|id| !receipts.contains(id))
                 {
@@ -2928,11 +2914,11 @@ impl ControlledRunResolver {
             ((*run).clone(), attempt, None)
         } else {
             let Some((attempt, anchor)) =
-                process_trial_target(&facts, &trial, &plan, source, opening_source, None)?
+                process_trial_target(facts, &trial, &plan, source, opening_source, None)?
             else {
                 return Ok(ControlledRunCommand::NoDelta);
             };
-            let (fingerprint, mut receipts) = self.process_runtime_environment(&facts, &trial)?;
+            let (fingerprint, mut receipts) = self.process_runtime_environment(facts, &trial)?;
             let mut input =
                 process_trial_input(&trial, attempt, anchor, fingerprint, context.occurred_at_us)?;
             use evertrace_domain::work::NativeTestContract;
@@ -2989,9 +2975,9 @@ impl ControlledRunResolver {
             (run, attempt, Some(anchor))
         };
         let bindings =
-            self.process_trial_bindings(&facts, source, &trial, opening_source, &run, attempt)?;
+            self.process_trial_bindings(facts, source, &trial, opening_source, &run, attempt)?;
         let active = if observation.correlation.exact_key().is_some() {
-            self.activate_process_attempt(&facts, &plan, &trial, attempt, snapshot.frontier)?
+            self.activate_process_attempt(facts, &plan, &trial, attempt, frontier)?
         } else {
             None
         };
@@ -3029,7 +3015,7 @@ impl ControlledRunResolver {
                     phase,
                     &facts.workstreams[&run.workstream_id],
                     witness,
-                    snapshot.frontier,
+                    frontier,
                     (RevisionId::new_v7(), RevisionId::new_v7()),
                 )
             {
@@ -3671,6 +3657,7 @@ impl ControlledRunResolver {
         request: RunSourceRequest,
         context: AutoresearchCommandContext,
     ) -> Result<ControlledRunCommand, AutoresearchError> {
+        let facts = ControlledFacts::from_snapshot(snapshot)?;
         let (requested_attempt, requested_procedure, source_observation_id) = match request {
             RunSourceRequest::Controlled {
                 attempt_id,
@@ -3679,9 +3666,15 @@ impl ControlledRunResolver {
             } => (attempt_id, procedure_revision_id, source_observation_id),
             RunSourceRequest::SourceBound {
                 source_observation_id,
-            } => return self.declare_process_trial(snapshot, source_observation_id, &context),
+            } => {
+                return self.declare_process_trial(
+                    &facts,
+                    snapshot.frontier,
+                    source_observation_id,
+                    &context,
+                );
+            }
         };
-        let facts = ControlledFacts::from_snapshot(snapshot)?;
         let Some(attempt) = facts.attempts.get(&requested_attempt) else {
             return Ok(ControlledRunCommand::NoDelta);
         };
