@@ -1781,10 +1781,9 @@ fn source_revision_middle(
 fn source_revision_bridge(
     index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
     readable: &BTreeSet<String>,
-    facets: &QueryFacetSet,
+    targets: [(&str, evertrace_domain::ids::SourceObservationId); 2],
     deadline: std::time::Instant,
 ) -> Option<(String, BTreeSet<String>)> {
-    let targets = crate::search::read_context::source_bridge_targets(facets)?;
     let receipt = |id: evertrace_domain::ids::SourceObservationId| {
         let reference = id.to_string();
         readable
@@ -4274,8 +4273,8 @@ impl HumanGovernanceService {
         })
         .flatten();
         let closed_validity = validity_query && time_targets.is_some();
-        let source_comparison =
-            time_targets.and_then(|_| crate::search::read_context::source_bridge_targets(facets));
+        let replacement_targets = crate::search::read_context::source_bridge_targets(facets);
+        let source_comparison = time_targets.and(replacement_targets);
         // Descriptors only decide which reads to offer. They grant no access.
         // If a middle revision exists, keep the full witness choice and its hard gates.
         let no_middle = source_comparison.is_some_and(|[(_, left), (_, right)]| {
@@ -4562,27 +4561,38 @@ impl HumanGovernanceService {
                 Err(_) => unavailable = true,
             }
         }
-        let clock_sources = crate::search::named_clock_sources(facets);
-        if work_path.is_none() && !clock_sources.is_empty() {
+        let mut temporal_sources = crate::search::named_clock_sources(facets);
+        temporal_sources.extend(
+            replacement_targets
+                .into_iter()
+                .flatten()
+                .map(|(_, id)| id.to_string()),
+        );
+        let mut revision_bridge = None;
+        if work_path.is_none() && !temporal_sources.is_empty() {
             let check_metadata = query.selection != MemoryScopeSelection::All
                 || facets.source_boundary.is_some()
                 || facets.capture_completeness.is_some();
-            for reference in clock_sources
+            // Proven nonmatches cannot consume archive budget or bind the cursor.
+            let offered = |reference: &str| {
+                !facets.explicit_exclusions.iter().any(|id| id == reference)
+                    && !(check_metadata
+                        && source_archive(&index, reference).is_some_and(
+                            |(receipt, observation)| {
+                                !source_receipt_in_scope(&receipt, query.selection)
+                                    || (receipt.capture_completeness
+                                        == observation.capture_completeness
+                                        && source_facet_mismatch(facets, &observation)
+                                            == Some(true))
+                            },
+                        ))
+            };
+            for reference in temporal_sources
                 .intersection(&refs)
                 .cloned()
                 .collect::<Vec<_>>()
             {
-                // Proven nonmatches cannot consume archive budget or bind the cursor.
-                if facets.explicit_exclusions.contains(&reference) {
-                    continue;
-                }
-                let filtered = check_metadata
-                    && source_archive(&index, &reference).is_some_and(|(receipt, observation)| {
-                        !source_receipt_in_scope(&receipt, query.selection)
-                            || (receipt.capture_completeness == observation.capture_completeness
-                                && source_facet_mismatch(facets, &observation) == Some(true))
-                    });
-                if filtered {
+                if !offered(&reference) {
                     continue;
                 }
                 let source = BTreeSet::from([reference.clone()]);
@@ -4599,6 +4609,38 @@ impl HumanGovernanceService {
                 } else {
                     refs.remove(&reference);
                     relation_archive_gap = true;
+                }
+            }
+            if let Some(targets) = replacement_targets
+                && targets.iter().all(|(_, id)| offered(&id.to_string()))
+                && let Some((endpoint, witnesses)) =
+                    source_revision_bridge(&index, &refs, targets, deadline)
+            {
+                let mut proved = BTreeSet::new();
+                let mut missing = false;
+                for reference in witnesses {
+                    if !offered(&reference) {
+                        continue;
+                    }
+                    if self
+                        .retained_relation_archive(
+                            &BTreeSet::from([reference.clone()]),
+                            &index,
+                            &mut relation_archive_budget,
+                            deadline,
+                        )
+                        .await
+                    {
+                        proved.insert(reference);
+                    } else {
+                        refs.remove(&reference);
+                        missing = true;
+                    }
+                }
+                if !proved.is_empty() {
+                    revision_bridge = Some((endpoint, proved));
+                } else {
+                    relation_archive_gap |= missing;
                 }
             }
         }
@@ -5104,8 +5146,6 @@ impl HumanGovernanceService {
                 }
             }
         }
-        let revision_bridge =
-            source_revision_bridge(&index, &refs, &context.query_facets, deadline);
         let time_scope = time_query.then_some(crate::search::TemporalReadScope {
             revision_bridge: revision_bridge
                 .as_ref()
@@ -5261,6 +5301,12 @@ impl HumanGovernanceService {
                 .flatten()
                 .map(HumanSearchHit::access_reference),
         ) {
+            if revision_bridge
+                .as_ref()
+                .is_some_and(|(_, witnesses)| witnesses.contains(reference))
+            {
+                relation_archive_sources.insert(reference.to_owned());
+            }
             recheck(reference);
         }
         for id in &page.result.omitted_refs {
