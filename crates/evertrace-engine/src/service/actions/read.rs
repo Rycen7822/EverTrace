@@ -3107,10 +3107,11 @@ async fn check_search_continuation(
     };
     match row.object_kind.as_deref() {
         Some("atom_revision") if historical_atoms => access.check_revision(reference).await.is_ok(),
-        Some("atom_revision") => access
-            .check_current(key, reference, "atom_revision")
-            .await
-            .is_ok(),
+        Some(kind @ ("atom_revision" | "attempt" | "work_episode"))
+            if kind != "work_episode" || episode_search_prefix(rows, row).is_some() =>
+        {
+            access.check_current(key, reference, kind).await.is_ok()
+        }
         Some("workstream") => {
             let Ok(id) = key.parse() else {
                 return false;
@@ -3123,6 +3124,41 @@ async fn check_search_continuation(
                 })
         }
         _ => false,
+    }
+}
+
+fn episode_search_prefix(rows: &[ObjectRow], row: &ObjectRow) -> Option<String> {
+    use evertrace_domain::{repository::WorktreeLifecycle, work::EpisodeLifecycle};
+
+    let JournalPayload::WorkEpisodeRecorded(episode) =
+        serde_json::from_str(row.payload_json.as_deref()?).ok()?
+    else {
+        return None;
+    };
+    if episode.lifecycle_status != EpisodeLifecycle::Closed {
+        return Some(String::new());
+    }
+    let label = "[CLOSED EPISODE]";
+    let Some(worktree_id) = &row.worktree_id else {
+        return Some(format!("{label} "));
+    };
+    let tree = rows.iter().find(|tree| {
+        tree.object_kind.as_deref() == Some("worktree")
+            && tree.object_id.as_ref() == Some(worktree_id)
+    })?;
+    let JournalPayload::WorktreeInstanceRecorded(tree) =
+        serde_json::from_str(tree.payload_json.as_deref()?).ok()?
+    else {
+        return None;
+    };
+    let snapshot = episode.exit_worktree_snapshot_id.or(episode.entry_worktree_snapshot_id);
+    if let Some(snapshot) = snapshot {
+        Some(format!(
+            "{label} [WORKTREE {:?}; SNAPSHOT {snapshot}] ",
+            tree.lifecycle
+        ))
+    } else {
+        (tree.lifecycle == WorktreeLifecycle::Active).then(|| format!("{label} "))
     }
 }
 
@@ -3141,41 +3177,8 @@ fn classify_search_candidate_rows(
                 return None;
             }
             let text = if candidate.object_kind.as_deref() == Some("work_episode") {
-                let JournalPayload::WorkEpisodeRecorded(episode) =
-                    serde_json::from_str(row.payload_json.as_deref()?).ok()?
-                else {
-                    return None;
-                };
-                if episode.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Closed {
-                    let mut label = "[CLOSED EPISODE]".to_owned();
-                    if let Some(worktree_id) = &row.worktree_id {
-                        let tree = rows.iter().find(|r| {
-                            r.object_kind.as_deref() == Some("worktree")
-                                && r.object_id.as_ref() == Some(worktree_id)
-                        })?;
-                        let JournalPayload::WorktreeInstanceRecorded(tree) =
-                            serde_json::from_str(tree.payload_json.as_deref()?).ok()?
-                        else {
-                            return None;
-                        };
-                        let pinned = episode
-                            .exit_worktree_snapshot_id
-                            .or(episode.entry_worktree_snapshot_id);
-                        if let Some(snapshot) = pinned {
-                            label.push_str(&format!(
-                                " [WORKTREE {:?}; SNAPSHOT {snapshot}]",
-                                tree.lifecycle
-                            ));
-                        } else if tree.lifecycle
-                            != evertrace_domain::repository::WorktreeLifecycle::Active
-                        {
-                            return None;
-                        }
-                    }
-                    format!("{label} {}", candidate.text)
-                } else {
-                    candidate.text.clone()
-                }
+                let prefix = episode_search_prefix(rows, row)?;
+                format!("{prefix}{}", candidate.text)
             } else {
                 candidate.text.clone()
             };
