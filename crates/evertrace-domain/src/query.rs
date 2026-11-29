@@ -1407,9 +1407,12 @@ impl GroundedEvidenceView {
         self.validate_inner(Some(frontier))
     }
 
-    /// Shorten excerpts without changing the typed relationship or merging conflicting claims.
-    pub fn shorten_relation_context(&mut self, quote_bytes: usize) -> Option<BTreeSet<String>> {
-        if !self.evidence_need.temporal_scope.qualifiers.is_empty() || self.follow_up_gap.is_some()
+    /// Shorten excerpts without changing typed answers, their operands or conflicting claims.
+    pub fn shorten_answer_quotes(&mut self, quote_bytes: usize) -> Option<BTreeSet<String>> {
+        let shape = self.evidence_need.answer_shape;
+        let ordered = shape.is_some_and(AnswerShape::uses_temporal_order);
+        if self.follow_up_gap.is_some()
+            || (!ordered && !self.evidence_need.temporal_scope.qualifiers.is_empty())
         {
             return None;
         }
@@ -1423,7 +1426,9 @@ impl GroundedEvidenceView {
             && has_edge(EvidenceRole::Contrast);
         let update = self.conflicts.is_empty() && has_edge(EvidenceRole::Update);
         let bridge = self.conflicts.is_empty() && has_edge(EvidenceRole::Bridge);
-        let quote_limit = match self.evidence_need.answer_shape {
+        let quote_limit = match shape {
+            // Up to three ordered excerpts share space with their exact continuation references.
+            _ if ordered => quote_bytes / 3,
             Some(AnswerShape::SourceSnippet) if update => quote_bytes.saturating_mul(2),
             Some(AnswerShape::SourceSnippet) if bridge => quote_bytes,
             // Conflicting claims need more context than a quote next to a bridge.
@@ -1448,7 +1453,9 @@ impl GroundedEvidenceView {
                 continue;
             }
             let quote = &mut self.active_evidence[step.statement_index as usize];
-            let shortenable = if conflict {
+            let shortenable = if ordered {
+                step.role != EvidenceRole::ConstraintSupport
+            } else if conflict {
                 step.role != EvidenceRole::ConstraintSupport
                     && quote.support_refs.is_subset(&self.conflicts)
             } else {

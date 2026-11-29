@@ -11,7 +11,7 @@ use evertrace_protocol::{
 const GROUNDED_KIND: &str = "grounded_evidence_view";
 const SEARCH_HARD_BYTES: usize = 4_800;
 const NEXT_REF_LIMIT: usize = 8;
-const RELATION_CONTEXT_QUOTE_BYTES: usize = 96;
+const COMPACT_QUOTE_BYTES: usize = 96;
 
 pub(crate) fn present_result(
     mut result: McpServiceResult,
@@ -50,7 +50,7 @@ pub(crate) fn present_result(
             {
                 return grouped;
             }
-            if let Some(shortened) = view.shorten_relation_context(RELATION_CONTEXT_QUOTE_BYTES)
+            if let Some(shortened) = view.shorten_answer_quotes(COMPACT_QUOTE_BYTES)
                 && let Ok(text) = serde_json::to_string(&view)
                 && let Some(grouped) = group_grounded_view(
                     &fallback,
