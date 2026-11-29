@@ -2814,65 +2814,105 @@ impl HumanGovernanceService {
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let command_id = CommandId::from_uuid(request_id.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
-        // Read the effect first; the authorization snapshot must not predate a known commit.
-        let committed = self
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        let source = expected_attempt_revision_id.to_string();
+        if let Some(receipt) = self
+            .mark_new_attempt_receipt(command_id, &source, deadline)
+            .await?
+        {
+            return Ok(receipt);
+        }
+        let outcome = self
+            .apply_mark_new_attempt(
+                request_id,
+                expected_frontier,
+                expected_attempt_revision_id,
+                &source,
+                deadline,
+            )
+            .await?;
+        if matches!(
+            outcome,
+            HumanActionOutcome::Conflict { .. } | HumanActionOutcome::Unavailable { .. }
+        ) && let Some(receipt) = self.mark_new_attempt_receipt(command_id, &source, deadline).await?
+        {
+            return Ok(receipt);
+        }
+        Ok(outcome)
+    }
+
+    async fn mark_new_attempt_receipt(
+        &self,
+        command_id: CommandId,
+        source: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
+        let Some(committed) = self
             .writer
             .committed_command(command_id)
             .await
-            .map_err(|_| HumanGovernanceError::Store)?;
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(None);
+        };
+        // Use a frontier at or after the commit to authorize both immutable endpoints.
+        let frontier = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+            .frontier;
+        if !self
+            .work_action_record_readable(frontier, "attempt", source, deadline)
+            .await?
+        {
+            return Ok(Some(ATTEMPT_ACTION_UNAVAILABLE));
+        }
+        let ([JournalPayload::AttemptRecorded(child)], [audit_event_ref]) =
+            (committed.payloads.as_slice(), committed.event_ids.as_slice())
+        else {
+            return Err(HumanGovernanceError::Store);
+        };
+        if child.revision_generation != 1
+            || child.predecessor_revision_id.is_some()
+            || child.resume_state_assessment
+                != Some(evertrace_domain::work::ResumeStateAssessment::Unknown)
+            || !matches!(child.resume_event_refs.as_slice(), [reference] if reference == source)
+        {
+            return Err(HumanGovernanceError::Store);
+        }
+        let revision = child.revision_id.to_string();
+        if !self
+            .work_action_record_readable(frontier, "attempt", &revision, deadline)
+            .await?
+        {
+            return Ok(Some(ATTEMPT_ACTION_UNAVAILABLE));
+        }
+        Ok(Some(HumanActionOutcome::Applied {
+            current_revision_ref: revision,
+            audit_event_ref: audit_event_ref.clone(),
+        }))
+    }
+
+    async fn apply_mark_new_attempt(
+        &self,
+        request_id: RequestId,
+        expected_frontier: u64,
+        expected_attempt_revision_id: RevisionId,
+        source: &str,
+        deadline: std::time::Instant,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let snapshot = self
             .writer
             .project()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
-        let source = expected_attempt_revision_id.to_string();
         if !self
-            .work_action_record_readable(snapshot.frontier, "attempt", &source, deadline)
+            .work_action_record_readable(snapshot.frontier, "attempt", source, deadline)
             .await?
         {
             return Ok(ATTEMPT_ACTION_UNAVAILABLE);
         }
-        if let Some(committed) = committed {
-            if committed.payloads.len() != 1 {
-                return Err(HumanGovernanceError::Store);
-            }
-            let (ordinal, child) = committed
-                .payloads
-                .iter()
-                .enumerate()
-                .find_map(|(ordinal, payload)| match payload {
-                    JournalPayload::AttemptRecorded(child)
-                        if child.revision_generation == 1
-                            && child.predecessor_revision_id.is_none()
-                            && child.resume_state_assessment
-                                == Some(evertrace_domain::work::ResumeStateAssessment::Unknown)
-                            && child.resume_event_refs.as_slice()
-                                == std::slice::from_ref(&source) =>
-                    {
-                        Some((ordinal, child))
-                    }
-                    _ => None,
-                })
-                .ok_or(HumanGovernanceError::Store)?;
-            let audit_event_ref = committed
-                .event_ids
-                .get(ordinal)
-                .cloned()
-                .ok_or(HumanGovernanceError::Store)?;
-            let revision = child.revision_id.to_string();
-            if !self
-                .work_action_record_readable(snapshot.frontier, "attempt", &revision, deadline)
-                .await?
-            {
-                return Ok(ATTEMPT_ACTION_UNAVAILABLE);
-            }
-            return Ok(HumanActionOutcome::Applied {
-                current_revision_ref: revision,
-                audit_event_ref,
-            });
-        }
-
         if snapshot.frontier != expected_frontier {
             return self
                 .attempt_action_conflict(&snapshot, expected_attempt_revision_id, deadline)
@@ -2944,6 +2984,10 @@ impl HumanGovernanceService {
             .await
         {
             Ok(outcome) => outcome,
+            Err(crate::WriterActorError::IdempotencyConflict) => {
+                // The other caller may have compiled its child with a different revision ID.
+                return Ok(HumanActionOutcome::Conflict { current_revision_ref: None });
+            }
             Err(crate::WriterActorError::StaleFrontier) => {
                 let latest = self
                     .writer
@@ -2951,7 +2995,7 @@ impl HumanGovernanceService {
                     .await
                     .map_err(|_| HumanGovernanceError::Store)?;
                 if !self
-                    .work_action_record_readable(latest.frontier, "attempt", &source, deadline)
+                    .work_action_record_readable(latest.frontier, "attempt", source, deadline)
                     .await?
                 {
                     return Ok(ATTEMPT_ACTION_UNAVAILABLE);
