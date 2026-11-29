@@ -3099,18 +3099,30 @@ async fn check_search_continuation(
     let Ok(Some((row, _))) = select_object_row_rows(rows, reference) else {
         return false;
     };
-    if row.object_kind.as_deref() != Some("atom_revision")
-        || row.current_revision_id.as_deref() != Some(reference)
-    {
+    if row.current_revision_id.as_deref() != Some(reference) {
         return false;
     }
-    let Some(atom) = row.object_id.as_deref() else {
+    let Some(key) = row.object_id.as_deref() else {
         return false;
     };
-    if historical_atoms {
-        access.check_revision(reference).await.is_ok()
-    } else {
-        access.check_current(atom, reference, "atom_revision").await.is_ok()
+    match row.object_kind.as_deref() {
+        Some("atom_revision") if historical_atoms => access.check_revision(reference).await.is_ok(),
+        Some("atom_revision") => access
+            .check_current(key, reference, "atom_revision")
+            .await
+            .is_ok(),
+        Some("workstream") => {
+            let Ok(id) = key.parse() else {
+                return false;
+            };
+            access
+                .checked_workstream(id, archive.0, archive.1)
+                .await
+                .is_ok_and(|(current, _, _)| {
+                    current.current_revision_id.as_deref() == Some(reference)
+                })
+        }
+        _ => false,
     }
 }
 
