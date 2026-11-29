@@ -624,9 +624,6 @@ impl McpActionService {
         let candidate_ids = selected_candidates
             .iter()
             .map(|candidate| candidate.candidate_id.clone())
-            // Reserve room for each selected candidate's source reference in
-            // the bounded writer read below.
-            .chain(found.omitted_refs.iter().take(59).cloned())
             .collect::<BTreeSet<_>>();
         let mut candidate_references = candidate_ids.clone();
         candidate_references.extend(
@@ -810,8 +807,7 @@ impl McpActionService {
                 })
                 .map(|candidate| candidate.candidate_id.clone())
                 .collect();
-            // Continuations that were not part of the bounded current review
-            // never become a permission bypass.
+            // A selected row without a matching current proof cannot be returned.
             blocked_candidates.extend(
                 candidate_ids
                     .iter()
@@ -1066,9 +1062,8 @@ impl McpActionService {
                         };
                         found.degraded_reasons.insert(reason.into());
                     }
-                    grounded
-                        .omitted_refs
-                        .retain(|id| !blocked_candidates.contains(id));
+                    // Only the returned candidates crossed the final access check.
+                    grounded.omitted_refs.clear();
                     view = Some(Box::new(grounded));
                 }
             } else {
@@ -1098,6 +1093,14 @@ impl McpActionService {
                 .degraded_reasons
                 .insert("grounded_view_unavailable".into());
             if found.completeness != RetrievalCompleteness::Unknown {
+                found.completeness = RetrievalCompleteness::Partial;
+            }
+        }
+        if !found.omitted_refs.is_empty() {
+            // Report the budget limit without disclosing unchecked references or implying a denial.
+            found.omitted_refs.clear();
+            found.degraded_reasons.insert("retrieval_budget_exhausted".into());
+            if found.completeness == RetrievalCompleteness::Complete {
                 found.completeness = RetrievalCompleteness::Partial;
             }
         }
