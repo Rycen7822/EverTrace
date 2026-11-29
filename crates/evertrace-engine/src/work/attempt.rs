@@ -1,19 +1,14 @@
-use std::collections::BTreeSet;
-
 use evertrace_domain::{
     ids::{
-        AttemptId, ExecutionLaneId, IntegrationEventId, ResultEvidenceId, TaskId, WorkstreamId,
-        WorktreeId, WorktreeSnapshotId, WorktreeTransitionId,
+        AttemptId, ExecutionLaneId, IntegrationEventId, TaskId, WorkstreamId, WorktreeId,
+        WorktreeSnapshotId, WorktreeTransitionId,
     },
-    repository::LineageAssessment,
     revision::RevisionId,
-    semantic::{EvidenceCompleteness, ParserStatus, ResultScope, VerifierStatus},
     work::{
-        Attempt, AttemptAdoptionStatus, AttemptBindingStatus, AttemptExecutionStatus,
-        AttemptLifecycleStatus, AttemptOutcomeState, AttemptVerification, CompetingAttemptGroup,
-        CompetingResolutionStatus, ExecutionLane, InterruptionReason, LaneStatus,
-        ResumeStateAssessment, RunContractValidity, RunExecutionStatus, RunObservability,
-        StrategyContract, TerminalKind,
+        Attempt, AttemptAdoptionStatus, AttemptExecutionStatus, AttemptLifecycleStatus,
+        AttemptOutcomeState, AttemptVerification, CompetingAttemptGroup, CompetingResolutionStatus,
+        ExecutionLane, InterruptionReason, LaneStatus, ResumeStateAssessment, StrategyContract,
+        TerminalKind,
     },
 };
 use evertrace_store::projections::MarkNewAttemptCurrentView;
@@ -627,7 +622,7 @@ pub(crate) fn select_competing_selected(
         .iter()
         .filter_map(|attempt_id| {
             let attempt = attempts.attempts.get(attempt_id)?;
-            let evidence_refs = competing_selected_evidence(attempt, &evidence)?;
+            let evidence_refs = evidence.selected_evidence_refs(attempt)?;
             Some(CompetingSelectedCandidate {
                 attempt_id: *attempt_id,
                 evidence_refs,
@@ -645,72 +640,6 @@ pub(crate) fn select_competing_selected(
             candidates,
         },
     )))
-}
-
-fn competing_selected_evidence(
-    attempt: &Attempt,
-    current: &CompetingResolutionEvidenceView,
-) -> Option<Vec<String>> {
-    if attempt.adoption_status != AttemptAdoptionStatus::Integrated
-        || attempt.verification != AttemptVerification::Passed
-    {
-        return None;
-    }
-    let integration_ids = attempt
-        .integration_event_refs
-        .iter()
-        .filter_map(|id| {
-            current.integrations.get(id).and_then(|event| {
-                (event.assessment == LineageAssessment::Proven
-                    && event.integrated_attempt_ids.contains(&attempt.attempt_id))
-                .then_some(*id)
-            })
-        })
-        .collect::<BTreeSet<_>>();
-    if integration_ids.is_empty() {
-        return None;
-    }
-    let result_ids = attempt
-        .parent_verification_refs
-        .iter()
-        .filter_map(|reference| reference.parse::<ResultEvidenceId>().ok())
-        .filter_map(|result_id| current.current_results.get(&result_id))
-        .filter(|result| {
-            result.result_scope == ResultScope::Complete
-                && result.completeness == EvidenceCompleteness::Complete
-                && result.parser_receipt.status == ParserStatus::Parsed
-                && result
-                    .verifier_receipt
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.status == VerifierStatus::Passed)
-                && current
-                    .run_revisions
-                    .get(&result.experiment_run_revision_id)
-                    .is_some_and(|run| {
-                        run.run_id == result.experiment_run_id
-                            && run.attempt_binding_status == AttemptBindingStatus::Resolved
-                            && run.attempt_id == Some(attempt.attempt_id)
-                            && run.observability == RunObservability::Full
-                            && run.execution_status == RunExecutionStatus::Completed
-                            && run.contract_validity == RunContractValidity::Valid
-                            && run.workstream_id == attempt.workstream_id
-                            && run.strategy_contract_fingerprint
-                                == attempt.strategy_contract_fingerprint
-                    })
-        })
-        .map(|result| result.result_evidence_id)
-        .collect::<BTreeSet<_>>();
-    if result_ids.is_empty() {
-        return None;
-    }
-    let mut evidence_refs = integration_ids
-        .iter()
-        .map(ToString::to_string)
-        .chain(result_ids.iter().map(ToString::to_string))
-        .collect::<Vec<_>>();
-    evidence_refs.sort();
-    evidence_refs.dedup();
-    Some(evidence_refs)
 }
 
 pub(crate) fn resolve_competing_selected(

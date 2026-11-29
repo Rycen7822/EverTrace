@@ -1178,6 +1178,16 @@ impl CompetingResolutionEvidenceView {
         }
         Ok(view)
     }
+
+    /// Use the same evidence rule as the writer's live and replay admission.
+    pub fn selected_evidence_refs(&self, attempt: &Attempt) -> Option<Vec<String>> {
+        derive_competing_selected_evidence(
+            attempt,
+            |id| self.integrations.get(id),
+            |id| self.current_results.get(id),
+            |id| self.run_revisions.get(id),
+        )
+    }
 }
 
 fn current_binding_lineage<'a>(
@@ -14488,7 +14498,7 @@ impl JournalAdmissionState {
             .get(&chosen)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
-        let cohort = derive_competing_selected_cohort(
+        let evidence = derive_competing_selected_evidence(
             attempt,
             |id| self.integration_events.get(id).map(|(value, _)| value),
             |id| self.result_evidence.get(id).map(|(value, _)| value),
@@ -14499,7 +14509,8 @@ impl JournalAdmissionState {
             },
         )
         .ok_or(StoreError::StoreCorrupt)?;
-        if selected.resolution_evidence_refs != competing_selected_resolution_refs(current, &cohort)
+        if selected.resolution_evidence_refs
+            != competing_selected_resolution_refs(current, &evidence)
         {
             return Err(StoreError::StoreCorrupt);
         }
@@ -17336,39 +17347,44 @@ fn validate_work_binding_relations(
     Ok(())
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct CompetingSelectedCohort {
-    typed_evidence_refs: Vec<String>,
-}
-
-fn derive_competing_selected_cohort<'a>(
+fn derive_competing_selected_evidence<'a>(
     attempt: &Attempt,
     mut integration: impl FnMut(&IntegrationEventId) -> Option<&'a IntegrationEvent>,
     mut result: impl FnMut(&ResultEvidenceId) -> Option<&'a ResultEvidence>,
     mut run: impl FnMut(&RevisionId) -> Option<&'a ExperimentRun>,
-) -> Option<CompetingSelectedCohort> {
+) -> Option<Vec<String>> {
     if attempt.adoption_status != AttemptAdoptionStatus::Integrated
         || attempt.verification != AttemptVerification::Passed
         || attempt.validate().is_err()
     {
         return None;
     }
-    let integration_ids = attempt
+    let integrations = attempt
         .integration_event_refs
         .iter()
-        .copied()
-        .filter(|id| {
-            integration(id).is_some_and(|event| {
-                event.validate().is_ok()
-                    && event.assessment == LineageAssessment::Proven
-                    && event.integrated_attempt_ids.contains(&attempt.attempt_id)
-            })
+        .filter_map(&mut integration)
+        .filter(|event| {
+            event.validate().is_ok()
+                && event.assessment == LineageAssessment::Proven
+                && event.integrated_attempt_ids.contains(&attempt.attempt_id)
         })
-        .collect::<BTreeSet<_>>();
-    if integration_ids.is_empty() {
+        .collect::<Vec<_>>();
+    if integrations.is_empty() {
         return None;
     }
 
+    // A passed check on the source revision (or any other snapshot) is not
+    // acceptance of the Git merge destination. Patch transfers keep their
+    // separate equivalence/revalidation contract.
+    let git_destinations = integrations
+        .iter()
+        .filter(|event| event.kind.ancestry_based())
+        .map(|event| event.destination_snapshot_id)
+        .collect::<BTreeSet<_>>();
+    let has_patch_transfer = integrations
+        .iter()
+        .any(|event| !event.kind.ancestry_based());
+    let mut verified_destinations = BTreeSet::new();
     let mut result_ids = BTreeSet::new();
     for result_id in attempt
         .parent_verification_refs
@@ -17406,30 +17422,38 @@ fn derive_competing_selected_cohort<'a>(
         {
             continue;
         }
-        result_ids.insert(result.result_evidence_id);
+        let verifies_git_destination = git_destinations.contains(&run.code_snapshot_id);
+        if verifies_git_destination {
+            verified_destinations.insert(run.code_snapshot_id);
+        }
+        if verifies_git_destination || has_patch_transfer {
+            result_ids.insert(result.result_evidence_id);
+        }
     }
     if result_ids.is_empty() {
         return None;
     }
 
-    let mut typed_evidence_refs = integration_ids
-        .iter()
-        .map(ToString::to_string)
+    let mut refs = integrations
+        .into_iter()
+        .filter(|event| {
+            !event.kind.ancestry_based()
+                || verified_destinations.contains(&event.destination_snapshot_id)
+        })
+        .map(|event| event.integration_event_id.to_string())
         .chain(result_ids.iter().map(ToString::to_string))
         .collect::<Vec<_>>();
-    typed_evidence_refs.sort();
-    typed_evidence_refs.dedup();
-    Some(CompetingSelectedCohort {
-        typed_evidence_refs,
-    })
+    refs.sort();
+    refs.dedup();
+    Some(refs)
 }
 
 fn competing_selected_resolution_refs(
     current: &CompetingAttemptGroup,
-    cohort: &CompetingSelectedCohort,
+    evidence: &[String],
 ) -> Vec<String> {
     let mut refs = current.resolution_evidence_refs.clone();
-    refs.extend(cohort.typed_evidence_refs.iter().cloned());
+    refs.extend(evidence.iter().cloned());
     refs.sort();
     refs.dedup();
     refs
