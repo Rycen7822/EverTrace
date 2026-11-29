@@ -1445,12 +1445,12 @@ async fn objects_unavailable(
     })
 }
 
-async fn search_scope_unavailable(
+async fn search_inputs_unavailable(
     search: &evertrace_store::SearchIndex,
     frontier: u64,
     reason: &str,
 ) -> Result<HumanSearchPage, HumanGovernanceError> {
-    // Report inaccessible selection, not whether any hidden candidate matches the query.
+    // Report the read boundary without turning inaccessible inputs into matches or an index gap.
     let pinned = search
         .snapshot_after_validated_frontier(frontier)
         .await
@@ -3825,7 +3825,7 @@ impl HumanGovernanceService {
             .search_scope_gap(selected_repository, report.as_ref(), deadline)
             .await?
         {
-            return search_scope_unavailable(search, frontier, reason).await;
+            return search_inputs_unavailable(search, frontier, reason).await;
         }
         let repository = selected_repository.ok().flatten();
         let shards = selected_task_scope(query.selection, scope_row.as_ref());
@@ -4115,9 +4115,7 @@ impl HumanGovernanceService {
         .await?
         else {
             if prefix.is_some() {
-                let mut page = cursor_unavailable(state.0, "count_domain_unverified");
-                page.result.projection_frontier = state.0;
-                return Ok(page);
+                return search_inputs_unavailable(search, state.0, "count_domain_unverified").await;
             }
             return objects_unavailable(&search, deadline).await;
         };
@@ -4127,7 +4125,7 @@ impl HumanGovernanceService {
             .search_scope_gap(selected_repository, report.as_ref(), deadline)
             .await?
         {
-            return search_scope_unavailable(search, snapshot.frontier, reason).await;
+            return search_inputs_unavailable(search, snapshot.frontier, reason).await;
         }
         let index =
             export::SearchReadIndex::new(&snapshot, &protected.facets, query.selection, deadline)
@@ -4673,24 +4671,21 @@ impl HumanGovernanceService {
                 }
             }
         }
-        if prefix.is_some() && refs.is_empty() {
-            let mut page = cursor_unavailable(snapshot.frontier, "count_domain_unverified");
-            page.result.projection_frontier = state.0;
-            return Ok(page);
-        }
-        if (source_order && closed_sources && refs.is_empty())
+        let missing_inputs = if prefix.is_some() && refs.is_empty() {
+            Some("count_domain_unverified")
+        } else if (source_order && closed_sources && refs.is_empty())
             || source_comparison.is_some_and(|targets| {
                 targets
                     .iter()
                     .all(|(_, id)| !refs.contains(&id.to_string()))
             })
         {
-            // No authorized operand can ground an exact time view. Do not
-            // turn the request coordinates into evidence targets or gaps.
-            return Ok(cursor_unavailable(
-                snapshot.frontier,
-                "search_temporal_operands_unavailable",
-            ));
+            Some("search_temporal_operands_unavailable")
+        } else {
+            None
+        };
+        if let Some(reason) = missing_inputs {
+            return search_inputs_unavailable(search, snapshot.frontier, reason).await;
         }
         if work_path.is_none()
             && let Some(proof) = &index.live_episode
