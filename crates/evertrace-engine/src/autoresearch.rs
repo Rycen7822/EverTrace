@@ -2701,6 +2701,7 @@ impl ControlledRunResolver {
             .and_then(|value| value["time_us"].as_i64())
             .ok_or(AutoresearchError::EvidenceIncomplete)?;
         if receipt.capture_completeness != CaptureCompleteness::Complete
+            || !process_source::same_native_execution(&raw, &terminal_raw)
             || native_result_launch(terminal, &event, |id| {
                 (id == launch.source_observation_id).then_some(*launch)
             })

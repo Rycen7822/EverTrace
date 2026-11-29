@@ -1507,6 +1507,19 @@ fn validate_native_test_result(
         .next()
         .filter(|_| launches.next().is_none())
         .ok_or(error)?;
+    if full {
+        // The correlation key does not contain the physical child's identity.
+        let (_, _, launch_raw) = native_source_bytes(
+            view,
+            launch.source_receipt_ref,
+            ObservationRole::Intent,
+            false,
+            error,
+        )?;
+        if !process_source::same_native_execution(launch_raw, raw) {
+            return Err(error);
+        }
+    }
     let key = format!("{}/{}", event.source_epoch, event.execution_key);
     if receipt.source_record_identity.as_str() != event.event_key
         || observation.correlation.exact_key().is_none()
