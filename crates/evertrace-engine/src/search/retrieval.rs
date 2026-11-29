@@ -152,16 +152,9 @@ pub(crate) fn matches_packed_snippet(
         return snippet == source;
     }
     let prefix = &source[..end];
+    let literals = facets.map_or(&[][..], |facets| facets.condition_literals.as_slice());
     snippet.strip_suffix('…') == Some(prefix)
-        || facets
-            .and_then(|facets| condition_excerpt(source, prefix, &facets.condition_literals, limit))
-            .as_deref()
-            == Some(snippet)
-        || follow_up
-            .filter(|identifier| !source[..end].contains(*identifier))
-            .and_then(|identifier| exact_excerpt(source, identifier, limit))
-            .as_deref()
-            == Some(snippet)
+        || matching_excerpt(source, prefix, literals, follow_up, limit).as_deref() == Some(snippet)
 }
 
 fn exact_excerpt(text: &str, identifier: &str, limit: usize) -> Option<String> {
@@ -179,19 +172,20 @@ fn exact_excerpt(text: &str, identifier: &str, limit: usize) -> Option<String> {
     Some(format!("{leading}{slice}{trailing}"))
 }
 
-fn condition_excerpt(
+fn matching_excerpt(
     source: &str,
     prefix: &str,
     literals: &[String],
+    identifier: Option<&str>,
     limit: usize,
 ) -> Option<String> {
-    if literals.iter().all(|literal| prefix.contains(literal)) {
+    let required = literals.iter().map(String::as_str).chain(identifier);
+    if required.clone().all(|literal| prefix.contains(literal)) {
         return None;
     }
     let capacity = limit - 2 * '…'.len_utf8();
-    let mut matches = literals
-        .iter()
-        .map(|literal| Some((source.find(literal)?, literal.as_str())))
+    let mut matches = required
+        .map(|literal| Some((source.find(literal)?, literal)))
         .collect::<Option<Vec<_>>>()?;
     loop {
         let end = matches
@@ -1472,18 +1466,17 @@ impl<'a> NativeRetrieval<'a> {
                 let text = &matches[0].text;
                 let limit = source_snippet_limit(Some(&self.context.query_facets));
                 let end = snippet_end(text, limit);
-                let needs_excerpt = gap.kind == NamedGapKind::ExactIdentifier
-                    && !text[..end].contains(&gap.identifier);
+                let prefix = &text[..end];
+                let literals = &self.context.query_facets.condition_literals;
+                let identifier =
+                    (gap.kind == NamedGapKind::ExactIdentifier).then_some(gap.identifier.as_str());
+                // An exact follow-up must quote both its identifier and every hard literal.
+                let needs_excerpt = identifier.is_some_and(|id| {
+                    !prefix.contains(id) || literals.iter().any(|literal| !prefix.contains(literal))
+                });
                 let excerpt = needs_excerpt
-                    .then(|| exact_excerpt(text, &gap.identifier, limit))
-                    .flatten()
-                    .filter(|quote| {
-                        self.context
-                            .query_facets
-                            .condition_literals
-                            .iter()
-                            .all(|literal| quote.contains(literal))
-                    });
+                    .then(|| matching_excerpt(text, prefix, literals, identifier, limit))
+                    .flatten();
                 let snippet_bytes = excerpt.as_ref().map_or_else(
                     || end + usize::from(end != text.len()) * '…'.len_utf8(),
                     String::len,
@@ -1887,10 +1880,11 @@ impl<'a> NativeRetrieval<'a> {
             let excerpt = (clipped
                 && candidate.row_variant == SearchCandidateVariant::EvidenceSurface)
                 .then(|| {
-                    condition_excerpt(
+                    matching_excerpt(
                         &candidate.text,
                         prefix,
                         &self.context.query_facets.condition_literals,
+                        None,
                         snippet_limit,
                     )
                 })
