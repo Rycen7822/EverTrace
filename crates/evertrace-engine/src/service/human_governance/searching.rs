@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 58;
+const SEARCH_HIT_ORDER_REVISION: u32 = 59;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -5305,6 +5305,15 @@ impl HumanGovernanceService {
                     .any(|hit| hit.access_reference() == id)
         });
         checks.extend(exact_text_gaps.iter().cloned());
+        // A quoted follow-up is outside the hit window but still depends on its original.
+        if let Some(source) = page
+            .grounded_view
+            .as_ref()
+            .and_then(|view| view.candidate_set.added_candidate_refs.first())
+            .and_then(|reference| source_target_observation(reference))
+        {
+            relation_archive_sources.insert(source.to_string());
+        }
         // Trust/report state can change without a new journal event. Recheck
         // returned and interpretation dependencies before exposing fields.
         let mut recheck = |id: &str| {
