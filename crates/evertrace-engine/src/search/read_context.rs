@@ -2307,9 +2307,7 @@ impl SearchReadAccess<'_> {
             && let JournalPayload::ProcedureUsageRecorded(recorded) = &payload
             && match usage {
                 ProcedureUsageRef::Current(id) => current && recorded.procedure_usage_id == id,
-                ProcedureUsageRef::Exact(id) => {
-                    evidence.is_none() && recorded.usage_revision_id == id
-                }
+                ProcedureUsageRef::Exact(id) => recorded.usage_revision_id == id,
             }
             && recorded.procedure_revision_id == procedure
             && recorded.local_context.repository_id == Some(repository)
@@ -2340,8 +2338,9 @@ impl SearchReadAccess<'_> {
                     ProcedureUsageEvidence::Negative(id) => {
                         self.selected_procedure_negative(recorded, id).await
                     }
-                    ProcedureUsageEvidence::Outcome(id) => {
-                        Box::pin(self.selected_procedure_outcome(recorded, id, archive)).await
+                    ProcedureUsageEvidence::Outcome(reference) => {
+                        Box::pin(self.selected_procedure_outcome(recorded, reference, archive))
+                            .await
                     }
                 };
                 if let Some((row, mut source)) = selected {
@@ -2350,8 +2349,13 @@ impl SearchReadAccess<'_> {
                         source.worktree_id = Some(worktree.to_string());
                     }
                     let kind = evidence.relation();
-                    path.edges
-                        .push((revision, row.object_id.clone()?, kind.into()));
+                    let target = match evidence {
+                        ProcedureUsageEvidence::Outcome(super::ProcedureOutcomeRef::Exact(_)) => {
+                            row.current_revision_id.clone()?
+                        }
+                        _ => row.object_id.clone()?,
+                    };
+                    path.edges.push((revision, target, kind.into()));
                     path.rows.push(source);
                     path.missing.remove(kind);
                     rows.push(row);
@@ -2405,9 +2409,10 @@ impl SearchReadAccess<'_> {
     async fn selected_procedure_outcome(
         &self,
         usage: &evertrace_domain::procedure::ProcedureUsageRevision,
-        id: evertrace_domain::ids::ResultEvidenceId,
+        target: super::ProcedureOutcomeRef,
         (cas_dir, budget): (&std::path::Path, &mut RelationArchiveBudget),
     ) -> Option<(ObjectRow, evertrace_store::SearchProjectionRow)> {
+        use super::ProcedureOutcomeRef;
         use evertrace_domain::{procedure::ProcedureTruth, work::AttemptVerification};
         let [attempt_id] = usage.attempt_ids.as_slice() else {
             return None;
@@ -2416,17 +2421,31 @@ impl SearchReadAccess<'_> {
             return None;
         }
         let repository = usage.local_context.repository_id?;
-        let row = self
-            .checked_current_reference(&id.to_string(), None, "result_evidence")
-            .await
-            .ok()?
-            .selected?;
+        let context = match target {
+            ProcedureOutcomeRef::Current(id) => {
+                self.checked_current_reference(&id.to_string(), None, "result_evidence")
+                    .await
+            }
+            ProcedureOutcomeRef::Exact(id) => {
+                let revision = id.to_string();
+                if !usage.evidence_refs.contains(&revision) {
+                    return None;
+                }
+                self.check_exact_record(&revision, &revision, "result_evidence")
+                    .await
+            }
+        }
+        .ok()?;
+        let current = context.selected_revision_current?;
+        let row = context.selected?;
         let JournalPayload::ResultEvidenceRecorded(result) = decode_search_work(&row).ok()? else {
             return None;
         };
         let reference = result.revision_id.to_string();
-        if result.result_evidence_id != id
-            || row.source_event_seq > usage.source_watermark
+        if match target {
+            ProcedureOutcomeRef::Current(id) => !current || result.result_evidence_id != id,
+            ProcedureOutcomeRef::Exact(id) => result.revision_id != id,
+        } || row.source_event_seq > usage.source_watermark
             || !usage.evidence_refs.contains(&reference)
         {
             return None;
@@ -2448,11 +2467,20 @@ impl SearchReadAccess<'_> {
         {
             return None;
         }
-        let record = self.current_research_run(result.experiment_run_id).await?;
+        let run_revision = result.experiment_run_revision_id.to_string();
+        let record = self
+            .check_exact_record(&run_revision, &run_revision, "experiment_run")
+            .await
+            .ok()?;
+        let JournalPayload::ExperimentRunRecorded(run) =
+            decode_search_work(record.selected.as_ref()?).ok()?
+        else {
+            return None;
+        };
         let (_, run, worktree, true) = self
             .research_run_in_scope(
                 (repository, usage.local_context.worktree_id, &attempt),
-                record,
+                (record, run),
                 cas_dir,
                 budget,
             )
@@ -2465,7 +2493,7 @@ impl SearchReadAccess<'_> {
             return None;
         }
         let source =
-            evertrace_store::query::scoped_research_source(&row, &attempt_row, worktree, true)
+            evertrace_store::query::scoped_research_source(&row, &attempt_row, worktree, current)
                 .ok()?;
         Some((row, source))
     }

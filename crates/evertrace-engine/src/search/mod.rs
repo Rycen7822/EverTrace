@@ -463,9 +463,15 @@ pub(crate) enum ProcedureUsageRef {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum ProcedureOutcomeRef {
+    Current(evertrace_domain::ids::ResultEvidenceId),
+    Exact(RevisionId),
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum ProcedureUsageEvidence {
     Negative(evertrace_domain::ids::ProcedureNegativeEvidenceId),
-    Outcome(evertrace_domain::ids::ResultEvidenceId),
+    Outcome(ProcedureOutcomeRef),
 }
 
 impl ProcedureUsageEvidence {
@@ -479,25 +485,34 @@ impl ProcedureUsageEvidence {
 
 impl WorkRelation {
     pub(crate) fn procedure_usage(targets: &[String]) -> Result<Self, ()> {
+        use ProcedureUsageEvidence::{Negative, Outcome};
         let (procedure, usage, evidence) = match targets {
             [procedure, usage] => (procedure, usage, None),
             [procedure, usage, evidence] => {
-                let evidence = evidence
-                    .parse()
-                    .map(ProcedureUsageEvidence::Negative)
-                    .or_else(|_| evidence.parse().map(ProcedureUsageEvidence::Outcome))
-                    .map_err(|_| ())?;
+                let evidence = if let Ok(id) = evidence.parse() {
+                    Negative(id)
+                } else if let Ok(id) = evidence.parse() {
+                    Outcome(ProcedureOutcomeRef::Current(id))
+                } else {
+                    Outcome(ProcedureOutcomeRef::Exact(
+                        evidence.parse().map_err(|_| ())?,
+                    ))
+                };
                 (procedure, usage, Some(evidence))
             }
             _ => return Err(()),
         };
         let usage = if let Ok(id) = usage.parse() {
             ProcedureUsageRef::Current(id)
-        } else if evidence.is_none() {
-            // A current review or outcome must not be grafted onto an arbitrary older stage.
-            ProcedureUsageRef::Exact(usage.parse().map_err(|_| ())?)
         } else {
-            return Err(());
+            // Historical Usage can link to the Result it recorded, not a current review or alias.
+            if matches!(
+                evidence,
+                Some(Negative(_) | Outcome(ProcedureOutcomeRef::Current(_)))
+            ) {
+                return Err(());
+            }
+            ProcedureUsageRef::Exact(usage.parse().map_err(|_| ())?)
         };
         Ok(Self::ProcedureUsage(
             procedure.parse().map_err(|_| ())?,
