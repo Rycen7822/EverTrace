@@ -589,8 +589,8 @@ impl<'a> NativeRetrieval<'a> {
             })
             .collect::<Vec<_>>();
         let facets = &self.context.query_facets;
-        let exclusions = &facets.explicit_exclusions;
-        let excluded = |reference: &str| exclusions.iter().any(|value| value == reference);
+        let excluded =
+            |reference: &str| super::reference_excluded(&facets.explicit_exclusions, reference);
         let references = facets
             .target_anchors
             .iter()

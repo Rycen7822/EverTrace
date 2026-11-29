@@ -666,6 +666,12 @@ fn source_target(reference: &str) -> bool {
     source_target_observation(reference).is_some()
 }
 
+fn reference_excluded(exclusions: &[String], reference: &str) -> bool {
+    exclusions.iter().any(|value| value == reference)
+        || evertrace_domain::evidence::EvidenceSurface::parse_candidate_ref(reference)
+            .is_some_and(|(source, _, _)| exclusions.contains(&source.to_string()))
+}
+
 /// Named clock operands are checked against their original archives, not just the projected timestamp.
 pub(crate) fn named_clock_sources(facets: &QueryFacetSet) -> std::collections::BTreeSet<String> {
     if facets.parse_status != FacetParseStatus::Complete
@@ -677,12 +683,17 @@ pub(crate) fn named_clock_sources(facets: &QueryFacetSet) -> std::collections::B
     {
         return Default::default();
     }
-    facets
-        .target_anchors
-        .iter()
-        .map(|reference| source_target_observation(reference).map(|id| id.to_string()))
-        .collect::<Option<_>>()
-        .unwrap_or_default()
+    let mut sources = std::collections::BTreeSet::new();
+    for reference in &facets.target_anchors {
+        let Some(source) = source_target_observation(reference) else {
+            return Default::default();
+        };
+        // Exclude operands before reducing exact spans to archive roots.
+        if !reference_excluded(&facets.explicit_exclusions, reference) {
+            sources.insert(source.to_string());
+        }
+    }
+    sources
 }
 
 /// Ordinary MCP uses exact Atom revision operands for these coordinates.
