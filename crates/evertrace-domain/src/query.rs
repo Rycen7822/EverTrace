@@ -1421,14 +1421,27 @@ impl GroundedEvidenceView {
         let conflict = self.completeness == RetrievalCompleteness::Conflicted
             && !self.conflicts.is_empty()
             && has_edge(EvidenceRole::Contrast);
+        let update = self.conflicts.is_empty() && has_edge(EvidenceRole::Update);
         let bridge = self.conflicts.is_empty() && has_edge(EvidenceRole::Bridge);
         let quote_limit = match self.evidence_need.answer_shape {
+            Some(AnswerShape::SourceSnippet) if update => quote_bytes.saturating_mul(2),
             Some(AnswerShape::SourceSnippet) if bridge => quote_bytes,
             // Conflicting claims need more context than a quote next to a bridge.
             Some(AnswerShape::SourceSnippet) | None if conflict => quote_bytes.saturating_mul(2),
             _ => return None,
         };
         self.validate().ok()?;
+        let update_refs: BTreeSet<_> = self
+            .trace
+            .iter()
+            .filter(|step| update && step.role == EvidenceRole::Update && step.relation.is_some())
+            .flat_map(|step| {
+                self.active_evidence[step.statement_index as usize]
+                    .support_refs
+                    .iter()
+                    .cloned()
+            })
+            .collect();
         let mut shortened = BTreeSet::new();
         for step in &self.trace {
             if step.relation.is_some() {
@@ -1440,6 +1453,8 @@ impl GroundedEvidenceView {
                     && quote.support_refs.is_subset(&self.conflicts)
             } else {
                 step.role == EvidenceRole::Direct
+                    || (step.role == EvidenceRole::Bridge
+                        && quote.support_refs.is_subset(&update_refs))
             };
             if !shortenable
                 || quote.derivation_kind != DerivationKind::Quoted
