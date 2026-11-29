@@ -160,7 +160,7 @@
     data-object="{{ member.work_binding_revision_id }}" data-revision="{{ member.work_binding_revision_id }}"
     data-kind="work_binding">读取保存的归属修订 {{ member.work_binding_revision_id }}</button>
   <p>Attempt 修订：{{ member.attempt_revision_id or '未记录' }}</p>
-  {{ text_list('成员来源观测', member.source_observation_refs) }}
+  {{ text_list('成员来源观测', member.source_observation_refs, record_kind='source_observation', exact_revision=true) }}
   {{ text_list('保存的作用', member.scope_effect_refs, record_kind='scope_effect', exact_revision=true) }}
   {{ text_list('产物引用', member.artifact_refs) }}
 </section>
@@ -180,8 +180,8 @@
   <p>来源内配对与物理配对状态分别记录。</p>
 </section>
 {% else %}<p>未记录来源内配对。</p>{% endif %}
-{{ text_list('输入来源观测', value.input_source_observation_refs) }}
-{{ text_list('结果来源观测', value.result_source_observation_refs) }}
+{{ text_list('输入来源观测', value.input_source_observation_refs, record_kind='source_observation', exact_revision=true) }}
+{{ text_list('结果来源观测', value.result_source_observation_refs, record_kind='source_observation', exact_revision=true) }}
 {{ text_list('作用引用', value.scope_effect_ids, record_kind='scope_effect', exact_revision=true) }}
 {{ text_list('产物引用', value.artifact_refs) }}
 {% elif content.kind == 'host_occurrence' %}
@@ -193,7 +193,7 @@
 <p>Host：{{ value.host_instance_id or '未记录' }} · trace：{{ value.host_trace_lineage_id or '未记录' }}</p>
 <p>lane：{{ value.host_lane_key or '未记录' }} · native request：{{ value.native_request_id or '未记录' }}</p>
 <p>可能重复组：{{ value.possible_duplicate_group_id or '无' }}</p>
-{{ text_list('已归入的来源观测', value.source_observation_refs) }}
+{{ text_list('已归入的来源观测', value.source_observation_refs, record_kind='source_observation', exact_revision=true) }}
 <details><summary>字段来源</summary>
 {% for field in value.field_provenance %}
   <p>{{ field.field }} ← {{ field.source_observation_ref }}</p>
