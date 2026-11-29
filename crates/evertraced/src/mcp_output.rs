@@ -89,6 +89,7 @@ fn map_mcp_result(result: McpServiceResult) -> McpResultEnvelope {
         McpServiceStatus::Partial => McpStatus::Partial,
         McpServiceStatus::DegradedIndex => McpStatus::DegradedIndex,
         McpServiceStatus::ScopeUnresolved => McpStatus::ScopeUnresolved,
+        McpServiceStatus::Untrusted => McpStatus::Untrusted,
         McpServiceStatus::Conflict => McpStatus::Conflict,
         McpServiceStatus::InvalidInput => McpStatus::InvalidInput,
         McpServiceStatus::NotFound => McpStatus::NotFound,

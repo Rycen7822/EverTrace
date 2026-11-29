@@ -481,6 +481,47 @@ impl McpActionService {
             .repository_report
             .as_deref()
             .or(report.as_ref());
+        let active_workspace =
+            scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active;
+        let explicit_shard = !active_workspace
+            || matches!(
+                filters.scope,
+                Some(ScopeBoundary::Repository { .. } | ScopeBoundary::Worktree { .. })
+            );
+        if explicit_shard && let Some(repository) = scope.anchor.repository_id {
+            // Gate the named shard before matching, even when the query would yield no candidates.
+            let expires = tokio::time::Instant::from_std(method_deadline);
+            let check = crate::repository::blocked_repositories_before(
+                &self.writer,
+                BTreeSet::from([repository]),
+                repository_report,
+                self.runtime_snapshot.effective_config_hash,
+                method_deadline,
+            );
+            let blocked = match tokio::time::timeout_at(expires, Box::pin(check)).await {
+                Ok(result) if tokio::time::Instant::now() < expires => {
+                    result.map_err(|_| McpServiceError::Store)?
+                }
+                _ => {
+                    return ready(empty_result(
+                        request_id,
+                        McpServiceStatus::Partial,
+                        &label,
+                        "partial",
+                        ["search_deadline_exhausted"],
+                    ));
+                }
+            };
+            if !blocked.is_empty() {
+                return ready(empty_result(
+                    request_id,
+                    McpServiceStatus::Untrusted,
+                    &label,
+                    "unknown",
+                    ["repository_read_restricted"],
+                ));
+            }
+        }
         let read_access = SearchReadAccess {
             writer: &self.writer,
             authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
@@ -555,8 +596,6 @@ impl McpActionService {
                 .with_method_proposals(methods)
                 .with_procedure_revisions(procedures);
         }
-        let active_workspace =
-            scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active;
         let rule_context = Box::pin(crate::search::execution::current_rule_context(
             &read_access,
             &context,

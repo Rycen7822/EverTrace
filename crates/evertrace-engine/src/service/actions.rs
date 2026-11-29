@@ -98,6 +98,7 @@ pub enum McpServiceStatus {
     Partial,
     DegradedIndex,
     ScopeUnresolved,
+    Untrusted,
     Conflict,
     InvalidInput,
     NotFound,
