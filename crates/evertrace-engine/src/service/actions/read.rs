@@ -268,7 +268,11 @@ impl McpActionService {
                 ["invalid_search_filter"],
             ));
         }
-        // A textual filter is not another workspace selector or an authorization grant.
+        // A textual filter may narrow, but not replace, the selected workspace.
+        let named_worktree = match scope.binding.workspace {
+            PublicWorkspace::Worktree(_) | PublicWorkspace::PathHint(_) => scope.anchor.worktree_id,
+            _ => None,
+        };
         let within_workspace = filters.scope.is_none_or(|boundary| match boundary {
             ScopeBoundary::Task { task_id } => {
                 !scope.anchor.cwd_only
@@ -281,11 +285,7 @@ impl McpActionService {
             ScopeBoundary::Worktree { worktree_id } => {
                 // The selector can independently resolve a Worktree without providing Work context.
                 scope.anchor.worktree_id == Some(worktree_id)
-                    && (!scope.anchor.cwd_only
-                        || matches!(
-                            scope.binding.workspace,
-                            PublicWorkspace::Worktree(_) | PublicWorkspace::PathHint(_)
-                        ))
+                    && (!scope.anchor.cwd_only || named_worktree.is_some())
             }
         });
         if !within_workspace {
@@ -331,7 +331,12 @@ impl McpActionService {
             }
             Some(requested)
         } else {
-            filters.scope
+            match (filters.scope, named_worktree) {
+                (Some(ScopeBoundary::Repository { .. }), Some(worktree_id)) => {
+                    Some(ScopeBoundary::Worktree { worktree_id })
+                }
+                _ => filters.scope,
+            }
         };
         let mut relation_requirements: Vec<String> =
             relation.map(|(_, kind)| kind.into()).into_iter().collect();

@@ -2529,9 +2529,18 @@ fn protected_search_filters(
     let (query, filters) = super::explicit_search_filters(&context.protected_query).ok()?;
     let filters = filters?;
     let facets = &context.query_facets;
+    // An enclosing repository filter can have a narrower effective worktree boundary.
+    let scope_matches = filters.scope == facets.scope_boundary
+        || matches!(
+            (filters.scope, facets.scope_boundary),
+            (
+                Some(ScopeBoundary::Repository { repository_id }),
+                Some(ScopeBoundary::Worktree { worktree_id })
+            ) if context.repository_id == Some(repository_id) && context.worktree_id == Some(worktree_id)
+        );
     (filters.source == facets.source_boundary
         && filters.capture_completeness == facets.capture_completeness
-        && filters.scope == facets.scope_boundary
+        && scope_matches
         && filters.statement.unwrap_or(StatementRole::Unknown) == facets.statement_role
         && filters
             .lifecycle
