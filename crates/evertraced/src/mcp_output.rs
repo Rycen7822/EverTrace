@@ -8,6 +8,7 @@ use evertrace_protocol::{
 
 const GROUNDED_KIND: &str = "grounded_evidence_view";
 const SEARCH_HARD_BYTES: usize = 4_800;
+const NEXT_REF_LIMIT: usize = 8;
 
 pub(crate) fn present_result(
     mut result: McpServiceResult,
@@ -146,7 +147,7 @@ pub(crate) fn bound_result(
     } else {
         SEARCH_HARD_BYTES
     };
-    while envelope_bytes(envelope) > target_bytes {
+    while envelope_bytes(envelope) > target_bytes.min(hard_bytes) {
         if action == McpAction::Search && omit_lower_source_quote(envelope) {
             envelope.truncated = true;
             continue;
@@ -156,15 +157,15 @@ pub(crate) fn bound_result(
         }
         envelope.truncated = true;
     }
-    if envelope.next_refs.len() > 8 {
-        let omitted = envelope.next_refs.len() - 8;
-        envelope.next_refs.truncate(8);
+    if envelope.next_refs.len() > NEXT_REF_LIMIT {
+        let omitted = envelope.next_refs.len() - NEXT_REF_LIMIT;
+        envelope.next_refs.truncate(NEXT_REF_LIMIT);
         envelope
             .warnings
             .push(format!("next_refs_omitted:{omitted}"));
         envelope.truncated = true;
     }
-    if envelope_bytes(envelope) > hard_bytes {
+    if !envelope.warnings.is_empty() && envelope_bytes(envelope) > hard_bytes {
         let omitted = envelope.warnings.len();
         envelope.warnings.clear();
         envelope
@@ -185,14 +186,38 @@ pub(crate) fn bound_result(
             envelope.next_refs.remove(longest);
             omitted += 1;
         }
-        envelope
-            .warnings
-            .push(format!("next_refs_aggregated:{omitted}"));
-        envelope.truncated = true;
+        if omitted > 0 {
+            envelope
+                .warnings
+                .push(format!("next_refs_aggregated:{omitted}"));
+            envelope.truncated = true;
+        }
     }
     if envelope_bytes(envelope) > hard_bytes && envelope.audit_ref.take().is_some() {
         envelope.warnings.push("audit_ref_omitted".into());
         envelope.truncated = true;
+    }
+    // Procedure cards are JSON, and only cards in this partition can be acknowledged as Returned.
+    while envelope_bytes(envelope) > hard_bytes && !envelope.items.procedures.is_empty() {
+        let cards = &mut envelope.items.procedures;
+        // Drop a card that cannot fit even alone before dropping a lower-ranked fitting card.
+        let index = cards
+            .iter()
+            .rposition(|card| serde_json::to_vec(card).is_ok_and(|bytes| bytes.len() > hard_bytes))
+            .unwrap_or(cards.len() - 1);
+        let card = cards.remove(index);
+        if let Some(reference) = card.object_revision_ref.or(card.object_ref) {
+            envelope.next_refs.retain(|existing| *existing != reference);
+            envelope.next_refs.insert(0, reference);
+            envelope.next_refs.truncate(NEXT_REF_LIMIT);
+        }
+        envelope.truncated = true;
+        if envelope.status == McpStatus::Ok {
+            envelope.status = McpStatus::Partial;
+        }
+        if envelope.completeness == "complete" {
+            envelope.completeness = "partial".into();
+        }
     }
     if envelope_bytes(envelope) > hard_bytes {
         envelope.warnings = vec!["output_hard_truncated".into()];
@@ -249,7 +274,6 @@ fn trim_one_item(envelope: &mut McpResultEnvelope, action: McpAction) -> bool {
     for partition in [
         &mut envelope.items.evidence,
         &mut envelope.items.warnings,
-        &mut envelope.items.procedures,
         &mut envelope.items.normative_constraints,
     ] {
         if let Some(item) = partition
