@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 56;
+const SEARCH_HIT_ORDER_REVISION: u32 = 57;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -1213,7 +1213,6 @@ struct SearchHitCursor {
     blocked_task_shards: Option<BTreeSet<RepositoryId>>,
     relation_archive_budget: RelationArchiveBudget,
     relation_archive_sources: BTreeSet<String>,
-    wiki_inputs: std::collections::BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "AssignmentInputs::is_empty")]
     assignment_inputs: AssignmentInputs,
     after: Option<HumanSearchHit>,
@@ -1268,7 +1267,6 @@ impl SearchHitCursor {
                 .chain(&self.remaining)
                 .any(|hit| hit.candidate_id == *id)
         };
-        self.wiki_inputs.retain(|id, _| pending(id));
         self.assignment_inputs.retain(|id, _| pending(id));
         let next_cursor = if self.remaining.is_empty() {
             None
@@ -1306,7 +1304,6 @@ struct SearchHitInputs {
     blocked_task_shards: Option<BTreeSet<RepositoryId>>,
     relation_archive_budget: RelationArchiveBudget,
     relation_archive_sources: BTreeSet<String>,
-    wiki_inputs: std::collections::BTreeMap<String, BTreeSet<String>>,
     assignment_inputs: AssignmentInputs,
 }
 
@@ -1340,7 +1337,6 @@ fn finish_search_page(
             blocked_task_shards: inputs.blocked_task_shards,
             relation_archive_budget: inputs.relation_archive_budget,
             relation_archive_sources: inputs.relation_archive_sources,
-            wiki_inputs: inputs.wiki_inputs,
             assignment_inputs: inputs.assignment_inputs,
             after: None,
             remaining,
@@ -1982,14 +1978,12 @@ fn canonical_episode_sources(
     Ok(sources.into_values().collect())
 }
 
-fn wiki_navigation_sources(
+fn wiki_navigation_pages<'a>(
     snapshot: &ProjectionSnapshot,
-    index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
-    readable: &BTreeSet<String>,
-    now: i64,
+    index: &std::collections::BTreeMap<&str, Vec<&'a ObjectRow>>,
+    pages: Option<&BTreeSet<&str>>,
     deadline: std::time::Instant,
-) -> Result<std::collections::BTreeMap<String, BTreeSet<String>>, HumanGovernanceError> {
-    use evertrace_domain::semantic::{AtomAuthority, AtomScope};
+) -> Result<std::collections::BTreeMap<String, Vec<&'a ObjectRow>>, HumanGovernanceError> {
     let current = |reference: &str, kind: &str| {
         index
             .get(reference)?
@@ -2010,15 +2004,52 @@ fn wiki_navigation_sources(
         let wiki = evertrace_store::projections::wiki_projection(row)
             .map_err(|_| HumanGovernanceError::Store)?
             .ok_or(HumanGovernanceError::Store)?;
-        if wiki.compiler_version != 1 || wiki.source_watermark > snapshot.frontier {
+        let page_id = wiki.page_id.to_string();
+        if wiki.compiler_version != 1
+            || wiki.source_watermark > snapshot.frontier
+            || pages.is_some_and(|pages| !pages.contains(page_id.as_str()))
+        {
             continue;
         }
+        let references = wiki
+            .source_atom_ids
+            .iter()
+            .map(|id| (id.to_string(), "atom_revision", "active"))
+            .chain(
+                wiki.source_episode_ids
+                    .iter()
+                    .map(|id| (id.to_string(), "work_episode", "closed")),
+            );
+        let mut inputs = Vec::new();
+        for (id, kind, lifecycle) in references {
+            export::check_deadline(deadline).map_err(|_| HumanGovernanceError::Store)?;
+            let Some(input) = current(&id, kind).filter(|row| {
+                row.lifecycle.as_deref() == Some(lifecycle)
+                    && row.source_event_seq <= wiki.source_watermark
+                    && row.current_revision_id.is_some()
+            }) else {
+                continue 'pages;
+            };
+            inputs.push(input);
+        }
+        output.insert(page_id, inputs);
+    }
+    Ok(output)
+}
+
+fn wiki_navigation_sources(
+    pages: std::collections::BTreeMap<String, Vec<&ObjectRow>>,
+    readable: &BTreeSet<String>,
+    now: i64,
+    deadline: std::time::Instant,
+) -> Result<std::collections::BTreeMap<String, BTreeSet<String>>, HumanGovernanceError> {
+    use evertrace_domain::semantic::{AtomAuthority, AtomScope};
+
+    let mut output = std::collections::BTreeMap::new();
+    'pages: for (page_id, rows) in pages {
         let mut sources = BTreeSet::new();
-        for reference in &wiki.source_atom_ids {
+        for row in rows {
             export::check_deadline(deadline).map_err(|_| HumanGovernanceError::Store)?;
-            let Some(row) = current(&reference.to_string(), "atom_revision") else {
-                continue 'pages;
-            };
             let Some(revision) = row
                 .current_revision_id
                 .as_ref()
@@ -2026,51 +2057,25 @@ fn wiki_navigation_sources(
             else {
                 continue 'pages;
             };
-            let JournalPayload::AtomRecorded(atom) = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(HumanGovernanceError::Store)?,
-            )
-            .map_err(|_| HumanGovernanceError::Store)?
-            else {
-                return Err(HumanGovernanceError::Store);
-            };
-            // The search row has no shard coordinates. This is explicit all-repository navigation,
-            // not the global support/policy channel and not a contextual instruction.
-            if !matches!(atom.scope, AtomScope::Repository { .. })
-                || atom.authority == AtomAuthority::ProjectPolicy
-                || row.lifecycle.as_deref() != Some("active")
-                || row.source_event_seq > wiki.source_watermark
-                || !atom.validity_interval.contains(now)
-                || !atom
-                    .applicability_expr
-                    .evaluate(&Default::default(), None)
-                    .allows_enforcement()
-            {
-                continue 'pages;
+            if row.object_kind.as_deref() == Some("atom_revision") {
+                let JournalPayload::AtomRecorded(atom) = decode_search_state(row)? else {
+                    return Err(HumanGovernanceError::Store);
+                };
+                // Wiki search is explicit all-repository navigation, not policy inheritance.
+                if !matches!(atom.scope, AtomScope::Repository { .. })
+                    || atom.authority == AtomAuthority::ProjectPolicy
+                    || !atom.validity_interval.contains(now)
+                    || !atom
+                        .applicability_expr
+                        .evaluate(&Default::default(), None)
+                        .allows_enforcement()
+                {
+                    continue 'pages;
+                }
             }
             sources.insert(revision.clone());
         }
-        for reference in &wiki.source_episode_ids {
-            export::check_deadline(deadline).map_err(|_| HumanGovernanceError::Store)?;
-            let Some(row) = current(&reference.to_string(), "work_episode") else {
-                continue 'pages;
-            };
-            let Some(revision) = row
-                .current_revision_id
-                .as_ref()
-                .filter(|id| readable.contains(*id))
-            else {
-                continue 'pages;
-            };
-            if row.lifecycle.as_deref() != Some("closed")
-                || row.source_event_seq > wiki.source_watermark
-            {
-                continue 'pages;
-            }
-            sources.insert(revision.clone());
-        }
-        output.insert(wiki.page_id.to_string(), sources);
+        output.insert(page_id, sources);
     }
     Ok(output)
 }
@@ -3503,6 +3508,7 @@ impl HumanGovernanceService {
             lineage_anchor(query.selection, selected_repository, &query.facets, &index);
         let work_plan = scoped_search_plan(query.selection, &query.text, &query.facets, &index);
         let mut lineage_checks = BTreeSet::new();
+        let mut wiki_hits = BTreeSet::new();
         for hit in cursor.after.iter().chain(&cursor.remaining) {
             if !matches!(
                 work_plan.as_ref(),
@@ -3520,12 +3526,28 @@ impl HumanGovernanceService {
                 lineage_checks.insert(hit.access_reference());
                 continue;
             }
-            if let Some(deps) = cursor.wiki_inputs.get(&hit.candidate_id) {
-                checks.extend(deps.iter().cloned());
+            if hit.object_kind.as_deref() == Some("wiki_projection") {
+                wiki_hits.insert(hit.candidate_id.as_str());
             } else {
                 checks.insert(hit.access_reference().to_owned());
             }
         }
+        // Rebuild exact dependency coordinates at the cursor's pinned frontier, not from the client.
+        let wiki_pages = if wiki_hits.is_empty() {
+            Default::default()
+        } else {
+            let pages = wiki_navigation_pages(&snapshot, &index, Some(&wiki_hits), deadline)?;
+            if pages.len() != wiki_hits.len() {
+                return Ok(false);
+            }
+            checks.extend(
+                pages
+                    .values()
+                    .flatten()
+                    .filter_map(|row| row.current_revision_id.clone()),
+            );
+            pages
+        };
         if let Some(plan) = work_plan.as_ref() {
             let runtime = self
                 .runtime_snapshot
@@ -3589,16 +3611,11 @@ impl HumanGovernanceService {
         {
             return Ok(false);
         }
-        if !cursor.wiki_inputs.is_empty() {
-            let readable =
-                wiki_navigation_sources(&snapshot, &index, &checks, now_us()?, deadline)?;
-            if cursor
-                .wiki_inputs
-                .iter()
-                .any(|(id, inputs)| readable.get(id) != Some(inputs))
-            {
-                return Ok(false);
-            }
+        if !wiki_pages.is_empty()
+            && wiki_navigation_sources(wiki_pages, &checks, now_us()?, deadline)?.len()
+                != wiki_hits.len()
+        {
+            return Ok(false);
         }
         if let Some(repository) = cursor.inherited_repository
             && !self
@@ -3689,7 +3706,11 @@ impl HumanGovernanceService {
                         Some(ClosedWorkRelation::Support(root, include_evidence))
                     })
                     .filter(|_| {
-                        cursor.wiki_inputs.is_empty()
+                        cursor
+                            .after
+                            .iter()
+                            .chain(&cursor.remaining)
+                            .all(|hit| hit.object_kind.as_deref() != Some("wiki_projection"))
                             && cursor.assignment_inputs.is_empty()
                             && cursor.inherited_repository.is_none()
                     });
@@ -4929,7 +4950,12 @@ impl HumanGovernanceService {
             && !facets.temporal_mode.has_temporal_predicate()
             && facets.statement_role == StatementRole::Unknown
         {
-            wiki_navigation_sources(&snapshot, &index, &refs, now_us()?, deadline)?
+            wiki_navigation_sources(
+                wiki_navigation_pages(&snapshot, &index, None, deadline)?,
+                &refs,
+                now_us()?,
+                deadline,
+            )?
         } else {
             Default::default()
         };
@@ -5452,18 +5478,6 @@ impl HumanGovernanceService {
             .as_ref()
             .zip(binding)
             .zip(start_state.zip(projection_version));
-        let wiki_inputs = if paging.is_some() {
-            page.hit_window
-                .iter()
-                .flatten()
-                .filter_map(|hit| {
-                    wiki.get(&hit.candidate_id)
-                        .map(|inputs| (hit.candidate_id.clone(), inputs.clone()))
-                })
-                .collect()
-        } else {
-            Default::default()
-        };
         finish_search_page(
             page,
             query.selection,
@@ -5476,7 +5490,6 @@ impl HumanGovernanceService {
                 blocked_task_shards,
                 relation_archive_budget,
                 relation_archive_sources,
-                wiki_inputs,
                 assignment_inputs,
             },
         )
