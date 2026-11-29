@@ -3475,34 +3475,39 @@ impl ProcedureUsageCurrentView {
             .unwrap_or(0)
     }
 
-    fn result_operation(
+    fn operation_matches_result(
         &self,
         operation_id: &evertrace_domain::ids::OperationId,
+        run: &evertrace_domain::work::ExperimentRun,
         result: &evertrace_domain::semantic::ResultEvidence,
-    ) -> Option<evertrace_domain::ids::SourceObservationId> {
+    ) -> bool {
         let binding = self
-            .bindings
-            .get(self.current_bindings_by_operation.get(operation_id)?)?;
-        if binding.primary_binding.experiment_run_id != Some(result.experiment_run_id) {
-            return None;
+            .current_bindings_by_operation
+            .get(operation_id)
+            .and_then(|id| self.bindings.get(id));
+        if binding
+            .is_none_or(|binding| binding.primary_binding.experiment_run_id != Some(run.run_id))
+        {
+            return false;
         }
-        self.operations
-            .get(operation_id)?
-            .0
-            .result_source_observation_refs
-            .iter()
-            .copied()
-            .find(|id| {
-                self.observations
-                    .get(id)
-                    .and_then(|observation| self.receipts.get(&observation.source_receipt_ref))
-                    .is_some_and(|receipt| {
-                        result
+        let Some((operation, _)) = self.operations.get(operation_id) else {
+            return false;
+        };
+        operation.result_source_observation_refs.iter().any(|id| {
+            let Some(observation) = self.observations.get(id) else {
+                return false;
+            };
+            let receipt_id = observation.source_receipt_ref;
+            // The CAS identifies bytes, not which execution produced them.
+            run.terminal_evidence_refs.contains(&receipt_id)
+                && self.receipts.get(&receipt_id).is_some_and(|receipt| {
+                    receipt.source_observation_id == *id
+                        && result
                             .raw_cas_refs
                             .iter()
                             .any(|cas| cas.to_string() == format!("cas:{}", receipt.cas_ref))
-                    })
-            })
+                })
+        })
     }
 
     pub(crate) fn compile_usage_command(
@@ -3717,10 +3722,10 @@ impl ProcedureUsageCurrentView {
                                     == evertrace_domain::work::RunExecutionStatus::Completed
                                 && run.contract_validity
                                     == evertrace_domain::work::RunContractValidity::Valid
+                                && verification.iter().any(|operation_id| {
+                                    self.operation_matches_result(operation_id, run, result)
+                                })
                         })
-                    && verification
-                        .iter()
-                        .any(|operation_id| self.result_operation(operation_id, result).is_some())
                 {
                     request.evidence_refs.push(reference.clone());
                 }
