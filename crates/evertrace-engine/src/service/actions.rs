@@ -396,28 +396,15 @@ impl McpActionService {
                     // A typed search needs a resolved scope, but not necessarily an active Task.
                     return Ok(scope_unresolved(request_id));
                 }
-                if binding.workspace != evertrace_codex::binding::PublicWorkspace::Active {
-                    let Some(anchor) = anchor.as_ref() else {
-                        return Ok(scope_unresolved(request_id));
-                    };
-                    let Some(repository) = anchor.repository_id else {
-                        return Ok(scope_unresolved(request_id));
-                    };
-                    if binding.mechanism != McpScopeMechanism::ExactClaim {
-                        return Ok(scope_unresolved(request_id));
-                    }
-                    // An explicit scope remains in force when there is no active Work binding.
-                    if let Some(rejected) = Box::pin(self.rejected_search_shard(
-                        request_id,
-                        &scope_label_for_binding(&binding, Some(anchor)),
-                        repository,
-                        binding.repository_report.as_deref(),
-                        deadline,
-                    ))
-                    .await?
-                    {
-                        return Ok(rejected);
-                    }
+                if let Some(rejected) = Box::pin(self.rejected_passive_search_scope(
+                    request_id,
+                    &binding,
+                    anchor.as_ref(),
+                    deadline,
+                ))
+                .await?
+                {
+                    return Ok(rejected);
                 }
                 return Box::pin(
                     self.passive_source_read(request_id, action, binding, input, refs),
@@ -498,6 +485,19 @@ impl McpActionService {
         }
         let anchor = resolve_query_anchor(&snapshot, &binding, client_cwd);
         if work::has_work_refs(action, &input, &refs) {
+            if action == McpServiceAction::Search && input != "@due" {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+                if let Some(rejected) = Box::pin(self.rejected_passive_search_scope(
+                    request_id,
+                    &binding,
+                    anchor.as_ref(),
+                    deadline,
+                ))
+                .await?
+                {
+                    return Ok(rejected);
+                }
+            }
             return self
                 .passive_work_read(request_id, action, binding, snapshot, input, refs)
                 .await;

@@ -131,7 +131,35 @@ impl McpActionService {
         Ok(blocked)
     }
 
-    pub(super) async fn rejected_search_shard(
+    pub(super) async fn rejected_passive_search_scope(
+        &self,
+        request_id: RequestId,
+        binding: &McpResolvedScope,
+        anchor: Option<&McpQueryAnchor>,
+        deadline: std::time::Instant,
+    ) -> Result<Option<McpServiceResult>, McpServiceError> {
+        if binding.workspace == evertrace_codex::binding::PublicWorkspace::Active {
+            return Ok(None);
+        }
+        // A named scope remains in force even without an active Work binding.
+        let Some(anchor) = anchor.filter(|_| binding.mechanism == McpScopeMechanism::ExactClaim)
+        else {
+            return Ok(Some(scope_unresolved(request_id)));
+        };
+        let Some(repository) = anchor.repository_id else {
+            return Ok(Some(scope_unresolved(request_id)));
+        };
+        self.rejected_search_shard(
+            request_id,
+            &scope_label_for_binding(binding, Some(anchor)),
+            repository,
+            binding.repository_report.as_deref(),
+            deadline,
+        )
+        .await
+    }
+
+    async fn rejected_search_shard(
         &self,
         request_id: RequestId,
         scope_label: &str,
