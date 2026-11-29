@@ -152,9 +152,8 @@ pub(crate) fn matches_packed_snippet(
         return snippet == source;
     }
     let prefix = &source[..end];
-    let literals = facets.map_or(&[][..], |facets| facets.condition_literals.as_slice());
     snippet.strip_suffix('…') == Some(prefix)
-        || matching_excerpt(source, prefix, literals, follow_up, limit).as_deref() == Some(snippet)
+        || candidate_excerpt(source, prefix, facets, follow_up, limit).as_deref() == Some(snippet)
 }
 
 fn exact_excerpt(text: &str, identifier: &str, limit: usize) -> Option<String> {
@@ -172,14 +171,36 @@ fn exact_excerpt(text: &str, identifier: &str, limit: usize) -> Option<String> {
     Some(format!("{leading}{slice}{trailing}"))
 }
 
-fn matching_excerpt(
+fn candidate_excerpt(
     source: &str,
     prefix: &str,
-    literals: &[String],
-    identifier: Option<&str>,
+    facets: Option<&QueryFacetSet>,
+    follow_up: Option<&str>,
     limit: usize,
 ) -> Option<String> {
-    let required = literals.iter().map(String::as_str).chain(identifier);
+    let literals = facets
+        .into_iter()
+        .flat_map(|facets| &facets.condition_literals)
+        .map(String::as_str);
+    if let Some(identifier) = follow_up {
+        return matching_excerpt(source, prefix, literals.chain([identifier]), limit);
+    }
+    let identifiers = facets
+        .into_iter()
+        .flat_map(|facets| &facets.exact_identifiers)
+        .map(String::as_str)
+        .filter(|id| !valid_target_reference(id) && source.contains(id));
+    // Keep the literal filter quotation when the exact identifiers are too far apart.
+    matching_excerpt(source, prefix, literals.clone().chain(identifiers), limit)
+        .or_else(|| matching_excerpt(source, prefix, literals, limit))
+}
+
+fn matching_excerpt<'a>(
+    source: &str,
+    prefix: &str,
+    required: impl Iterator<Item = &'a str> + Clone,
+    limit: usize,
+) -> Option<String> {
     if required.clone().all(|literal| prefix.contains(literal)) {
         return None;
     }
@@ -1185,7 +1206,7 @@ impl<'a> NativeRetrieval<'a> {
         // The hit stream is independent of display and quote packing; GEV keeps its own compact base.
         let mut hit_window = self.include_hit_window.then(Vec::new);
         let mut clipped_exact = BTreeMap::new();
-        self.pack(&mut clipped_exact, hit_window.as_mut())?;
+        self.pack(&mut clipped_exact, hit_window.as_mut(), None)?;
         // A slot is supported only if every admitted edge of that kind fits in the reply.
         let mut witnessed = BTreeSet::new();
         let mut projected = Vec::new();
@@ -1475,7 +1496,7 @@ impl<'a> NativeRetrieval<'a> {
                     !prefix.contains(id) || literals.iter().any(|literal| !prefix.contains(literal))
                 });
                 let excerpt = needs_excerpt
-                    .then(|| matching_excerpt(text, prefix, literals, identifier, limit))
+                    .then(|| candidate_excerpt(text, prefix, Some(facets), identifier, limit))
                     .flatten();
                 let snippet_bytes = excerpt.as_ref().map_or_else(
                     || end + usize::from(end != text.len()) * '…'.len_utf8(),
@@ -1531,7 +1552,11 @@ impl<'a> NativeRetrieval<'a> {
                 self.degraded("named_gap_ambiguous");
             }
         }
-        self.pack(&mut clipped_exact, None)?;
+        let follow_up_identifier = follow_up_gap
+            .as_ref()
+            .filter(|gap| gap.kind == NamedGapKind::ExactIdentifier)
+            .map(|gap| gap.identifier.as_str());
+        self.pack(&mut clipped_exact, None, follow_up_identifier)?;
         if let Some(scope) = self.time_scope {
             scope.align_revision_domain(
                 &mut self.result.candidates,
@@ -1833,6 +1858,7 @@ impl<'a> NativeRetrieval<'a> {
         &mut self,
         clipped_exact: &mut BTreeMap<String, BTreeSet<String>>,
         hit_window: Option<&mut Vec<HumanSearchHit>>,
+        follow_up: Option<&str>,
     ) -> Result<(), SearchError> {
         if self.context.unverified_hard_constraint() {
             self.result
@@ -1880,11 +1906,11 @@ impl<'a> NativeRetrieval<'a> {
             let excerpt = (clipped
                 && candidate.row_variant == SearchCandidateVariant::EvidenceSurface)
                 .then(|| {
-                    matching_excerpt(
+                    candidate_excerpt(
                         &candidate.text,
                         prefix,
-                        &self.context.query_facets.condition_literals,
-                        None,
+                        Some(&self.context.query_facets),
+                        follow_up,
                         snippet_limit,
                     )
                 })
