@@ -69,12 +69,14 @@ pub fn resolve_integration(
         if evidence.ancestry == Some(false) {
             LineageAssessment::Contradicted
         } else if evidence.ancestry == Some(true) && evidence.host_event_ref.is_some() {
-            let heads_match = evidence.kind != IntegrationKind::FastForward
-                || source_snapshot.head_oid == destination_snapshot.head_oid;
-            if heads_match {
-                LineageAssessment::Proven
-            } else {
-                LineageAssessment::Contradicted
+            match (&source_snapshot.head_oid, &destination_snapshot.head_oid) {
+                (Some(source), Some(destination))
+                    if evidence.kind == IntegrationKind::FastForward && source != destination =>
+                {
+                    LineageAssessment::Contradicted
+                }
+                (Some(_), Some(_)) => LineageAssessment::Proven,
+                _ => LineageAssessment::Partial,
             }
         } else if evidence.ancestry == Some(true) {
             LineageAssessment::Partial

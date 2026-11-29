@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use evertrace_domain::{
     ids::{IntegrationEventId, RepositoryId, WorktreeId, WorktreeSnapshotId, WorktreeTransitionId},
     repository::{
-        IntegrationEvent, RepositoryInstance, WorktreeInstance, WorktreeSnapshot,
-        WorktreeTransition, lifecycle_successor_allowed,
+        IntegrationEvent, IntegrationKind, LineageAssessment, RepositoryInstance, WorktreeInstance,
+        WorktreeSnapshot, WorktreeTransition, lifecycle_successor_allowed,
     },
 };
 
@@ -354,23 +354,43 @@ pub(crate) fn validate_repository_relations<M: Copy>(
         }
     }
     for (integration, _) in integrations.values() {
-        if !repositories.contains_key(&integration.repository_instance_id)
-            || !worktrees.contains_key(&integration.source_worktree_instance_id)
-            || !worktrees.contains_key(&integration.destination_worktree_instance_id)
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
+        let (source_worktree, _) = worktrees
+            .get(&integration.source_worktree_instance_id)
+            .ok_or(StoreError::StoreCorrupt)?;
+        let (destination_worktree, _) = worktrees
+            .get(&integration.destination_worktree_instance_id)
+            .ok_or(StoreError::StoreCorrupt)?;
         let (source, _) = snapshots
             .get(&integration.source_snapshot_id)
             .ok_or(StoreError::StoreCorrupt)?;
-        if source.worktree_instance_id != integration.source_worktree_instance_id {
-            return Err(StoreError::StoreCorrupt);
-        }
         let (destination, _) = snapshots
             .get(&integration.destination_snapshot_id)
             .ok_or(StoreError::StoreCorrupt)?;
-        if destination.worktree_instance_id != integration.destination_worktree_instance_id {
+        if destination_worktree.repository_instance_id != integration.repository_instance_id
+            || source.worktree_instance_id != integration.source_worktree_instance_id
+            || destination.worktree_instance_id != integration.destination_worktree_instance_id
+        {
             return Err(StoreError::StoreCorrupt);
+        }
+        if integration.assessment != LineageAssessment::Proven {
+            continue;
+        }
+        if source_worktree.repository_instance_id != destination_worktree.repository_instance_id {
+            return Err(StoreError::StoreCorrupt);
+        }
+        if integration.kind.ancestry_based() {
+            let (Some(source_head), Some(destination_head)) =
+                (&source.head_oid, &destination.head_oid)
+            else {
+                return Err(StoreError::StoreCorrupt);
+            };
+            if !integration.commit_refs.contains(source_head)
+                || !integration.commit_refs.contains(destination_head)
+                || (integration.kind == IntegrationKind::FastForward
+                    && source_head != destination_head)
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
         }
     }
     Ok(())
