@@ -638,8 +638,8 @@ fn continuity_probe_complete(evidence: &GitProbeEvidence) -> bool {
 }
 
 /// Positive continuity evidence binding this specific repository instance:
-/// the same HEAD, a probe-proven ancestor recorded in *this* instance's
-/// history, or a verifiable ref overlap with its recorded HEADs. An unborn
+/// the same HEAD, a probe-proven ancestor or descendant recorded in *this*
+/// instance's history, or a verifiable ref overlap with its recorded HEADs. An unborn
 /// candidate is continuous only with an instance that is still equally
 /// unborn. Path, branch names, commit messages, temporal proximity or remote
 /// similarity never count.
@@ -655,6 +655,7 @@ fn candidate_continuity_positive(
                 || evidence
                     .head_ancestors
                     .iter()
+                    .chain(&evidence.head_descendants)
                     .any(|oid| known_heads.contains(oid.as_str()))
                 || evidence
                     .ref_tips
@@ -1257,14 +1258,15 @@ fn reconcile_existing_worktree(
             updated.recorded_at_us = evidence.occurred_at_us;
         }
         updated.validate().map_err(RepositoryResolveError::Domain)?;
-        let kind = state_transition_kind(current_snapshot, snapshot);
-        if let Some(kind) = kind {
+        if let Some((kind, assessment)) =
+            state_transition(current_snapshot, snapshot, evidence, repository_assessment)
+        {
             let transition = transition_for(
                 &updated,
                 kind,
                 current.current_snapshot_id,
                 Some(snapshot.worktree_snapshot_id),
-                repository_assessment,
+                assessment,
                 None,
                 view.frontier,
                 evidence,
@@ -1449,24 +1451,40 @@ fn registration_for_missing(worktree: &WorktreeInstance) -> GitRegistrationState
     }
 }
 
-fn state_transition_kind(
+fn state_transition(
     current: Option<&WorktreeSnapshot>,
     next: &WorktreeSnapshot,
-) -> Option<TransitionKind> {
+    evidence: &GitProbeEvidence,
+    assessment: LineageAssessment,
+) -> Option<(TransitionKind, LineageAssessment)> {
     let current = current?;
     if current.branch_ref != next.branch_ref
         && next.branch_ref.is_some()
         && current.branch_ref.is_some()
     {
-        Some(TransitionKind::BranchSwitched)
-    } else if current.detached_head != next.detached_head
+        return Some((TransitionKind::BranchSwitched, assessment));
+    }
+    if current.detached_head != next.detached_head
         || current.branch_ref.is_some() != next.branch_ref.is_some()
     {
-        Some(TransitionKind::DetachedOrAttached)
-    } else if current.head_oid != next.head_oid {
-        Some(TransitionKind::HeadAdvanced)
+        return Some((TransitionKind::DetachedOrAttached, assessment));
+    }
+    if current.head_oid == next.head_oid {
+        return None;
+    }
+    let proved = |oids: &[GitOid]| {
+        oids.iter()
+            .any(|oid| current.head_oid.as_deref() == Some(oid.as_str()))
+    };
+    if proved(&evidence.head_descendants) {
+        Some((TransitionKind::HistoryRewritten, assessment))
     } else {
-        None
+        let assessment = if current.head_oid.is_none() || proved(&evidence.head_ancestors) {
+            assessment
+        } else {
+            LineageAssessment::Unknown
+        };
+        Some((TransitionKind::HeadAdvanced, assessment))
     }
 }
 

@@ -153,6 +153,10 @@ pub enum GitProbeOp {
     StatusPorcelainV2,
     WorktreeListPorcelain,
     ForEachRefNull,
+    MergeBase {
+        previous: GitOid,
+        current: GitOid,
+    },
     MergeBaseIsAncestor {
         ancestor: GitOid,
         descendant: GitOid,
@@ -214,6 +218,9 @@ impl GitProbeOp {
             }
             Self::ForEachRefNull => argv
                 .extend(["for-each-ref", "--format=%(refname)%00%(objectname)"].map(str::to_owned)),
+            Self::MergeBase { previous, current } => {
+                argv.extend(["merge-base", previous.as_str(), current.as_str()].map(str::to_owned))
+            }
             Self::MergeBaseIsAncestor {
                 ancestor,
                 descendant,
@@ -364,9 +371,11 @@ pub struct GitProbeEvidence {
     pub common_dir_filesystem: Option<FilesystemIdentity>,
     pub object_format: Option<GitObjectFormat>,
     pub head_oid: Option<GitOid>,
-    /// Known historical HEADs positively proven to be ancestors of the
-    /// current HEAD by `merge-base --is-ancestor`; sorted and deduplicated.
+    /// Known historical HEADs proven to be ancestors of the current HEAD;
+    /// sorted and deduplicated, as are descendants.
     pub head_ancestors: Vec<GitOid>,
+    /// Known historical HEADs positively proven to descend from the current HEAD.
+    pub head_descendants: Vec<GitOid>,
     pub branch_ref: Option<String>,
     pub detached_head: Option<bool>,
     pub tree_oid: Option<GitOid>,
@@ -872,6 +881,7 @@ impl GitProbeEvidence {
             object_format: None,
             head_oid: None,
             head_ancestors: Vec::new(),
+            head_descendants: Vec::new(),
             branch_ref: None,
             detached_head: None,
             tree_oid: None,
@@ -1982,17 +1992,28 @@ fn classify_merge_base_output(
     }
 }
 
-/// Positive continuity evidence: for every known historical HEAD that exists
-/// as a commit in this repository's object store, prove by
-/// `merge-base --is-ancestor` that it is an ancestor of the current HEAD.
-/// Presence is checked first with `cat-file --batch-check`: an OID that is
-/// not an object here belongs to a *different* repository instance and is a
-/// deterministic not-applicable negative (no omission, no merge-base).
-/// A present commit that merge-base rejects with exit code 1 is a legitimate
-/// negative. Everything else — damaged object store (merge-base exit 128),
-/// a non-commit object, malformed output, timeout, truncation, spawn/read
-/// failure — is a `ContinuityAncestry` omission, so an incomplete probe can
-/// never silently pass.
+/// A successful merge-base equal to an endpoint proves ancestry in that
+/// direction. An unrelated/interior base proves neither direction. Check
+/// presence first so an absent object is distinct from an unreadable graph.
+fn continuity_base(output: &CommandOutput) -> Result<Option<GitOid>, ProbeUnavailableReason> {
+    if output.timed_out {
+        return Err(ProbeUnavailableReason::Timeout);
+    }
+    if output.truncated {
+        return Err(ProbeUnavailableReason::OutputLimitExceeded);
+    }
+    match output.code {
+        Some(0) => std::str::from_utf8(&output.stdout)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n'))
+            .and_then(|oid| GitOid::parse(oid).ok())
+            .map(Some)
+            .ok_or(ProbeUnavailableReason::CorruptAdminMetadata),
+        Some(1) if output.stdout.is_empty() => Ok(None),
+        _ => Err(ProbeUnavailableReason::CorruptAdminMetadata),
+    }
+}
+
 fn probe_continuity(
     canonical: &Path,
     limits: &ProbeLimits,
@@ -2013,7 +2034,8 @@ fn probe_continuity(
         });
         known.truncate(limits.max_records);
     }
-    let mut ancestors = BTreeSet::new();
+    let mut ancestors = Vec::new();
+    let mut descendants = Vec::new();
     for known_head in known {
         let presence = run_op(
             canonical,
@@ -2042,20 +2064,19 @@ fn probe_continuity(
                 });
             }
             BatchCheckPresence::Commit => {
-                let verdict = run_op(
+                let base = run_op(
                     canonical,
-                    &GitProbeOp::MergeBaseIsAncestor {
-                        ancestor: known_head.clone(),
-                        descendant: head.clone(),
+                    &GitProbeOp::MergeBase {
+                        previous: known_head.clone(),
+                        current: head.clone(),
                     },
                     limits,
                 )
-                .and_then(|output| classify_merge_base_output(&output));
-                match verdict {
-                    Ok(MergeBaseVerdict::Ancestor) => {
-                        ancestors.insert(known_head);
-                    }
-                    Ok(MergeBaseVerdict::NotAncestor) => {}
+                .and_then(|output| continuity_base(&output));
+                match base {
+                    Ok(Some(base)) if base == known_head => ancestors.push(known_head),
+                    Ok(Some(base)) if base == head => descendants.push(known_head),
+                    Ok(_) => {}
                     Err(reason) => {
                         evidence.omissions.push(ProbeOmission {
                             field: ProbeField::ContinuityAncestry,
@@ -2066,7 +2087,8 @@ fn probe_continuity(
             }
         }
     }
-    evidence.head_ancestors = ancestors.into_iter().collect();
+    evidence.head_ancestors = ancestors;
+    evidence.head_descendants = descendants;
 }
 
 fn probe_remotes(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
@@ -2378,18 +2400,17 @@ pub fn probe_is_ancestor(
     if !repository_path.is_absolute() {
         return Err(RepositoryProbeError::InvalidInput);
     }
-    match run_op(
+    run_op(
         repository_path,
         &GitProbeOp::MergeBaseIsAncestor {
             ancestor: ancestor.clone(),
             descendant: descendant.clone(),
         },
         limits,
-    ) {
-        Ok(output) if output.code == Some(0) => Ok(true),
-        Ok(output) if output.code == Some(1) => Ok(false),
-        _ => Err(RepositoryProbeError::InvalidInput),
-    }
+    )
+    .and_then(|output| classify_merge_base_output(&output))
+    .map(|verdict| verdict == MergeBaseVerdict::Ancestor)
+    .map_err(|_| RepositoryProbeError::InvalidInput)
 }
 
 /// Bounded patch equivalence evidence: digests of `diff --raw -z base tip`
@@ -2701,6 +2722,10 @@ mod tests {
             GitProbeOp::StatusPorcelainV2,
             GitProbeOp::WorktreeListPorcelain,
             GitProbeOp::ForEachRefNull,
+            GitProbeOp::MergeBase {
+                previous: oid('a'),
+                current: oid('b'),
+            },
             GitProbeOp::MergeBaseIsAncestor {
                 ancestor: oid('a'),
                 descendant: oid('b'),
@@ -2774,7 +2799,7 @@ mod tests {
             "config-set",
         ];
         let ops = all_ops();
-        assert_eq!(ops.len(), 18);
+        assert_eq!(ops.len(), 19);
         for op in &ops {
             let argv = op.argv();
             assert_eq!(argv[0], "--no-pager");
