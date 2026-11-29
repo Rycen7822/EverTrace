@@ -1938,6 +1938,7 @@ impl SearchReadAccess<'_> {
         cas_dir: &std::path::Path,
         archive: &mut RelationArchiveBudget,
     ) -> Result<Option<BTreeSet<String>>, ErrorCode> {
+        let mut archive_gap = false;
         for id in &attempt.work_binding_revision_refs {
             let reference = id.to_string();
             let closure = self
@@ -1979,11 +1980,17 @@ impl SearchReadAccess<'_> {
             )
             .await
             {
-                return Err(ErrorCode::NotFound);
+                // Another current operation may independently establish this assignment.
+                archive_gap = true;
+                continue;
             }
             return Ok(Some(sources));
         }
-        Ok(None)
+        if archive_gap {
+            Err(ErrorCode::NotFound)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Read a nominated current binding in the caller's scope. An archive gap carries no endpoints.
