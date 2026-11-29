@@ -87,20 +87,17 @@ pub fn resolve_integration(
         if evidence.patch_equivalence_refs.is_empty() {
             return Err(RepositoryResolveError::InsufficientEvidence);
         }
-        if evidence.conflict_resolution_detected && evidence.revalidated_anchor_refs.is_empty() {
-            // Commit/patch similarity alone never proves compatibility when
-            // conflict resolution happened.
-            LineageAssessment::Partial
-        } else {
-            LineageAssessment::Proven
-        }
+        LineageAssessment::Proven
     };
-    let assessment = if cross_repository && assessment == LineageAssessment::Proven {
-        // repository_copied / reclone / cross-repository patch transfer can
-        // only establish derived_from-level lineage.
-        LineageAssessment::Partial
-    } else {
-        assessment
+    // Neither a cross-repository transfer nor a conflict without revalidated
+    // anchors proves compatible lineage, even when ancestry is known.
+    let unresolved_conflict =
+        evidence.conflict_resolution_detected && evidence.revalidated_anchor_refs.is_empty();
+    let assessment = match assessment {
+        LineageAssessment::Proven if cross_repository || unresolved_conflict => {
+            LineageAssessment::Partial
+        }
+        _ => assessment,
     };
     let mut commit_refs = Vec::new();
     if evidence.kind.ancestry_based() {
