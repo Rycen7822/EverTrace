@@ -151,7 +151,12 @@ pub(crate) fn matches_packed_snippet(
     if end == source.len() {
         return snippet == source;
     }
-    snippet.strip_suffix('…') == Some(&source[..end])
+    let prefix = &source[..end];
+    snippet.strip_suffix('…') == Some(prefix)
+        || facets
+            .and_then(|facets| condition_excerpt(source, prefix, &facets.condition_literals, limit))
+            .as_deref()
+            == Some(snippet)
         || follow_up
             .filter(|identifier| !source[..end].contains(*identifier))
             .and_then(|identifier| exact_excerpt(source, identifier, limit))
@@ -172,6 +177,35 @@ fn exact_excerpt(text: &str, identifier: &str, limit: usize) -> Option<String> {
     let leading = if start == 0 { "" } else { "…" };
     let trailing = if end == text.len() { "" } else { "…" };
     Some(format!("{leading}{slice}{trailing}"))
+}
+
+fn condition_excerpt(
+    source: &str,
+    prefix: &str,
+    literals: &[String],
+    limit: usize,
+) -> Option<String> {
+    if literals.iter().all(|literal| prefix.contains(literal)) {
+        return None;
+    }
+    let capacity = limit - 2 * '…'.len_utf8();
+    let mut matches = literals
+        .iter()
+        .map(|literal| Some((source.find(literal)?, literal.as_str())))
+        .collect::<Option<Vec<_>>>()?;
+    loop {
+        let end = matches
+            .iter()
+            .map(|(start, literal)| start + literal.len())
+            .max()?;
+        let (start, literal) = matches.iter_mut().min_by_key(|(start, _)| *start)?;
+        if end - *start <= capacity {
+            return exact_excerpt(source, &source[*start..end], limit);
+        }
+        // Only moving the earliest occurrence can shrink the current span.
+        let next = source.ceil_char_boundary(*start + 1);
+        *start = next + source[next..].find(*literal)?;
+    }
 }
 
 impl<'a> NativeRetrieval<'a> {
@@ -1849,7 +1883,21 @@ impl<'a> NativeRetrieval<'a> {
             if clipped && !count_by_reference {
                 self.degraded("source_snippet_truncated");
             }
-            let snippet_bytes = if clipped { end + '…'.len_utf8() } else { end };
+            let prefix = &candidate.text[..end];
+            let excerpt = (clipped
+                && candidate.row_variant == SearchCandidateVariant::EvidenceSurface)
+                .then(|| {
+                    condition_excerpt(
+                        &candidate.text,
+                        prefix,
+                        &self.context.query_facets.condition_literals,
+                        snippet_limit,
+                    )
+                })
+                .flatten();
+            let snippet_bytes = excerpt
+                .as_ref()
+                .map_or_else(|| end + usize::from(clipped) * '…'.len_utf8(), String::len);
             let time_bytes = candidate.temporal_wire_bytes().div_ceil(2);
             let candidate_bytes = snippet_bytes.saturating_add(time_bytes);
             if kept.len() >= limit || bytes.saturating_add(candidate_bytes) > text_limit {
@@ -1859,17 +1907,20 @@ impl<'a> NativeRetrieval<'a> {
             }
             if clipped {
                 // A kept reference witnesses the full source; an omitted one cannot close the gap.
+                let quote = excerpt.as_deref().unwrap_or(prefix);
                 for identifier in &self.context.query_facets.exact_identifiers {
-                    if !candidate.text[..end].contains(identifier)
-                        && candidate.text.contains(identifier)
-                    {
+                    if !quote.contains(identifier) && candidate.text.contains(identifier) {
                         clipped_exact
                             .entry(identifier.clone())
                             .or_default()
                             .insert(candidate.candidate_id.clone());
                     }
                 }
-                clip_snippet_at(&mut candidate.text, snippet_limit);
+                if let Some(excerpt) = excerpt {
+                    candidate.text = excerpt;
+                } else {
+                    clip_snippet_at(&mut candidate.text, snippet_limit);
+                }
             }
             bytes += candidate_bytes;
             kept.push(candidate);
