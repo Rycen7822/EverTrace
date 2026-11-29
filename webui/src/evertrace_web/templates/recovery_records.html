@@ -3,8 +3,8 @@
 <p>请求状态：{{ value.request_status }} · 检测状态：{{ value.detection_status }}</p>
 <p>变更分类：{{ value.destructive_class }} · untracked 范围：{{ value.untracked_capture_scope }}</p>
 <p>仓库：{{ value.repository_instance_id }} · 工作树：{{ value.worktree_instance_id }}</p>
-<p>操作前快照：{{ value.pre_operation_snapshot_id or '未记录' }}</p>
-<p>恢复包：{{ value.recovery_bundle_id or '未记录' }}</p>
+<p>操作前快照：{{ exact_work_link('worktree_snapshot', value.pre_operation_snapshot_id) }}</p>
+<p>恢复包：{{ exact_work_link('recovery_bundle', value.recovery_bundle_id) }}</p>
 <p>触发事件：{{ value.trigger_event_id }}</p>
 <p>命令指纹：{{ value.command_fingerprint }}</p>
 <p>开始：{{ value.started_at_us }} · 结束：{{ value.finished_at_us if value.finished_at_us is not none else '未记录' }}</p>

@@ -218,7 +218,7 @@
 <p>仓库：{{ value.repository_instance_id or '未记录' }} · 工作树：{{ value.worktree_instance_id or '未记录' }}</p>
 <p>前快照：{{ exact_work_link('worktree_snapshot', value.pre_snapshot_id) }} · 后快照：
   {{ exact_work_link('worktree_snapshot', value.post_snapshot_id) }}</p>
-{{ text_list('作用证据', value.evidence_refs) }}
+{{ text_list('作用证据', value.evidence_refs, record_kind='source_observation', exact_revision=true) }}
 {{ text_list('实验运行', value.experiment_run_ids) }}
 {{ text_list('产物引用', value.artifact_refs) }}
 {% elif content.kind == 'worktree' %}

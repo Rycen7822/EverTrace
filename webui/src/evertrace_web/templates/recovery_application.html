@@ -1,6 +1,5 @@
 <h2>恢复应用 · 所选修订</h2>
-<p class="reading-note">这里只读已记录事实，不执行恢复。admitted 不等于输入已交付，delivered 也不等于 applied。
-  此修订的状态不冒充当前应用状态，不由退出码或 verifier 数量推定成功。</p>
+<p class="reading-note">这是所选修订的记录。准入、交付和应用是三个不同的状态。</p>
 <dl>
   <dt>应用 / 所选修订</dt><dd>{{ value.recovery_application_id }} / {{ value.revision_id }}</dd>
   <dt>父修订</dt><dd>{{ value.parent_revision_id or '初始修订，无父修订' }}</dd>
@@ -24,14 +23,10 @@
   data-kind="recovery_application_revision">读取原父修订</button>
 {% endif %}
 {{ text_list('原 scope effects', value.scope_effect_ids, record_kind='scope_effect', exact_revision=true) }}
-{% for title, refs in (
-  ('选定 CAS 引用（不是未脱敏内容）', value.selected_cas_refs),
-  ('原输入观察', value.input_source_observation_ids), ('原结果观察', value.result_source_observation_ids),
-  ('原相关 Attempt 锚点', value.relevant_attempt_anchor_ids)
-) %}
-<h3>{{ title }} · {{ refs|length }} 项</h3>
-{% if refs %}<ul>{% for ref in refs %}<li>{{ ref }}</li>{% endfor %}</ul>{% else %}<p>空列表（0 项）。</p>{% endif %}
-{% endfor %}
+{{ text_list('原输入观察', value.input_source_observation_ids, record_kind='source_observation', exact_revision=true) }}
+{{ text_list('原结果观察', value.result_source_observation_ids, record_kind='source_observation', exact_revision=true) }}
+{{ text_list('选定 CAS 引用', value.selected_cas_refs) }}
+{{ text_list('原相关 Attempt 锚点', value.relevant_attempt_anchor_ids) }}
 <h3>原结果 verifier 收据 · {{ value.verifier_receipts|length }} 项</h3>
 {% for receipt in value.verifier_receipts %}
 <dl><dt>verification revision / verifier version</dt><dd>{{ receipt.verification_revision }} / {{ receipt.verifier_version }}</dd>
