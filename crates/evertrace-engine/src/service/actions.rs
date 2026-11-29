@@ -327,7 +327,8 @@ impl McpActionService {
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
         // Select closed search operators before any Work/passive dispatch or
         // target normalization. Invalid coordinates must not become a different query.
-        let (work_relation, temporal, count_unit) = if action == McpServiceAction::Search
+        let (work_relation, temporal, count_unit, grounded_search) = if action
+            == McpServiceAction::Search
             && let Ok((text, _)) = crate::search::explicit_search_filters(&input)
         {
             let invalid = |warning| {
@@ -348,9 +349,13 @@ impl McpActionService {
             let Ok(work_relation) = crate::search::WorkRelation::parse(text, &refs) else {
                 return Ok(invalid("invalid_relation_query"));
             };
-            (work_relation, temporal, count_unit)
+            let grounded = crate::search::explicit_exact_slots(text, &refs).is_some()
+                || crate::search::explicit_atom_relation(text, &refs).is_some()
+                || crate::search::explicit_global_support(text, &refs).is_some()
+                || crate::search::entity_list_topic(text).is_some();
+            (work_relation, temporal, count_unit, grounded)
         } else {
-            (None, None, None)
+            (None, None, None, false)
         };
         let exact_operator = temporal.is_some() || count_unit.is_some();
         let work_search = work_relation.is_none()
@@ -379,27 +384,16 @@ impl McpActionService {
             // one deadline below.
             let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
             let anchor = super::scope::resolve_search_anchor(&context.scope, &binding, &client_cwd);
-            if anchor.is_none()
-                || (anchor
+            let structured_search =
+                filtered_search || exact_operator || work_relation.is_some() || grounded_search;
+            let passive_source = !structured_search
+                && !refs.is_empty()
+                && anchor
                     .as_ref()
-                    .is_some_and(|anchor| anchor.task_id.is_none() && anchor.session_id.is_some())
-                    && !refs.is_empty())
-            {
-                if filtered_search
-                    || exact_operator
-                    || matches!(
-                        work_relation,
-                        Some(
-                            crate::search::WorkRelation::TaskWorkstream(_)
-                                | crate::search::WorkRelation::Transition { .. }
-                                | crate::search::WorkRelation::SnapshotVerification { .. }
-                                | crate::search::WorkRelation::OperationEffects(..)
-                                | crate::search::WorkRelation::OperationBinding(_)
-                                | crate::search::WorkRelation::Research(_)
-                                | crate::search::WorkRelation::ProcedureUsage(..)
-                        )
-                    )
-                {
+                    .is_some_and(|anchor| anchor.task_id.is_none() && anchor.session_id.is_some());
+            if anchor.is_none() || passive_source {
+                if structured_search {
+                    // A typed search needs a resolved scope, but not necessarily an active Task.
                     return Ok(scope_unresolved(request_id));
                 }
                 if binding.workspace != evertrace_codex::binding::PublicWorkspace::Active {
