@@ -4,7 +4,7 @@ use evertrace_domain::evidence::CaptureCompleteness;
 use evertrace_domain::query::{
     AnswerShape, CountUnit, FacetParseStatus, LifecycleBoundary, Polarity, ProtectedFacet,
     QueryError, QueryFacetSet, ScopeBoundary, SourceBoundary, StatementRole, TemporalMode,
-    TemporalOrdering, TemporalQualifier,
+    TemporalOrdering, TemporalQualifier, valid_target_reference,
 };
 use evertrace_domain::revision::RevisionId;
 
@@ -947,12 +947,12 @@ pub(crate) fn explicit_exact_slots(input: &str, targets: &[String]) -> Option<Ve
     let mut identifiers = Vec::new();
     for field in fields {
         let identifier = field.trim().strip_prefix('`')?.strip_suffix('`')?;
-        if !(1..=128).contains(&identifier.len())
-            || !identifier.bytes().all(|byte| {
+        let bounded_literal = (1..=128).contains(&identifier.len())
+            && identifier.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
             })
-            || !identifier.bytes().any(|byte| byte.is_ascii_alphanumeric())
-        {
+            && identifier.bytes().any(|byte| byte.is_ascii_alphanumeric());
+        if !bounded_literal && !valid_target_reference(identifier) {
             return None;
         }
         if !identifiers.iter().any(|old| old == identifier) {
