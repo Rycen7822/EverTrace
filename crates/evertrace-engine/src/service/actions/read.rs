@@ -279,7 +279,13 @@ impl McpActionService {
                 scope.anchor.repository_id == Some(repository_id)
             }
             ScopeBoundary::Worktree { worktree_id } => {
-                !scope.anchor.cwd_only && scope.anchor.worktree_id == Some(worktree_id)
+                // The selector can independently resolve a Worktree without providing Work context.
+                scope.anchor.worktree_id == Some(worktree_id)
+                    && (!scope.anchor.cwd_only
+                        || matches!(
+                            scope.binding.workspace,
+                            PublicWorkspace::Worktree(_) | PublicWorkspace::PathHint(_)
+                        ))
             }
         });
         if !within_workspace {
