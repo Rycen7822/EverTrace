@@ -1407,6 +1407,48 @@ impl GroundedEvidenceView {
         self.validate_inner(Some(frontier))
     }
 
+    /// Shorten only context quotes on a typed bridge view, without altering its proof.
+    pub fn shorten_relation_context(&mut self, quote_bytes: usize) -> Option<BTreeSet<String>> {
+        if self.evidence_need.answer_shape != Some(AnswerShape::SourceSnippet)
+            || !self.evidence_need.temporal_scope.qualifiers.is_empty()
+            || self.follow_up_gap.is_some()
+            || !self.conflicts.is_empty()
+            || !self
+                .trace
+                .iter()
+                .any(|step| step.role == EvidenceRole::Bridge && step.relation.is_some())
+        {
+            return None;
+        }
+        self.validate().ok()?;
+        let mut shortened = BTreeSet::new();
+        for step in &self.trace {
+            if step.role != EvidenceRole::Direct || step.relation.is_some() {
+                continue;
+            }
+            let quote = &mut self.active_evidence[step.statement_index as usize];
+            if quote.derivation_kind != DerivationKind::Quoted
+                || quote.statement.len() <= quote_bytes
+            {
+                continue;
+            }
+            quote
+                .statement
+                .truncate(quote.statement.floor_char_boundary(quote_bytes));
+            quote.statement.push('…');
+            shortened.extend(quote.support_refs.iter().cloned());
+        }
+        if shortened.is_empty() {
+            return None;
+        }
+        self.omitted_refs.extend(shortened.iter().cloned());
+        if self.completeness == RetrievalCompleteness::Complete {
+            self.completeness = RetrievalCompleteness::Partial;
+        }
+        self.validate().ok()?;
+        Some(shortened)
+    }
+
     fn relation_clauses(&self) -> Vec<GroundedRelationStatement> {
         self.active_evidence
             .iter()
