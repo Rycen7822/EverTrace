@@ -13699,6 +13699,7 @@ impl JournalAdmissionState {
         autoresearch::validate_controlled_command(
             self.controlled_run_admission(),
             command.events().iter().map(|event| &event.payload),
+            false,
             StoreError::InvalidInput,
         )?;
         let command_payloads = command
@@ -14011,6 +14012,7 @@ impl JournalAdmissionState {
         autoresearch::validate_controlled_command(
             self.controlled_run_admission(),
             parsed.iter().map(|(payload, _, _)| payload),
+            true,
             StoreError::StoreCorrupt,
         )?;
         let command_payloads = parsed

@@ -320,6 +320,7 @@ impl super::JournalAdmissionState {
 pub(crate) fn validate_controlled_command<'a>(
     view: ControlledRunAdmissionView<'_>,
     payloads: impl IntoIterator<Item = &'a JournalPayload>,
+    replaying: bool,
     error: StoreError,
 ) -> Result<(), StoreError> {
     let payloads = payloads.into_iter().collect::<Vec<_>>();
@@ -384,7 +385,7 @@ pub(crate) fn validate_controlled_command<'a>(
     }
     for run in &runs {
         if run.comparison_execution_binding.is_none() && !run.is_declaration_only() {
-            validate_native_terminal_cohort(&view, run, &payloads, error)?;
+            validate_native_terminal_cohort(&view, run, &payloads, replaying, error)?;
         } else if evertrace_domain::work::is_native_test_contract_parser(
             &run.metric_extractor_version,
         ) {
@@ -1225,6 +1226,7 @@ fn validate_native_terminal_cohort(
     view: &ControlledRunAdmissionView<'_>,
     run: &ExperimentRun,
     payloads: &[&JournalPayload],
+    replaying: bool,
     error: StoreError,
 ) -> Result<(), StoreError> {
     use evertrace_domain::semantic::{EvidenceCompleteness, ParserStatus, ResultScope};
@@ -1298,7 +1300,7 @@ fn validate_native_terminal_cohort(
     {
         return Err(error);
     }
-    validate_native_analysis_handoff(view, run, result, payloads, error)
+    validate_native_analysis_handoff(view, run, result, payloads, replaying, error)
 }
 
 fn validate_native_analysis_handoff(
@@ -1306,6 +1308,7 @@ fn validate_native_analysis_handoff(
     run: &ExperimentRun,
     result: &ResultEvidence,
     payloads: &[&JournalPayload],
+    replaying: bool,
     error: StoreError,
 ) -> Result<(), StoreError> {
     use evertrace_domain::work::{
@@ -1331,11 +1334,15 @@ fn validate_native_analysis_handoff(
         .get(&attempt.episode_id.ok_or(error)?)
         .ok_or(error)?
         .0;
-    let (episode, resumed) = (episodes.next(), streams.next());
+    let mut attempts = payloads.iter().filter_map(|payload| match payload {
+        JournalPayload::AttemptRecorded(attempt) => Some(attempt.as_ref()),
+        _ => None,
+    });
+    let (episode, resumed, updated) = (episodes.next(), streams.next(), attempts.next());
     if run.metric_extractor_version != NATIVE_TEST_COHORT_PARSER_VERSION
         || !awaiting_experiment_result(stream, launch)
     {
-        return if episode.is_none() && resumed.is_none() {
+        return if episode.is_none() && resumed.is_none() && updated.is_none() {
             Ok(())
         } else {
             Err(error)
@@ -1346,6 +1353,7 @@ fn validate_native_analysis_handoff(
     };
     if episodes.next().is_some()
         || streams.next().is_some()
+        || attempts.next().is_some()
         || view.episodes.contains_key(&episode.episode_id)
     {
         return Err(error);
@@ -1368,6 +1376,25 @@ fn validate_native_analysis_handoff(
     .map_err(|_| error)?;
     expected.active_episode_id = Some(episode.episode_id);
     if initial != *episode || expected != *resumed {
+        return Err(error);
+    }
+    // Old handoffs did not add the result to the Attempt. Replay them without rewriting history.
+    let Some(updated) = updated else {
+        return if replaying { Ok(()) } else { Err(error) };
+    };
+    attempt.validate_successor(updated).map_err(|_| error)?;
+    let mut expected = attempt.clone();
+    expected.revision_id = updated.revision_id;
+    expected.predecessor_revision_id = updated.predecessor_revision_id;
+    expected.revision_generation = updated.revision_generation;
+    expected.source_watermark = view
+        .frontier
+        .max(attempt.source_watermark.checked_add(1).ok_or(error)?);
+    expected
+        .local_outcome_refs
+        .push(result.revision_id.to_string());
+    expected.local_outcome_refs.sort();
+    if &expected != updated {
         return Err(error);
     }
     Ok(())

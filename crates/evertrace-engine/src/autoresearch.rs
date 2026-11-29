@@ -2805,14 +2805,22 @@ impl ControlledRunResolver {
                 .workstreams
                 .get(&current.workstream_id)
                 .ok_or(AutoresearchError::EvidenceIncomplete)?;
-            let launch_phase = facts
+            let attempt = facts
                 .attempts
                 .get(&attempt)
-                .and_then(|value| value.episode_id)
+                .ok_or(AutoresearchError::EvidenceIncomplete)?;
+            let launch_phase = attempt
+                .episode_id
                 .and_then(|id| facts.current_episodes.get(&id))
                 .and_then(|id| facts.episodes.get(id))
                 .ok_or(AutoresearchError::EvidenceIncomplete)?;
             if evertrace_domain::work::awaiting_experiment_result(stream, launch_phase) {
+                let attempt = crate::work::attempt::record_local_result(
+                    attempt,
+                    result.revision_id,
+                    facts.runs.frontier,
+                )
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
                 let mut resumed = stream.clone();
                 resumed.revision_id = RevisionId::new_v7();
                 resumed.predecessor_revision_id = Some(stream.revision_id);
@@ -2833,6 +2841,7 @@ impl ControlledRunResolver {
                         .map_err(|_| AutoresearchError::ImmutableConflict)?;
                 resumed.active_episode_id = Some(analysis.episode_id);
                 payloads.extend([
+                    JournalPayload::AttemptRecorded(Box::new(attempt)),
                     JournalPayload::WorkEpisodeRecorded(Box::new(analysis)),
                     JournalPayload::WorkstreamRecorded(Box::new(resumed)),
                 ]);

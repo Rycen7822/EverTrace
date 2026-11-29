@@ -316,6 +316,26 @@ pub(crate) fn reconcile_execution_lanes(
     )
 }
 
+pub(crate) fn record_local_result(
+    current: &Attempt,
+    result_revision: RevisionId,
+    frontier: u64,
+) -> Result<Attempt, WorkIdentityError> {
+    let watermark = frontier.max(
+        current
+            .source_watermark
+            .checked_add(1)
+            .ok_or(WorkIdentityError::InvalidInput)?,
+    );
+    let mut next = successor(current, watermark)?;
+    next.local_outcome_refs.push(result_revision.to_string());
+    next.local_outcome_refs.sort();
+    current
+        .validate_successor(&next)
+        .map_err(|_| WorkIdentityError::InvalidInput)?;
+    Ok(next)
+}
+
 pub fn revise_adoption(
     current: &Attempt,
     status: AttemptAdoptionStatus,
