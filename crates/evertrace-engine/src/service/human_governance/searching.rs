@@ -3788,8 +3788,8 @@ impl HumanGovernanceService {
             Ok(page)
         };
         match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run).await {
-            Ok(result) => result,
-            Err(_) => Ok(cursor_unavailable(state.0, exhausted)),
+            Ok(result) if std::time::Instant::now() < deadline => result,
+            _ => Ok(cursor_unavailable(state.0, exhausted)),
         }
     }
 
@@ -4068,8 +4068,9 @@ impl HumanGovernanceService {
             .await
         };
         match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future).await {
-            Ok(result) => result,
-            Err(_) => {
+            // A ready future can win the timer poll even after its read budget has expired.
+            Ok(result) if std::time::Instant::now() < deadline => result,
+            _ => {
                 let (projection, authority) = observed_frontiers.unwrap_or_default();
                 let mut page = cursor_unavailable(authority, "search_deadline_exhausted");
                 page.result.projection_frontier = projection;
