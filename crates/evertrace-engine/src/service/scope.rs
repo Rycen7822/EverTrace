@@ -80,7 +80,7 @@ pub fn resolve_query_anchor(
     binding: &McpResolvedScope,
     client_cwd: &str,
 ) -> Option<McpQueryAnchor> {
-    resolve_anchor(&ScopeFacts::Snapshot(snapshot), binding, client_cwd)
+    resolve_anchor(&ScopeFacts::Snapshot(snapshot), binding, client_cwd, false)
 }
 
 pub(super) fn resolve_current_anchor(
@@ -88,7 +88,15 @@ pub(super) fn resolve_current_anchor(
     binding: &McpResolvedScope,
     client_cwd: &str,
 ) -> Option<McpQueryAnchor> {
-    resolve_anchor(&ScopeFacts::Current(context), binding, client_cwd)
+    resolve_anchor(&ScopeFacts::Current(context), binding, client_cwd, false)
+}
+
+pub(super) fn resolve_search_anchor(
+    context: &evertrace_store::ScopeCurrentContext,
+    binding: &McpResolvedScope,
+    client_cwd: &str,
+) -> Option<McpQueryAnchor> {
+    resolve_anchor(&ScopeFacts::Current(context), binding, client_cwd, true)
 }
 
 enum ScopeFacts<'a> {
@@ -100,6 +108,7 @@ fn resolve_anchor(
     snapshot: &ScopeFacts<'_>,
     binding: &McpResolvedScope,
     client_cwd: &str,
+    standalone_search: bool,
 ) -> Option<McpQueryAnchor> {
     if !valid_lexical_absolute_path(client_cwd) {
         return None;
@@ -111,48 +120,51 @@ fn resolve_anchor(
                 let mut read = cwd_anchor(snapshot, client_cwd)?;
                 read.session_id = Some(anchor.session_id.clone());
                 Some(read)
-            })?;
-            select_workspace(snapshot, active, &binding.workspace)
+            });
+            if let Some(active) = active {
+                select_workspace(snapshot, active, &binding.workspace)
+            } else if standalone_search {
+                // A known named shard does not establish session or Work context.
+                explicit_anchor(snapshot, &binding.workspace)
+            } else {
+                None
+            }
         }
         (None, McpScopeMechanism::CwdOnly, PublicWorkspace::Active) => {
             cwd_anchor(snapshot, client_cwd)
         }
-        (None, McpScopeMechanism::Explicit, PublicWorkspace::Repository(id)) => {
-            unique_repository(snapshot, *id).map(|_| McpQueryAnchor {
-                mechanism: McpScopeMechanism::Explicit,
-                session_id: None,
-                turn_id: None,
-                execution_lane_id: None,
-                task_id: None,
-                workstream_id: None,
-                episode_id: None,
-                episode_revision_id: None,
-                repository_id: Some(*id),
-                worktree_id: None,
-                cwd_only: false,
-            })
-        }
-        (None, McpScopeMechanism::Explicit, PublicWorkspace::Worktree(id)) => {
-            let worktree = unique_worktree(snapshot, *id)?;
-            Some(McpQueryAnchor {
-                mechanism: McpScopeMechanism::Explicit,
-                session_id: None,
-                turn_id: None,
-                execution_lane_id: None,
-                task_id: None,
-                workstream_id: None,
-                episode_id: None,
-                episode_revision_id: None,
-                repository_id: Some(worktree.repository_instance_id),
-                worktree_id: Some(*id),
-                cwd_only: false,
-            })
-        }
-        (None, McpScopeMechanism::Explicit, PublicWorkspace::PathHint(path)) => {
-            cwd_anchor(snapshot, path)
-        }
+        (None, McpScopeMechanism::Explicit, workspace) => explicit_anchor(snapshot, workspace),
         _ => None,
     }
+}
+
+fn explicit_anchor(
+    snapshot: &ScopeFacts<'_>,
+    workspace: &PublicWorkspace,
+) -> Option<McpQueryAnchor> {
+    let (repository_id, worktree_id) = match workspace {
+        PublicWorkspace::Active => return None,
+        PublicWorkspace::PathHint(path) => return cwd_anchor(snapshot, path),
+        PublicWorkspace::Repository(id) => (*id, None),
+        PublicWorkspace::Worktree(id) => (
+            unique_worktree(snapshot, *id)?.repository_instance_id,
+            Some(*id),
+        ),
+    };
+    unique_repository(snapshot, repository_id)?;
+    Some(McpQueryAnchor {
+        mechanism: McpScopeMechanism::Explicit,
+        session_id: None,
+        turn_id: None,
+        execution_lane_id: None,
+        task_id: None,
+        workstream_id: None,
+        episode_id: None,
+        episode_revision_id: None,
+        repository_id: Some(repository_id),
+        worktree_id,
+        cwd_only: false,
+    })
 }
 
 fn select_workspace(
@@ -160,28 +172,12 @@ fn select_workspace(
     mut active: McpQueryAnchor,
     workspace: &PublicWorkspace,
 ) -> Option<McpQueryAnchor> {
-    match workspace {
-        PublicWorkspace::Active => Some(active),
-        PublicWorkspace::Repository(id) => {
-            unique_repository(snapshot, *id)?;
-            active.repository_id = Some(*id);
-            active.worktree_id = None;
-            Some(active)
-        }
-        PublicWorkspace::Worktree(id) => {
-            let worktree = unique_worktree(snapshot, *id)?;
-            unique_repository(snapshot, worktree.repository_instance_id)?;
-            active.repository_id = Some(worktree.repository_instance_id);
-            active.worktree_id = Some(*id);
-            Some(active)
-        }
-        PublicWorkspace::PathHint(path) => {
-            let resolved = cwd_anchor(snapshot, path)?;
-            active.repository_id = resolved.repository_id;
-            active.worktree_id = resolved.worktree_id;
-            Some(active)
-        }
+    if *workspace != PublicWorkspace::Active {
+        let shard = explicit_anchor(snapshot, workspace)?;
+        active.repository_id = shard.repository_id;
+        active.worktree_id = shard.worktree_id;
     }
+    Some(active)
 }
 
 fn exact_anchor(

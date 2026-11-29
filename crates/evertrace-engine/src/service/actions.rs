@@ -378,13 +378,11 @@ impl McpActionService {
             // boundary while keeping every normal-path recomputation under the
             // one deadline below.
             let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
-            let anchor =
-                super::scope::resolve_current_anchor(&context.scope, &binding, &client_cwd);
+            let anchor = super::scope::resolve_search_anchor(&context.scope, &binding, &client_cwd);
             if anchor.is_none()
                 || (anchor
                     .as_ref()
-                    .is_some_and(|anchor| anchor.task_id.is_none())
-                    && binding.anchor.is_some()
+                    .is_some_and(|anchor| anchor.task_id.is_none() && anchor.session_id.is_some())
                     && !refs.is_empty())
             {
                 if filtered_search

@@ -763,7 +763,7 @@ impl McpActionService {
             )
         };
         if let Some(fresh) = &candidate_context {
-            let fresh_anchor = super::super::scope::resolve_current_anchor(
+            let fresh_anchor = super::super::scope::resolve_search_anchor(
                 &fresh.scope,
                 &scope.binding,
                 &scope.client_cwd,
