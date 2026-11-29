@@ -8,6 +8,7 @@
 //! sequence reservation, domain admission and publication order.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -2659,11 +2660,12 @@ impl crate::StoreReadHandle {
         .await
     }
 
-    /// Read only the deletion ledger and one optional scope row at the Search frontier.
+    /// Read deletion, scope and any named source coverage controls at the Search frontier.
     pub async fn search_controls(
         &self,
         frontier: u64,
         selection: evertrace_domain::query::MemoryScopeSelection,
+        source_coverage_rows: BTreeSet<String>,
     ) -> Result<Option<(Vec<ObjectRow>, Option<ObjectRow>)>, StoreError> {
         self.read(move |connection, cancel| {
             let _transaction = connection
@@ -2684,13 +2686,24 @@ impl crate::StoreReadHandle {
                     i64::MAX,
                 ])
                 .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut ledger = Vec::new();
+            let mut controls = Vec::new();
             while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                 cancel.check()?;
-                ledger.push(object_row_from_sql(row)?);
+                controls.push(object_row_from_sql(row)?);
+            }
+            for key in source_coverage_rows {
+                cancel.check()?;
+                if let Some(row) = read_object_row(connection, &key)? {
+                    if row.row_class != Some(ObjectRowClass::Runtime)
+                        || row.source_event_seq > frontier
+                    {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    controls.push(row);
+                }
             }
             cancel.check()?;
-            Ok(Some((ledger, scope)))
+            Ok(Some((controls, scope)))
         })
         .await
     }

@@ -1807,21 +1807,28 @@ fn source_revision_bridge(
     (!witnesses.is_empty()).then(|| (targets[endpoint].0.to_owned(), witnesses))
 }
 
+fn source_coverage_keys(receipt: &evertrace_domain::evidence::SourceReceipt) -> [String; 3] {
+    let watermark = evertrace_store::SourceIngestWatermark {
+        source_instance_id: receipt.source_instance_id.clone(),
+        source_revision: receipt.source_revision.clone(),
+        source_sequence: 0,
+        confirmed_prefix_digest: None,
+        earlier_prefix: None,
+    };
+    [
+        format!("runtime:watermark:source:{}", watermark.stable_key()),
+        evertrace_store::session_import_row_id(receipt.source_instance_id.as_str()),
+        evertrace_store::session_import_row_id(&receipt.source_session_ref),
+    ]
+}
+
 /// Admission verified each contiguous byte/CAS leg; this reader never computes a second digest.
 fn source_coverage_complete(
     index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
     receipt: &evertrace_domain::evidence::SourceReceipt,
     through: Option<u64>,
 ) -> bool {
-    let key = evertrace_store::SourceIngestWatermark {
-        source_instance_id: receipt.source_instance_id.clone(),
-        source_revision: receipt.source_revision.clone(),
-        source_sequence: 0,
-        confirmed_prefix_digest: None,
-        earlier_prefix: None,
-    }
-    .stable_key();
-    let key = format!("runtime:watermark:source:{key}");
+    let [key, current, fallback] = source_coverage_keys(receipt);
     let Some([row]) = index.get(key.as_str()).map(Vec::as_slice) else {
         return false;
     };
@@ -1833,10 +1840,8 @@ fn source_coverage_complete(
         return false;
     };
     crate::search::read_context::confirmed_source_coverage(receipt, &watermark, through, || {
-        let key = evertrace_store::session_import_row_id(receipt.source_instance_id.as_str());
-        let fallback = evertrace_store::session_import_row_id(&receipt.source_session_ref);
         let [row] = index
-            .get(key.as_str())
+            .get(current.as_str())
             .or_else(|| index.get(fallback.as_str()))?
             .as_slice()
         else {
@@ -3273,7 +3278,12 @@ impl HumanGovernanceService {
             .ok()?
             .ok()?;
         }
+        let exact_sequence = crate::search::exact_source_sequence_refs(raw, text, facets, protected);
+        let ordering = requested_ordering(&facets.temporal_qualifiers);
+        let read_coverage =
+            exact_sequence.is_some() || ordering == Some(TemporalOrdering::SourceSequence);
         let sources = crate::search::exact_source_count_refs(raw, text, facets, protected)
+            .or(exact_sequence)
             .or_else(|| crate::search::exact_source_event_refs(raw, text, facets, protected))
             .or_else(|| {
                 (raw == text
@@ -3281,15 +3291,24 @@ impl HumanGovernanceService {
                     && facets.polarity == Polarity::Positive
                     && facets.relation_requirements.is_empty()
                     && facets.explicit_exclusions.is_empty()
-                    && requested_ordering(&facets.temporal_qualifiers)
-                        == Some(TemporalOrdering::EventTime))
+                    && matches!(
+                        ordering,
+                        Some(TemporalOrdering::EventTime | TemporalOrdering::SourceSequence)
+                    ))
                 .then(|| crate::search::nominated_time_refs(text, facets, protected))
                 .flatten()
             })
             .and_then(|refs| {
-                refs.iter()
+                let mut roots = refs
+                    .iter()
                     .map(|id| source_target_observation(id).map(|id| id.to_string()))
-                    .collect::<Option<BTreeSet<_>>>()
+                    .collect::<Option<BTreeSet<_>>>()?;
+                if let [qualifier] = facets.temporal_qualifiers.as_slice()
+                    && let Some(anchor) = qualifier.source_sequence_ref()
+                {
+                    roots.insert(anchor.to_string());
+                }
+                Some(roots)
             });
         let (anchors, source_only) = if let Some(sources) = sources {
             (sources.into_iter().collect::<Vec<_>>(), true)
@@ -3309,6 +3328,7 @@ impl HumanGovernanceService {
             (anchors.into_owned(), false)
         };
         let mut rows = std::collections::BTreeMap::new();
+        let mut coverage = BTreeSet::new();
         for key in &anchors {
             let revision_ref = key.parse::<RevisionId>().ok().map(|id| id.to_string());
             let query = ExactReadQuery::Record(ExactRecordQuery {
@@ -3341,6 +3361,12 @@ impl HumanGovernanceService {
                 return None;
             }
             if source_only && kind == Some("source_observation") {
+                if read_coverage {
+                    let (receipt, _) = crate::search::read_context::source_archive(key, |key| {
+                        context.rows.iter().find(|row| row.row_id == key)
+                    })?;
+                    coverage.extend(source_coverage_keys(&receipt));
+                }
                 rows.extend(
                     context
                         .rows
@@ -3353,18 +3379,21 @@ impl HumanGovernanceService {
                 return None;
             }
         }
-        let (ledger, scope) = self
+        let (controls, scope) = self
             .writer
             .read_handle()
-            .search_controls(frontier, selection)
+            .search_controls(frontier, selection, coverage)
             .await
             .ok()??;
-        if let Some(row) = scope {
-            rows.insert(row.row_id.clone(), row);
-        }
+        rows.extend(
+            scope
+                .into_iter()
+                .chain(controls)
+                .map(|row| (row.row_id.clone(), row)),
+        );
         let snapshot = ProjectionSnapshot {
             frontier,
-            rows: rows.into_values().chain(ledger).collect(),
+            rows: rows.into_values().collect(),
         };
         if !source_only {
             // Other research records still use the regular corpus route.
@@ -3731,7 +3760,7 @@ impl HumanGovernanceService {
         let (frontier, _) = state;
         let reader = search.read_handle();
         let Some((ledger, scope_row)) = reader
-            .search_controls(frontier, query.selection)
+            .search_controls(frontier, query.selection, BTreeSet::new())
             .await
             .map_err(|_| HumanGovernanceError::Store)?
         else {
