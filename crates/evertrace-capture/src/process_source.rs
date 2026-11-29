@@ -1222,7 +1222,7 @@ fn probe_read(socket: &mut UnixStream, mut output: &mut [u8], deadline: Instant)
 
 // A live, nonce-bound export from the actual code-pinned controller, not a caller's
 // view or a qualification grant. The original file below remains the canonical byte range.
-fn source_probe(header: &Header, deadline: Instant) -> Result<Vec<u8>> {
+fn source_probe(header: &Header, deadline: Instant) -> Result<ProbeSnapshot> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     let path = Path::new("/proc")
         .join(header.controller.pid.to_string())
@@ -1305,7 +1305,7 @@ fn source_probe(header: &Header, deadline: Instant) -> Result<Vec<u8>> {
     {
         return Err(ProcessSourceError);
     }
-    Ok(snapshot.source_event_bytes.concat().into_bytes())
+    Ok(snapshot)
 }
 
 /// Reparse the native axes only. This never grants an admission or constructs an Observation.
@@ -1624,6 +1624,7 @@ pub struct CanaryWitness {
     executable: PathBuf,
     replayed_record: Vec<u8>,
     opening_record: Vec<u8>,
+    parent_records: Vec<String>,
 }
 
 impl CanaryWitness {
@@ -1642,6 +1643,10 @@ impl CanaryWitness {
     pub fn opening_record(&self) -> &[u8] {
         &self.opening_record
     }
+
+    pub fn parent_records(&self) -> impl Iterator<Item = &[u8]> {
+        self.parent_records.iter().map(String::as_bytes)
+    }
 }
 
 pub fn canary_witness(raw: &[u8], snapshot: &Path) -> Result<CanaryWitness> {
@@ -1650,6 +1655,12 @@ pub fn canary_witness(raw: &[u8], snapshot: &Path) -> Result<CanaryWitness> {
     let deadline = Instant::now() + Duration::from_millis(150);
     let first = source_probe(&header, deadline)?;
     let second = source_probe(&header, deadline)?;
+    if first.parent_event_bytes != second.parent_event_bytes {
+        return Err(ProcessSourceError);
+    }
+    let parent = first.parent_event_bytes;
+    let first = first.source_event_bytes.concat().into_bytes();
+    let second = second.source_event_bytes.concat().into_bytes();
     let (_, file) = published_file(&script, &header.controller, deadline)?;
     if !file.bytes.starts_with(&first)
         || !file.bytes.starts_with(&second)
@@ -1686,6 +1697,7 @@ pub fn canary_witness(raw: &[u8], snapshot: &Path) -> Result<CanaryWitness> {
         executable: header.controller.executable.into(),
         replayed_record: raw.to_vec(),
         opening_record: opening_record.ok_or(ProcessSourceError)?,
+        parent_records: parent,
     })
 }
 
@@ -1696,7 +1708,8 @@ fn published_record(
 ) -> Result<(EvidenceByteRange, Option<u32>)> {
     let deadline = Instant::now() + Duration::from_millis(50);
     let (_, file) = published_file(script, &selected.controller, deadline)?;
-    if source_probe(selected, deadline)? != file.bytes {
+    let exported = source_probe(selected, deadline)?;
+    if exported.source_event_bytes.concat().as_bytes() != file.bytes {
         return Err(ProcessSourceError);
     }
     let mut keys = BTreeSet::new();

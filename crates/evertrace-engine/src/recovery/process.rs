@@ -130,6 +130,9 @@ impl HostCanaryService {
         // It remains probe evidence; do not fabricate or backfill a SourceObservation.
         let opening: Value = serde_json::from_slice(witness.opening_record()).ok()?;
         if !parent_matches(root, &opening, "fork")
+            || !witness
+                .parent_records()
+                .eq(root.iter().map(|fact| fact.raw.as_slice()))
             || forked.iter().any(|fact| {
                 fact.value["source_epoch"] != opening["source_epoch"]
                     || fact.value["controller"] != opening["controller"]
