@@ -146,7 +146,9 @@ pub enum GitProbeOp {
     RevParseIsInsideWorkTree,
     RevParseShowObjectFormat,
     RevParseVerifyHead,
-    RevParseHeadTree,
+    RevParseTree {
+        commit: GitOid,
+    },
     SymbolicRefHead,
     StatusPorcelainV2,
     WorktreeListPorcelain,
@@ -199,8 +201,9 @@ impl GitProbeOp {
             Self::RevParseVerifyHead => {
                 argv.extend(["rev-parse", "--verify", "HEAD"].map(str::to_owned))
             }
-            Self::RevParseHeadTree => {
-                argv.extend(["rev-parse", "--verify", "HEAD^{tree}"].map(str::to_owned))
+            Self::RevParseTree { commit } => {
+                argv.extend(["rev-parse", "--verify"].map(str::to_owned));
+                argv.push(format!("{}^{{tree}}", commit.as_str()));
             }
             Self::SymbolicRefHead => argv.extend(["symbolic-ref", "HEAD"].map(str::to_owned)),
             Self::StatusPorcelainV2 => argv.extend(
@@ -914,6 +917,8 @@ impl GitProbeEvidence {
 pub enum RepositoryProbeError {
     #[error("probe input is invalid")]
     InvalidInput,
+    #[error("HEAD changed during the Git probe")]
+    HeadChanged,
 }
 
 struct CommandOutput {
@@ -1646,6 +1651,26 @@ fn probe_repository_impl(
         probe_git_operation(&command_cwd, limits, &mut evidence);
     }
     probe_worktree_entries(&command_cwd, pinned.is_none(), limits, &mut evidence);
+    // A newly observed HEAD would make the status and index reads ambiguous.
+    if evidence.unavailable_reason.is_none()
+        && let Some(detached) = evidence.detached_head
+        && let Some(entry) = evidence
+            .worktree_entries
+            .iter()
+            .find(|entry| Some(entry.path.as_str()) == evidence.worktree_root.as_deref())
+    {
+        // Git prints an all-zero HEAD for an unborn branch in this listing.
+        let head = entry
+            .head
+            .as_ref()
+            .filter(|oid| oid.as_str().bytes().any(|byte| byte != b'0'));
+        if head != evidence.head_oid.as_ref()
+            || entry.branch != evidence.branch_ref
+            || entry.detached != detached
+        {
+            return Err(RepositoryProbeError::HeadChanged);
+        }
+    }
     Ok(evidence)
 }
 
@@ -1654,12 +1679,13 @@ fn probe_head(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvi
     let symbolic = run_op(canonical, &GitProbeOp::SymbolicRefHead, limits);
     match (verify, symbolic) {
         (Ok(head), branch) if head.code == Some(0) => {
-            evidence.head_oid =
-                first_line(&head.stdout).and_then(|value| GitOid::parse(&value).ok());
-            if evidence.head_oid.is_none() {
+            let Some(commit) =
+                first_line(&head.stdout).and_then(|value| GitOid::parse(&value).ok())
+            else {
                 evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
                 return;
-            }
+            };
+            evidence.head_oid = Some(commit.clone());
             match branch {
                 Ok(branch) if branch.code == Some(0) => {
                     evidence.branch_ref = first_line(&branch.stdout);
@@ -1675,7 +1701,7 @@ fn probe_head(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvi
                     reason,
                 }),
             }
-            match run_op(canonical, &GitProbeOp::RevParseHeadTree, limits) {
+            match run_op(canonical, &GitProbeOp::RevParseTree { commit }, limits) {
                 Ok(tree) if tree.code == Some(0) => {
                     evidence.tree_oid =
                         first_line(&tree.stdout).and_then(|value| GitOid::parse(&value).ok());
@@ -2670,7 +2696,7 @@ mod tests {
             GitProbeOp::RevParseIsInsideWorkTree,
             GitProbeOp::RevParseShowObjectFormat,
             GitProbeOp::RevParseVerifyHead,
-            GitProbeOp::RevParseHeadTree,
+            GitProbeOp::RevParseTree { commit: oid('a') },
             GitProbeOp::SymbolicRefHead,
             GitProbeOp::StatusPorcelainV2,
             GitProbeOp::WorktreeListPorcelain,
