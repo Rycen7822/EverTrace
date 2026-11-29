@@ -990,7 +990,7 @@ impl ProductionSearch {
                 .await?;
             let frontiers = (snapshot.frontier(), snapshot.authoritative_frontier());
             if frontiers.1 != access.frontier {
-                return Ok((frontiers, Vec::new(), false, BTreeMap::new()));
+                return Ok((frontiers, Vec::new(), false, false, BTreeMap::new()));
             }
             let mut objects = self.hard_filter(&context, true, None);
             objects.object_access = Some(SearchObjectAccess {
@@ -1024,6 +1024,7 @@ impl ProductionSearch {
             let mut offered = Vec::new();
             let mut sequence_span_sources = BTreeMap::new();
             let mut incomplete = false;
+            let mut fts_failed = false;
             if frontiers.0 == frontiers.1
                 && let Some(read) = &bound_episode
             {
@@ -1072,7 +1073,7 @@ impl ProductionSearch {
                             .await
                         {
                             Ok(rows) => tiers.push((tier, rows)),
-                            Err(_) => incomplete = true,
+                            Err(_) => fts_failed = true,
                         }
                     }
                 }
@@ -1111,7 +1112,13 @@ impl ProductionSearch {
                 .filter(|read| seen.insert(read.clone()))
                 .take(limit)
                 .collect();
-            Ok::<_, StoreError>((frontiers, ordered, incomplete, sequence_span_sources))
+            Ok::<_, StoreError>((
+                frontiers,
+                ordered,
+                incomplete,
+                fts_failed,
+                sequence_span_sources,
+            ))
         };
         let Ok(discovered) =
             tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), discover)
@@ -1124,7 +1131,7 @@ impl ProductionSearch {
                 0,
             )));
         };
-        let (frontiers, offered, mut unavailable, sequence_span_sources) = discovered?;
+        let (frontiers, offered, mut unavailable, fts_failed, sequence_span_sources) = discovered?;
         if frontiers.1 != access.frontier {
             return Ok(without_scope(deadline_result(
                 context,
@@ -1346,6 +1353,7 @@ impl ProductionSearch {
             (restricted, "source_read_restricted"),
             (exhausted, "search_access_window_exhausted"),
             (unavailable, "search_access_unavailable"),
+            (fts_failed, "fts_unavailable"),
             (
                 !temporal_operands.unavailable_archives.is_empty(),
                 "search_relation_source_unavailable",
