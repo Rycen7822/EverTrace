@@ -2250,28 +2250,30 @@ fn collect_lane_attempt_dependencies(
     lane: ExecutionLaneId,
     dependencies: &mut DependencyCollector,
 ) -> Result<(), StoreError> {
+    // Successors retain lane membership, so the current head of any affected
+    // Attempt is among the rows mentioning this lane. Decode only those heads.
+    let needle = serde_json::to_string(&lane.to_string()).map_err(|_| StoreError::InvalidInput)?;
     let mut attempts = BTreeMap::new();
-    for row in snapshot
-        .other_data_rows()
-        .filter(|row| row.object_kind.as_deref() == Some("attempt"))
-    {
-        let dependency = current_payload(row)?;
-        let JournalPayload::AttemptRecorded(value) = &dependency.payload else {
-            return Err(StoreError::StoreCorrupt);
-        };
+    for row in snapshot.other_data_rows().filter(|row| {
+        row.object_kind.as_deref() == Some("attempt")
+            && row
+                .payload_json
+                .as_deref()
+                .is_some_and(|json| json.contains(&needle))
+    }) {
+        let id = row.object_id.as_deref().ok_or(StoreError::StoreCorrupt)?;
         if attempts
-            .get(&value.attempt_id)
-            .is_none_or(|current: &NamedCurrentDependency| {
-                current.source_event_seq < dependency.source_event_seq
-            })
+            .get(id)
+            .is_none_or(|current: &&ObjectRow| current.source_event_seq < row.source_event_seq)
         {
-            attempts.insert(value.attempt_id, dependency);
+            attempts.insert(id, row);
         }
     }
     let mut related = BTreeSet::new();
-    for dependency in attempts.into_values() {
+    for row in attempts.into_values() {
+        let dependency = current_payload(row)?;
         let JournalPayload::AttemptRecorded(value) = &dependency.payload else {
-            unreachable!()
+            return Err(StoreError::StoreCorrupt);
         };
         if !matches!(
             value.execution_status,
