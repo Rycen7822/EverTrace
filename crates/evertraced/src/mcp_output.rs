@@ -148,14 +148,15 @@ pub(crate) fn bound_result(
         SEARCH_HARD_BYTES
     };
     while envelope_bytes(envelope) > target_bytes.min(hard_bytes) {
-        if action == McpAction::Search && omit_lower_source_quote(envelope) {
-            envelope.truncated = true;
-            continue;
-        }
-        if !trim_one_item(envelope, action) {
+        let omitted = action == McpAction::Search && omit_lower_source_quote(envelope);
+        if !omitted && !trim_one_item(envelope, action) {
             break;
         }
-        envelope.truncated = true;
+        if action == McpAction::Search {
+            mark_search_omitted(envelope);
+        } else {
+            envelope.truncated = true;
+        }
     }
     if envelope.next_refs.len() > NEXT_REF_LIMIT {
         let omitted = envelope.next_refs.len() - NEXT_REF_LIMIT;
@@ -211,13 +212,7 @@ pub(crate) fn bound_result(
             envelope.next_refs.insert(0, reference);
             envelope.next_refs.truncate(NEXT_REF_LIMIT);
         }
-        envelope.truncated = true;
-        if envelope.status == McpStatus::Ok {
-            envelope.status = McpStatus::Partial;
-        }
-        if envelope.completeness == "complete" {
-            envelope.completeness = "partial".into();
-        }
+        mark_search_omitted(envelope);
     }
     if envelope_bytes(envelope) > hard_bytes {
         envelope.warnings = vec!["output_hard_truncated".into()];
@@ -257,13 +252,31 @@ fn omit_lower_source_quote(envelope: &mut McpResultEnvelope) -> bool {
     envelope.items.evidence.remove(index);
     envelope.next_refs.retain(|existing| *existing != reference);
     envelope.next_refs.insert(0, reference);
-    if envelope.completeness == "complete" {
-        envelope.completeness = "partial".into();
-    }
+    true
+}
+
+fn mark_search_omitted(envelope: &mut McpResultEnvelope) {
+    envelope.truncated = true;
     if envelope.status == McpStatus::Ok {
         envelope.status = McpStatus::Partial;
     }
-    true
+    if envelope.completeness == "complete" {
+        envelope.completeness = "partial".into();
+    }
+}
+
+fn note_trimmed_item(next_refs: &mut Vec<String>, item: &McpItem, action: McpAction) {
+    let reference = if action == McpAction::Search {
+        item.object_revision_ref.as_ref().or(item.object_ref.as_ref())
+    } else {
+        item.object_ref.as_ref()
+    };
+    if let Some(reference) = reference
+        && next_refs.len() < 32
+        && !next_refs.contains(reference)
+    {
+        next_refs.push(reference.clone());
+    }
 }
 
 fn trim_one_item(envelope: &mut McpResultEnvelope, action: McpAction) -> bool {
@@ -287,16 +300,14 @@ fn trim_one_item(envelope: &mut McpResultEnvelope, action: McpAction) -> bool {
                 keep -= 1;
             }
             text.truncate(keep);
+            if action == McpAction::Search {
+                note_trimmed_item(&mut envelope.next_refs, item, action);
+            }
             return true;
         }
         if let Some(index) = partition.iter().rposition(trimmable) {
             let removed = partition.remove(index);
-            if let Some(reference) = removed.object_ref
-                && envelope.next_refs.len() < 32
-                && !envelope.next_refs.contains(&reference)
-            {
-                envelope.next_refs.push(reference);
-            }
+            note_trimmed_item(&mut envelope.next_refs, &removed, action);
             return true;
         }
     }
