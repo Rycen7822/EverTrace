@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    evidence::{CaptureCompleteness, EventTimeProvenance, EvidenceSurface},
+    evidence::{CaptureCompleteness, EvidenceSurface},
     ids::{
         AnyPublicId, ExecutionLaneId, JobId, OperationId, RepositoryId, SourceObservationId,
         TaskId, WorkEpisodeId, WorkstreamId, WorktreeId,
@@ -1447,16 +1447,7 @@ impl GroundedEvidenceView {
         if !self.conflicts.is_empty() || left.conflicted || right.conflicted {
             return Some(comparison);
         }
-        let span_observation = |candidate: &SearchCandidate| {
-            let (observation, _, _) =
-                EvidenceSurface::parse_candidate_ref(&candidate.candidate_id)?;
-            (candidate.row_variant == SearchCandidateVariant::EvidenceSurface
-                && candidate.source_ref.parse::<SourceObservationId>().ok() == Some(observation))
-            .then_some(observation)
-        };
-        let same_observation = domain == TemporalOrdering::EventTime
-            && span_observation(left).is_some_and(|source| span_observation(right) == Some(source));
-        if left_index == right_index || same_observation {
+        if left_index == right_index {
             let known = match domain {
                 TemporalOrdering::SourceSequence => left.source_sequence.is_some(),
                 TemporalOrdering::Supersession => left.revision_order.is_some(),
@@ -1464,16 +1455,13 @@ impl GroundedEvidenceView {
                     .validity_interval
                     .as_ref()
                     .is_some_and(|validity| validity.validate().is_ok()),
-                TemporalOrdering::EventTime => {
-                    left.source_time == right.source_time
-                        && left.source_time.as_ref().is_some_and(|position| {
-                            position.validate()
-                                && matches!(
-                                    position.provenance,
-                                    Some(EventTimeProvenance::SourceTimestamp { .. })
-                                )
-                        })
-                }
+                TemporalOrdering::EventTime => left.source_time.as_ref().is_some_and(|position| {
+                    position.validate()
+                        && matches!(
+                            position.provenance,
+                            Some(crate::evidence::EventTimeProvenance::SourceTimestamp { .. })
+                        )
+                }),
             };
             if known {
                 comparison.ordering_basis = domain.basis();
@@ -2530,7 +2518,7 @@ impl SourceSequencePosition {
 pub struct SourceTimePosition {
     pub event_time_us: i64,
     pub recorded_at_us: i64,
-    pub provenance: Option<EventTimeProvenance>,
+    pub provenance: Option<crate::evidence::EventTimeProvenance>,
 }
 
 impl SourceTimePosition {
@@ -2545,7 +2533,7 @@ impl SourceTimePosition {
     }
 
     fn event_window(&self) -> Option<(i128, i128)> {
-        let EventTimeProvenance::SourceTimestamp {
+        let crate::evidence::EventTimeProvenance::SourceTimestamp {
             uncertainty_us: Some(uncertainty),
             ..
         } = self.provenance?
