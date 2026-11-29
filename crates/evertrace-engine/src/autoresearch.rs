@@ -4562,18 +4562,17 @@ fn process_work_command(
         let linked = episode::link_attempt_to_episode(attempt, &episode, snapshot.frontier)
             .map_err(map_error)?;
         episode.attempt_ids.push(linked.attempt_id);
-        let bindings = if facts.observations.get(&source).is_some_and(|observation| {
-            evertrace_capture::process_source::is_work_revision(
-                observation.source_revision.as_str(),
-            )
+        // Pin the admitted opening Operation with the Phase. Run selection can then use the
+        // resolved binding without waiting for another source scan. The Attempt stays Proposed.
+        let bindings = match current_binding.filter(|binding| {
+            source_owns_stream(binding, stream, &source_ref)
+                && binding.primary_binding.episode_id.is_none()
         }) {
-            // This observed invocation opened this Phase; its strategy is still only Proposed.
-            let binding = current_binding
-                .filter(|binding| source_owns_stream(binding, stream, &source_ref))
-                .ok_or(AutoresearchError::EvidenceIncomplete)?;
-            vec![episode::link_binding_to_episode(binding, &episode).map_err(map_error)?]
-        } else {
-            vec![]
+            Some(binding) => {
+                vec![episode::link_binding_to_episode(binding, &episode).map_err(map_error)?]
+            }
+            None if anchor.ordinary_work => return Err(AutoresearchError::EvidenceIncomplete),
+            None => vec![],
         };
         return episode::activate_episode(context, stream, episode, vec![linked], bindings)
             .map(Some)
