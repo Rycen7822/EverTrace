@@ -507,7 +507,9 @@ impl McpActionService {
             snapshot,
         };
         match action {
-            McpServiceAction::Search => self.search(request_id, scope, input).await,
+            // Ordinary Search and explicit Work reads are dispatched before this match.
+            McpServiceAction::Search if input == "@due" => self.search_due(request_id, scope).await,
+            McpServiceAction::Search => Ok(scope_unresolved(request_id)),
             McpServiceAction::Get => self.get(request_id, scope, input).await,
             McpServiceAction::Add => self.add(request_id, scope, input, refs).await,
             McpServiceAction::Organize => self.organize(request_id, scope, input, refs).await,
