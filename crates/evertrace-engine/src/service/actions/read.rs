@@ -2320,12 +2320,6 @@ impl McpActionService {
                 .degraded_reasons
                 .insert("project_policy_support_unavailable".into());
         }
-        let mut completeness = match found.completeness {
-            RetrievalCompleteness::Complete => "complete",
-            RetrievalCompleteness::Partial => "partial",
-            RetrievalCompleteness::Conflicted => "conflicted",
-            RetrievalCompleteness::Unknown => "unknown",
-        };
         let trimmed = [
             "search_access_window_exhausted",
             "evidence_channel_budget_exhausted",
@@ -2361,38 +2355,49 @@ impl McpActionService {
                 .degraded_reasons
                 .contains("read_access_frontier_changed")
             || found.projection_frontier < found.authoritative_frontier;
-        let status = if unproven {
-            if completeness == "complete" {
-                completeness = "partial";
-            }
-            McpServiceStatus::Partial
-        } else if found.candidates.is_empty() {
-            McpServiceStatus::NoMatch
-        } else if found.completeness == RetrievalCompleteness::Conflicted {
-            McpServiceStatus::Conflict
-        } else if found.degraded_reasons.is_empty() {
-            McpServiceStatus::Ok
-        } else if found.degraded_reasons.len() == 1
-            && found.degraded_reasons.contains("source_retrieval_partial")
-        {
-            // An incomplete source in a healthy index is still readable evidence.
-            if completeness == "complete" {
-                completeness = "partial";
-            }
-            McpServiceStatus::Partial
-        } else {
-            McpServiceStatus::DegradedIndex
-        };
         let mut omitted_refs = found.omitted_refs;
         omitted_refs.extend(classification_omitted);
         omitted_refs.retain(|reference| !blocked_candidates.contains(reference.as_str()));
-        let status = if omitted_refs.is_empty() {
-            status
-        } else {
-            if completeness == "complete" {
-                completeness = "partial";
-            }
+        // Only a failed index read is an index fault. Neither an incomplete quote nor
+        // an empty candidate set from a failed channel establishes a healthy search.
+        let index_failed = [
+            "fts_unavailable",
+            "evidence_fts_unavailable",
+            "evidence_structured_unavailable",
+            "structured_channel_unavailable",
+            "normative_channel_unavailable",
+            "recall_source_channel_unavailable",
+            "target_anchor_channel_unavailable",
+            "relation_target_channel_unavailable",
+            "relation_channel_unavailable",
+            "named_gap_channel_unavailable",
+        ]
+        .iter()
+        .any(|reason| found.degraded_reasons.contains(*reason));
+        let status = if unproven || !omitted_refs.is_empty() {
             McpServiceStatus::Partial
+        } else if found.completeness == RetrievalCompleteness::Conflicted
+            && !found.candidates.is_empty()
+        {
+            McpServiceStatus::Conflict
+        } else if index_failed {
+            McpServiceStatus::DegradedIndex
+        } else if !found.degraded_reasons.is_empty() {
+            McpServiceStatus::Partial
+        } else if found.candidates.is_empty() {
+            McpServiceStatus::NoMatch
+        } else {
+            McpServiceStatus::Ok
+        };
+        let completeness = match (found.completeness, status) {
+            (
+                RetrievalCompleteness::Complete,
+                McpServiceStatus::Partial | McpServiceStatus::DegradedIndex,
+            )
+            | (RetrievalCompleteness::Partial, _) => "partial",
+            (RetrievalCompleteness::Complete, _) => "complete",
+            (RetrievalCompleteness::Conflicted, _) => "conflicted",
+            (RetrievalCompleteness::Unknown, _) => "unknown",
         };
         McpServiceResult {
             request_id,
