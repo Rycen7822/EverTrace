@@ -102,6 +102,7 @@
   {{ text_list('显式放弃证据', value.explicit_abandon_refs) }}
 </section>
 {{ text_list('操作归属修订', value.work_binding_revision_refs, record_kind='work_binding', exact_revision=true) }}
+{{ text_list('此修订保存的集成记录', value.integration_event_refs, record_kind='integration_event', exact_revision=true) }}
 {{ text_list('局部结果证据', value.local_outcome_refs) }}
 {{ text_list('父级验证证据', value.parent_verification_refs) }}
 {{ text_list('结果引用', value.outcome_refs) }}
