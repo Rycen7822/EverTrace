@@ -1134,7 +1134,13 @@ impl ProductionSearch {
         let mut temporal_positions = BTreeMap::new();
         let mut supported = BTreeSet::new();
         let mut restricted = false;
-        let clock_sources = super::named_clock_sources(&context.query_facets);
+        let mut archive_sources = super::named_clock_sources(&context.query_facets);
+        archive_sources.extend(
+            super::read_context::source_bridge_targets(&context.query_facets)
+                .into_iter()
+                .flatten()
+                .map(|(_, id)| id.to_string()),
+        );
         let cas_dir = access.writer.read_handle().data_dir().join("cas");
         let mut temporal_operands = TemporalOperandReview::default();
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
@@ -1189,7 +1195,7 @@ impl ProductionSearch {
                 OfferedRead::Evidence(source) => {
                     let verified = if source_time {
                         async {
-                            let archive = clock_sources
+                            let archive = archive_sources
                                 .contains(&source)
                                 .then_some((cas_dir.as_path(), &mut *archive_budget));
                             let receipt = access.checked_source_receipt(&source, archive).await?;
@@ -1219,7 +1225,7 @@ impl ProductionSearch {
                     target.insert(reference);
                 }
                 Err(ErrorCode::Untrusted) => restricted = true,
-                Err(ErrorCode::NotFound) if clock_sources.contains(&reference) => {
+                Err(ErrorCode::NotFound) if archive_sources.contains(&reference) => {
                     temporal_operands.unavailable_archives.insert(reference);
                 }
                 Err(_) => unavailable = true,
@@ -1583,6 +1589,7 @@ impl ProductionSearch {
                 let frontier = snapshot.frontier();
                 drop(snapshot);
                 let read = scoped.access;
+                let (cas_dir, archive_budget) = scoped.archive;
                 let witnesses = async {
                     let ids = read
                         .writer
@@ -1599,11 +1606,22 @@ impl ProductionSearch {
                         return None;
                     }
                     let mut proved = BTreeMap::new();
+                    let mut missing_archive = false;
                     for id in ids {
                         let reference = id.to_string();
-                        let receipt = match read.checked_source_receipt(&reference, None).await {
+                        let receipt = match read
+                            .checked_source_receipt(
+                                &reference,
+                                Some((cas_dir, &mut *archive_budget)),
+                            )
+                            .await
+                        {
                             Ok(receipt) => receipt,
                             Err(ErrorCode::Untrusted) => continue,
+                            Err(ErrorCode::NotFound) => {
+                                missing_archive = true;
+                                continue;
+                            }
                             Err(_) => return None,
                         };
                         if receipt.source_instance_id != source || receipt.source_revision != middle
@@ -1625,14 +1643,19 @@ impl ProductionSearch {
                             },
                         );
                     }
-                    Some(proved)
+                    Some((proved, missing_archive))
                 };
                 // Keep the nested archive/access future off the daemon worker's stack.
-                if let Ok(Some(proved)) = deadline.run(Box::pin(witnesses)).await
-                    && !proved.is_empty()
+                if let Ok(Some((proved, missing_archive))) = deadline.run(Box::pin(witnesses)).await
                 {
-                    revision_bridge = Some((endpoint, proved.keys().cloned().collect()));
-                    positions.extend(proved);
+                    if !proved.is_empty() {
+                        revision_bridge = Some((endpoint, proved.keys().cloned().collect()));
+                        positions.extend(proved);
+                    } else if missing_archive {
+                        result
+                            .degraded_reasons
+                            .insert("search_relation_source_unavailable".into());
+                    }
                 }
                 snapshot = deadline
                     .run(self.index.snapshot_after_validated_frontier(frontier))
