@@ -666,21 +666,23 @@ fn source_target(reference: &str) -> bool {
     source_target_observation(reference).is_some()
 }
 
-fn reference_excluded(exclusions: &[String], reference: &str) -> bool {
+pub(crate) fn reference_excluded(exclusions: &[String], reference: &str) -> bool {
     exclusions.iter().any(|value| value == reference)
         || evertrace_domain::evidence::EvidenceSurface::parse_candidate_ref(reference)
             .is_some_and(|(source, _, _)| exclusions.contains(&source.to_string()))
 }
 
-/// Named clock operands are checked against their original archives, not just the projected timestamp.
-pub(crate) fn named_clock_sources(facets: &QueryFacetSet) -> std::collections::BTreeSet<String> {
-    if facets.parse_status != FacetParseStatus::Complete
-        || facets.polarity != Polarity::Positive
-        || !facets.relation_requirements.is_empty()
-        || !matches!(facets.temporal_qualifiers.as_slice(), [qualifier]
+/// Check named time and source replacement operands against their original archives.
+pub(crate) fn named_temporal_archive_sources(
+    facets: &QueryFacetSet,
+) -> std::collections::BTreeSet<String> {
+    let event_time = facets.parse_status == FacetParseStatus::Complete
+        && facets.polarity == Polarity::Positive
+        && facets.relation_requirements.is_empty()
+        && matches!(facets.temporal_qualifiers.as_slice(), [qualifier]
             if qualifier.is_event_time() || matches!(qualifier,
-                TemporalQualifier::OrderBy { domain: TemporalOrdering::EventTime }))
-    {
+                TemporalQualifier::OrderBy { domain: TemporalOrdering::EventTime }));
+    if !event_time && read_context::source_bridge_targets(facets).is_none() {
         return Default::default();
     }
     let mut sources = std::collections::BTreeSet::new();

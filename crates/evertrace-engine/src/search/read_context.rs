@@ -7,7 +7,7 @@ use std::{
 
 use evertrace_domain::{
     error::ErrorCode,
-    evidence::{EvidenceSurface, SourceInstanceId, SourceReceipt, SourceRevision},
+    evidence::{SourceInstanceId, SourceReceipt, SourceRevision},
     ids::{ExperimentRunId, OperationId, RepositoryId, SourceObservationId, WorktreeId},
     query::{
         ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MemoryScopeSelection,
@@ -3392,13 +3392,10 @@ pub(crate) fn source_bridge_targets(
     let [left, right] = facets.target_anchors.as_slice() else {
         return None;
     };
-    let resolve = |target: &str| {
-        target
-            .parse()
-            .ok()
-            .or_else(|| EvidenceSurface::parse_candidate_ref(target).map(|(id, _, _)| id))
-    };
-    Some([(left, resolve(left)?), (right, resolve(right)?)])
+    Some([
+        (left, super::source_target_observation(left)?),
+        (right, super::source_target_observation(right)?),
+    ])
 }
 
 /// Both read scopes use the same two-hop replacement rule, independent of witness transport.

@@ -4561,13 +4561,7 @@ impl HumanGovernanceService {
                 Err(_) => unavailable = true,
             }
         }
-        let mut temporal_sources = crate::search::named_clock_sources(facets);
-        temporal_sources.extend(
-            replacement_targets
-                .into_iter()
-                .flatten()
-                .map(|(_, id)| id.to_string()),
-        );
+        let temporal_sources = crate::search::named_temporal_archive_sources(facets);
         let mut revision_bridge = None;
         if work_path.is_none() && !temporal_sources.is_empty() {
             let check_metadata = query.selection != MemoryScopeSelection::All
@@ -4612,7 +4606,10 @@ impl HumanGovernanceService {
                 }
             }
             if let Some(targets) = replacement_targets
-                && targets.iter().all(|(_, id)| offered(&id.to_string()))
+                && targets.iter().all(|(reference, id)| {
+                    !crate::search::reference_excluded(&facets.explicit_exclusions, reference)
+                        && offered(&id.to_string())
+                })
                 && let Some((endpoint, witnesses)) =
                     source_revision_bridge(&index, &refs, targets, deadline)
             {

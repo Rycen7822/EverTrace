@@ -1134,13 +1134,7 @@ impl ProductionSearch {
         let mut temporal_positions = BTreeMap::new();
         let mut supported = BTreeSet::new();
         let mut restricted = false;
-        let mut archive_sources = super::named_clock_sources(&context.query_facets);
-        archive_sources.extend(
-            super::read_context::source_bridge_targets(&context.query_facets)
-                .into_iter()
-                .flatten()
-                .map(|(_, id)| id.to_string()),
-        );
+        let archive_sources = super::named_temporal_archive_sources(&context.query_facets);
         let cas_dir = access.writer.read_handle().data_dir().join("cas");
         let mut temporal_operands = TemporalOperandReview::default();
         let checks_remaining = SEARCH_ACCESS_WINDOW.saturating_sub(offered.len());
