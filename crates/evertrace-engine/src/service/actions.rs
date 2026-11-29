@@ -404,6 +404,27 @@ impl McpActionService {
                 {
                     return Ok(scope_unresolved(request_id));
                 }
+                if binding.workspace != evertrace_codex::binding::PublicWorkspace::Active {
+                    let Some(repository) = anchor.as_ref().and_then(|anchor| anchor.repository_id)
+                    else {
+                        return Ok(scope_unresolved(request_id));
+                    };
+                    if binding.mechanism != McpScopeMechanism::ExactClaim {
+                        return Ok(scope_unresolved(request_id));
+                    }
+                    // An explicit scope remains in force when there is no active Work binding.
+                    if let Some(rejected) = Box::pin(self.rejected_search_shard(
+                        request_id,
+                        &binding,
+                        repository,
+                        binding.repository_report.as_deref(),
+                        deadline,
+                    ))
+                    .await?
+                    {
+                        return Ok(rejected);
+                    }
+                }
                 return Box::pin(
                     self.passive_source_read(request_id, action, binding, input, refs),
                 )

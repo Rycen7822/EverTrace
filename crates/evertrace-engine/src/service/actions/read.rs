@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, future::Future, pin::Pin};
 use evertrace_domain::{
     error::ErrorCode,
     evidence::EvidenceSurface,
+    ids::RepositoryId,
     query::{
         ScopeBoundary, SearchCandidate, SearchCandidateVariant, TemporalOrdering, TemporalQualifier,
     },
@@ -128,6 +129,49 @@ impl McpActionService {
                 .map(|(row, _)| row.to_owned()),
         );
         Ok(blocked)
+    }
+
+    pub(super) async fn rejected_search_shard(
+        &self,
+        request_id: RequestId,
+        binding: &McpResolvedScope,
+        repository: RepositoryId,
+        report: Option<&evertrace_codex::HostProbeReport>,
+        deadline: std::time::Instant,
+    ) -> Result<Option<McpServiceResult>, McpServiceError> {
+        let expires = tokio::time::Instant::from_std(deadline);
+        let check = crate::repository::blocked_repositories_before(
+            &self.writer,
+            BTreeSet::from([repository]),
+            report,
+            self.runtime_snapshot.effective_config_hash,
+            deadline,
+        );
+        let outcome = tokio::time::timeout_at(expires, Box::pin(check)).await;
+        let (status, completeness, reason) = match outcome {
+            Ok(result) if tokio::time::Instant::now() < expires => {
+                if result.map_err(|_| McpServiceError::Store)?.is_empty() {
+                    return Ok(None);
+                }
+                (
+                    McpServiceStatus::Untrusted,
+                    "unknown",
+                    "repository_read_restricted",
+                )
+            }
+            _ => (
+                McpServiceStatus::Partial,
+                "partial",
+                "search_deadline_exhausted",
+            ),
+        };
+        Ok(Some(empty_result(
+            request_id,
+            status,
+            &scope_label_for_binding(binding),
+            completeness,
+            [reason],
+        )))
     }
 
     pub(super) fn normal_search(
@@ -488,39 +532,18 @@ impl McpActionService {
                 filters.scope,
                 Some(ScopeBoundary::Repository { .. } | ScopeBoundary::Worktree { .. })
             );
-        if explicit_shard && let Some(repository) = scope.anchor.repository_id {
-            // Gate the named shard before matching, even when the query would yield no candidates.
-            let expires = tokio::time::Instant::from_std(method_deadline);
-            let check = crate::repository::blocked_repositories_before(
-                &self.writer,
-                BTreeSet::from([repository]),
+        if explicit_shard
+            && let Some(repository) = scope.anchor.repository_id
+            && let Some(rejected) = Box::pin(self.rejected_search_shard(
+                request_id,
+                &scope.binding,
+                repository,
                 repository_report,
-                self.runtime_snapshot.effective_config_hash,
                 method_deadline,
-            );
-            let blocked = match tokio::time::timeout_at(expires, Box::pin(check)).await {
-                Ok(result) if tokio::time::Instant::now() < expires => {
-                    result.map_err(|_| McpServiceError::Store)?
-                }
-                _ => {
-                    return ready(empty_result(
-                        request_id,
-                        McpServiceStatus::Partial,
-                        &label,
-                        "partial",
-                        ["search_deadline_exhausted"],
-                    ));
-                }
-            };
-            if !blocked.is_empty() {
-                return ready(empty_result(
-                    request_id,
-                    McpServiceStatus::Untrusted,
-                    &label,
-                    "unknown",
-                    ["repository_read_restricted"],
-                ));
-            }
+            ))
+            .await?
+        {
+            return ready(rejected);
         }
         let read_access = SearchReadAccess {
             writer: &self.writer,
