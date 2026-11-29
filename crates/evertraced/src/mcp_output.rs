@@ -244,7 +244,7 @@ fn omit_lower_source_quote(envelope: &mut McpResultEnvelope) -> bool {
         return false;
     };
     let Some(reference) = item
-        .source_revision_ref
+        .object_revision_ref
         .clone()
         .filter(|_| sources.next().is_some())
     else {
