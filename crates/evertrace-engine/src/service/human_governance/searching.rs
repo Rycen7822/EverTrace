@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 57;
+const SEARCH_HIT_ORDER_REVISION: u32 = 58;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -1215,8 +1215,9 @@ struct SearchHitCursor {
     relation_archive_sources: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "AssignmentInputs::is_empty")]
     assignment_inputs: AssignmentInputs,
-    after: Option<HumanSearchHit>,
-    remaining: Vec<HumanSearchHit>,
+    after: Option<String>,
+    // Earlier hits still belong to the same permission-checked candidate boundary.
+    window: Vec<HumanSearchHit>,
     layer: RetrievalLayer,
     completeness: RetrievalCompleteness,
     reasons: BTreeSet<String>,
@@ -1257,18 +1258,20 @@ impl SearchHitCursor {
         key: &evertrace_capture::DeviceKey,
         binding: &[u8],
     ) -> Result<(Vec<HumanSearchHit>, HumanSearchHitPage), HumanGovernanceError> {
-        let split = self.remaining.len().min(usize::from(limit));
-        let rest = self.remaining.split_off(split);
-        let hits = std::mem::replace(&mut self.remaining, rest);
-        self.after = hits.last().cloned();
-        let pending = |id: &String| {
-            self.after
-                .iter()
-                .chain(&self.remaining)
-                .any(|hit| hit.candidate_id == *id)
+        let start = match &self.after {
+            None => 0,
+            Some(after) => {
+                self.window
+                    .iter()
+                    .position(|hit| hit.candidate_id == *after)
+                    .ok_or(HumanGovernanceError::InvalidInput)?
+                    + 1
+            }
         };
-        self.assignment_inputs.retain(|id, _| pending(id));
-        let next_cursor = if self.remaining.is_empty() {
+        let end = (start + usize::from(limit)).min(self.window.len());
+        let hits = self.window[start..end].to_vec();
+        self.after = hits.last().map(|hit| hit.candidate_id.clone());
+        let next_cursor = if end == self.window.len() {
             None
         } else {
             let bytes = serde_json::to_vec(&self).map_err(|_| HumanGovernanceError::Store)?;
@@ -1332,8 +1335,10 @@ fn finish_search_page(
         .latency_us_remaining
         .min(latency_remaining(deadline));
     if let Some(((paging, binding), ((frontier, data_identity), projection_version))) = paging
-        && let Some(remaining) = page.hit_window.take()
+        && let Some(window) = page.hit_window.take()
     {
+        let mut assignment_inputs = inputs.assignment_inputs;
+        assignment_inputs.retain(|id, _| window.iter().any(|hit| hit.candidate_id == *id));
         let mut cursor = SearchHitCursor {
             frontier,
             data_identity,
@@ -1343,9 +1348,9 @@ fn finish_search_page(
             blocked_task_shards: inputs.blocked_task_shards,
             relation_archive_budget: inputs.relation_archive_budget,
             relation_archive_sources: inputs.relation_archive_sources,
-            assignment_inputs: inputs.assignment_inputs,
+            assignment_inputs,
             after: None,
-            remaining,
+            window,
             layer: page.result.layer,
             completeness: page.result.completeness,
             reasons: page.result.degraded_reasons.clone(),
@@ -3236,9 +3241,8 @@ impl HumanGovernanceService {
         let revisions: BTreeSet<_> = proof.revisions().map(String::as_str).collect();
         if proof.archive_sources != cursor.relation_archive_sources
             || !cursor
-                .after
+                .window
                 .iter()
-                .chain(&cursor.remaining)
                 .all(|hit| revisions.contains(hit.access_reference()))
         {
             return Ok(false);
@@ -3516,7 +3520,7 @@ impl HumanGovernanceService {
         let work_plan = scoped_search_plan(query.selection, &query.text, &query.facets, &index);
         let mut lineage_checks = BTreeSet::new();
         let mut wiki_hits = BTreeSet::new();
-        for hit in cursor.after.iter().chain(&cursor.remaining) {
+        for hit in &cursor.window {
             if !matches!(
                 work_plan.as_ref(),
                 Some(ScopedSearchPlan::Relation(
@@ -3714,9 +3718,8 @@ impl HumanGovernanceService {
                     })
                     .filter(|_| {
                         cursor
-                            .after
+                            .window
                             .iter()
-                            .chain(&cursor.remaining)
                             .all(|hit| hit.object_kind.as_deref() != Some("wiki_projection"))
                             && cursor.assignment_inputs.is_empty()
                             && cursor.inherited_repository.is_none()
