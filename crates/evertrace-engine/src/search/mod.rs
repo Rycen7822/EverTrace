@@ -506,6 +506,14 @@ impl WorkRelation {
         ))
     }
 
+    fn single_operand<T: std::str::FromStr>(
+        targets: &[String],
+        relation: impl FnOnce(T) -> Self,
+    ) -> Result<Self, ()> {
+        let [target] = targets else { return Err(()) };
+        target.parse().map(relation).map_err(|_| ())
+    }
+
     pub(crate) fn parse(input: &str, targets: &[String]) -> Result<Option<Self>, ()> {
         let phrase = input.trim().trim_end_matches('?').trim_end();
         let verification = phrase.eq_ignore_ascii_case("trace worktree transition verification");
@@ -583,25 +591,20 @@ impl WorkRelation {
             };
             return Ok(Some(Self::Research(relation)));
         }
-        let relation = explicit_relation_target(input, targets, "trace task workstreams")
-            .map(Self::TaskWorkstream)
-            .or_else(|| {
-                explicit_relation_target(input, targets, "trace workstream episode")
-                    .map(Self::WorkstreamEpisode)
-            })
-            .or_else(|| {
-                explicit_relation_target(input, targets, "trace episode attempt")
-                    .map(Self::EpisodeAttempt)
-            })
-            .or_else(|| {
-                explicit_relation_target(input, targets, "trace workstream attempt")
-                    .map(Self::WorkstreamAttempt)
-            })
-            .or_else(|| {
-                explicit_relation_target(input, targets, "trace operation binding")
-                    .map(Self::OperationBinding)
-            });
-        Ok(relation)
+        let relation = if phrase.eq_ignore_ascii_case("trace task workstreams") {
+            Self::single_operand(targets, Self::TaskWorkstream)?
+        } else if phrase.eq_ignore_ascii_case("trace workstream episode") {
+            Self::single_operand(targets, Self::WorkstreamEpisode)?
+        } else if phrase.eq_ignore_ascii_case("trace episode attempt") {
+            Self::single_operand(targets, Self::EpisodeAttempt)?
+        } else if phrase.eq_ignore_ascii_case("trace workstream attempt") {
+            Self::single_operand(targets, Self::WorkstreamAttempt)?
+        } else if phrase.eq_ignore_ascii_case("trace operation binding") {
+            Self::single_operand(targets, Self::OperationBinding)?
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(relation))
     }
 
     pub(crate) fn kinds(self) -> &'static [&'static str] {
