@@ -625,12 +625,23 @@ impl McpActionService {
             .iter()
             .map(|candidate| candidate.candidate_id.clone())
             .collect::<BTreeSet<_>>();
+        // Recheck at most one continuation per answer slot, under the original deadline.
+        let continuation_refs = found
+            .omitted_refs
+            .iter()
+            .filter(|reference| {
+                !candidate_ids.contains(*reference) && reference.parse::<RevisionId>().is_ok()
+            })
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>();
         let mut candidate_references = candidate_ids.clone();
         candidate_references.extend(
             selected_candidates
                 .iter()
                 .map(|candidate| candidate.source_ref.clone()),
         );
+        candidate_references.extend(continuation_refs.iter().cloned());
         let has_procedure = selected_candidates
             .iter()
             .any(|candidate| candidate.object_kind.as_deref() == Some("procedure_revision"));
@@ -648,7 +659,7 @@ impl McpActionService {
                     .await
                     .map_err(|_| McpServiceError::Store)?,
             )
-        } else if candidate_ids.is_empty() {
+        } else if candidate_references.is_empty() {
             None
         } else {
             Some(
@@ -1040,7 +1051,7 @@ impl McpActionService {
                 .filter_map(|item| item.object_revision_ref.as_deref())
                 .collect::<BTreeSet<_>>();
             if relation_view {
-                if let Some(mut grounded) = page.grounded_view
+                if let Some(grounded) = page.grounded_view
                     && (!grounded.candidate_set.candidate_refs.is_empty()
                         || (source_sequence && operand_gaps_reviewed))
                     && grounded
@@ -1062,8 +1073,6 @@ impl McpActionService {
                         };
                         found.degraded_reasons.insert(reason.into());
                     }
-                    // Only the returned candidates crossed the final access check.
-                    grounded.omitted_refs.clear();
                     view = Some(Box::new(grounded));
                 }
             } else {
@@ -1097,12 +1106,42 @@ impl McpActionService {
             }
         }
         if !found.omitted_refs.is_empty() {
-            // Report the budget limit without disclosing unchecked references or implying a denial.
             found.omitted_refs.clear();
             found.degraded_reasons.insert("retrieval_budget_exhausted".into());
             if found.completeness == RetrievalCompleteness::Complete {
                 found.completeness = RetrievalCompleteness::Partial;
             }
+            if same_frontier
+                && review_frontier == read_access.frontier
+                && found.projection_frontier == review_frontier
+            {
+                for reference in continuation_refs {
+                    let Ok(Some((row, _))) = select_object_row_rows(review_rows, &reference) else {
+                        continue;
+                    };
+                    if row.object_kind.as_deref() != Some("atom_revision")
+                        || row.current_revision_id.as_deref() != Some(reference.as_str())
+                    {
+                        continue;
+                    }
+                    let Some(atom) = row.object_id.as_deref() else {
+                        continue;
+                    };
+                    let readable = if atom_revision_history {
+                        Box::pin(read_access.check_revision(&reference)).await
+                    } else {
+                        Box::pin(read_access.check_current(atom, &reference, "atom_revision")).await
+                    };
+                    if readable.is_ok() {
+                        found.omitted_refs.insert(reference);
+                    }
+                }
+            }
+        }
+        if let Some(grounded) = &mut view {
+            grounded
+                .omitted_refs
+                .retain(|reference| found.omitted_refs.contains(reference));
         }
         let mut result = Self::search_result_from_review(
             request_id,
@@ -2241,7 +2280,9 @@ impl McpActionService {
         }
         if !omitted_refs.is_empty() {
             status = McpServiceStatus::Partial;
-            completeness = "partial";
+            if completeness == "complete" {
+                completeness = "partial";
+            }
         }
         McpServiceResult {
             request_id,
