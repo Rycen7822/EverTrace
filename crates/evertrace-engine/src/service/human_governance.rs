@@ -2519,72 +2519,125 @@ impl HumanGovernanceService {
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let command_id = CommandId::from_uuid(request_id.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
-        let committed = self
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        let receipt = || {
+            self.competing_selection_receipt(
+                command_id,
+                expected_frontier,
+                expected_group_revision_id,
+                chosen_attempt_id,
+                deadline,
+            )
+        };
+        if let Some(outcome) = receipt().await? {
+            return Ok(outcome);
+        }
+        let outcome = self
+            .apply_competing_selection(
+                request_id,
+                expected_frontier,
+                expected_group_revision_id,
+                chosen_attempt_id,
+                deadline,
+            )
+            .await?;
+        if matches!(
+            outcome,
+            HumanActionOutcome::Conflict { .. } | HumanActionOutcome::Unavailable { .. }
+        ) && let Some(committed) = receipt().await?
+        {
+            return Ok(committed);
+        }
+        Ok(outcome)
+    }
+
+    async fn competing_selection_receipt(
+        &self,
+        command_id: CommandId,
+        expected_frontier: u64,
+        expected_group_revision_id: RevisionId,
+        chosen_attempt_id: AttemptId,
+        deadline: std::time::Instant,
+    ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
+        let Some(committed) = self
             .writer
             .committed_command(command_id)
             .await
-            .map_err(|_| HumanGovernanceError::Store)?;
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(None);
+        };
+        let frontier = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+            .frontier;
+        let source = expected_group_revision_id.to_string();
+        let hidden = || {
+            if expected_frontier != frontier {
+                HumanActionOutcome::Conflict {
+                    current_revision_ref: None,
+                }
+            } else {
+                COMPETING_ACTION_UNAVAILABLE
+            }
+        };
+        if !self
+            .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &source, deadline)
+            .await?
+        {
+            return Ok(Some(hidden()));
+        }
+        let ([JournalPayload::CompetingAttemptGroupRecorded(group)], [audit_event_ref]) =
+            (committed.payloads.as_slice(), committed.event_ids.as_slice())
+        else {
+            return Err(HumanGovernanceError::Store);
+        };
+        if group.predecessor_revision_id != Some(expected_group_revision_id)
+            || group.resolution_status != CompetingResolutionStatus::Selected
+            || group.selected_attempt_id != Some(chosen_attempt_id)
+        {
+            return Err(HumanGovernanceError::Store);
+        }
+        let revision = group.revision_id.to_string();
+        if !self
+            .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &revision, deadline)
+            .await?
+        {
+            return Ok(Some(hidden()));
+        }
+        Ok(Some(HumanActionOutcome::Applied {
+            current_revision_ref: revision,
+            audit_event_ref: audit_event_ref.clone(),
+        }))
+    }
+
+    async fn apply_competing_selection(
+        &self,
+        request_id: RequestId,
+        expected_frontier: u64,
+        expected_group_revision_id: RevisionId,
+        chosen_attempt_id: AttemptId,
+        deadline: std::time::Instant,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let snapshot = self
             .writer
             .project()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
         let source = expected_group_revision_id.to_string();
         let stale = expected_frontier != snapshot.frontier;
-        let hidden = if stale {
-            HumanActionOutcome::Conflict {
-                current_revision_ref: None,
-            }
-        } else {
-            COMPETING_ACTION_UNAVAILABLE
-        };
         if !self
             .work_action_record_readable(snapshot.frontier, COMPETING_GROUP_KIND, &source, deadline)
             .await?
         {
-            return Ok(hidden);
-        }
-        if let Some(committed) = committed {
-            if committed.payloads.len() != 1 {
-                return Err(HumanGovernanceError::Store);
-            }
-            let mut matches = committed.payloads.iter().enumerate().filter_map(
-                |(ordinal, payload)| match payload {
-                    JournalPayload::CompetingAttemptGroupRecorded(group)
-                        if group.predecessor_revision_id == Some(expected_group_revision_id)
-                            && group.resolution_status == CompetingResolutionStatus::Selected
-                            && group.selected_attempt_id == Some(chosen_attempt_id) =>
-                    {
-                        Some((ordinal, group.revision_id))
-                    }
-                    _ => None,
-                },
-            );
-            let (ordinal, revision_id) = matches.next().ok_or(HumanGovernanceError::Store)?;
-            if matches.next().is_some() {
-                return Err(HumanGovernanceError::Store);
-            }
-            let audit_event_ref = committed
-                .event_ids
-                .get(ordinal)
-                .cloned()
-                .ok_or(HumanGovernanceError::Store)?;
-            let revision = revision_id.to_string();
-            if !self
-                .work_action_record_readable(
-                    snapshot.frontier,
-                    COMPETING_GROUP_KIND,
-                    &revision,
-                    deadline,
-                )
-                .await?
-            {
-                return Ok(hidden);
-            }
-            return Ok(HumanActionOutcome::Applied {
-                current_revision_ref: revision,
-                audit_event_ref,
+            return Ok(if stale {
+                HumanActionOutcome::Conflict {
+                    current_revision_ref: None,
+                }
+            } else {
+                COMPETING_ACTION_UNAVAILABLE
             });
         }
 
@@ -2660,6 +2713,12 @@ impl HumanGovernanceService {
             .await
         {
             Ok(outcome) => outcome,
+            Err(crate::WriterActorError::IdempotencyConflict) => {
+                // A concurrent copy may have compiled a different successor ID for this request.
+                return Ok(HumanActionOutcome::Conflict {
+                    current_revision_ref: None,
+                });
+            }
             Err(crate::WriterActorError::StaleFrontier) => {
                 let latest = self
                     .writer
