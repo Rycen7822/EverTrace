@@ -38,7 +38,7 @@ async def _read_recall_trace(backend, reference, revision, request_id, after):
             or type(cursor["after"]) is not int or not 0 < cursor["after"] < 2**64):
             raise BackendError("invalid_input")
     async with asyncio.timeout(2):
-        metadata = await backend.read_record_window(reference, None)
+        metadata = await backend.read_record_window(reference, revision)
         if metadata["kind"] == "conflict":
             return metadata
         current = metadata["page"]
@@ -53,10 +53,15 @@ async def _read_recall_trace(backend, reference, revision, request_id, after):
         active_request = current["info"]["active_retrieval_request_id"]
         if current["selection"]["revision_ref"] != revision:
             return {"kind":"conflict"}
+        through = current["selection"]["source_event_seq"]
+        if type(through) is not int or not 0 < through <= state["frontier"]:
+            raise BackendError("invalid_read_response")
+        page["through"] = through
         if cursor is not None and (cursor["frontier"] != state["frontier"]
                                    or cursor["data_identity"] != state["data_identity"]):
             return {"kind":"conflict"}
-        result = await backend.read_batch([{"kind":"recall_ledger", "reference":{"stable_key":reference, "revision_ref":None},
+        selected = {"stable_key":reference, "revision_ref":revision}
+        result = await backend.read_batch([{"kind":"recall_ledger", "reference":selected,
             "after":cursor["after"] if cursor else None, "limit":32}], state["frontier"], state["data_identity"])
         if result["kind"] == "conflict":
             return result
@@ -65,7 +70,7 @@ async def _read_recall_trace(backend, reference, revision, request_id, after):
         if item["kind"] != "recall_ledger" or batch["state"] != state:
             raise BackendError("invalid_read_response")
         native = item["page"]
-        if native["reference"] != {"stable_key":reference, "revision_ref":None}:
+        if native["reference"] != selected:
             raise BackendError("invalid_read_response")
         page["state"] = native["content_state"]
         if page["state"] != "ready":
@@ -76,7 +81,7 @@ async def _read_recall_trace(backend, reference, revision, request_id, after):
         last, matched = cursor["after"] if cursor else 0, False
         for event in events:
             seq = event.get("source_event_seq")
-            if type(seq) is not int or not last < seq <= state["frontier"]:
+            if type(seq) is not int or not last < seq <= through:
                 raise BackendError("invalid_read_response")
             last = seq
             if event.get("kind") not in ("need_recorded", "presentation_attempt", "retrieval_outcome"):
@@ -99,7 +104,7 @@ async def _read_recall_trace(backend, reference, revision, request_id, after):
         next_scan = native["next_scan"]
         if next_scan is not None:
             minimum = max(last, cursor["after"] if cursor else 0)
-            if type(next_scan) is not int or not minimum <= next_scan < state["frontier"]:
+            if type(next_scan) is not int or not minimum <= next_scan < through:
                 raise BackendError("invalid_read_response")
             page["next_cursor"] = json.dumps({"algorithm":"recall-ledger-1", "reference":reference, "revision":revision,
                 "request_id":request_id, "frontier":state["frontier"], "data_identity":state["data_identity"], "after":next_scan},
@@ -110,7 +115,7 @@ async def _read_recall_trace(backend, reference, revision, request_id, after):
         # A matching current identity is not a historical event; leave it unknown until read.
         elif request_id is not None and active_request != request_id:
             page["history_state"] = "not_recorded"
-        sealed = await backend.read_record_window(reference, None,
+        sealed = await backend.read_record_window(reference, revision,
             data_identity=state["data_identity"], selection=current["selection"])
         if sealed["kind"] == "conflict" or not _same_page(current, sealed["page"]):
             return {"kind":"conflict"}

@@ -342,7 +342,7 @@ async def read_record_content(backend, reference, frontier, revision, representa
         return {"kind": "conflict"}
     content = _unavailable(current, reference, revision, representation)["content"]
     if info["kind"] == "current_recall":
-        content.update({"current_ledger": True, "ledger_event_seq": selection["source_event_seq"]})
+        content.update({"recall_snapshot": True, "ledger_event_seq": selection["source_event_seq"]})
     if info["kind"] == "current_procedure_effect":
         content.update({"current_effect":True, "projection_watermark":selection["source_event_seq"]})
     if representation == "text" and info["kind"] == "artifact":

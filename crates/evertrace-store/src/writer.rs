@@ -1877,7 +1877,7 @@ impl JournalWriter {
                 None => None,
             };
             let historical = if let Some(revision) = predecessor {
-                match self.historical_work_row(&revision, cancelled, deadline)? {
+                match self.historical_revision_row(&revision, None, cancelled, deadline)? {
                     O::Page(row) => *row,
                     O::TooLarge => return Ok(O::TooLarge),
                     O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
@@ -1953,7 +1953,7 @@ impl JournalWriter {
                 retained,
                 &checkpoint_tools,
                 command_end,
-                |revision| self.historical_work_row(revision, cancelled, deadline),
+                |revision| self.historical_revision_row(revision, None, cancelled, deadline),
                 cancelled,
                 deadline,
             )
@@ -2181,10 +2181,24 @@ impl JournalWriter {
             deadline,
             budget,
         )?;
-        if !matches!(&current, O::Page(context) if context.selected.is_none()) {
+        let recall_need = match (&current, query) {
+            (O::Conflict(_), ExactReadQuery::Record(record))
+                if record.reference.revision_ref.is_some() =>
+            {
+                let key = record.reference.stable_key.as_str();
+                key.strip_prefix("runtime:recall_need:")
+                    .unwrap_or(key)
+                    .parse::<evertrace_domain::ids::RecallNeedId>()
+                    .ok()
+            }
+            _ => None,
+        };
+        if recall_need.is_none()
+            && !matches!(&current, O::Page(context) if context.selected.is_none())
+        {
             return Ok(current);
         }
-        match self.historical_work_row(query.lookup_ref(), cancelled, deadline)? {
+        match self.historical_revision_row(query.lookup_ref(), recall_need, cancelled, deadline)? {
             O::Page(row) if row.is_some() => self.admission_state.stored_fields_context_for_row(
                 *row,
                 state,
@@ -2199,9 +2213,10 @@ impl JournalWriter {
         }
     }
 
-    fn historical_work_row(
+    fn historical_revision_row(
         &self,
         reference: &str,
+        recall_need: Option<evertrace_domain::ids::RecallNeedId>,
         cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<Option<ObjectRow>>, StoreError> {
@@ -2214,10 +2229,13 @@ impl JournalWriter {
         {
             return Ok(O::Page(Box::new(None)));
         }
-        match self
-            .lock_sqlite()?
-            .work_revision(reference, self.frontier(), cancelled, deadline)?
-        {
+        match self.lock_sqlite()?.historical_revision(
+            reference,
+            recall_need,
+            self.frontier(),
+            cancelled,
+            deadline,
+        )? {
             O::Page(row) => {
                 let Some(row) = *row else {
                     return Ok(O::Page(Box::new(None)));
@@ -2237,6 +2255,27 @@ impl JournalWriter {
                         .map_err(|_| StoreError::StoreCorrupt)?
                 {
                     return Err(StoreError::StoreCorrupt);
+                }
+                if let Some(id) = recall_need {
+                    use evertrace_domain::recall::RecallLedgerEvent;
+                    let JournalPayload::RecallLedgerRecorded(event) = payload else {
+                        return Err(StoreError::StoreCorrupt);
+                    };
+                    let RecallLedgerEvent::NeedRecorded { need } = *event else {
+                        return Err(StoreError::StoreCorrupt);
+                    };
+                    if need.recall_need_id != id
+                        || need.revision_id.to_string() != reference
+                        || row.seq > self.frontier()
+                    {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    let selected = crate::projections::selected_need_row(
+                        *need,
+                        row.seq,
+                        crate::projections::PROJECTION_GENERATION,
+                    )?;
+                    return Ok(O::Page(Box::new(Some(selected))));
                 }
                 let revision = match &payload {
                     JournalPayload::TaskRecorded(value) => value.revision_id.to_string(),

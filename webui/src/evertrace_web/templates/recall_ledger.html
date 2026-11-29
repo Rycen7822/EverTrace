@@ -1,5 +1,5 @@
-<h2>当前 Recall 账本</h2>
-<p class="muted">这是已存事件折叠后的当前快照，不是 Need 修订的历史正文，也没有重新判断当前是否 due。</p>
+<h2>Recall 账本快照</h2>
+<p class="muted">修订留空时打开最新版。打开旧修订时，显示它入账时的状态。</p>
 <dl>
   <dt>Need</dt><dd>{{ value.recall_need_id }}</dd>
   <dt>账本快照事件水位</dt><dd>{{ content.ledger_event_seq }}</dd>
@@ -11,8 +11,7 @@
 </dl>
 <p>claimed_for_boundary 只是领取，emitted 不是已展示，host_presented 也不是已采用。
   retrieval_returned 只表示账本记录了检索返回，不证明后续动作或效果。</p>
-<p data-recall-current-snapshot>当前快照不携带逐次请求轨迹；原账本轨迹按实际已存事件读取。
-不从当前状态推测 agent 看过什么。</p>
+<p>逐次请求另见账本轨迹；快照不证明 agent 看过什么。</p>
 <details open>
   <summary>已存归属与事件边界</summary>
   <dl>

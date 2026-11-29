@@ -2546,7 +2546,7 @@ impl EngineService {
             records: Vec::new(),
             next_scan: None,
         };
-        let mut need_id = None;
+        let mut selection = None;
         if let Some(root) = &context.selected {
             let matches = root.row_id == reference.stable_key
                 || root.object_id.as_deref() == Some(reference.stable_key.as_str());
@@ -2561,24 +2561,28 @@ impl EngineService {
                     S::Unavailable
                 }
             } else {
-                need_id = root
+                selection = root
                     .object_id
                     .as_deref()
-                    .and_then(|value| value.parse().ok());
-                if need_id.is_some() {
+                    .and_then(|id| id.parse().ok().map(|id| (id, root.source_event_seq)));
+                if selection.is_some() {
                     S::Ready
                 } else {
                     S::Unavailable
                 }
             };
         }
-        if let Some(need_id) = need_id {
+        if let Some((need_id, through)) = selection {
+            if after.is_some_and(|value| value > through) {
+                return Err(crate::WriterActorError::InvalidInput);
+            }
             match writer
                 .read_handle()
                 .recall_ledger_page(
                     reference.clone(),
                     need_id,
                     after.unwrap_or(0),
+                    through,
                     limit,
                     state.clone(),
                 )

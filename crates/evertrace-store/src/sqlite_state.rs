@@ -678,10 +678,11 @@ impl SqliteState {
         })
     }
 
-    /// On-demand immutable Work lookup. No projection synchronization, statement cache or resident history map.
-    pub(crate) fn work_revision(
+    /// On-demand immutable revision lookup without a resident history map.
+    pub(crate) fn historical_revision(
         &self,
         revision: &str,
+        recall_need: Option<evertrace_domain::ids::RecallNeedId>,
         frontier: u64,
         cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
@@ -699,7 +700,9 @@ impl SqliteState {
                     return Err(StoreError::Io);
                 }
                 // The admitted payload owns revision identity, not the empty logical journal envelope columns.
-                let events = if evertrace_domain::query::parse_worktree_revision(revision).is_some() {
+                let events = if recall_need.is_some() {
+                    ["recall_ledger_recorded_v1"; 2]
+                } else if evertrace_domain::query::parse_worktree_revision(revision).is_some() {
                     ["worktree_instance_recorded_v1"; 2]
                 } else if evertrace_domain::query::parse_transition_revision(revision).is_some() {
                     ["worktree_transition_recorded_v1"; 2]
@@ -716,6 +719,9 @@ impl SqliteState {
                        WHEN event_type='worktree_transition_recorded_v1' THEN \
                          json_extract(payload_json,'$.value.worktree_transition_id') || '@' || \
                          json_extract(payload_json,'$.value.transition_revision') \
+                       WHEN event_type='recall_ledger_recorded_v1' THEN \
+                         CASE WHEN json_extract(payload_json,'$.value.need.recall_need_id') = ?7 \
+                         THEN json_extract(payload_json,'$.value.need.revision_id') END \
                        ELSE json_extract(payload_json,'$.value.revision_id') END = ?1 \
                      END ORDER BY seq LIMIT ?4"
                 ).map_err(|_| StoreError::StoreCorrupt)?;
@@ -723,7 +729,7 @@ impl SqliteState {
                     revision, frontier.to_be_bytes().as_slice(), i64::try_from(crate::projections::READ_DEPENDENCY_BYTES)
                         .map_err(|_| StoreError::StoreCorrupt)?,
                     i64::try_from(crate::projections::READ_DEPENDENCY_LIMIT + 1).map_err(|_| StoreError::StoreCorrupt)?,
-                    events[0], events[1]
+                    events[0], events[1], recall_need.map(|id| id.to_string())
                 ]).map_err(|_| StoreError::StoreCorrupt)?;
                 let mut selected: Option<(u64, Vec<u8>)> = None;
                 let mut matches = 0;

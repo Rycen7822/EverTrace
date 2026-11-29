@@ -507,13 +507,13 @@ impl StoreReadHandle {
         .await
     }
 
-    /// One bounded history page. The caller must authorize the selected current Need;
-    /// this reader never claims it, emits a cue or writes a new request log.
+    /// One bounded history page through the authorized Need selection's journal position.
     pub async fn recall_ledger_page(
         &self,
         reference: evertrace_domain::query::ExactRecordRef,
         need_id: evertrace_domain::ids::RecallNeedId,
         after: u64,
+        through: u64,
         limit: u16,
         state: evertrace_domain::query::ObjectReadState,
     ) -> Result<Option<evertrace_domain::query::RecallLedgerPage>, crate::StoreError> {
@@ -532,8 +532,11 @@ impl StoreReadHandle {
             if frontier != state.frontier || current != state.data_identity {
                 return Ok(None);
             }
+            if after > through || through > frontier {
+                return Err(crate::StoreError::InvalidInput);
+            }
             let data = crate::sqlite_state::read_recall_ledger_page(
-                connection, need_id, after, frontier, limit,
+                connection, need_id, after, through, limit,
             )?;
             cancel.check()?;
             drop(transaction);

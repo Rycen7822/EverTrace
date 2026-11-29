@@ -447,16 +447,17 @@ class Backend:
                 if set(item) != {"kind", "reference", "after", "limit"} or len(items) != 1:
                     raise BackendError("invalid_input")
                 reference, after = item["reference"], item["after"]
-                if (not isinstance(reference, dict) or set(reference) != {"stable_key", "revision_ref"}
-                    or reference["revision_ref"] is not None or not isinstance(reference["stable_key"], str)
-                    or not 0 < len(reference["stable_key"].encode()) <= 512
-                    or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in reference["stable_key"])):
+                if not isinstance(reference, dict) or set(reference) != {"stable_key", "revision_ref"}:
+                    raise BackendError("invalid_input")
+                stable_key, revision = reference["stable_key"], reference["revision_ref"]
+                keys = (stable_key,) if revision is None else (stable_key, revision)
+                if any(not isinstance(key, str) or not 0 < len(key.encode()) <= 512
+                       or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in key) for key in keys):
                     raise BackendError("invalid_input")
                 if after is not None and (type(after) is not int or not 0 <= after < 2**64
                     or frontier is None or identity is None):
                     raise BackendError("invalid_input")
-                value = {"kind":kind, "reference":{"stable_key":reference["stable_key"], "revision_ref":None},
-                         "after":after, "limit":item["limit"]}
+                value = item
             elif kind == "procedure_usages":
                 if (set(item) != {"kind", "procedure_revision_id", "after", "limit"} or len(items) != 1
                     or frontier is None or identity is None or type(item["limit"]) is not int or not 1 <= item["limit"] <= 8

@@ -208,10 +208,7 @@ impl RecallLedgerState {
         let Some((need, seq)) = self.needs.get(&id) else {
             return Ok(None);
         };
-        let mut row = need_row(need.clone(), *seq, generation)?;
-        // Only this finite read adapts the public identity; persisted runtime row shape is unchanged.
-        row.object_id = Some(id.to_string());
-        Ok(Some(row))
+        selected_need_row(need.clone(), *seq, generation).map(Some)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &RecallNeed> {
@@ -418,6 +415,18 @@ impl super::JournalAdmissionState {
         }
         Ok(())
     }
+}
+
+pub(crate) fn selected_need_row(
+    need: RecallNeed,
+    seq: u64,
+    generation: u64,
+) -> Result<ObjectRow, StoreError> {
+    let id = need.recall_need_id;
+    let mut row = need_row(need, seq, generation)?;
+    // Adapt the finite read, not the persisted runtime row.
+    row.object_id = Some(id.to_string());
+    Ok(row)
 }
 
 fn need_row(

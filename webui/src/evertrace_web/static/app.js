@@ -1519,7 +1519,7 @@ function route(name) {
     option.disabled = option.hidden;
   }
   $("work-record-help").textContent = name === "usage"
-    ? "使用记录可指定修订；复核填事件 ID，支持填合同 ID，效果填原键。RecallNeed 显示当前状态。"
+    ? "使用记录和 RecallNeed 可指定原修订；复核填事件 ID，支持填合同 ID，效果填原键。"
     : name === "research"
     ? "选择记录类型并输入 ID；修订留空时读取当前版本。"
     : "可从范围目录选择任务；修订留空时读取当前版本。";

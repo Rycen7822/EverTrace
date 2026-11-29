@@ -139,6 +139,8 @@ pub fn recall_need(
     recall_ledger::need(row)
 }
 
+pub(crate) use recall_ledger::selected_need_row;
+
 /// Decode and validate the current compiled Core membership projection.
 pub fn l3_core_projection(
     row: &ObjectRow,

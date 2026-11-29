@@ -3524,7 +3524,7 @@ pub enum ExactRecordInfo {
     Artifact {
         source: Option<Box<ExactSourceIdentity>>,
     },
-    /// Current folded ledger axes, pinned by selection.source_event_seq; not Need revision history.
+    /// Recall axes at the selected journal position: the folded head or the original Need revision.
     CurrentRecall {
         active_retrieval_request_id: Option<String>,
     },
@@ -3917,7 +3917,9 @@ impl MetadataReadQuery {
                 !reference.stable_key.is_empty()
                     && reference.stable_key.len() <= 512
                     && !reference.stable_key.chars().any(char::is_control)
-                    && reference.revision_ref.is_none()
+                    && reference.revision_ref.as_ref().is_none_or(|revision| {
+                        revision.parse::<crate::revision::RevisionId>().is_ok()
+                    })
                     && (after.is_none()
                         || (batch.expected_frontier.is_some()
                             && batch.expected_data_identity.is_some()))
@@ -4252,7 +4254,7 @@ impl ReferenceMetadataPage {
     }
 }
 
-/// Existing ledger facts under one permission-checked current Need, not a request log.
+/// Existing ledger facts through one authorized Need selection, not a request log.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecallLedgerPage {

@@ -1,7 +1,7 @@
 <button class="button" type="button" data-nav-back hidden>返回上一条记录</button>
 <section class="source-reading">
   <h2>Recall 账本轨迹</h2>
-  <p>{{ page.reference }} · 固定水位 {{ page.frontier }}</p>
+  <p>{{ page.reference }} · 修订 {{ page.revision }}{% if page.through is defined %} · 读至账本序列 {{ page.through }}{% endif %}</p>
   {% if page.request_id %}<p>检索请求：{{ page.request_id }}</p>{% endif %}
   {% if page.state != 'ready' %}
   <p>读取状态：{{ page.state }}。未返回旧轨迹，也不将不可读解释为没有记录。</p>
