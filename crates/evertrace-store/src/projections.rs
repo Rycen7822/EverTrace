@@ -5408,6 +5408,29 @@ fn normal_search_row_matches(row: &ObjectRow, references: &BTreeSet<String>) -> 
             .is_some_and(|value| references.contains(value))
 }
 
+fn referenced_history<'a, T, I: Ord + std::str::FromStr>(
+    references: &BTreeSet<String>,
+    revisions: &BTreeSet<RevisionId>,
+    history: &'a BTreeMap<RevisionId, (T, u64)>,
+    object_id: impl Fn(&T) -> I,
+) -> Vec<&'a (T, u64)> {
+    let aliases = references
+        .iter()
+        .filter_map(|reference| reference.parse::<I>().ok())
+        .collect::<BTreeSet<_>>();
+    if aliases.is_empty() {
+        return revisions.iter().filter_map(|id| history.get(id)).collect();
+    }
+    // An object alias still needs its history. Exact lookups in all other
+    // families stay point reads.
+    history
+        .iter()
+        .filter_map(|(id, entry)| {
+            (revisions.contains(id) || aliases.contains(&object_id(&entry.0))).then_some(entry)
+        })
+        .collect()
+}
+
 impl crate::session_import::SourceObservationS11Facts {
     pub fn select(
         view: &crate::repository::RepositoryCurrentView,
@@ -6558,42 +6581,58 @@ impl JournalAdmissionState {
                 )?);
             }
         }
-        for (revision, (value, seq)) in &self.attempt_revisions {
-            if matches(&revision.to_string()) || matches(&value.attempt_id.to_string()) {
-                rows.push(inbox_work_row(
-                    &JournalPayload::AttemptRecorded(Box::new(value.clone())),
-                    *seq,
-                )?);
-            }
+        let revisions = references
+            .iter()
+            .filter_map(|reference| reference.parse::<RevisionId>().ok())
+            .collect::<BTreeSet<_>>();
+        for (value, seq) in
+            referenced_history(references, &revisions, &self.attempt_revisions, |value| {
+                value.attempt_id
+            })
+        {
+            rows.push(inbox_work_row(
+                &JournalPayload::AttemptRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
         }
-        for (revision, (value, seq)) in &self.experiment_run_revisions {
-            if matches(&revision.to_string()) || matches(&value.run_id.to_string()) {
-                rows.push(experiment_run_row(value.clone(), *seq)?);
-            }
+        for (value, seq) in referenced_history(
+            references,
+            &revisions,
+            &self.experiment_run_revisions,
+            |value| value.run_id,
+        ) {
+            rows.push(experiment_run_row(value.clone(), *seq)?);
         }
-        for (revision, (value, seq)) in &self.result_evidence_revisions {
-            if matches(&revision.to_string()) || matches(&value.result_evidence_id.to_string()) {
-                rows.push(result_evidence_row(value.clone(), *seq)?);
-            }
+        for (value, seq) in referenced_history(
+            references,
+            &revisions,
+            &self.result_evidence_revisions,
+            |value| value.result_evidence_id,
+        ) {
+            rows.push(result_evidence_row(value.clone(), *seq)?);
         }
-        for (revision, (value, seq)) in &self.artifact_revisions {
-            if matches(&revision.to_string()) || matches(&value.work_artifact_id.to_string()) {
-                rows.push(work_artifact_row(value, *seq)?);
-            }
+        for (value, seq) in
+            referenced_history(references, &revisions, &self.artifact_revisions, |value| {
+                value.work_artifact_id
+            })
+        {
+            rows.push(work_artifact_row(value, *seq)?);
         }
-        for (revision, (value, seq)) in &self.atom_revisions {
-            if matches(&revision.to_string()) || matches(&value.atom_id.to_string()) {
-                let mut row = semantic_atom_row(
-                    value,
-                    &JournalPayload::AtomRecorded(Box::new(value.clone())),
-                    *seq,
-                )?;
-                row.support_state = self
-                    .scenario_core
-                    .atom_support_state(value.revision_id)
-                    .map(str::to_owned);
-                rows.push(row);
-            }
+        for (value, seq) in
+            referenced_history(references, &revisions, &self.atom_revisions, |value| {
+                value.atom_id
+            })
+        {
+            let mut row = semantic_atom_row(
+                value,
+                &JournalPayload::AtomRecorded(Box::new(value.clone())),
+                *seq,
+            )?;
+            row.support_state = self
+                .scenario_core
+                .atom_support_state(value.revision_id)
+                .map(str::to_owned);
+            rows.push(row);
         }
 
         for (id, (value, seq)) in self.synthesis.digests() {
