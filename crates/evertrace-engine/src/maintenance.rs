@@ -1847,7 +1847,7 @@ impl BackgroundScheduler {
     async fn resolve_controlled_sources(
         &self,
         current: &CurrentFacts,
-    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+    ) -> Result<(BackgroundProgress, bool), BackgroundSchedulerError> {
         use crate::autoresearch::{
             AutoresearchCommandContext, AutoresearchError, ControlledRunCommand,
             ControlledRunResolver, controlled_source_snapshot,
@@ -1868,7 +1868,7 @@ impl BackgroundScheduler {
             retryable: more,
         };
         if sources.is_empty() {
-            return Ok(outcome);
+            return Ok((outcome, more));
         }
         let report = report_guard.clone();
         drop(report_guard);
@@ -2047,17 +2047,17 @@ impl BackgroundScheduler {
                     outcome.completed = 1;
                     outcome.retryable = true;
                     self.controlled_cursor.lock().await.resume_after(source);
-                    return Ok(outcome);
+                    return Ok((outcome, false));
                 }
                 Err(WriterActorError::StaleFrontier { .. }) => {
                     self.controlled_cursor.lock().await.retry();
                     outcome.retryable = true;
-                    return Ok(outcome);
+                    return Ok((outcome, false));
                 }
                 Err(_) => return Err(BackgroundSchedulerError::Writer),
             }
         }
-        Ok(outcome)
+        Ok((outcome, more))
     }
 
     fn capture_admission(&self) -> (CaptureAdmissionState, bool) {
@@ -2142,24 +2142,25 @@ impl BackgroundScheduler {
             }
         }
         if optional_allowed {
-            // Source-derived Work and Run successors unblock one another. Continue only
-            // after durable progress, then yield to the other lanes after a bounded turn.
+            // A page without a write can still leave candidates ahead. Advance the cursor
+            // within this bounded turn; refresh the facts only after a durable change.
             for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
                 if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
                 {
                     break;
                 }
-                let controlled = self.resolve_controlled_sources(&snapshot).await?;
+                let (controlled, more_sources) = self.resolve_controlled_sources(&snapshot).await?;
                 retryable |= controlled.retryable;
                 completed += controlled.completed;
-                if controlled.completed == 0 {
+                if controlled.completed != 0 {
+                    snapshot = self
+                        .writer
+                        .project_current(true)
+                        .await
+                        .map_err(map_writer)?;
+                } else if !more_sources {
                     break;
                 }
-                snapshot = self
-                    .writer
-                    .project_current(true)
-                    .await
-                    .map_err(map_writer)?;
             }
         }
         if optional_allowed {
