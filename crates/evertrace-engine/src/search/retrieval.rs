@@ -398,10 +398,6 @@ impl<'a> NativeRetrieval<'a> {
         if targets.is_empty() {
             return Ok(Some(snapshot));
         }
-        if access.dispute.is_some() && self.remaining() == 0 {
-            self.degraded("relation_candidate_budget_exhausted");
-            return Ok(Some(snapshot));
-        }
         let mut filter = self.objects.clone();
         filter.object_kind = Some("atom_revision".into());
         // These exact neighbours need their own live grant, not the admitted root set.
@@ -909,9 +905,6 @@ impl<'a> NativeRetrieval<'a> {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let closed_proof = self
-            .relation_read
-            .is_some_and(|read| !kinds.is_empty() && kinds.iter().all(|kind| read.supplies(kind)));
         // A historical predecessor request follows declared updates backwards in time,
         // not every revision that happens to point to the same operand.
         let predecessors = self.context.intent == SearchIntent::HistoryLookup
@@ -947,14 +940,6 @@ impl<'a> NativeRetrieval<'a> {
         const EDGE_LIMIT: usize = 64;
         for _ in 0..hops {
             if kinds.is_empty() || frontier.is_empty() {
-                break;
-            }
-            if self.remaining() == 0
-                && !fixed_revision_operands
-                && !ordinary_dispute
-                && !closed_proof
-            {
-                self.degraded("relation_candidate_budget_exhausted");
                 break;
             }
             self.result.budget.hops_remaining -= 1;
@@ -1070,12 +1055,20 @@ impl<'a> NativeRetrieval<'a> {
                 && kinds
                     .iter()
                     .any(|kind| kind == super::BINDING_EFFECT_RELATION);
+            let admitted = self.references();
             if !fixed_revision_operands && !task_assignment {
                 // Existing witnesses still prove edges but must not take a new candidate's fetch slot.
-                let admitted = self.references();
                 targets.retain(|target| !admitted.contains(target));
             }
-            if !fixed_revision_operands && !targets.is_empty() {
+            // A full candidate set can still prove edges between its members.
+            let fetch = !fixed_revision_operands && !targets.is_empty() && self.remaining() != 0;
+            let budget_blocked = !fixed_revision_operands
+                && !fetch
+                && targets.iter().any(|target| !admitted.contains(target));
+            if budget_blocked {
+                self.degraded("relation_candidate_budget_exhausted");
+            }
+            if fetch {
                 if let Some(access) = access.as_mut().filter(|access| access.discover) {
                     // The scoped index lookup nests the SQL planner under the relation reader.
                     let Some(reopened) =
@@ -1089,7 +1082,7 @@ impl<'a> NativeRetrieval<'a> {
                         .await?;
                 }
             }
-            let refs = self.references();
+            let refs = if fetch { self.references() } else { admitted };
             let proved = |id: &String| {
                 refs.contains(id)
                     && access
@@ -1122,7 +1115,8 @@ impl<'a> NativeRetrieval<'a> {
                         }
                     }
                 } else if let Some(kind) = &edge.relation_kind {
-                    if discover
+                    if budget_blocked
+                        || discover
                         || matches!(
                             kind.as_str(),
                             "episode_to_attempt"
