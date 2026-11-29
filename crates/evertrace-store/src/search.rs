@@ -741,6 +741,21 @@ impl SearchSnapshot {
         Ok(rows.into_values().take(limit).collect())
     }
 
+    /// Fetch at most two exact literal witnesses after hard filters: one to fill
+    /// a gap and a second to disprove uniqueness. FTS tokenization cannot prove either.
+    pub async fn literal_witnesses(
+        &self,
+        literal: &str,
+        mut filter: SearchHardFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchProjectionRow>, StoreError> {
+        if literal.is_empty() || !(1..=2).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        filter.condition_literals.push(literal.to_owned());
+        query_rows(&self.table, filter_sql(&filter), limit, None).await
+    }
+
     pub async fn fts(
         &self,
         query: &str,

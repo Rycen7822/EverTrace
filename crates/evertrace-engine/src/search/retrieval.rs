@@ -1266,8 +1266,6 @@ impl<'a> NativeRetrieval<'a> {
             && self.remaining()
                 >= (if gap.kind == NamedGapKind::TemporalEvidence {
                     1 // Metadata locators describe the same middle revision; fetch at most one candidate body.
-                } else if !discover && self.evidence.is_some() {
-                    4
                 } else {
                     2
                 })
@@ -1281,6 +1279,7 @@ impl<'a> NativeRetrieval<'a> {
                 revision_witnesses.map(|witnesses| witnesses.iter().cloned().collect::<Vec<_>>());
             let mut matches = Vec::new();
             let mut complete_lookup = true;
+            let mut slots = 2; // Two distinct rows suffice to disprove a unique exact witness.
             let mut objects = self.objects.clone();
             if discover {
                 // Newly discovered rows must pass the live admission check.
@@ -1303,26 +1302,30 @@ impl<'a> NativeRetrieval<'a> {
                 .chain(evidence)
             {
                 if identifiers.is_none() {
+                    if slots == 0 {
+                        break;
+                    }
                     filter
                         .condition_literals
                         .extend(self.context.query_facets.condition_literals.iter().cloned());
-                    filter.condition_literals.push(gap.identifier.clone());
                 }
-                // These refs attest one immutable revision, not competing fact entities.
-                let limit = if identifiers.is_some() {
-                    1
-                } else {
-                    self.remaining().min(2)
-                };
                 let lookup = async {
                     if let Some(identifiers) = &identifiers {
-                        snapshot.structured(identifiers, &filter, limit).await
+                        // These refs attest one immutable revision, not competing fact entities.
+                        snapshot.structured(identifiers, &filter, 1).await
                     } else {
-                        snapshot.fts(&gap.identifier, &filter, limit).await
+                        snapshot
+                            .literal_witnesses(&gap.identifier, filter, slots)
+                            .await
                     }
                 };
                 match self.deadline.run(lookup).await {
-                    Ok(Ok(rows)) => matches.extend(rows),
+                    Ok(Ok(rows)) => {
+                        if identifiers.is_none() {
+                            slots -= rows.len();
+                        }
+                        matches.extend(rows);
+                    }
                     Ok(Err(_)) => {
                         complete_lookup = false;
                         self.degraded("named_gap_channel_unavailable");
@@ -1351,6 +1354,11 @@ impl<'a> NativeRetrieval<'a> {
                             .all(|literal| row.text.contains(literal))
                     }
             });
+            if slots == 0 && matches.len() < 2 {
+                // Discarding a row from a full window cannot establish uniqueness.
+                complete_lookup = false;
+                self.degraded("named_gap_lookup_incomplete");
+            }
             if !complete_lookup {
                 matches.clear();
             }
