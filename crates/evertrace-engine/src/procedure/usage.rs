@@ -3390,24 +3390,52 @@ impl ProcedureUsageCurrentView {
         usage: evertrace_domain::ids::ProcedureUsageId,
         after: u64,
         deadline: std::time::Instant,
+        terminal: Option<(
+            &evertrace_domain::work::ExperimentRun,
+            &evertrace_domain::semantic::ResultEvidence,
+        )>,
     ) -> Option<Vec<evertrace_domain::ids::OperationId>> {
+        use evertrace_domain::ids::OperationId;
         if steps.is_empty() {
             return None;
         }
-        let mut selected = Vec::new();
-        let mut previous = after;
+        let mut prefix = Some((after, Vec::<OperationId>::new()));
+        let mut verified = None;
         for step in steps {
-            let window = super::alignment::ActionWindow {
-                text: step.clone(),
-                after_sequence: previous,
-                before_sequence: None,
+            let extend = |(end, path): &(u64, Vec<OperationId>), require_terminal: bool| {
+                let window = super::alignment::ActionWindow {
+                    text: step.clone(),
+                    after_sequence: *end,
+                    before_sequence: None,
+                };
+                let candidate =
+                    self.operation_in_window(attempt, &window, cas, usage, deadline, |id| {
+                        !require_terminal
+                            || terminal.is_some_and(|(run, result)| {
+                                self.operation_matches_result(id, run, result)
+                            })
+                    })?;
+                let mut path = path.clone();
+                path.push(candidate);
+                Some((self.operation_end(&self.operations[&candidate].0), path))
             };
-            let candidate =
-                self.operation_in_window(attempt, &window, cas, usage, &selected, deadline)?;
-            selected.push(candidate);
-            previous = self.operation_end(&self.operations[&candidate].0);
+            if terminal.is_some() {
+                // Keep the earliest complete prefix both with and without a terminal match.
+                // An unanchored prefix cannot displace the later proof for the actual Run.
+                verified = [
+                    verified.as_ref().and_then(|path| extend(path, false)),
+                    prefix.as_ref().and_then(|path| extend(path, true)),
+                ]
+                .into_iter()
+                .flatten()
+                .min_by_key(|(end, _)| *end);
+            }
+            prefix = prefix.as_ref().and_then(|path| extend(path, false));
+            if prefix.is_none() && verified.is_none() {
+                return None;
+            }
         }
-        Some(selected)
+        if terminal.is_some() { verified } else { prefix }.map(|(_, path)| path)
     }
 
     fn matching_windows(
@@ -3423,8 +3451,14 @@ impl ProcedureUsageCurrentView {
         }
         let mut selected = Vec::new();
         for window in windows {
-            selected
-                .push(self.operation_in_window(attempt, window, cas, usage, &selected, deadline)?);
+            selected.push(self.operation_in_window(
+                attempt,
+                window,
+                cas,
+                usage,
+                deadline,
+                |id| !selected.contains(id),
+            )?);
         }
         Some(selected)
     }
@@ -3435,14 +3469,14 @@ impl ProcedureUsageCurrentView {
         window: &super::alignment::ActionWindow,
         cas: &evertrace_capture::CasStore,
         usage: evertrace_domain::ids::ProcedureUsageId,
-        used: &[evertrace_domain::ids::OperationId],
         deadline: std::time::Instant,
+        allowed: impl Fn(&evertrace_domain::ids::OperationId) -> bool,
     ) -> Option<evertrace_domain::ids::OperationId> {
         self.operations
             .values()
+            .take_while(|_| std::time::Instant::now() < deadline)
             .filter(|(operation, _)| {
-                std::time::Instant::now() < deadline
-                    && !used.contains(&operation.operation_id)
+                allowed(&operation.operation_id)
                     && operation.input_source_observation_refs.iter().all(|id| {
                         self.observation_seqs
                             .get(id)
@@ -3470,6 +3504,7 @@ impl ProcedureUsageCurrentView {
         operation
             .result_source_observation_refs
             .iter()
+            .chain(&operation.input_source_observation_refs)
             .filter_map(|id| self.observation_seqs.get(id).map(|(seq, _)| *seq))
             .max()
             .unwrap_or(0)
@@ -3664,6 +3699,7 @@ impl ProcedureUsageCurrentView {
                 usage_id,
                 0,
                 deadline,
+                None,
             ) else {
                 return Ok(None);
             };
@@ -3674,9 +3710,6 @@ impl ProcedureUsageCurrentView {
             .map(|id| self.operation_end(&self.operations[id].0))
             .max()
             .unwrap_or(0);
-        let verification = self
-            .matching_operations(attempt, &draft.done.verify, cas, usage_id, after, deadline)
-            .unwrap_or_default();
         let mut request = ProcedureUsageAdvance {
             usage_id,
             stage: ProcedureUsageStage::Action,
@@ -3697,7 +3730,7 @@ impl ProcedureUsageCurrentView {
             && trace.current().is_some_and(|state| {
                 draft.completion_expr.evaluate(state, trace.previous()) == ConstraintTruth::True
             });
-        if complete && !verification.is_empty() {
+        if complete && !draft.done.verify.is_empty() {
             for reference in &attempt.outcome_refs {
                 if let Ok(id) = reference.parse::<RevisionId>()
                     && let Some(result) = self.results.get(&id)
@@ -3710,29 +3743,28 @@ impl ProcedureUsageCurrentView {
                     && result.verifier_receipt.as_ref().is_some_and(|receipt| {
                         receipt.status == evertrace_domain::semantic::VerifierStatus::Passed
                     })
-                    && self
-                        .runs
-                        .get(&result.experiment_run_id)
-                        .is_some_and(|(run, _)| {
-                            run.revision_id == result.experiment_run_revision_id
-                                && run.attempt_id == Some(attempt.attempt_id)
-                                && run.observability
-                                    == evertrace_domain::work::RunObservability::Full
-                                && run.execution_status
-                                    == evertrace_domain::work::RunExecutionStatus::Completed
-                                && run.contract_validity
-                                    == evertrace_domain::work::RunContractValidity::Valid
-                                && verification.iter().any(|operation_id| {
-                                    self.operation_matches_result(operation_id, run, result)
-                                })
-                        })
+                    && let Some((run, _)) = self.runs.get(&result.experiment_run_id)
+                    && run.revision_id == result.experiment_run_revision_id
+                    && run.attempt_id == Some(attempt.attempt_id)
+                    && run.observability == evertrace_domain::work::RunObservability::Full
+                    && run.execution_status == evertrace_domain::work::RunExecutionStatus::Completed
+                    && run.contract_validity == evertrace_domain::work::RunContractValidity::Valid
+                    && let Some(verification) = self.matching_operations(
+                        attempt,
+                        &draft.done.verify,
+                        cas,
+                        usage_id,
+                        after,
+                        deadline,
+                        Some((run, result)),
+                    )
                 {
                     request.evidence_refs.push(reference.clone());
+                    merge_sorted(&mut request.verification_operation_refs, verification);
                 }
             }
             if !request.evidence_refs.is_empty() {
                 request.stage = ProcedureUsageStage::Outcome;
-                request.verification_operation_refs = verification;
                 request
                     .verification_episode_revision_ids
                     .push(episode.revision_id);
