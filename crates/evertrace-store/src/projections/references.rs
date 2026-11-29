@@ -535,6 +535,21 @@ impl JournalAdmissionState {
         let mut unrecorded_results = BTreeSet::new();
         if let Some(JournalPayload::AttemptRecorded(attempt)) = payload.as_ref() {
             let fence = fence()?;
+            for id in &attempt.execution_lane_ids {
+                refs.remove(&id.to_string());
+                let Some(head) = self.execution_lanes.get(id) else {
+                    continue;
+                };
+                let Some((lane, _)) =
+                    revision_at(head, fence, &mut budget, cancelled, deadline, |lane| {
+                        lane.predecessor_revision
+                            .and_then(|version| self.execution_lane_revisions.get(&(*id, version)))
+                    })?
+                else {
+                    return Ok(O::TooLarge);
+                };
+                refs.insert(format!("{id}@{}", lane.lane_revision));
+            }
             for id in &attempt.worktree_transition_refs {
                 refs.remove(&id.to_string()); // One exact revision per declared transition, never the live alias.
                 let (head, seq) = self

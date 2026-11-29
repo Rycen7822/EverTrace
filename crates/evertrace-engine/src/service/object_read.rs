@@ -1976,6 +1976,10 @@ impl EngineService {
                                             reference,
                                         )
                                         .is_some()
+                                            || evertrace_domain::query::parse_lane_revision(
+                                                reference,
+                                            )
+                                            .is_some()
                                     })
                             }
                             Some("execution_lane") => record.references.iter().any(|reference| {

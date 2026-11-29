@@ -268,6 +268,8 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
                 and record["references"] == [row["revision_ref"]])
             row["attempt_transition_at_commit"] = (owner == "attempt" and row["object_kind"] == "worktree_transition"
                 and record["references"] == [row["revision_ref"]])
+            row["lane_at_attempt"] = (owner == "attempt" and row["object_kind"] == "execution_lane"
+                and record["references"] == [row["revision_ref"]])
             row["lane_at_receipt"] = owner == "capture_receipt" and row["object_kind"] == "execution_lane"
             row["operation_at_lane"] = owner == "execution_lane" and row["object_kind"] == "operation"
             row["occurrence_at_operation"] = (owner == "operation" and row["object_kind"] == "host_occurrence"
