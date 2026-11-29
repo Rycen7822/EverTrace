@@ -985,6 +985,7 @@ pub struct CompetingResolutionEvidenceView {
     pub integrations: BTreeMap<IntegrationEventId, IntegrationEvent>,
     pub run_revisions: BTreeMap<RevisionId, ExperimentRun>,
     pub current_results: BTreeMap<ResultEvidenceId, ResultEvidence>,
+    pinned_results: BTreeMap<RevisionId, ResultEvidence>,
 }
 
 impl CompetingResolutionEvidenceView {
@@ -1035,6 +1036,7 @@ impl CompetingResolutionEvidenceView {
         }
         let mut integration_ids = BTreeSet::new();
         let mut result_ids = BTreeSet::new();
+        let mut pinned_refs = BTreeSet::new();
         for attempt in attempts {
             attempt.validate().map_err(|_| StoreError::StoreCorrupt)?;
             if attempt.integration_event_refs.len() > Self::MAX_MEMBERS
@@ -1043,13 +1045,16 @@ impl CompetingResolutionEvidenceView {
                 return Err(StoreError::StoreCorrupt);
             }
             integration_ids.extend(attempt.integration_event_refs.iter().copied());
-            result_ids.extend(
-                attempt
-                    .parent_verification_refs
-                    .iter()
-                    .filter_map(|reference| reference.parse::<ResultEvidenceId>().ok()),
-            );
-            if integration_ids.len() > Self::MAX_FACT_IDS || result_ids.len() > Self::MAX_FACT_IDS {
+            for reference in &attempt.parent_verification_refs {
+                if let Ok(id) = reference.parse::<ResultEvidenceId>() {
+                    result_ids.insert(id);
+                } else if reference.parse::<RevisionId>().is_ok() {
+                    pinned_refs.insert(reference.as_str());
+                }
+            }
+            if integration_ids.len() > Self::MAX_FACT_IDS
+                || result_ids.len() + pinned_refs.len() > Self::MAX_FACT_IDS
+            {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -1089,14 +1094,22 @@ impl CompetingResolutionEvidenceView {
                     }
                 }
                 Some("result_evidence") => {
+                    let pinned = row
+                        .current_revision_id
+                        .as_deref()
+                        .is_some_and(|reference| pinned_refs.contains(reference));
                     let Some(id) = row
                         .object_id
                         .as_deref()
                         .and_then(|value| value.parse::<ResultEvidenceId>().ok())
                     else {
+                        if pinned {
+                            return Err(StoreError::StoreCorrupt);
+                        }
                         continue;
                     };
-                    if !result_ids.contains(&id) {
+                    let current = result_ids.contains(&id);
+                    if !pinned && !current {
                         continue;
                     }
                     let payload: JournalPayload = serde_json::from_str(
@@ -1117,10 +1130,20 @@ impl CompetingResolutionEvidenceView {
                     {
                         return Err(StoreError::StoreCorrupt);
                     }
-                    if result_revisions.len() >= Self::MAX_FACT_IDS
-                        || result_revisions
-                            .insert(value.revision_id, (*value, row.source_event_seq))
+                    // A pin needs just its row; only logical IDs need the full chain folded.
+                    if pinned
+                        && view
+                            .pinned_results
+                            .insert(value.revision_id, (*value).clone())
                             .is_some()
+                    {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    if current
+                        && (result_revisions.len() >= Self::MAX_FACT_IDS
+                            || result_revisions
+                                .insert(value.revision_id, (*value, row.source_event_seq))
+                                .is_some())
                     {
                         return Err(StoreError::StoreCorrupt);
                     }
@@ -1137,6 +1160,7 @@ impl CompetingResolutionEvidenceView {
         let run_revision_ids = view
             .current_results
             .values()
+            .chain(view.pinned_results.values())
             .map(|result| result.experiment_run_revision_id)
             .collect::<BTreeSet<_>>();
         if run_revision_ids.len() > Self::MAX_FACT_IDS {
@@ -1185,6 +1209,7 @@ impl CompetingResolutionEvidenceView {
             attempt,
             |id| self.integrations.get(id),
             |id| self.current_results.get(id),
+            |id| self.pinned_results.get(id),
             |id| self.run_revisions.get(id),
         )
     }
@@ -13659,6 +13684,7 @@ impl JournalAdmissionState {
                 .events()
                 .iter()
                 .map(|event| (&event.payload, event.source_kind)),
+            false,
         )
         .map_err(|_| StoreError::InvalidInput)?;
         self.validate_mark_new_attempt_command(
@@ -13974,6 +14000,7 @@ impl JournalAdmissionState {
             rows.iter()
                 .zip(parsed.iter())
                 .map(|(row, (payload, _, _))| (payload, row.source_kind)),
+            true,
         )?;
         self.validate_mark_new_attempt_command(
             rows.iter()
@@ -14494,6 +14521,7 @@ impl JournalAdmissionState {
     fn validate_competing_selected_command<'a>(
         &self,
         payloads: impl IntoIterator<Item = (&'a JournalPayload, SourceKind)>,
+        replay: bool,
     ) -> Result<(), StoreError> {
         let payloads = payloads.into_iter().collect::<Vec<_>>();
         let manual_selected = payloads
@@ -14537,23 +14565,37 @@ impl JournalAdmissionState {
             .get(&chosen)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
-        let evidence = derive_competing_selected_evidence(
-            attempt,
-            |id| self.integration_events.get(id).map(|(value, _)| value),
-            |id| self.result_evidence.get(id).map(|(value, _)| value),
-            |id| {
-                self.experiment_run_revisions
-                    .get(id)
-                    .map(|(value, _)| value)
-            },
-        )
-        .ok_or(StoreError::StoreCorrupt)?;
-        if selected.resolution_evidence_refs
-            != competing_selected_resolution_refs(current, &evidence)
-        {
-            return Err(StoreError::StoreCorrupt);
+        let matches = |include_exact| {
+            derive_competing_selected_evidence(
+                attempt,
+                |id| self.integration_events.get(id).map(|(value, _)| value),
+                |id| self.result_evidence.get(id).map(|(value, _)| value),
+                |id| {
+                    if include_exact {
+                        self.result_evidence_revisions
+                            .get(id)
+                            .map(|(value, _)| value)
+                    } else {
+                        None
+                    }
+                },
+                |id| {
+                    self.experiment_run_revisions
+                        .get(id)
+                        .map(|(value, _)| value)
+                },
+            )
+            .is_some_and(|refs| {
+                selected.resolution_evidence_refs
+                    == competing_selected_resolution_refs(current, &refs)
+            })
+        };
+        // Older commands did not derive evidence from pinned revisions, even when the Attempt had them.
+        if matches(true) || replay && matches(false) {
+            Ok(())
+        } else {
+            Err(StoreError::StoreCorrupt)
         }
-        Ok(())
     }
 
     fn validate_mark_new_attempt_command<'a>(
@@ -17390,6 +17432,7 @@ fn derive_competing_selected_evidence<'a>(
     attempt: &Attempt,
     mut integration: impl FnMut(&IntegrationEventId) -> Option<&'a IntegrationEvent>,
     mut result: impl FnMut(&ResultEvidenceId) -> Option<&'a ResultEvidence>,
+    mut result_revision: impl FnMut(&RevisionId) -> Option<&'a ResultEvidence>,
     mut run: impl FnMut(&RevisionId) -> Option<&'a ExperimentRun>,
 ) -> Option<Vec<String>> {
     if attempt.adoption_status != AttemptAdoptionStatus::Integrated
@@ -17424,17 +17467,20 @@ fn derive_competing_selected_evidence<'a>(
         .iter()
         .any(|event| !event.kind.ancestry_based());
     let mut verified_destinations = BTreeSet::new();
-    let mut result_ids = BTreeSet::new();
-    for result_id in attempt
-        .parent_verification_refs
-        .iter()
-        .filter_map(|reference| reference.parse::<ResultEvidenceId>().ok())
-    {
-        let Some(result) = result(&result_id) else {
+    let mut result_refs = BTreeSet::new();
+    for reference in &attempt.parent_verification_refs {
+        // A logical Result ID binds its current revision; a pinned revision UUID must be read exact.
+        let selected = if let Ok(id) = reference.parse::<ResultEvidenceId>() {
+            result(&id).filter(|value| value.result_evidence_id == id)
+        } else if let Ok(id) = reference.parse::<RevisionId>() {
+            result_revision(&id).filter(|value| value.revision_id == id)
+        } else {
+            None
+        };
+        let Some(result) = selected else {
             continue;
         };
         if result.validate().is_err()
-            || result.result_evidence_id != result_id
             || result.result_scope != ResultScope::Complete
             || result.completeness != EvidenceCompleteness::Complete
             || result.parser_receipt.status != ParserStatus::Parsed
@@ -17466,10 +17512,10 @@ fn derive_competing_selected_evidence<'a>(
             verified_destinations.insert(run.code_snapshot_id);
         }
         if verifies_git_destination || has_patch_transfer {
-            result_ids.insert(result.result_evidence_id);
+            result_refs.insert(reference.clone());
         }
     }
-    if result_ids.is_empty() {
+    if result_refs.is_empty() {
         return None;
     }
 
@@ -17480,7 +17526,7 @@ fn derive_competing_selected_evidence<'a>(
                 || verified_destinations.contains(&event.destination_snapshot_id)
         })
         .map(|event| event.integration_event_id.to_string())
-        .chain(result_ids.iter().map(ToString::to_string))
+        .chain(result_refs)
         .collect::<Vec<_>>();
     refs.sort();
     refs.dedup();
@@ -23260,7 +23306,10 @@ mod tests {
             .insert(result_revision_id, (result.clone(), 1));
         assert!(
             state
-                .validate_competing_selected_command([(&selected_payload, SourceKind::Manual)])
+                .validate_competing_selected_command(
+                    [(&selected_payload, SourceKind::Manual)],
+                    false
+                )
                 .is_ok()
         );
 
@@ -23272,7 +23321,10 @@ mod tests {
             vec!["reason:unresolved".into(), integration_id.to_string()];
         let forged_payload = JournalPayload::CompetingAttemptGroupRecorded(Box::new(forged));
         assert_eq!(
-            state.validate_competing_selected_command([(&forged_payload, SourceKind::Manual)]),
+            state.validate_competing_selected_command(
+                [(&forged_payload, SourceKind::Manual)],
+                false
+            ),
             Err(StoreError::StoreCorrupt)
         );
 
@@ -23280,11 +23332,17 @@ mod tests {
         empty.competing_groups.insert(group_id, (open, 1));
         assert!(
             empty
-                .validate_competing_selected_command([(&selected_payload, SourceKind::System,)])
+                .validate_competing_selected_command(
+                    [(&selected_payload, SourceKind::System)],
+                    false
+                )
                 .is_ok()
         );
         assert_eq!(
-            empty.validate_competing_selected_command([(&selected_payload, SourceKind::Manual,)]),
+            empty.validate_competing_selected_command(
+                [(&selected_payload, SourceKind::Manual)],
+                false
+            ),
             Err(StoreError::StoreCorrupt)
         );
         let attempt_payload = JournalPayload::AttemptRecorded(Box::new(attempt));
@@ -23292,13 +23350,16 @@ mod tests {
         let run_payload = JournalPayload::ExperimentRunRecorded(Box::new(run));
         let result_payload = JournalPayload::ResultEvidenceRecorded(Box::new(result));
         assert_eq!(
-            empty.validate_competing_selected_command([
-                (&attempt_payload, SourceKind::System),
-                (&integration_payload, SourceKind::System),
-                (&run_payload, SourceKind::System),
-                (&result_payload, SourceKind::System),
-                (&selected_payload, SourceKind::Manual),
-            ]),
+            empty.validate_competing_selected_command(
+                [
+                    (&attempt_payload, SourceKind::System),
+                    (&integration_payload, SourceKind::System),
+                    (&run_payload, SourceKind::System),
+                    (&result_payload, SourceKind::System),
+                    (&selected_payload, SourceKind::Manual),
+                ],
+                false,
+            ),
             Err(StoreError::StoreCorrupt)
         );
     }

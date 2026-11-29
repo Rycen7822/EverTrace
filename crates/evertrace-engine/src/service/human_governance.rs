@@ -2659,8 +2659,12 @@ impl HumanGovernanceService {
             | crate::work::WorkIdentityError::ScopeUnresolved => HumanGovernanceError::InvalidInput,
             crate::work::WorkIdentityError::Store(_) => HumanGovernanceError::Store,
         })?;
-        let (group, command) = match resolution {
-            CompetingSelectedResolution::Revision { group, command } => (group, command),
+        let (group, command, objective_refs) = match resolution {
+            CompetingSelectedResolution::Revision {
+                group,
+                command,
+                objective_refs,
+            } => (group, command, objective_refs),
             CompetingSelectedResolution::Conflict {
                 current_revision_id,
             } => {
@@ -2676,12 +2680,12 @@ impl HumanGovernanceService {
                 return Ok(HumanActionOutcome::Unavailable { reason });
             }
         };
-        // The selected successor introduces proof endpoints not necessarily present on the predecessor.
         let mut archive = crate::search::read_context::RelationArchiveBudget::default();
         if !self
             .competing_evidence_readable(
                 snapshot.frontier,
                 &group.resolution_evidence_refs,
+                &objective_refs,
                 &mut archive,
                 deadline,
             )
@@ -2781,6 +2785,7 @@ impl HumanGovernanceService {
             .competing_evidence_readable(
                 frontier,
                 &selection.group.resolution_evidence_refs,
+                &[],
                 &mut archive,
                 deadline,
             )
@@ -2793,6 +2798,7 @@ impl HumanGovernanceService {
             if self
                 .competing_evidence_readable(
                     frontier,
+                    &candidate.evidence_refs,
                     &candidate.evidence_refs,
                     &mut archive,
                     deadline,
@@ -2819,13 +2825,17 @@ impl HumanGovernanceService {
         &self,
         frontier: u64,
         references: &[String],
+        objective_refs: &[String],
         archive: &mut crate::search::read_context::RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         for reference in references {
+            // Inherited explanations can also be UUIDs. Only derived proof refs name exact Results here.
+            let exact_result = reference.parse::<RevisionId>().is_ok()
+                && objective_refs.binary_search(reference).is_ok();
             let kind = if reference.parse::<IntegrationEventId>().is_ok() {
                 "integration_event"
-            } else if reference.parse::<ResultEvidenceId>().is_ok() {
+            } else if reference.parse::<ResultEvidenceId>().is_ok() || exact_result {
                 "result_evidence"
             } else {
                 continue; // An inherited explanation is not an objective endpoint.

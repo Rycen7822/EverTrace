@@ -49,6 +49,7 @@ pub(crate) enum CompetingSelectedResolution {
     Revision {
         group: Box<CompetingAttemptGroup>,
         command: JournalCommand,
+        objective_refs: Vec<String>,
     },
     Conflict {
         current_revision_id: RevisionId,
@@ -671,7 +672,7 @@ pub(crate) fn resolve_competing_selected(
     };
     let candidate = selection
         .candidates
-        .iter()
+        .into_iter()
         .find(|candidate| candidate.attempt_id == chosen_attempt_id)
         .ok_or(WorkIdentityError::InvalidInput)?;
     let mut evidence_refs = selection.group.resolution_evidence_refs.clone();
@@ -706,6 +707,7 @@ pub(crate) fn resolve_competing_selected(
     Ok(CompetingSelectedResolution::Revision {
         group: Box::new(group),
         command,
+        objective_refs: candidate.evidence_refs,
     })
 }
 
