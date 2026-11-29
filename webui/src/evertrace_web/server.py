@@ -25,7 +25,9 @@ from .usage import (
     SUPPORT_DETAIL_KINDS, USAGE_DETAIL_KINDS, read_procedure_detail, read_recall_trace, read_support_detail, read_usage_detail,
 )
 from .content import DETAIL_KINDS, NATIVE_DETAIL_KINDS, read_record_content, read_record_detail, read_source_content
-from .sources import read_revisions, read_source_catalog, read_source_archive, read_source_detail, read_source_links
+from .sources import (
+    read_attempt_verifiers, read_revisions, read_source_archive, read_source_catalog, read_source_detail, read_source_links,
+)
 from .scopes import read_scopes
 from .memories import read_memories, read_overview
 
@@ -840,6 +842,14 @@ class App:
                         reader = read_support_detail
                     result = await reader(self.backend, payload["reference"], frontier,
                         payload["revision"], payload["object_kind"])
+                    if kind == "attempt" and result.get("items"):
+                        attempt = result["items"][0]["semantic_detail"]["content"]
+                        if attempt and any(_uuid7(pin) for pin in attempt["value"]["parent_verification_refs"]):
+                            verifiers = await read_attempt_verifiers(self.backend, result)
+                            if verifiers is None:
+                                result = {"kind": "conflict"}
+                            else:
+                                attempt["verifier_results"] = verifiers
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")

@@ -218,10 +218,10 @@ async def read_source_detail(backend, reference, frontier, revision, object_kind
         "revision_ref":revision, "evidence_detail":evidence, "source_context":context, "source_state":state}]}
 
 
-async def read_source_links(backend, reference, frontier, revision, after=None, limit=32):
+async def read_source_links(backend, reference, frontier, revision, after=None, limit=32, *, data_identity=None):
     if type(limit) is not int or not 1 <= limit <= 32:
         raise BackendError("invalid_input")
-    expected, identity = _read_boundary(frontier, None)
+    expected, identity = _read_boundary(frontier, data_identity)
     position, bound = None, {"stable_key":reference, "revision_ref":revision}
     if after is not None:
         cursor = _decode_cursor(after)
@@ -233,8 +233,8 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
             raise BackendError("invalid_input")
         position = cursor["position"]
     item = {"kind":"references", "reference":bound, "after":position, "limit":limit}
-    # The first page chooses the current watermark of an exact immutable source; a continuation keeps it fixed.
-    result = await backend.read_batch([item], expected if position is not None else None, identity)
+    # A standalone first page may choose a watermark; a continuation or embedded view keeps its boundary.
+    result = await backend.read_batch([item], expected if identity is not None else None, identity)
     if result["kind"] == "conflict":
         return result
     batch = result["page"]
@@ -291,6 +291,19 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
         "unavailable":unavailable, "matching_count":page["matching_count"], "next_cursor":next_cursor,
         "count_basis":{"unit":"direct_reference_result", "accuracy":"exact" if page["matching_count"] is not None else "unknown",
                        "time_kind":"current", "range":{"reference":bound}}}
+
+
+async def read_attempt_verifiers(backend, detail):
+    frontier, identity = detail["read_boundary"]
+    item = detail["items"][0]
+    links = await read_source_links(backend, item["stable_key"], frontier, item["revision_ref"], data_identity=identity)
+    if links["kind"] == "conflict" or links["status"] == "access_denied":
+        return None
+    pins = set(item["semantic_detail"]["content"]["value"]["parent_verification_refs"])
+    return {
+        row["revision_ref"]: row["object_ref"] for row in links["items"]
+        if row["attempt_result_at_commit"] and row["revision_ref"] in pins
+    }
 
 
 def _archive_progress(query, facts):
