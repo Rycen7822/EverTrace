@@ -1250,8 +1250,8 @@ impl<'a> NativeRetrieval<'a> {
                     && revision_bridge.is_some_and(|(endpoint, _)| endpoint == gap.identifier)
                     && self.result.budget.hops_remaining >= 2))
             && gap.validate_follow_up().is_ok()
-            // Packing must not manufacture a missing operand or a unique delta.
-            && (hit_window.is_none() || self.result.omitted_refs.is_empty())
+            // A partial first round cannot establish a unique follow-up.
+            && self.result.omitted_refs.is_empty()
             && self.result.budget.follow_ups_remaining > 0
             && access.as_ref().filter(|access| access.discover).is_none_or(|access| {
                 access.checks_remaining >= 2
