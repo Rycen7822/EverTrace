@@ -1281,6 +1281,14 @@ impl ProductionSearch {
             .as_micros()
             .try_into()
             .unwrap_or(u64::MAX);
+        if context.budget.latency_us_remaining == 0 {
+            return Ok(without_scope(deadline_result(
+                context,
+                "search_deadline_exhausted",
+                frontiers.0,
+                frontiers.1,
+            )));
+        }
         if (atom_time || source_only || count_unit.is_some()) && frontiers.0 != frontiers.1 {
             return Ok(without_scope(deadline_result(
                 context,
@@ -1851,10 +1859,16 @@ impl ProductionSearch {
                 .read_evidence(&snapshot, scoped_lexical_query(&context), &[])
                 .await?;
         }
-        if !matches!(deadline.run(snapshot.is_current()).await, Ok(Ok(true))) {
+        let unavailable = match deadline.run(snapshot.is_current()).await {
+            Ok(Ok(true)) => None,
+            Ok(Ok(false)) => Some("read_access_frontier_changed"),
+            Ok(Err(_)) => Some("search_access_unavailable"),
+            Err(()) => Some("search_deadline_exhausted"),
+        };
+        if let Some(reason) = unavailable {
             return Ok(deadline_result(
                 context,
-                "read_access_frontier_changed",
+                reason,
                 snapshot.frontier(),
                 snapshot.authoritative_frontier(),
             ));

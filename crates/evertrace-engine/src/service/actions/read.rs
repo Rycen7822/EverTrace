@@ -2226,6 +2226,8 @@ impl McpActionService {
         .iter()
         .any(|reason| found.degraded_reasons.contains(*reason));
         let unproven = trimmed
+            || found.completeness == RetrievalCompleteness::Unknown
+            || found.budget.latency_us_remaining == 0
             || [
                 "search_target_unresolved",
                 "search_relation_unresolved",
@@ -2249,6 +2251,9 @@ impl McpActionService {
                 .contains("read_access_frontier_changed")
             || found.projection_frontier < found.authoritative_frontier;
         let mut status = if unproven {
+            if completeness == "complete" {
+                completeness = "partial";
+            }
             McpServiceStatus::Partial
         } else if found.candidates.is_empty() {
             McpServiceStatus::NoMatch
