@@ -922,6 +922,23 @@ impl JournalWriter {
             .session_import_contexts(self.frontier(), after, limit)
     }
 
+    /// Nominate a bounded prefix cohort from the existing byte-range index; this grants no read access.
+    pub fn search_source_prefix_roots(
+        &self,
+        frontier: u64,
+        anchor: evertrace_domain::ids::SourceObservationId,
+        through: u64,
+        limit: usize,
+    ) -> Result<Option<BTreeSet<evertrace_domain::ids::SourceObservationId>>, StoreError> {
+        if limit == 0 || limit > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
+            return Err(StoreError::InvalidInput);
+        }
+        if frontier != self.frontier() {
+            return Ok(None);
+        }
+        self.admission_state.search_source_prefix_roots(anchor, through, limit)
+    }
+
     pub fn session_import_prefix_page(
         &self,
         request: &crate::SessionImportPrefixRequest,

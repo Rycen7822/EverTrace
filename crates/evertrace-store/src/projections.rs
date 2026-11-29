@@ -10111,6 +10111,32 @@ impl JournalAdmissionState {
         })
     }
 
+    pub(crate) fn search_source_prefix_roots(
+        &self,
+        anchor: SourceObservationId,
+        through: u64,
+        limit: usize,
+    ) -> Result<Option<BTreeSet<SourceObservationId>>, StoreError> {
+        let Some((observation, _)) = self.source_observations.get(&anchor) else {
+            return Ok(None);
+        };
+        let (receipt, _) = self
+            .source_receipts
+            .get(&observation.source_receipt_ref)
+            .ok_or(StoreError::StoreCorrupt)?;
+        let key = source_revision_ref(&receipt.source_instance_id, &receipt.source_revision);
+        let known = self.source_ranges.get(&key).ok_or(StoreError::StoreCorrupt)?;
+        let mut roots = BTreeSet::from([anchor]);
+        for id in known.receipt_ids.range(..=through).flat_map(|(_, ids)| ids) {
+            let (member, _) = self.source_receipts.get(id).ok_or(StoreError::StoreCorrupt)?;
+            roots.insert(member.source_observation_id);
+            if roots.len() > limit {
+                return Ok(None);
+            }
+        }
+        Ok(Some(roots))
+    }
+
     pub(crate) fn session_import_prefix_page(
         &self,
         frontier: u64,

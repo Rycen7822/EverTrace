@@ -1,3 +1,4 @@
+use evertrace_domain::ids::SourceObservationId;
 use evertrace_store::{
     BackupError, BackupSummary, CommitOutcome, CommittedCommand, DurableJob, JobStatus,
     JournalCommand, JournalWriter, ObjectDeletionCurrentView, ProjectionSnapshot,
@@ -378,6 +379,14 @@ enum WriterRequest {
         after: Option<String>,
         limit: usize,
         reply: oneshot::Sender<Result<SessionImportSelection, WriterActorError>>,
+    },
+    SearchSourcePrefixRoots {
+        frontier: u64,
+        anchor: SourceObservationId,
+        through: u64,
+        limit: usize,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<Option<BTreeSet<SourceObservationId>>, WriterActorError>>,
     },
     SessionImportPrefixPage {
         request: SessionImportPrefixRequest,
@@ -773,6 +782,29 @@ impl WriterHandle {
             .send(WriterRequest::SessionImportContexts {
                 after,
                 limit,
+                reply,
+            })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub(crate) async fn search_source_prefix_roots(
+        &self,
+        frontier: u64,
+        anchor: SourceObservationId,
+        through: u64,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Option<BTreeSet<SourceObservationId>>, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::SearchSourcePrefixRoots {
+                frontier,
+                anchor,
+                through,
+                limit,
+                deadline,
                 reply,
             })
             .await
@@ -2753,6 +2785,28 @@ async fn run_writer(
                         .ok_or(WriterActorError::Stopped)?
                         .session_import_contexts(after.as_deref(), limit)
                         .map_err(map_store_error);
+                    let _ = reply.send(result);
+                }
+                WriterRequest::SearchSourcePrefixRoots {
+                    frontier,
+                    anchor,
+                    through,
+                    limit,
+                    deadline,
+                    reply,
+                } => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = if Instant::now() >= deadline {
+                        Ok(None)
+                    } else {
+                        writer
+                            .as_ref()
+                            .ok_or(WriterActorError::Stopped)?
+                            .search_source_prefix_roots(frontier, anchor, through, limit)
+                            .map_err(map_store_error)
+                    };
                     let _ = reply.send(result);
                 }
                 WriterRequest::SessionImportPrefixPage { request, reply } => {

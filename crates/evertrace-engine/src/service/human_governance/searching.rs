@@ -1550,13 +1550,15 @@ fn source_sequence_scope(
     })
 }
 
+type SourcePrefixBound = (evertrace_domain::ids::SourceObservationId, u64);
+
 fn source_prefix_bound(
     selection: MemoryScopeSelection,
     raw: &str,
     text: &str,
     facets: &QueryFacetSet,
     protected: &BTreeSet<ProtectedFacet>,
-) -> Option<(evertrace_domain::ids::SourceObservationId, u64)> {
+) -> Option<SourcePrefixBound> {
     let [
         TemporalQualifier::SourceSequenceAtMost {
             source_ref,
@@ -3258,6 +3260,7 @@ impl HumanGovernanceService {
         (raw, text): (&str, &str),
         facets: &QueryFacetSet,
         protected: &BTreeSet<ProtectedFacet>,
+        prefix: Option<SourcePrefixBound>,
         deadline: std::time::Instant,
     ) -> Option<ProjectionSnapshot> {
         if facets.record_states.is_some() || selection == MemoryScopeSelection::Unassigned {
@@ -3280,8 +3283,9 @@ impl HumanGovernanceService {
         }
         let exact_sequence = crate::search::exact_source_sequence_refs(raw, text, facets, protected);
         let ordering = requested_ordering(&facets.temporal_qualifiers);
-        let read_coverage =
-            exact_sequence.is_some() || ordering == Some(TemporalOrdering::SourceSequence);
+        let read_coverage = prefix.is_some()
+            || exact_sequence.is_some()
+            || ordering == Some(TemporalOrdering::SourceSequence);
         let sources = crate::search::exact_source_count_refs(raw, text, facets, protected)
             .or(exact_sequence)
             .or_else(|| crate::search::exact_source_event_refs(raw, text, facets, protected))
@@ -3310,7 +3314,20 @@ impl HumanGovernanceService {
                 }
                 Some(roots)
             });
-        let (anchors, source_only) = if let Some(sources) = sources {
+        let (anchors, source_only) = if let Some((anchor, through)) = prefix {
+            let roots = self
+                .writer
+                .search_source_prefix_roots(
+                    frontier,
+                    anchor,
+                    through,
+                    NATIVE_SEARCH_CANDIDATES as usize,
+                    deadline,
+                )
+                .await
+                .ok()??;
+            (roots.into_iter().map(|id| id.to_string()).collect(), true)
+        } else if let Some(sources) = sources {
             (sources.into_iter().collect::<Vec<_>>(), true)
         } else {
             use evertrace_domain::ids::ExperimentRunId;
@@ -3411,14 +3428,16 @@ impl HumanGovernanceService {
         text: (&str, &str),
         facets: &QueryFacetSet,
         protected: &BTreeSet<ProtectedFacet>,
+        prefix: Option<SourcePrefixBound>,
         deadline: std::time::Instant,
     ) -> Result<Option<ProjectionSnapshot>, HumanGovernanceError> {
-        if let Some(snapshot) = Box::pin(
-            self.exact_search_snapshot(frontier, selection, text, facets, protected, deadline),
+        let exact = Box::pin(
+            self.exact_search_snapshot(frontier, selection, text, facets, protected, prefix, deadline),
         )
-        .await
-        {
-            return Ok(Some(snapshot));
+        .await;
+        if exact.is_some() || prefix.is_some() {
+            // No other source can repair an unresolved or oversized closed prefix.
+            return Ok(exact);
         }
         self.writer
             .current_objects_for_read(deadline)
@@ -3434,12 +3453,20 @@ impl HumanGovernanceService {
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         let reader = self.writer.read_handle();
+        let prefix = source_prefix_bound(
+            query.selection,
+            &query.text,
+            &query.text,
+            &query.facets,
+            &BTreeSet::new(),
+        );
         let Some(snapshot) = Box::pin(self.search_snapshot(
             cursor.frontier,
             query.selection,
             (&query.text, &query.text),
             &query.facets,
             &BTreeSet::new(),
+            prefix,
             deadline,
         ))
         .await?
@@ -4038,16 +4065,29 @@ impl HumanGovernanceService {
             .as_ref()
             .ok_or(HumanGovernanceError::Store)?;
         let start_state = binding.is_some().then_some(state);
+        let prefix = source_prefix_bound(
+            query.selection,
+            &query.text,
+            &protected.text,
+            &protected.facets,
+            &protected.protected_facets,
+        );
         let Some(snapshot) = Box::pin(self.search_snapshot(
             state.0,
             query.selection,
             (&query.text, &protected.text),
             &protected.facets,
             &protected.protected_facets,
+            prefix,
             deadline,
         ))
         .await?
         else {
+            if prefix.is_some() {
+                let mut page = cursor_unavailable(state.0, "count_domain_unverified");
+                page.result.projection_frontier = state.0;
+                return Ok(page);
+            }
             return objects_unavailable(&search, deadline).await;
         };
         let report = self.search_report().await;
@@ -4266,13 +4306,6 @@ impl HumanGovernanceService {
                 }
                 Some(roots)
             });
-        let prefix = source_prefix_bound(
-            query.selection,
-            &query.text,
-            &protected.text,
-            facets,
-            &protected.protected_facets,
-        );
         let exact_sources = exact_sources.or_else(|| {
             prefix.map(|(anchor, through)| {
                 source_prefix_roots(&snapshot, &index, anchor, through, deadline)
