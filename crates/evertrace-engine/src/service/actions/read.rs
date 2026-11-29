@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 use evertrace_domain::{
+    error::ErrorCode,
     evidence::EvidenceSurface,
     query::{
         ScopeBoundary, SearchCandidate, SearchCandidateVariant, TemporalOrdering, TemporalQualifier,
@@ -806,6 +807,15 @@ impl McpActionService {
                     Some(method_deadline),
                 )
                 .await?;
+            if std::time::Instant::now() >= method_deadline {
+                return ready(empty_result(
+                    request_id,
+                    McpServiceStatus::Partial,
+                    &label,
+                    "partial",
+                    ["search_deadline_exhausted"],
+                ));
+            }
             let reviewed_candidates = selected_candidates
                 .iter()
                 .filter(|candidate| {
@@ -825,13 +835,18 @@ impl McpActionService {
                 })
                 .map(|candidate| candidate.candidate_id.clone())
                 .collect();
-            // A selected row without a matching current proof cannot be returned.
-            blocked_candidates.extend(
-                candidate_ids
-                    .iter()
-                    .filter(|reference| !reviewed_candidates.contains(*reference))
-                    .cloned(),
-            );
+            if !blocked_candidates.is_empty() {
+                found
+                    .degraded_reasons
+                    .insert("source_read_restricted".into());
+            }
+            // Missing current proof withholds the candidate without asserting a permissions decision.
+            for reference in candidate_ids.difference(&reviewed_candidates) {
+                blocked_candidates.insert(reference.clone());
+                found
+                    .degraded_reasons
+                    .insert("search_access_unavailable".into());
+            }
             let fresh_access = SearchReadAccess {
                 frontier: candidate_context.frontier,
                 authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
@@ -857,6 +872,7 @@ impl McpActionService {
                 &fresh_access,
                 &selected_candidates,
                 &mut blocked_candidates,
+                &mut found.degraded_reasons,
                 &reviewed_context,
                 atom_revision_history,
                 scoped_rules.as_deref(),
@@ -1918,87 +1934,91 @@ impl McpActionService {
         access: &SearchReadAccess<'_>,
         candidates: &[&SearchCandidate],
         blocked: &mut BTreeSet<String>,
+        reasons: &mut BTreeSet<String>,
         context: &crate::semantic::ResolverContext,
         historical_atoms: bool,
         scoped_rules: Option<&crate::search::SemanticSearchResolution>,
     ) -> BTreeMap<String, crate::search::CurrentRule> {
         let mut states = BTreeMap::new();
+        let deadline = tokio::time::Instant::from_std(access.deadline);
         for candidate in candidates {
             let revision = &candidate.candidate_id;
             if blocked.contains(revision) {
                 continue;
             }
-            if let Some(semantics) = scoped_rules
-                && semantics.states.contains_key(revision)
-                && semantics.frontier != access.frontier
-            {
-                blocked.insert(revision.clone());
-                continue;
-            }
-            if let Some((scope, member)) =
-                scoped_rules.and_then(|rules| rules.core_members.get(revision))
-            {
-                let proof = if access
-                    .check_current(&candidate.source_ref, revision, "atom_revision")
-                    .await
-                    .is_ok()
-                {
-                    Box::pin(crate::search::checked_core_rule(
-                        access,
-                        scope,
-                        *member,
-                        self.session_report.as_deref(),
-                        context,
-                    ))
-                    .await
-                    .ok()
-                } else {
-                    None
-                };
-                if let Some((_, rule)) = proof.filter(|(atom, _)| atom.to_string() == *revision) {
-                    states.insert(revision.clone(), rule);
-                } else {
-                    blocked.insert(revision.clone());
-                }
-                continue;
-            }
-            let readable =
-                if candidate.row_variant == SearchCandidateVariant::EvidenceSurface {
-                    access.check_evidence(&candidate.source_ref).await.is_ok()
-                } else {
+            let check =
+                async {
+                    if let Some(semantics) = scoped_rules
+                        && semantics.states.contains_key(revision)
+                        && semantics.frontier != access.frontier
+                    {
+                        return Err(ErrorCode::StoreCorrupt);
+                    }
+                    if let Some((scope, member)) =
+                        scoped_rules.and_then(|rules| rules.core_members.get(revision))
+                    {
+                        access
+                            .check_current(&candidate.source_ref, revision, "atom_revision")
+                            .await?;
+                        let (atom, rule) = Box::pin(crate::search::checked_core_rule(
+                            access,
+                            scope,
+                            *member,
+                            self.session_report.as_deref(),
+                            context,
+                        ))
+                        .await?;
+                        return if atom.to_string() == *revision {
+                            Ok(Some(rule))
+                        } else {
+                            Err(ErrorCode::StoreCorrupt)
+                        };
+                    }
+                    if candidate.row_variant == SearchCandidateVariant::EvidenceSurface {
+                        access.check_evidence(&candidate.source_ref).await?;
+                        return Ok(None);
+                    }
                     let Some(kind) = candidate.object_kind.as_deref().filter(|kind| {
                         crate::search::read_context::SCOPED_OBJECT_KINDS.contains(kind)
                     }) else {
-                        continue;
+                        return Ok(None);
                     };
                     if historical_atoms && kind == "atom_revision" {
-                        access.check_revision(revision).await.is_ok()
-                    } else if let Ok(checked) = access
-                        .checked_current(&candidate.source_ref, revision, kind)
-                        .await
-                    {
-                        if kind == "atom_revision" {
-                            // A workspace's repository report alone does not confer policy authority.
-                            let live = match &self.session_report {
-                                Some(report) => Some(report.read().await),
-                                None => None,
-                            };
-                            if let Some(state) = crate::search::current_rule_precondition(
-                                &checked,
-                                live.as_deref().and_then(Option::as_ref),
-                                context,
-                            ) {
-                                states.insert(revision.clone(), state);
-                            }
-                        }
-                        true
-                    } else {
-                        false
+                        access.check_revision(revision).await?;
+                        return Ok(None);
                     }
+                    let checked = access
+                        .checked_current(&candidate.source_ref, revision, kind)
+                        .await?;
+                    if kind != "atom_revision" {
+                        return Ok(None);
+                    }
+                    let live = match &self.session_report {
+                        Some(report) => Some(report.read().await),
+                        None => None,
+                    };
+                    Ok(crate::search::current_rule_precondition(
+                        &checked,
+                        live.as_deref().and_then(Option::as_ref),
+                        context,
+                    ))
                 };
-            if !readable {
-                blocked.insert(revision.clone());
-            }
+            let outcome = tokio::time::timeout_at(deadline, Box::pin(check)).await;
+            let reason = match outcome {
+                _ if tokio::time::Instant::now() >= deadline => "search_deadline_exhausted",
+                Ok(Ok(rule)) => {
+                    if let Some(rule) = rule {
+                        states.insert(revision.clone(), rule);
+                    }
+                    continue;
+                }
+                Ok(Err(ErrorCode::Untrusted)) => "source_read_restricted",
+                Ok(Err(ErrorCode::ResourceExhausted)) => "search_access_window_exhausted",
+                Ok(Err(_)) => "search_access_unavailable",
+                Err(_) => "search_deadline_exhausted",
+            };
+            reasons.insert(reason.into());
+            blocked.insert(revision.clone());
         }
         states
     }
@@ -2241,6 +2261,7 @@ impl McpActionService {
                 "source_sequence_coverage_unverified",
                 "grounded_view_unavailable",
                 "search_access_unavailable",
+                "search_deadline_exhausted",
                 "source_read_restricted",
                 "project_policy_support_unavailable",
             ]
@@ -2250,7 +2271,7 @@ impl McpActionService {
                 .degraded_reasons
                 .contains("read_access_frontier_changed")
             || found.projection_frontier < found.authoritative_frontier;
-        let mut status = if unproven {
+        let status = if unproven {
             if completeness == "complete" {
                 completeness = "partial";
             }
@@ -2275,19 +2296,14 @@ impl McpActionService {
         let mut omitted_refs = found.omitted_refs;
         omitted_refs.extend(classification_omitted);
         omitted_refs.retain(|reference| !blocked_candidates.contains(reference.as_str()));
-        if !unproven
-            && !blocked_candidates.is_empty()
-            && items.is_empty()
-            && omitted_refs.is_empty()
-        {
-            status = McpServiceStatus::NoMatch;
-        }
-        if !omitted_refs.is_empty() {
-            status = McpServiceStatus::Partial;
+        let status = if omitted_refs.is_empty() {
+            status
+        } else {
             if completeness == "complete" {
                 completeness = "partial";
             }
-        }
+            McpServiceStatus::Partial
+        };
         McpServiceResult {
             request_id,
             status,
@@ -2304,13 +2320,6 @@ impl McpActionService {
                 let mut warnings = found.degraded_reasons.into_iter().collect::<Vec<_>>();
                 if cwd_only {
                     warnings.push("cwd_only_scope".into());
-                }
-                if !blocked_candidates.is_empty()
-                    && !warnings
-                        .iter()
-                        .any(|reason| reason == "source_read_restricted")
-                {
-                    warnings.push("source_read_restricted".into());
                 }
                 warnings
             },
