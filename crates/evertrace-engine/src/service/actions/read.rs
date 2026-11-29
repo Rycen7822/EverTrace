@@ -134,7 +134,7 @@ impl McpActionService {
     pub(super) async fn rejected_search_shard(
         &self,
         request_id: RequestId,
-        binding: &McpResolvedScope,
+        scope_label: &str,
         repository: RepositoryId,
         report: Option<&evertrace_codex::HostProbeReport>,
         deadline: std::time::Instant,
@@ -168,7 +168,7 @@ impl McpActionService {
         Ok(Some(empty_result(
             request_id,
             status,
-            &scope_label_for_binding(binding),
+            scope_label,
             completeness,
             [reason],
         )))
@@ -206,7 +206,7 @@ impl McpActionService {
     ) -> Result<NormalSearchAttempt, McpServiceError> {
         let ready = |result| Ok(NormalSearchAttempt::Done(result));
         let now = unix_time_us_for_mcp();
-        let label = scope_label_for_binding(&scope.binding);
+        let label = scope_label_for_binding(&scope.binding, Some(&scope.anchor));
         let remaining = scope
             .deadline
             .saturating_duration_since(std::time::Instant::now());
@@ -536,7 +536,7 @@ impl McpActionService {
             && let Some(repository) = scope.anchor.repository_id
             && let Some(rejected) = Box::pin(self.rejected_search_shard(
                 request_id,
-                &scope.binding,
+                &label,
                 repository,
                 repository_report,
                 method_deadline,
@@ -1242,7 +1242,7 @@ impl McpActionService {
         search: ProductionSearch,
         mut context: SearchContext,
     ) -> Result<McpServiceResult, McpServiceError> {
-        let label = scope_label_for_binding(&scope.binding);
+        let label = scope_label_for_binding(&scope.binding, Some(&scope.anchor));
         let unavailable = |reason| {
             empty_result(
                 request_id,
@@ -1379,7 +1379,7 @@ impl McpActionService {
         search: ProductionSearch,
         mut context: SearchContext,
     ) -> Result<McpServiceResult, McpServiceError> {
-        let label = scope_label_for_binding(&scope.binding);
+        let label = scope_label_for_binding(&scope.binding, Some(&scope.anchor));
         let unavailable = |reason| {
             empty_result(
                 request_id,

@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use evertrace_capture::{CaptureOutcome, CaptureRecordInput, CaptureRuntime, RuntimeSnapshot};
-use evertrace_codex::binding::CanonicalBindingCall;
+use evertrace_codex::binding::{CanonicalBindingCall, PublicWorkspace};
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
@@ -335,7 +335,7 @@ impl McpActionService {
                 empty_result(
                     request_id,
                     McpServiceStatus::InvalidInput,
-                    &scope_label_for_binding(&binding),
+                    &scope_label_for_binding(&binding, None),
                     "unknown",
                     [warning],
                 )
@@ -397,8 +397,10 @@ impl McpActionService {
                     return Ok(scope_unresolved(request_id));
                 }
                 if binding.workspace != evertrace_codex::binding::PublicWorkspace::Active {
-                    let Some(repository) = anchor.as_ref().and_then(|anchor| anchor.repository_id)
-                    else {
+                    let Some(anchor) = anchor.as_ref() else {
+                        return Ok(scope_unresolved(request_id));
+                    };
+                    let Some(repository) = anchor.repository_id else {
                         return Ok(scope_unresolved(request_id));
                     };
                     if binding.mechanism != McpScopeMechanism::ExactClaim {
@@ -407,7 +409,7 @@ impl McpActionService {
                     // An explicit scope remains in force when there is no active Work binding.
                     if let Some(rejected) = Box::pin(self.rejected_search_shard(
                         request_id,
-                        &binding,
+                        &scope_label_for_binding(&binding, Some(anchor)),
                         repository,
                         binding.repository_report.as_deref(),
                         deadline,
@@ -937,11 +939,21 @@ fn empty_result<const N: usize>(
 }
 
 fn scope_label(scope: &McpRequestScope) -> String {
-    scope_label_for_binding(&scope.binding)
+    scope_label_for_binding(&scope.binding, Some(&scope.anchor))
 }
 
-fn scope_label_for_binding(binding: &McpResolvedScope) -> String {
-    binding.workspace.canonical()
+fn scope_label_for_binding(binding: &McpResolvedScope, anchor: Option<&McpQueryAnchor>) -> String {
+    if !matches!(binding.workspace, PublicWorkspace::PathHint(_)) {
+        return binding.workspace.canonical();
+    }
+    // A path hint locates a scope; the response identifies the resolved scope.
+    if let Some(worktree) = anchor.and_then(|anchor| anchor.worktree_id) {
+        worktree.to_string()
+    } else if let Some(repository) = anchor.and_then(|anchor| anchor.repository_id) {
+        repository.to_string()
+    } else {
+        "unresolved".into()
+    }
 }
 
 fn normal_search_scope_request(
