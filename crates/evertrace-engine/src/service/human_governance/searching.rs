@@ -1256,7 +1256,7 @@ impl SearchHitCursor {
         limit: u16,
         key: &evertrace_capture::DeviceKey,
         binding: &[u8],
-    ) -> Result<Option<(Vec<HumanSearchHit>, HumanSearchHitPage)>, HumanGovernanceError> {
+    ) -> Result<(Vec<HumanSearchHit>, HumanSearchHitPage), HumanGovernanceError> {
         let split = self.remaining.len().min(usize::from(limit));
         let rest = self.remaining.split_off(split);
         let hits = std::mem::replace(&mut self.remaining, rest);
@@ -1280,12 +1280,18 @@ impl SearchHitCursor {
             for byte in sealed {
                 write!(token, "{byte:02x}").map_err(|_| HumanGovernanceError::Store)?;
             }
-            if !valid_search_cursor(&token) {
-                return Ok(None);
+            if valid_search_cursor(&token) {
+                Some(token)
+            } else {
+                // Failure to continue does not undo the page's already verified hits.
+                self.reasons.insert("search_cursor_size_exhausted".into());
+                if self.completeness == RetrievalCompleteness::Complete {
+                    self.completeness = RetrievalCompleteness::Partial;
+                }
+                None
             }
-            Some(token)
         };
-        Ok(Some((
+        Ok((
             hits,
             HumanSearchHitPage {
                 selection,
@@ -1293,7 +1299,7 @@ impl SearchHitCursor {
                 projection_version: self.projection_version,
                 next_cursor,
             },
-        )))
+        ))
     }
 }
 
@@ -1345,10 +1351,11 @@ fn finish_search_page(
             reasons: page.result.degraded_reasons.clone(),
             budget: page.result.budget.clone(),
         };
-        let Some((hits, hit_page)) = cursor.take_page(selection, paging.limit, key, binding)?
-        else {
-            return Ok(cursor_unavailable(frontier, "search_cursor_size_exhausted"));
-        };
+        let (hits, hit_page) = cursor.take_page(selection, paging.limit, key, binding)?;
+        if page.result.completeness != cursor.completeness {
+            partial_search(&mut page);
+        }
+        page.result.degraded_reasons = cursor.reasons;
         page.hit_window = Some(hits);
         page.hit_page = Some(hit_page);
     }
@@ -3759,14 +3766,7 @@ impl HumanGovernanceService {
             if cursor.budget.latency_us_remaining == 0 {
                 return Ok(cursor_unavailable(cursor.frontier, exhausted));
             }
-            let Some((hits, hit_page)) =
-                cursor.take_page(query.selection, paging.limit, key, binding)?
-            else {
-                return Ok(cursor_unavailable(
-                    cursor.frontier,
-                    "search_cursor_size_exhausted",
-                ));
-            };
+            let (hits, hit_page) = cursor.take_page(query.selection, paging.limit, key, binding)?;
             let page = HumanSearchPage {
                 result: SearchResult {
                     layer: cursor.layer,
