@@ -944,6 +944,7 @@ impl<'a> NativeRetrieval<'a> {
         } else {
             self.result.budget.hops_remaining
         };
+        const EDGE_LIMIT: usize = 64;
         for _ in 0..hops {
             if kinds.is_empty() || frontier.is_empty() {
                 break;
@@ -957,16 +958,29 @@ impl<'a> NativeRetrieval<'a> {
                 break;
             }
             self.result.budget.hops_remaining -= 1;
-            let sources: Vec<_> = frontier.difference(&visited).take(64).cloned().collect();
+            let sources: Vec<_> = frontier
+                .difference(&visited)
+                .take(EDGE_LIMIT)
+                .cloned()
+                .collect();
             visited.extend(sources.iter().cloned());
             let mut edges = match self
                 .deadline
-                .run(snapshot.adjacent_relations(&sources, &persisted_kinds, direction, 65))
+                .run(snapshot.adjacent_relations(
+                    &sources,
+                    &persisted_kinds,
+                    direction,
+                    EDGE_LIMIT + 1,
+                ))
                 .await
             {
                 Ok(Ok(Some(neighbours))) => {
                     if neighbours.incomplete {
                         incomplete.insert(super::ATOM_SUPERSEDES.into());
+                    }
+                    if neighbours.edges.len() > EDGE_LIMIT {
+                        // The unread suffix may contain any persisted relation kind in this hop.
+                        incomplete.extend(persisted_kinds.iter().cloned());
                     }
                     neighbours.edges
                 }
@@ -1004,10 +1018,15 @@ impl<'a> NativeRetrieval<'a> {
                         }),
                 );
             }
-            if edges.len() > 64 {
+            if edges.len() > EDGE_LIMIT {
+                incomplete.extend(
+                    edges[EDGE_LIMIT..]
+                        .iter()
+                        .filter_map(|edge| edge.relation_kind.clone()),
+                );
                 self.degraded("relation_fanout_truncated");
             }
-            edges.truncate(64);
+            edges.truncate(EDGE_LIMIT);
             let mut targets = edges
                 .iter()
                 .filter_map(|edge| {
@@ -1051,7 +1070,8 @@ impl<'a> NativeRetrieval<'a> {
                 && kinds
                     .iter()
                     .any(|kind| kind == super::BINDING_EFFECT_RELATION);
-            if closed_proof && !task_assignment {
+            if !fixed_revision_operands && !task_assignment {
+                // Existing witnesses still prove edges but must not take a new candidate's fetch slot.
                 let admitted = self.references();
                 targets.retain(|target| !admitted.contains(target));
             }
