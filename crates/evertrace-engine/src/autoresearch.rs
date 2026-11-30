@@ -2985,6 +2985,7 @@ impl ControlledRunResolver {
             return Ok(ControlledRunCommand::NoDelta);
         }
         let (mut payloads, mut revision) = run_binding_updates(attempt, &bindings)?;
+        let started = active.is_some();
         if let Some(active) = active {
             let mut next = revision.take().unwrap_or_else(|| active.clone());
             next.execution_status = active.execution_status;
@@ -2997,6 +2998,11 @@ impl ControlledRunResolver {
             payloads.push(JournalPayload::AttemptRecorded(Box::new(next.clone())));
             revision = Some(next);
         }
+        let stream = facts
+            .workstreams
+            .get(&attempt.workstream_id)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let mut stream_update = None;
         if let Some(witness) = launch_witness {
             payloads.insert(
                 0,
@@ -3013,7 +3019,7 @@ impl ControlledRunResolver {
                 && let Some((closed, paused)) = evertrace_domain::work::confirm_experiment_launch(
                     &run,
                     phase,
-                    &facts.workstreams[&run.workstream_id],
+                    stream,
                     witness,
                     frontier,
                     (RevisionId::new_v7(), RevisionId::new_v7()),
@@ -3030,11 +3036,35 @@ impl ControlledRunResolver {
                         payloads.push(JournalPayload::OperationBurstRecorded(Box::new(closed)));
                     }
                 }
-                payloads.extend([
-                    JournalPayload::WorkEpisodeRecorded(Box::new(closed)),
-                    JournalPayload::WorkstreamRecorded(Box::new(paused)),
-                ]);
+                payloads.push(JournalPayload::WorkEpisodeRecorded(Box::new(closed)));
+                stream_update = Some(paused);
             }
+        }
+        // A reconciled lane can reach the Episode after the Workstream was created.
+        // Publish that same membership with the first Active Attempt, not in a later command.
+        if started
+            && let Some(attempt) = &revision
+            && !attempt
+                .execution_lane_ids
+                .iter()
+                .all(|lane| stream.execution_lane_ids.contains(lane))
+        {
+            let next = stream_update.get_or_insert_with(|| {
+                let mut next = stream.clone();
+                next.revision_id = RevisionId::new_v7();
+                next.predecessor_revision_id = Some(stream.revision_id);
+                next.source_watermark = frontier;
+                next
+            });
+            next.execution_lane_ids
+                .extend(attempt.execution_lane_ids.iter().copied());
+            next.execution_lane_ids.sort_unstable();
+            next.execution_lane_ids.dedup();
+            next.validate()
+                .map_err(|_| AutoresearchError::InvalidInput)?;
+        }
+        if let Some(next) = stream_update {
+            payloads.push(JournalPayload::WorkstreamRecorded(Box::new(next)));
         }
         let command = payload_command(context.clone(), payloads)?;
         Ok(ControlledRunCommand::Declaration {
