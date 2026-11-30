@@ -4201,25 +4201,27 @@ impl HumanGovernanceService {
         }))
     }
 
-    pub async fn reviewed_web_negative_revision_outcome(
+    pub async fn reviewed_web_negative_outcome(
         &self,
         request: RequestId,
         frontier: u64,
         negative: ProcedureNegativeEvidenceId,
         review: RevisionId,
+        decision: HumanNegativeDecision,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         Ok(self
-            .web_negative_revision_outcome(request, frontier, negative, review)
+            .web_negative_outcome(request, frontier, negative, review, decision)
             .await?
             .unwrap_or(HumanActionOutcome::Unknown))
     }
 
-    async fn web_negative_revision_outcome(
+    async fn web_negative_outcome(
         &self,
         request: RequestId,
         frontier: u64,
         negative: ProcedureNegativeEvidenceId,
         review: RevisionId,
+        decision: HumanNegativeDecision,
     ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
         let id = CommandId::from_uuid(request.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
@@ -4231,31 +4233,40 @@ impl HumanGovernanceService {
         else {
             return Ok(None);
         };
-        let ([JournalPayload::RevisionProposalRecorded(proposal)], [audit]) = (
-            committed.payloads.as_slice(),
-            committed.event_ids.as_slice(),
-        ) else {
-            return Ok(Some(HumanActionOutcome::Unknown));
-        };
         if committed.first_causation_id.as_deref()
-            != Some(&web_negative_revision_cause(frontier, negative, review))
-            || proposal.target_kind != ProposalTargetKind::Procedure
-            || proposal.operation != ProposalOperation::Replace
-            || !proposal.evidence_refs.contains(&negative.to_string())
+            != Some(&web_negative_cause(frontier, negative, review, decision))
         {
             return Ok(Some(HumanActionOutcome::Unknown));
         }
+        let (kind, reference) = match (decision, committed.payloads.as_slice()) {
+            (HumanNegativeDecision::RequestRevision, [JournalPayload::RevisionProposalRecorded(proposal)])
+                if proposal.target_kind == ProposalTargetKind::Procedure
+                    && proposal.operation == ProposalOperation::Replace
+                    && proposal.evidence_refs.contains(&negative.to_string()) =>
+            {
+                ("revision_proposal_revision", proposal.proposal_revision_id)
+            }
+            (decision, [JournalPayload::ProcedureNegativeReviewRecorded(event), ..])
+                if decision != HumanNegativeDecision::RequestRevision
+                    && event.negative_evidence_id == negative
+                    && event.predecessor_review_event_id == Some(review) =>
+            {
+                ("procedure_negative_review", event.review_event_id)
+            }
+            _ => return Ok(Some(HumanActionOutcome::Unknown)),
+        };
+        let audit = committed.event_ids.first().ok_or(HumanGovernanceError::Store)?;
         let (current, _) = self
             .writer
             .read_handle()
             .state()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        let reference = proposal.proposal_revision_id.to_string();
+        let reference = reference.to_string();
         if !self
             .work_action_record_readable(
                 current,
-                "revision_proposal_revision",
+                kind,
                 &reference,
                 std::time::Instant::now() + presentation::READ_DEADLINE,
             )
@@ -4269,32 +4280,26 @@ impl HumanGovernanceService {
         }))
     }
 
-    pub async fn submit_web_negative_revision(
+    pub async fn submit_web_negative(
         &self,
         request: RequestId,
         frontier: u64,
         negative: ProcedureNegativeEvidenceId,
         review: RevisionId,
+        decision: HumanNegativeDecision,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         if let Some(outcome) = self
-            .web_negative_revision_outcome(request, frontier, negative, review)
+            .web_negative_outcome(request, frontier, negative, review, decision)
             .await?
         {
             return Ok(outcome);
         }
         let outcome = self
-            .review_negative_inner(
-                request,
-                frontier,
-                negative,
-                review,
-                HumanNegativeDecision::RequestRevision,
-                true,
-            )
+            .review_negative_inner(request, frontier, negative, review, decision, true)
             .await?;
         if matches!(outcome, HumanActionOutcome::Conflict { .. })
             && let Some(committed) = self
-                .web_negative_revision_outcome(request, frontier, negative, review)
+                .web_negative_outcome(request, frontier, negative, review, decision)
                 .await?
         {
             return Ok(committed);
@@ -4370,38 +4375,39 @@ impl HumanGovernanceService {
                 reason: "negative_review_proof_unavailable",
             });
         };
-        if decision == HumanNegativeDecision::RequestRevision {
-            let unavailable = HumanActionOutcome::Unavailable {
-                reason: "negative_revision_source_unavailable",
-            };
-            if web {
-                use crate::procedure::ProcedureNegativeReviewProof;
-                let ProcedureNegativeReviewProof::RequestRevision {
+        if web {
+            let mut permitted = self
+                .web_negative_review_evidence(negative_evidence_id, expected_frontier)
+                .await?
+                .is_some_and(|review| {
+                    review.review_revision_id == expected_review_revision_id
+                        && review.choices.iter().any(|(choice, _)| *choice == decision)
+                });
+            if permitted
+                && let crate::procedure::ProcedureNegativeReviewProof::RequestRevision {
                     procedure_revision_id,
                 } = &proof
-                else {
-                    return Err(HumanGovernanceError::Store);
-                };
-                let permitted = self
-                    .web_negative_review_evidence(negative_evidence_id, expected_frontier)
-                    .await?
-                    .is_some_and(|review| {
-                        review.review_revision_id == expected_review_revision_id
-                            && review.choices.iter().any(|(choice, _)| *choice == decision)
-                    });
-                if !permitted
-                    || !self
-                        .work_action_record_readable(
-                            expected_frontier,
-                            "procedure_revision",
-                            &procedure_revision_id.to_string(),
-                            std::time::Instant::now() + presentation::READ_DEADLINE,
-                        )
-                        .await?
-                {
-                    return Ok(unavailable);
-                }
+            {
+                permitted = self
+                    .work_action_record_readable(
+                        expected_frontier,
+                        "procedure_revision",
+                        &procedure_revision_id.to_string(),
+                        std::time::Instant::now() + presentation::READ_DEADLINE,
+                    )
+                    .await?;
             }
+            if !permitted {
+                let (current, _) = self.writer.read_handle().state().await
+                    .map_err(|_| HumanGovernanceError::Store)?;
+                return Ok(if current != expected_frontier {
+                    HumanActionOutcome::Conflict { current_revision_ref: None }
+                } else {
+                    HumanActionOutcome::Unavailable { reason: "negative_review_source_unavailable" }
+                });
+            }
+        }
+        if decision == HumanNegativeDecision::RequestRevision {
             let semantic_view = SemanticCurrentView::from_snapshot(&snapshot)
                 .map_err(|_| HumanGovernanceError::Store)?;
             return match request_procedure_revision(
@@ -4425,7 +4431,9 @@ impl HumanGovernanceService {
                             )
                             .await?
                     {
-                        return Ok(unavailable);
+                        return Ok(HumanActionOutcome::Unavailable {
+                            reason: "negative_revision_source_unavailable",
+                        });
                     }
                     Ok(HumanActionOutcome::NoDelta {
                         current_revision_ref: reference,
@@ -4455,10 +4463,11 @@ impl HumanGovernanceService {
                             return Err(HumanGovernanceError::Store);
                         };
                         let mut event = event.clone();
-                        event.causation_id = Some(web_negative_revision_cause(
+                        event.causation_id = Some(web_negative_cause(
                             expected_frontier,
                             negative_evidence_id,
                             expected_review_revision_id,
+                            decision,
                         ));
                         JournalCommand::new(command.command_id(), vec![event])
                             .map_err(|_| HumanGovernanceError::Store)?
@@ -4537,6 +4546,9 @@ impl HumanGovernanceService {
                         .map_err(|_| HumanGovernanceError::Store)?;
                 }
                 Ok(None) => {}
+                Err(crate::WriterActorError::StaleFrontier) if web => {
+                    return Ok(HumanActionOutcome::Conflict { current_revision_ref: None });
+                }
                 Err(crate::WriterActorError::StaleFrontier) => {
                     let latest = self
                         .writer
@@ -4553,28 +4565,36 @@ impl HumanGovernanceService {
                 _ => return Err(HumanGovernanceError::Store),
             }
         }
-        let review_ordinals = command
-            .events()
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, event)| {
-                matches!(
-                    &event.payload,
-                    JournalPayload::ProcedureNegativeReviewRecorded(review)
-                        if review.negative_evidence_id == negative_evidence_id
-                )
-                .then_some(ordinal)
-            })
-            .collect::<Vec<_>>();
-        let [review_ordinal] = review_ordinals.as_slice() else {
+        // The review is the primary event; an optional publication change shares its command.
+        let [first, ..] = command.events() else {
             return Err(HumanGovernanceError::Store);
         };
+        let JournalPayload::ProcedureNegativeReviewRecorded(review) = &first.payload else {
+            return Err(HumanGovernanceError::Store);
+        };
+        let revision = review.review_event_id.to_string();
+        if web {
+            let mut events = command.events().to_vec();
+            events[0].causation_id = Some(web_negative_cause(
+                expected_frontier,
+                negative_evidence_id,
+                expected_review_revision_id,
+                decision,
+            ));
+            command = JournalCommand::new(command.command_id(), events)
+                .map_err(|_| HumanGovernanceError::Store)?;
+        }
         let outcome = match self
             .writer
             .commit_if_frontier(command, now_us()?, snapshot.frontier)
             .await
         {
             Ok(outcome) => outcome,
+            Err(crate::WriterActorError::StaleFrontier | crate::WriterActorError::IdempotencyConflict)
+                if web =>
+            {
+                return Ok(HumanActionOutcome::Conflict { current_revision_ref: None });
+            }
             Err(crate::WriterActorError::StaleFrontier) => {
                 let latest = self
                     .writer
@@ -4590,18 +4610,7 @@ impl HumanGovernanceService {
             }
             Err(_) => return Err(HumanGovernanceError::Store),
         };
-        let audit = outcome
-            .event_ids
-            .get(*review_ordinal)
-            .cloned()
-            .ok_or(HumanGovernanceError::Store)?;
-        let projected = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let revision = current_negative_review_revision(&projected, negative_evidence_id)
-            .ok_or(HumanGovernanceError::Store)?;
+        let audit = outcome.event_ids.first().cloned().ok_or(HumanGovernanceError::Store)?;
         Ok(HumanActionOutcome::Applied {
             current_revision_ref: revision,
             audit_event_ref: audit,
@@ -5141,12 +5150,19 @@ fn current_support_revision(
     Ok(current.map(|(_, _, revision)| revision))
 }
 
-fn web_negative_revision_cause(
+fn web_negative_cause(
     frontier: u64,
     negative: ProcedureNegativeEvidenceId,
     review: RevisionId,
+    decision: HumanNegativeDecision,
 ) -> String {
-    format!("web-negative-revision:{frontier}:{negative}:{review}")
+    let action = match decision {
+        HumanNegativeDecision::ResolveAsIneffective => "web-negative-ineffective",
+        HumanNegativeDecision::DismissAttribution => "web-negative-dismiss-attribution",
+        HumanNegativeDecision::ConfirmHarm => "web-negative-confirm-harm",
+        HumanNegativeDecision::RequestRevision => "web-negative-revision",
+    };
+    format!("{action}:{frontier}:{negative}:{review}")
 }
 
 fn web_mark_new_attempt_cause(frontier: u64, revision: RevisionId) -> String {

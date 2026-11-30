@@ -2595,6 +2595,7 @@ fn human_action_label(action: &evertrace_protocol::dto::HumanActionRequest) -> &
         | HumanActionRequest::WebSupportReplace { .. }
         | HumanActionRequest::WebSupportDeprecate { .. }
         | HumanActionRequest::WebNegativeRevision { .. }
+        | HumanActionRequest::WebNegativeReview { .. }
         | HumanActionRequest::WebProcedureSuspend { .. }
         | HumanActionRequest::WebMarkNewAttempt { .. } => "unavailable action",
     }

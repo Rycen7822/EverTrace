@@ -1202,8 +1202,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 } => {
                                     if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
                                     let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
-                                        .reviewed_web_negative_revision_outcome(
+                                        .reviewed_web_negative_outcome(
                                             request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                            EngineHumanNegativeDecision::RequestRevision,
+                                        )).await.map_err(map_human_error)?;
+                                    HumanGovernanceResponse::Action { result: map_human_action(outcome) }
+                                }
+                                HumanReadRequest::WebNegativeReviewOutcome {
+                                    request_id, expected_frontier, negative_evidence_id, expected_review_revision_id, decision,
+                                } => {
+                                    if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
+                                    let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
+                                        .reviewed_web_negative_outcome(
+                                            request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                            engine_negative_decision(decision),
                                         )).await.map_err(map_human_error)?;
                                     HumanGovernanceResponse::Action { result: map_human_action(outcome) }
                                 }
@@ -1374,29 +1386,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         expected_review_revision_id,
                                         decision,
                                     } => {
-                                        let decision = match decision {
-                                            NegativeReviewDecision::ResolveAsIneffective => {
-                                                EngineHumanNegativeDecision::ResolveAsIneffective
-                                            }
-                                            NegativeReviewDecision::DismissAttribution => {
-                                                EngineHumanNegativeDecision::DismissAttribution
-                                            }
-                                            NegativeReviewDecision::ConfirmHarm => {
-                                                EngineHumanNegativeDecision::ConfirmHarm
-                                            }
-                                            NegativeReviewDecision::RequestRevision => {
-                                                EngineHumanNegativeDecision::RequestRevision
-                                            }
-                                        };
-                                        human_governance
-                                            .review_negative(
-                                                request_id,
-                                                expected_frontier,
-                                                negative_evidence_id,
-                                                expected_review_revision_id,
-                                                decision,
-                                            )
-                                            .await
+                                        human_governance.review_negative(
+                                            request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                            engine_negative_decision(decision),
+                                        ).await
                                     }
                                     HumanActionRequest::SupportReplacement {
                                         expected_validation_revision_id,
@@ -1413,10 +1406,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     HumanActionRequest::WebNegativeRevision { negative_evidence_id, expected_review_revision_id } => Box::pin(
                                         human_governance.with_session_report(retained_read_report)
-                                            .submit_web_negative_revision(
+                                            .submit_web_negative(
                                                 request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                                EngineHumanNegativeDecision::RequestRevision,
                                             )
                                     ).await,
+                                    HumanActionRequest::WebNegativeReview { negative_evidence_id, expected_review_revision_id, decision } =>
+                                        Box::pin(human_governance.with_session_report(retained_read_report).submit_web_negative(
+                                            request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
+                                            engine_negative_decision(decision),
+                                        )).await,
                                     HumanActionRequest::WebProcedureSuspend { expected_revision_id } => Box::pin(
                                         human_governance.with_session_report(retained_read_report)
                                             .submit_web_procedure_suspend(request_id, expected_frontier, expected_revision_id)
@@ -2732,6 +2731,15 @@ fn map_human_item_category(value: EngineHumanItemCategory) -> HumanItemCategory 
         EngineHumanItemCategory::Projection => HumanItemCategory::Projection,
         EngineHumanItemCategory::SessionImport => HumanItemCategory::SessionImport,
         EngineHumanItemCategory::SemanticDerivation => HumanItemCategory::SemanticDerivation,
+    }
+}
+
+fn engine_negative_decision(decision: NegativeReviewDecision) -> EngineHumanNegativeDecision {
+    match decision {
+        NegativeReviewDecision::ResolveAsIneffective => EngineHumanNegativeDecision::ResolveAsIneffective,
+        NegativeReviewDecision::DismissAttribution => EngineHumanNegativeDecision::DismissAttribution,
+        NegativeReviewDecision::ConfirmHarm => EngineHumanNegativeDecision::ConfirmHarm,
+        NegativeReviewDecision::RequestRevision => EngineHumanNegativeDecision::RequestRevision,
     }
 }
 

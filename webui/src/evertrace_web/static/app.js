@@ -493,17 +493,17 @@ const proposalOperations = {
   "support-deprecate": ["提交弃用提案", ["validation_revision", "frontier"]],
   "procedure-suspend": ["停用 Procedure", ["revision", "frontier"]],
   "negative-revision": ["请求修订", ["negative_evidence_id", "review_revision", "frontier"]],
+  "negative-review": ["负面证据复核", ["negative_evidence_id", "review_revision", "frontier", "decision"]],
   "mark-new-attempt": ["标为新尝试", ["revision", "frontier"]],
 };
 function proposalOperation(receipt) {
   if (receipt.operation) return receipt.operation;
   if (receipt.procedureSuspend) return "procedure-suspend";
-  if (receipt.negativeRevision) return "negative-revision";
   return receipt.supportAction ? `support-${receipt.supportAction}`
     : receipt.authoring || (receipt.input.decision ? "disposition" : "acceptance");
 }
 function proposalActionPath(operation) {
-  if (["procedure-suspend", "negative-revision", "mark-new-attempt"].includes(operation)) return operation;
+  if (["procedure-suspend", "negative-revision", "negative-review", "mark-new-attempt"].includes(operation)) return operation;
   return `proposal-${operation === "acceptance" ? "accept" : operation}`;
 }
 function proposalResultPath(operation) {
@@ -518,6 +518,10 @@ function acceptanceResultText({ status, input, result, reauthorize }, operation)
     "support-deprecate": "已提交弃用提案；资产和支持状态未改。",
     "procedure-suspend": "已停用此 Procedure 修订。正文、支持合同与历史不变。",
     "negative-revision": "已提交待审修订提案。Procedure 和负面证据未改。",
+    "negative-review": ({
+      resolve_as_ineffective: "已确认这次使用未达到预期效果。", dismiss_attribution: "已驳回归因。",
+      confirm_harm: "已确认伤害并停用该 Procedure 修订。",
+    })[input.decision],
     "mark-new-attempt": "已创建待执行的新尝试。原尝试未改。",
   };
   return ({
@@ -678,14 +682,20 @@ function submitMarkNewAttempt(button) {
   if (!window.confirm("创建一个待执行的新尝试？原尝试及其中断记录会保留。")) return;
   sendProposalAction({ operation: "mark-new-attempt", input: { request_id: requestId, revision, frontier } });
 }
-function requestNegativeRevision(button) {
-  const { negativeEvidenceId, reviewRevision, frontier, requestId } = button.dataset;
+function reviewNegative(button) {
+  const { negativeEvidenceId, reviewRevision, frontier, requestId, negativeDecision: decision } = button.dataset;
   if (!state.active || document.hidden || state.selected?.kind !== "procedure_negative_evidence"
       || state.selected.object !== negativeEvidenceId || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  if (!window.confirm("为这条负面证据提交修订提案？不会直接改变 Procedure 或复核状态。")) return;
-  sendProposalAction({ negativeRevision: true, input: {
-    request_id: requestId, negative_evidence_id: negativeEvidenceId, review_revision: reviewRevision, frontier,
-  } });
+  const prompts = {
+    resolve_as_ineffective: "确认这次使用未达到预期效果并保留原记录？",
+    dismiss_attribution: "驳回这条归因并保留原观察？",
+    confirm_harm: "确认伤害并停用该 Procedure 修订？",
+    request_revision: "为这条负面证据提交修订提案？不会直接改变 Procedure 或复核状态。",
+  };
+  if (!Object.hasOwn(prompts, decision) || !window.confirm(prompts[decision])) return;
+  const input = { request_id: requestId, negative_evidence_id: negativeEvidenceId, review_revision: reviewRevision, frontier };
+  if (decision !== "request_revision") input.decision = decision;
+  sendProposalAction({ operation: decision === "request_revision" ? "negative-revision" : "negative-review", input });
 }
 function submitSupportDeprecation(button) {
   const { validationRevision, frontier, requestId } = button.dataset;
@@ -1726,7 +1736,7 @@ $("detail-body").onclick = (event) => {
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
     [data-nav-back], [data-compare-base], [data-compare-key], [data-compare-side],
     [data-result-base], [data-result-compare], [data-submit-atom-correction], [data-submit-support-deprecate],
-    [data-submit-support-replace], [data-submit-procedure-suspend], [data-request-negative-revision], [data-submit-mark-new-attempt],
+    [data-submit-support-replace], [data-submit-procedure-suspend], [data-negative-decision], [data-submit-mark-new-attempt],
     [data-compare-first], [data-compare-next], [data-compiled-first], [data-compiled-next], [data-compiled-refresh]`,
   );
   if (!button || button.disabled) return;
@@ -1803,7 +1813,7 @@ $("detail-body").onclick = (event) => {
   if (button.hasAttribute("data-submit-support-replace")) submitSupportReplacement(button);
   if (button.hasAttribute("data-submit-procedure-suspend")) submitProcedureSuspend(button);
   if (button.hasAttribute("data-submit-mark-new-attempt")) submitMarkNewAttempt(button);
-  if (button.hasAttribute("data-request-negative-revision")) requestNegativeRevision(button);
+  if (button.hasAttribute("data-negative-decision")) reviewNegative(button);
   if (button.matches("[data-proposal-accept], [data-proposal-disposition]")) actOnProposal(button);
   else if (button.hasAttribute("data-result-base")) compareResult(button, true);
   else if (button.hasAttribute("data-result-compare")) compareResult(button, false);

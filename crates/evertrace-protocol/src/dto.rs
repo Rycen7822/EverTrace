@@ -190,6 +190,13 @@ pub enum HumanReadRequest {
         negative_evidence_id: ProcedureNegativeEvidenceId,
         expected_review_revision_id: RevisionId,
     },
+    WebNegativeReviewOutcome {
+        request_id: RequestId,
+        expected_frontier: u64,
+        negative_evidence_id: ProcedureNegativeEvidenceId,
+        expected_review_revision_id: RevisionId,
+        decision: NegativeReviewDecision,
+    },
     WebProcedureSuspendOutcome {
         request_id: RequestId,
         expected_frontier: u64,
@@ -314,6 +321,11 @@ pub enum HumanActionRequest {
     WebNegativeRevision {
         negative_evidence_id: ProcedureNegativeEvidenceId,
         expected_review_revision_id: RevisionId,
+    },
+    WebNegativeReview {
+        negative_evidence_id: ProcedureNegativeEvidenceId,
+        expected_review_revision_id: RevisionId,
+        decision: NegativeReviewDecision,
     },
     WebProcedureSuspend {
         expected_revision_id: RevisionId,
@@ -1146,6 +1158,7 @@ impl HumanGovernanceRequest {
                     | HumanActionRequest::WebSupportReplace { .. }
                     | HumanActionRequest::WebSupportDeprecate { .. }
                     | HumanActionRequest::WebNegativeRevision { .. }
+                    | HumanActionRequest::WebNegativeReview { .. }
                     | HumanActionRequest::WebProcedureSuspend { .. }
                     | HumanActionRequest::WebMarkNewAttempt { .. },
                 ..
@@ -1258,6 +1271,11 @@ impl HumanReadRequest {
             | Self::WebMarkNewAttemptOutcome {
                 expected_frontier, ..
             } => *expected_frontier != 0,
+            Self::WebNegativeReviewOutcome {
+                expected_frontier,
+                decision,
+                ..
+            } => *expected_frontier != 0 && *decision != NegativeReviewDecision::RequestRevision,
             Self::WebSupportReplacementOutcome {
                 expected_frontier,
                 support_revisions,
@@ -1351,6 +1369,7 @@ impl HumanActionRequest {
             | Self::WebNegativeRevision { .. }
             | Self::WebProcedureSuspend { .. }
             | Self::WebMarkNewAttempt { .. } => true,
+            Self::WebNegativeReview { decision, .. } => *decision != NegativeReviewDecision::RequestRevision,
             Self::SupportReplacement { edited_payload, .. } => {
                 matches!(
                     edited_payload.as_ref(),

@@ -686,13 +686,16 @@ class Backend:
             raise BackendError("invalid_read_response")
         return result["review"]
 
-    async def web_negative_revision(self, request_id, negative, review, frontier, *, lookup):
+    async def web_negative_action(self, request_id, negative, review, frontier, *, decision, lookup):
         target = {"negative_evidence_id": negative, "expected_review_revision_id": review}
+        kind = "web_negative_revision" if decision is None else "web_negative_review"
+        if decision is not None:
+            target["decision"] = decision
         if lookup:
-            reply = await self._request({"kind": "web_negative_revision_outcome", "request_id": request_id,
+            reply = await self._request({"kind": kind + "_outcome", "request_id": request_id,
                 "expected_frontier": frontier, **target})
         else:
-            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": "web_negative_revision", **target}}
+            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": kind, **target}}
             reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
@@ -881,7 +884,7 @@ class Backend:
                 if read["kind"] in ("web_acceptance_outcome", "web_proposal_disposition_outcome",
                                     "web_correction_outcome", "web_creation_outcome", "web_support_deprecation_outcome",
                                     "web_support_replacement_outcome", "web_procedure_suspend_outcome",
-                                    "web_negative_revision_outcome", "web_mark_new_attempt_outcome"):
+                                    "web_negative_revision_outcome", "web_negative_review_outcome", "web_mark_new_attempt_outcome"):
                     return result
                 if result.get("kind") not in (
                     "state",
