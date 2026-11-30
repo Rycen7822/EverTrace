@@ -8767,15 +8767,10 @@ impl JournalAdmissionState {
                     .procedure
                     .negative_entry(v.negative_evidence_id)
                     .ok_or(StoreError::StoreCorrupt)?;
-                !revisions.contains(&v.review_event_id)
+                // Local quarantine stays in Procedure detail. A revision request has its own proposal.
+                negative.local_context.is_none()
+                    && !revisions.contains(&v.review_event_id)
                     && !deleted.negatives.contains(&v.negative_evidence_id)
-                    && self.inbox_scope_visible(
-                        negative
-                            .local_context
-                            .as_ref()
-                            .and_then(|c| c.repository_id),
-                        |_| false,
-                    )
             }
             InboxCandidate::Publication(v) => {
                 let revision = self

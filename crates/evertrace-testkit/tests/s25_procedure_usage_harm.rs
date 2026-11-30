@@ -2752,15 +2752,14 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
         .await
         .unwrap()
         .unwrap();
-    let item = page
-        .items
-        .iter()
-        .find(|item| {
+    assert!(
+        !page.items.iter().any(|item| {
             item.negative_review
                 .as_ref()
                 .is_some_and(|review| review.negative_evidence_id == localized_id)
-        })
-        .unwrap();
+        }),
+        "context-local quarantine must stay out of the global inbox"
+    );
     let full_snapshot = handle.project().await.unwrap();
     for (after, limit) in [
         (None, 64_u16),
@@ -2783,24 +2782,20 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
         assert_eq!(actual.status, expected.status);
         assert_eq!(actual.degraded_reasons, expected.degraded_reasons);
     }
-    assert_eq!(
-        item.negative_review
-            .as_ref()
-            .unwrap()
-            .current_review_revision_id,
-        expected_review_revision
-    );
+    let review_ref = expected_review_revision.to_string();
     let detail = service
         .detail(
-            evertrace_engine::HumanSurface::Inbox,
-            &item.stable_key,
+            evertrace_engine::HumanSurface::Explorer,
+            &format!("object:procedure_negative_review:{review_ref}"),
             page.frontier,
-            item.revision_ref.as_deref(),
+            Some(&review_ref),
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(detail.items[0].negative_review, item.negative_review);
+    let review = detail.items[0].negative_review.as_ref().unwrap();
+    assert_eq!(review.negative_evidence_id, localized_id);
+    assert_eq!(review.current_review_revision_id, expected_review_revision);
     let request_id = RequestId::new_v7();
     assert!(matches!(
         service
@@ -2829,6 +2824,21 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
                 && proposal.operation == ProposalOperation::Replace
         })
         .unwrap();
+    let request_page = service
+        .list(
+            evertrace_engine::HumanSurface::Inbox,
+            Some(after_request),
+            None,
+            64,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request_page.items.iter().any(|item| {
+        item.proposal.as_ref().is_some_and(|proposal| {
+            proposal.current_revision_id == request_proposal.proposal_revision_id
+        })
+    }));
     let ProposalPayload::Procedure(request_payload) = &request_proposal.payload else {
         panic!("revision request must create a Procedure proposal")
     };

@@ -4964,6 +4964,7 @@ fn actionable_inbox_rows(
         .proposals;
     let mut selected = BTreeMap::<String, (u64, String, bool)>::new();
     let mut direct = BTreeSet::new();
+    let mut local_negatives = Vec::new();
     let mut resumed_source_ids = BTreeSet::new();
     for row in snapshot.data_rows() {
         let Some(kind) = row.object_kind.as_deref() else {
@@ -5013,7 +5014,11 @@ fn actionable_inbox_rows(
                 row,
                 actionable,
             )?,
-            JournalPayload::ProcedureNegativeEvidenceRecorded(_) => {}
+            JournalPayload::ProcedureNegativeEvidenceRecorded(value) => {
+                if value.local_context.is_some() {
+                    local_negatives.push(value.negative_evidence_id);
+                }
+            }
             JournalPayload::ProcedureNegativeReviewRecorded(value) => select_current(
                 &mut selected,
                 format!("negative:{}", value.negative_evidence_id),
@@ -5096,6 +5101,9 @@ fn actionable_inbox_rows(
             )?,
             _ => return Err(HumanGovernanceError::Store),
         }
+    }
+    for id in local_negatives {
+        selected.remove(&format!("negative:{id}"));
     }
     for source_id in resumed_source_ids {
         if let Some((_, _, actionable)) = selected.get_mut(&format!("attempt:{source_id}")) {
