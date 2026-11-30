@@ -257,8 +257,13 @@ class App:
                 or request.headers.get("content-type") != "application/json"
             ):
                 return JSONResponse({"error": "invalid_post"}, status_code=403)
-            # Only search carries an existing Native hit window cursor.
-            body_limit = CURSOR_BYTES + 16 * 1024 if path == "/api/search" else 8192
+            ordinary_limit = 8 * 1024
+            body_limit = ordinary_limit
+            if path == "/api/search":
+                body_limit = CURSOR_BYTES + 16 * 1024
+            elif path in ("/api/proposal-creation", "/api/proposal-correction", "/api/proposal-accept", "/api/read"):
+                # A valid 16 KiB Atom plus JSON escapes and form coordinates can exceed 8 KiB.
+                body_limit = 128 * 1024
             body = bytearray()
             async for chunk in request.stream():
                 if len(body) + len(chunk) > body_limit:
@@ -267,6 +272,11 @@ class App:
             payload = _decode(bytes(body))
             if not isinstance(payload, dict):
                 return JSONResponse({"error": "invalid_body"}, status_code=400)
+            if len(body) > ordinary_limit and (
+                path == "/api/read" and payload.get("kind") not in ("proposal_atom_edit", "proposal_procedure_edit")
+                or path == "/api/proposal-accept" and not (payload.keys() & PROPOSAL_EDIT_FIELDS.keys())
+            ):
+                return JSONResponse({"error": "body_too_large"}, status_code=413)
         if path == "/api/bootstrap":
             supplied = payload.get("token")
             if (
