@@ -152,7 +152,12 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
     identity, selection = meta["state"]["data_identity"], meta["selection"]
     state, record, total = meta["content_state"], None, None
     if state == "ready":
-        maximum = {"recovery_bundle": 65536, "recovery_application_revision": 65536, "experiment_run": 524288}.get(object_kind, _LIMIT)
+        maximum = {
+            "atom_revision": 64 * 1024,  # The correction form needs the whole accepted value, not the first window.
+            "recovery_bundle": 64 * 1024,
+            "recovery_application_revision": 64 * 1024,
+            "experiment_run": 512 * 1024,
+        }.get(object_kind, _LIMIT)
         encoded = bytearray()
         try:
             async with asyncio.timeout(2) as budget:
