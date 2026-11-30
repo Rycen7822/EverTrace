@@ -1853,8 +1853,8 @@ fn map_semantic_detail(
 }
 
 use evertrace_protocol::dto::{
-    RevisionId, RevisionProposal, RevisionProposalId, WebAcceptanceIntent, WebAtomEdit,
-    WebProcedureEdit, WebProcedureEditPreview, WebProposalEdit,
+    HumanContentState, RevisionId, RevisionProposal, RevisionProposalId, WebAcceptanceIntent,
+    WebAtomEdit, WebProcedureEdit, WebProcedureEditPreview, WebProposalEdit,
 };
 
 fn web_edit_input<'a>(
@@ -1899,7 +1899,8 @@ async fn resolve_web_edit(
 
 #[derive(Default)]
 struct WebReview {
-    metadata: Option<evertrace_engine::HumanSummary>,
+    stable_key: Option<String>,
+    restricted: Option<(HumanProposalMetadata, HumanContentState)>,
     review: Option<HumanProposalReview>,
     base: Option<evertrace_protocol::dto::HumanSemanticDetail>,
     core_anchor: Option<Box<evertrace_protocol::dto::HumanSemanticDetail>>,
@@ -1937,7 +1938,10 @@ async fn prepare_web_review(
     let base = selected.base.map(map_semantic_detail);
     let core_anchor = selected.core_anchor.map(map_semantic_detail);
     let mut result = WebReview {
-        metadata: selected.metadata,
+        stable_key: selected.stable_key,
+        restricted: selected
+            .restricted
+            .map(|(summary, state)| (map_proposal_metadata(summary), state)),
         review: selected.review.map(map_proposal_review),
         ..WebReview::default()
     };
@@ -1960,7 +1964,8 @@ async fn prepare_web_review(
             && review.plain_accept_eligible
             && review.reauthorization.is_none()
             && (WebAtomEdit::available(proposal) || WebProcedureEdit::draft(proposal).is_some());
-        result.can_dispose = selected.base_current && web_disposition_available(review, base.as_ref());
+        result.can_dispose =
+            selected.base_current && web_disposition_available(review, base.as_ref());
     }
     if include_metadata {
         result.base = base;
@@ -2034,17 +2039,20 @@ async fn read_proposal_review(
             review.proposal.atom_support_replacement().is_some()
                 || review.proposal.procedure_support_replacement().is_some()
         });
-    let item = selected.metadata.map(|metadata| {
-        let mut item = map_human_item(metadata);
-        item.proposal_review = selected.review;
-        item.proposal_base = selected.base;
-        Box::new(item)
-    });
+    let (restricted_proposal, content_state) = match selected.restricted {
+        Some((summary, state)) => (Some(Box::new(summary)), state),
+        None if selected.review.is_some() => (None, HumanContentState::Ready),
+        None => (None, HumanContentState::Missing),
+    };
     Ok(HumanGovernanceResponse::ProposalReview {
         frontier,
+        stable_key: selected.stable_key,
+        content_state,
+        restricted_proposal,
+        review: selected.review.map(Box::new),
+        proposal_base: selected.base.map(Box::new),
         web_support_repair,
         web_disposition_available: edit.is_none() && selected.can_dispose,
-        item,
         confirmation_digest: selected.digest,
         web_accept_available,
         web_edit_available: selected.can_edit,
@@ -2249,6 +2257,21 @@ fn map_human_items(items: Vec<evertrace_engine::HumanSummary>) -> Vec<HumanSnaps
     items.into_iter().map(map_human_item).collect()
 }
 
+fn map_proposal_metadata(proposal: evertrace_engine::HumanProposalSummary) -> HumanProposalMetadata {
+    HumanProposalMetadata {
+        proposal_id: proposal.proposal_id,
+        current_revision_id: proposal.current_revision_id,
+        fingerprint: proposal.fingerprint,
+        target_kind: proposal.target_kind,
+        target_id: proposal.target_id,
+        operation: proposal.operation,
+        base_revision_id: proposal.base_revision_id,
+        source_cohort_refs: proposal.source_cohort_refs,
+        eligibility: proposal.eligibility,
+        status: proposal.status,
+    }
+}
+
 fn map_proposal_review(review: evertrace_engine::HumanProposalReview) -> HumanProposalReview {
     HumanProposalReview {
         proposal: review.proposal,
@@ -2272,18 +2295,7 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                 } else {
                     HumanItemKind::Generic
                 },
-                proposal: item.proposal.map(|proposal| HumanProposalMetadata {
-                    proposal_id: proposal.proposal_id,
-                    current_revision_id: proposal.current_revision_id,
-                    fingerprint: proposal.fingerprint,
-                    target_kind: proposal.target_kind,
-                    target_id: proposal.target_id,
-                    operation: proposal.operation,
-                    base_revision_id: proposal.base_revision_id,
-                    source_cohort_refs: proposal.source_cohort_refs,
-                    eligibility: proposal.eligibility,
-                    status: proposal.status,
-                }),
+                proposal: item.proposal.map(map_proposal_metadata),
                 proposal_review: item.proposal_review.map(map_proposal_review),
                 support_detail: item.support_detail.map(
                     |EngineHumanSupportDetail {

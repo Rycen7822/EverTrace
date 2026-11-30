@@ -48,7 +48,7 @@ pub use service::{
     HumanItemCategory, HumanJobBudget, HumanJobDetail, HumanJobState, HumanJobTerminalReason,
     HumanMemoryBrowsePage, HumanMemoryPreview, HumanNativeHistoryCleanupAvailability,
     HumanNegativeDecision, HumanObjectFamily, HumanPage, HumanProposalDecision,
-    HumanProposalReview, HumanRelatedRequest, HumanRelationKind, HumanRepositoryAccess,
+    HumanProposalReview, HumanProposalSummary, HumanRelatedRequest, HumanRelationKind, HumanRepositoryAccess,
     HumanRepositoryAccessAction, HumanRepositoryPurgePreview, HumanRowClass, HumanSemanticContent,
     HumanSemanticDetail, HumanSnapshotStatus, HumanSummary, HumanSupportDetail, HumanSurface,
     HumanSystemDetail, HumanTableDiagnostic, McpActionService, McpBindingAuthority,

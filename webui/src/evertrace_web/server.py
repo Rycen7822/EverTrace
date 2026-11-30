@@ -19,7 +19,7 @@ from .backend import Backend, BackendError, _decode, _request_id, valid_procedur
 from .jobs import read_job, read_jobs
 from .comparison import read_comparison
 from .research import read_research_comparison
-from .review import draft_changes, read_base_comparison, read_core_review_pair
+from .review import core_review_atom_refs, draft_changes, read_base_comparison, read_core_review_pair, review_item
 from .compiled import read_compiled
 from .usage import (
     SUPPORT_DETAIL_KINDS, USAGE_DETAIL_KINDS, read_procedure_detail, read_recall_trace, read_support_detail, read_usage_detail,
@@ -830,14 +830,14 @@ class App:
                 if result["kind"] == "conflict":
                     data = {"conflict": True}
                 elif (candidate := result.get(edit_key + "_preview")) is not None and result["confirmation_digest"]:
-                    item = result["item"]
-                    original = item["proposal_review"]["proposal"]["payload"]["value"]["draft"]
+                    original_proposal = result["review"]["proposal"]
+                    original = original_proposal["payload"]["value"]["draft"]
                     target = edit_key.removesuffix("_edit")
                     changes = draft_changes(target, original, candidate if target == "atom" else candidate["draft"])
                     data = {"html": self.templates.get_template("proposal_edit.html").render(
                         proposal=proposal, revision=revision, frontier=result["frontier"], digest=result["confirmation_digest"],
                         edit=edit, changes=changes, candidate=candidate, request_id=_request_id(),
-                        base=item["proposal"].get("base_revision_id"), target=target,
+                        base=original_proposal["base_revision_id"], target=target,
                     )}
                 else:
                     data = {"unavailable": True}
@@ -1034,18 +1034,6 @@ def _uuid7(value):
     return str(parsed) == value and parsed.version == 7 and parsed.variant == uuid.RFC_4122
 
 
-def core_review_atom_refs(item):
-    review = item.get("proposal_review") if item is not None else None
-    payload = review["proposal"]["payload"] if review else None
-    if payload and payload["kind"] == "core_membership":
-        change = payload["value"]
-        if change["action"] == "replace":
-            return change["current_atom_revision_id"], change["replacement_atom_revision_id"]
-        if change["action"] in ("declare_conflict", "resolve_conflict"):
-            return change["left_atom_revision_id"], change["right_atom_revision_id"]
-    return None
-
-
 async def read_review_detail(backend, proposal_id, revision, frontier, usage_after=None):
     result = await backend.proposal_review(proposal_id, revision, frontier)
     if result["kind"] != "proposal_review":
@@ -1053,15 +1041,17 @@ async def read_review_detail(backend, proposal_id, revision, frontier, usage_aft
     # The exact draft can be reread at a newer frontier, but its ledger cursor cannot.
     if usage_after is not None and result["frontier"] != frontier:
         return {"kind": "conflict"}
-    item = result.pop("item")
+    item = review_item(result)
     result["items"] = [item] if item is not None else []
-    atom_refs = core_review_atom_refs(item)
+    review, base = result.pop("review"), result.pop("proposal_base")
+    proposal = review["proposal"] if review is not None else None
+    atom_refs = core_review_atom_refs(proposal)
     if atom_refs is not None:
-        result["core_review_pair"] = await read_core_review_pair(backend, item, result["frontier"], atom_refs)
+        result["core_review_pair"] = await read_core_review_pair(backend, proposal, result["frontier"], atom_refs)
         if result["core_review_pair"] is None:
             result["web_accept_available"] = False
     else:
-        result["base_comparison"] = await read_base_comparison(backend, item, result["frontier"], usage_after)
+        result["base_comparison"] = await read_base_comparison(backend, review, base, result["frontier"], usage_after)
         result["usage_continuing"] = usage_after is not None
     return result
 
@@ -1071,10 +1061,10 @@ async def read_review_confirmation(backend, proposal_id, revision, frontier, dig
     confirmation = "unavailable"
     if result["kind"] == "conflict":
         confirmation = "conflict"
-    elif result["item"] is not None and result["confirmation_digest"] == digest:
-        item = result["item"]
-        atom_refs = core_review_atom_refs(item)
-        if atom_refs is None or await read_core_review_pair(backend, item, result["frontier"], atom_refs) is not None:
+    elif result["review"] is not None and result["confirmation_digest"] == digest:
+        proposal = result["review"]["proposal"]
+        atom_refs = core_review_atom_refs(proposal)
+        if atom_refs is None or await read_core_review_pair(backend, proposal, result["frontier"], atom_refs) is not None:
             confirmation = "matches"
     return {"confirmation": confirmation, "edit_available": confirmation == "matches" and result.get("web_edit_available", False)}
 

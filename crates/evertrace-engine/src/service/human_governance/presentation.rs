@@ -36,7 +36,8 @@ pub struct HumanSemanticDetail {
 
 #[derive(Default)]
 pub struct WebProposalReview {
-    pub metadata: Option<HumanSummary>,
+    pub stable_key: Option<String>,
+    pub restricted: Option<(HumanProposalSummary, HumanContentState)>,
     pub review: Option<HumanProposalReview>,
     pub base: Option<HumanSemanticDetail>,
     pub core_anchor: Option<HumanSemanticDetail>,
@@ -109,11 +110,7 @@ impl HumanGovernanceService {
             return Err(HumanGovernanceError::Store);
         };
         let mut selected = WebProposalReview {
-            metadata: include_metadata.then(|| HumanSummary {
-                category: HumanItemCategory::Proposal,
-                proposal: Some(proposal_summary(proposal)),
-                ..summary_fields(row, HumanSurface::Inbox)
-            }),
+            stable_key: include_metadata.then(|| row.row_id.clone()),
             ..WebProposalReview::default()
         };
         let deadline = std::time::Instant::now() + READ_DEADLINE;
@@ -121,12 +118,8 @@ impl HumanGovernanceService {
             Ok(()) => (),
             Err(export::Failure::Corrupt) => return Err(HumanGovernanceError::Store),
             Err(error) => {
-                if let Some(item) = &mut selected.metadata {
-                    item.semantic_detail = Some(unavailable(
-                        row.object_id.clone(),
-                        row.current_revision_id.clone(),
-                        access_state(error),
-                    ));
+                if include_metadata {
+                    selected.restricted = Some((proposal_summary(proposal), access_state(error)));
                 }
                 return Ok(Ok((frontier, selected)));
             }

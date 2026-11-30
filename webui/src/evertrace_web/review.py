@@ -38,10 +38,42 @@ def draft_changes(kind, before, after):
     return [(label, old[label], value) for label, value in _review_fields(kind, after) if old[label] != value]
 
 
-async def read_proposal_anchor(backend, item, frontier):
+def review_item(result):
+    """Build the Inbox detail from the authorized proposal, or its restricted metadata."""
+    review = result["review"]
+    summary = result["restricted_proposal"]
+    if review is not None:
+        proposal = review["proposal"]
+        summary = {field: proposal[field] for field in (
+            "proposal_id", "target_kind", "target_id", "base_revision_id", "operation", "source_cohort_refs", "eligibility", "status",
+        )}
+        summary["current_revision_id"] = proposal["proposal_revision_id"]
+        summary["fingerprint"] = bytes(proposal["fingerprint"]).hex()
+    if summary is None:
+        return None
+    return {
+        "stable_key": result["stable_key"], "object_ref": summary["proposal_id"], "revision_ref": summary["current_revision_id"],
+        "object_kind": "revision_proposal_revision", "category": "proposal",
+        "proposal": summary, "proposal_review": review, "proposal_base": result["proposal_base"], "proposal_state": result["content_state"],
+    }
+
+
+def core_review_atom_refs(proposal):
+    if proposal is None or proposal["payload"]["kind"] != "core_membership":
+        return None
+    change = proposal["payload"]["value"]
+    if change["action"] == "replace":
+        return change["current_atom_revision_id"], change["replacement_atom_revision_id"]
+    if change["action"] in ("declare_conflict", "resolve_conflict"):
+        return change["left_atom_revision_id"], change["right_atom_revision_id"]
+    return None
+
+
+async def read_proposal_anchor(backend, proposal, frontier):
     """Bind the exact proposal to a data identity and selection, not just a numeric frontier."""
+    object_ref, revision_ref = proposal["proposal_id"], proposal["proposal_revision_id"]
     try:
-        anchor = await backend.read_record_window(item["object_ref"], item["revision_ref"])
+        anchor = await backend.read_record_window(object_ref, revision_ref)
     except BackendError:
         return None
     if anchor["kind"] != "record_window":
@@ -49,14 +81,14 @@ async def read_proposal_anchor(backend, item, frontier):
     page = anchor["page"]
     selection = page["selection"]
     if (page["content_state"] != "ready" or page["state"]["frontier"] != frontier or selection is None
-        or selection["object_kind"] != "revision_proposal_revision" or selection["object_ref"] != item["object_ref"]
-        or selection["revision_ref"] != item["revision_ref"]):
+        or selection["object_kind"] != "revision_proposal_revision" or selection["object_ref"] != object_ref
+        or selection["revision_ref"] != revision_ref):
         return None
     return page["state"]["data_identity"], selection
 
 
-async def read_core_review_pair(backend, item, frontier, atom_refs):
-    anchor = await read_proposal_anchor(backend, item, frontier)
+async def read_core_review_pair(backend, proposal, frontier, atom_refs):
+    anchor = await read_proposal_anchor(backend, proposal, frontier)
     if anchor is None:
         return None
     identity, _ = anchor
@@ -76,12 +108,11 @@ async def read_core_review_pair(backend, item, frontier, atom_refs):
             return None
         sides.append(detail["content"])
     # Both reads must still belong to the selected proposal when the pair is returned.
-    return sides if await read_proposal_anchor(backend, item, frontier) == anchor else None
+    return sides if await read_proposal_anchor(backend, proposal, frontier) == anchor else None
 
 
-async def read_base_comparison(backend, item, frontier, usage_after=None):
-    review = item.get("proposal_review") if item is not None else None
-    if not review:
+async def read_base_comparison(backend, review, detail, frontier, usage_after=None):
+    if review is None:
         return None
     proposal = review["proposal"]
     payload = proposal["payload"]
@@ -90,7 +121,6 @@ async def read_base_comparison(backend, item, frontier, usage_after=None):
         return None
     unavailable = {"state": "unavailable"}
     # Native has already checked the proposal and its exact base on the same read.
-    detail = item.get("proposal_base")
     if review.get("reauthorization") or not detail or detail.get("revision_ref") != revision:
         return unavailable
     content = detail.get("content")
@@ -106,7 +136,7 @@ async def read_base_comparison(backend, item, frontier, usage_after=None):
         return comparison
 
     # Procedure usage is a separate read, unlike the base.
-    anchor = await read_proposal_anchor(backend, item, frontier)
+    anchor = await read_proposal_anchor(backend, proposal, frontier)
     if anchor is None:
         return unavailable
     identity, _ = anchor
@@ -114,4 +144,4 @@ async def read_base_comparison(backend, item, frontier, usage_after=None):
         comparison["usage"] = await read_procedure_usages(backend, revision, frontier, identity, usage_after)
     except BackendError:
         comparison["usage"] = None
-    return comparison if await read_proposal_anchor(backend, item, frontier) == anchor else unavailable
+    return comparison if await read_proposal_anchor(backend, proposal, frontier) == anchor else unavailable

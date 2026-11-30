@@ -656,9 +656,16 @@ class Backend:
         if result["kind"] not in ("conflict", "proposal_review"):
             raise BackendError("invalid_read_response")
         if result["kind"] == "proposal_review":
-            item = result["item"]
-            if item is not None and (item["object_ref"] != proposal_id or item["revision_ref"] != revision):
-                raise BackendError("invalid_read_response")
+            try:
+                review, restricted = result["review"], result["restricted_proposal"]
+                record = review["proposal"] if review is not None else restricted
+                revision_field = "proposal_revision_id" if review is not None else "current_revision_id"
+                if record is not None and (record["proposal_id"] != proposal_id or record[revision_field] != revision):
+                    raise BackendError("invalid_read_response")
+                if (result["stable_key"] is None) != (record is None):
+                    raise BackendError("invalid_read_response")
+            except (KeyError, TypeError) as error:
+                raise BackendError("invalid_read_response") from error
         return result
 
     async def web_creation_scope_available(self, scope, frontier):

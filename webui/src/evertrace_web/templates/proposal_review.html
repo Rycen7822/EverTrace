@@ -252,6 +252,8 @@
         </fieldset>
       {% endif %}
     {% endif %}
+  {% elif item.get('proposal_state') == 'access_denied' %}
+    <p>当前无权读取提案正文。</p>
   {% else %}
     <p>本次没有返回可读正文或审核资格；不显示旧正文。</p>
   {% endif %}

@@ -982,7 +982,11 @@ pub enum HumanGovernanceResponse {
     },
     ProposalReview {
         frontier: u64,
-        item: Option<Box<HumanSnapshotItem>>,
+        stable_key: Option<String>,
+        content_state: HumanContentState,
+        restricted_proposal: Option<Box<HumanProposalMetadata>>,
+        review: Option<Box<HumanProposalReview>>,
+        proposal_base: Option<Box<HumanSemanticDetail>>,
         confirmation_digest: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         web_accept_available: bool,
@@ -1666,7 +1670,12 @@ impl HumanGovernanceResponse {
                         .all(|pair| pair[0].stable_key < pair[1].stable_key)
             }
             Self::ProposalReview {
-                item,
+                frontier,
+                stable_key,
+                content_state,
+                restricted_proposal,
+                review,
+                proposal_base,
                 confirmation_digest,
                 web_accept_available: available,
                 web_support_repair: support_repair,
@@ -1675,73 +1684,104 @@ impl HumanGovernanceResponse {
                 atom_edit_preview,
                 procedure_edit_preview,
                 core_anchor,
-                frontier,
-            } => match item {
-                Some(item) => {
-                    item.validate()
-                        && item.proposal.is_some()
-                        && (!can_dispose || item.proposal_review.as_ref().is_some_and(|review| {
-                            web_disposition_available(review, item.proposal_base.as_ref())
-                        }))
-                        && (!support_repair || *available && !can_edit && item.proposal_review.as_ref().is_some_and(|review| {
-                            review.proposal.atom_support_replacement().is_some() || review.proposal.procedure_support_replacement().is_some()
-                        }))
-                        && (!can_edit || item.proposal_review.as_ref().is_some_and(|review| {
-                            review.plain_accept_eligible && review.reauthorization.is_none()
-                                && (WebAtomEdit::available(&review.proposal) || WebProcedureEdit::draft(&review.proposal).is_some())
-                        }))
-                        && atom_edit_preview.as_deref().is_none_or(|draft| {
-                            *can_edit && !available && !can_dispose && item.proposal_review.as_ref().is_some_and(|review| {
-                                let value = &draft.value;
-                                let edit = Box::new(WebAtomEdit {
-                                    text: value.text.clone(), subject: value.subject.clone(),
-                                    predicate: value.predicate.clone(), object: value.object.clone(),
-                                });
-                                edit.edited_draft(&review.proposal).as_ref() == Some(draft)
-                                    && evertrace_domain::semantic::WebAcceptanceIntent::for_atom_edit(&review.proposal, *frontier, edit)
-                                        .is_some_and(|intent| confirmation_digest.as_deref()
-                                            == Some(evertrace_domain::evidence::hex(&intent.review_digest).as_str()))
-                            })
-                        })
-                        && procedure_edit_preview.as_deref().is_none_or(|preview| {
-                            *can_edit && !available && !can_dispose && atom_edit_preview.is_none()
-                                && item.proposal_review.as_ref().is_some_and(|review| {
-                                    let edit = WebProcedureEdit::from_draft(&preview.draft);
-                                    edit.edited_draft(&review.proposal).as_ref() == Some(&preview.draft)
-                                        && WebAcceptanceIntent::procedure_edit_digest(&review.proposal, *frontier, &edit, &preview.coverage)
-                                            .is_some_and(|digest| confirmation_digest.as_deref()
-                                                == Some(evertrace_domain::evidence::hex(&digest).as_str()))
-                                })
-                        })
-                        && core_anchor.as_ref().is_none_or(|anchor| anchor.validate())
-                        && (!available
-                            || confirmation_digest.as_deref().is_some_and(|digest| {
-                                item.proposal_review.as_ref().is_some_and(|review| {
-                                    (core_anchor_matches(review, core_anchor.as_deref())
-                                        && review_intent(review, item.proposal_base.as_ref(), *frontier)
-                                            .is_some_and(|intent| intent.digest_hex() == digest))
-                                        || WebAcceptanceIntent::core_conflict_digest(&review.proposal, *frontier)
-                                            .is_some_and(|expected| evertrace_domain::evidence::hex(&expected) == digest)
-                                })
-                            }))
-                        && confirmation_digest.as_deref().is_none_or(valid_hex)
-                        && (confirmation_digest.is_some()
-                            == item
-                                .proposal_review
-                                .as_ref()
-                                .is_some_and(|review| review.proposal.status.is_open()))
-                }
-                None => {
-                    confirmation_digest.is_none()
+            } => {
+                let Some(review) = review.as_deref() else {
+                    let selection = match (
+                        stable_key.as_deref(),
+                        restricted_proposal.as_deref(),
+                        content_state,
+                    ) {
+                        (None, None, HumanContentState::Missing) => true,
+                        (
+                            Some(key),
+                            Some(summary),
+                            HumanContentState::AccessDenied | HumanContentState::Unavailable,
+                        ) => valid_ref(key) && summary.validate(),
+                        _ => false,
+                    };
+                    return selection
+                        && proposal_base.is_none()
+                        && confirmation_digest.is_none()
                         && core_anchor.is_none()
                         && atom_edit_preview.is_none()
                         && procedure_edit_preview.is_none()
                         && !available
                         && !support_repair
                         && !can_dispose
-                        && !can_edit
-                }
-            },
+                        && !can_edit;
+                };
+                let proposal = &review.proposal;
+                let base = proposal_base.as_deref();
+                stable_key.as_deref().is_some_and(valid_ref)
+                    && *content_state == HumanContentState::Ready
+                    && restricted_proposal.is_none()
+                    && review.validate()
+                    && base.is_none_or(|value| {
+                        value.matches_proposal_base(proposal.base_revision_id, proposal.target_id)
+                    })
+                    && (!can_dispose || web_disposition_available(review, base))
+                    && (!support_repair
+                        || *available
+                            && !can_edit
+                            && (proposal.atom_support_replacement().is_some()
+                                || proposal.procedure_support_replacement().is_some()))
+                    && (!can_edit
+                        || review.plain_accept_eligible
+                            && review.reauthorization.is_none()
+                            && (WebAtomEdit::available(proposal)
+                                || WebProcedureEdit::draft(proposal).is_some()))
+                    && atom_edit_preview.as_deref().is_none_or(|draft| {
+                        let value = &draft.value;
+                        let edit = Box::new(WebAtomEdit {
+                            text: value.text.clone(),
+                            subject: value.subject.clone(),
+                            predicate: value.predicate.clone(),
+                            object: value.object.clone(),
+                        });
+                        *can_edit
+                            && !available
+                            && !can_dispose
+                            && edit.edited_draft(proposal).as_ref() == Some(draft)
+                            && WebAcceptanceIntent::for_atom_edit(proposal, *frontier, edit)
+                                .is_some_and(|intent| {
+                                    confirmation_digest.as_deref()
+                                        == Some(intent.digest_hex().as_str())
+                                })
+                    })
+                    && procedure_edit_preview.as_deref().is_none_or(|preview| {
+                        let edit = WebProcedureEdit::from_draft(&preview.draft);
+                        *can_edit
+                            && !available
+                            && !can_dispose
+                            && atom_edit_preview.is_none()
+                            && edit.edited_draft(proposal).as_ref() == Some(&preview.draft)
+                            && WebAcceptanceIntent::procedure_edit_digest(
+                                proposal,
+                                *frontier,
+                                &edit,
+                                &preview.coverage,
+                            )
+                            .is_some_and(|digest| {
+                                confirmation_digest.as_deref()
+                                    == Some(evertrace_domain::evidence::hex(&digest).as_str())
+                            })
+                    })
+                    && core_anchor
+                        .as_deref()
+                        .is_none_or(HumanSemanticDetail::validate)
+                    && (!available
+                        || confirmation_digest.as_deref().is_some_and(|digest| {
+                            (core_anchor_matches(review, core_anchor.as_deref())
+                                && review_intent(review, base, *frontier)
+                                    .is_some_and(|intent| intent.digest_hex() == digest))
+                                || WebAcceptanceIntent::core_conflict_digest(proposal, *frontier)
+                                    .is_some_and(|expected| {
+                                        evertrace_domain::evidence::hex(&expected) == digest
+                                    })
+                        }))
+                    && confirmation_digest.as_deref().is_none_or(valid_hex)
+                    && (confirmation_digest.is_some() == proposal.status.is_open())
+            }
             Self::ProposalCreationScope { .. } => true,
             Self::NegativeReviewEvidence { review } => review.as_ref().is_none_or(|review| {
                 (review.status == ProcedureNegativeReviewStatus::Pending || review.choices.is_empty())
@@ -1877,6 +1917,89 @@ impl HumanSemanticDetail {
     }
 }
 
+impl HumanProposalMetadata {
+    fn validate(&self) -> bool {
+        valid_hex(&self.fingerprint)
+            && !self.source_cohort_refs.is_empty()
+            && self.source_cohort_refs.len() <= 256
+            && self
+                .source_cohort_refs
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+            && self.source_cohort_refs.iter().all(|value| valid_ref(value))
+    }
+}
+
+impl HumanProposalReview {
+    fn validate(&self) -> bool {
+        let proposal = &self.proposal;
+        proposal.validate().is_ok()
+            && self.capability_coverage.as_ref().is_none_or(|coverage| {
+                coverage.validate() && matches!(proposal.payload, ProposalPayload::Procedure(_))
+            })
+            && (self.plain_accept_eligible
+                == (self.reauthorization.is_none() && plain_accept_eligible(proposal))
+                || self.plain_accept_eligible
+                    && self.reauthorization.is_none()
+                    && proposal.status.is_open()
+                    && proposal.core_member_base().is_some())
+            && (!self.merge_and_accept_eligible
+                || proposal.target_kind == ProposalTargetKind::Atom
+                    && proposal.operation == ProposalOperation::Merge
+                    && proposal.status.is_open()
+                    && proposal.eligibility != ProposalEligibility::AutoEligibleFull)
+            && self.reauthorization.as_ref().is_none_or(|reference| {
+                reference.deletion_generation > 0
+                    && valid_ref(&reference.purge_job_audit_ref)
+                    && !self.plain_accept_eligible
+                    && proposal.operation == ProposalOperation::Create
+                    && proposal.status.is_open()
+                    && proposal.eligibility == ProposalEligibility::ManualRequired
+            })
+    }
+}
+
+impl HumanSemanticDetail {
+    fn matches_proposal_base(
+        &self,
+        revision: Option<RevisionId>,
+        target: Option<ProposalTargetId>,
+    ) -> bool {
+        if !self.validate()
+            || !revision
+                .is_some_and(|id| self.revision_ref.as_deref() == Some(id.to_string().as_str()))
+        {
+            return false;
+        }
+        let Some(object) = &self.object_ref else {
+            return true;
+        };
+        match target {
+            Some(ProposalTargetId::Atom(id)) => {
+                object == &id.to_string()
+                    && self
+                        .content
+                        .as_ref()
+                        .is_none_or(|value| matches!(value, HumanSemanticContent::Atom(_)))
+            }
+            Some(ProposalTargetId::Procedure(id)) => {
+                object == &id.to_string()
+                    && self
+                        .content
+                        .as_ref()
+                        .is_none_or(|value| matches!(value, HumanSemanticContent::Procedure(_)))
+            }
+            Some(ProposalTargetId::CoreMembership(id)) => {
+                object == &id.to_string()
+                    && self.content.as_ref().is_none_or(|value| {
+                        matches!(value, HumanSemanticContent::CoreMembership(_))
+                    })
+            }
+            None => false,
+        }
+    }
+}
+
 impl HumanSnapshotItem {
     fn validate(&self) -> bool {
         if !self.reading_preview.as_ref().is_none_or(|preview| {
@@ -1906,100 +2029,34 @@ impl HumanSnapshotItem {
                     }
                 })
         }) && self.proposal_base.as_ref().is_none_or(|detail| {
-            detail.validate()
-                && self.proposal.as_ref().is_some_and(|proposal| {
-                    proposal.base_revision_id.is_some_and(|revision| {
-                        detail.revision_ref.as_deref() == Some(revision.to_string().as_str())
-                    }) && detail
-                        .object_ref
-                        .as_ref()
-                        .is_none_or(|object| match proposal.target_id {
-                            Some(ProposalTargetId::Atom(id)) => {
-                                object == &id.to_string()
-                                    && detail.content.as_ref().is_none_or(|value| {
-                                        matches!(value, HumanSemanticContent::Atom(_))
-                                    })
-                            }
-                            Some(ProposalTargetId::Procedure(id)) => {
-                                object == &id.to_string()
-                                    && detail.content.as_ref().is_none_or(|value| {
-                                        matches!(value, HumanSemanticContent::Procedure(_))
-                                    })
-                            }
-                            Some(ProposalTargetId::CoreMembership(id)) => {
-                                object == &id.to_string()
-                                    && detail.content.as_ref().is_none_or(|value| {
-                                        matches!(value, HumanSemanticContent::CoreMembership(_))
-                                    })
-                            }
-                            None => false,
-                        })
-                })
-        }) && ((self.item_kind == HumanItemKind::RevisionProposal) == self.proposal.is_some())
-            && self.proposal_review.as_ref().is_none_or(|review| {
-                review.capability_coverage.as_ref().is_none_or(|coverage| {
-                    coverage.validate()
-                        && matches!(
-                            review.proposal.payload,
-                            evertrace_domain::semantic::ProposalPayload::Procedure(_)
-                        )
-                })
+            self.proposal.as_ref().is_some_and(|proposal| {
+                detail.matches_proposal_base(proposal.base_revision_id, proposal.target_id)
             })
+        }) && ((self.item_kind == HumanItemKind::RevisionProposal) == self.proposal.is_some())
             && ((self.category == HumanItemCategory::NegativeReview)
                 == self.negative_review.is_some())
             && self.proposal.as_ref().is_none_or(|proposal| {
-                valid_hex(&proposal.fingerprint)
+                proposal.validate()
                     && self.object_ref.as_deref() == Some(proposal.proposal_id.to_string().as_str())
                     && self.revision_ref.as_deref()
                         == Some(proposal.current_revision_id.to_string().as_str())
-                    && !proposal.source_cohort_refs.is_empty()
-                    && proposal.source_cohort_refs.len() <= 256
-                    && proposal
-                        .source_cohort_refs
-                        .windows(2)
-                        .all(|pair| pair[0] < pair[1])
-                    && proposal
-                        .source_cohort_refs
-                        .iter()
-                        .all(|value| valid_ref(value))
             })
             && self.proposal_review.as_ref().is_none_or(|review| {
                 let Some(summary) = self.proposal.as_ref() else {
                     return false;
                 };
-                review.proposal.validate().is_ok()
-                    && review.proposal.proposal_id == summary.proposal_id
-                    && review.proposal.proposal_revision_id == summary.current_revision_id
-                    && evertrace_domain::evidence::hex(&review.proposal.fingerprint)
-                        == summary.fingerprint
-                    && review.proposal.target_kind == summary.target_kind
-                    && review.proposal.target_id == summary.target_id
-                    && review.proposal.operation == summary.operation
-                    && review.proposal.base_revision_id == summary.base_revision_id
-                    && review.proposal.source_cohort_refs == summary.source_cohort_refs
-                    && review.proposal.eligibility == summary.eligibility
-                    && review.proposal.status == summary.status
-                    && (review.plain_accept_eligible
-                        == (review.reauthorization.is_none()
-                            && plain_accept_eligible(review.proposal.as_ref()))
-                        || review.plain_accept_eligible
-                            && review.reauthorization.is_none()
-                            && review.proposal.status.is_open()
-                            && review.proposal.core_member_base().is_some())
-                    && (!review.merge_and_accept_eligible
-                        || (review.proposal.target_kind == ProposalTargetKind::Atom
-                            && review.proposal.operation == ProposalOperation::Merge
-                            && review.proposal.status.is_open()
-                            && review.proposal.eligibility
-                                != ProposalEligibility::AutoEligibleFull))
-                    && (review.reauthorization.as_ref().is_none_or(|reference| {
-                        reference.deletion_generation > 0
-                            && valid_ref(&reference.purge_job_audit_ref)
-                            && !review.plain_accept_eligible
-                            && review.proposal.operation == ProposalOperation::Create
-                            && review.proposal.status.is_open()
-                            && review.proposal.eligibility == ProposalEligibility::ManualRequired
-                    }))
+                let proposal = &review.proposal;
+                review.validate()
+                    && proposal.proposal_id == summary.proposal_id
+                    && proposal.proposal_revision_id == summary.current_revision_id
+                    && evertrace_domain::evidence::hex(&proposal.fingerprint) == summary.fingerprint
+                    && proposal.target_kind == summary.target_kind
+                    && proposal.target_id == summary.target_id
+                    && proposal.operation == summary.operation
+                    && proposal.base_revision_id == summary.base_revision_id
+                    && proposal.source_cohort_refs == summary.source_cohort_refs
+                    && proposal.eligibility == summary.eligibility
+                    && proposal.status == summary.status
             })
             && self
                 .support_detail
