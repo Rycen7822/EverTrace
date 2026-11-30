@@ -154,6 +154,11 @@ fn exact_source_refs<'a>(
     .then_some(targets.as_slice())
 }
 
+pub(crate) fn unresolved_negation(facets: &QueryFacetSet) -> Option<&'static str> {
+    (facets.polarity == Polarity::Negative && facets.explicit_exclusions.is_empty())
+        .then_some("negative_without_exact_exclusion")
+}
+
 /// Literals are hard constraints on lexical answers, never on connecting witnesses.
 pub(crate) fn lexical_answer_literals(
     facets: &QueryFacetSet,

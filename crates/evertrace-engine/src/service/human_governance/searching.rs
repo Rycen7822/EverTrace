@@ -4127,6 +4127,9 @@ impl HumanGovernanceService {
         {
             return search_inputs_unavailable(search, snapshot.frontier, reason).await;
         }
+        if let Some(reason) = crate::search::unresolved_negation(&protected.facets) {
+            return search_inputs_unavailable(search, snapshot.frontier, reason).await;
+        }
         let index =
             export::SearchReadIndex::new(&snapshot, &protected.facets, query.selection, deadline)
                 .map_err(|_| HumanGovernanceError::Store)?;

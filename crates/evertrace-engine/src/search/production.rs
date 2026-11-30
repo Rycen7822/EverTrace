@@ -1784,16 +1784,14 @@ impl ProductionSearch {
                 budget: context.budget,
             });
         }
-        if context.query_facets.polarity == Polarity::Negative
-            && context.query_facets.explicit_exclusions.is_empty()
-        {
+        if let Some(reason) = super::unresolved_negation(&context.query_facets) {
             return Ok(SearchResult {
                 layer: RetrievalLayer::A,
                 projection_frontier: 0,
                 authoritative_frontier: 0,
                 candidates: Vec::new(),
                 completeness: RetrievalCompleteness::Unknown,
-                degraded_reasons: BTreeSet::from(["negative_without_exact_exclusion".into()]),
+                degraded_reasons: BTreeSet::from([reason.into()]),
                 omitted_refs: BTreeSet::new(),
                 budget: context.budget,
             });
