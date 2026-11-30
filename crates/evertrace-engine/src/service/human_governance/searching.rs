@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 63;
+const SEARCH_HIT_ORDER_REVISION: u32 = 64;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {

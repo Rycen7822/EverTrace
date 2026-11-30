@@ -2227,10 +2227,8 @@ impl ProductionSearch {
                 .flatten();
             match deadline
                 .run(snapshot.fts(
-                    if self.candidate_grants.is_some() {
+                    if self.candidate_grants.is_some() || human_window {
                         scoped_lexical_query(&context)
-                    } else if human_window {
-                        exact_slot_primary(&context)
                     } else {
                         &context.protected_query
                     },
@@ -2609,13 +2607,14 @@ fn allows_raw_sources(context: &SearchContext) -> bool {
     }
 }
 
-fn scoped_lexical_query(context: &SearchContext) -> &str {
+pub(super) fn scoped_lexical_query(context: &SearchContext) -> &str {
+    let text = exact_slot_primary(context);
     if context.query_facets.answer_shape == Some(AnswerShape::EntityList)
-        && let Some(topic) = super::entity_list_topic(primary_query(context))
+        && let Some(topic) = super::entity_list_topic(text)
     {
         return topic;
     }
-    exact_slot_primary(context)
+    text
 }
 
 /// Apply answer literals before taking lexical top-k, but never to exact or mandatory lookups.
@@ -2633,7 +2632,7 @@ pub(super) fn native_lexical_filter(
     Some(filter)
 }
 
-pub(super) fn exact_slot_primary(context: &SearchContext) -> &str {
+fn exact_slot_primary(context: &SearchContext) -> &str {
     let facets = &context.query_facets;
     let text = primary_query(context);
     // The protected IR must agree with the existing anchored exact-slot syntax.

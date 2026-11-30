@@ -10,8 +10,8 @@ use evertrace_store::{
 use super::{
     SearchError,
     production::{
-        RelationSources, RequestDeadline, candidate_limit, exact_query_reference,
-        exact_slot_primary, hard_compatible, identifier_only_temporal_query,
+        RelationSources, RequestDeadline, candidate_limit, exact_query_reference, hard_compatible,
+        identifier_only_temporal_query, scoped_lexical_query,
     },
     read_context::{
         ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION, RelationArchiveBudget, SearchReadAccess,
@@ -836,7 +836,7 @@ impl<'a> NativeRetrieval<'a> {
             .sequence_scope
             .is_none_or(|scope| scope.source_prefix_ranges.is_none())
         {
-            self.read_evidence(&snapshot, exact_slot_primary(self.context))
+            self.read_evidence(&snapshot, scoped_lexical_query(self.context))
                 .await?;
         }
         self.finish(snapshot, access).await
