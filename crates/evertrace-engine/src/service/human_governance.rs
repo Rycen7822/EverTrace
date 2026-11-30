@@ -73,9 +73,8 @@ use crate::{
     work::{
         WorkCommandContext,
         attempt::{
-            CompetingSelectedLookup, CompetingSelectedResolution, MarkNewAttemptLookup,
-            MarkNewAttemptResolution, mark_new_attempt, resolve_competing_selected,
-            select_competing_selected, select_mark_new_attempt,
+            MarkNewAttemptLookup, MarkNewAttemptResolution, mark_new_attempt,
+            resolve_competing_selected, select_mark_new_attempt,
         },
     },
 };
@@ -1188,7 +1187,8 @@ impl HumanGovernanceService {
                 .ok_or(HumanGovernanceError::Store)?
                 .parse()
                 .map_err(|_| HumanGovernanceError::Store)?;
-            item.competing_detail = Box::pin(self.competing_detail(&snapshot, revision)).await?;
+            item.competing_detail =
+                Box::pin(self.web_competing_choices(snapshot.frontier, revision)).await?;
         }
         if let Some((index, backup_job_id, validation_result)) =
             items.iter().enumerate().find_map(|(index, item)| {
@@ -2623,15 +2623,16 @@ impl HumanGovernanceService {
         cause: Option<&str>,
         deadline: std::time::Instant,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let snapshot = self
+        let current = self
             .writer
-            .project()
+            .competing_selection_current(expected_group_revision_id, expected_frontier)
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
+        let frontier = current.frontier;
         let source = expected_group_revision_id.to_string();
-        let stale = expected_frontier != snapshot.frontier;
+        let stale = expected_frontier != frontier;
         if !self
-            .work_action_record_readable(snapshot.frontier, COMPETING_GROUP_KIND, &source, deadline)
+            .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &source, deadline)
             .await?
         {
             return Ok(if stale {
@@ -2642,55 +2643,48 @@ impl HumanGovernanceService {
                 COMPETING_ACTION_UNAVAILABLE
             });
         }
-
-        if stale {
-            let current = current_competing_revision(&snapshot, expected_group_revision_id);
+        let group = current.group.ok_or(HumanGovernanceError::Store)?;
+        if stale || group.revision_id != expected_group_revision_id {
             return self
-                .competing_action_conflict(snapshot.frontier, current, deadline)
+                .competing_action_conflict(frontier, Some(group.revision_id.to_string()), deadline)
                 .await;
         }
-        use crate::work::WorkIdentityError;
-        let resolution = match resolve_competing_selected(
-            work_command_context(request_id, self.effective_config_hash)?,
-            &snapshot,
-            expected_group_revision_id,
-            chosen_attempt_id,
+        if !matches!(
+            group.resolution_status,
+            CompetingResolutionStatus::Open | CompetingResolutionStatus::Unresolved
         ) {
-            Ok(resolution) => resolution,
-            Err(WorkIdentityError::InvalidInput | WorkIdentityError::Conflict | WorkIdentityError::ScopeUnresolved) => {
-                return if cause.is_some() {
-                    Ok(COMPETING_ACTION_UNAVAILABLE)
-                } else {
-                    Err(HumanGovernanceError::InvalidInput)
-                };
-            }
-            Err(WorkIdentityError::Store(_)) => return Err(HumanGovernanceError::Store),
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "competing_group_not_open",
+            });
+        }
+        if current.candidates.is_empty() {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "competing_group_has_no_objective_candidate",
+            });
+        }
+        let Some((_, objective_refs)) = current
+            .candidates
+            .into_iter()
+            .find(|(id, _)| *id == chosen_attempt_id)
+        else {
+            return if cause.is_some() {
+                Ok(COMPETING_ACTION_UNAVAILABLE)
+            } else {
+                Err(HumanGovernanceError::InvalidInput)
+            };
         };
-        let (group, command, objective_refs) = match resolution {
-            CompetingSelectedResolution::Revision {
-                group,
-                command,
-                objective_refs,
-            } => (group, command, objective_refs),
-            CompetingSelectedResolution::Conflict {
-                current_revision_id,
-            } => {
-                return self
-                    .competing_action_conflict(
-                        snapshot.frontier,
-                        Some(current_revision_id.to_string()),
-                        deadline,
-                    )
-                    .await;
-            }
-            CompetingSelectedResolution::Unavailable { reason } => {
-                return Ok(HumanActionOutcome::Unavailable { reason });
-            }
-        };
+        let (group, command) = resolve_competing_selected(
+            work_command_context(request_id, self.effective_config_hash)?,
+            &group,
+            chosen_attempt_id,
+            &objective_refs,
+            frontier,
+        )
+        .map_err(|_| HumanGovernanceError::Store)?;
         let mut archive = crate::search::read_context::RelationArchiveBudget::default();
         if !self
             .competing_evidence_readable(
-                snapshot.frontier,
+                frontier,
                 &group.resolution_evidence_refs,
                 &objective_refs,
                 &mut archive,
@@ -2713,7 +2707,7 @@ impl HumanGovernanceService {
         };
         let outcome = match self
             .writer
-            .commit_if_frontier(command, now_us()?, snapshot.frontier)
+            .commit_if_frontier(command, now_us()?, frontier)
             .await
         {
             Ok(outcome) => outcome,
@@ -2726,7 +2720,7 @@ impl HumanGovernanceService {
             Err(crate::WriterActorError::StaleFrontier) => {
                 let latest = self
                     .writer
-                    .project()
+                    .competing_selection_current(expected_group_revision_id, expected_frontier)
                     .await
                     .map_err(|_| HumanGovernanceError::Store)?;
                 if !self
@@ -2742,9 +2736,9 @@ impl HumanGovernanceService {
                         current_revision_ref: None,
                     });
                 }
-                let current = current_competing_revision(&latest, expected_group_revision_id);
+                let revision = latest.group.map(|group| group.revision_id.to_string());
                 return self
-                    .competing_action_conflict(latest.frontier, current, deadline)
+                    .competing_action_conflict(latest.frontier, revision, deadline)
                     .await;
             }
             Err(_) => return Err(HumanGovernanceError::Store),
@@ -2766,24 +2760,6 @@ impl HumanGovernanceService {
         revision: RevisionId,
     ) -> Result<Option<HumanCompetingDetail>, HumanGovernanceError> {
         let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
-        let Some(snapshot) = self.writer.current_objects_for_read(deadline).await
-            .map_err(|_| HumanGovernanceError::Store)?
-        else {
-            return Ok(None);
-        };
-        if snapshot.frontier != frontier {
-            return Ok(None);
-        }
-        self.competing_detail(&snapshot, revision).await
-    }
-
-    async fn competing_detail(
-        &self,
-        snapshot: &ProjectionSnapshot,
-        revision: RevisionId,
-    ) -> Result<Option<HumanCompetingDetail>, HumanGovernanceError> {
-        let frontier = snapshot.frontier;
-        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
         let reference = revision.to_string();
         if !self
             .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &reference, deadline)
@@ -2791,17 +2767,19 @@ impl HumanGovernanceService {
         {
             return Ok(None);
         }
-        let CompetingSelectedLookup::Available(selection) =
-            select_competing_selected(snapshot, revision)
-                .map_err(|_| HumanGovernanceError::Store)?
-        else {
+        let current = self
+            .writer
+            .competing_selection_current(revision, frontier)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let Some(group) = current.group.filter(|_| !current.candidates.is_empty()) else {
             return Ok(None);
         };
         let mut archive = crate::search::read_context::RelationArchiveBudget::default();
         if !self
             .competing_evidence_readable(
                 frontier,
-                &selection.group.resolution_evidence_refs,
+                &group.resolution_evidence_refs,
                 &[],
                 &mut archive,
                 deadline,
@@ -2811,18 +2789,12 @@ impl HumanGovernanceService {
             return Ok(None);
         }
         let mut eligible_attempt_ids = Vec::new();
-        for candidate in selection.candidates {
+        for (id, refs) in current.candidates {
             if self
-                .competing_evidence_readable(
-                    frontier,
-                    &candidate.evidence_refs,
-                    &candidate.evidence_refs,
-                    &mut archive,
-                    deadline,
-                )
+                .competing_evidence_readable(frontier, &refs, &refs, &mut archive, deadline)
                 .await?
             {
-                eligible_attempt_ids.push(candidate.attempt_id);
+                eligible_attempt_ids.push(id);
             }
         }
         if eligible_attempt_ids.is_empty()
@@ -6103,20 +6075,6 @@ fn work_command_context(
         effective_config_hash,
         algorithm_revision: ALGORITHM_REVISION,
     })
-}
-
-fn current_competing_revision(
-    snapshot: &ProjectionSnapshot,
-    expected_revision_id: RevisionId,
-) -> Option<String> {
-    match select_competing_selected(snapshot, expected_revision_id).ok()? {
-        CompetingSelectedLookup::Conflict {
-            current_revision_id,
-        } => Some(current_revision_id.to_string()),
-        CompetingSelectedLookup::Available(_) | CompetingSelectedLookup::Unavailable { .. } => {
-            Some(expected_revision_id.to_string())
-        }
-    }
 }
 
 fn deletion_revision_ref(event: &evertrace_domain::purge::ObjectDeletionLedgerEvent) -> String {

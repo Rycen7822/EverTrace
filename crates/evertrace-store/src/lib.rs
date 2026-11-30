@@ -41,17 +41,17 @@ pub use objects::{
 };
 pub use projections::{
     AttemptCurrentView, AutoresearchCurrentView, CaptureCurrentContext, CaptureCurrentItem,
-    CompetingResolutionEvidenceView, CurrentFacts, EpisodeCurrentView, InventoryCurrentContext,
-    MemoriesCurrentContext, MemoryBrowseContext, NamedCurrentDependency,
-    ObjectDeletionCandidateAdmissionView, OperationBurstCurrentView, PassiveSourceCurrentContext,
-    PassiveSourceCurrentItem, PassiveSourceSelection, ProjectionSnapshot, ProjectionWorker,
-    RecallCurrentContext, RecallCurrentCue, ReconciliationArtifactContext,
-    ReconciliationArtifactDescriptor, ReconciliationArtifactFrontier, ReconciliationArtifactKind,
-    ReconciliationArtifactOwnership, ReconciliationFrontier, ReconciliationWorkItem,
-    RecoveryEvidenceCurrentView, RepositoryReadContext, RuntimeSchedulerView, ScopeCurrentContext,
-    ScopeCurrentRequest, SegmentationCurrentState, SegmentationCurrentView,
-    SegmentationReadContext, SemanticCurrentView, SessionCatalogCurrentContext,
-    WorkBindingCurrentView, WorkIdentityCurrentView, object_deletion_preview, reduce_journal,
+    CurrentFacts, EpisodeCurrentView, InventoryCurrentContext, MemoriesCurrentContext,
+    MemoryBrowseContext, NamedCurrentDependency, ObjectDeletionCandidateAdmissionView,
+    OperationBurstCurrentView, PassiveSourceCurrentContext, PassiveSourceCurrentItem,
+    PassiveSourceSelection, ProjectionSnapshot, ProjectionWorker, RecallCurrentContext,
+    RecallCurrentCue, ReconciliationArtifactContext, ReconciliationArtifactDescriptor,
+    ReconciliationArtifactFrontier, ReconciliationArtifactKind, ReconciliationArtifactOwnership,
+    ReconciliationFrontier, ReconciliationWorkItem, RecoveryEvidenceCurrentView,
+    RepositoryReadContext, RuntimeSchedulerView, ScopeCurrentContext, ScopeCurrentRequest,
+    SegmentationCurrentState, SegmentationCurrentView, SegmentationReadContext,
+    SemanticCurrentView, SessionCatalogCurrentContext, WorkBindingCurrentView,
+    WorkIdentityCurrentView, object_deletion_preview, reduce_journal,
     repository_scope_purge_preview,
 };
 pub use purge::{

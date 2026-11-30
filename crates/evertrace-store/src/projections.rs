@@ -673,6 +673,13 @@ pub struct AttemptCurrentView {
     pub competing_groups: BTreeMap<CompetingAttemptGroupId, CompetingAttemptGroup>,
 }
 
+#[derive(Debug)]
+pub struct CompetingSelectionCurrentView {
+    pub frontier: u64,
+    pub group: Option<CompetingAttemptGroup>,
+    pub candidates: Vec<(AttemptId, Vec<String>)>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarkNewAttemptCurrentView {
     pub frontier: u64,
@@ -794,324 +801,6 @@ impl AttemptCurrentView {
                 .insert(id, current_group_from_lineage(revisions)?);
         }
         Ok(view)
-    }
-
-    pub fn for_competing_group(
-        snapshot: &ProjectionSnapshot,
-        group_id: CompetingAttemptGroupId,
-    ) -> Result<Self, StoreError> {
-        let mut view = Self {
-            frontier: snapshot.frontier,
-            ..Self::default()
-        };
-        let group_ref = group_id.to_string();
-        let mut group_revisions = Vec::new();
-        for row in snapshot.data_rows().filter(|row| {
-            row.object_kind.as_deref() == Some("competing_attempt_group")
-                && row.object_id.as_deref() == Some(group_ref.as_str())
-        }) {
-            let payload: JournalPayload = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(StoreError::StoreCorrupt)?,
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-            let JournalPayload::CompetingAttemptGroupRecorded(value) = payload else {
-                return Err(StoreError::StoreCorrupt);
-            };
-            if value.competing_group_id != group_id
-                || row.row_id
-                    != format!("object:work:competing_attempt_group:{}", value.revision_id)
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            group_revisions.push(*value);
-        }
-        let group = current_group_from_lineage(group_revisions)?;
-        let member_ids = group
-            .member_attempt_ids
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let mut attempt_revisions = BTreeMap::<AttemptId, Vec<Attempt>>::new();
-        for row in snapshot
-            .data_rows()
-            .filter(|row| row.object_kind.as_deref() == Some("attempt"))
-        {
-            let Some(attempt_id) = row
-                .object_id
-                .as_deref()
-                .and_then(|value| value.parse::<AttemptId>().ok())
-            else {
-                continue;
-            };
-            if !member_ids.contains(&attempt_id) {
-                continue;
-            }
-            let payload: JournalPayload = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(StoreError::StoreCorrupt)?,
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-            let JournalPayload::AttemptRecorded(value) = payload else {
-                return Err(StoreError::StoreCorrupt);
-            };
-            if value.attempt_id != attempt_id
-                || row.row_id != format!("object:work:attempt:{}", value.revision_id)
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            attempt_revisions
-                .entry(attempt_id)
-                .or_default()
-                .push(*value);
-        }
-        for member_id in member_ids {
-            let revisions = attempt_revisions
-                .remove(&member_id)
-                .ok_or(StoreError::StoreCorrupt)?;
-            view.attempts
-                .insert(member_id, current_attempt_from_lineage(revisions)?);
-        }
-        view.competing_groups.insert(group_id, group);
-        Ok(view)
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CompetingResolutionEvidenceView {
-    pub frontier: u64,
-    pub integrations: BTreeMap<IntegrationEventId, IntegrationEvent>,
-    pub run_revisions: BTreeMap<RevisionId, ExperimentRun>,
-    pub current_results: BTreeMap<ResultEvidenceId, ResultEvidence>,
-    pinned_results: BTreeMap<RevisionId, ResultEvidence>,
-}
-
-impl CompetingResolutionEvidenceView {
-    const MAX_MEMBERS: usize = 64;
-    const MAX_FACT_IDS: usize = Self::MAX_MEMBERS * 64;
-
-    pub fn group_id_for_revision(
-        snapshot: &ProjectionSnapshot,
-        expected_revision_id: RevisionId,
-    ) -> Result<Option<CompetingAttemptGroupId>, StoreError> {
-        let expected = expected_revision_id.to_string();
-        let mut selected = None;
-        for row in snapshot.data_rows() {
-            if row.object_kind.as_deref() != Some("competing_attempt_group")
-                || row.current_revision_id.as_deref() != Some(expected.as_str())
-            {
-                continue;
-            }
-            let payload: JournalPayload = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(StoreError::StoreCorrupt)?,
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-            payload.validate().map_err(|_| StoreError::StoreCorrupt)?;
-            let JournalPayload::CompetingAttemptGroupRecorded(value) = payload else {
-                return Err(StoreError::StoreCorrupt);
-            };
-            if value.revision_id != expected_revision_id
-                || row.object_id.as_deref() != Some(value.competing_group_id.to_string().as_str())
-                || row.row_id
-                    != format!("object:work:competing_attempt_group:{}", value.revision_id)
-                || selected.replace(value.competing_group_id).is_some()
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        }
-        Ok(selected)
-    }
-
-    pub fn for_attempts<'a>(
-        snapshot: &ProjectionSnapshot,
-        attempts: impl IntoIterator<Item = &'a Attempt>,
-    ) -> Result<Self, StoreError> {
-        let attempts = attempts.into_iter().collect::<Vec<_>>();
-        if attempts.len() > Self::MAX_MEMBERS {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let mut integration_ids = BTreeSet::new();
-        let mut result_ids = BTreeSet::new();
-        let mut pinned_refs = BTreeSet::new();
-        for attempt in attempts {
-            attempt.validate().map_err(|_| StoreError::StoreCorrupt)?;
-            if attempt.integration_event_refs.len() > Self::MAX_MEMBERS
-                || attempt.parent_verification_refs.len() > Self::MAX_MEMBERS
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            integration_ids.extend(attempt.integration_event_refs.iter().copied());
-            for reference in &attempt.parent_verification_refs {
-                if let Ok(id) = reference.parse::<ResultEvidenceId>() {
-                    result_ids.insert(id);
-                } else if reference.parse::<RevisionId>().is_ok() {
-                    pinned_refs.insert(reference.as_str());
-                }
-            }
-            if integration_ids.len() > Self::MAX_FACT_IDS
-                || result_ids.len() + pinned_refs.len() > Self::MAX_FACT_IDS
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        }
-        let mut view = Self {
-            frontier: snapshot.frontier,
-            ..Self::default()
-        };
-        let mut result_revisions = BTreeMap::<RevisionId, (ResultEvidence, u64)>::new();
-        for row in snapshot.data_rows() {
-            match row.object_kind.as_deref() {
-                Some("integration_event") => {
-                    let Some(id) = row
-                        .object_id
-                        .as_deref()
-                        .and_then(|value| value.parse::<IntegrationEventId>().ok())
-                    else {
-                        continue;
-                    };
-                    if !integration_ids.contains(&id) {
-                        continue;
-                    }
-                    let payload: JournalPayload = serde_json::from_str(
-                        row.payload_json
-                            .as_deref()
-                            .ok_or(StoreError::StoreCorrupt)?,
-                    )
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                    let JournalPayload::IntegrationEventRecorded(value) = payload else {
-                        return Err(StoreError::StoreCorrupt);
-                    };
-                    value.validate().map_err(|_| StoreError::StoreCorrupt)?;
-                    if value.integration_event_id != id
-                        || row.row_id != crate::repository::integration_row_id(&id)
-                        || view.integrations.insert(id, *value).is_some()
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                }
-                Some("result_evidence") => {
-                    let pinned = row
-                        .current_revision_id
-                        .as_deref()
-                        .is_some_and(|reference| pinned_refs.contains(reference));
-                    let Some(id) = row
-                        .object_id
-                        .as_deref()
-                        .and_then(|value| value.parse::<ResultEvidenceId>().ok())
-                    else {
-                        if pinned {
-                            return Err(StoreError::StoreCorrupt);
-                        }
-                        continue;
-                    };
-                    let current = result_ids.contains(&id);
-                    if !pinned && !current {
-                        continue;
-                    }
-                    let payload: JournalPayload = serde_json::from_str(
-                        row.payload_json
-                            .as_deref()
-                            .ok_or(StoreError::StoreCorrupt)?,
-                    )
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                    let JournalPayload::ResultEvidenceRecorded(value) = payload else {
-                        return Err(StoreError::StoreCorrupt);
-                    };
-                    value.validate().map_err(|_| StoreError::StoreCorrupt)?;
-                    if value.result_evidence_id != id
-                        || row.row_id
-                            != format!("object:work:result_evidence:{}", value.revision_id)
-                        || row.current_revision_id.as_deref()
-                            != Some(value.revision_id.to_string().as_str())
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    // A pin needs just its row; only logical IDs need the full chain folded.
-                    if pinned
-                        && view
-                            .pinned_results
-                            .insert(value.revision_id, (*value).clone())
-                            .is_some()
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    if current
-                        && (result_revisions.len() >= Self::MAX_FACT_IDS
-                            || result_revisions
-                                .insert(value.revision_id, (*value, row.source_event_seq))
-                                .is_some())
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut current_results = BTreeMap::new();
-        autoresearch::rebuild_results(&mut current_results, &result_revisions)?;
-        view.current_results = current_results
-            .into_iter()
-            .map(|(id, (value, _))| (id, value))
-            .collect();
-        let run_revision_ids = view
-            .current_results
-            .values()
-            .chain(view.pinned_results.values())
-            .map(|result| result.experiment_run_revision_id)
-            .collect::<BTreeSet<_>>();
-        if run_revision_ids.len() > Self::MAX_FACT_IDS {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let run_revision_refs = run_revision_ids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<BTreeSet<_>>();
-        for row in snapshot.data_rows().filter(|row| {
-            row.object_kind.as_deref() == Some("experiment_run")
-                && row
-                    .current_revision_id
-                    .as_ref()
-                    .is_some_and(|id| run_revision_refs.contains(id))
-        }) {
-            let payload: JournalPayload = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(StoreError::StoreCorrupt)?,
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-            let JournalPayload::ExperimentRunRecorded(value) = payload else {
-                return Err(StoreError::StoreCorrupt);
-            };
-            value.validate().map_err(|_| StoreError::StoreCorrupt)?;
-            if !run_revision_ids.contains(&value.revision_id)
-                || row.row_id != format!("object:work:experiment_run:{}", value.revision_id)
-                || row.object_id.as_deref() != Some(value.run_id.to_string().as_str())
-                || row.current_revision_id.as_deref()
-                    != Some(value.revision_id.to_string().as_str())
-                || view
-                    .run_revisions
-                    .insert(value.revision_id, *value)
-                    .is_some()
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        }
-        Ok(view)
-    }
-
-    /// Use the same evidence rule as the writer's live and replay admission.
-    pub fn selected_evidence_refs(&self, attempt: &Attempt) -> Option<Vec<String>> {
-        derive_competing_selected_evidence(
-            attempt,
-            |id| self.integrations.get(id),
-            |id| self.current_results.get(id),
-            |id| self.pinned_results.get(id),
-            |id| self.run_revisions.get(id),
-        )
     }
 }
 
@@ -14482,29 +14171,11 @@ impl JournalAdmissionState {
             .ok_or(StoreError::StoreCorrupt)?
             .0;
         let matches = |include_exact| {
-            derive_competing_selected_evidence(
-                attempt,
-                |id| self.integration_events.get(id).map(|(value, _)| value),
-                |id| self.result_evidence.get(id).map(|(value, _)| value),
-                |id| {
-                    if include_exact {
-                        self.result_evidence_revisions
-                            .get(id)
-                            .map(|(value, _)| value)
-                    } else {
-                        None
-                    }
-                },
-                |id| {
-                    self.experiment_run_revisions
-                        .get(id)
-                        .map(|(value, _)| value)
-                },
-            )
-            .is_some_and(|refs| {
-                selected.resolution_evidence_refs
-                    == competing_selected_resolution_refs(current, &refs)
-            })
+            self.competing_selected_evidence(attempt, include_exact)
+                .is_some_and(|refs| {
+                    selected.resolution_evidence_refs
+                        == competing_selected_resolution_refs(current, &refs)
+                })
         };
         // Older commands did not derive evidence from pinned revisions, even when the Attempt had them.
         if matches(true) || replay && matches(false) {
@@ -14512,6 +14183,67 @@ impl JournalAdmissionState {
         } else {
             Err(StoreError::StoreCorrupt)
         }
+    }
+
+    fn competing_selected_evidence(
+        &self,
+        attempt: &Attempt,
+        include_exact: bool,
+    ) -> Option<Vec<String>> {
+        derive_competing_selected_evidence(
+            attempt,
+            |id| self.integration_events.get(id).map(|(value, _)| value),
+            |id| self.result_evidence.get(id).map(|(value, _)| value),
+            |id| {
+                if include_exact {
+                    self.result_evidence_revisions
+                        .get(id)
+                        .map(|(value, _)| value)
+                } else {
+                    None
+                }
+            },
+            |id| {
+                self.experiment_run_revisions
+                    .get(id)
+                    .map(|(value, _)| value)
+            },
+        )
+    }
+
+    pub(crate) fn competing_selection_current(
+        &self,
+        revision: RevisionId,
+        expected_frontier: u64,
+    ) -> Result<CompetingSelectionCurrentView, StoreError> {
+        let mut view = CompetingSelectionCurrentView {
+            frontier: self.frontier,
+            group: None,
+            candidates: Vec::new(),
+        };
+        let Some((picked, _)) = self.competing_group_revisions.get(&revision) else {
+            return Ok(view);
+        };
+        let (group, _) = self
+            .competing_groups
+            .get(&picked.competing_group_id)
+            .ok_or(StoreError::StoreCorrupt)?;
+        if self.frontier == expected_frontier
+            && group.revision_id == revision
+            && matches!(
+                group.resolution_status,
+                CompetingResolutionStatus::Open | CompetingResolutionStatus::Unresolved
+            )
+        {
+            for id in &group.member_attempt_ids {
+                let (attempt, _) = self.attempts.get(id).ok_or(StoreError::StoreCorrupt)?;
+                if let Some(refs) = self.competing_selected_evidence(attempt, true) {
+                    view.candidates.push((*id, refs));
+                }
+            }
+        }
+        view.group = Some(group.clone());
+        Ok(view)
     }
 
     fn resumed_attempt(&self, source: AttemptId) -> Option<&Attempt> {
@@ -23116,65 +22848,6 @@ mod tests {
                 Err(StoreError::InvalidInput)
             );
         }
-        let object_row = |kind: &str,
-                          row_id: String,
-                          object_id: String,
-                          revision_id: RevisionId,
-                          payload: &JournalPayload,
-                          seq| {
-            let mut row = runtime_row(row_id, ObjectRowClass::Object, payload, seq).unwrap();
-            row.object_kind = Some(kind.into());
-            row.object_id = Some(object_id);
-            row.current_revision_id = Some(revision_id.to_string());
-            row
-        };
-        let evidence_snapshot = ProjectionSnapshot {
-            frontier: 4,
-            rows: vec![
-                object_row(
-                    "experiment_run",
-                    format!("object:work:experiment_run:{}", declaration.revision_id),
-                    declaration.run_id.to_string(),
-                    declaration.revision_id,
-                    &JournalPayload::ExperimentRunRecorded(Box::new(declaration.clone())),
-                    1,
-                ),
-                object_row(
-                    "experiment_run",
-                    format!("object:work:experiment_run:{}", run.revision_id),
-                    run.run_id.to_string(),
-                    run.revision_id,
-                    &JournalPayload::ExperimentRunRecorded(Box::new(run.clone())),
-                    2,
-                ),
-                object_row(
-                    "experiment_run",
-                    format!("object:work:experiment_run:{}", run_successor.revision_id),
-                    run_successor.run_id.to_string(),
-                    run_successor.revision_id,
-                    &JournalPayload::ExperimentRunRecorded(Box::new(run_successor.clone())),
-                    3,
-                ),
-                object_row(
-                    "result_evidence",
-                    format!("object:work:result_evidence:{}", result.revision_id),
-                    result.result_evidence_id.to_string(),
-                    result.revision_id,
-                    &JournalPayload::ResultEvidenceRecorded(Box::new(result.clone())),
-                    4,
-                ),
-            ],
-        };
-        let evidence_view =
-            CompetingResolutionEvidenceView::for_attempts(&evidence_snapshot, [&attempt]).unwrap();
-        assert_eq!(
-            evidence_view.run_revisions[&result.experiment_run_revision_id],
-            run
-        );
-        assert_eq!(
-            evidence_view.current_results[&result.result_evidence_id],
-            result
-        );
         let alternate_id = AttemptId::new_v7();
         let open = CompetingAttemptGroup {
             competing_group_id: group_id,

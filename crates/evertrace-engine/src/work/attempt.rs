@@ -12,10 +12,7 @@ use evertrace_domain::{
     },
 };
 use evertrace_store::projections::MarkNewAttemptCurrentView;
-use evertrace_store::{
-    AttemptCurrentView, CompetingResolutionEvidenceView, JournalCommand, JournalEventDraft,
-    JournalPayload, ProjectionSnapshot, SourceKind,
-};
+use evertrace_store::{JournalCommand, JournalEventDraft, JournalPayload, SourceKind};
 
 use super::{WorkCommandContext, WorkIdentityError};
 
@@ -23,40 +20,6 @@ use super::{WorkCommandContext, WorkIdentityError};
 pub enum AttemptResolution<T> {
     NoDelta,
     Revision(Box<T>),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CompetingSelectedCandidate {
-    pub(crate) attempt_id: AttemptId,
-    pub(crate) evidence_refs: Vec<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CompetingSelectedSelection {
-    pub(crate) group: CompetingAttemptGroup,
-    pub(crate) candidates: Vec<CompetingSelectedCandidate>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CompetingSelectedLookup {
-    Available(Box<CompetingSelectedSelection>),
-    Conflict { current_revision_id: RevisionId },
-    Unavailable { reason: &'static str },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum CompetingSelectedResolution {
-    Revision {
-        group: Box<CompetingAttemptGroup>,
-        command: JournalCommand,
-        objective_refs: Vec<String>,
-    },
-    Conflict {
-        current_revision_id: RevisionId,
-    },
-    Unavailable {
-        reason: &'static str,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -615,142 +578,13 @@ pub(crate) fn mark_new_attempt(
     })
 }
 
-pub(crate) fn select_competing_selected(
-    snapshot: &ProjectionSnapshot,
-    expected_revision_id: RevisionId,
-) -> Result<CompetingSelectedLookup, WorkIdentityError> {
-    let group_id =
-        CompetingResolutionEvidenceView::group_id_for_revision(snapshot, expected_revision_id)?
-            .ok_or(WorkIdentityError::InvalidInput)?;
-    let attempts = AttemptCurrentView::for_competing_group(snapshot, group_id)?;
-    let group = attempts
-        .competing_groups
-        .get(&group_id)
-        .ok_or(WorkIdentityError::InvalidInput)?;
-    if expected_revision_id != group.revision_id {
-        return Ok(CompetingSelectedLookup::Conflict {
-            current_revision_id: group.revision_id,
-        });
-    }
-    if !matches!(
-        group.resolution_status,
-        CompetingResolutionStatus::Open | CompetingResolutionStatus::Unresolved
-    ) {
-        return Ok(CompetingSelectedLookup::Unavailable {
-            reason: "competing_group_not_open",
-        });
-    }
-    let member_attempts = group
-        .member_attempt_ids
-        .iter()
-        .map(|attempt_id| attempts.attempts.get(attempt_id))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(WorkIdentityError::InvalidInput)?;
-    let evidence = CompetingResolutionEvidenceView::for_attempts(snapshot, member_attempts)?;
-    let candidates = group
-        .member_attempt_ids
-        .iter()
-        .filter_map(|attempt_id| {
-            let attempt = attempts.attempts.get(attempt_id)?;
-            let evidence_refs = evidence.selected_evidence_refs(attempt)?;
-            Some(CompetingSelectedCandidate {
-                attempt_id: *attempt_id,
-                evidence_refs,
-            })
-        })
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return Ok(CompetingSelectedLookup::Unavailable {
-            reason: "competing_group_has_no_objective_candidate",
-        });
-    }
-    Ok(CompetingSelectedLookup::Available(Box::new(
-        CompetingSelectedSelection {
-            group: group.clone(),
-            candidates,
-        },
-    )))
-}
-
 pub(crate) fn resolve_competing_selected(
     context: WorkCommandContext,
-    snapshot: &ProjectionSnapshot,
-    expected_revision_id: RevisionId,
-    chosen_attempt_id: AttemptId,
-) -> Result<CompetingSelectedResolution, WorkIdentityError> {
-    let selection = match select_competing_selected(snapshot, expected_revision_id)? {
-        CompetingSelectedLookup::Available(selection) => selection,
-        CompetingSelectedLookup::Conflict {
-            current_revision_id,
-        } => {
-            return Ok(CompetingSelectedResolution::Conflict {
-                current_revision_id,
-            });
-        }
-        CompetingSelectedLookup::Unavailable { reason } => {
-            return Ok(CompetingSelectedResolution::Unavailable { reason });
-        }
-    };
-    let candidate = selection
-        .candidates
-        .into_iter()
-        .find(|candidate| candidate.attempt_id == chosen_attempt_id)
-        .ok_or(WorkIdentityError::InvalidInput)?;
-    let mut evidence_refs = selection.group.resolution_evidence_refs.clone();
-    evidence_refs.extend(candidate.evidence_refs.iter().cloned());
-    evidence_refs.sort();
-    evidence_refs.dedup();
-    let command = resolve_competing_group(
-        context,
-        &selection.group,
-        CompetingResolutionStatus::Selected,
-        Some(chosen_attempt_id),
-        Vec::new(),
-        evidence_refs,
-        snapshot
-            .frontier
-            .max(selection.group.source_watermark)
-            .checked_add(1)
-            .ok_or(WorkIdentityError::InvalidInput)?,
-    )?
-    .ok_or(WorkIdentityError::Conflict)?;
-    let group = command
-        .events()
-        .iter()
-        .filter_map(|event| match &event.payload {
-            JournalPayload::CompetingAttemptGroupRecorded(value) => Some(value.as_ref()),
-            _ => None,
-        })
-        .next()
-        .cloned()
-        .ok_or(WorkIdentityError::InvalidInput)?;
-    let command = group_command_with_source(context, group.clone(), SourceKind::Manual)?;
-    Ok(CompetingSelectedResolution::Revision {
-        group: Box::new(group),
-        command,
-        objective_refs: candidate.evidence_refs,
-    })
-}
-
-pub fn resolve_competing_group(
-    context: WorkCommandContext,
     current: &CompetingAttemptGroup,
-    status: CompetingResolutionStatus,
-    selected_attempt_id: Option<AttemptId>,
-    partial: Vec<AttemptId>,
-    evidence_refs: Vec<String>,
-    source_watermark: u64,
-) -> Result<Option<JournalCommand>, WorkIdentityError> {
-    if current.resolution_status == status
-        && current.selected_attempt_id == selected_attempt_id
-        && current.partially_integrated_attempt_ids == partial
-        && current.resolution_evidence_refs == evidence_refs
-    {
-        return Ok(None);
-    }
-    if source_watermark <= current.source_watermark {
-        return Err(WorkIdentityError::InvalidInput);
-    }
+    chosen: AttemptId,
+    objective_refs: &[String],
+    frontier: u64,
+) -> Result<(CompetingAttemptGroup, JournalCommand), WorkIdentityError> {
     let mut next = current.clone();
     next.predecessor_revision_id = Some(current.revision_id);
     next.revision_id = RevisionId::new_v7();
@@ -758,15 +592,22 @@ pub fn resolve_competing_group(
         .revision_generation
         .checked_add(1)
         .ok_or(WorkIdentityError::InvalidInput)?;
-    next.resolution_status = status;
-    next.selected_attempt_id = selected_attempt_id;
-    next.partially_integrated_attempt_ids = partial;
-    next.resolution_evidence_refs = evidence_refs;
-    next.source_watermark = source_watermark;
+    next.resolution_status = CompetingResolutionStatus::Selected;
+    next.selected_attempt_id = Some(chosen);
+    next.partially_integrated_attempt_ids.clear();
+    next.resolution_evidence_refs
+        .extend_from_slice(objective_refs);
+    next.resolution_evidence_refs.sort();
+    next.resolution_evidence_refs.dedup();
+    next.source_watermark = frontier
+        .max(current.source_watermark)
+        .checked_add(1)
+        .ok_or(WorkIdentityError::InvalidInput)?;
     current
         .validate_successor(&next)
         .map_err(|_| WorkIdentityError::InvalidInput)?;
-    Ok(Some(group_command(context, next)?))
+    let command = group_command_with_source(context, next.clone(), SourceKind::Manual)?;
+    Ok((next, command))
 }
 
 #[allow(clippy::too_many_arguments)]

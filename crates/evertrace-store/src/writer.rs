@@ -1749,6 +1749,17 @@ impl JournalWriter {
         .await
     }
 
+    pub async fn competing_selection_current(
+        &self,
+        revision: evertrace_domain::revision::RevisionId,
+        expected_frontier: u64,
+    ) -> Result<crate::projections::CompetingSelectionCurrentView, StoreError> {
+        self.validated_current_read(|state, _| {
+            state.competing_selection_current(revision, expected_frontier)
+        })
+        .await
+    }
+
     pub fn mark_new_attempt_current(
         &self,
         revision: evertrace_domain::revision::RevisionId,

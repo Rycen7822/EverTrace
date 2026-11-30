@@ -10,7 +10,7 @@ use evertrace_store::{
     SessionCatalogCurrentContext, SessionImportContext, SessionImportPrefixPage,
     SessionImportPrefixRequest, SessionImportSelection, SourceObservationGuard,
     SourceObservationRepositorySelector, StoreError,
-    projections::{MarkNewAttemptCurrentView, NegativeReviewFacts},
+    projections::{CompetingSelectionCurrentView, MarkNewAttemptCurrentView, NegativeReviewFacts},
 };
 use std::{
     collections::BTreeSet,
@@ -131,6 +131,11 @@ enum WriterRequest {
         id: ProcedureNegativeEvidenceId,
         expected_frontier: u64,
         reply: oneshot::Sender<Result<Option<NegativeReviewFacts>, WriterActorError>>,
+    },
+    CompetingSelectionCurrent {
+        revision: RevisionId,
+        expected_frontier: u64,
+        reply: oneshot::Sender<Result<CompetingSelectionCurrentView, WriterActorError>>,
     },
     MarkNewAttemptCurrent {
         revision: RevisionId,
@@ -1055,6 +1060,23 @@ impl WriterHandle {
         self.sender
             .send(WriterRequest::NegativeReviewCurrent {
                 id,
+                expected_frontier,
+                reply,
+            })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub(crate) async fn competing_selection_current(
+        &self,
+        revision: RevisionId,
+        expected_frontier: u64,
+    ) -> Result<CompetingSelectionCurrentView, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::CompetingSelectionCurrent {
+                revision,
                 expected_frontier,
                 reply,
             })
@@ -2298,6 +2320,22 @@ async fn run_writer(
                             expected_frontier,
                             crate::procedure::negative_review_proof_limit(),
                         )
+                        .await
+                        .map_err(map_store_error);
+                    let _ = reply.send(result);
+                }
+                WriterRequest::CompetingSelectionCurrent {
+                    revision,
+                    expected_frontier,
+                    reply,
+                } => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = writer
+                        .as_ref()
+                        .ok_or(WriterActorError::Stopped)?
+                        .competing_selection_current(revision, expected_frontier)
                         .await
                         .map_err(map_store_error);
                     let _ = reply.send(result);
