@@ -2138,11 +2138,30 @@ impl ProductionSearch {
         let targets = &context.query_facets.target_anchors;
         if !targets.is_empty() {
             for anchor_filter in std::iter::once(&filter).chain(anchor_evidence) {
+                let ordered_sources = exact_time_operands && !anchor_filter.object_only;
                 match deadline
-                    .run(snapshot.structured(targets, anchor_filter, 32))
+                    .run(snapshot.structured(
+                        targets,
+                        anchor_filter,
+                        32 + usize::from(ordered_sources),
+                    ))
                     .await
                 {
-                    Ok(Ok(rows)) => structured.extend(rows),
+                    Ok(Ok(mut rows)) => {
+                        if ordered_sources {
+                            if rows.len() > 32 {
+                                // A prefix cannot prove unique time operands.
+                                degraded_reasons.insert("evidence_channel_budget_exhausted".into());
+                                continue;
+                            }
+                            if super::retrieval::remove_ambiguous_temporal_operands(
+                                &mut rows, targets,
+                            ) {
+                                degraded_reasons.insert("temporal_operand_ambiguous".into());
+                            }
+                        }
+                        structured.extend(rows);
+                    }
                     Ok(Err(_)) => {
                         degraded_reasons.insert("target_anchor_channel_unavailable".into());
                     }

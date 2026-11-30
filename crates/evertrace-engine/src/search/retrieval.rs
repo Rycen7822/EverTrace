@@ -71,6 +71,26 @@ pub(super) enum ExactEvidence {
     Sequence,
 }
 
+pub(super) fn remove_ambiguous_temporal_operands(
+    rows: &mut Vec<SearchProjectionRow>,
+    identifiers: &[String],
+) -> bool {
+    let ambiguous = identifiers
+        .iter()
+        .filter(|id| {
+            rows.iter()
+                .filter(|row| row.matches_reference(id))
+                .nth(1)
+                .is_some()
+        })
+        .collect::<Vec<_>>();
+    if ambiguous.is_empty() {
+        return false;
+    }
+    rows.retain(|row| !ambiguous.iter().any(|id| row.matches_reference(id)));
+    true
+}
+
 pub(super) struct NativeRetrieval<'a> {
     pub context: &'a SearchContext,
     pub result: SearchResult,
@@ -711,24 +731,10 @@ impl<'a> NativeRetrieval<'a> {
                             self.degraded("evidence_channel_budget_exhausted");
                             return Ok(()); // A prefix cannot prove that a requested source resolves uniquely.
                         }
-                        let matches_ref = |row: &SearchProjectionRow, id: &String| {
-                            row.candidate_id.as_ref() == Some(id)
-                                || row.source_ref.as_ref() == Some(id)
-                        };
-                        if matches!(selection, ExactEvidence::Ordered | ExactEvidence::Sequence) {
-                            let ambiguous: Vec<_> = identifiers
-                                .iter()
-                                .filter(|id| {
-                                    rows.iter()
-                                        .filter(|row| matches_ref(row, id))
-                                        .nth(1)
-                                        .is_some()
-                                })
-                                .collect();
-                            if !ambiguous.is_empty() {
-                                self.degraded("temporal_operand_ambiguous");
-                                rows.retain(|row| !ambiguous.iter().any(|id| matches_ref(row, id)));
-                            }
+                        if matches!(selection, ExactEvidence::Ordered | ExactEvidence::Sequence)
+                            && remove_ambiguous_temporal_operands(&mut rows, identifiers)
+                        {
+                            self.degraded("temporal_operand_ambiguous");
                         }
                         if matches!(selection, ExactEvidence::Sequence) {
                             let [qualifier] =
@@ -744,7 +750,7 @@ impl<'a> NativeRetrieval<'a> {
                                     self.confirmed_nonmatches.extend(
                                         identifiers
                                             .iter()
-                                            .filter(|id| matches_ref(row, id))
+                                            .filter(|id| row.matches_reference(id))
                                             .cloned(),
                                     );
                                 }
@@ -775,17 +781,9 @@ impl<'a> NativeRetrieval<'a> {
                 .read_exact_evidence(snapshot, refs, ExactEvidence::Counted)
                 .await;
         }
-        if identifier_only_temporal_query(self.context) {
-            return self
-                .read_exact_evidence(
-                    snapshot,
-                    &self.context.query_facets.target_anchors,
-                    ExactEvidence::Ordered,
-                )
-                .await;
-        }
-        // The initial ranking already admitted exact references for lexical requests.
-        if exact_query_reference(self.context).is_some()
+        // These exact references were resolved before candidate ranking.
+        if identifier_only_temporal_query(self.context)
+            || exact_query_reference(self.context).is_some()
             || super::closed_exact_anchors(
                 &self.context.protected_query,
                 &self.context.query_facets,
