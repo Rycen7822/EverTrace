@@ -1876,7 +1876,7 @@ impl ProductionSearch {
         });
         if has_unread_source {
             retrieval
-                .read_evidence(&snapshot, scoped_lexical_query(&context), &[])
+                .read_evidence(&snapshot, scoped_lexical_query(&context))
                 .await?;
         }
         let unavailable = match deadline.run(snapshot.is_current()).await {
@@ -2135,16 +2135,11 @@ impl ProductionSearch {
             degraded_reasons.insert("recall_source_budget_exhausted".into());
         }
         structured.extend(source_rows);
-        // Pin object and original-evidence targets before text channels. Both
-        // use the existing native filters; neither is a new access grant.
-        if !context.query_facets.target_anchors.is_empty() {
+        let targets = &context.query_facets.target_anchors;
+        if !targets.is_empty() {
             for anchor_filter in std::iter::once(&filter).chain(anchor_evidence) {
                 match deadline
-                    .run(snapshot.structured(
-                        &context.query_facets.target_anchors,
-                        anchor_filter,
-                        32,
-                    ))
+                    .run(snapshot.structured(targets, anchor_filter, 32))
                     .await
                 {
                     Ok(Ok(rows)) => structured.extend(rows),
@@ -2172,11 +2167,11 @@ impl ProductionSearch {
                 ));
             }
         }
-        // Rank named sources before lexical hits spend the shared budget.
+        // Resolve each named source once before ranking against the lexical hits.
         if let Some(evidence) = anchor_evidence {
             let source_refs: Vec<_> = exact_identifiers
                 .iter()
-                .filter(|reference| super::source_target(reference))
+                .filter(|reference| super::source_target(reference) && !targets.contains(reference))
                 .cloned()
                 .collect();
             if !source_refs.is_empty() {
@@ -2337,6 +2332,9 @@ impl ProductionSearch {
             }
             if rank.0 <= 1 && *explicit_exact {
                 origins.insert("exact".into());
+            }
+            if *explicit_exact && row.row_variant == "evidence_surface" {
+                origins.insert("evidence_exact".into());
             }
             if rank.0 == 0 && target_anchor_position(&context, row).is_some() {
                 origins.insert("target_anchor".into());

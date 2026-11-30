@@ -66,7 +66,6 @@ pub(super) fn preferred_evidence_filter(
 
 #[derive(Clone, Copy)]
 pub(super) enum ExactEvidence {
-    Lexical,
     Counted,
     Ordered,
     Sequence,
@@ -704,11 +703,7 @@ impl<'a> NativeRetrieval<'a> {
             } else {
                 match self
                     .deadline
-                    .run(snapshot.structured(
-                        identifiers,
-                        filter,
-                        limit + usize::from(!matches!(selection, ExactEvidence::Lexical)),
-                    ))
+                    .run(snapshot.structured(identifiers, filter, limit + 1))
                     .await
                 {
                     Ok(Ok(mut rows)) => {
@@ -772,9 +767,9 @@ impl<'a> NativeRetrieval<'a> {
         &mut self,
         snapshot: &SearchSnapshot,
         text: &str,
-        identifiers: &[String],
     ) -> Result<(), SearchError> {
         // B: original EvidenceSurface, not object metadata relabelled as evidence.
+        self.result.layer = RetrievalLayer::B;
         if let Some(refs) = self.exact_source_count_refs() {
             return self
                 .read_exact_evidence(snapshot, refs, ExactEvidence::Counted)
@@ -789,23 +784,21 @@ impl<'a> NativeRetrieval<'a> {
                 )
                 .await;
         }
-        if let Some(reference) = exact_query_reference(self.context) {
-            let mut identifiers = identifiers.to_vec();
-            identifiers.push(reference.to_owned());
-            return self
-                .read_exact_evidence(snapshot, &identifiers, ExactEvidence::Lexical)
-                .await;
-        }
-        let had_room = self.remaining() != 0;
-        self.read_exact_evidence(snapshot, identifiers, ExactEvidence::Lexical)
-            .await?;
-        let closed =
-            super::closed_exact_anchors(&self.context.protected_query, &self.context.query_facets)
-                .is_some();
-        if had_room
-            && !closed
-            && let Some(filter) = self.evidence.clone()
+        // The initial ranking already admitted exact references for lexical requests.
+        if exact_query_reference(self.context).is_some()
+            || super::closed_exact_anchors(
+                &self.context.protected_query,
+                &self.context.query_facets,
+            )
+            .is_some()
         {
+            return Ok(());
+        }
+        if let Some(filter) = self.evidence.clone() {
+            if self.remaining() == 0 {
+                self.degraded("evidence_channel_budget_exhausted");
+                return Ok(());
+            }
             if let Some(mut preferred) = preferred_evidence_filter(self.context, &filter) {
                 if preferred.capture_completeness.is_none() {
                     preferred.capture_completeness = Some("complete".into());
@@ -845,12 +838,8 @@ impl<'a> NativeRetrieval<'a> {
             .sequence_scope
             .is_none_or(|scope| scope.source_prefix_ranges.is_none())
         {
-            self.read_evidence(
-                &snapshot,
-                exact_slot_primary(self.context),
-                &self.context.query_facets.exact_identifiers,
-            )
-            .await?;
+            self.read_evidence(&snapshot, exact_slot_primary(self.context))
+                .await?;
         }
         self.finish(snapshot, access).await
     }
