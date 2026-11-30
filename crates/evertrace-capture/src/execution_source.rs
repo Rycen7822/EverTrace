@@ -1,5 +1,6 @@
 //! Source-owned local spawn/exit receipts. Measurements do not grant namespace or Work authority.
 pub mod canary;
+pub mod shutdown;
 
 use evertrace_domain::evidence::{
     CanonicalEventFamily, CaptureCompleteness, ContentTrust, CorrelationAdmission,
@@ -564,6 +565,15 @@ pub fn record_matches(body: &CaptureRecordBody, protected: &[u8], manifest: &str
     ) else {
         return false;
     };
+    protected_correlation(&expected, protected)
+        .is_some_and(|correlation| record_fields_match(body, &expected, &correlation))
+}
+
+fn record_fields_match(
+    body: &CaptureRecordBody,
+    expected: &CaptureRecordInput,
+    correlation: &HostCorrelationEvidence,
+) -> bool {
     body.source_instance_id.as_str() == expected.source_instance_id
         && body.source_sequence == expected.source_sequence
         && body.source_revision.as_str() == expected.source_revision
@@ -575,11 +585,11 @@ pub fn record_matches(body: &CaptureRecordBody, protected: &[u8], manifest: &str
         && body.source_ref == expected.source_ref
         && body.source_session_ref == expected.session_ref
         && body.observation_role == expected.observation_role
-        && protected_correlation(&expected, protected).as_ref() == Some(&body.correlation)
+        && correlation == &body.correlation
         && body.adapter_revision == expected.adapter_revision
         && body.parser_revision == expected.parser_revision
         && body.canonicalization_revision == 1
-        && body.adapter_manifest_ref == manifest
+        && body.adapter_manifest_ref == expected.adapter_manifest_ref
         && body.eligible_event_manifest_ref == expected.eligible_event_manifest_ref
         && body.source_role == SourceRole::Host
         && body.content_trust == ContentTrust::Observed

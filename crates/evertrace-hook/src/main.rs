@@ -91,6 +91,13 @@ fn run() -> Result<(), ()> {
             evertrace_capture::checkpoint_source::ELIGIBLE_EVENTS,
         )
         .map_err(|_| ())?;
+        use evertrace_capture::execution_source::shutdown;
+        let shutdown = evertrace_codex::probe::HostProbeReport::child_shutdown_contract(
+            shutdown::ADAPTER_VERSION,
+            shutdown::ELIGIBLE_EVENTS,
+            "0.166.0",
+        )
+        .map_err(|_| ())?;
         let snapshot = RuntimeSnapshot::load(Path::new(&path)).map_err(|_| ())?;
         return evertrace_capture::host_events::relay(
             snapshot,
@@ -98,6 +105,7 @@ fn run() -> Result<(), ()> {
             &contract.manifest().adapter_manifest_id,
             &execution,
             &checkpoint.manifest().adapter_manifest_id,
+            &shutdown.manifest().adapter_manifest_id,
         )
         .map_err(|_| ());
     }

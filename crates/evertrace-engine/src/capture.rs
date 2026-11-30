@@ -146,6 +146,18 @@ pub(crate) fn verify_capture_frame_presented(
     {
         return Err(IngestError::CasMismatch);
     }
+    use evertrace_capture::execution_source::shutdown;
+    if body.source_revision.as_str() == shutdown::SOURCE_REVISION {
+        let contract = evertrace_codex::probe::HostProbeReport::child_shutdown_contract(
+            shutdown::ADAPTER_VERSION,
+            shutdown::ELIGIBLE_EVENTS,
+            "0.166.0",
+        )
+        .map_err(|_| IngestError::InvalidRecord)?;
+        if !shutdown::record_matches(&body, &protected, &contract.manifest().adapter_manifest_id) {
+            return Err(IngestError::InvalidRecord);
+        }
+    }
     let native_contract = if body.source_revision.as_str()
         == evertrace_capture::host_events::SOURCE_REVISION
     {
@@ -3294,13 +3306,21 @@ fn reconcile_lane_groups(
     for (key, import_frontier) in targets {
         let lane_id = *lane_ids.get(&key).ok_or(ReconcileError::Domain)?;
         let receipt_values = groups.get(&key).ok_or(ReconcileError::Domain)?;
+        use evertrace_capture::execution_source::shutdown;
+        let at_frontier = |receipt: &SourceReceipt| {
+            state
+                .source_receipt_event_seq
+                .get(&receipt.source_observation_id)
+                .is_some_and(|seq| *seq <= import_frontier)
+        };
         let receipts = receipt_values
             .iter()
             .filter(|receipt| {
-                state
-                    .source_receipt_event_seq
-                    .get(&receipt.source_observation_id)
-                    .is_some_and(|seq| *seq <= import_frontier)
+                at_frontier(receipt)
+                    && (receipt.source_revision.as_str() != shutdown::SOURCE_REVISION
+                        || receipt_values.iter().any(|anchor| {
+                            shutdown::anchored_to(receipt, anchor) && at_frontier(anchor)
+                        }))
             })
             .collect::<Vec<_>>();
         if receipts.is_empty() {

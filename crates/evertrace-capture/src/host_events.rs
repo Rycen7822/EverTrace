@@ -399,6 +399,7 @@ pub fn relay(
     manifest: &str,
     execution_manifests: &[(crate::execution_source::Profile, String)],
     checkpoint_manifest: &str,
+    shutdown_manifest: &str,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let (stream, publisher) =
@@ -432,6 +433,8 @@ pub fn relay(
     publisher.revalidate().map_err(|_| HostEventError)?;
     // Capture/storage failures must not cut the original Native communication.
     let mut runtime = CaptureRuntime::open_for_admission(snapshot).ok();
+    let execution_profile = publisher.execution_profile();
+    let mut shutdown = crate::execution_source::shutdown::Tracker::default();
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     let mut input = Vec::new();
@@ -463,7 +466,7 @@ pub fn relay(
                         .map_err(|_| HostEventError)?;
                     stdout.write_all(b"\n").map_err(|_| HostEventError)?;
                     stdout.flush().map_err(|_| HostEventError)?;
-                    let execution = publisher.execution_profile().and_then(|format| {
+                    let execution = execution_profile.and_then(|format| {
                         let (_, manifest) = execution_manifests
                             .iter()
                             .find(|(value, _)| *value == format)?;
@@ -475,9 +478,11 @@ pub fn relay(
                             format.revision(),
                         )
                     });
+                    let is_execution = execution.is_some();
+                    let mut durable_execution = false;
                     if let Some(observed) = execution
                         .or_else(|| {
-                            publisher.execution_profile()?;
+                            execution_profile?;
                             crate::checkpoint_source::input(
                                 &text,
                                 &instance,
@@ -491,9 +496,20 @@ pub fn relay(
                         if publisher.revalidate().is_ok()
                             && let Some(runtime) = &mut runtime
                         {
-                            let _ = runtime.capture_host_event(observed);
+                            durable_execution = matches!(
+                                runtime.capture_host_event(observed),
+                                Ok(crate::CaptureOutcome::Durable { .. })
+                            ) && is_execution;
                         }
                         sequence = sequence.checked_add(1).ok_or(HostEventError)?;
+                    }
+                    if execution_profile == Some(crate::execution_source::Profile::Context)
+                        && let Some(runtime) = &mut runtime
+                        && let Some(close) =
+                            shutdown.observe(&text, durable_execution, &instance, shutdown_manifest)
+                        && publisher.revalidate().is_ok()
+                    {
+                        let _ = runtime.capture_host_event(Observation(close));
                     }
                 }
                 Ok(Message::Close(_)) | Err(WireError::ConnectionClosed) => return Ok(()),

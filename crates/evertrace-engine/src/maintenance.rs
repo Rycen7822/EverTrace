@@ -2651,6 +2651,11 @@ impl BackgroundScheduler {
                             && evertrace_capture::execution_source::is_execution(
                                 observation,
                                 receipt,
+                            ))
+                        || (dirty.target_kind == DirtyTargetKind::CaptureReconciliation
+                            && evertrace_capture::execution_source::shutdown::is_observation(
+                                observation,
+                                receipt,
                             ));
                     if current_manifest.is_none()
                         && (!physical
@@ -5878,6 +5883,7 @@ fn resolve_capture_report(
     current: Option<&HostProbeReport>,
     runtime: &RuntimeSnapshot,
 ) -> Option<HostProbeReport> {
+    use evertrace_capture::execution_source::shutdown;
     if let Some((version, eligible)) =
         item.dependencies
             .iter()
@@ -5912,6 +5918,11 @@ fn resolve_capture_report(
                         )
                     })
                 }
+                JournalPayload::SourceReceiptRecorded(receipt)
+                    if receipt.source_revision.as_str() == shutdown::SOURCE_REVISION =>
+                {
+                    Some((shutdown::ADAPTER_VERSION.into(), shutdown::ELIGIBLE_EVENTS))
+                }
                 _ => None,
             })
     {
@@ -5941,6 +5952,7 @@ fn resolve_capture_report(
                     })?;
             if !evertrace_capture::host_events::is_unqualified_execution(observation, receipt)
                 && !evertrace_capture::execution_source::is_execution(observation, receipt)
+                && !shutdown::is_observation(observation, receipt)
             {
                 return None;
             }
@@ -5949,23 +5961,24 @@ fn resolve_capture_report(
         if !observed {
             return None;
         }
-        let report =
-            if evertrace_capture::execution_source::Profile::from_adapter_version(&version)
-                .is_some_and(evertrace_capture::execution_source::Profile::native_identity)
-            {
-                let contract =
-                    if evertrace_capture::execution_source::Profile::from_adapter_version(&version)
-                        .is_some_and(evertrace_capture::execution_source::Profile::has_context)
-                    {
-                        HostProbeReport::execution_source_contract
-                    } else {
-                        HostProbeReport::native_source_contract
-                    };
-                contract(&version, eligible, "0.166.0")
-            } else {
-                HostProbeReport::unobserved_source_contract(&version, eligible)
-            }
-            .ok()?;
+        let report = if version == shutdown::ADAPTER_VERSION {
+            HostProbeReport::child_shutdown_contract(&version, eligible, "0.166.0")
+        } else if evertrace_capture::execution_source::Profile::from_adapter_version(&version)
+            .is_some_and(evertrace_capture::execution_source::Profile::native_identity)
+        {
+            let contract =
+                if evertrace_capture::execution_source::Profile::from_adapter_version(&version)
+                    .is_some_and(evertrace_capture::execution_source::Profile::has_context)
+                {
+                    HostProbeReport::execution_source_contract
+                } else {
+                    HostProbeReport::native_source_contract
+                };
+            contract(&version, eligible, "0.166.0")
+        } else {
+            HostProbeReport::unobserved_source_contract(&version, eligible)
+        }
+        .ok()?;
         return capture_item_manifest_matches(item, &report).then_some(report);
     }
     if item.dependencies.iter().any(|dependency| {

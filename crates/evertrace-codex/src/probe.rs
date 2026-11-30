@@ -446,6 +446,31 @@ impl HostProbeReport {
         )
     }
 
+    /// The observed child-close cohort contains a physical launch and an explicit shutdown.
+    /// This describes eligible facts, not a canary or a grant to normalize executions.
+    pub fn child_shutdown_contract(
+        adapter_revision: &str,
+        eligible_events: &str,
+        host_version: &str,
+    ) -> Result<Self, ProbeError> {
+        Self::evaluate_with_native_identity(
+            &ProbeContext {
+                adapter_kind: AdapterKind::Other,
+                adapter_revision: adapter_revision.into(),
+                observed_host_version_range: host_version.into(),
+                eligible_event_manifest_ref: eligible_events.into(),
+                evidence_source: EvidenceSourceKind::NoHostEvidence,
+            },
+            &ProbeEvidence::empty(),
+            true,
+            &[
+                ObservableCapability::ChildToolCall,
+                ObservableCapability::ChildSessionId,
+                ObservableCapability::DelegationEnd,
+            ],
+        )
+    }
+
     /// Native identity without borrowing execution-directory/project-policy authority.
     pub fn evaluate_native_source(
         context: &ProbeContext,
