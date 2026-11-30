@@ -159,6 +159,11 @@ pub(crate) fn unresolved_negation(facets: &QueryFacetSet) -> Option<&'static str
         .then_some("negative_without_exact_exclusion")
 }
 
+fn unverified_polarity(facets: &QueryFacetSet) -> bool {
+    matches!(facets.polarity, Polarity::Mixed | Polarity::Unknown)
+        && facets.explicit_exclusions.is_empty()
+}
+
 /// Literals are hard constraints on lexical answers, never on connecting witnesses.
 pub(crate) fn lexical_answer_literals(
     facets: &QueryFacetSet,

@@ -1314,6 +1314,7 @@ impl<'a> NativeRetrieval<'a> {
                     && self.result.budget.hops_remaining >= 2))
             && gap.validate_follow_up().is_ok()
             // A partial first round cannot establish a unique follow-up.
+            && !super::unverified_polarity(&self.context.query_facets)
             && self.result.omitted_refs.is_empty()
             && self.result.budget.follow_ups_remaining > 0
             && access.as_ref().filter(|access| access.discover).is_none_or(|access| {

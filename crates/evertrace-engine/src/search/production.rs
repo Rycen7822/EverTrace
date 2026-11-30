@@ -6,7 +6,7 @@ use std::{
 };
 
 use evertrace_domain::query::{
-    AnswerShape, CountUnit, FacetParseStatus, HumanSearchPage, LifecycleBoundary, Polarity,
+    AnswerShape, CountUnit, FacetParseStatus, HumanSearchPage, LifecycleBoundary,
     QuantityConstraint, QueryError, QueryFacetSet, RetrievalCompleteness, RetrievalLayer,
     ScopeBoundary, SearchCandidate, SearchContext, SearchResult, SourceBoundary,
     SuppressionSnapshot, TemporalMode, TemporalOrdering, TemporalQualifier,
@@ -838,8 +838,7 @@ impl ProductionSearch {
             return Err(SearchError::Unsupported);
         }
         if matches!(context.suppression, SuppressionSnapshot::Unavailable)
-            || (context.query_facets.polarity != Polarity::Positive
-                && context.query_facets.explicit_exclusions.is_empty())
+            || super::unresolved_negation(&context.query_facets).is_some()
         {
             return Ok((ungrounded(self.search(context).await?), None));
         }
@@ -2043,6 +2042,10 @@ impl ProductionSearch {
             };
         let mut structured = Vec::new();
         let mut degraded_reasons = BTreeSet::new();
+        let unverified_polarity = super::unverified_polarity(&context.query_facets);
+        if unverified_polarity {
+            degraded_reasons.insert("query_polarity_unverified".into());
+        }
         if context.raw_query != context.protected_query {
             degraded_reasons.insert("query_redacted".into());
         }
@@ -2453,6 +2456,7 @@ impl ProductionSearch {
         let mut completeness = if conflicted {
             RetrievalCompleteness::Conflicted
         } else if temporal_partial
+            || unverified_polarity
             || context.query_facets.parse_status != FacetParseStatus::Complete
             || context.raw_query != context.protected_query
             || !context.protected_facets.is_empty()
