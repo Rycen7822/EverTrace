@@ -2881,12 +2881,55 @@ impl HumanGovernanceService {
         expected_frontier: u64,
         expected_attempt_revision_id: RevisionId,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        self.mark_new_attempt_inner(
+            request_id,
+            expected_frontier,
+            expected_attempt_revision_id,
+            None,
+        )
+        .await
+    }
+
+    pub async fn submit_web_mark_new_attempt(
+        &self,
+        request_id: RequestId,
+        frontier: u64,
+        revision: RevisionId,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        let cause = web_mark_new_attempt_cause(frontier, revision);
+        self.mark_new_attempt_inner(request_id, frontier, revision, Some(&cause))
+            .await
+    }
+
+    pub async fn reviewed_web_mark_new_attempt_outcome(
+        &self,
+        request_id: RequestId,
+        frontier: u64,
+        revision: RevisionId,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        let command_id = CommandId::from_uuid(request_id.as_uuid())
+            .map_err(|_| HumanGovernanceError::InvalidInput)?;
+        let cause = web_mark_new_attempt_cause(frontier, revision);
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        Ok(self
+            .mark_new_attempt_receipt(command_id, &revision.to_string(), Some(&cause), deadline)
+            .await?
+            .unwrap_or(HumanActionOutcome::Unknown))
+    }
+
+    async fn mark_new_attempt_inner(
+        &self,
+        request_id: RequestId,
+        expected_frontier: u64,
+        expected_attempt_revision_id: RevisionId,
+        cause: Option<&str>,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let command_id = CommandId::from_uuid(request_id.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
         let source = expected_attempt_revision_id.to_string();
         if let Some(receipt) = self
-            .mark_new_attempt_receipt(command_id, &source, deadline)
+            .mark_new_attempt_receipt(command_id, &source, cause, deadline)
             .await?
         {
             return Ok(receipt);
@@ -2897,13 +2940,16 @@ impl HumanGovernanceService {
                 expected_frontier,
                 expected_attempt_revision_id,
                 &source,
+                cause,
                 deadline,
             )
             .await?;
         if matches!(
             outcome,
             HumanActionOutcome::Conflict { .. } | HumanActionOutcome::Unavailable { .. }
-        ) && let Some(receipt) = self.mark_new_attempt_receipt(command_id, &source, deadline).await?
+        ) && let Some(receipt) = self
+            .mark_new_attempt_receipt(command_id, &source, cause, deadline)
+            .await?
         {
             return Ok(receipt);
         }
@@ -2914,6 +2960,7 @@ impl HumanGovernanceService {
         &self,
         command_id: CommandId,
         source: &str,
+        cause: Option<&str>,
         deadline: std::time::Instant,
     ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
         let Some(committed) = self
@@ -2924,22 +2971,26 @@ impl HumanGovernanceService {
         else {
             return Ok(None);
         };
-        // Use a frontier at or after the commit to authorize both immutable endpoints.
-        let frontier = self
+        if committed.first_causation_id.as_deref() != cause {
+            return Ok(Some(HumanActionOutcome::Unknown));
+        }
+        // Recheck access to both immutable endpoints at a frontier after the commit.
+        let (frontier, _) = self
             .writer
-            .project()
+            .read_handle()
+            .state()
             .await
-            .map_err(|_| HumanGovernanceError::Store)?
-            .frontier;
+            .map_err(|_| HumanGovernanceError::Store)?;
         if !self
             .work_action_record_readable(frontier, "attempt", source, deadline)
             .await?
         {
             return Ok(Some(ATTEMPT_ACTION_UNAVAILABLE));
         }
-        let ([JournalPayload::AttemptRecorded(child)], [audit_event_ref]) =
-            (committed.payloads.as_slice(), committed.event_ids.as_slice())
-        else {
+        let ([JournalPayload::AttemptRecorded(child)], [audit_event_ref]) = (
+            committed.payloads.as_slice(),
+            committed.event_ids.as_slice(),
+        ) else {
             return Err(HumanGovernanceError::Store);
         };
         if child.revision_generation != 1
@@ -2969,6 +3020,7 @@ impl HumanGovernanceService {
         expected_frontier: u64,
         expected_attempt_revision_id: RevisionId,
         source: &str,
+        cause: Option<&str>,
         deadline: std::time::Instant,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let snapshot = self
@@ -2991,6 +3043,7 @@ impl HumanGovernanceService {
             work_command_context(request_id, self.effective_config_hash)?,
             &snapshot,
             expected_attempt_revision_id,
+            cause,
         )
         .map_err(|error| match error {
             crate::work::WorkIdentityError::InvalidInput
@@ -3055,7 +3108,9 @@ impl HumanGovernanceService {
             Ok(outcome) => outcome,
             Err(crate::WriterActorError::IdempotencyConflict) => {
                 // The other caller may have compiled its child with a different revision ID.
-                return Ok(HumanActionOutcome::Conflict { current_revision_ref: None });
+                return Ok(HumanActionOutcome::Conflict {
+                    current_revision_ref: None,
+                });
             }
             Err(crate::WriterActorError::StaleFrontier) => {
                 let latest = self
@@ -5092,6 +5147,10 @@ fn web_negative_revision_cause(
     review: RevisionId,
 ) -> String {
     format!("web-negative-revision:{frontier}:{negative}:{review}")
+}
+
+fn web_mark_new_attempt_cause(frontier: u64, revision: RevisionId) -> String {
+    format!("web-mark-new-attempt:{frontier}:{revision}")
 }
 
 fn web_procedure_suspend_cause(frontier: u64) -> String {

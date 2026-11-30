@@ -131,6 +131,7 @@ async fn send_human(
             | HumanReadRequest::WebSupportReplacementOutcome { .. }
             | HumanReadRequest::WebSupportDeprecationOutcome { .. }
             | HumanReadRequest::WebProcedureSuspendOutcome { .. }
+            | HumanReadRequest::WebMarkNewAttemptOutcome { .. }
             | HumanReadRequest::BrowseMemories { .. } => {
                 return Err(evertrace_protocol::error::ProtocolError::Wire(
                     evertrace_protocol::error::ErrorCode::InvalidInput,

@@ -710,6 +710,17 @@ class Backend:
             reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
+    async def web_mark_new_attempt(self, request_id, revision, frontier, *, lookup):
+        target = {"expected_attempt_revision_id": revision}
+        if lookup:
+            reply = await self._request({"kind": "web_mark_new_attempt_outcome", "request_id": request_id,
+                "expected_frontier": frontier, **target})
+        else:
+            action = {"operation": "act", "expected_frontier": frontier,
+                "action": {"kind": "web_mark_new_attempt", **target}}
+            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+        return proposal_action_result(reply)
+
     async def web_support_deprecate(self, request_id, validation, frontier, *, reason=None):
         if reason is None:
             reply = await self._request({"kind": "web_support_deprecation_outcome", "request_id": request_id,
@@ -864,7 +875,7 @@ class Backend:
                 if read["kind"] in ("web_acceptance_outcome", "web_proposal_disposition_outcome",
                                     "web_correction_outcome", "web_creation_outcome", "web_support_deprecation_outcome",
                                     "web_support_replacement_outcome", "web_procedure_suspend_outcome",
-                                    "web_negative_revision_outcome"):
+                                    "web_negative_revision_outcome", "web_mark_new_attempt_outcome"):
                     return result
                 if result.get("kind") not in (
                     "state",

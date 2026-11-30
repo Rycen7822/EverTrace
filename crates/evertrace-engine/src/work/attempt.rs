@@ -88,13 +88,14 @@ fn attempt_command(
     context: WorkCommandContext,
     attempt: Attempt,
 ) -> Result<JournalCommand, WorkIdentityError> {
-    attempt_command_with_source(context, attempt, SourceKind::System)
+    attempt_command_with_source(context, attempt, SourceKind::System, None)
 }
 
 fn attempt_command_with_source(
     context: WorkCommandContext,
     attempt: Attempt,
     source_kind: SourceKind,
+    causation_id: Option<&str>,
 ) -> Result<JournalCommand, WorkIdentityError> {
     attempt
         .validate()
@@ -106,6 +107,7 @@ fn attempt_command_with_source(
         JournalPayload::AttemptRecorded(Box::new(attempt)),
     );
     event.source_kind = source_kind;
+    event.causation_id = causation_id.map(str::to_owned);
     JournalCommand::new(context.command_id, vec![event]).map_err(Into::into)
 }
 
@@ -575,6 +577,7 @@ pub(crate) fn mark_new_attempt(
     context: WorkCommandContext,
     snapshot: &ProjectionSnapshot,
     expected_revision_id: RevisionId,
+    causation_id: Option<&str>,
 ) -> Result<MarkNewAttemptResolution, WorkIdentityError> {
     let source = match select_mark_new_attempt(snapshot, expected_revision_id)? {
         MarkNewAttemptLookup::Available { source } => source,
@@ -607,7 +610,8 @@ pub(crate) fn mark_new_attempt(
     )?;
     child.resume_event_refs = vec![source.revision_id.to_string()];
     let child = create_resume_attempt(child, &source, ResumeStateAssessment::Unknown)?;
-    let command = attempt_command_with_source(context, child.clone(), SourceKind::Manual)?;
+    let command =
+        attempt_command_with_source(context, child.clone(), SourceKind::Manual, causation_id)?;
     Ok(MarkNewAttemptResolution::Revision {
         child: Box::new(child),
         command,

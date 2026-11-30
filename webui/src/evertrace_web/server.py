@@ -231,6 +231,8 @@ class App:
             "/api/negative-revision-result": "POST",
             "/api/procedure-suspend": "POST",
             "/api/procedure-suspend-result": "POST",
+            "/api/mark-new-attempt": "POST",
+            "/api/mark-new-attempt-result": "POST",
             "/api/proposal-correction": "POST",
             "/api/proposal-correction-result": "POST",
             "/api/proposal-creation": "POST",
@@ -338,7 +340,8 @@ class App:
                         lookup=path.endswith("-result"))
                 except BackendError:
                     data = {"status": "unknown"}
-            elif path in ("/api/procedure-suspend", "/api/procedure-suspend-result"):
+            elif path in ("/api/procedure-suspend", "/api/procedure-suspend-result",
+                          "/api/mark-new-attempt", "/api/mark-new-attempt-result"):
                 if set(payload) != {"request_id", "revision", "frontier"} or not all(
                     _uuid7(payload[key]) for key in ("request_id", "revision")
                 ):
@@ -346,9 +349,10 @@ class App:
                 frontier = parse_frontier(payload["frontier"])
                 if not frontier:
                     raise BackendError("invalid_input")
+                action = (self.backend.web_mark_new_attempt if path.startswith("/api/mark-new-attempt")
+                          else self.backend.web_procedure_suspend)
                 try:
-                    data = await self.backend.web_procedure_suspend(payload["request_id"], payload["revision"], frontier,
-                        lookup=path.endswith("-result"))
+                    data = await action(payload["request_id"], payload["revision"], frontier, lookup=path.endswith("-result"))
                 except BackendError:
                     data = {"status": "unknown"}
             elif path in ("/api/proposal-support-replace", "/api/proposal-support-replace-result"):
@@ -843,13 +847,24 @@ class App:
                     result = await reader(self.backend, payload["reference"], frontier,
                         payload["revision"], payload["object_kind"])
                     if kind == "attempt" and result.get("items"):
-                        attempt = result["items"][0]["semantic_detail"]["content"]
+                        item = result["items"][0]
+                        attempt = item["semantic_detail"]["content"]
                         if attempt and any(_uuid7(pin) for pin in attempt["value"]["parent_verification_refs"]):
                             verifiers = await read_attempt_verifiers(self.backend, result)
                             if verifiers is None:
                                 result = {"kind": "conflict"}
                             else:
                                 attempt["verifier_results"] = verifiers
+                        if (result.get("items") and attempt and self.backend.confirmation_channel is not None
+                            and attempt["value"]["lifecycle_status"] == "active"
+                            and attempt["value"]["execution_status"] == "interrupted"):
+                            body_frontier, identity = result["read_boundary"]
+                            alias = await self.backend.read_record_window(item["object_ref"], None, data_identity=identity)
+                            page = alias.get("page", {})
+                            if (page.get("content_state") == "ready"
+                                and page["selection"]["revision_ref"] == item["revision_ref"]
+                                and page["state"]["frontier"] == body_frontier):
+                                result["mark_new_frontier"] = body_frontier
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")
@@ -1050,6 +1065,7 @@ def present_detail(templates, result, surface):
     )
     correction_frontier = result.get("correction_frontier")
     suspend_frontier = result.get("suspend_frontier")
+    mark_new_frontier = result.get("mark_new_frontier")
     return {
         "html": templates.get_template(template).render(items=result["items"], surface=surface,
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
@@ -1061,6 +1077,7 @@ def present_detail(templates, result, surface):
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),
             correction_frontier=correction_frontier, correction_request_id=_request_id() if correction_frontier else None,
             suspend_frontier=suspend_frontier, suspend_request_id=_request_id() if suspend_frontier else None,
+            mark_new_frontier=mark_new_frontier, mark_new_request_id=_request_id() if mark_new_frontier else None,
             negative_revision_request_id=_request_id() if content and content.get("negative_revision_frontier") else None,
             support_replace_request_id=_request_id() if result.get("support_actions", {}).get("replace") else None,
             support_deprecate_request_id=_request_id() if result.get("support_actions", {}).get("deprecate") else None),

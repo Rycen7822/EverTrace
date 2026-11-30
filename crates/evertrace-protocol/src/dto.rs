@@ -195,6 +195,11 @@ pub enum HumanReadRequest {
         expected_frontier: u64,
         expected_revision_id: RevisionId,
     },
+    WebMarkNewAttemptOutcome {
+        request_id: RequestId,
+        expected_frontier: u64,
+        expected_attempt_revision_id: RevisionId,
+    },
     WebSupportActionEligibility {
         expected_validation_revision_id: RevisionId,
         expected_frontier: u64,
@@ -312,6 +317,9 @@ pub enum HumanActionRequest {
     },
     WebProcedureSuspend {
         expected_revision_id: RevisionId,
+    },
+    WebMarkNewAttempt {
+        expected_attempt_revision_id: RevisionId,
     },
     Proposal {
         proposal_id: RevisionProposalId,
@@ -1138,7 +1146,8 @@ impl HumanGovernanceRequest {
                     | HumanActionRequest::WebSupportReplace { .. }
                     | HumanActionRequest::WebSupportDeprecate { .. }
                     | HumanActionRequest::WebNegativeRevision { .. }
-                    | HumanActionRequest::WebProcedureSuspend { .. },
+                    | HumanActionRequest::WebProcedureSuspend { .. }
+                    | HumanActionRequest::WebMarkNewAttempt { .. },
                 ..
             }
         )
@@ -1245,6 +1254,9 @@ impl HumanReadRequest {
             }
             | Self::WebProcedureSuspendOutcome {
                 expected_frontier, ..
+            }
+            | Self::WebMarkNewAttemptOutcome {
+                expected_frontier, ..
             } => *expected_frontier != 0,
             Self::WebSupportReplacementOutcome {
                 expected_frontier,
@@ -1337,7 +1349,8 @@ impl HumanActionRequest {
             }
             Self::NegativeReview { .. }
             | Self::WebNegativeRevision { .. }
-            | Self::WebProcedureSuspend { .. } => true,
+            | Self::WebProcedureSuspend { .. }
+            | Self::WebMarkNewAttempt { .. } => true,
             Self::SupportReplacement { edited_payload, .. } => {
                 matches!(
                     edited_payload.as_ref(),

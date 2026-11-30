@@ -1214,6 +1214,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         .await.map_err(map_human_error)?;
                                     HumanGovernanceResponse::Action { result: map_human_action(outcome) }
                                 }
+                                HumanReadRequest::WebMarkNewAttemptOutcome {
+                                    request_id, expected_frontier, expected_attempt_revision_id,
+                                } => {
+                                    if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
+                                    let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
+                                        .reviewed_web_mark_new_attempt_outcome(request_id, expected_frontier, expected_attempt_revision_id))
+                                        .await.map_err(map_human_error)?;
+                                    HumanGovernanceResponse::Action { result: map_human_action(outcome) }
+                                }
                                 HumanReadRequest::WebSupportActionEligibility { expected_frontier, expected_validation_revision_id } => {
                                     if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
                                     let (replace, deprecate) = Box::pin(human_governance.web_support_actions(
@@ -1448,6 +1457,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             )
                                             .await
                                     }
+                                    HumanActionRequest::WebMarkNewAttempt { expected_attempt_revision_id } => Box::pin(
+                                        human_governance.with_session_report(retained_read_report)
+                                            .submit_web_mark_new_attempt(request_id, expected_frontier, expected_attempt_revision_id)
+                                    ).await,
                                     HumanActionRequest::MarkNewAttempt {
                                         expected_attempt_revision_id,
                                     } => {
