@@ -3033,7 +3033,13 @@ fn mark_conservative_conflicts(
     context: &SearchContext,
 ) -> bool {
     let mut conflicted = false;
-    for identifier in &context.query_facets.exact_identifiers {
+    // A stable reference identifies an object, not a claim made by text that cites it.
+    for identifier in context
+        .query_facets
+        .exact_identifiers
+        .iter()
+        .filter(|id| !valid_target_reference(id))
+    {
         let matching = candidates
             .iter()
             .enumerate()
