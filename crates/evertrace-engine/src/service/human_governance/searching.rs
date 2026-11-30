@@ -4538,9 +4538,32 @@ impl HumanGovernanceService {
         .and_then(|root| {
             support_observation_roots(&snapshot, &index, root, support_evidence, deadline)
         });
+        // A closed snippet query never runs raw FTS. Other object candidates
+        // and their source dependencies still use the ordinary read checks.
+        let exact_snippet_sources = (query.text == protected.text
+            && protected.protected_facets.is_empty()
+            && facets.answer_shape == Some(AnswerShape::SourceSnippet)
+            && facets.polarity == Polarity::Positive
+            && facets.relation_requirements.is_empty()
+            && facets.temporal_qualifiers.is_empty()
+            && matches!(
+                facets.temporal_mode,
+                TemporalMode::Any | TemporalMode::Current
+            )
+            && facets.lifecycle_boundary == LifecycleBoundary::Any
+            && facets.object_kind.is_none()
+            && facets.record_states.is_none())
+        .then(|| closed_exact_anchors(&protected.text, facets))
+        .flatten()
+        .and_then(|refs| {
+            refs.iter()
+                .map(|reference| source_target_observation(reference).map(|id| id.to_string()))
+                .collect::<Option<BTreeSet<_>>>()
+        });
+        let source_reads = support_sources.as_ref().or(exact_snippet_sources.as_ref());
         let offered_source = |row: &ObjectRow| {
             row.object_kind.as_deref() != Some("source_observation")
-                || if let Some(sources) = &support_sources {
+                || if let Some(sources) = source_reads {
                     row.object_id
                         .as_ref()
                         .is_some_and(|id| sources.contains(id))
