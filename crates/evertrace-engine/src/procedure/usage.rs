@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) const fn inbox_negative_proof_limit() -> usize {
+pub(crate) const fn negative_review_proof_limit() -> usize {
     MAX_CANDIDATES
 }
 
@@ -1650,8 +1650,8 @@ impl ProcedureUsageCurrentView {
     }
 }
 
-pub(crate) fn select_inbox_negative_review(
-    facts: &evertrace_store::projections::InboxNegativeReviewFacts,
+pub(crate) fn select_negative_review_facts(
+    facts: &evertrace_store::projections::NegativeReviewFacts,
     id: evertrace_domain::ids::ProcedureNegativeEvidenceId,
 ) -> Result<ProcedureNegativeReviewSelection, SemanticServiceError> {
     NegativeReviewInputs {

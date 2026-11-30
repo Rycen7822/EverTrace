@@ -1737,6 +1737,18 @@ impl JournalWriter {
         .await
     }
 
+    pub async fn current_negative_review_facts(
+        &self,
+        id: evertrace_domain::ids::ProcedureNegativeEvidenceId,
+        expected_frontier: u64,
+        proof_limit: usize,
+    ) -> Result<Option<crate::projections::NegativeReviewFacts>, StoreError> {
+        self.validated_current_read(|state, _| {
+            state.current_negative_review_facts(id, expected_frontier, proof_limit)
+        })
+        .await
+    }
+
     pub fn mark_new_attempt_current(
         &self,
         revision: evertrace_domain::revision::RevisionId,

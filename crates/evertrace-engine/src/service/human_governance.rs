@@ -4166,40 +4166,23 @@ impl HumanGovernanceService {
                 if page.state.frontier == expected_frontier && page.content_state == HumanContentState::Ready
                     && page.selection.as_ref().is_some_and(|row| row.object_kind == kind && row.revision_ref == reference))
         };
-        let snapshot = self
+        if !readable("procedure_negative_evidence", id.to_string()).await {
+            return Ok(None);
+        }
+        let Some(facts) = self
             .writer
-            .project_objects()
+            .current_negative_review_facts(id, expected_frontier)
             .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != expected_frontier {
-            return Ok(None);
-        }
-        let reference = id.to_string();
-        let negative = snapshot.data_rows().find(|row| {
-            row.object_kind.as_deref() == Some("procedure_negative_evidence")
-                && row.current_revision_id.as_deref() == Some(reference.as_str())
-        });
-        let Some(negative) = negative else {
-            return Ok(None);
-        };
-        if !readable("procedure_negative_evidence", reference).await {
-            return Ok(None);
-        }
-        let view = ProcedureUsageCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let selection = view
-            .select_negative_review(id)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let JournalPayload::ProcedureNegativeEvidenceRecorded(fact) = serde_json::from_str(
-            negative
-                .payload_json
-                .as_deref()
-                .ok_or(HumanGovernanceError::Store)?,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?
+            .map_err(|_| HumanGovernanceError::Store)?
         else {
-            return Err(HumanGovernanceError::Store);
+            return Ok(None);
         };
+        let selection = crate::procedure::select_negative_review_facts(&facts, id)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let fact = facts
+            .negatives
+            .get(&id)
+            .ok_or(HumanGovernanceError::Store)?;
         let mut choices = Vec::new();
         for &decision in &selection.available_decisions {
             let mut refs = match selection
@@ -4711,7 +4694,7 @@ fn inbox_page(
                         .negative_reviews
                         .get(&review.negative_evidence_id)
                         .ok_or(HumanGovernanceError::Store)?;
-                    let selection = crate::procedure::select_inbox_negative_review(
+                    let selection = crate::procedure::select_negative_review_facts(
                         facts,
                         review.negative_evidence_id,
                     )

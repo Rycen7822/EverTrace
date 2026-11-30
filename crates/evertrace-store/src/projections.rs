@@ -3160,12 +3160,13 @@ pub struct InboxCurrentContext {
     pub frontier: u64,
     pub has_failed_job: bool,
     pub items: Vec<ObjectRow>,
-    pub negative_reviews: BTreeMap<ProcedureNegativeEvidenceId, InboxNegativeReviewFacts>,
+    pub negative_reviews: BTreeMap<ProcedureNegativeEvidenceId, NegativeReviewFacts>,
     pub next_cursor: Option<String>,
 }
 
+/// Bounded facts for one negative review, used by both the queue and the exact decision read.
 #[derive(Debug, Default)]
-pub struct InboxNegativeReviewFacts {
+pub struct NegativeReviewFacts {
     pub negatives: BTreeMap<
         ProcedureNegativeEvidenceId,
         evertrace_domain::procedure::ProcedureNegativeEvidence,
@@ -8902,19 +8903,35 @@ impl JournalAdmissionState {
             && self.inbox_scope_visible(None, |c| c.references_result(value))
     }
 
-    fn inbox_negative_facts(
+    pub(crate) fn current_negative_review_facts(
+        &self,
+        id: ProcedureNegativeEvidenceId,
+        expected_frontier: u64,
+        proof_limit: usize,
+    ) -> Result<Option<NegativeReviewFacts>, StoreError> {
+        if self.frontier != expected_frontier {
+            return Ok(None);
+        }
+        let Some((review, seq)) = self.procedure.current_negative_review(id) else {
+            return Ok(None);
+        };
+        self.negative_review_facts(review, *seq, &self.inbox_deleted_products(), proof_limit)
+    }
+
+    fn negative_review_facts(
         &self,
         review: &evertrace_domain::procedure::ProcedureNegativeReviewEvent,
         review_seq: u64,
         deleted: &InboxDeletedProducts,
         proof_limit: usize,
-    ) -> Result<InboxNegativeReviewFacts, StoreError> {
+    ) -> Result<Option<NegativeReviewFacts>, StoreError> {
         let id = review.negative_evidence_id;
         let (negative, negative_seq) = self
             .procedure
             .negative_entry(id)
             .ok_or(StoreError::StoreCorrupt)?;
         if deleted.negatives.contains(&id)
+            || deleted.ids.revision_ids.contains(&review.review_event_id)
             || !self.inbox_scope_visible(
                 negative
                     .local_context
@@ -8923,17 +8940,17 @@ impl JournalAdmissionState {
                 |c| c.references_negative(negative),
             )
         {
-            return Err(StoreError::StoreCorrupt);
+            return Ok(None);
         }
-        let mut facts = InboxNegativeReviewFacts::default();
+        let mut facts = NegativeReviewFacts::default();
         facts.negatives.insert(id, negative.clone());
         facts.negative_seqs.insert(id, negative_seq);
         facts.negative_reviews.insert(id, review.clone());
         facts.negative_review_seqs.insert(id, review_seq);
         if review.status != evertrace_domain::procedure::ProcedureNegativeReviewStatus::Pending {
-            return Ok(facts);
+            return Ok(Some(facts));
         }
-        let usage = self
+        let Some(usage) = self
             .procedure
             .usage_revision_entries()
             .filter(|(v, _)| {
@@ -8946,7 +8963,9 @@ impl JournalAdmissionState {
             })
             .max_by_key(|(v, _)| v.revision_generation)
             .map(|(v, _)| v)
-            .ok_or(StoreError::StoreCorrupt)?;
+        else {
+            return Ok(None);
+        };
         facts.usages.insert(usage.procedure_usage_id, usage.clone());
         let visible_procedure = |v: &&ProcedureRevision| {
             !deleted.ids.procedure_ids.contains(&v.procedure_id)
@@ -9046,7 +9065,7 @@ impl JournalAdmissionState {
             facts.results.insert(revision, value.clone());
             facts.result_seqs.insert(revision, seq);
         }
-        Ok(facts)
+        Ok(Some(facts))
     }
 
     fn inbox_deleted_products(&self) -> InboxDeletedProducts {
@@ -9151,10 +9170,10 @@ impl JournalAdmissionState {
                 return Err(StoreError::StoreCorrupt);
             }
             if proof_limit != 0 && let InboxCandidate::Negative(review) = value {
-                negative_reviews.insert(
-                    review.negative_evidence_id,
-                    self.inbox_negative_facts(review, seq, deleted, proof_limit)?,
-                );
+                let facts = self
+                    .negative_review_facts(review, seq, deleted, proof_limit)?
+                    .ok_or(StoreError::StoreCorrupt)?;
+                negative_reviews.insert(review.negative_evidence_id, facts);
             }
             items.push(row);
         }

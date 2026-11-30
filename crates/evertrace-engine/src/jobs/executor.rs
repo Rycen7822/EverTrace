@@ -1,4 +1,7 @@
-use evertrace_domain::{ids::SourceObservationId, revision::RevisionId};
+use evertrace_domain::{
+    ids::{ProcedureNegativeEvidenceId, SourceObservationId},
+    revision::RevisionId,
+};
 use evertrace_store::{
     BackupError, BackupSummary, CommitOutcome, CommittedCommand, DurableJob, JobStatus,
     JournalCommand, JournalWriter, ObjectDeletionCurrentView, ProjectionSnapshot,
@@ -6,7 +9,8 @@ use evertrace_store::{
     ReconciliationFrontier, RuntimeSchedulerView, ScopePurgeCurrentView,
     SessionCatalogCurrentContext, SessionImportContext, SessionImportPrefixPage,
     SessionImportPrefixRequest, SessionImportSelection, SourceObservationGuard,
-    SourceObservationRepositorySelector, StoreError, projections::MarkNewAttemptCurrentView,
+    SourceObservationRepositorySelector, StoreError,
+    projections::{MarkNewAttemptCurrentView, NegativeReviewFacts},
 };
 use std::{
     collections::BTreeSet,
@@ -122,6 +126,11 @@ enum WriterRequest {
         reply: oneshot::Sender<
             Result<evertrace_store::projections::InboxCurrentContext, WriterActorError>,
         >,
+    },
+    NegativeReviewCurrent {
+        id: ProcedureNegativeEvidenceId,
+        expected_frontier: u64,
+        reply: oneshot::Sender<Result<Option<NegativeReviewFacts>, WriterActorError>>,
     },
     MarkNewAttemptCurrent {
         revision: RevisionId,
@@ -1030,6 +1039,23 @@ impl WriterHandle {
                 after,
                 limit,
                 include_negative_proofs,
+                reply,
+            })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub(crate) async fn current_negative_review_facts(
+        &self,
+        id: ProcedureNegativeEvidenceId,
+        expected_frontier: u64,
+    ) -> Result<Option<NegativeReviewFacts>, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::NegativeReviewCurrent {
+                id,
+                expected_frontier,
                 reply,
             })
             .await
@@ -2240,7 +2266,7 @@ async fn run_writer(
                         continue;
                     }
                     let proof_limit = if include_negative_proofs {
-                        crate::procedure::inbox_negative_proof_limit()
+                        crate::procedure::negative_review_proof_limit()
                     } else {
                         0
                     };
@@ -2255,6 +2281,26 @@ async fn run_writer(
                     if fatal {
                         return Err(WriterActorError::Store);
                     }
+                }
+                WriterRequest::NegativeReviewCurrent {
+                    id,
+                    expected_frontier,
+                    reply,
+                } => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = writer
+                        .as_ref()
+                        .ok_or(WriterActorError::Stopped)?
+                        .current_negative_review_facts(
+                            id,
+                            expected_frontier,
+                            crate::procedure::negative_review_proof_limit(),
+                        )
+                        .await
+                        .map_err(map_store_error);
+                    let _ = reply.send(result);
                 }
                 WriterRequest::MarkNewAttemptCurrent { revision, reply } => {
                     if reply.is_closed() {
