@@ -31,6 +31,7 @@ const state = {
 };
 let restoreSourceControls = false;
 let archive = null;
+let search = null;
 let sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
 const directory = {
   query: { parent: null, name: "" },
@@ -62,6 +63,9 @@ function notice(text) {
 }
 function closed(text, broadcast = false) {
   archive = null;
+  search = null;
+  $("search-form").reset();
+  $("search-open").disabled = true;
   restoreSourceControls = false;
   sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
   $("source-session").value = "";
@@ -146,8 +150,11 @@ function fragmentInto(target, html) {
 function navigationControls() {
   for (const button of $("detail-body").querySelectorAll("[data-result-compare]"))
     button.disabled = state.compareBase?.kind !== "result_evidence";
-  for (const button of $("detail-body").querySelectorAll("[data-nav-back]"))
-    button.hidden = !state.selected?.path?.length;
+  for (const button of $("detail-body").querySelectorAll("[data-nav-back]")) {
+    const previous = state.selected?.path?.at(-1);
+    button.hidden = !previous;
+    if (previous?.search) button.textContent = "返回搜索结果";
+  }
   for (const button of $("detail-body").querySelectorAll("[data-compare-key]"))
     button.disabled =
       !state.compareBase ||
@@ -328,6 +335,15 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
   if (state.controller !== controller || document.hidden) return;
   if (result.conflict) {
     $("detail-body").textContent = "记录已变化，请重新选择；没有改用当前版本。";
+    if (item.path?.length) {
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "text-button";
+      back.dataset.navBack = "";
+      back.textContent = "返回上一条记录";
+      $("detail-body").append(" ", back);
+      navigationControls();
+    }
     $("detail-ref").textContent = "";
     if (item.usagePage) state.selected = { ...state.selected, usagePage: null };
     return;
@@ -861,6 +877,18 @@ function returnSource() {
   const path = state.selected?.path || [];
   const previous = path.at(-1);
   if (!previous) return;
+  if (previous.search) {
+    state.selected = null;
+    state.content = null;
+    state.links = null;
+    state.revisions = null;
+    state.comparison = null;
+    cancel();
+    $("detail-body").replaceChildren();
+    $("detail-ref").textContent = "";
+    void refresh(previous);
+    return;
+  }
   if (previous.archive) {
     state.selected = null;
     state.content = null;
@@ -1357,7 +1385,110 @@ async function readOverview(controller) {
     $("detail-body").textContent = "选择一条记录查看原文。";
   }
 }
-async function refresh() {
+function searchTarget(button) {
+  const { searchCitation: anchor, object, revision, kind, projection } = button.dataset;
+  const item = { key: object, object, revision, kind,
+    path: [{ search: true, anchor, scroll: $("memory-items").scrollTop }] };
+  if (projection) {
+    item.kind = "compiled_projection";
+    item.compiled = { query: { kind: "entries", reference: projection, selection: state.query.selection, include_global: false },
+      after: null, frontier: state.frontier, next: null };
+  }
+  return item;
+}
+
+async function readSearch(controller, restore) {
+  const current = search;
+  if (!current || current.stale) return;
+  const page = await api("search", { ...current.query, after: current.after }, controller.signal);
+  if (state.controller !== controller || document.hidden || search !== current) return;
+  const list = $("memory-items");
+  const selected = state.selected;
+  if (page.conflict) {
+    clear();
+    state.selected = null;
+    search = { ...current, after: null, stale: true };
+    notice("搜索数据或权限已变化，请重新搜索。");
+    return;
+  }
+  state.frontier = page.frontier;
+  state.next = page.next_cursor;
+  const scroll = restore?.scroll ?? list.scrollTop;
+  const fresh = htmlFragment(page.html);
+  const evidence = fresh.querySelector(".search-evidence");
+  if (evidence) evidence.open = list.querySelector(".search-evidence")?.open ?? evidence.open;
+  if (list.childNodes.length !== fresh.childNodes.length ||
+      [...list.childNodes].some((node, index) => !node.isEqualNode(fresh.childNodes[index]))) list.replaceChildren(fresh);
+  list.scrollTop = scroll;
+  $("next-page").disabled = !page.next_cursor;
+  $("page-count").textContent = page.count ? `本页 ${page.count} 条 · ${page.status}` : page.status;
+  notice("");
+  const anchor = restore?.anchor || selected?.path?.[0]?.anchor;
+  const previous = anchor && [...list.querySelectorAll("[data-search-citation]")].find(node => node.dataset.searchCitation === anchor);
+  if (restore) previous?.focus({ preventScroll: true });
+  if (selected && previous) {
+    await readSelection(selected, controller, $("detail-body").scrollTop);
+  } else {
+    state.selected = null;
+    $("detail-ref").textContent = "";
+    $("detail-body").textContent = selected ? "原引用不再可读，请重新选择。" : "选择一条命中查看原记录。";
+  }
+}
+
+function showSearchPage(after = null) {
+  if (!search || !state.active || state.route !== "search") return;
+  cancel();
+  clear();
+  state.selected = null;
+  state.content = null;
+  state.links = null;
+  state.revisions = null;
+  state.comparison = null;
+  search = { query: search.query, after, stale: false };
+  notice("正在搜索…");
+  void refresh();
+}
+
+$("search-open").onclick = () => {
+  if (!state.active) return;
+  route("search");
+  $("search-form").elements.text.focus();
+};
+$("search-form").onsubmit = (event) => {
+  event.preventDefault();
+  if (state.route !== "search" || !state.active) return;
+  const fields = Object.fromEntries(new FormData(event.currentTarget));
+  const { text, ...filters } = fields;
+  if (!text.trim() && !filters.targets.trim() && !filters.exact_identifiers.trim() && !filters.literals.trim()) {
+    notice("请输入查询或精确目标。");
+    return;
+  }
+  if (state.query.selection.kind === "unassigned") {
+    notice("请选择一个可搜索的范围；未归属目录不能用作搜索范围。");
+    return;
+  }
+  try {
+    for (const [field, id] of [["from_us", "search-from"], ["until_us", "search-until"], ["as_of_us", "search-as-of"]])
+      filters[field] = timeInput(id);
+  } catch {
+    notice("无法读取所填时间，请重新选择。");
+    return;
+  }
+  search = { query: { text, selection: state.query.selection,
+    filters: Object.fromEntries(Object.entries(filters).filter(([, value]) => value?.trim())) } };
+  showSearchPage();
+};
+$("search-form").oninput = () => {
+  if (!search) return;
+  search = null;
+  state.selected = null;
+  state.next = null;
+  cancel();
+  clear();
+  notice("条件已变化，提交后搜索。");
+};
+
+async function refresh(restore = null) {
   if (!state.active || document.hidden || $("atom-create-dialog").open) return;
   if ($("scope-dialog").open) {
     await loadDirectory();
@@ -1370,6 +1501,10 @@ async function refresh() {
     const health = await api("status", undefined, controller.signal);
     if (state.controller !== controller || document.hidden) return;
     $("connection-status").textContent = "daemon 已连接";
+    if (state.route === "search") {
+      await readSearch(controller, restore);
+      return;
+    }
     // Recheck the exact frozen review without replacing the DOM while the user edits.
     if (state.route === "review" && await refreshProposalDraft(controller)) return;
     const detailBody = $("detail-body");
@@ -1447,8 +1582,7 @@ async function refresh() {
           : "按" + browseOrderLabel(page.query.order) + "浏览所选关联范围；计数不是可读正文数，也不表示方法可执行。" +
             (page.unresolved_scope_count !== "0"
               ? " 另有 " + page.unresolved_scope_count + " 条元数据归属尚未判定。"
-              : "") +
-            " 正式搜索尚未开放。",
+              : ""),
     );
     const anchor = state.selected?.path?.[0]?.item || state.selected;
     if (
@@ -1469,6 +1603,13 @@ async function refresh() {
   } catch {
     if (state.controller === controller && !controller.signal.aborted) {
       clear();
+      if (state.route === "search") {
+        if (search) search = { ...search, stale: true };
+        state.selected = null;
+        state.next = null;
+        notice("没有取得搜索结果，请核对条件或刷新。");
+        return;
+      }
       if (state.route === "sources") {
         restoreSourceControls = true;
         $("source-session").value = "";
@@ -1483,6 +1624,8 @@ async function refresh() {
 }
 function route(name) {
   archive = null;
+  search = null;
+  $("search-form").reset();
   cancel();
   clear();
   state.comparison = null;
@@ -1502,14 +1645,15 @@ function route(name) {
     else button.removeAttribute("aria-current");
   }
   const reading = ["overview", "memories"].includes(name);
-  const connected = ["overview", "memories", "sources", "work", "research", "usage", "review", "system"].includes(name);
+  const connected = ["overview", "memories", "sources", "work", "research", "usage", "review", "system", "search"].includes(name);
   $("reader").hidden = !state.active || !connected;
   $("system-panel").hidden = !state.active || name !== "system";
   $("job-lookup").hidden = name !== "system";
   $("job-id").value = "";
   $("records-title").textContent =
     { overview: "范围总览", sources: "已登记来源", work: "所选工作", research: "研究记录", usage: "使用证据",
-      review: "待处理条目", system: "后台任务" }[name] || "记忆记录";
+      review: "待处理条目", system: "后台任务", search: "搜索结果" }[name] || "记忆记录";
+  $("search-form").hidden = name !== "search";
   $("source-filter").hidden = name !== "sources";
   $("source-record-lookup").hidden = name !== "sources";
   $("review-view-control").hidden = name !== "review";
@@ -1542,15 +1686,16 @@ function route(name) {
   $("overview-limit-control").hidden = name !== "overview";
   $("first-page").parentElement.hidden = ["overview", "work", "research", "usage"].includes(name);
   document.querySelector(".browse-filters").hidden = name !== "memories";
-  $("scope-open").hidden = !reading && !["sources", "work"].includes(name);
+  $("scope-open").hidden = !reading && !["sources", "work", "search"].includes(name);
   $("include-global").parentElement.hidden = !reading;
-  const label = document.querySelector('[data-route="' + name + '"]')?.textContent.trim() || name;
+  updateScopeControls();
+  const label = name === "search" ? "搜索" : document.querySelector('[data-route="' + name + '"]')?.textContent.trim() || name;
   $("breadcrumb").textContent = label;
   $("page-title").textContent = label;
   readingControls();
   notice(
-    connected ? "正在读取…"
-      : "该页面尚未接入真实后端。",
+    name === "search" ? "输入查询；范围和筛选由后端执行。"
+      : connected ? "正在读取…" : "该页面尚未接入真实后端。",
   );
   refresh();
 }
@@ -1691,6 +1836,11 @@ $("detail-body").onclick = (event) => {
     );
 };
 $("memory-items").onclick = (event) => {
+  const citation = event.target.closest("[data-search-citation]");
+  if (citation && state.route === "search" && search && !search.stale) {
+    select(searchTarget(citation));
+    return;
+  }
   const source = event.target.closest("[data-catalog-source]");
   if (source) {
     changeSourceQuery({ source_instance_id: source.dataset.catalogSource });
@@ -1803,9 +1953,12 @@ function updateScopeControls() {
   const selection = state.query.selection;
   $("include-global").checked = state.query.include_global;
   $("include-global").disabled = !["task", "repository", "worktree"].includes(selection.kind);
-  $("scope-open").textContent = "范围：" + scopeLabel(selection);
+  $("scope-open").textContent = "范围：" + (state.route === "search" && selection.kind === "all"
+    ? "已授权范围" : scopeLabel(selection));
+  document.querySelector('[data-scope-fixed="unassigned"]').hidden = state.route === "search";
 }
 function chooseScope(selection) {
+  search = null;
   cancel();
   clear();
   state.comparison = null;
@@ -2045,8 +2198,12 @@ for (const id of [
   "lifecycle-filter",
 ])
   $(id).onchange = changeQuery;
-$("refresh").onclick = refresh;
+$("refresh").onclick = () => state.route === "search" && search ? showSearchPage() : refresh();
 $("first-page").onclick = () => {
+  if (state.route === "search") {
+    showSearchPage();
+    return;
+  }
   cancel();
   clear();
   state.after = null;
@@ -2057,6 +2214,10 @@ $("first-page").onclick = () => {
   refresh();
 };
 $("next-page").onclick = () => {
+  if (state.route === "search") {
+    if (state.next) showSearchPage(state.next);
+    return;
+  }
   if (state.next) {
     cancel();
     clear();
@@ -2109,6 +2270,7 @@ async function start() {
     bootstrap = null;
     state.csrf = login.csrf;
     state.active = true;
+    $("search-open").disabled = false;
     clearInterval(poller);
     poller = setInterval(refresh, 5000);
     route("memories");

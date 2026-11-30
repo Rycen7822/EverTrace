@@ -30,6 +30,7 @@ from .sources import (
 )
 from .scopes import read_scopes
 from .memories import read_memories, read_overview
+from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
 
 ROOT = Path(__file__).resolve().parent
 CSP = (
@@ -198,7 +199,9 @@ class App:
             return Response(status_code=405)
         path = request.url.path
         if request.method == "GET" and path == "/":
-            return HTMLResponse(self.templates.get_template("index.html").render())
+            return HTMLResponse(self.templates.get_template("index.html").render(
+                search_options=SEARCH_OPTIONS, search_defaults=SEARCH_DEFAULTS, search_context_fields=CONTEXT_FIELDS,
+            ))
         if request.method == "GET" and path in STATIC:
             relative, content_type = STATIC[path]
             file = ROOT / "static" / relative
@@ -219,6 +222,7 @@ class App:
             "/api/bootstrap": "POST",
             "/api/logout": "POST",
             "/api/read": "POST",
+            "/api/search": "POST",
             "/api/proposal-accept": "POST",
             "/api/proposal-acceptance-result": "POST",
             "/api/proposal-disposition": "POST",
@@ -249,11 +253,13 @@ class App:
                 or request.headers.get("content-type") != "application/json"
             ):
                 return JSONResponse({"error": "invalid_post"}, status_code=403)
+            # Only search carries an existing Native hit window cursor.
+            body_limit = CURSOR_BYTES + 16 * 1024 if path == "/api/search" else 8192
             body = bytearray()
             async for chunk in request.stream():
-                body.extend(chunk)
-                if len(body) > 8192:
+                if len(body) + len(chunk) > body_limit:
                     return JSONResponse({"error": "body_too_large"}, status_code=413)
+                body.extend(chunk)
             payload = _decode(bytes(body))
             if not isinstance(payload, dict):
                 return JSONResponse({"error": "invalid_body"}, status_code=400)
@@ -419,6 +425,8 @@ class App:
             elif path == "/api/status":
                 result = await self.backend.health()
                 data = {"mode": result["mode"], "config_hash": result["effective_config_hash"]}
+            elif path == "/api/search":
+                data = await read_search(self.backend, self.templates, payload)
             elif payload.get("kind") == "list" and not (
                 set(payload) - {"kind", "query", "after", "expected_frontier"}
             ):

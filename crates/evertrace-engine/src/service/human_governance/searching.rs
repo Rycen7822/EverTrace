@@ -343,7 +343,6 @@ fn named_research_plan<'a>(
         work::AttemptBindingStatus,
     };
     let requested_kind = facets.object_kind.as_deref();
-    let typed = requested_kind.is_some();
     let allow_excerpts = matches!(
         facets.answer_shape,
         None | Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
@@ -361,7 +360,7 @@ fn named_research_plan<'a>(
     let mut recorded_partial = false;
     let mut ordinary = Vec::new();
     for anchor in anchors {
-        if !typed && let Some(source) = source_target_observation(anchor) {
+        if facets.permits_evidence_surfaces() && let Some(source) = source_target_observation(anchor) {
             if !allow_excerpts {
                 return None; // Source counts and ordering keep their own operand contract.
             }
@@ -408,7 +407,7 @@ fn named_research_plan<'a>(
                     results.push((result.revision_id, current_only));
                 }
             }
-        } else if !typed && row.object_kind.as_deref() != Some("wiki_projection") {
+        } else if requested_kind.is_none() && row.object_kind.as_deref() != Some("wiki_projection") {
             if facets.temporal_mode.has_temporal_predicate() {
                 return None; // Leave non-Result time evidence to its existing reader.
             }
@@ -427,7 +426,7 @@ fn named_research_plan<'a>(
     if runs.is_empty()
         && results.is_empty()
         && !recorded_partial
-        && (!typed || anchors.iter().any(|id| index.contains_key(id.as_str())))
+        && (requested_kind.is_none() || anchors.iter().any(|id| index.contains_key(id.as_str())))
     {
         return None;
     }
@@ -1576,7 +1575,7 @@ fn source_prefix_bound(
     };
     // An unfiltered metadata prefix cannot prove membership in a narrower source or object query.
     (selection == MemoryScopeSelection::All
-        && facets.object_kind.is_none()
+        && facets.permits_evidence_surfaces()
         && facets.record_states.is_none()
         && facets.capture_completeness.is_none()
         && facets.count_unit() == Some(CountUnit::SourceObservation)
@@ -1714,7 +1713,7 @@ fn source_review_operands(context: &SearchContext, review_text: bool) -> BTreeSe
         facets.answer_shape,
         Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
     ) || timed_source_count)
-        || facets.object_kind.is_some()
+        || !facets.permits_evidence_surfaces()
         || facets.record_states.is_some()
         || facets.lifecycle_boundary != LifecycleBoundary::Any
         || context.unverified_hard_constraint()
@@ -4551,7 +4550,7 @@ impl HumanGovernanceService {
                 TemporalMode::Any | TemporalMode::Current
             )
             && facets.lifecycle_boundary == LifecycleBoundary::Any
-            && facets.object_kind.is_none()
+            && facets.permits_evidence_surfaces()
             && facets.record_states.is_none())
         .then(|| closed_exact_anchors(&protected.text, facets))
         .flatten()

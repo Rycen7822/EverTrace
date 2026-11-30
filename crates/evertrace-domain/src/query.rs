@@ -422,6 +422,9 @@ pub enum CountUnit {
     SourceObservation,
 }
 
+/// A search selector for raw spans, which have no projected object kind.
+pub const SEARCH_EVIDENCE_SURFACE: &str = "evidence_surface";
+
 /// The kinds that have an ordinary searchable projection.
 pub fn is_searchable_object_kind(kind: &str) -> bool {
     matches!(
@@ -533,11 +536,18 @@ impl QueryFacetSet {
             })
     }
 
+    pub fn permits_evidence_surfaces(&self) -> bool {
+        matches!(
+            self.object_kind.as_deref(),
+            None | Some(SEARCH_EVIDENCE_SURFACE)
+        )
+    }
+
     pub fn validate(&self) -> Result<(), QueryError> {
         if self
             .object_kind
             .as_deref()
-            .is_some_and(|kind| !is_searchable_object_kind(kind))
+            .is_some_and(|kind| kind != SEARCH_EVIDENCE_SURFACE && !is_searchable_object_kind(kind))
             || self.record_states.as_ref().is_some_and(|states| {
                 if let Some(context) = &states.applicability_context {
                     context.current.validate().is_err()

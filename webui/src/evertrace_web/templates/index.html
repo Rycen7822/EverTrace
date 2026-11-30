@@ -80,7 +80,7 @@
         <div class="breadcrumb">
           <span>本地工作区</span><span>›</span><strong id="breadcrumb">记忆</strong>
         </div>
-        <button class="top-search" disabled title="搜索尚未接入">
+        <button id="search-open" class="top-search" type="button" disabled>
           <svg
             class="icon"
             viewBox="0 0 24 24"
@@ -90,7 +90,7 @@
           >
             <circle cx="10.5" cy="10.5" r="6.5" />
             <path d="m16 16 4.5 4.5" /></svg
-          ><span>搜索暂未开放</span>
+          ><span>搜索记忆、工作与来源</span>
         </button>
         <div class="top-actions"><span class="mode-label">本机连接 · 人工确认</span></div>
       </header>
@@ -132,6 +132,7 @@
                   >当前条目<span id="page-count" class="tab-count">正在读取</span></span
                 >
               </div>
+              {% include 'search_form.html' %}
               <form id="source-filter" class="time-filter" hidden>
                 <label
                   >逻辑 Session（精确 ID）<input

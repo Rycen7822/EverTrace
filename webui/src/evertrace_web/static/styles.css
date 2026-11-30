@@ -1354,6 +1354,44 @@ kbd {
 .browser-list-head .tabs {
   gap: 18px;
 }
+.search-form {
+  max-height: 36vh;
+  overflow: auto;
+}
+.search-wide {
+  grid-column: 1 / -1;
+}
+.search-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+.search-form textarea {
+  width: 100%;
+  resize: vertical;
+}
+.search-hit,
+.search-evidence {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.search-hit p,
+.search-hit small {
+  margin: 3px 0;
+}
+.search-hit small {
+  display: block;
+}
+.search-messages,
+.search-watermark,
+[data-search-empty] {
+  padding: 6px 10px;
+}
+.search-messages {
+  list-style-position: inside;
+}
 .memory-items {
   flex: 1;
   min-height: 0;

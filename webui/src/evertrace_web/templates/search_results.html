@@ -1,0 +1,97 @@
+{% from 'source_time.html' import source_time %}
+{% macro citation(ref, title) %}
+  {% set link = citations.get(ref) %}
+  {% if link %}
+    <button type="button" class="text-button search-citation" data-search-citation="{{ ref }}"
+      data-object="{{ link.object }}" data-revision="{{ link.revision }}" data-kind="{{ link.kind }}"
+      {% if link.projection %}data-projection="{{ link.projection }}"{% endif %}>{{ title }}</button>
+  {% else %}<span class="muted">{{ title }}（不可定位）</span>{% endif %}
+{% endmacro %}
+{% if messages %}
+<ul class="search-messages">
+  {% for message in messages %}<li data-search-warning="{{ message.key }}">{{ message.label }}</li>{% endfor %}
+</ul>
+{% endif %}
+{% if not hits %}
+<p data-search-empty>
+  {% if status == 'complete' and not messages %}当前条件没有匹配。
+  {% elif status == 'unknown' %}本次无法确定搜索结果。
+  {% else %}本次没有可显示的命中，不能判断为无匹配。{% endif %}
+</p>
+{% endif %}
+{% for hit in hits %}
+  {% set candidate = candidates.get(hit.candidate_id) %}
+  {% set kind = hit.object_kind or 'evidence_surface' %}
+  <article class="search-hit" data-search-hit="{{ hit.candidate_id }}">
+    <p class="muted">{{ types.get(kind, kind) }}
+      {% if hit.currentness %} · {{ '当前' if hit.currentness == 'current' else '历史' }}修订{% endif %}
+      {% if candidate and candidate.source_role %} · {{ candidate.source_role }}{% endif %}
+      {% if candidate and candidate.capture_completeness %} · 采集 {{ candidate.capture_completeness }}{% endif %}
+      {% if candidate and candidate.semantic_resolution %} · {{ candidate.semantic_resolution.state }}{% endif %}
+    </p>
+    {% if candidate %}
+      <p class="memory-prose">{{ candidate.text }}</p>
+      <p class="muted">
+        {% for origin in candidate.retrieval_origins %}{{ origins.get(origin, origin) }}{{ ' · ' if not loop.last }}{% endfor %}
+      </p>
+      {% if candidate.content_trust or candidate.instruction_authority != 'none' %}
+      <p class="muted">内容信任 {{ candidate.content_trust or '未给出' }} · 指令权限 {{ candidate.instruction_authority }}</p>
+      {% endif %}
+      {% if candidate.get('source_time') %}
+      {% set time = candidate.source_time %}
+      <p class="muted">{{ source_time(dict(event_time_us=time.event_time_us, recorded_at_us=time.recorded_at_us,
+        event_time_provenance=time.provenance)) }}</p>
+      {% endif %}
+    {% else %}
+      <p class="muted">此命中未附引文。</p>
+    {% endif %}
+    {{ citation(hit.candidate_id, '读取来源记录' if hit.row_variant == 'evidence_surface' else '读取原修订') }}
+    <small class="muted">{{ hit.source_ref }}</small>
+  </article>
+{% endfor %}
+{% if view %}
+<details class="search-evidence" open>
+  <summary>本次证据与缺口</summary>
+  {% if view.get('candidate_count') %}
+    {% set count = view.candidate_count.value %}
+    <p>计数：{{ count if count is not none else '未知' }}
+      {{ '来源记录' if view.evidence_need.get('count_unit') == 'source_observation' else '对象修订' }}</p>
+  {% endif %}
+  {% if view.get('entity_list') %}
+    <ul>{% for entity in view.entity_list.entities %}
+      <li>{{ types.get(entity.kind, entity.kind) }}：{{ entity.entity_ref }}</li>
+    {% endfor %}</ul>
+    {% if view.entity_list.truncated %}<p>实体列表已截断。</p>{% endif %}
+  {% endif %}
+  {% if view.get('candidate_latest') %}
+    {% set latest = view.candidate_latest %}
+    <p>最新项：{% if latest.statement_indices is none %}未知{% else %}{{ latest.statement_indices | length }} 条{% endif %}
+      · {{ order[latest.ordering_basis] }}</p>
+    {% for index in latest.statement_indices or [] %}
+    <p class="memory-prose">{{ view.active_evidence[index].statement }}</p>
+    {% endfor %}
+  {% endif %}
+  {% if view.get('candidate_comparison') %}
+    {% set comparison = view.candidate_comparison %}
+    {% set labels = {'before':'左侧在前', 'after':'右侧在前', 'equal':'相同', 'unknown':'无法判定'} %}
+    <p>{{ labels[comparison.relation] }} · {{ order[comparison.ordering_basis] }}</p>
+    {% if comparison.right_minus_left_us %}
+    <p>右减左：{{ comparison.right_minus_left_us.minimum }} 到 {{ comparison.right_minus_left_us.maximum }} 微秒</p>
+    {% endif %}
+  {% endif %}
+  {% set roles = {'direct':'直接证据', 'bridge':'关系证据', 'update':'修订', 'contrast':'反证', 'constraint_support':'约束支持'} %}
+  {% for step in view.trace %}
+    {% set statement = view.active_evidence[step.statement_index] %}
+    <section class="search-hit">
+      <p class="muted">{{ roles[step.role] }}{% if step.relation %} · {{ step.relation }}{% endif %}
+        {% if statement.ordering_basis != 'unknown' %} · {{ order[statement.ordering_basis] }}{% endif %}</p>
+      <p class="memory-prose">{{ statement.statement }}</p>
+      {% for ref in statement.support_refs %}{{ citation(ref, '读取证据 ' ~ loop.index) }}{% endfor %}
+    </section>
+  {% endfor %}
+  {% for gap in view.unresolved_gaps %}<p class="memory-prose">缺少：{{ gap.identifier }}</p>{% endfor %}
+  {% for conflict in view.conflicts %}<p class="memory-prose">冲突：{{ conflict }}</p>{% endfor %}
+  {% if view.get('follow_up_gap') %}<p>本次补查：{{ view.follow_up_gap.identifier }}</p>{% endif %}
+</details>
+{% endif %}
+<p class="muted search-watermark">索引水位 {{ projection }} · 账本水位 {{ authority }}</p>

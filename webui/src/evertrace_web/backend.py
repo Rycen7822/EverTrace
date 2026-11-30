@@ -244,6 +244,12 @@ class Backend:
     async def health(self):
         return await self._request(None)
 
+    async def search(self, query):
+        result = await self._request({"kind": "search", "query": query})
+        if result["kind"] not in ("search", "conflict"):
+            raise BackendError("invalid_read_response")
+        return result
+
     async def state(self):
         result = await self._request({"kind": "state"})
         state = result.get("state")
@@ -887,6 +893,7 @@ class Backend:
                     "revision_pair",
                     "snapshot",
                     "memory_page",
+                    "search",
                     "compiled_projections",
                     "proposal_creation_scope",
                     "support_action_eligibility",

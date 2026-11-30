@@ -8,8 +8,8 @@ use std::{
 use evertrace_domain::query::{
     AnswerShape, CountUnit, FacetParseStatus, HumanSearchPage, LifecycleBoundary,
     QuantityConstraint, QueryError, QueryFacetSet, RetrievalCompleteness, RetrievalLayer,
-    ScopeBoundary, SearchCandidate, SearchContext, SearchResult, SourceBoundary,
-    SuppressionSnapshot, TemporalMode, TemporalOrdering, TemporalQualifier,
+    SEARCH_EVIDENCE_SURFACE, ScopeBoundary, SearchCandidate, SearchContext, SearchResult,
+    SourceBoundary, SuppressionSnapshot, TemporalMode, TemporalOrdering, TemporalQualifier,
     production_retrieval_layer, requested_ordering, valid_target_reference,
 };
 use evertrace_domain::{
@@ -697,9 +697,10 @@ impl ProductionSearch {
             Some(ScopeBoundary::Worktree { worktree_id }) => (None, None, Some(worktree_id)),
             None => (context.task_id, context.repository_id, context.worktree_id),
         };
+        let raw_only = context.query_facets.object_kind.as_deref() == Some(SEARCH_EVIDENCE_SURFACE);
         SearchHardFilter {
-            readable_refs: if object_only && event_time_query(context, time_scope) {
-                // Object metadata does not attest the occurrence or clock of its sources.
+            readable_refs: if object_only && (raw_only || event_time_query(context, time_scope)) {
+                // Objects cannot answer raw-only queries or attest their sources' clock.
                 Some(BTreeSet::new())
             } else {
                 time_scope
@@ -722,7 +723,12 @@ impl ProductionSearch {
                 .exact_object_kind
                 .or_else(|| validity_query(context).then_some("atom_revision"))
                 .map(str::to_owned),
-            requested_object_kind: context.query_facets.object_kind.clone(),
+            // Raw spans have a row variant, not an object-kind column.
+            requested_object_kind: context
+                .query_facets
+                .object_kind
+                .clone()
+                .filter(|kind| kind != SEARCH_EVIDENCE_SURFACE),
             state_revisions: self
                 .state_selection
                 .as_ref()
@@ -2599,7 +2605,7 @@ fn event_time_query(context: &SearchContext, scope: Option<&TemporalReadScope<'_
 }
 
 fn allows_raw_sources(context: &SearchContext) -> bool {
-    if context.query_facets.object_kind.is_some()
+    if !context.query_facets.permits_evidence_surfaces()
         || context.query_facets.record_states.is_some()
         || validity_query(context)
     {
@@ -2861,7 +2867,13 @@ fn hard_compatible_with_inheritance(
             .query_facets
             .object_kind
             .as_ref()
-            .is_some_and(|kind| row.object_kind.as_ref() != Some(kind))
+            .is_some_and(|kind| {
+                if kind == SEARCH_EVIDENCE_SURFACE {
+                    row.row_variant != SEARCH_EVIDENCE_SURFACE
+                } else {
+                    row.object_kind.as_ref() != Some(kind)
+                }
+            })
         || !source_compatible(row, context.query_facets.source_boundary)
         || capture_label(context)
             .is_some_and(|label| row.capture_completeness.as_deref() != Some(label))
