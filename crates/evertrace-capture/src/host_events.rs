@@ -399,7 +399,7 @@ pub fn relay(
     manifest: &str,
     execution_manifests: &[(crate::execution_source::Profile, String)],
     checkpoint_manifest: &str,
-    shutdown_manifest: &str,
+    shutdown_manifests: &[(crate::execution_source::shutdown::Profile, String)],
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let (stream, publisher) =
@@ -505,8 +505,12 @@ pub fn relay(
                     }
                     if execution_profile == Some(crate::execution_source::Profile::Context)
                         && let Some(runtime) = &mut runtime
-                        && let Some(close) =
-                            shutdown.observe(&text, durable_execution, &instance, shutdown_manifest)
+                        && let Some(close) = shutdown.observe(
+                            &text,
+                            durable_execution,
+                            &instance,
+                            shutdown_manifests,
+                        )
                         && publisher.revalidate().is_ok()
                     {
                         let _ = runtime.capture_host_event(Observation(close));

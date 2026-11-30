@@ -446,13 +446,25 @@ impl HostProbeReport {
         )
     }
 
-    /// The observed child-close cohort contains a physical launch and an explicit shutdown.
-    /// This describes eligible facts, not a canary or a grant to normalize executions.
-    pub fn child_shutdown_contract(
+    /// A physical launch and confirmed runtime shutdown, not a grant to normalize executions.
+    pub fn shutdown_source_contract(
         adapter_revision: &str,
         eligible_events: &str,
         host_version: &str,
+        delegated: bool,
     ) -> Result<Self, ProbeError> {
+        let events: &[_] = if delegated {
+            &[
+                ObservableCapability::ChildToolCall,
+                ObservableCapability::ChildSessionId,
+                ObservableCapability::DelegationEnd,
+            ]
+        } else {
+            &[
+                ObservableCapability::ChildToolCall,
+                ObservableCapability::DelegationEnd,
+            ]
+        };
         Self::evaluate_with_native_identity(
             &ProbeContext {
                 adapter_kind: AdapterKind::Other,
@@ -463,11 +475,7 @@ impl HostProbeReport {
             },
             &ProbeEvidence::empty(),
             true,
-            &[
-                ObservableCapability::ChildToolCall,
-                ObservableCapability::ChildSessionId,
-                ObservableCapability::DelegationEnd,
-            ],
+            events,
         )
     }
 

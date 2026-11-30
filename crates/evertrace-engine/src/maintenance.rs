@@ -5918,10 +5918,10 @@ fn resolve_capture_report(
                         )
                     })
                 }
-                JournalPayload::SourceReceiptRecorded(receipt)
-                    if receipt.source_revision.as_str() == shutdown::SOURCE_REVISION =>
-                {
-                    Some((shutdown::ADAPTER_VERSION.into(), shutdown::ELIGIBLE_EVENTS))
+                JournalPayload::SourceReceiptRecorded(receipt) => {
+                    let profile =
+                        shutdown::Profile::from_source_revision(receipt.source_revision.as_str())?;
+                    Some((profile.adapter_version().into(), profile.eligible_events()))
                 }
                 _ => None,
             })
@@ -5961,8 +5961,13 @@ fn resolve_capture_report(
         if !observed {
             return None;
         }
-        let report = if version == shutdown::ADAPTER_VERSION {
-            HostProbeReport::child_shutdown_contract(&version, eligible, "0.166.0")
+        let report = if let Some(profile) = shutdown::Profile::from_adapter_version(&version) {
+            HostProbeReport::shutdown_source_contract(
+                &version,
+                eligible,
+                shutdown::HOST_VERSION,
+                profile == shutdown::Profile::Child,
+            )
         } else if evertrace_capture::execution_source::Profile::from_adapter_version(&version)
             .is_some_and(evertrace_capture::execution_source::Profile::native_identity)
         {

@@ -1,4 +1,4 @@
-//! A pinned live host's explicit child shutdown, not a turn interruption or a source watermark.
+//! A pinned host's shutdown of an interrupted execution context.
 
 use std::collections::BTreeMap;
 
@@ -11,14 +11,55 @@ use evertrace_domain::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 
-use super::{Event, Profile, input_revision, request_id, uuid};
+use super::{Event, Profile as ExecutionProfile, input_revision, request_id, uuid};
 use crate::{CaptureRecordBody, CaptureRecordInput};
 
-pub const SOURCE_REVISION: &str = "native-child-shutdown-0.166.0-v1";
-pub const ADAPTER_VERSION: &str = "native-child-shutdown-0.166.0-v1:capture-1";
-pub const ELIGIBLE_EVENTS: &str = "native-child-shutdown-events-v1";
+pub const HOST_VERSION: &str = "0.166.0";
 const MAX_EVENT_BYTES: usize = 8192;
 const MAX_TRACKED: usize = 64;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Profile {
+    Child,
+    Root,
+}
+
+impl Profile {
+    pub const ALL: [Self; 2] = [Self::Child, Self::Root];
+
+    pub fn from_source_revision(revision: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.source_revision() == revision)
+    }
+
+    pub fn from_adapter_version(version: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.adapter_version() == version)
+    }
+
+    pub const fn source_revision(self) -> &'static str {
+        match self {
+            Self::Child => "native-child-shutdown-0.166.0-v1",
+            Self::Root => "native-root-shutdown-0.166.0-v1",
+        }
+    }
+
+    pub const fn adapter_version(self) -> &'static str {
+        match self {
+            Self::Child => "native-child-shutdown-0.166.0-v1:capture-1",
+            Self::Root => "native-root-shutdown-0.166.0-v1:capture-1",
+        }
+    }
+
+    pub const fn eligible_events(self) -> &'static str {
+        match self {
+            Self::Child => "native-child-shutdown-events-v1",
+            Self::Root => "native-root-shutdown-events-v1",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Notice<T> {
@@ -65,6 +106,12 @@ struct ThreadState {
 struct ThreadStatus {
     #[serde(rename = "type")]
     kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Closed {
+    thread_id: String,
 }
 
 #[derive(Deserialize)]
@@ -133,57 +180,94 @@ impl Close {
 }
 
 impl TurnEnd {
-    fn interrupted_by(&self, launch: &Event, close: &Close) -> bool {
+    fn interrupted_in(&self, launch: &Event, root_turn: &str) -> bool {
         self.thread_id == launch.params.thread_id
             && self.turn.id == launch.params.turn_id
-            && self.turn.root_turn_id.as_deref() == Some(close.turn_id.as_str())
+            && self.turn.root_turn_id.as_deref() == Some(root_turn)
             && self.turn.status == "interrupted"
     }
 }
 
 fn physical_launch(raw: &str) -> Option<Event> {
     let value = Event::decode(raw.as_bytes())?;
-    (value.accepts(Profile::Context)
+    (value.accepts(ExecutionProfile::Context)
         && value.params.phase == "started"
         && value.params.process_pid.is_some())
     .then_some(value)
 }
 
-// Keep the native messages as JSON so capture can redact their fields.
-// Shutdown names the measured execution context without adding a lane counter.
-fn record(events: [&str; 5], instance: &str, manifest: &str) -> Option<CaptureRecordInput> {
-    let [launch, started, aborted, unloaded, completed] = events;
+fn not_loaded(raw: &str, thread: &str) -> bool {
+    notice::<ThreadState>(raw, "thread/status/changed")
+        .is_some_and(|status| status.thread_id == thread && status.status.kind == "notLoaded")
+}
+
+// The same protected launch anchors either shutdown. No lane counter is invented.
+fn record(
+    profile: Profile,
+    events: &[&str],
+    instance: &str,
+    manifest: &str,
+) -> Option<CaptureRecordInput> {
+    let launch = *events.first()?;
     let physical = physical_launch(launch)?;
-    let start = Close::decode(started, false)?;
-    let finish = Close::decode(completed, true)?;
-    let end: TurnEnd = notice(aborted, "turn/completed")?;
-    let status: ThreadState = notice(unloaded, "thread/status/changed")?;
-    if !start.same_action(&finish)
-        || start.child() != physical.params.thread_id
-        || !end.interrupted_by(&physical, &start)
-        || status.thread_id != start.child()
-        || status.status.kind != "notLoaded"
-    {
-        return None;
-    }
     let context = physical.params.execution_context_id.as_deref()?;
-    let reference = format!(
-        "native-child-shutdown:{context}:{}:{}",
-        start.turn_id, start.item.id
-    );
+    let thread = &physical.params.thread_id;
+    let (reference, child) = match (profile, events) {
+        (Profile::Child, [_, started, aborted, unloaded, completed]) => {
+            let start = Close::decode(started, false)?;
+            let finish = Close::decode(completed, true)?;
+            let end: TurnEnd = notice(aborted, "turn/completed")?;
+            if !start.same_action(&finish)
+                || start.child() != thread
+                || !end.interrupted_in(&physical, &start.turn_id)
+                || !not_loaded(unloaded, thread)
+            {
+                return None;
+            }
+            (
+                format!(
+                    "native-child-shutdown:{context}:{}:{}",
+                    start.turn_id, start.item.id
+                ),
+                Some(thread.clone()),
+            )
+        }
+        (Profile::Root, [_, aborted, unloaded, completed]) => {
+            let end: TurnEnd = notice(aborted, "turn/completed")?;
+            let closed: Closed = notice(completed, "thread/closed")?;
+            if &closed.thread_id != thread
+                || !end.interrupted_in(&physical, &physical.params.turn_id)
+                || !not_loaded(unloaded, thread)
+            {
+                return None;
+            }
+            (
+                format!("native-root-shutdown:{context}:{}", end.turn.id),
+                None,
+            )
+        }
+        _ => return None,
+    };
+    // Keep the native messages as JSON so capture can redact their fields.
     let raw_payload = format!("[{}]", events.join(",")).into_bytes();
-    let mut value = input_revision(launch, instance, 0, manifest, Profile::Context.revision())?;
+    let mut value = input_revision(
+        launch,
+        instance,
+        0,
+        manifest,
+        ExecutionProfile::Context.revision(),
+    )?;
     let lifecycle = value.lifecycle.as_mut()?;
-    lifecycle.eligible_event_manifest_ref = ELIGIBLE_EVENTS.into();
-    lifecycle.child_session_id = Some(start.child().to_owned());
+    lifecycle.eligible_event_manifest_ref = profile.eligible_events().into();
+    lifecycle.child_session_id = child;
     lifecycle.terminal_event_ref = Some(reference.clone());
     lifecycle.terminal_kind = Some(TerminalKind::Cancelled);
-    value.source_revision = SOURCE_REVISION.into();
-    value.identity_domain = SOURCE_REVISION.into();
+    value.source_revision = profile.source_revision().into();
+    value.identity_domain = profile.source_revision().into();
     value.source_ref = reference;
     value.adapter_revision = 1;
     value.parser_revision = 1;
-    value.eligible_event_manifest_ref = ELIGIBLE_EVENTS.into();
+    value.eligible_event_manifest_ref = profile.eligible_events().into();
     value.source_sequence = 1;
     value.source_sequence_origin = Some(1);
     value.source_byte_range = Some(EvidenceByteRange {
@@ -212,30 +296,32 @@ fn record(events: [&str; 5], instance: &str, manifest: &str) -> Option<CaptureRe
     Some(value)
 }
 
-pub fn record_matches(body: &CaptureRecordBody, raw: &[u8], manifest: &str) -> bool {
+pub fn record_matches(
+    profile: Profile,
+    body: &CaptureRecordBody,
+    raw: &[u8],
+    manifest: &str,
+) -> bool {
     if body.original_length > (5 * (MAX_EVENT_BYTES + 1) + 1) as u64 {
         return false;
     }
-    let Ok(events) = serde_json::from_slice::<[serde_json::Value; 5]>(raw) else {
+    let Ok(events) = serde_json::from_slice::<Vec<serde_json::Value>>(raw) else {
         return false;
     };
-    let events = events.map(|event| event.to_string());
-    record(
-        events.each_ref().map(String::as_str),
-        body.source_instance_id.as_str(),
-        manifest,
-    )
-    .is_some_and(|expected| super::record_fields_match(body, &expected, &expected.correlation))
+    let frames = events.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let events = frames.iter().map(String::as_str).collect::<Vec<_>>();
+    record(profile, &events, body.source_instance_id.as_str(), manifest)
+        .is_some_and(|expected| super::record_fields_match(body, &expected, &expected.correlation))
 }
 
 pub fn is_observation(observation: &SourceObservation, receipt: &SourceReceipt) -> bool {
     receipt.source_receipt_id == observation.source_receipt_ref
         && receipt.source_observation_id == observation.source_observation_id
         && receipt.source_revision == observation.source_revision
-        && receipt.source_revision.as_str() == SOURCE_REVISION
+        && Profile::from_source_revision(receipt.source_revision.as_str())
+            .is_some_and(|profile| receipt.eligible_event_manifest_ref == profile.eligible_events())
         && receipt.adapter_revision == 1
         && receipt.parser_revision == 1
-        && receipt.eligible_event_manifest_ref == ELIGIBLE_EVENTS
         && receipt.observation_role == ObservationRole::Lifecycle
         && receipt
             .lifecycle
@@ -244,8 +330,8 @@ pub fn is_observation(observation: &SourceObservation, receipt: &SourceReceipt) 
 }
 
 pub fn anchored_to(close: &SourceReceipt, launch: &SourceReceipt) -> bool {
-    launch.source_revision.as_str() == Profile::Context.source_revision()
-        && launch.parser_revision == Profile::Context.revision()
+    launch.source_revision.as_str() == ExecutionProfile::Context.source_revision()
+        && launch.parser_revision == ExecutionProfile::Context.revision()
         && launch.observation_role == ObservationRole::Intent
         && launch.source_instance_id == close.source_instance_id
         && launch.source_session_ref == close.source_session_ref
@@ -267,11 +353,7 @@ pub(crate) struct Tracker(BTreeMap<String, Current>);
 
 struct Current {
     launch: String,
-    closing: Option<Pending>,
-}
-
-struct Pending {
-    started: String,
+    closing: Option<String>,
     aborted: Option<String>,
     unloaded: Option<String>,
 }
@@ -282,14 +364,15 @@ impl Tracker {
         raw: &str,
         durable_execution: bool,
         instance: &str,
-        manifest: &str,
+        manifests: &[(Profile, String)],
     ) -> Option<CaptureRecordInput> {
         let execution = raw.contains("item/commandExecution/attempt");
         let close = raw.contains("closeAgent");
-        let turn = raw.contains("turn/completed");
+        let turn = raw.contains("turn/completed") || raw.contains("turn/started");
         let status = raw.contains("thread/status/changed");
+        let closed = raw.contains("thread/closed");
         if raw.len() > MAX_EVENT_BYTES {
-            if execution || close || turn || status {
+            if execution || close || turn || status || closed {
                 self.0.clear();
             }
             return None;
@@ -302,6 +385,8 @@ impl Tracker {
                     Current {
                         launch: raw.into(),
                         closing: None,
+                        aborted: None,
+                        unloaded: None,
                     },
                 );
             }
@@ -316,63 +401,82 @@ impl Tracker {
                 let Some(current) = self.0.get_mut(child) else {
                     return None;
                 };
-                if current.closing.is_some() {
+                if current.closing.is_some() || current.aborted.is_some() {
                     self.0.remove(child);
                 } else {
-                    current.closing = Some(Pending {
-                        started: raw.into(),
-                        aborted: None,
-                        unloaded: None,
-                    });
+                    current.closing = Some(raw.into());
                 }
                 return None;
             } else if let Some(finish) = Close::decode(raw, true) {
-                let Current {
-                    launch,
-                    closing: Some(pending),
-                } = self.0.remove(finish.child())?
-                else {
-                    return None;
-                };
+                let current = self.0.remove(finish.child())?;
+                let frames = [
+                    current.launch.as_str(),
+                    current.closing.as_deref()?,
+                    current.aborted.as_deref()?,
+                    current.unloaded.as_deref()?,
+                    raw,
+                ];
                 return record(
-                    [
-                        &launch,
-                        &pending.started,
-                        pending.aborted.as_deref()?,
-                        pending.unloaded.as_deref()?,
-                        raw,
-                    ],
+                    Profile::Child,
+                    &frames,
                     instance,
-                    manifest,
+                    manifest_for(manifests, Profile::Child)?,
                 );
             }
         }
-        if turn && let Some(end) = notice::<TurnEnd>(raw, "turn/completed") {
+        if turn && let Some(start) = notice::<TurnEnd>(raw, "turn/started") {
+            self.0.remove(&start.thread_id);
+        } else if turn && let Some(end) = notice::<TurnEnd>(raw, "turn/completed") {
             let current = self.0.get_mut(&end.thread_id)?;
-            if let Some(pending) = &mut current.closing
-                && let Some(launch) = physical_launch(&current.launch)
-                && let Some(start) = Close::decode(&pending.started, false)
-                && end.interrupted_by(&launch, &start)
-                && pending.aborted.is_none()
-            {
-                pending.aborted = Some(raw.into());
+            let launch = physical_launch(&current.launch)?;
+            let root = current
+                .closing
+                .as_deref()
+                .and_then(|raw| Close::decode(raw, false));
+            let root_turn = root
+                .as_ref()
+                .map_or(launch.params.turn_id.as_str(), |close| &close.turn_id);
+            if end.interrupted_in(&launch, root_turn) && current.aborted.is_none() {
+                current.aborted = Some(raw.into());
             } else {
                 self.0.remove(&end.thread_id);
             }
         } else if status && let Some(value) = notice::<ThreadState>(raw, "thread/status/changed") {
-            let pending = self.0.get_mut(&value.thread_id)?.closing.as_mut();
-            if value.status.kind == "notLoaded" {
-                if let Some(pending) = pending
-                    .filter(|pending| pending.aborted.is_some() && pending.unloaded.is_none())
-                {
-                    pending.unloaded = Some(raw.into());
-                } else {
-                    self.0.remove(&value.thread_id);
-                }
-            } else if pending.is_some_and(|pending| pending.unloaded.is_some()) {
+            let current = self.0.get_mut(&value.thread_id)?;
+            let kind = value.status.kind.as_str();
+            if kind == "notLoaded" && current.aborted.is_some() && current.unloaded.is_none() {
+                current.unloaded = Some(raw.into());
+            } else if kind == "notLoaded"
+                || current.unloaded.is_some()
+                || (kind == "active" && current.aborted.is_some())
+            {
                 self.0.remove(&value.thread_id);
             }
+        } else if closed
+            && let Some(value) = notice::<Closed>(raw, "thread/closed")
+            && self.0.get(&value.thread_id)?.closing.is_none()
+        {
+            let current = self.0.remove(&value.thread_id)?;
+            let frames = [
+                current.launch.as_str(),
+                current.aborted.as_deref()?,
+                current.unloaded.as_deref()?,
+                raw,
+            ];
+            return record(
+                Profile::Root,
+                &frames,
+                instance,
+                manifest_for(manifests, Profile::Root)?,
+            );
         }
         None
     }
+}
+
+fn manifest_for(manifests: &[(Profile, String)], profile: Profile) -> Option<&str> {
+    manifests
+        .iter()
+        .find(|(key, _)| *key == profile)
+        .map(|(_, value)| value.as_str())
 }

@@ -625,7 +625,8 @@ fn reject_caller_source(input: &CaptureRecordInput) -> Result<(), CaptureError> 
         || crate::process_source::is_owned_revision(&input.source_revision)
         || input.source_revision == crate::host_events::SOURCE_REVISION
         || input.source_revision == crate::checkpoint_source::SOURCE_REVISION
-        || input.source_revision == crate::execution_source::shutdown::SOURCE_REVISION
+        || crate::execution_source::shutdown::Profile::from_source_revision(&input.source_revision)
+            .is_some()
         || crate::execution_source::is_source_revision(&input.source_revision)
     {
         return Err(CaptureError::InvalidInput);

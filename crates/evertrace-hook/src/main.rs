@@ -92,12 +92,19 @@ fn run() -> Result<(), ()> {
         )
         .map_err(|_| ())?;
         use evertrace_capture::execution_source::shutdown;
-        let shutdown = evertrace_codex::probe::HostProbeReport::child_shutdown_contract(
-            shutdown::ADAPTER_VERSION,
-            shutdown::ELIGIBLE_EVENTS,
-            "0.166.0",
-        )
-        .map_err(|_| ())?;
+        let shutdown = shutdown::Profile::ALL
+            .into_iter()
+            .map(|profile| {
+                let report = evertrace_codex::probe::HostProbeReport::shutdown_source_contract(
+                    profile.adapter_version(),
+                    profile.eligible_events(),
+                    shutdown::HOST_VERSION,
+                    profile == shutdown::Profile::Child,
+                )
+                .map_err(|_| ())?;
+                Ok((profile, report.manifest().adapter_manifest_id.clone()))
+            })
+            .collect::<Result<Vec<_>, ()>>()?;
         let snapshot = RuntimeSnapshot::load(Path::new(&path)).map_err(|_| ())?;
         return evertrace_capture::host_events::relay(
             snapshot,
@@ -105,7 +112,7 @@ fn run() -> Result<(), ()> {
             &contract.manifest().adapter_manifest_id,
             &execution,
             &checkpoint.manifest().adapter_manifest_id,
-            &shutdown.manifest().adapter_manifest_id,
+            &shutdown,
         )
         .map_err(|_| ());
     }

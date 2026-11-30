@@ -147,14 +147,20 @@ pub(crate) fn verify_capture_frame_presented(
         return Err(IngestError::CasMismatch);
     }
     use evertrace_capture::execution_source::shutdown;
-    if body.source_revision.as_str() == shutdown::SOURCE_REVISION {
-        let contract = evertrace_codex::probe::HostProbeReport::child_shutdown_contract(
-            shutdown::ADAPTER_VERSION,
-            shutdown::ELIGIBLE_EVENTS,
-            "0.166.0",
+    if let Some(profile) = shutdown::Profile::from_source_revision(body.source_revision.as_str()) {
+        let contract = evertrace_codex::probe::HostProbeReport::shutdown_source_contract(
+            profile.adapter_version(),
+            profile.eligible_events(),
+            shutdown::HOST_VERSION,
+            profile == shutdown::Profile::Child,
         )
         .map_err(|_| IngestError::InvalidRecord)?;
-        if !shutdown::record_matches(&body, &protected, &contract.manifest().adapter_manifest_id) {
+        if !shutdown::record_matches(
+            profile,
+            &body,
+            &protected,
+            &contract.manifest().adapter_manifest_id,
+        ) {
             return Err(IngestError::InvalidRecord);
         }
     }
@@ -3317,7 +3323,8 @@ fn reconcile_lane_groups(
             .iter()
             .filter(|receipt| {
                 at_frontier(receipt)
-                    && (receipt.source_revision.as_str() != shutdown::SOURCE_REVISION
+                    && (shutdown::Profile::from_source_revision(receipt.source_revision.as_str())
+                        .is_none()
                         || receipt_values.iter().any(|anchor| {
                             shutdown::anchored_to(receipt, anchor) && at_frontier(anchor)
                         }))
