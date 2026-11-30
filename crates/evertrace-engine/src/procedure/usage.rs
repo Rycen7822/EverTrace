@@ -3545,6 +3545,83 @@ impl ProcedureUsageCurrentView {
         })
     }
 
+    /// A negative needs the verifier already pinned to this use, not a search
+    /// through the Attempt's other results or a missing positive outcome.
+    pub(crate) fn compile_pinned_usage_failure(
+        &self,
+        context: ProposalCommandContext,
+        usage_id: evertrace_domain::ids::ProcedureUsageId,
+    ) -> Result<Option<(RevisionId, RevisionId, JournalCommand)>, SemanticServiceError> {
+        use evertrace_domain::{
+            procedure::{ProcedureTruth, ProcedureUsageStage},
+            work::AttemptVerification,
+        };
+        let Some(usage) = self.usages.get(&usage_id).filter(|usage| {
+            usage.stage >= ProcedureUsageStage::Completion
+                && usage.action_aligned == ProcedureTruth::True
+                && !usage.verification_operation_refs.is_empty()
+                && self.usage_publication_current(usage)
+        }) else {
+            return Ok(None);
+        };
+        let [attempt_id] = usage.attempt_ids.as_slice() else {
+            return Ok(None);
+        };
+        let Some(attempt) = self.attempts.get(attempt_id).filter(|attempt| {
+            attempt.verification == AttemptVerification::Failed
+                && usage.accepts_adopted_attempt(attempt)
+        }) else {
+            return Ok(None);
+        };
+        let mut results = usage
+            .evidence_refs
+            .iter()
+            .filter(|reference| {
+                attempt.parent_verification_refs.contains(reference)
+                    && attempt.outcome_refs.contains(reference)
+            })
+            .filter_map(|reference| reference.parse::<RevisionId>().ok());
+        let Some(result) = results.next() else {
+            return Ok(None);
+        };
+        if results.next().is_some()
+            || !matches!(validate_physical_usage(self, usage), Ok((true, Some(id))) if id == *attempt_id)
+        {
+            return Ok(None);
+        }
+
+        let mut sessions = usage
+            .action_operation_refs
+            .iter()
+            .flat_map(|id| &self.operations[id].0.input_source_observation_refs)
+            .map(|reference| {
+                self.observations
+                    .get(reference)
+                    .and_then(|observation| self.receipts.get(&observation.source_receipt_ref))
+                    .map(|receipt| receipt.source_session_ref.as_str())
+            });
+        let Some(Some(session_id)) = sessions.next() else {
+            return Ok(None);
+        };
+        if sessions.any(|session| session != Some(session_id)) {
+            return Ok(None);
+        }
+        let request = ProcedureNegativeRequest {
+            procedure_usage_id: usage_id,
+            session_id: session_id.to_owned(),
+            result_revision_ids: vec![result],
+        };
+        match record_procedure_negative(self, context, request) {
+            Ok(ProcedureNegativeResolution::Command { command, .. }) => {
+                Ok(Some((usage.usage_revision_id, result, command)))
+            }
+            Ok(ProcedureNegativeResolution::NoDelta) | Err(SemanticServiceError::InvalidInput) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn compile_usage_command(
         &self,
         rows: &[evertrace_store::ObjectRow],

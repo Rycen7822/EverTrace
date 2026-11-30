@@ -4714,10 +4714,19 @@ impl BackgroundScheduler {
                     continue;
                 }
             }
+            // A late Usage pin can qualify an existing Result without another
+            // Attempt or Result event. Advancing ordinary usage stages does not requeue.
+            let pinned_watermark =
+                if usage.stage >= evertrace_domain::procedure::ProcedureUsageStage::Completion {
+                    row.source_event_seq
+                } else {
+                    0
+                };
             let watermark = packet
                 .as_ref()
                 .map(|rows| crate::procedure::procedure_input_watermark_rows(rows))
                 .unwrap_or(contextual_watermark)
+                .max(pinned_watermark)
                 .max(1);
             if jobs.iter().any(|job| {
                 job.config_hash == self.runtime.effective_config_hash
@@ -4837,15 +4846,81 @@ impl BackgroundScheduler {
                         }
                         let cas = evertrace_capture::CasStore::open_existing(&self.runtime.cas_dir)
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                        view.compile_usage_command(
-                            &packet,
-                            &cas,
-                            context.clone(),
-                            id,
-                            self.stable_min_outcome_supported,
-                            deadline,
-                        )
-                        .map_err(|_| BackgroundSchedulerError::Store)?
+                        let mut command = view
+                            .compile_usage_command(
+                                &packet,
+                                &cas,
+                                context.clone(),
+                                id,
+                                self.stable_min_outcome_supported,
+                                deadline,
+                            )
+                            .map_err(|_| BackgroundSchedulerError::Store)?;
+                        if command.is_none()
+                            && Instant::now() < deadline
+                            && let Some((usage, result, negative)) = view
+                                .compile_pinned_usage_failure(context.clone(), id)
+                                .map_err(|_| BackgroundSchedulerError::Store)?
+                        {
+                            use evertrace_domain::{
+                                error::ErrorCode,
+                                query::{ExactFieldsQuery, ExactReadQuery, MetadataReadOutcome},
+                            };
+                            let query = ExactReadQuery::Fields(ExactFieldsQuery {
+                                revision_ref: usage.to_string(),
+                            });
+                            match self
+                                .writer
+                                .read_stored_fields_context(
+                                    Box::new(query),
+                                    Default::default(),
+                                    deadline,
+                                    claimed.job.config_hash,
+                                )
+                                .await
+                                .map_err(map_writer)?
+                            {
+                                MetadataReadOutcome::Page(facts)
+                                    if facts.state.frontier == snapshot.frontier() =>
+                                {
+                                    let result_ref = result.to_string();
+                                    if facts.selected.is_some()
+                                        && facts.selected_revision_current == Some(true)
+                                        && !facts.source_suppressed
+                                        && facts.rows.iter().any(|row| {
+                                            row.object_kind.as_deref() == Some("result_evidence")
+                                                && row.current_revision_id.as_deref()
+                                                    == Some(result_ref.as_str())
+                                        })
+                                    {
+                                        let rows = facts.rows.iter().collect::<Vec<_>>();
+                                        let authority =
+                                            crate::repository::RepositoryReadAuthority::observed(
+                                                report.as_ref(),
+                                            );
+                                        match crate::search::read_context::check_source_access(
+                                            &self.writer,
+                                            &authority,
+                                            &facts.rows,
+                                            &rows,
+                                            deadline,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => command = Some(negative),
+                                            Err(ErrorCode::Untrusted) => {}
+                                            Err(ErrorCode::ResourceExhausted) => exhausted = true,
+                                            Err(_) => return Err(BackgroundSchedulerError::Store),
+                                        }
+                                    }
+                                }
+                                MetadataReadOutcome::Page(_) | MetadataReadOutcome::Conflict(_) => {
+                                    continue;
+                                }
+                                MetadataReadOutcome::TooLarge => exhausted = true,
+                            }
+                        }
+                        command
                     }
                     None => {
                         exhausted = true;
