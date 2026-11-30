@@ -2208,6 +2208,15 @@ impl ProductionSearch {
                 }
             }
         }
+        if !self.exact_source_nonmatches.is_empty() {
+            structured.retain(|row| {
+                row.row_variant != "evidence_surface"
+                    || [row.candidate_id.as_ref(), row.source_ref.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .all(|id| !self.exact_source_nonmatches.contains(id))
+            });
+        }
         let fts_result = if event_time
             || exact_atom_only
             || self.exact_object_kind.is_some()

@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 64;
+const SEARCH_HIT_ORDER_REVISION: u32 = 65;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -1693,67 +1693,136 @@ enum ExactSourceReview {
     TextUnavailable,
 }
 
-fn source_review_operands(context: &SearchContext) -> impl Iterator<Item = &str> {
+fn source_review_literals(context: &SearchContext) -> &[String] {
+    let facets = &context.query_facets;
+    if matches!(
+        facets.answer_shape,
+        Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
+    ) && facets.parse_status == FacetParseStatus::Complete
+        && context.protected_facets.is_empty()
+        && facets.relation_requirements.is_empty()
+        && facets.temporal_qualifiers.is_empty()
+        && !facets.temporal_mode.has_temporal_predicate()
+    {
+        return &facets.condition_literals;
+    }
+    &[]
+}
+
+fn source_review_operands<'a>(
+    context: &'a SearchContext,
+    literals: &[String],
+) -> BTreeSet<&'a str> {
     let facets = &context.query_facets;
     let timed_source_count = facets.answer_shape == Some(AnswerShape::Count)
         && facets.count_unit() == Some(CountUnit::SourceObservation)
         && matches!(facets.temporal_qualifiers.as_slice(), [q] if q.is_event_time());
-    let allowed = (matches!(
+    if !(matches!(
         facets.answer_shape,
         Some(AnswerShape::SourceSnippet | AnswerShape::EntityList)
     ) || timed_source_count)
-        && facets.object_kind.is_none()
-        && facets.record_states.is_none()
-        && facets.lifecycle_boundary == LifecycleBoundary::Any
-        && !context.unverified_hard_constraint();
-    let single = allowed
-        .then(|| crate::search::exact_query_reference(context))
-        .flatten();
-    let named = (allowed
-        && single.is_none()
-        && facets.relation_requirements.is_empty()
-        && facets.condition_literals.is_empty()
-        && facets
+        || facets.object_kind.is_some()
+        || facets.record_states.is_some()
+        || facets.lifecycle_boundary != LifecycleBoundary::Any
+        || context.unverified_hard_constraint()
+    {
+        return BTreeSet::new();
+    }
+    if !literals.is_empty() {
+        return facets
+            .target_anchors
+            .iter()
+            .chain(&facets.exact_identifiers)
+            .map(String::as_str)
+            .collect();
+    }
+    if let Some(reference) = crate::search::exact_query_reference(context) {
+        return BTreeSet::from([reference]);
+    }
+    if !facets.relation_requirements.is_empty()
+        || !facets.condition_literals.is_empty()
+        || facets
             .temporal_qualifiers
             .iter()
-            .all(|qualifier| qualifier.source_sequence_ref().is_none()))
-    .then(|| crate::search::exact_anchor_text(&context.protected_query, facets))
-    .flatten()
-    .unwrap_or_default();
-    single.into_iter().chain(named.iter().map(String::as_str))
+            .any(|qualifier| qualifier.source_sequence_ref().is_some())
+    {
+        return BTreeSet::new();
+    }
+    crate::search::exact_anchor_text(&context.protected_query, facets)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect()
 }
 
-// A readable archive can explain a missing excerpt even if its text was never indexed.
+fn indexed_evidence_surface<'a>(
+    index: &export::SearchReadIndex<'a>,
+    source: &str,
+) -> Option<&'a ObjectRow> {
+    let mut matches = index.get(source)?.iter().copied().filter(|row| {
+        row.object_kind.as_deref() == Some("evidence_surface")
+            && row.current_revision_id.as_deref() == Some(source)
+    });
+    let surface = matches.next()?;
+    matches.next().is_none().then_some(surface)
+}
+
 fn review_exact_source(
     reference: &str,
     facets: &QueryFacetSet,
+    literals: &[String],
     selection: MemoryScopeSelection,
     readable: &BTreeSet<String>,
     index: &export::SearchReadIndex<'_>,
-) -> Option<ExactSourceReview> {
-    reference
-        .parse::<evertrace_domain::ids::SourceObservationId>()
-        .ok()?;
-    if !readable.contains(reference) || facets.explicit_exclusions.iter().any(|id| id == reference)
+) -> Option<(ExactSourceReview, String)> {
+    use evertrace_domain::evidence::{CaptureCompleteness, ProtectedPresentation};
+    let source = source_target_observation(reference)?.to_string();
+    let whole_source = source == reference;
+    if (!whole_source && literals.is_empty())
+        || !readable.contains(&source)
+        || facets
+            .explicit_exclusions
+            .iter()
+            .any(|id| id == reference || id == &source)
     {
         return None;
     }
-    let (receipt, observation) = source_archive(index, reference)?;
+    let (receipt, observation) = source_archive(index, &source)?;
     if !source_receipt_in_scope(&receipt, selection)
         || receipt.capture_completeness != observation.capture_completeness
     {
         return None;
     }
-    if source_facet_mismatch(facets, &observation)? {
-        return Some(ExactSourceReview::Filtered);
+    let wrong_facets = source_facet_mismatch(facets, &observation)?;
+    if whole_source && wrong_facets {
+        return Some((ExactSourceReview::Filtered, source));
     }
-    use evertrace_domain::evidence::ProtectedPresentation;
-    (receipt.unsupported_record_classification.is_some()
+    if receipt.unsupported_record_classification.is_some()
         || matches!(
             receipt.protected_presentation,
             Some(ProtectedPresentation::Unavailable { .. })
-        ))
-    .then_some(ExactSourceReview::TextUnavailable)
+        )
+    {
+        return whole_source.then_some((ExactSourceReview::TextUnavailable, source));
+    }
+    // A missing literal proves a nonmatch only in the complete, exact protected text.
+    if literals.is_empty() || receipt.capture_completeness != CaptureCompleteness::Complete {
+        return None;
+    }
+    let raw = indexed_evidence_surface(index, &source)?
+        .payload_json
+        .as_deref()?;
+    let JournalPayload::EvidenceSurfaceRecorded(surface) = serde_json::from_str(raw).ok()? else {
+        return None;
+    };
+    (surface.source_observation_revision_ref == observation.source_observation_id
+        && surface.capture_completeness == CaptureCompleteness::Complete
+        && (whole_source || surface.candidate_ref() == reference)
+        && (wrong_facets
+            || !literals
+                .iter()
+                .all(|literal| surface.protected_text.contains(literal))))
+    .then_some((ExactSourceReview::Filtered, source))
 }
 
 fn source_predecessor(
@@ -4385,13 +4454,8 @@ impl HumanGovernanceService {
         let task = task_id.map(|id| id.to_string());
         let repository = repository_id.map(|id| id.to_string());
         let worktree = worktree_id.map(|id| id.to_string());
-        let surface_for = |row: &ObjectRow| {
-            let id = row.object_id.as_deref()?;
-            index.get(id)?.iter().copied().find(|source| {
-                source.object_kind.as_deref() == Some("evidence_surface")
-                    && source.current_revision_id.as_deref() == Some(id)
-            })
-        };
+        let surface_for =
+            |row: &ObjectRow| indexed_evidence_surface(&index, row.object_id.as_deref()?);
         let in_scope = |surface: &ObjectRow| {
             !scoped_lexical
                 || match (&task, &repository, &worktree) {
@@ -5234,13 +5298,14 @@ impl HumanGovernanceService {
             .with_method_proposals(proposals);
         let mut source_nonmatches = BTreeSet::new();
         let mut exact_text_gaps = Vec::new();
-        for reference in source_review_operands(&context) {
-            match review_exact_source(reference, facets, query.selection, &refs, &index) {
-                Some(ExactSourceReview::Filtered) => {
-                    checks.insert(reference.to_owned());
+        let literals = source_review_literals(&context);
+        for reference in source_review_operands(&context, literals) {
+            match review_exact_source(reference, facets, literals, query.selection, &refs, &index) {
+                Some((ExactSourceReview::Filtered, source)) => {
+                    checks.insert(source);
                     source_nonmatches.insert(reference.to_owned());
                 }
-                Some(ExactSourceReview::TextUnavailable) => {
+                Some((ExactSourceReview::TextUnavailable, _)) => {
                     exact_text_gaps.push(reference.to_owned())
                 }
                 None => (),
