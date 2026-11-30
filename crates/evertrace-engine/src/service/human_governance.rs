@@ -15,7 +15,7 @@ pub use diagnostics::{
     HumanDiagnosticCheck, HumanDiagnosticState, HumanDiagnostics, HumanTableDiagnostic,
 };
 pub use export::{HumanExportResult, HumanExportSelection, HumanExportStatus};
-pub use presentation::{HumanContentState, HumanSemanticContent, HumanSemanticDetail};
+pub use presentation::{HumanContentState, HumanSemanticContent, HumanSemanticDetail, WebProposalReview};
 pub use reading::HumanMemoryPreview;
 
 use std::{
@@ -533,29 +533,8 @@ impl HumanGovernanceService {
         items: &mut [HumanSummary],
     ) -> Result<(), HumanGovernanceError> {
         for item in items {
-            if let Some(review) = item.proposal_review.as_mut()
-                && let ProposalPayload::Procedure(payload) = &review.proposal.payload
-                && let (Some(runtime), Some(bindings)) =
-                    (&self.runtime_snapshot, &self.inventory_bindings)
-            {
-                review.capability_coverage = Some(
-                    crate::procedure::resolve_procedure_coverage(
-                        &self.writer,
-                        bindings,
-                        runtime,
-                        snapshot,
-                        payload.draft(),
-                        if review.proposal.procedure_support_replacement().is_some() {
-                            &payload.draft().evidence_refs
-                        } else {
-                            &review.proposal.source_cohort_refs
-                        },
-                    )
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?
-                    .summary()
-                    .clone(),
-                );
+            if let Some(review) = item.proposal_review.as_mut() {
+                review.capability_coverage = self.proposal_coverage(snapshot, &review.proposal).await?;
             }
             if let Some(HumanSystemDetail::Repository {
                 repository_id,
@@ -2033,33 +2012,6 @@ impl HumanGovernanceService {
             )
             .await?;
         Ok((readable, atom && readable))
-    }
-
-    pub async fn web_support_proposal_current(
-        &self,
-        proposal: &RevisionProposal,
-        frontier: u64,
-    ) -> Result<bool, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != frontier {
-            return Ok(false);
-        }
-        let current =
-            super::actions::select_object_row(&snapshot, &proposal.proposal_id.to_string())
-                .map_err(|_| HumanGovernanceError::Store)?;
-        let revision = proposal.proposal_revision_id.to_string();
-        if !matches!(current, Some((row, true)) if row.current_revision_id.as_deref() == Some(revision.as_str()))
-        {
-            return Ok(false);
-        }
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        self.web_support_proposal_current_at(&snapshot, &view, proposal)
-            .await
     }
 
     pub(crate) async fn web_support_proposal_current_at(
@@ -5439,6 +5391,43 @@ fn support_dependency_refs(
         .collect()
 }
 
+fn proposal_review(
+    snapshot: &ProjectionSnapshot,
+    view: &SemanticCurrentView,
+    admission: &ObjectDeletionCandidateAdmissionView,
+    proposal: &RevisionProposal,
+) -> Result<HumanProposalReview, HumanGovernanceError> {
+    let (plain, merge) = proposal_acceptance_eligibility(view, proposal);
+    let (clear, reauthorization) = if proposal.status.is_open() {
+        let base = proposal
+            .base_revision_id
+            .and_then(|id| view.atom_revisions.get(&id));
+        let admission = admission
+            .classify_proposal(proposal, base)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        (
+            matches!(
+                admission,
+                evertrace_store::ObjectDeletionCandidateAdmission::Clear
+            ),
+            admission
+                .representative_historical_deletion()
+                .and_then(ObjectReauthorizationRef::from_deletion),
+        )
+    } else {
+        (false, None)
+    };
+    Ok(HumanProposalReview {
+        proposal: Box::new(proposal.clone()),
+        plain_accept_eligible: plain
+            && clear
+            && !core_membership_already_active(snapshot, proposal)?,
+        merge_and_accept_eligible: merge && clear,
+        reauthorization,
+        capability_coverage: None,
+    })
+}
+
 fn summary(
     snapshot: &ProjectionSnapshot,
     row: &ObjectRow,
@@ -5474,39 +5463,12 @@ fn summary(
             .as_ref()
             .and_then(|summary| semantic_view?.proposals.get(&summary.proposal_id))
             .map(|value| {
-                let semantic_view = semantic_view.ok_or(HumanGovernanceError::Store)?;
-                let (plain_accept_eligible, merge_and_accept_eligible) =
-                    proposal_acceptance_eligibility(semantic_view, value);
-                let (admission_clear, reauthorization) = if value.status.is_open() {
-                    let base = value
-                        .base_revision_id
-                        .and_then(|id| semantic_view.atom_revisions.get(&id));
-                    let admission = deletion_admission
-                        .as_ref()
-                        .ok_or(HumanGovernanceError::Store)?
-                        .classify_proposal(value, base)
-                        .map_err(|_| HumanGovernanceError::Store)?;
-                    (
-                        matches!(
-                            admission,
-                            evertrace_store::ObjectDeletionCandidateAdmission::Clear
-                        ),
-                        admission
-                            .representative_historical_deletion()
-                            .and_then(ObjectReauthorizationRef::from_deletion),
-                    )
-                } else {
-                    (false, None)
-                };
-                Ok(HumanProposalReview {
-                    proposal: Box::new(value.clone()),
-                    plain_accept_eligible: plain_accept_eligible
-                        && admission_clear
-                        && !core_membership_already_active(snapshot, value)?,
-                    merge_and_accept_eligible: merge_and_accept_eligible && admission_clear,
-                    reauthorization,
-                    capability_coverage: None,
-                })
+                proposal_review(
+                    snapshot,
+                    semantic_view.ok_or(HumanGovernanceError::Store)?,
+                    deletion_admission.as_ref().ok_or(HumanGovernanceError::Store)?,
+                    value,
+                )
             })
             .transpose()?
     } else {

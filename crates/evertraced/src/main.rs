@@ -1156,7 +1156,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         return Err(ErrorCode::Untrusted);
                                     }
                                     Box::pin(read_proposal_review(
-                                        &human_governance, &proposal_id.to_string(), &expected_revision_id.to_string(),
+                                        &human_governance, proposal_id, expected_revision_id,
                                         expected_frontier, expected_digest.as_deref(),
                                         web_edit_input(atom_edit.as_deref(), procedure_edit.as_deref()),
                                     )).await.map_err(map_human_error)?
@@ -1853,7 +1853,8 @@ fn map_semantic_detail(
 }
 
 use evertrace_protocol::dto::{
-    WebAcceptanceIntent, WebAtomEdit, WebProcedureEdit, WebProcedureEditPreview, WebProposalEdit,
+    RevisionId, RevisionProposal, RevisionProposalId, WebAcceptanceIntent, WebAtomEdit,
+    WebProcedureEdit, WebProcedureEditPreview, WebProposalEdit,
 };
 
 fn web_edit_input<'a>(
@@ -1866,11 +1867,10 @@ fn web_edit_input<'a>(
 
 async fn resolve_web_edit(
     service: &HumanGovernanceService,
-    review: &evertrace_protocol::dto::HumanProposalReview,
+    proposal: &RevisionProposal,
     frontier: u64,
     edit: WebProposalEdit<'_>,
 ) -> Result<Option<WebAcceptanceIntent>, HumanGovernanceError> {
-    let proposal = &review.proposal;
     match edit {
         WebProposalEdit::Atom(edit) => Ok(WebAcceptanceIntent::for_atom_edit(
             proposal,
@@ -1897,106 +1897,127 @@ async fn resolve_web_edit(
     }
 }
 
+#[derive(Default)]
+struct WebReview {
+    metadata: Option<evertrace_engine::HumanSummary>,
+    review: Option<HumanProposalReview>,
+    base: Option<evertrace_protocol::dto::HumanSemanticDetail>,
+    core_anchor: Option<Box<evertrace_protocol::dto::HumanSemanticDetail>>,
+    digest: Option<String>,
+    accept: Option<WebAcceptanceIntent>,
+    can_keep_core_atom: bool,
+    can_edit: bool,
+    can_dispose: bool,
+}
+
+async fn prepare_web_review(
+    service: &HumanGovernanceService,
+    id: RevisionProposalId,
+    revision: RevisionId,
+    expected_frontier: u64,
+    expected_digest: Option<&str>,
+    include_metadata: bool,
+) -> Result<Result<(u64, WebReview), u64>, HumanGovernanceError> {
+    use evertrace_protocol::dto::{web_disposition_available, web_review_confirmation};
+
+    let (frontier, selected) = match Box::pin(service.web_proposal_review(
+        id,
+        revision,
+        expected_frontier,
+        include_metadata,
+    ))
+    .await?
+    {
+        Ok(value) => value,
+        Err(frontier) => return Ok(Err(frontier)),
+    };
+    if expected_digest.is_some() && frontier != expected_frontier {
+        return Ok(Err(frontier));
+    }
+    let base = selected.base.map(map_semantic_detail);
+    let core_anchor = selected.core_anchor.map(map_semantic_detail);
+    let mut result = WebReview {
+        metadata: selected.metadata,
+        review: selected.review.map(map_proposal_review),
+        ..WebReview::default()
+    };
+    if let Some(review) = &result.review {
+        let proposal = &review.proposal;
+        if let Some((digest, intent)) =
+            web_review_confirmation(review, base.as_ref(), frontier, core_anchor.as_ref())
+        {
+            if expected_digest.is_some_and(|expected| expected != digest) {
+                return Ok(Err(frontier));
+            }
+            result.digest = Some(digest);
+            if selected.acceptance_current {
+                result.accept = intent;
+                result.can_keep_core_atom =
+                    WebAcceptanceIntent::core_conflict_digest(proposal, frontier).is_some();
+            }
+        }
+        result.can_edit = selected.base_current
+            && review.plain_accept_eligible
+            && review.reauthorization.is_none()
+            && (WebAtomEdit::available(proposal) || WebProcedureEdit::draft(proposal).is_some());
+        result.can_dispose = selected.base_current && web_disposition_available(review, base.as_ref());
+    }
+    if include_metadata {
+        result.base = base;
+        result.core_anchor = core_anchor.map(Box::new);
+    }
+    Ok(Ok((frontier, result)))
+}
+
 async fn read_proposal_review(
     service: &HumanGovernanceService,
-    proposal: &str,
-    revision: &str,
+    id: RevisionProposalId,
+    revision: RevisionId,
     frontier: u64,
     expected_digest: Option<&str>,
     edit: Option<WebProposalEdit<'_>>,
 ) -> Result<HumanGovernanceResponse, HumanGovernanceError> {
-    let conflict = |current_frontier| HumanGovernanceResponse::Conflict {
-        current_frontier,
-        current_revision_ref: None,
+    let (frontier, mut selected) = match Box::pin(prepare_web_review(
+        service,
+        id,
+        revision,
+        frontier,
+        expected_digest,
+        true,
+    ))
+    .await?
+    {
+        Ok(value) => value,
+        Err(current_frontier) => {
+            return Ok(HumanGovernanceResponse::Conflict {
+                current_frontier,
+                current_revision_ref: None,
+            });
+        }
     };
-    let page = match service
-        .detail(
-            EngineHumanSurface::Inbox,
-            proposal,
-            frontier,
-            Some(revision),
-        )
-        .await?
-    {
-        Ok(page) => page,
-        Err((current_frontier, _)) => return Ok(conflict(current_frontier)),
-    };
-    let mut items = page.items;
-    let mut item = if items.len() == 1 {
-        items
-            .pop()
-            .filter(|item| {
-                item.object_ref.as_deref() == Some(proposal)
-                    && item.revision_ref.as_deref() == Some(revision)
-                    && item.proposal.is_some()
-            })
-            .map(map_human_item)
-    } else {
-        None
-    };
-    if let Some(review) = item.as_mut().and_then(|item| item.proposal_review.as_mut())
-        && review.merge_and_accept_eligible
-        && !Box::pin(service.web_merge_accessible(&review.proposal, page.frontier)).await?
-    {
-        review.merge_and_accept_eligible = false;
-    }
-    let core_anchor =
-        if let Some(review) = item.as_ref().and_then(|item| item.proposal_review.as_ref()) {
-            Box::pin(service.web_core_anchor(&review.proposal, page.frontier))
-                .await?
-                .map(map_semantic_detail)
-                .map(Box::new)
-        } else {
-            None
-        };
-    if let Some(review) = item.as_mut().and_then(|item| item.proposal_review.as_mut())
-        && review.proposal.core_member_base().is_some()
-    {
-        review.plain_accept_eligible = review.proposal.status.is_open()
-            && core_anchor.is_some()
-            && review.reauthorization.is_none();
-    }
-    let mut digest = item.as_ref().and_then(|item| {
-        evertrace_protocol::dto::proposal_confirmation_digest(item, page.frontier)
-    });
-    if let Some(expected) = expected_digest
-        && (page.frontier != frontier || digest.as_deref().is_some_and(|value| value != expected))
-    {
-        return Ok(conflict(page.frontier));
-    }
-    let review = item.as_ref().and_then(|item| item.proposal_review.as_ref());
-    // A readable historical base is not a current decision target.
-    let base_current =
-        if let Some(review) = review.filter(|review| review.proposal.status.is_open()) {
-            Box::pin(service.web_review_base_current(&review.proposal, page.frontier)).await?
-        } else {
-            false
-        };
-    let editable = review.filter(|_| base_current).filter(|review| {
-        review.plain_accept_eligible
-            && review.reauthorization.is_none()
-            && (WebAtomEdit::available(&review.proposal)
-                || WebProcedureEdit::draft(&review.proposal).is_some())
-    });
-    let web_edit_available = editable.is_some();
     let mut atom_edit_preview = None;
     let mut procedure_edit_preview = None;
     if let Some(edit) = edit {
-        let review = editable.ok_or(HumanGovernanceError::InvalidInput)?;
-        let intent = Box::pin(resolve_web_edit(service, review, page.frontier, edit))
+        let review = selected
+            .review
+            .as_ref()
+            .filter(|_| selected.can_edit)
+            .ok_or(HumanGovernanceError::InvalidInput)?;
+        let proposal = &review.proposal;
+        let intent = Box::pin(resolve_web_edit(service, proposal, frontier, edit))
             .await?
             .ok_or(HumanGovernanceError::InvalidInput)?;
-        digest = Some(intent.digest_hex());
+        selected.digest = Some(intent.digest_hex());
         match edit {
             WebProposalEdit::Atom(edit) => {
                 let draft = edit
-                    .edited_draft(&review.proposal)
+                    .edited_draft(proposal)
                     .ok_or(HumanGovernanceError::Store)?;
                 atom_edit_preview = Some(Box::new(draft));
             }
             WebProposalEdit::Procedure(edit) => {
                 let draft = edit
-                    .edited_draft(&review.proposal)
+                    .edited_draft(proposal)
                     .ok_or(HumanGovernanceError::Store)?;
                 let coverage = *intent
                     .procedure_coverage
@@ -2006,73 +2027,29 @@ async fn read_proposal_review(
             }
         }
     }
-    let mut web_accept_available = base_current
-        && edit.is_none()
-        && item
-            .as_ref()
-            .zip(digest.as_deref())
-            .is_some_and(|(item, digest)| {
-                evertrace_protocol::dto::web_acceptance_intent(
-                    item,
-                    page.frontier,
-                    digest,
-                    core_anchor.as_deref(),
-                )
-                .is_some()
-            });
-    if base_current
-        && edit.is_none()
-        && let Some(review) = review
-        && (review.proposal.core_conflict_declaration().is_some()
-            || WebAcceptanceIntent::core_conflict_digest(&review.proposal, page.frontier).is_some())
-    {
-        web_accept_available =
-            Box::pin(service.web_core_conflict_current(&review.proposal, page.frontier)).await?;
-    }
-    if web_accept_available
-        && let Some(review) = item.as_ref().and_then(|item| item.proposal_review.as_ref())
-    {
-        if let Some(reference) = &review.reauthorization {
-            web_accept_available = Box::pin(service.web_reauthorization_current(
-                &review.proposal,
-                page.frontier,
-                reference,
-            ))
-            .await?;
-        } else if review.proposal.web_global_creation_draft().is_some() {
-            web_accept_available =
-                Box::pin(service.web_global_creation_current(&review.proposal, page.frontier))
-                    .await?;
-        } else if review.proposal.support_atom_validation().is_some()
-            || review.proposal.procedure_support_replacement().is_some()
-        {
-            web_accept_available =
-                Box::pin(service.web_support_proposal_current(&review.proposal, page.frontier))
-                    .await?;
-        }
-    }
+    let web_accept_available =
+        edit.is_none() && (selected.accept.is_some() || selected.can_keep_core_atom);
     let web_support_repair = web_accept_available
-        && item
-            .as_ref()
-            .and_then(|item| item.proposal_review.as_ref())
-            .is_some_and(|review| {
-                review.proposal.atom_support_replacement().is_some()
-                    || review.proposal.procedure_support_replacement().is_some()
-            });
+        && selected.review.as_ref().is_some_and(|review| {
+            review.proposal.atom_support_replacement().is_some()
+                || review.proposal.procedure_support_replacement().is_some()
+        });
+    let item = selected.metadata.map(|metadata| {
+        let mut item = map_human_item(metadata);
+        item.proposal_review = selected.review;
+        item.proposal_base = selected.base;
+        Box::new(item)
+    });
     Ok(HumanGovernanceResponse::ProposalReview {
-        frontier: page.frontier,
+        frontier,
         web_support_repair,
-        web_disposition_available: base_current
-            && edit.is_none()
-            && item
-                .as_ref()
-                .is_some_and(evertrace_protocol::dto::web_disposition_available),
-        item: item.map(Box::new),
-        confirmation_digest: digest,
+        web_disposition_available: edit.is_none() && selected.can_dispose,
+        item,
+        confirmation_digest: selected.digest,
         web_accept_available,
-        web_edit_available,
+        web_edit_available: selected.can_edit,
         atom_edit_preview,
-        core_anchor,
+        core_anchor: selected.core_anchor,
         procedure_edit_preview,
     })
 }
@@ -2108,81 +2085,62 @@ async fn accept_web_review(
             current_revision_ref,
         });
     }
-    let response = Box::pin(read_proposal_review(
+    let conflict = || EngineHumanActionOutcome::Conflict {
+        current_revision_ref: None,
+    };
+    let unavailable = || EngineHumanActionOutcome::Unavailable {
+        reason: "web_acceptance_unavailable_for_proposal",
+    };
+    let (current_frontier, selected) = match Box::pin(prepare_web_review(
         service,
-        &id.to_string(),
-        &revision.to_string(),
+        id,
+        revision,
         frontier,
         edit.is_none().then_some(digest.as_str()),
-        None,
+        false,
     ))
-    .await?;
-    let intent = match (response, edit) {
-        (
-            HumanGovernanceResponse::ProposalReview {
-                item: Some(item),
-                web_edit_available: true,
-                ..
-            },
-            Some(edit),
-        ) => {
-            let review = item
-                .proposal_review
-                .as_ref()
-                .ok_or(HumanGovernanceError::Store)?;
-            let intent = Box::pin(resolve_web_edit(service, review, frontier, edit)).await?;
-            let Some(intent) = intent.filter(|intent| intent.digest_hex() == digest) else {
-                return Ok(EngineHumanActionOutcome::Conflict {
-                    current_revision_ref: None,
-                });
-            };
-            intent
-        }
-        (
-            HumanGovernanceResponse::ProposalReview {
-                item: Some(item),
-                web_accept_available: true,
-                core_anchor,
-                ..
-            },
-            None,
-        ) => {
-            let proposal = &item
-                .proposal_review
-                .as_ref()
-                .ok_or(HumanGovernanceError::Store)?
-                .proposal;
-            let intent = if let Some(keep) = keep_core_atom {
-                WebAcceptanceIntent::for_core_conflict(proposal, frontier, keep)
-                    .filter(|intent| intent.digest_hex() == digest)
-            } else {
-                evertrace_protocol::dto::web_acceptance_intent(
-                    &item,
-                    frontier,
-                    &digest,
-                    core_anchor.as_deref(),
-                )
-            };
-            let Some(intent) =
-                intent.filter(|intent| intent.reauthorization.is_some() == reauthorize)
-            else {
-                return Ok(EngineHumanActionOutcome::Unavailable {
-                    reason: "web_acceptance_action_does_not_match_review",
-                });
-            };
-            intent
-        }
-        (HumanGovernanceResponse::Conflict { .. }, _) => {
-            return Ok(EngineHumanActionOutcome::Conflict {
-                current_revision_ref: None,
-            });
-        }
-        _ => {
-            return Ok(EngineHumanActionOutcome::Unavailable {
-                reason: "web_acceptance_unavailable_for_proposal",
-            });
-        }
+    .await?
+    {
+        Ok(value) => value,
+        Err(_) => return Ok(conflict()),
     };
+    if current_frontier != frontier {
+        return Ok(conflict());
+    }
+    let Some(review) = selected.review else {
+        return Ok(unavailable());
+    };
+    let proposal = &review.proposal;
+    let intent = if let Some(edit) = edit {
+        if !selected.can_edit {
+            return Ok(unavailable());
+        }
+        let Some(intent) = Box::pin(resolve_web_edit(service, proposal, frontier, edit))
+            .await?
+            .filter(|intent| intent.digest_hex() == digest)
+        else {
+            return Ok(conflict());
+        };
+        intent
+    } else {
+        if selected.accept.is_none() && !selected.can_keep_core_atom {
+            return Ok(unavailable());
+        }
+        let intent = if let Some(keep) = keep_core_atom {
+            WebAcceptanceIntent::for_core_conflict(proposal, frontier, keep)
+                .filter(|intent| intent.digest_hex() == digest)
+        } else {
+            selected.accept
+        };
+        let Some(intent) = intent.filter(|intent| intent.reauthorization.is_some() == reauthorize)
+        else {
+            return Ok(EngineHumanActionOutcome::Unavailable {
+                reason: "web_acceptance_action_does_not_match_review",
+            });
+        };
+        intent
+    };
+    drop(review);
     Box::pin(acceptance.accept_reviewed_web(service, request_id, id, revision, intent)).await
 }
 
@@ -2220,36 +2178,28 @@ async fn dispose_web_review(
     if let Some(outcome) = retry(Box::pin(lookup()).await?) {
         return Ok(outcome);
     }
-    let outcome = match Box::pin(read_proposal_review(
+    let selected = Box::pin(prepare_web_review(
         service,
-        &id.to_string(),
-        &revision.to_string(),
+        id,
+        revision,
         frontier,
         Some(digest),
-        None,
+        false,
     ))
-    .await?
-    {
-        HumanGovernanceResponse::ProposalReview {
-            item: Some(item),
-            web_disposition_available: true,
-            ..
-        } => {
-            let proposal = &item
-                .proposal_review
-                .as_ref()
-                .ok_or(HumanGovernanceError::Store)?
-                .proposal;
+    .await?;
+    let outcome = match selected {
+        Ok((_, selected)) if selected.can_dispose => {
+            let review = selected.review.ok_or(HumanGovernanceError::Store)?;
             Box::pin(acceptance.dispose_reviewed_web(
                 request_id,
                 frontier,
-                proposal,
+                &review.proposal,
                 digest,
                 decision.waiting_on(),
             ))
             .await?
         }
-        HumanGovernanceResponse::Conflict { .. } => EngineHumanActionOutcome::Conflict {
+        Err(_) => EngineHumanActionOutcome::Conflict {
             current_revision_ref: None,
         },
         _ => EngineHumanActionOutcome::Unavailable {
@@ -2299,6 +2249,16 @@ fn map_human_items(items: Vec<evertrace_engine::HumanSummary>) -> Vec<HumanSnaps
     items.into_iter().map(map_human_item).collect()
 }
 
+fn map_proposal_review(review: evertrace_engine::HumanProposalReview) -> HumanProposalReview {
+    HumanProposalReview {
+        proposal: review.proposal,
+        plain_accept_eligible: review.plain_accept_eligible,
+        merge_and_accept_eligible: review.merge_and_accept_eligible,
+        reauthorization: review.reauthorization,
+        capability_coverage: review.capability_coverage,
+    }
+}
+
 fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
     HumanSnapshotItem {
                 reading_preview: item.reading_preview.map(|value| evertrace_protocol::dto::HumanMemoryPreview {
@@ -2324,13 +2284,7 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                     eligibility: proposal.eligibility,
                     status: proposal.status,
                 }),
-                proposal_review: item.proposal_review.map(|review| HumanProposalReview {
-                    proposal: review.proposal,
-                    plain_accept_eligible: review.plain_accept_eligible,
-                    merge_and_accept_eligible: review.merge_and_accept_eligible,
-                    reauthorization: review.reauthorization,
-                    capability_coverage: review.capability_coverage,
-                }),
+                proposal_review: item.proposal_review.map(map_proposal_review),
                 support_detail: item.support_detail.map(
                     |EngineHumanSupportDetail {
                          support_contract_revision_id,

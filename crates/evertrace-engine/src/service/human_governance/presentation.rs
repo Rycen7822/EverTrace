@@ -34,6 +34,16 @@ pub struct HumanSemanticDetail {
     pub content: Option<HumanSemanticContent>,
 }
 
+#[derive(Default)]
+pub struct WebProposalReview {
+    pub metadata: Option<HumanSummary>,
+    pub review: Option<HumanProposalReview>,
+    pub base: Option<HumanSemanticDetail>,
+    pub core_anchor: Option<HumanSemanticDetail>,
+    pub base_current: bool,
+    pub acceptance_current: bool,
+}
+
 const MAX_CONTENT_BYTES: usize = 32 * 1024;
 pub(super) const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -63,25 +73,134 @@ pub(super) fn capture_page(context: evertrace_store::CaptureCurrentContext) -> H
 }
 
 impl HumanGovernanceService {
-    pub async fn web_core_anchor(
+    pub async fn web_proposal_review(
         &self,
-        proposal: &RevisionProposal,
-        frontier: u64,
-    ) -> Result<Option<HumanSemanticDetail>, HumanGovernanceError> {
-        if proposal.core_creation().is_none() && proposal.core_member_base().is_none() {
-            return Ok(None);
-        }
+        id: RevisionProposalId,
+        revision: RevisionId,
+        expected_frontier: u64,
+        include_metadata: bool,
+    ) -> Result<Result<(u64, WebProposalReview), u64>, HumanGovernanceError> {
         let snapshot = self
             .writer
             .project_objects()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != frontier {
-            return Ok(None);
+        let frontier = snapshot.frontier;
+        if frontier < expected_frontier {
+            return Ok(Err(frontier));
         }
         let view = SemanticCurrentView::from_snapshot(&snapshot)
             .map_err(|_| HumanGovernanceError::Store)?;
-        self.web_core_anchor_at(&snapshot, &view, proposal).await
+        let Some(proposal) = view
+            .proposals
+            .get(&id)
+            .filter(|p| p.status.is_open() || p.status == ProposalStatus::Deferred)
+        else {
+            return Ok(Ok((frontier, WebProposalReview::default())));
+        };
+        if proposal.proposal_revision_id != revision {
+            return Ok(Err(frontier));
+        }
+
+        let Some((row, true)) =
+            super::super::actions::select_object_row(&snapshot, &revision.to_string())
+                .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Err(HumanGovernanceError::Store);
+        };
+        let mut selected = WebProposalReview {
+            metadata: include_metadata.then(|| HumanSummary {
+                category: HumanItemCategory::Proposal,
+                proposal: Some(proposal_summary(proposal)),
+                ..summary_fields(row, HumanSurface::Inbox)
+            }),
+            ..WebProposalReview::default()
+        };
+        let deadline = std::time::Instant::now() + READ_DEADLINE;
+        match self.readable_row(&snapshot, row, deadline).await {
+            Ok(()) => (),
+            Err(export::Failure::Corrupt) => return Err(HumanGovernanceError::Store),
+            Err(error) => {
+                if let Some(item) = &mut selected.metadata {
+                    item.semantic_detail = Some(unavailable(
+                        row.object_id.clone(),
+                        row.current_revision_id.clone(),
+                        access_state(error),
+                    ));
+                }
+                return Ok(Ok((frontier, selected)));
+            }
+        }
+
+        let admission = ObjectDeletionCandidateAdmissionView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let mut review = proposal_review(&snapshot, &view, &admission, proposal)?;
+        let (base, base_current) = Box::pin(self.read_proposal_base(
+            &snapshot,
+            proposal.target_id,
+            proposal.base_revision_id,
+            deadline,
+        ))
+        .await?;
+        review.capability_coverage = Box::pin(self.proposal_coverage(&snapshot, proposal)).await?;
+        if review.merge_and_accept_eligible
+            && !Box::pin(self.web_merge_accessible_at(&snapshot, proposal)).await?
+        {
+            review.merge_and_accept_eligible = false;
+        }
+        let core_anchor = Box::pin(self.web_core_anchor_at(&snapshot, &view, proposal)).await?;
+        if proposal.core_member_base().is_some() {
+            review.plain_accept_eligible = proposal.status.is_open()
+                && core_anchor.is_some()
+                && review.reauthorization.is_none();
+        }
+
+        // The exact base can still be read after it ceases to be a decision target.
+        selected.base_current = proposal.status.is_open() && base_current;
+        selected.acceptance_current = selected.base_current
+            && Box::pin(self.web_review_acceptance_current(&snapshot, &view, &admission, &review))
+                .await?;
+        selected.review = Some(review);
+        selected.base = base;
+        selected.core_anchor = core_anchor;
+        Ok(Ok((frontier, selected)))
+    }
+
+    async fn web_review_acceptance_current(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        view: &SemanticCurrentView,
+        admission: &ObjectDeletionCandidateAdmissionView,
+        review: &HumanProposalReview,
+    ) -> Result<bool, HumanGovernanceError> {
+        let proposal = &review.proposal;
+        if (proposal.core_conflict_declaration().is_some() || proposal.core_conflict().is_some())
+            && !self
+                .web_core_conflict_current_at(snapshot, view, proposal)
+                .await?
+        {
+            return Ok(false);
+        }
+        if let Some(reference) = &review.reauthorization {
+            let admission = admission
+                .classify_proposal(proposal, None)
+                .map_err(|_| HumanGovernanceError::Store)?;
+            return Ok(admission.permits_web_acceptance(Some(reference))
+                && global_atom_creation_support_current(snapshot, view, proposal)?);
+        }
+        if proposal.web_global_creation_draft().is_some() {
+            return self
+                .web_global_creation_current_at(snapshot, view, proposal)
+                .await;
+        }
+        if proposal.support_atom_validation().is_some()
+            || proposal.procedure_support_replacement().is_some()
+        {
+            return self
+                .web_support_proposal_current_at(snapshot, view, proposal)
+                .await;
+        }
+        Ok(true)
     }
 
     pub(crate) async fn web_core_anchor_at(
@@ -172,25 +291,6 @@ impl HumanGovernanceService {
         }
     }
 
-    pub async fn web_core_conflict_current(
-        &self,
-        proposal: &RevisionProposal,
-        frontier: u64,
-    ) -> Result<bool, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != frontier {
-            return Ok(false);
-        }
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        self.web_core_conflict_current_at(&snapshot, &view, proposal)
-            .await
-    }
-
     pub(crate) async fn web_core_conflict_current_at(
         &self,
         snapshot: &ProjectionSnapshot,
@@ -216,22 +316,6 @@ impl HumanGovernanceService {
             return Ok(false);
         }
         self.proposal_accessible(snapshot, proposal).await
-    }
-
-    pub async fn web_merge_accessible(
-        &self,
-        proposal: &RevisionProposal,
-        frontier: u64,
-    ) -> Result<bool, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if frontier != snapshot.frontier {
-            return Ok(false);
-        }
-        self.web_merge_accessible_at(&snapshot, proposal).await
     }
 
     pub(crate) async fn web_merge_accessible_at(
@@ -273,69 +357,6 @@ impl HumanGovernanceService {
             }
         }
         Ok(false)
-    }
-
-    pub async fn web_review_base_current(
-        &self,
-        proposal: &RevisionProposal,
-        frontier: u64,
-    ) -> Result<bool, HumanGovernanceError> {
-        if proposal.base_revision_id.is_none() {
-            return Ok(true);
-        }
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        Ok(snapshot.frontier == frontier && self.web_base_accessible(&snapshot, proposal).await?)
-    }
-
-    pub async fn web_reauthorization_current(
-        &self,
-        proposal: &RevisionProposal,
-        frontier: u64,
-        reference: &ObjectReauthorizationRef,
-    ) -> Result<bool, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != frontier {
-            return Ok(false);
-        }
-        let admission = ObjectDeletionCandidateAdmissionView::from_snapshot(&snapshot)
-            .and_then(|view| view.classify_proposal(proposal, None))
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if !admission.permits_web_acceptance(Some(reference)) {
-            return Ok(false);
-        }
-        if proposal.global_atom_creation_draft().is_none() {
-            return Ok(true);
-        }
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        global_atom_creation_support_current(&snapshot, &view, proposal)
-    }
-
-    pub async fn web_global_creation_current(
-        &self,
-        proposal: &RevisionProposal,
-        frontier: u64,
-    ) -> Result<bool, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != frontier {
-            return Ok(false);
-        }
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        self.web_global_creation_current_at(&snapshot, &view, proposal)
-            .await
     }
 
     pub(crate) async fn web_global_creation_current_at(
@@ -388,6 +409,38 @@ impl HumanGovernanceService {
             },
             at_us,
         ))
+    }
+
+    pub(super) async fn proposal_coverage(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        proposal: &RevisionProposal,
+    ) -> Result<Option<evertrace_domain::inventory::CapabilityCoverageSummary>, HumanGovernanceError>
+    {
+        let (ProposalPayload::Procedure(payload), Some(runtime), Some(bindings)) = (
+            &proposal.payload,
+            &self.runtime_snapshot,
+            &self.inventory_bindings,
+        ) else {
+            return Ok(None);
+        };
+        let draft = payload.draft();
+        let refs = if proposal.procedure_support_replacement().is_some() {
+            &draft.evidence_refs
+        } else {
+            &proposal.source_cohort_refs
+        };
+        let coverage = crate::procedure::resolve_procedure_coverage(
+            &self.writer,
+            bindings,
+            runtime,
+            snapshot,
+            draft,
+            refs,
+        )
+        .await
+        .map_err(|_| HumanGovernanceError::Store)?;
+        Ok(Some(coverage.summary().clone()))
     }
 
     pub async fn web_procedure_edit_coverage(
@@ -543,6 +596,51 @@ impl HumanGovernanceService {
         }
     }
 
+    async fn read_proposal_base(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        target: Option<ProposalTargetId>,
+        revision: Option<RevisionId>,
+        deadline: std::time::Instant,
+    ) -> Result<(Option<HumanSemanticDetail>, bool), HumanGovernanceError> {
+        let Some(revision) = revision else {
+            return Ok((None, true));
+        };
+        let reference = revision.to_string();
+        let expected = match target {
+            Some(ProposalTargetId::Atom(id)) => Some(("atom_revision", id.to_string())),
+            Some(ProposalTargetId::Procedure(id)) => Some(("procedure_revision", id.to_string())),
+            Some(ProposalTargetId::CoreMembership(id)) => Some(("core_membership", id.to_string())),
+            None => None,
+        };
+        let selected = super::super::actions::select_object_row(snapshot, &reference)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let Some((row, current)) = selected.filter(|(row, _)| {
+            expected.as_ref().is_some_and(|(kind, id)| {
+                row.object_kind.as_deref() == Some(kind)
+                    && row.object_id.as_deref() == Some(id.as_str())
+            }) && row.current_revision_id.as_deref() == Some(reference.as_str())
+        }) else {
+            return Ok((
+                Some(unavailable(
+                    None,
+                    Some(reference),
+                    HumanContentState::Missing,
+                )),
+                false,
+            ));
+        };
+        let (detail, readable_current) = match self.readable_row(snapshot, row, deadline).await {
+            Ok(()) => (present(row)?, current),
+            Err(export::Failure::Corrupt) => return Err(HumanGovernanceError::Store),
+            Err(error) => (
+                unavailable(row.object_id.clone(), Some(reference), access_state(error)),
+                false,
+            ),
+        };
+        Ok((Some(detail), readable_current))
+    }
+
     pub(super) async fn semantic_details(
         &self,
         snapshot: &ProjectionSnapshot,
@@ -601,56 +699,15 @@ impl HumanGovernanceService {
                 item.semantic_detail = Some(present(row)?);
             }
             if let Some(proposal) = &item.proposal {
-                let Some(base) = proposal.base_revision_id else {
-                    continue;
-                };
-                let reference = base.to_string();
-                let selected = super::super::actions::select_object_row(snapshot, &reference)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                let Some((base_row, _)) = selected else {
-                    item.proposal_base = Some(unavailable(
-                        None,
-                        Some(reference),
-                        HumanContentState::Missing,
-                    ));
-                    continue;
-                };
-                let target_matches = match proposal.target_id {
-                    Some(ProposalTargetId::Atom(id)) => {
-                        base_row.object_kind.as_deref() == Some("atom_revision")
-                            && base_row.object_id.as_deref() == Some(id.to_string().as_str())
-                    }
-                    Some(ProposalTargetId::Procedure(id)) => {
-                        base_row.object_kind.as_deref() == Some("procedure_revision")
-                            && base_row.object_id.as_deref() == Some(id.to_string().as_str())
-                    }
-                    Some(ProposalTargetId::CoreMembership(id)) => {
-                        base_row.object_kind.as_deref() == Some("core_membership")
-                            && base_row.object_id.as_deref() == Some(id.to_string().as_str())
-                    }
-                    None => false,
-                };
-                if !target_matches
-                    || base_row.current_revision_id.as_deref() != Some(reference.as_str())
-                {
-                    item.proposal_base = Some(unavailable(
-                        None,
-                        Some(reference),
-                        HumanContentState::Missing,
-                    ));
-                    continue;
-                }
-                item.proposal_base = Some(
-                    match self.readable_row(snapshot, base_row, deadline).await {
-                        Ok(()) => present(base_row)?,
-                        Err(export::Failure::Corrupt) => return Err(HumanGovernanceError::Store),
-                        Err(error) => unavailable(
-                            base_row.object_id.clone(),
-                            Some(reference),
-                            access_state(error),
-                        ),
-                    },
-                );
+                item.proposal_base = self
+                    .read_proposal_base(
+                        snapshot,
+                        proposal.target_id,
+                        proposal.base_revision_id,
+                        deadline,
+                    )
+                    .await?
+                    .0;
             }
         }
         Ok(())

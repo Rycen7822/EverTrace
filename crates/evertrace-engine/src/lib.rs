@@ -54,5 +54,5 @@ pub use service::{
     HumanSystemDetail, HumanTableDiagnostic, McpActionService, McpBindingAuthority,
     McpBindingError, McpBindingGrant, McpBindingIssue, McpItemPartition, McpResolvedScope,
     McpScopeMechanism, McpServiceAction, McpServiceError, McpServiceItem, McpServiceRequest,
-    McpServiceResult, McpServiceStatus, RuntimeMode, summarize_inbox_snapshot,
+    McpServiceResult, McpServiceStatus, RuntimeMode, WebProposalReview, summarize_inbox_snapshot,
 };

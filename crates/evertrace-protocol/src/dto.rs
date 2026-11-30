@@ -1,27 +1,23 @@
 use evertrace_domain::{
-    ids::{
-        AtomId, AttemptId, JobId, ProcedureNegativeEvidenceId, RepositoryId, RevisionProposalId,
-        WorktreeId,
-    },
+    ids::{AtomId, AttemptId, JobId, ProcedureNegativeEvidenceId, RepositoryId, WorktreeId},
     procedure::{ProcedureDraft, ProcedureNegativeReviewStatus},
     purge::{ObjectDeletionTarget, ObjectReauthorizationRef},
     semantic::{
         AtomDraft, AtomProposalPayload, CoreMembershipProposalPayload, GlobalSupportState,
         ProcedureProposalPayload, ProposalEligibility, ProposalOperation, ProposalPayload,
-        ProposalStatus, ProposalTargetId, ProposalTargetKind, RevisionProposal,
-        SupportThresholdSnapshot,
+        ProposalStatus, ProposalTargetId, ProposalTargetKind, SupportThresholdSnapshot,
     },
 };
 pub use evertrace_domain::{
-    query::ExactReadQuery,
+    ids::{RequestId, RevisionProposalId},
+    query::{ExactReadQuery, MetadataReadOutcome},
+    revision::RevisionId,
     semantic::{
-        HumanAtomCorrection, HumanAtomCreation, HumanCreationScope, WebAcceptanceIntent,
+        HumanAtomCorrection, HumanAtomCreation, HumanCreationScope, RevisionProposal, WebAcceptanceIntent,
         WebAtomEdit, WebProcedureCoverage, WebProcedureEdit, WebProposalEdit,
     },
 };
 use serde::{Deserialize, Serialize};
-
-pub use evertrace_domain::{ids::RequestId, query::MetadataReadOutcome, revision::RevisionId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_SIZE: usize = 1_048_576;
@@ -1019,23 +1015,24 @@ pub struct WebProcedureEditPreview {
     pub coverage: WebProcedureCoverage,
 }
 
-/// Bind the complete permission-filtered review, not a browser-supplied statement of authority.
-pub fn proposal_confirmation_digest(item: &HumanSnapshotItem, frontier: u64) -> Option<String> {
-    let review = item
-        .proposal_review
+/// Bind the authorized proposal and exact base, including reviews that only allow disposition.
+pub fn web_review_confirmation(
+    review: &HumanProposalReview,
+    base: Option<&HumanSemanticDetail>,
+    frontier: u64,
+    core_anchor: Option<&HumanSemanticDetail>,
+) -> Option<(String, Option<WebAcceptanceIntent>)> {
+    if !review.proposal.status.is_open() {
+        return None;
+    }
+    let intent = review_intent(review, base, frontier);
+    let digest = intent
         .as_ref()
-        .filter(|review| review.proposal.status.is_open())?;
-    let digest = review_intent(item, frontier)
         .map(|intent| intent.review_digest)
         .or_else(|| WebAcceptanceIntent::core_conflict_digest(&review.proposal, frontier))
-        .or_else(|| {
-            evertrace_domain::semantic::proposal_review_digest(
-                frontier,
-                review,
-                &item.proposal_base,
-            )
-        })?;
-    Some(evertrace_domain::evidence::hex(&digest))
+        .or_else(|| evertrace_domain::semantic::proposal_review_digest(frontier, review, base))?;
+    let intent = intent.filter(|_| core_anchor_matches(review, core_anchor));
+    Some((evertrace_domain::evidence::hex(&digest), intent))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1047,10 +1044,10 @@ pub struct ProposalConfirmation {
 }
 
 fn review_intent(
-    item: &HumanSnapshotItem,
+    review: &HumanProposalReview,
+    base: Option<&HumanSemanticDetail>,
     frontier: u64,
-) -> Option<evertrace_domain::semantic::WebAcceptanceIntent> {
-    let review = item.proposal_review.as_ref()?;
+) -> Option<WebAcceptanceIntent> {
     if let Some(reference) = &review.reauthorization {
         return WebAcceptanceIntent::for_reauthorization(
             &review.proposal,
@@ -1071,10 +1068,7 @@ fn review_intent(
         return None;
     }
     if let Some(revision) = review.proposal.base_revision_id {
-        let base = item
-            .proposal_base
-            .as_ref()
-            .filter(|base| base.state == HumanContentState::Ready)?;
+        let base = base.filter(|base| base.state == HumanContentState::Ready)?;
         let matches_base = match base.content.as_ref() {
             Some(HumanSemanticContent::Procedure(base)) => {
                 base.revision_id == revision
@@ -1126,48 +1120,38 @@ impl WebProposalDisposition {
     }
 }
 
-pub fn web_disposition_available(item: &HumanSnapshotItem) -> bool {
-    item.proposal_review.as_ref().is_some_and(|review| {
-        review.proposal.status.is_open()
-            && !matches!(
-                &review.proposal.payload,
-                ProposalPayload::ReservedTarget { .. }
-            )
-            && (review.proposal.base_revision_id.is_none()
-                || item
-                    .proposal_base
-                    .as_ref()
-                    .is_some_and(|base| base.state == HumanContentState::Ready))
-    })
+pub fn web_disposition_available(
+    review: &HumanProposalReview,
+    base: Option<&HumanSemanticDetail>,
+) -> bool {
+    review.proposal.status.is_open()
+        && !matches!(
+            &review.proposal.payload,
+            ProposalPayload::ReservedTarget { .. }
+        )
+        && (review.proposal.base_revision_id.is_none()
+            || base.is_some_and(|base| base.state == HumanContentState::Ready))
 }
 
-pub fn web_acceptance_intent(
-    item: &HumanSnapshotItem,
-    frontier: u64,
-    digest: &str,
+fn core_anchor_matches(
+    review: &HumanProposalReview,
     core_anchor: Option<&HumanSemanticDetail>,
-) -> Option<evertrace_domain::semantic::WebAcceptanceIntent> {
-    item.proposal_review
-        .as_ref()
-        .filter(|review| {
+) -> bool {
+    review
+        .proposal
+        .core_creation()
+        .or_else(|| {
             review
                 .proposal
-                .core_creation()
-                .or_else(|| {
-                    review
-                        .proposal
-                        .core_member_base()
-                        .map(|(_, _, atom, scope)| (atom, scope))
-                })
-                .is_none_or(|(revision, scope)| {
-                    core_anchor.is_some_and(|detail| {
-                        matches!(&detail.content, Some(HumanSemanticContent::Atom(atom))
-                if atom.revision_id == revision && scope.permits_atom(atom))
-                    })
-                })
+                .core_member_base()
+                .map(|(_, _, atom, scope)| (atom, scope))
         })
-        .and_then(|_| review_intent(item, frontier))
-        .filter(|intent| evertrace_domain::evidence::hex(&intent.review_digest) == digest)
+        .is_none_or(|(revision, scope)| {
+            core_anchor.is_some_and(|detail| {
+                matches!(&detail.content, Some(HumanSemanticContent::Atom(atom))
+                    if atom.revision_id == revision && scope.permits_atom(atom))
+            })
+        })
 }
 
 impl HumanGovernanceRequest {
@@ -1401,7 +1385,9 @@ impl HumanActionRequest {
             | Self::WebProcedureSuspend { .. }
             | Self::WebMarkNewAttempt { .. }
             | Self::WebResolveCompeting { .. } => true,
-            Self::WebNegativeReview { decision, .. } => *decision != NegativeReviewDecision::RequestRevision,
+            Self::WebNegativeReview { decision, .. } => {
+                *decision != NegativeReviewDecision::RequestRevision
+            }
             Self::SupportReplacement { edited_payload, .. } => {
                 matches!(
                     edited_payload.as_ref(),
@@ -1694,7 +1680,9 @@ impl HumanGovernanceResponse {
                 Some(item) => {
                     item.validate()
                         && item.proposal.is_some()
-                        && (!can_dispose || web_disposition_available(item))
+                        && (!can_dispose || item.proposal_review.as_ref().is_some_and(|review| {
+                            web_disposition_available(review, item.proposal_base.as_ref())
+                        }))
                         && (!support_repair || *available && !can_edit && item.proposal_review.as_ref().is_some_and(|review| {
                             review.proposal.atom_support_replacement().is_some() || review.proposal.procedure_support_replacement().is_some()
                         }))
@@ -1728,15 +1716,13 @@ impl HumanGovernanceResponse {
                         && core_anchor.as_ref().is_none_or(|anchor| anchor.validate())
                         && (!available
                             || confirmation_digest.as_deref().is_some_and(|digest| {
-                                web_acceptance_intent(
-                                    item,
-                                    *frontier,
-                                    digest,
-                                    core_anchor.as_deref(),
-                                ).is_some()
-                                || item.proposal_review.as_ref().and_then(|review| {
-                                    WebAcceptanceIntent::core_conflict_digest(&review.proposal, *frontier)
-                                }).is_some_and(|expected| evertrace_domain::evidence::hex(&expected) == digest)
+                                item.proposal_review.as_ref().is_some_and(|review| {
+                                    (core_anchor_matches(review, core_anchor.as_deref())
+                                        && review_intent(review, item.proposal_base.as_ref(), *frontier)
+                                            .is_some_and(|intent| intent.digest_hex() == digest))
+                                        || WebAcceptanceIntent::core_conflict_digest(&review.proposal, *frontier)
+                                            .is_some_and(|expected| evertrace_domain::evidence::hex(&expected) == digest)
+                                })
                             }))
                         && confirmation_digest.as_deref().is_none_or(valid_hex)
                         && (confirmation_digest.is_some()
