@@ -1724,6 +1724,7 @@ impl JournalWriter {
             .0)
     }
 
+    /// A zero proof limit reads listing facts only. Review selection keeps the original detail proofs.
     pub async fn inbox_current_context(
         &self,
         after: Option<&str>,

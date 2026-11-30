@@ -5709,6 +5709,37 @@ impl CompiledProjectionPage {
     }
 }
 
+/// Stored review coordinates and facts. No body, available decisions, or presentation labels.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRecords {
+    pub frontier: u64,
+    pub has_failed_job: bool,
+    pub records: Vec<ReviewRecord>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRecord {
+    pub row_id: String,
+    pub object_kind: String,
+    pub object_id: Option<String>,
+    pub current_revision_id: Option<String>,
+    pub lifecycle: Option<String>,
+    pub scope_ref: Option<String>,
+    pub pending_proposal: Option<PendingProposalFacts>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingProposalFacts {
+    pub target_kind: crate::semantic::ProposalTargetKind,
+    pub operation: crate::semantic::ProposalOperation,
+    pub eligibility: crate::semantic::ProposalEligibility,
+    pub status: crate::semantic::ProposalStatus,
+}
+
 /// Recorded reasons from the original Inbox selector; not new approval policy.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

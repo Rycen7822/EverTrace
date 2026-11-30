@@ -9217,7 +9217,7 @@ impl JournalAdmissionState {
         proof_limit: usize,
         has_failed_job: bool,
     ) -> Result<InboxCurrentContext, StoreError> {
-        if limit == 0 || limit > 64 || proof_limit == 0 {
+        if limit == 0 || limit > 64 {
             return Err(StoreError::InvalidInput);
         }
         let deleted = self.inbox_deleted_products();
@@ -9255,7 +9255,7 @@ impl JournalAdmissionState {
             if row.row_id != row_id {
                 return Err(StoreError::StoreCorrupt);
             }
-            if let InboxCandidate::Negative(review) = value {
+            if proof_limit != 0 && let InboxCandidate::Negative(review) = value {
                 negative_reviews.insert(
                     review.negative_evidence_id,
                     self.inbox_negative_facts(review, seq, deleted, proof_limit)?,

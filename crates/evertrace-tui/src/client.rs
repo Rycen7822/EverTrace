@@ -117,7 +117,7 @@ async fn send_human(
             | HumanReadRequest::ReadExact { .. }
             | HumanReadRequest::ReadRevisionPair { .. }
             | HumanReadRequest::CompiledProjections { .. }
-            | HumanReadRequest::AutomaticAcceptances { .. }
+            | HumanReadRequest::ReviewRecords { .. }
             | HumanReadRequest::Search { .. }
             | HumanReadRequest::ProposalReview { .. }
             | HumanReadRequest::WebAcceptanceOutcome { .. }

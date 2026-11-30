@@ -121,7 +121,8 @@ pub enum HumanReadRequest {
         after: Option<String>,
         limit: u16,
     },
-    AutomaticAcceptances {
+    ReviewRecords {
+        automatic: bool,
         expected_frontier: Option<u64>,
         after: Option<String>,
         limit: u16,
@@ -940,6 +941,9 @@ pub enum HumanGovernanceResponse {
     Search {
         page: Box<evertrace_domain::query::HumanSearchPage>,
     },
+    ReviewRecords {
+        page: Box<evertrace_domain::query::ReviewRecords>,
+    },
     MemoryPage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagnostics: Option<Box<HumanDiagnostics>>,
@@ -1235,14 +1239,20 @@ impl HumanReadRequest {
                         .as_ref()
                         .is_none_or(|value| value.len() <= 2048 && expected_frontier.is_some())
             }
-            Self::AutomaticAcceptances {
+            Self::ReviewRecords {
+                automatic,
                 expected_frontier,
                 after,
                 limit,
             } => {
-                (1..=8).contains(limit)
-                    && after.as_ref().is_none_or(|value| {
-                        !value.is_empty() && value.len() <= 256 && expected_frontier.is_some()
+                let (max_page, max_cursor) = if *automatic {
+                    (8, 256)
+                } else {
+                    (HUMAN_PAGE_LIMIT, 512)
+                };
+                (1..=max_page).contains(limit)
+                    && after.as_deref().is_none_or(|value| {
+                        valid_ref(value) && value.len() <= max_cursor && expected_frontier.is_some()
                     })
             }
             Self::List {
@@ -1572,6 +1582,20 @@ impl HumanGovernanceResponse {
             Self::State { state } => state.validate(),
             Self::CompiledProjections { page } => page.validate(),
             Self::Search { page } => page.validate(),
+            Self::ReviewRecords { page } => {
+                page.records.len() <= usize::from(HUMAN_PAGE_LIMIT)
+                    && page.next_cursor.as_deref().is_none_or(valid_ref)
+                    && page.records.iter().all(|row| {
+                        valid_ref(&row.row_id)
+                            && valid_short(&row.object_kind)
+                            && row.object_id.as_deref().is_none_or(valid_ref)
+                            && row.current_revision_id.as_deref().is_none_or(valid_ref)
+                            && row.lifecycle.as_deref().is_none_or(valid_ref)
+                            && row.scope_ref.as_deref().is_none_or(valid_ref)
+                            && (row.pending_proposal.is_none()
+                                || row.object_kind == "revision_proposal_revision")
+                    })
+            }
             Self::Export { result } => {
                 result.object_count <= 64
                     && result

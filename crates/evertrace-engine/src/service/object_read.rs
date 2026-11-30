@@ -2777,6 +2777,35 @@ impl EngineService {
         Ok(outcome)
     }
 
+    pub async fn read_pending_reviews(
+        writer: crate::WriterHandle,
+        expected_frontier: Option<u64>,
+        after: Option<String>,
+        limit: u16,
+    ) -> Result<Result<evertrace_domain::query::ReviewRecords, u64>, ErrorCode> {
+        use evertrace_domain::query::ReviewRecords;
+        if !(1..=64).contains(&limit) {
+            return Err(ErrorCode::InvalidInput);
+        }
+        let context = writer
+            .inbox_current_context(after, usize::from(limit), false)
+            .await
+            .map_err(|_| ErrorCode::Internal)?;
+        if expected_frontier.is_some_and(|frontier| frontier != context.frontier) {
+            return Ok(Err(context.frontier));
+        }
+        Ok(Ok(ReviewRecords {
+            frontier: context.frontier,
+            has_failed_job: context.has_failed_job,
+            records: context
+                .items
+                .iter()
+                .map(|row| review_record(row, true))
+                .collect::<Result<_, _>>()?,
+            next_cursor: context.next_cursor,
+        }))
+    }
+
     pub async fn read_automatic_acceptances(
         writer: crate::WriterHandle,
         expected_frontier: Option<u64>,
@@ -2784,12 +2813,9 @@ impl EngineService {
         limit: u16,
         config_hash: [u8; 32],
         report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
-    ) -> Result<Result<crate::HumanPage, u64>, ErrorCode> {
-        use super::human_governance::{
-            HumanItemCategory, HumanPage, HumanSnapshotStatus, HumanSurface, summary_fields,
-        };
+    ) -> Result<Result<evertrace_domain::query::ReviewRecords, u64>, ErrorCode> {
         use evertrace_domain::query::{
-            ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome as O,
+            ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome as O, ReviewRecords,
         };
         if !(1..=8).contains(&limit)
             || after
@@ -2870,17 +2896,13 @@ impl EngineService {
                     }
                 }
             }
-            let mut items = Vec::with_capacity(readable.len());
+            let mut records = Vec::with_capacity(readable.len());
             for context in &readable {
                 match fields_access(&writer, context, &report, deadline).await {
-                    Ok(()) => {
-                        let mut item = summary_fields(
-                            context.selected.as_ref().ok_or(ErrorCode::Internal)?,
-                            HumanSurface::Explorer,
-                        );
-                        item.category = HumanItemCategory::Proposal;
-                        items.push(item);
-                    }
+                    Ok(()) => records.push(review_record(
+                        context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?,
+                        false,
+                    )?),
                     Err(ErrorCode::Untrusted) => {}
                     Err(code) => return Err(code),
                 }
@@ -2895,12 +2917,10 @@ impl EngineService {
                         .map_err(|_| ErrorCode::Internal)
                 })
                 .transpose()?;
-            Ok(Ok(HumanPage {
-                diagnostics: None,
+            Ok(Ok(ReviewRecords {
                 frontier,
-                status: HumanSnapshotStatus::Ready,
-                degraded_reasons: Vec::new(),
-                items,
+                has_failed_job: false,
+                records,
                 next_cursor,
             }))
         };
@@ -2920,6 +2940,46 @@ impl EngineService {
             effective_config_hash: evertrace_domain::evidence::hex(&effective_config_hash),
         })
     }
+}
+
+fn review_record(
+    row: &evertrace_store::ObjectRow,
+    pending: bool,
+) -> Result<evertrace_domain::query::ReviewRecord, ErrorCode> {
+    use evertrace_domain::query::{PendingProposalFacts, ReviewRecord};
+    let object_kind = row.object_kind.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
+    let pending_proposal = if pending && object_kind == "revision_proposal_revision" {
+        let payload = row.payload_json.as_deref().ok_or(ErrorCode::StoreCorrupt)?;
+        let evertrace_store::JournalPayload::RevisionProposalRecorded(proposal) =
+            serde_json::from_str(payload).map_err(|_| ErrorCode::StoreCorrupt)?
+        else {
+            return Err(ErrorCode::StoreCorrupt);
+        };
+        Some(PendingProposalFacts {
+            target_kind: proposal.target_kind,
+            operation: proposal.operation,
+            eligibility: proposal.eligibility,
+            status: proposal.status,
+        })
+    } else {
+        None
+    };
+    Ok(ReviewRecord {
+        row_id: row.row_id.clone(),
+        object_kind: object_kind.clone(),
+        object_id: row.object_id.clone(),
+        current_revision_id: row.current_revision_id.clone(),
+        lifecycle: row.lifecycle.clone(),
+        scope_ref: row
+            .task_id
+            .as_ref()
+            .or(row.worktree_id.as_ref())
+            .or(row.repository_id.as_ref())
+            .or(row.project_id.as_ref())
+            .or(row.session_id.as_ref())
+            .cloned(),
+        pending_proposal,
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

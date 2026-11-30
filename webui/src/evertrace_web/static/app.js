@@ -1323,7 +1323,7 @@ async function readObservations(controller, health) {
         ? "只观察原任务和结果；离开页面不取消任务，也不自动重试。可用 CLI 返回的 Job ID 精确回查。"
         : automatic
           ? "只读精确接受历史和来源。历史记录不代表当前有效，也不会重新打开审核。"
-          : "仅在原生返回资格时可接受、延期或拒绝这份修订；编辑与其它纠正操作尚未全部开放。",
+          : "打开条目查看正文、来源和当前可用操作。",
   );
   const selected = state.selected;
   if (

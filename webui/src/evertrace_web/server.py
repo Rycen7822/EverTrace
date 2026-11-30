@@ -565,15 +565,16 @@ class App:
                 if result["kind"] == "conflict":
                     data = {"conflict": True}
                 else:
+                    page = result["page"]
                     data = {
                         "html": self.templates.get_template("observations.html").render(
-                            items=result["items"], surface=surface, automatic=automatic,
-                            continued=after is not None or result["next_cursor"] is not None,
+                            items=page["records"], surface=surface, automatic=automatic,
+                            continued=after is not None or page["next_cursor"] is not None,
                         ),
-                        "frontier": str(result["frontier"]),
-                        "next_cursor": result["next_cursor"],
-                        "count": len(result["items"]),
-                        "degraded": result["status"] != "ready",
+                        "frontier": str(page["frontier"]),
+                        "next_cursor": page["next_cursor"],
+                        "count": len(page["records"]),
+                        "degraded": page["has_failed_job"],
                     }
             elif payload.get("kind") == "job" and set(payload) == {"kind", "job_id", "frontier"}:
                 data = await read_job(self.backend, self.templates, payload["job_id"], parse_frontier(payload["frontier"]))

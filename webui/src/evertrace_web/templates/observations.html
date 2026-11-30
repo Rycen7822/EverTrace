@@ -1,47 +1,45 @@
 {% set categories = {
-  'proposal': '提案',
-  'support': '支持复核',
-  'negative_review': '负面证据审核',
-  'competing_resolution': '竞争状态纠正',
-  'recovery_correction': '恢复纠正',
-  'review_hold': '待复核',
-  'attempt_resume': '继续尝试',
-  'capture_integrity': '捕获完整性'
+  'revision_proposal_revision': '提案',
+  'global_support_validation': '支持复核',
+  'procedure_negative_review': '负面证据审核',
+  'competing_attempt_group': '竞争状态纠正',
+  'work_episode': '阶段纠正',
+  'recovery_capture_request_revision': '恢复纠正',
+  'procedure_state_event': '待复核',
+  'attempt': '继续尝试',
+  'work_binding': '工作归属',
+  'execution_lane': '执行通道',
+  'capture_receipt': '捕获完整性',
+  'worktree_transition': '工作树谱系'
 } %}
 {% for item in items %}
+{% set proposal = item.pending_proposal %}
 <button
   class="memory-item"
-  data-key="{{ item.stable_key }}"
-  data-revision="{{ item.revision_ref or '' }}"
+  data-key="{{ item.row_id }}"
+  data-revision="{{ item.current_revision_id or '' }}"
   data-kind="{{ item.object_kind }}"
-  data-object="{{ item.object_ref or '' }}"
+  data-object="{{ item.object_id or '' }}"
   data-surface="{{ surface }}"
 >
   <div class="item-topline">
-    <span class="type-pill">
-      {{ '提案' if automatic else categories.get(item.category, item.category) }}
-    </span>
-    {% if item.proposal %}
-    <span class="badge">{{ item.proposal.status }}</span>
-    {% elif item.lifecycle %}
-    <span class="badge">{{ item.lifecycle }}</span>
+    <span class="type-pill">{{ categories.get(item.object_kind, item.object_kind) }}</span>
+    {% if proposal or item.lifecycle %}
+    <span class="badge">{{ proposal.status if proposal else item.lifecycle }}</span>
     {% endif %}
   </div>
-  <h3>{{ '自动接受的提案' if automatic else item.proposal.target_kind if item.proposal else item.object_kind }}</h3>
-  {% if not automatic and item.proposal %}
-    {% with reason = {'kind': 'proposal', 'status': item.proposal.status, 'eligibility': item.proposal.eligibility} %}
+  <h3>{{ '自动接受的提案' if automatic else proposal.target_kind if proposal else item.object_kind }}</h3>
+  {% if proposal %}
+    {% with reason = {'kind': 'proposal', 'status': proposal.status, 'eligibility': proposal.eligibility} %}
       {% include 'review_reason.html' %}
     {% endwith %}
-  {% elif not automatic and item.negative_review %}
-    {% with reason = {'kind': 'negative', 'status': item.negative_review.status} %}
-      {% include 'review_reason.html' %}
-    {% endwith %}
-  {% endif %}
-  {% if item.proposal %}
-  <p class="reading-excerpt">{{ item.proposal.operation }} · {{ item.proposal.eligibility }}</p>
-  <p class="muted">{{ item.proposal.proposal_id }}</p>
+    <p class="reading-excerpt">{{ proposal.operation }} · {{ proposal.eligibility }}</p>
+    <p class="muted">{{ item.object_id }}</p>
   {% else %}
-  <p class="muted">{{ item.revision_ref or item.object_ref or item.stable_key }}</p>
+    {% if item.object_kind == 'procedure_negative_review' %}
+      {% with reason = {'kind': 'negative', 'status': item.lifecycle} %}{% include 'review_reason.html' %}{% endwith %}
+    {% endif %}
+    <p class="muted">{{ item.current_revision_id or item.object_id or item.row_id }}</p>
   {% endif %}
   <p class="scope-ref">{{ item.scope_ref or '范围在打开详情时按原权限复验' }}</p>
 </button>

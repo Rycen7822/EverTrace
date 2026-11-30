@@ -118,6 +118,7 @@ enum WriterRequest {
     InboxCurrent {
         after: Option<String>,
         limit: usize,
+        include_negative_proofs: bool,
         reply: oneshot::Sender<
             Result<evertrace_store::projections::InboxCurrentContext, WriterActorError>,
         >,
@@ -1017,12 +1018,14 @@ impl WriterHandle {
         &self,
         after: Option<String>,
         limit: usize,
+        include_negative_proofs: bool,
     ) -> Result<evertrace_store::projections::InboxCurrentContext, WriterActorError> {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(WriterRequest::InboxCurrent {
                 after,
                 limit,
+                include_negative_proofs,
                 reply,
             })
             .await
@@ -2214,19 +2217,21 @@ async fn run_writer(
                 WriterRequest::InboxCurrent {
                     after,
                     limit,
+                    include_negative_proofs,
                     reply,
                 } => {
                     if reply.is_closed() {
                         continue;
                     }
+                    let proof_limit = if include_negative_proofs {
+                        crate::procedure::inbox_negative_proof_limit()
+                    } else {
+                        0
+                    };
                     let result = writer
                         .as_ref()
                         .ok_or(WriterActorError::Stopped)?
-                        .inbox_current_context(
-                            after.as_deref(),
-                            limit,
-                            crate::procedure::inbox_negative_proof_limit(),
-                        )
+                        .inbox_current_context(after.as_deref(), limit, proof_limit)
                         .await
                         .map_err(map_store_error);
                     let fatal = result.is_err();

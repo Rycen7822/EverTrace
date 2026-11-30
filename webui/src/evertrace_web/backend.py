@@ -627,10 +627,13 @@ class Backend:
         }
 
     async def observations(self, after=None, expected_frontier=None, *, automatic=False):
-        route = {"kind": "automatic_acceptances"} if automatic else {"kind": "list", "surface": "inbox"}
-        return await self._request({
-            **route, "expected_frontier": expected_frontier, "after": after, "limit": 8 if automatic else 32,
+        result = await self._request({
+            "kind": "review_records", "automatic": automatic, "expected_frontier": expected_frontier,
+            "after": after, "limit": 8 if automatic else 32,
         })
+        if result["kind"] not in ("review_records", "conflict"):
+            raise BackendError("invalid_read_response")
+        return result
 
     async def detail(self, reference, frontier, revision, surface):
         if surface not in ("explorer", "inbox", "system"):
@@ -927,6 +930,7 @@ class Backend:
                     "snapshot",
                     "memory_page",
                     "search",
+                    "review_records",
                     "compiled_projections",
                     "proposal_creation_scope",
                     "support_action_eligibility",

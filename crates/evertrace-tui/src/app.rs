@@ -497,6 +497,7 @@ impl App {
                         | HumanGovernanceResponse::Search { .. }
                         | HumanGovernanceResponse::MemoryPage { .. }
                         | HumanGovernanceResponse::CompiledProjections { .. }
+                        | HumanGovernanceResponse::ReviewRecords { .. }
                         | HumanGovernanceResponse::ProposalCreationScope { .. }
                         | HumanGovernanceResponse::NegativeReviewEvidence { .. }
                         | HumanGovernanceResponse::CompetingChoices { .. }
@@ -545,6 +546,7 @@ impl App {
                     | HumanGovernanceResponse::CompetingChoices { .. }
                     | HumanGovernanceResponse::SupportActionEligibility { .. }
                     | HumanGovernanceResponse::ProposalReview { .. }
+                    | HumanGovernanceResponse::ReviewRecords { .. }
                     | HumanGovernanceResponse::CompiledProjections { .. } => {
                         return UiCommand::None;
                     }

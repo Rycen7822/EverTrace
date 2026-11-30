@@ -902,7 +902,7 @@ impl HumanGovernanceService {
         if surface == HumanSurface::Inbox {
             let context = self
                 .writer
-                .inbox_current_context(after.map(str::to_owned), usize::from(limit))
+                .inbox_current_context(after.map(str::to_owned), usize::from(limit), true)
                 .await
                 .map_err(|_| HumanGovernanceError::Store)?;
             if expected_frontier.is_some_and(|frontier| frontier != context.frontier) {
