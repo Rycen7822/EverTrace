@@ -1567,8 +1567,14 @@ impl<'a> NativeRetrieval<'a> {
         }
         let qualifiers = &self.context.query_facets.temporal_qualifiers;
         let timeline = self.context.query_facets.answer_shape == Some(AnswerShape::Timeline);
-        let ordering = || timeline_order(&self.result.candidates, qualifiers, &temporal_relations);
-        self.check_temporal_completeness(timeline.then(ordering).flatten().map(|(basis, _)| basis));
+        let time_order = timeline
+            .then(|| timeline_order(&self.result.candidates, qualifiers, &temporal_relations))
+            .flatten();
+        let ordering_basis = time_order.as_ref().map(|(basis, _)| *basis);
+        let reasons = self.temporal_completeness_reasons(ordering_basis);
+        self.result
+            .degraded_reasons
+            .extend(reasons.into_iter().flatten().map(str::to_owned));
         let gaps = self.gaps(&witnessed, &clipped_exact);
         let conflicts: BTreeSet<_> = self
             .result
@@ -1603,19 +1609,17 @@ impl<'a> NativeRetrieval<'a> {
         let mut active_evidence = Vec::new();
         let mut trace = Vec::new();
         let mut matching_constraints = BTreeSet::new();
-        let time_order = timeline
-            .then(|| timeline_order(&self.result.candidates, qualifiers, &temporal_relations))
-            .flatten();
-        let ordering_basis = time_order.as_ref().map(|(basis, _)| *basis);
-        let mut quoted_candidates = self.result.candidates.iter().collect::<Vec<_>>();
-        if let Some((_, mut ordered)) = time_order {
+        let quoted_candidates = if let Some((_, mut ordered)) = time_order {
             ordered.extend(
-                quoted_candidates
-                    .into_iter()
+                self.result
+                    .candidates
+                    .iter()
                     .filter(|candidate| candidate.timeline_context_role(qualifiers).is_some()),
             );
-            quoted_candidates = ordered;
-        }
+            ordered
+        } else {
+            self.result.candidates.iter().collect()
+        };
         let event_predicate = self
             .context
             .query_facets
@@ -1964,50 +1968,47 @@ impl<'a> NativeRetrieval<'a> {
         Ok(())
     }
 
-    fn check_temporal_completeness(&mut self, timeline_basis: Option<OrderingBasis>) {
-        let sequence_order = timeline_basis == Some(OrderingBasis::SourceSequence);
-        let coverage_complete = self.sequence_scope.map_or_else(
+    fn temporal_completeness_reasons(
+        &self,
+        timeline_basis: Option<OrderingBasis>,
+    ) -> [Option<&'static str>; 2] {
+        let facets = &self.context.query_facets;
+        let qualifiers = &facets.temporal_qualifiers;
+        let candidates = &self.result.candidates;
+        let sequence_gap = self.sequence_scope.map_or_else(
             || {
-                self.result.candidates.iter().all(|candidate| {
-                    candidate
-                        .source_sequence
-                        .as_ref()
-                        .is_some_and(|position| position.coverage_complete)
-                })
+                timeline_basis == Some(OrderingBasis::SourceSequence)
+                    && candidates.iter().any(|candidate| {
+                        candidate
+                            .source_sequence
+                            .as_ref()
+                            .is_none_or(|position| !position.coverage_complete)
+                    })
             },
-            |scope| scope.coverage_complete,
+            |scope| !scope.coverage_complete,
         );
-        if (self.sequence_scope.is_some() || sequence_order) && !coverage_complete {
-            self.degraded("source_sequence_coverage_unverified");
-        } else if self
-            .context
-            .query_facets
-            .temporal_mode
-            .has_temporal_predicate()
-            && !self
-                .context
-                .query_facets
-                .temporal_qualifiers
+        let coverage_reason = if sequence_gap {
+            Some("source_sequence_coverage_unverified")
+        } else if facets.temporal_mode.has_temporal_predicate()
+            && !qualifiers
                 .iter()
                 .any(|qualifier| qualifier.source_sequence_ref().is_some())
-            && self.result.candidates.iter().any(|candidate| {
-                candidate
-                    .temporal_match(&self.context.query_facets.temporal_qualifiers)
-                    .is_none()
-            })
+            && candidates
+                .iter()
+                .any(|candidate| candidate.temporal_match(qualifiers).is_none())
         {
-            self.degraded(super::temporal_provenance_gap(
-                &self.context.query_facets.temporal_qualifiers,
-            ));
-        }
-        match self.context.query_facets.answer_shape {
-            Some(AnswerShape::Count) if self.context.query_facets.count_unit().is_none() => {
-                self.degraded("count_unit_unspecified")
+            Some(super::temporal_provenance_gap(qualifiers))
+        } else {
+            None
+        };
+        let shape_reason = match facets.answer_shape {
+            Some(AnswerShape::Count) if facets.count_unit().is_none() => {
+                Some("count_unit_unspecified")
             }
             Some(AnswerShape::Timeline) => match timeline_basis {
-                Some(OrderingBasis::RecordedAtFallback) => self.degraded("recorded_at_fallback"),
+                Some(OrderingBasis::RecordedAtFallback) => Some("recorded_at_fallback"),
                 Some(OrderingBasis::Supersession)
-                    if self.result.candidates.iter().any(|candidate| {
+                    if candidates.iter().any(|candidate| {
                         candidate.row_variant == SearchCandidateVariant::EvidenceSurface
                             && candidate
                                 .source_sequence
@@ -2015,13 +2016,14 @@ impl<'a> NativeRetrieval<'a> {
                                 .is_none_or(|position| !position.coverage_complete)
                     }) =>
                 {
-                    self.degraded("source_sequence_coverage_unverified")
+                    Some("source_sequence_coverage_unverified")
                 }
-                Some(_) => {}
-                None => self.degraded("timeline_ordering_unavailable"),
+                Some(_) => None,
+                None => Some("timeline_ordering_unavailable"),
             },
-            _ => {}
-        }
+            _ => None,
+        };
+        [coverage_reason, shape_reason]
     }
     fn invalidated(mut self, reason: &str) -> HumanSearchPage {
         self.result.candidates.clear();
