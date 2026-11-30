@@ -35,15 +35,13 @@ const FILTER_SEPARATOR: &str = "; filter ";
 
 pub(crate) fn exact_anchor_text<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a [String]> {
     let anchors = facets.target_anchors.as_slice();
-    let same_text = match anchors {
-        [] => false,
-        [anchor] => text == anchor,
-        _ => text == anchors.join(" "),
-    };
-    (same_text
+    (!anchors.is_empty()
         && anchors == facets.exact_identifiers
-        && facets.parse_status == FacetParseStatus::Complete)
-        .then_some(anchors)
+        && facets.parse_status == FacetParseStatus::Complete
+        && text
+            .split_whitespace()
+            .eq(anchors.iter().map(String::as_str)))
+    .then_some(anchors)
 }
 
 pub(crate) fn closed_exact_anchors<'a>(

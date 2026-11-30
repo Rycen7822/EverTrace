@@ -23,7 +23,7 @@ use crate::search::{
     closed_exact_anchors, source_target_observation,
 };
 
-const SEARCH_HIT_ORDER_REVISION: u32 = 60;
+const SEARCH_HIT_ORDER_REVISION: u32 = 61;
 const NATIVE_SEARCH_CANDIDATES: u32 = 32;
 
 fn lexical_surface_role(raw: &str, observation: &str) -> Option<SourceRole> {
@@ -637,9 +637,7 @@ fn scoped_work_anchor(
             research_scope
         };
         if !scoped
-            || facets.parse_status != FacetParseStatus::Complete
-            || facets.target_anchors != facets.exact_identifiers
-            || text != facets.target_anchors.join(" ")
+            || crate::search::exact_anchor_text(text, facets).is_none()
             || !facets.temporal_qualifiers.is_empty()
             || facets.statement_role != StatementRole::Unknown
             || facets.answer_shape != Some(AnswerShape::SourceSnippet)
