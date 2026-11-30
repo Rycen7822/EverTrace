@@ -89,27 +89,29 @@ async def read_base_comparison(backend, item, frontier, usage_after=None):
     if not revision or kind not in ("atom", "procedure") or not (candidate := payload["value"].get("draft")):
         return None
     unavailable = {"state": "unavailable"}
-    if review.get("reauthorization") or (anchor := await read_proposal_anchor(backend, item, frontier)) is None:
+    # Native has already checked the proposal and its exact base on the same read.
+    detail = item.get("proposal_base")
+    if review.get("reauthorization") or not detail or detail.get("revision_ref") != revision:
         return unavailable
-    identity, _ = anchor
-    try:
-        base = await read_record_detail(backend, revision, frontier, revision, f"{kind}_revision", data_identity=identity)
-    except BackendError:
-        return unavailable
-    if base.get("read_boundary") != (frontier, identity) or not base.get("items"):
-        return unavailable
-    detail = base["items"][0]["semantic_detail"]
+    content = detail.get("content")
     if detail["state"] == "too_large":
         comparison = {"state": "too_large"}
-    elif detail["state"] == "ready" and detail["content"] is not None and detail["content"]["kind"] == kind:
-        record = detail["content"]["value"]
+    elif detail["state"] == "ready" and content and content["kind"] == kind:
+        record = content["value"]
         before = record if kind == "atom" else record["draft"]
         comparison = {"state": "ready", "changes": draft_changes(kind, before, candidate)}
     else:
         return unavailable
-    if kind == "procedure":
-        try:
-            comparison["usage"] = await read_procedure_usages(backend, revision, frontier, identity, usage_after)
-        except BackendError:
-            comparison["usage"] = None
+    if kind == "atom":
+        return comparison
+
+    # Procedure usage is a separate read, unlike the base.
+    anchor = await read_proposal_anchor(backend, item, frontier)
+    if anchor is None:
+        return unavailable
+    identity, _ = anchor
+    try:
+        comparison["usage"] = await read_procedure_usages(backend, revision, frontier, identity, usage_after)
+    except BackendError:
+        comparison["usage"] = None
     return comparison if await read_proposal_anchor(backend, item, frontier) == anchor else unavailable
