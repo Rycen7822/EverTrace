@@ -2172,18 +2172,25 @@ impl ProductionSearch {
                 ));
             }
         }
-        // Explicit source coordinates must compete as exact hits, before an object FTS window spends the shared budget.
-        if let Some(evidence) = anchor_evidence.filter(|_| self.candidate_grants.is_some()) {
-            match deadline
-                .run(snapshot.structured(&exact_identifiers, evidence, fetch_limit))
-                .await
-            {
-                Ok(Ok(rows)) => structured.extend(rows),
-                Ok(Err(_)) => {
-                    degraded_reasons.insert("evidence_structured_unavailable".into());
-                }
-                Err(()) => {
-                    degraded_reasons.insert("evidence_structured_deadline_exhausted".into());
+        // Rank named sources before lexical hits spend the shared budget.
+        if let Some(evidence) = anchor_evidence {
+            let source_refs: Vec<_> = exact_identifiers
+                .iter()
+                .filter(|reference| super::source_target(reference))
+                .cloned()
+                .collect();
+            if !source_refs.is_empty() {
+                match deadline
+                    .run(snapshot.structured(&source_refs, evidence, fetch_limit))
+                    .await
+                {
+                    Ok(Ok(rows)) => structured.extend(rows),
+                    Ok(Err(_)) => {
+                        degraded_reasons.insert("evidence_structured_unavailable".into());
+                    }
+                    Err(()) => {
+                        degraded_reasons.insert("evidence_structured_deadline_exhausted".into());
+                    }
                 }
             }
         }
@@ -2384,6 +2391,9 @@ impl ProductionSearch {
             let row_variant = match row.row_variant.as_str() {
                 "object" => evertrace_domain::query::SearchCandidateVariant::Object,
                 "evidence_surface" => {
+                    if row.retrieval_completeness != "complete" {
+                        degraded_reasons.insert("source_retrieval_partial".into());
+                    }
                     evertrace_domain::query::SearchCandidateVariant::EvidenceSurface
                 }
                 _ => return Err(SearchError::Corrupt),
