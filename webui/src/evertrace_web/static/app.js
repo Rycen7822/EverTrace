@@ -495,6 +495,7 @@ const proposalOperations = {
   "negative-revision": ["请求修订", ["negative_evidence_id", "review_revision", "frontier"]],
   "negative-review": ["负面证据复核", ["negative_evidence_id", "review_revision", "frontier", "decision"]],
   "mark-new-attempt": ["标为新尝试", ["revision", "frontier"]],
+  "resolve-competing": ["选择竞争路线", ["group_revision", "attempt_id", "frontier"]],
 };
 function proposalOperation(receipt) {
   if (receipt.operation) return receipt.operation;
@@ -503,7 +504,8 @@ function proposalOperation(receipt) {
     : receipt.authoring || (receipt.input.decision ? "disposition" : "acceptance");
 }
 function proposalActionPath(operation) {
-  if (["procedure-suspend", "negative-revision", "negative-review", "mark-new-attempt"].includes(operation)) return operation;
+  if (["procedure-suspend", "negative-revision", "negative-review", "mark-new-attempt", "resolve-competing"].includes(operation))
+    return operation;
   return `proposal-${operation === "acceptance" ? "accept" : operation}`;
 }
 function proposalResultPath(operation) {
@@ -523,6 +525,7 @@ function acceptanceResultText({ status, input, result, reauthorize }, operation)
       confirm_harm: "已确认伤害并停用该 Procedure 修订。",
     })[input.decision],
     "mark-new-attempt": "已创建待执行的新尝试。原尝试未改。",
+    "resolve-competing": "已记录选定的路线，未执行合入或验收。",
   };
   return ({
     pending: "正在核对审核结果…", applied: applied[operation], no_delta: "此请求已处理；没有再次写入。",
@@ -540,6 +543,8 @@ function showAcceptanceReceipt() {
   $("acceptance-lookup").hidden = receipt?.status !== "unknown";
   const coordinates = $("acceptance-coordinates");
   const operation = receipt && proposalOperation(receipt);
+  $("acceptance-open-competing").hidden = !(operation === "resolve-competing"
+    && receipt.status === "applied" && receipt.result?.current_revision_ref);
   coordinates.hidden = !receipt || !["pending", "applied", "no_delta", "unknown"].includes(receipt.status);
   if (coordinates.hidden) coordinates.open = false;
   $("acceptance-operation").textContent = coordinates.hidden ? "" : proposalOperations[operation][0];
@@ -682,6 +687,21 @@ function submitMarkNewAttempt(button) {
   if (!window.confirm("创建一个待执行的新尝试？原尝试及其中断记录会保留。")) return;
   sendProposalAction({ operation: "mark-new-attempt", input: { request_id: requestId, revision, frontier } });
 }
+function submitCompeting(button) {
+  const { revision, frontier, requestId } = button.dataset;
+  if (!state.active || document.hidden || state.selected?.kind !== "competing_attempt_group"
+      || state.selected.revision !== revision || ["pending", "unknown"].includes(state.acceptance?.status)) return;
+  const choice = button.closest("[data-competing-selection]").querySelector("[data-competing-choice]");
+  if (!choice.value) {
+    choice.focus();
+    return;
+  }
+  if (!window.confirm("选定尝试 " + choice.value + "？此操作只记录路线选择。")) return;
+  sendProposalAction({ operation: "resolve-competing", input: {
+    request_id: requestId, group_revision: revision, attempt_id: choice.value, frontier,
+  } });
+}
+
 function reviewNegative(button) {
   const { negativeEvidenceId, reviewRevision, frontier, requestId, negativeDecision: decision } = button.dataset;
   if (!state.active || document.hidden || state.selected?.kind !== "procedure_negative_evidence"
@@ -785,6 +805,14 @@ function sendProposalAction(receipt) {
 $("acceptance-lookup").onclick = () => {
   const receipt = state.acceptance;
   if (state.active && receipt?.status === "unknown") void resolveAcceptance(receipt, true);
+};
+$("acceptance-open-competing").onclick = () => {
+  const receipt = state.acceptance;
+  if (!state.active || receipt?.operation !== "resolve-competing" || receipt.status !== "applied") return;
+  const revision = receipt.result?.current_revision_ref;
+  if (!revision) return;
+  if (state.route !== "work") route("work");
+  select({ key: revision, revision, kind: "competing_attempt_group", path: [] });
 };
 async function readSources(item, after, frontier, controller, scroll = 0) {
   const result = await api(
@@ -1737,6 +1765,7 @@ $("detail-body").onclick = (event) => {
     [data-nav-back], [data-compare-base], [data-compare-key], [data-compare-side],
     [data-result-base], [data-result-compare], [data-submit-atom-correction], [data-submit-support-deprecate],
     [data-submit-support-replace], [data-submit-procedure-suspend], [data-negative-decision], [data-submit-mark-new-attempt],
+    [data-submit-competing],
     [data-compare-first], [data-compare-next], [data-compiled-first], [data-compiled-next], [data-compiled-refresh]`,
   );
   if (!button || button.disabled) return;
@@ -1813,6 +1842,7 @@ $("detail-body").onclick = (event) => {
   if (button.hasAttribute("data-submit-support-replace")) submitSupportReplacement(button);
   if (button.hasAttribute("data-submit-procedure-suspend")) submitProcedureSuspend(button);
   if (button.hasAttribute("data-submit-mark-new-attempt")) submitMarkNewAttempt(button);
+  if (button.hasAttribute("data-submit-competing")) submitCompeting(button);
   if (button.hasAttribute("data-negative-decision")) reviewNegative(button);
   if (button.matches("[data-proposal-accept], [data-proposal-disposition]")) actOnProposal(button);
   else if (button.hasAttribute("data-result-base")) compareResult(button, true);

@@ -239,6 +239,8 @@ class App:
             "/api/procedure-suspend-result": "POST",
             "/api/mark-new-attempt": "POST",
             "/api/mark-new-attempt-result": "POST",
+            "/api/resolve-competing": "POST",
+            "/api/resolve-competing-result": "POST",
             "/api/proposal-correction": "POST",
             "/api/proposal-correction-result": "POST",
             "/api/proposal-creation": "POST",
@@ -351,6 +353,18 @@ class App:
                 try:
                     data = await self.backend.web_negative_action(payload["request_id"], negative, review, frontier,
                         decision=decision, lookup=path.endswith("-result"))
+                except BackendError:
+                    data = {"status": "unknown"}
+            elif path in ("/api/resolve-competing", "/api/resolve-competing-result"):
+                if set(payload) != {"request_id", "group_revision", "attempt_id", "frontier"}:
+                    raise BackendError("invalid_input")
+                request_id, group = payload["request_id"], payload["group_revision"]
+                frontier, attempt = parse_frontier(payload["frontier"]), payload["attempt_id"]
+                if (not frontier or not _uuid7(request_id) or not _uuid7(group)
+                    or not isinstance(attempt, str) or not attempt.startswith("att:") or not _uuid7(attempt[4:])):
+                    raise BackendError("invalid_input")
+                try:
+                    data = await self.backend.web_competing(request_id, group, attempt, frontier, lookup=path.endswith("-result"))
                 except BackendError:
                     data = {"status": "unknown"}
             elif path in ("/api/procedure-suspend", "/api/procedure-suspend-result",
@@ -861,6 +875,15 @@ class App:
                         reader = read_support_detail
                     result = await reader(self.backend, payload["reference"], frontier,
                         payload["revision"], payload["object_kind"])
+                    if (kind == "competing_attempt_group" and result.get("items")
+                        and self.backend.confirmation_channel is not None):
+                        item = result["items"][0]
+                        group = item["semantic_detail"]["content"]
+                        if group and group["value"]["resolution_status"] in ("open", "unresolved"):
+                            body_frontier, _ = result["read_boundary"]
+                            choices = await self.backend.web_competing_choices(item["revision_ref"], body_frontier)
+                            if choices:
+                                result["competing_selection"] = {"frontier": str(body_frontier), "choices": choices}
                     if kind == "attempt" and result.get("items"):
                         item = result["items"][0]
                         attempt = item["semantic_detail"]["content"]
@@ -1081,6 +1104,7 @@ def present_detail(templates, result, surface):
     correction_frontier = result.get("correction_frontier")
     suspend_frontier = result.get("suspend_frontier")
     mark_new_frontier = result.get("mark_new_frontier")
+    competing_selection = result.get("competing_selection")
     negative_requests = (
         {choice["decision"]: _request_id() for choice in content["review_evidence"]["choices"]}
         if content and content.get("negative_review_frontier") else {}
@@ -1097,6 +1121,7 @@ def present_detail(templates, result, surface):
             correction_frontier=correction_frontier, correction_request_id=_request_id() if correction_frontier else None,
             suspend_frontier=suspend_frontier, suspend_request_id=_request_id() if suspend_frontier else None,
             mark_new_frontier=mark_new_frontier, mark_new_request_id=_request_id() if mark_new_frontier else None,
+            competing_selection=competing_selection, competing_request_id=_request_id() if competing_selection else None,
             negative_requests=negative_requests,
             support_replace_request_id=_request_id() if result.get("support_actions", {}).get("replace") else None,
             support_deprecate_request_id=_request_id() if result.get("support_actions", {}).get("deprecate") else None),

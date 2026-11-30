@@ -499,6 +499,7 @@ impl App {
                         | HumanGovernanceResponse::CompiledProjections { .. }
                         | HumanGovernanceResponse::ProposalCreationScope { .. }
                         | HumanGovernanceResponse::NegativeReviewEvidence { .. }
+                        | HumanGovernanceResponse::CompetingChoices { .. }
                         | HumanGovernanceResponse::SupportActionEligibility { .. }
                         | HumanGovernanceResponse::ProposalReview { .. }
                         | HumanGovernanceResponse::Export { .. },
@@ -541,6 +542,7 @@ impl App {
                     | HumanGovernanceResponse::MemoryPage { .. }
                     | HumanGovernanceResponse::ProposalCreationScope { .. }
                     | HumanGovernanceResponse::NegativeReviewEvidence { .. }
+                    | HumanGovernanceResponse::CompetingChoices { .. }
                     | HumanGovernanceResponse::SupportActionEligibility { .. }
                     | HumanGovernanceResponse::ProposalReview { .. }
                     | HumanGovernanceResponse::CompiledProjections { .. } => {
@@ -2597,7 +2599,8 @@ fn human_action_label(action: &evertrace_protocol::dto::HumanActionRequest) -> &
         | HumanActionRequest::WebNegativeRevision { .. }
         | HumanActionRequest::WebNegativeReview { .. }
         | HumanActionRequest::WebProcedureSuspend { .. }
-        | HumanActionRequest::WebMarkNewAttempt { .. } => "unavailable action",
+        | HumanActionRequest::WebMarkNewAttempt { .. }
+        | HumanActionRequest::WebResolveCompeting { .. } => "unavailable action",
     }
 }
 

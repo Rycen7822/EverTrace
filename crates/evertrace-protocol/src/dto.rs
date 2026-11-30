@@ -207,6 +207,16 @@ pub enum HumanReadRequest {
         expected_frontier: u64,
         expected_attempt_revision_id: RevisionId,
     },
+    WebCompetingChoices {
+        expected_frontier: u64,
+        expected_group_revision_id: RevisionId,
+    },
+    WebCompetingOutcome {
+        request_id: RequestId,
+        expected_frontier: u64,
+        expected_group_revision_id: RevisionId,
+        chosen_attempt_id: AttemptId,
+    },
     WebSupportActionEligibility {
         expected_validation_revision_id: RevisionId,
         expected_frontier: u64,
@@ -332,6 +342,10 @@ pub enum HumanActionRequest {
     },
     WebMarkNewAttempt {
         expected_attempt_revision_id: RevisionId,
+    },
+    WebResolveCompeting {
+        expected_group_revision_id: RevisionId,
+        chosen_attempt_id: AttemptId,
     },
     Proposal {
         proposal_id: RevisionProposalId,
@@ -553,6 +567,13 @@ pub struct HumanSupportDetail {
 pub struct HumanCompetingDetail {
     pub expected_group_revision_id: RevisionId,
     pub eligible_attempt_ids: Vec<AttemptId>,
+}
+
+impl HumanCompetingDetail {
+    fn validate(&self) -> bool {
+        (1..=64).contains(&self.eligible_attempt_ids.len())
+            && self.eligible_attempt_ids.windows(2).all(|pair| pair[0] < pair[1])
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -956,6 +977,9 @@ pub enum HumanGovernanceResponse {
     NegativeReviewEvidence {
         review: Option<Box<NegativeReviewEvidence>>,
     },
+    CompetingChoices {
+        selection: Option<HumanCompetingDetail>,
+    },
     SupportActionEligibility {
         replace: bool,
         deprecate: bool,
@@ -1160,7 +1184,8 @@ impl HumanGovernanceRequest {
                     | HumanActionRequest::WebNegativeRevision { .. }
                     | HumanActionRequest::WebNegativeReview { .. }
                     | HumanActionRequest::WebProcedureSuspend { .. }
-                    | HumanActionRequest::WebMarkNewAttempt { .. },
+                    | HumanActionRequest::WebMarkNewAttempt { .. }
+                    | HumanActionRequest::WebResolveCompeting { .. },
                 ..
             }
         )
@@ -1270,6 +1295,12 @@ impl HumanReadRequest {
             }
             | Self::WebMarkNewAttemptOutcome {
                 expected_frontier, ..
+            }
+            | Self::WebCompetingChoices {
+                expected_frontier, ..
+            }
+            | Self::WebCompetingOutcome {
+                expected_frontier, ..
             } => *expected_frontier != 0,
             Self::WebNegativeReviewOutcome {
                 expected_frontier,
@@ -1368,7 +1399,8 @@ impl HumanActionRequest {
             Self::NegativeReview { .. }
             | Self::WebNegativeRevision { .. }
             | Self::WebProcedureSuspend { .. }
-            | Self::WebMarkNewAttempt { .. } => true,
+            | Self::WebMarkNewAttempt { .. }
+            | Self::WebResolveCompeting { .. } => true,
             Self::WebNegativeReview { decision, .. } => *decision != NegativeReviewDecision::RequestRevision,
             Self::SupportReplacement { edited_payload, .. } => {
                 matches!(
@@ -1733,6 +1765,7 @@ impl HumanGovernanceResponse {
                             && choice.result_revisions.windows(2).all(|pair| pair[0] < pair[1])
                     })
             }),
+            Self::CompetingChoices { selection } => selection.as_ref().is_none_or(HumanCompetingDetail::validate),
             Self::SupportActionEligibility { replace, deprecate } => !*deprecate || *replace,
             Self::Action { result } => result.validate(),
             Self::Conflict {
@@ -1991,12 +2024,7 @@ impl HumanSnapshotItem {
                     && self.object_kind == "competing_attempt_group"
                     && self.revision_ref.as_deref()
                         == Some(detail.expected_group_revision_id.to_string().as_str())
-                    && !detail.eligible_attempt_ids.is_empty()
-                    && detail.eligible_attempt_ids.len() <= 64
-                    && detail
-                        .eligible_attempt_ids
-                        .windows(2)
-                        .all(|pair| pair[0] < pair[1])
+                    && detail.validate()
             })
             && self.forget_preview.as_ref().is_none_or(|preview| {
                 preview.deletion_generation > 0

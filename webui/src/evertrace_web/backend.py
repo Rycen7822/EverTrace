@@ -719,6 +719,28 @@ class Backend:
             reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
+    async def web_competing_choices(self, revision, frontier):
+        reply = await self._request({"kind": "web_competing_choices",
+            "expected_frontier": frontier, "expected_group_revision_id": revision})
+        if reply.get("kind") != "competing_choices":
+            raise BackendError("invalid_read_response")
+        selection = reply["selection"]
+        if selection is None:
+            return []
+        if selection["expected_group_revision_id"] != revision:
+            raise BackendError("invalid_read_response")
+        return selection["eligible_attempt_ids"]
+
+    async def web_competing(self, request_id, revision, attempt, frontier, *, lookup):
+        target = {"expected_group_revision_id": revision, "chosen_attempt_id": attempt}
+        if lookup:
+            reply = await self._request({"kind": "web_competing_outcome", "request_id": request_id,
+                "expected_frontier": frontier, **target})
+        else:
+            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": "web_resolve_competing", **target}}
+            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+        return proposal_action_result(reply)
+
     async def web_mark_new_attempt(self, request_id, revision, frontier, *, lookup):
         target = {"expected_attempt_revision_id": revision}
         if lookup:
@@ -884,7 +906,8 @@ class Backend:
                 if read["kind"] in ("web_acceptance_outcome", "web_proposal_disposition_outcome",
                                     "web_correction_outcome", "web_creation_outcome", "web_support_deprecation_outcome",
                                     "web_support_replacement_outcome", "web_procedure_suspend_outcome",
-                                    "web_negative_revision_outcome", "web_negative_review_outcome", "web_mark_new_attempt_outcome"):
+                                    "web_negative_revision_outcome", "web_negative_review_outcome",
+                                    "web_mark_new_attempt_outcome", "web_competing_outcome"):
                     return result
                 if result.get("kind") not in (
                     "state",
@@ -901,6 +924,7 @@ class Backend:
                     "proposal_creation_scope",
                     "support_action_eligibility",
                     "negative_review_evidence",
+                    "competing_choices",
                     "proposal_review",
                     "source_archive",
                     "conflict",

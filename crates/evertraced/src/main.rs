@@ -1219,6 +1219,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         )).await.map_err(map_human_error)?;
                                     HumanGovernanceResponse::Action { result: map_human_action(outcome) }
                                 }
+                                HumanReadRequest::WebCompetingChoices { expected_frontier, expected_group_revision_id } => {
+                                    if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
+                                    let selection = Box::pin(human_governance.with_session_report(retained_read_report)
+                                        .web_competing_choices(expected_frontier, expected_group_revision_id))
+                                        .await.map_err(map_human_error)?;
+                                    HumanGovernanceResponse::CompetingChoices { selection: selection.map(map_competing_detail) }
+                                }
+                                HumanReadRequest::WebCompetingOutcome {
+                                    request_id, expected_frontier, expected_group_revision_id, chosen_attempt_id,
+                                } => {
+                                    if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
+                                    let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
+                                        .reviewed_web_competing_outcome(
+                                            request_id, expected_frontier, expected_group_revision_id, chosen_attempt_id,
+                                        )).await.map_err(map_human_error)?;
+                                    HumanGovernanceResponse::Action { result: map_human_action(outcome) }
+                                }
                                 HumanReadRequest::WebProcedureSuspendOutcome { request_id, expected_frontier, expected_revision_id } => {
                                     if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
                                     let outcome = Box::pin(human_governance.with_session_report(retained_read_report)
@@ -1443,6 +1460,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             )
                                             .await
                                     }
+                                    HumanActionRequest::WebResolveCompeting { expected_group_revision_id, chosen_attempt_id } =>
+                                        Box::pin(human_governance.with_session_report(retained_read_report)
+                                            .submit_web_competing(
+                                                request_id, expected_frontier, expected_group_revision_id, chosen_attempt_id,
+                                            )
+                                        ).await,
                                     HumanActionRequest::ResolveCompetingSelected {
                                         expected_group_revision_id,
                                         chosen_attempt_id,
@@ -2241,6 +2264,13 @@ async fn dispose_web_review(
     Ok(outcome)
 }
 
+fn map_competing_detail(detail: EngineHumanCompetingDetail) -> HumanCompetingDetail {
+    HumanCompetingDetail {
+        expected_group_revision_id: detail.expected_group_revision_id,
+        eligible_attempt_ids: detail.eligible_attempt_ids,
+    }
+}
+
 fn map_human_page(page: evertrace_engine::HumanPage) -> HumanGovernanceResponse {
     HumanGovernanceResponse::Snapshot {
         diagnostics: page
@@ -2334,15 +2364,7 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                         deprecate_available,
                     },
                 ),
-                competing_detail: item.competing_detail.map(
-                    |EngineHumanCompetingDetail {
-                         expected_group_revision_id,
-                         eligible_attempt_ids,
-                     }| HumanCompetingDetail {
-                        expected_group_revision_id,
-                        eligible_attempt_ids,
-                    },
-                ),
+                competing_detail: item.competing_detail.map(map_competing_detail),
                 forget_preview: item.forget_preview.map(|preview| {
                     let EngineHumanForgetPreview {
                         target,

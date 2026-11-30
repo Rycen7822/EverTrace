@@ -2517,6 +2517,47 @@ impl HumanGovernanceService {
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        self.resolve_competing_inner(request_id, expected_frontier, expected_group_revision_id, chosen_attempt_id, None)
+            .await
+    }
+
+    pub async fn submit_web_competing(
+        &self,
+        request_id: RequestId,
+        frontier: u64,
+        revision: RevisionId,
+        attempt: AttemptId,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        let cause = web_competing_cause(frontier, revision, attempt);
+        self.resolve_competing_inner(request_id, frontier, revision, attempt, Some(&cause))
+            .await
+    }
+
+    pub async fn reviewed_web_competing_outcome(
+        &self,
+        request_id: RequestId,
+        frontier: u64,
+        revision: RevisionId,
+        attempt: AttemptId,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        let command_id = CommandId::from_uuid(request_id.as_uuid())
+            .map_err(|_| HumanGovernanceError::InvalidInput)?;
+        let cause = web_competing_cause(frontier, revision, attempt);
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        Ok(self
+            .competing_selection_receipt(command_id, frontier, revision, attempt, Some(&cause), deadline)
+            .await?
+            .unwrap_or(HumanActionOutcome::Unknown))
+    }
+
+    async fn resolve_competing_inner(
+        &self,
+        request_id: RequestId,
+        expected_frontier: u64,
+        expected_group_revision_id: RevisionId,
+        chosen_attempt_id: AttemptId,
+        cause: Option<&str>,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let command_id = CommandId::from_uuid(request_id.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
@@ -2526,6 +2567,7 @@ impl HumanGovernanceService {
                 expected_frontier,
                 expected_group_revision_id,
                 chosen_attempt_id,
+                cause,
                 deadline,
             )
         };
@@ -2538,6 +2580,7 @@ impl HumanGovernanceService {
                 expected_frontier,
                 expected_group_revision_id,
                 chosen_attempt_id,
+                cause,
                 deadline,
             )
             .await?;
@@ -2557,6 +2600,7 @@ impl HumanGovernanceService {
         expected_frontier: u64,
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
+        cause: Option<&str>,
         deadline: std::time::Instant,
     ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
         let Some(committed) = self
@@ -2567,15 +2611,20 @@ impl HumanGovernanceService {
         else {
             return Ok(None);
         };
-        let frontier = self
+        if committed.first_causation_id.as_deref() != cause {
+            return Ok(Some(HumanActionOutcome::Unknown));
+        }
+        let (frontier, _) = self
             .writer
-            .project()
+            .read_handle()
+            .state()
             .await
-            .map_err(|_| HumanGovernanceError::Store)?
-            .frontier;
+            .map_err(|_| HumanGovernanceError::Store)?;
         let source = expected_group_revision_id.to_string();
         let hidden = || {
-            if expected_frontier != frontier {
+            if cause.is_some() {
+                HumanActionOutcome::Unknown
+            } else if expected_frontier != frontier {
                 HumanActionOutcome::Conflict {
                     current_revision_ref: None,
                 }
@@ -2619,6 +2668,7 @@ impl HumanGovernanceService {
         expected_frontier: u64,
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
+        cause: Option<&str>,
         deadline: std::time::Instant,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let snapshot = self
@@ -2647,18 +2697,23 @@ impl HumanGovernanceService {
                 .competing_action_conflict(snapshot.frontier, current, deadline)
                 .await;
         }
-        let resolution = resolve_competing_selected(
+        use crate::work::WorkIdentityError;
+        let resolution = match resolve_competing_selected(
             work_command_context(request_id, self.effective_config_hash)?,
             &snapshot,
             expected_group_revision_id,
             chosen_attempt_id,
-        )
-        .map_err(|error| match error {
-            crate::work::WorkIdentityError::InvalidInput
-            | crate::work::WorkIdentityError::Conflict
-            | crate::work::WorkIdentityError::ScopeUnresolved => HumanGovernanceError::InvalidInput,
-            crate::work::WorkIdentityError::Store(_) => HumanGovernanceError::Store,
-        })?;
+        ) {
+            Ok(resolution) => resolution,
+            Err(WorkIdentityError::InvalidInput | WorkIdentityError::Conflict | WorkIdentityError::ScopeUnresolved) => {
+                return if cause.is_some() {
+                    Ok(COMPETING_ACTION_UNAVAILABLE)
+                } else {
+                    Err(HumanGovernanceError::InvalidInput)
+                };
+            }
+            Err(WorkIdentityError::Store(_)) => return Err(HumanGovernanceError::Store),
+        };
         let (group, command, objective_refs) = match resolution {
             CompetingSelectedResolution::Revision {
                 group,
@@ -2693,24 +2748,17 @@ impl HumanGovernanceService {
         {
             return Ok(COMPETING_ACTION_UNAVAILABLE);
         }
-        let mut audit_ordinals =
-            command
-                .events()
-                .iter()
-                .enumerate()
-                .filter_map(|(ordinal, event)| {
-                    matches!(
-                        &event.payload,
-                        JournalPayload::CompetingAttemptGroupRecorded(value)
-                            if value.competing_group_id == group.competing_group_id
-                                && value.revision_id == group.revision_id
-                    )
-                    .then_some(ordinal)
-                });
-        let audit_ordinal = audit_ordinals.next().ok_or(HumanGovernanceError::Store)?;
-        if audit_ordinals.next().is_some() {
+        let [event] = command.events() else {
             return Err(HumanGovernanceError::Store);
-        }
+        };
+        let command = if let Some(cause) = cause {
+            let mut event = event.clone();
+            event.causation_id = Some(cause.to_owned());
+            JournalCommand::new(command.command_id(), vec![event])
+                .map_err(|_| HumanGovernanceError::Store)?
+        } else {
+            command
+        };
         let outcome = match self
             .writer
             .commit_if_frontier(command, now_us()?, snapshot.frontier)
@@ -2751,13 +2799,30 @@ impl HumanGovernanceService {
         };
         let audit_event_ref = outcome
             .event_ids
-            .get(audit_ordinal)
+            .first()
             .cloned()
             .ok_or(HumanGovernanceError::Store)?;
         Ok(HumanActionOutcome::Applied {
             current_revision_ref: group.revision_id.to_string(),
             audit_event_ref,
         })
+    }
+
+    pub async fn web_competing_choices(
+        &self,
+        frontier: u64,
+        revision: RevisionId,
+    ) -> Result<Option<HumanCompetingDetail>, HumanGovernanceError> {
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        let Some(snapshot) = self.writer.current_objects_for_read(deadline).await
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(None);
+        };
+        if snapshot.frontier != frontier {
+            return Ok(None);
+        }
+        self.competing_detail(&snapshot, revision).await
     }
 
     async fn competing_detail(
@@ -5167,6 +5232,10 @@ fn web_negative_cause(
 
 fn web_mark_new_attempt_cause(frontier: u64, revision: RevisionId) -> String {
     format!("web-mark-new-attempt:{frontier}:{revision}")
+}
+
+fn web_competing_cause(frontier: u64, revision: RevisionId, attempt: AttemptId) -> String {
+    format!("web-competing-selection:{frontier}:{revision}:{attempt}")
 }
 
 fn web_procedure_suspend_cause(frontier: u64) -> String {

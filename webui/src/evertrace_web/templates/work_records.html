@@ -136,6 +136,19 @@
 {{ text_list('关联工作线（当前修订）', value.member_workstream_ids, record_kind='workstream') }}
 {{ text_list('比较对象', value.target_refs) }}
 <p>选定尝试：{{ value.selected_attempt_id or '未选定' }}</p>
+{% if competing_selection %}
+<section class="semantic-section" data-competing-selection>
+  <label>可选的尝试
+    <select data-competing-choice>
+      <option value="">请选择</option>
+      {% for attempt in competing_selection.choices %}<option value="{{ attempt }}">{{ attempt }}</option>{% endfor %}
+    </select>
+  </label>
+  <button type="button" class="button" data-submit-competing data-request-id="{{ competing_request_id }}"
+    data-revision="{{ value.revision_id }}" data-frontier="{{ competing_selection.frontier }}">选定路线</button>
+  <p class="muted">只记录这组路线的选择，不执行合入，也不补记验收。</p>
+</section>
+{% endif %}
 {{ text_list('部分集成的尝试（当前修订）', value.partially_integrated_attempt_ids, record_kind='attempt') }}
 <h3>候选快照</h3>
 {% for member in value.candidate_snapshot_refs %}
