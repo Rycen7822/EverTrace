@@ -1249,6 +1249,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         .await.map_err(map_human_error)?;
                                     HumanGovernanceResponse::Action { result: map_human_action(outcome) }
                                 }
+                                HumanReadRequest::WebMarkNewAttemptAvailability {
+                                    expected_frontier, expected_attempt_revision_id,
+                                } => {
+                                    if context.client_kind != ClientKind::Web { return Err(ErrorCode::Untrusted); }
+                                    let available = Box::pin(human_governance.with_session_report(retained_read_report)
+                                        .web_mark_new_attempt_available(expected_frontier, expected_attempt_revision_id))
+                                        .await.map_err(map_human_error)?;
+                                    HumanGovernanceResponse::MarkNewAttemptAvailability { available }
+                                }
                                 HumanReadRequest::WebMarkNewAttemptOutcome {
                                     request_id, expected_frontier, expected_attempt_revision_id,
                                 } => {

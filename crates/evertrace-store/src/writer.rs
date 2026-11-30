@@ -1737,6 +1737,18 @@ impl JournalWriter {
         .await
     }
 
+    pub fn mark_new_attempt_current(
+        &self,
+        revision: evertrace_domain::revision::RevisionId,
+    ) -> Result<Option<crate::projections::MarkNewAttemptCurrentView>, StoreError> {
+        let frontier = self.confirmed_admission_frontier()?;
+        let view = self.admission_state.mark_new_attempt_current(revision)?;
+        if self.confirmed_admission_frontier()? != frontier {
+            return Ok(None);
+        }
+        Ok(view)
+    }
+
     pub async fn memories_current_context(
         &self,
         after: Option<&str>,
@@ -2775,7 +2787,7 @@ impl JournalWriter {
             self.project_validated(false, ProjectionReturn::None)
                 .await?;
         }
-        let frontier = self.normal_search_admission_frontier()?;
+        let frontier = self.confirmed_admission_frontier()?;
         let scope = self.admission_state.scope_current_context(request)?;
         let mut rows = self.admission_state.normal_search_control_rows()?;
         if let Some(candidate) = candidate {
@@ -2801,7 +2813,7 @@ impl JournalWriter {
                 .normal_search_reference_rows(&scope_references, false)?,
         );
         normal_search_dedup_rows(&mut rows)?;
-        if self.normal_search_admission_frontier()? != frontier {
+        if self.confirmed_admission_frontier()? != frontier {
             return Err(StoreError::StoreCorrupt);
         }
         // Match `project_validated`'s post-read identity boundary without a
@@ -2815,16 +2827,9 @@ impl JournalWriter {
         })
     }
 
-    /// Bind ordinary Search's request-local admission facts without reopening
-    /// the entire objects projection. The exclusive writer has either kept a
-    /// fully validated stamp at this frontier, or retained a confirmed
-    /// successor proof for an append whose old objects input is unchanged.
-    /// Any uncertain append clears that proof before committing.
-    ///
-    /// SearchIndex still pins and checks the authoritative journal frontier
-    /// after its native read, so this does not treat the admission state as a
-    /// substitute for search-index freshness.
-    fn normal_search_admission_frontier(&self) -> Result<u64, StoreError> {
+    /// Read current admission facts without advancing a projection. A validated stamp or
+    /// confirmed append proves the admission frontier, not the freshness of other indexes.
+    fn confirmed_admission_frontier(&self) -> Result<u64, StoreError> {
         let stamp = self
             .projection_validation
             .lock()
@@ -2849,7 +2854,7 @@ impl JournalWriter {
         revision: &evertrace_domain::evidence::SourceRevision,
         descriptor_seq: u64,
     ) -> Result<Option<Vec<evertrace_domain::ids::SourceObservationId>>, StoreError> {
-        if self.normal_search_admission_frontier()? != frontier {
+        if self.confirmed_admission_frontier()? != frontier {
             return Ok(None);
         }
         if descriptor_seq == 0 || descriptor_seq > frontier {
@@ -2864,7 +2869,7 @@ impl JournalWriter {
                 .into_iter()
                 .collect()
         };
-        Ok((self.normal_search_admission_frontier()? == frontier).then_some(refs))
+        Ok((self.confirmed_admission_frontier()? == frontier).then_some(refs))
     }
 
     pub async fn passive_source_current_context(

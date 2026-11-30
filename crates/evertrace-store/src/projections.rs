@@ -677,7 +677,7 @@ pub struct AttemptCurrentView {
 pub struct MarkNewAttemptCurrentView {
     pub frontier: u64,
     pub source: Attempt,
-    pub existing_child: Option<Attempt>,
+    pub child_revision: Option<RevisionId>,
 }
 
 fn current_attempt_from_lineage(mut revisions: Vec<Attempt>) -> Result<Attempt, StoreError> {
@@ -876,106 +876,6 @@ impl AttemptCurrentView {
         }
         view.competing_groups.insert(group_id, group);
         Ok(view)
-    }
-}
-
-impl MarkNewAttemptCurrentView {
-    pub fn for_expected_source(
-        snapshot: &ProjectionSnapshot,
-        expected_revision_id: RevisionId,
-    ) -> Result<Option<Self>, StoreError> {
-        let expected_row_id = format!("object:work:attempt:{expected_revision_id}");
-        let Some(expected_row) = snapshot
-            .data_rows()
-            .find(|row| row.row_id == expected_row_id)
-        else {
-            return Ok(None);
-        };
-        let payload: JournalPayload = serde_json::from_str(
-            expected_row
-                .payload_json
-                .as_deref()
-                .ok_or(StoreError::StoreCorrupt)?,
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        let JournalPayload::AttemptRecorded(expected_attempt) = payload else {
-            return Err(StoreError::StoreCorrupt);
-        };
-        if expected_row.object_kind.as_deref() != Some("attempt")
-            || expected_row.object_id.as_deref()
-                != Some(expected_attempt.attempt_id.to_string().as_str())
-            || expected_attempt.revision_id != expected_revision_id
-            || expected_attempt.validate().is_err()
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let source_id = expected_attempt.attempt_id;
-        let source_ref = source_id.to_string();
-        let mut source_revisions = Vec::new();
-        let mut child_id: Option<AttemptId> = None;
-        for row in snapshot
-            .data_rows()
-            .filter(|row| row.object_kind.as_deref() == Some("attempt"))
-        {
-            let payload: JournalPayload = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(StoreError::StoreCorrupt)?,
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-            let JournalPayload::AttemptRecorded(value) = payload else {
-                return Err(StoreError::StoreCorrupt);
-            };
-            if row.row_id != format!("object:work:attempt:{}", value.revision_id) {
-                return Err(StoreError::StoreCorrupt);
-            }
-            if row.object_id.as_deref() == Some(source_ref.as_str()) {
-                if value.attempt_id != source_id {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                source_revisions.push(*value);
-            } else if value.revision_generation == 1
-                && value.predecessor_revision_id.is_none()
-                && value.resumes_from_attempt_id == Some(source_id)
-            {
-                child_id = Some(
-                    child_id.map_or(value.attempt_id, |current| current.min(value.attempt_id)),
-                );
-            }
-        }
-        let source = current_attempt_from_lineage(source_revisions)?;
-        let existing_child = if let Some(child_id) = child_id {
-            let child_ref = child_id.to_string();
-            let mut revisions = Vec::new();
-            for row in snapshot.data_rows().filter(|row| {
-                row.object_kind.as_deref() == Some("attempt")
-                    && row.object_id.as_deref() == Some(child_ref.as_str())
-            }) {
-                let payload: JournalPayload = serde_json::from_str(
-                    row.payload_json
-                        .as_deref()
-                        .ok_or(StoreError::StoreCorrupt)?,
-                )
-                .map_err(|_| StoreError::StoreCorrupt)?;
-                let JournalPayload::AttemptRecorded(value) = payload else {
-                    return Err(StoreError::StoreCorrupt);
-                };
-                if value.attempt_id != child_id
-                    || row.row_id != format!("object:work:attempt:{}", value.revision_id)
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                revisions.push(*value);
-            }
-            Some(current_attempt_from_lineage(revisions)?)
-        } else {
-            None
-        };
-        Ok(Some(Self {
-            frontier: snapshot.frontier,
-            source,
-            existing_child,
-        }))
     }
 }
 
@@ -14600,6 +14500,32 @@ impl JournalAdmissionState {
         }
     }
 
+    fn resumed_attempt(&self, source: AttemptId) -> Option<&Attempt> {
+        // The resume source is immutable. Current heads suffice and are ordered by Attempt ID.
+        self.attempts
+            .values()
+            .map(|(attempt, _)| attempt)
+            .find(|attempt| attempt.resumes_from_attempt_id == Some(source))
+    }
+
+    pub(crate) fn mark_new_attempt_current(
+        &self,
+        revision: RevisionId,
+    ) -> Result<Option<MarkNewAttemptCurrentView>, StoreError> {
+        let Some((picked, _)) = self.attempt_revisions.get(&revision) else {
+            return Ok(None);
+        };
+        let (source, _) = self
+            .attempts
+            .get(&picked.attempt_id)
+            .ok_or(StoreError::StoreCorrupt)?;
+        Ok(Some(MarkNewAttemptCurrentView {
+            frontier: self.frontier,
+            source: source.clone(),
+            child_revision: self.resumed_attempt(source.attempt_id).map(|child| child.revision_id),
+        }))
+    }
+
     fn validate_mark_new_attempt_command<'a>(
         &self,
         payloads: impl IntoIterator<Item = (&'a JournalPayload, SourceKind)>,
@@ -14640,11 +14566,7 @@ impl JournalAdmissionState {
                 .is_none_or(|(current, _)| current != source)
             || source.lifecycle_status != AttemptLifecycleStatus::Active
             || source.execution_status != AttemptExecutionStatus::Interrupted
-            || self.attempt_revisions.values().any(|(attempt, _)| {
-                attempt.revision_generation == 1
-                    && attempt.predecessor_revision_id.is_none()
-                    && attempt.resumes_from_attempt_id == Some(source.attempt_id)
-            })
+            || self.resumed_attempt(source.attempt_id).is_some()
         {
             return Err(StoreError::StoreCorrupt);
         }

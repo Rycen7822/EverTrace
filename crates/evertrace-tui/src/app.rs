@@ -499,6 +499,7 @@ impl App {
                         | HumanGovernanceResponse::CompiledProjections { .. }
                         | HumanGovernanceResponse::ReviewRecords { .. }
                         | HumanGovernanceResponse::ProposalCreationScope { .. }
+                        | HumanGovernanceResponse::MarkNewAttemptAvailability { .. }
                         | HumanGovernanceResponse::NegativeReviewEvidence { .. }
                         | HumanGovernanceResponse::CompetingChoices { .. }
                         | HumanGovernanceResponse::SupportActionEligibility { .. }
@@ -542,6 +543,7 @@ impl App {
                     | HumanGovernanceResponse::Search { .. }
                     | HumanGovernanceResponse::MemoryPage { .. }
                     | HumanGovernanceResponse::ProposalCreationScope { .. }
+                    | HumanGovernanceResponse::MarkNewAttemptAvailability { .. }
                     | HumanGovernanceResponse::NegativeReviewEvidence { .. }
                     | HumanGovernanceResponse::CompetingChoices { .. }
                     | HumanGovernanceResponse::SupportActionEligibility { .. }

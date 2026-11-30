@@ -751,6 +751,13 @@ class Backend:
             reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
+    async def web_mark_new_attempt_available(self, revision, frontier):
+        reply = await self._request({"kind": "web_mark_new_attempt_availability",
+            "expected_frontier": frontier, "expected_attempt_revision_id": revision})
+        if reply.get("kind") != "mark_new_attempt_availability" or type(reply.get("available")) is not bool:
+            raise BackendError("invalid_read_response")
+        return reply["available"]
+
     async def web_mark_new_attempt(self, request_id, revision, frontier, *, lookup):
         target = {"expected_attempt_revision_id": revision}
         if lookup:
@@ -936,6 +943,7 @@ class Backend:
                     "support_action_eligibility",
                     "negative_review_evidence",
                     "competing_choices",
+                    "mark_new_attempt_availability",
                     "proposal_review",
                     "source_archive",
                     "conflict",

@@ -132,6 +132,7 @@ async fn send_human(
             | HumanReadRequest::WebSupportReplacementOutcome { .. }
             | HumanReadRequest::WebSupportDeprecationOutcome { .. }
             | HumanReadRequest::WebProcedureSuspendOutcome { .. }
+            | HumanReadRequest::WebMarkNewAttemptAvailability { .. }
             | HumanReadRequest::WebMarkNewAttemptOutcome { .. }
             | HumanReadRequest::WebCompetingChoices { .. }
             | HumanReadRequest::WebCompetingOutcome { .. }

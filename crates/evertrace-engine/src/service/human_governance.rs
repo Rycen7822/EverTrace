@@ -52,7 +52,7 @@ use evertrace_store::{
     ObjectDeletionCurrentView, ObjectFamily, ObjectRow, ObjectRowClass, ObjectRowKind,
     ProjectionSnapshot, QUIESCED_BACKUP_ALGORITHM_REVISION, QUIESCED_BACKUP_CREATE_JOB_KIND,
     QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView, SemanticCurrentView, SourceKind,
-    projections::WEB_PROCEDURE_SUSPEND_REVISION,
+    projections::{MarkNewAttemptCurrentView, WEB_PROCEDURE_SUSPEND_REVISION},
 };
 
 use crate::{
@@ -2907,6 +2907,44 @@ impl HumanGovernanceService {
         .await
     }
 
+    pub async fn web_mark_new_attempt_available(
+        &self,
+        frontier: u64,
+        revision: RevisionId,
+    ) -> Result<bool, HumanGovernanceError> {
+        let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
+        let current = self.readable_mark_new_attempt(revision, deadline).await?;
+        Ok(current.is_some_and(|current| {
+            current.frontier == frontier
+                && matches!(
+                    select_mark_new_attempt(current, revision),
+                    MarkNewAttemptLookup::Available { .. }
+                )
+        }))
+    }
+
+    async fn readable_mark_new_attempt(
+        &self,
+        revision: RevisionId,
+        deadline: std::time::Instant,
+    ) -> Result<Option<MarkNewAttemptCurrentView>, HumanGovernanceError> {
+        let Some(current) = self
+            .writer
+            .mark_new_attempt_current(revision)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(None);
+        };
+        if !self
+            .work_action_record_readable(current.frontier, "attempt", &revision.to_string(), deadline)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(current))
+    }
+
     pub async fn submit_web_mark_new_attempt(
         &self,
         request_id: RequestId,
@@ -2956,7 +2994,6 @@ impl HumanGovernanceService {
                 request_id,
                 expected_frontier,
                 expected_attempt_revision_id,
-                &source,
                 cause,
                 deadline,
             )
@@ -3036,29 +3073,24 @@ impl HumanGovernanceService {
         request_id: RequestId,
         expected_frontier: u64,
         expected_attempt_revision_id: RevisionId,
-        source: &str,
         cause: Option<&str>,
         deadline: std::time::Instant,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if !self
-            .work_action_record_readable(snapshot.frontier, "attempt", source, deadline)
+        let Some(current) = self
+            .readable_mark_new_attempt(expected_attempt_revision_id, deadline)
             .await?
-        {
+        else {
             return Ok(ATTEMPT_ACTION_UNAVAILABLE);
-        }
-        if snapshot.frontier != expected_frontier {
+        };
+        let frontier = current.frontier;
+        if frontier != expected_frontier {
             return self
-                .attempt_action_conflict(&snapshot, expected_attempt_revision_id, deadline)
+                .attempt_action_conflict(current, expected_attempt_revision_id, deadline)
                 .await;
         }
         let resolution = mark_new_attempt(
             work_command_context(request_id, self.effective_config_hash)?,
-            &snapshot,
+            current,
             expected_attempt_revision_id,
             cause,
         )
@@ -3078,7 +3110,7 @@ impl HumanGovernanceService {
             } => {
                 let revision = current_revision_id.to_string();
                 if !self
-                    .work_action_record_readable(snapshot.frontier, "attempt", &revision, deadline)
+                    .work_action_record_readable(frontier, "attempt", &revision, deadline)
                     .await?
                 {
                     return Ok(ATTEMPT_ACTION_UNAVAILABLE);
@@ -3119,7 +3151,7 @@ impl HumanGovernanceService {
         }
         let outcome = match self
             .writer
-            .commit_if_frontier(command, now_us()?, snapshot.frontier)
+            .commit_if_frontier(command, now_us()?, frontier)
             .await
         {
             Ok(outcome) => outcome,
@@ -3130,19 +3162,14 @@ impl HumanGovernanceService {
                 });
             }
             Err(crate::WriterActorError::StaleFrontier) => {
-                let latest = self
-                    .writer
-                    .project()
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                if !self
-                    .work_action_record_readable(latest.frontier, "attempt", source, deadline)
+                let Some(latest) = self
+                    .readable_mark_new_attempt(expected_attempt_revision_id, deadline)
                     .await?
-                {
+                else {
                     return Ok(ATTEMPT_ACTION_UNAVAILABLE);
-                }
+                };
                 return self
-                    .attempt_action_conflict(&latest, expected_attempt_revision_id, deadline)
+                    .attempt_action_conflict(latest, expected_attempt_revision_id, deadline)
                     .await;
             }
             Err(_) => return Err(HumanGovernanceError::Store),
@@ -3358,20 +3385,26 @@ impl HumanGovernanceService {
 
     async fn attempt_action_conflict(
         &self,
-        snapshot: &ProjectionSnapshot,
+        current: MarkNewAttemptCurrentView,
         expected: RevisionId,
         deadline: std::time::Instant,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let current_revision_ref = current_attempt_revision(snapshot, expected);
-        if let Some(revision) = &current_revision_ref
-            && !self
-                .work_action_record_readable(snapshot.frontier, "attempt", revision, deadline)
-                .await?
+        let frontier = current.frontier;
+        let revision = match select_mark_new_attempt(current, expected) {
+            MarkNewAttemptLookup::Conflict { current_revision_id }
+            | MarkNewAttemptLookup::NoDelta { current_revision_id } => current_revision_id,
+            MarkNewAttemptLookup::Available { source } => source.revision_id,
+            MarkNewAttemptLookup::Unavailable { .. } => expected,
+        }
+        .to_string();
+        if !self
+            .work_action_record_readable(frontier, "attempt", &revision, deadline)
+            .await?
         {
             return Ok(ATTEMPT_ACTION_UNAVAILABLE);
         }
         Ok(HumanActionOutcome::Conflict {
-            current_revision_ref,
+            current_revision_ref: Some(revision),
         })
     }
 
@@ -6092,22 +6125,6 @@ fn current_competing_revision(
         CompetingSelectedLookup::Available(_) | CompetingSelectedLookup::Unavailable { .. } => {
             Some(expected_revision_id.to_string())
         }
-    }
-}
-
-fn current_attempt_revision(
-    snapshot: &ProjectionSnapshot,
-    expected_revision_id: RevisionId,
-) -> Option<String> {
-    match select_mark_new_attempt(snapshot, expected_revision_id).ok()? {
-        MarkNewAttemptLookup::Conflict {
-            current_revision_id,
-        }
-        | MarkNewAttemptLookup::NoDelta {
-            current_revision_id,
-        } => Some(current_revision_id.to_string()),
-        MarkNewAttemptLookup::Available { source } => Some(source.revision_id.to_string()),
-        MarkNewAttemptLookup::Unavailable { .. } => Some(expected_revision_id.to_string()),
     }
 }
 

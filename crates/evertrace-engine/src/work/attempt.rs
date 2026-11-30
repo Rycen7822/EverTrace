@@ -546,40 +546,37 @@ pub fn create_competing_group(
 }
 
 pub(crate) fn select_mark_new_attempt(
-    snapshot: &ProjectionSnapshot,
+    current: MarkNewAttemptCurrentView,
     expected_revision_id: RevisionId,
-) -> Result<MarkNewAttemptLookup, WorkIdentityError> {
-    let current = MarkNewAttemptCurrentView::for_expected_source(snapshot, expected_revision_id)?
-        .ok_or(WorkIdentityError::InvalidInput)?;
+) -> MarkNewAttemptLookup {
     if current.source.revision_id != expected_revision_id {
-        return Ok(MarkNewAttemptLookup::Conflict {
+        return MarkNewAttemptLookup::Conflict {
             current_revision_id: current.source.revision_id,
-        });
+        };
     }
-    if let Some(child) = current.existing_child {
-        return Ok(MarkNewAttemptLookup::NoDelta {
-            current_revision_id: child.revision_id,
-        });
+    if let Some(current_revision_id) = current.child_revision {
+        return MarkNewAttemptLookup::NoDelta { current_revision_id };
     }
     if current.source.lifecycle_status != AttemptLifecycleStatus::Active
         || current.source.execution_status != AttemptExecutionStatus::Interrupted
     {
-        return Ok(MarkNewAttemptLookup::Unavailable {
+        return MarkNewAttemptLookup::Unavailable {
             reason: "attempt_not_active_interrupted",
-        });
+        };
     }
-    Ok(MarkNewAttemptLookup::Available {
+    MarkNewAttemptLookup::Available {
         source: Box::new(current.source),
-    })
+    }
 }
 
 pub(crate) fn mark_new_attempt(
     context: WorkCommandContext,
-    snapshot: &ProjectionSnapshot,
+    current: MarkNewAttemptCurrentView,
     expected_revision_id: RevisionId,
     causation_id: Option<&str>,
 ) -> Result<MarkNewAttemptResolution, WorkIdentityError> {
-    let source = match select_mark_new_attempt(snapshot, expected_revision_id)? {
+    let frontier = current.frontier;
+    let source = match select_mark_new_attempt(current, expected_revision_id) {
         MarkNewAttemptLookup::Available { source } => source,
         MarkNewAttemptLookup::Conflict {
             current_revision_id,
@@ -606,7 +603,7 @@ pub(crate) fn mark_new_attempt(
         source.worktree_instance_ids.clone(),
         Vec::new(),
         source.strategy_contract.clone(),
-        snapshot.frontier,
+        frontier,
     )?;
     child.resume_event_refs = vec![source.revision_id.to_string()];
     let child = create_resume_attempt(child, &source, ResumeStateAssessment::Unknown)?;

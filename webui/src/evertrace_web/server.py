@@ -904,15 +904,9 @@ class App:
                                 result = {"kind": "conflict"}
                             else:
                                 attempt["verifier_results"] = verifiers
-                        if (result.get("items") and attempt and self.backend.confirmation_channel is not None
-                            and attempt["value"]["lifecycle_status"] == "active"
-                            and attempt["value"]["execution_status"] == "interrupted"):
-                            body_frontier, identity = result["read_boundary"]
-                            alias = await self.backend.read_record_window(item["object_ref"], None, data_identity=identity)
-                            page = alias.get("page", {})
-                            if (page.get("content_state") == "ready"
-                                and page["selection"]["revision_ref"] == item["revision_ref"]
-                                and page["state"]["frontier"] == body_frontier):
+                        if result.get("items") and attempt and self.backend.confirmation_channel is not None:
+                            body_frontier, _ = result["read_boundary"]
+                            if await self.backend.web_mark_new_attempt_available(item["revision_ref"], body_frontier):
                                 result["mark_new_frontier"] = body_frontier
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]

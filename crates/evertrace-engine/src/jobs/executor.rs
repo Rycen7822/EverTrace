@@ -1,4 +1,4 @@
-use evertrace_domain::ids::SourceObservationId;
+use evertrace_domain::{ids::SourceObservationId, revision::RevisionId};
 use evertrace_store::{
     BackupError, BackupSummary, CommitOutcome, CommittedCommand, DurableJob, JobStatus,
     JournalCommand, JournalWriter, ObjectDeletionCurrentView, ProjectionSnapshot,
@@ -6,7 +6,7 @@ use evertrace_store::{
     ReconciliationFrontier, RuntimeSchedulerView, ScopePurgeCurrentView,
     SessionCatalogCurrentContext, SessionImportContext, SessionImportPrefixPage,
     SessionImportPrefixRequest, SessionImportSelection, SourceObservationGuard,
-    SourceObservationRepositorySelector, StoreError,
+    SourceObservationRepositorySelector, StoreError, projections::MarkNewAttemptCurrentView,
 };
 use std::{
     collections::BTreeSet,
@@ -122,6 +122,10 @@ enum WriterRequest {
         reply: oneshot::Sender<
             Result<evertrace_store::projections::InboxCurrentContext, WriterActorError>,
         >,
+    },
+    MarkNewAttemptCurrent {
+        revision: RevisionId,
+        reply: oneshot::Sender<Result<Option<MarkNewAttemptCurrentView>, WriterActorError>>,
     },
     MemoriesCurrent {
         after: Option<String>,
@@ -1028,6 +1032,18 @@ impl WriterHandle {
                 include_negative_proofs,
                 reply,
             })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub(crate) async fn mark_new_attempt_current(
+        &self,
+        revision: RevisionId,
+    ) -> Result<Option<MarkNewAttemptCurrentView>, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::MarkNewAttemptCurrent { revision, reply })
             .await
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)?
@@ -2239,6 +2255,17 @@ async fn run_writer(
                     if fatal {
                         return Err(WriterActorError::Store);
                     }
+                }
+                WriterRequest::MarkNewAttemptCurrent { revision, reply } => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = writer
+                        .as_ref()
+                        .ok_or(WriterActorError::Stopped)?
+                        .mark_new_attempt_current(revision)
+                        .map_err(map_store_error);
+                    let _ = reply.send(result);
                 }
                 WriterRequest::MemoriesCurrent {
                     after,

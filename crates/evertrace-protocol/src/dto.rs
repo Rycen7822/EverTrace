@@ -199,6 +199,10 @@ pub enum HumanReadRequest {
         expected_frontier: u64,
         expected_revision_id: RevisionId,
     },
+    WebMarkNewAttemptAvailability {
+        expected_frontier: u64,
+        expected_attempt_revision_id: RevisionId,
+    },
     WebMarkNewAttemptOutcome {
         request_id: RequestId,
         expected_frontier: u64,
@@ -974,6 +978,9 @@ pub enum HumanGovernanceResponse {
     ProposalCreationScope {
         available: bool,
     },
+    MarkNewAttemptAvailability {
+        available: bool,
+    },
     NegativeReviewEvidence {
         review: Option<Box<NegativeReviewEvidence>>,
     },
@@ -1289,6 +1296,9 @@ impl HumanReadRequest {
                 expected_frontier, ..
             }
             | Self::WebProcedureSuspendOutcome {
+                expected_frontier, ..
+            }
+            | Self::WebMarkNewAttemptAvailability {
                 expected_frontier, ..
             }
             | Self::WebMarkNewAttemptOutcome {
@@ -1806,7 +1816,7 @@ impl HumanGovernanceResponse {
                     && confirmation_digest.as_deref().is_none_or(valid_hex)
                     && (confirmation_digest.is_some() == proposal.status.is_open())
             }
-            Self::ProposalCreationScope { .. } => true,
+            Self::ProposalCreationScope { .. } | Self::MarkNewAttemptAvailability { .. } => true,
             Self::NegativeReviewEvidence { review } => review.as_ref().is_none_or(|review| {
                 (review.status == ProcedureNegativeReviewStatus::Pending || review.choices.is_empty())
                     && review.choices.windows(2).all(|pair| pair[0].decision < pair[1].decision)
