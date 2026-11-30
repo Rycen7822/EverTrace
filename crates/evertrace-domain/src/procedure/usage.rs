@@ -6,7 +6,10 @@ use crate::{
         ScopeEffectId, TaskId, WorkBindingRevisionId, WorkstreamId, WorktreeId,
     },
     revision::RevisionId,
-    semantic::{ResultEvidence, ResultFailure, VerifierFailureCode, VerifierStatus},
+    semantic::{
+        EvidenceCompleteness, ResultEvidence, ResultFailure, ResultScope, VerifierFailureCode,
+        VerifierStatus,
+    },
     work::{Attempt, AttemptAdoptionStatus, AttemptExecutionStatus, AttemptVerification},
 };
 
@@ -349,11 +352,26 @@ pub fn classify_negative_fact(
         && has_verification
         && tied
         && results.iter().all(|result| {
-            result.failure.is_none()
-                && result
-                    .verifier_receipt
-                    .as_ref()
-                    .is_none_or(|receipt| receipt.status != VerifierStatus::Passed)
+            if result.failure.is_some() {
+                return false;
+            }
+            if result
+                .verifier_receipt
+                .as_ref()
+                .is_none_or(|receipt| receipt.status != VerifierStatus::Passed)
+            {
+                return true;
+            }
+            // A passed reparse establishes the measurement, not the target verdict.
+            let reference = result.revision_id.to_string();
+            results.len() == 1
+                && usage.stage == ProcedureUsageStage::Completion
+                && !usage.verification_operation_refs.is_empty()
+                && result.result_scope == ResultScope::Complete
+                && result.completeness == EvidenceCompleteness::Complete
+                && usage.evidence_refs.contains(&reference)
+                && attempt.parent_verification_refs.contains(&reference)
+                && attempt.outcome_refs.contains(&reference)
         })
     {
         Some(ProcedureNegativeFact::AdoptedAttemptFailed)

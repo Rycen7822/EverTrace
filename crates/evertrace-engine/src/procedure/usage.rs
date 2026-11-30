@@ -3740,7 +3740,10 @@ impl ProcedureUsageCurrentView {
         deadline: std::time::Instant,
     ) -> Result<Option<(ProcedureUsageAdvance, super::alignment::StageTrace)>, SemanticServiceError>
     {
-        use evertrace_domain::procedure::ProcedureUsageStage;
+        use evertrace_domain::{
+            procedure::{ProcedureTruth, ProcedureUsageStage},
+            work::{AttemptExecutionStatus, AttemptVerification},
+        };
         let usage_id = usage.procedure_usage_id;
         let draft = &self.procedures[&usage.procedure_revision_id].draft;
         let Some(episode) = attempt
@@ -3755,7 +3758,18 @@ impl ProcedureUsageCurrentView {
             episode,
             attempt.attempt_id,
         )?;
-        let (action, path_completed) = if draft.stage_alignment.is_some() {
+        let failed = attempt.verification == AttemptVerification::Failed
+            && attempt.execution_status != AttemptExecutionStatus::Interrupted
+            && attempt.failure_signature.is_some()
+            && usage.stage < ProcedureUsageStage::Completion;
+        let (action, path_completed) = if failed
+            && usage.action_aligned == ProcedureTruth::True
+            && matches!(validate_physical_usage(self, usage), Ok((true, Some(id))) if id == attempt.attempt_id)
+        {
+            // A terminal failure can leave the success path. Keep the
+            // already observed action while its actual bindings still agree.
+            (usage.action_operation_refs.clone(), false)
+        } else if draft.stage_alignment.is_some() {
             let Some((phase, windows)) = trace.action_windows(draft) else {
                 return Ok(None);
             };
@@ -3799,18 +3813,30 @@ impl ProcedureUsageCurrentView {
             scope_effect_refs: Vec::new(),
             evidence_refs: Vec::new(),
         };
-        // Reparse Passed alone is only metric integrity. The current Work
-        // verifier and its pinned completion expression must independently
-        // establish this exact acceptance boundary.
-        let complete = path_completed
-            && attempt.verification == evertrace_domain::work::AttemptVerification::Passed
-            && trace.current().is_some_and(|state| {
-                draft.completion_expr.evaluate(state, trace.previous()) == ConstraintTruth::True
-            });
-        if complete && !draft.done.verify.is_empty() {
+        // The Work verdict and reparse cover different things. A failed target
+        // may have a reproducible measurement without supporting an Outcome.
+        let completion = match attempt.verification {
+            AttemptVerification::Passed
+                if path_completed
+                    && trace.current().is_some_and(|state| {
+                        draft.completion_expr.evaluate(state, trace.previous())
+                            == ConstraintTruth::True
+                    }) =>
+            {
+                Some(ProcedureUsageStage::Outcome)
+            }
+            AttemptVerification::Failed if failed => Some(ProcedureUsageStage::Completion),
+            _ => None,
+        };
+        if let Some(stage) = completion
+            && !draft.done.verify.is_empty()
+        {
             for reference in &attempt.outcome_refs {
                 if let Ok(id) = reference.parse::<RevisionId>()
                     && let Some(result) = self.results.get(&id)
+                    && (stage == ProcedureUsageStage::Outcome
+                        || result.result_scope == evertrace_domain::semantic::ResultScope::Complete
+                            && attempt.parent_verification_refs.contains(reference))
                     && !self.results.values().any(|other| {
                         other.result_evidence_id == result.result_evidence_id
                             && self.result_seqs.get(&other.revision_id) > self.result_seqs.get(&id)
@@ -3840,8 +3866,12 @@ impl ProcedureUsageCurrentView {
                     merge_sorted(&mut request.verification_operation_refs, verification);
                 }
             }
+            if stage == ProcedureUsageStage::Completion && request.evidence_refs.len() > 1 {
+                request.evidence_refs.clear();
+                request.verification_operation_refs.clear();
+            }
             if !request.evidence_refs.is_empty() {
-                request.stage = ProcedureUsageStage::Outcome;
+                request.stage = stage;
                 request
                     .verification_episode_revision_ids
                     .push(episode.revision_id);

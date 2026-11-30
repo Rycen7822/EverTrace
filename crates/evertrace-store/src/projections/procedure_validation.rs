@@ -761,9 +761,63 @@ impl ProcedureRelationInputs<'_> {
                     run.run_id == result.experiment_run_id && run.attempt_id == Some(*attempt_id)
                 })
                 .ok_or(StoreError::StoreCorrupt)?;
-            let _ = run;
             if *seq <= exposure_watermark {
                 return Err(StoreError::StoreCorrupt);
+            }
+            if attempt.verification == AttemptVerification::Failed
+                && result.verifier_receipt.as_ref().is_some_and(|receipt| {
+                    receipt.status == evertrace_domain::semantic::VerifierStatus::Passed
+                })
+            {
+                // For a complete measurement of a failed target, recheck the
+                // same physical verifier at both live admission and replay.
+                self.validate_procedure_physical_usage(usage, as_of_seq, history)?;
+                if run.observability != RunObservability::Full
+                    || run.execution_status != RunExecutionStatus::Completed
+                    || run.contract_validity != RunContractValidity::Valid
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                let terminal_receipt = |id: &SourceObservationId| {
+                    let Some((observation, observation_seq)) = self.source_observations.get(id)
+                    else {
+                        return false;
+                    };
+                    let receipt_id = &observation.source_receipt_ref;
+                    *observation_seq < as_of_seq
+                        && run.terminal_evidence_refs.contains(receipt_id)
+                        && self.source_receipts.get(receipt_id).is_some_and(
+                            |(receipt, receipt_seq)| {
+                                *receipt_seq < as_of_seq
+                                    && receipt.source_observation_id == *id
+                                    && result.raw_cas_refs.iter().any(|cas| {
+                                        evertrace_domain::evidence::hex(&cas.as_digest())
+                                            == receipt.cas_ref
+                                    })
+                            },
+                        )
+                };
+                let bound = usage
+                    .verification_operation_refs
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        history
+                            .binding_before(*id, as_of_seq)
+                            .is_some_and(|(binding, _)| {
+                                binding.primary_binding.experiment_run_id == Some(run.run_id)
+                            })
+                    })
+                    .filter_map(|id| history.operation_before(id, as_of_seq))
+                    .any(|(operation, _)| {
+                        operation
+                            .result_source_observation_refs
+                            .iter()
+                            .any(terminal_receipt)
+                    });
+                if !bound {
+                    return Err(StoreError::StoreCorrupt);
+                }
             }
             results.push(result);
         }
