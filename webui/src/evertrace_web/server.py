@@ -52,7 +52,11 @@ SECURITY = {
     "Referrer-Policy": "no-referrer",
     "Connection": "close",
 }
-STATIC = {"/styles.css": ("styles.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
+STATIC = {
+    "/styles.css": ("styles.css", "text/css"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
 for name in (
     "IBMPlexSans-Regular.ttf",
     "IBMPlexSans-Medium.ttf",

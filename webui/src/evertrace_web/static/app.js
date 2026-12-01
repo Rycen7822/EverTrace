@@ -1356,11 +1356,19 @@ function renderExportResult() {
 async function loadSystemOverview(force = false) {
   if (!state.active || document.hidden || state.route !== "system") return;
   const container = $("system-overview");
-  if (!force && (state.configDirty || container.matches(":focus-within"))) return;
+  const active = document.activeElement;
+  const editing = active && container.contains(active) && active.matches("input, textarea, select");
+  if (!force && (state.configDirty || editing)) return;
   const res = await api("read", { kind: "system_diagnostics" });
   if (!state.active || document.hidden || state.route !== "system") return;
+  const saved = [
+    "repo-access-status", "config-feedback", "maintenance-feedback", "mgmt-outcome-status",
+  ].map((id) => [id, $(id)?.textContent || ""]);
   state.configDirty = false;
   fragmentInto(container, res.html);
+  for (const [id, text] of saved) {
+    if (text && $(id)) $(id).textContent = text;
+  }
   renderExportQueue();
   renderExportResult();
 }
@@ -2486,7 +2494,8 @@ $("system-overview").onclick = (event) => {
   const repoBtn = event.target.closest("[data-repo-access]");
   if (repoBtn && !repoBtn.disabled) {
     const row = repoBtn.closest("[data-repo-id]");
-    const frontier = $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
+    const frontier = state.frontier
+      || $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
     const action = repoBtn.dataset.repoAccess;
     const reqId = genUuidV7();
     const payload = {
@@ -2594,7 +2603,8 @@ $("system-overview").onclick = (event) => {
     });
   } else if (btn.id === "maintenance-backup-create" || btn.id === "maintenance-gc-collect" || btn.id === "maintenance-backup-verify") {
     const reqId = genUuidV7();
-    const frontier = $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier || state.frontier;
+    const frontier = state.frontier
+      || $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
     const jobKind = btn.id === "maintenance-backup-create" ? "create_backup"
       : btn.id === "maintenance-gc-collect" ? "collect_garbage" : "verify_backup";
     const payload = { request_id: reqId, frontier, job_kind: jobKind };
