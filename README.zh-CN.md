@@ -13,7 +13,7 @@ EverTrace 将获准采集的活动保存为可追溯的证据，在后台生成�
 - 采集受支持的宿主事件，导入获准读取的会话记录，保存在本地。
 - 使用配置好的后台 LLM，从来源记录生成摘要记忆。
 - 独立提议、复核可复用的方法；合格的未接受方法可作为明确标注“效果未验证”的参考被检索。
-- 通过 MCP 工具读取记忆，在终端 UI 中查看证据、提议和系统状态。
+- 通过 MCP 工具读取记忆，在本机 WebUI 或 CLI 中查看证据、提议和系统状态。
 - 按仓库、worktree、来源权限和删除状态限制访问，并在保存内容前进行秘密检测与保护。
 - 提供备份、恢复、导出，以及受约束的工作区恢复操作。
 
@@ -27,7 +27,7 @@ EverTrace 将获准采集的活动保存为可追溯的证据，在后台生成�
 |---|---|
 | [安装与首次使用](docs/getting-started.md) | 环境要求、编译、首次启动、宿主接入 |
 | [配置说明](docs/configuration.md) | 路径、模型凭据、预算、热重载 |
-| [使用方法](docs/usage.md) | 记忆流程、本机只读网页、MCP、TUI、会话导入 |
+| [使用方法](docs/usage.md) | 记忆流程、本机 WebUI、MCP、CLI、会话导入 |
 | [运维与隐私](docs/operations.md) | 数据处理、备份、恢复、升级、卸载 |
 | [故障排查](docs/troubleshooting.md) | 没有记忆、能力关闭、服务和编译错误 |
 | [架构与能力边界](docs/architecture.md) | 模块职责、证据含义与未交付能力 |
@@ -60,11 +60,11 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 ./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --daemon
 ```
 
-另开终端执行 `./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor` 或 `--tui`。旧 Rust Web 与其未提交扩展已回撤，当前 `--web` 已可在显式装配匹配组件后启动独立 Python 服务。旧来源/历史/比较的验收只属历史，不代表当前能力。Python 包已验证当前版本元数据浏览、后端种类/Atom 独立状态轴筛选、录入顺序分页及计数、语义正文、每次复验权限的原修订语义值分段读取（每段至多 8 KiB）与连接状态；计数不等于可读正文数量。正式 CLI exec/隔离组装和基础生命周期已验证；来源页、固定修订历史/比较、完整范围/搜索、原始来源/制品区间及最终资源验收仍待完成，原一次性链接、会话、只读与安全义务保留。核心工作流仍按[宿主接入和第一条记忆验证](docs/getting-started.md)操作。
+另开终端执行 `./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor` 或 `--web`。旧 TUI 与旧 Rust Web 页面层均已退役，当前 `--web` 在显式装配匹配组件后启动独立 Python 服务，Rust 内核继续持有业务后端与单 writer。未启动 Web 时，核心 CLI、MCP 与 daemon 不预加载 Web 资源，也不建立 Web worker、会话或轮询；Web 组件缺失时核心功能仍可正常运行。核心工作流仍按[宿主接入和第一条记忆验证](docs/getting-started.md)操作。
 
-### Web 架构迁移
+### Web 架构说明
 
-网页已采用独立、可选的 Python 呈现/服务组件，不内嵌 Rust HTTP 或页面资源，领域后端和单 writer 仍归 Rust。Python、模板和静态资源修改不应要求 Cargo；只有显式 `--web` 才启动 Python。未启动时核心 CLI/TUI/MCP/daemon 不应加载 Web 资源或建立 worker、会话、轮询，Web 组件缺失也不影响核心运行。当前基础只读竖切已验证 CLI/隔离装配、会话期限/多标签/真实隐藏/重连和短窗口三态回收；**完整功能与最终资源验收仍未完成**，详见[架构边界](docs/architecture.md)；已验证的显式组件组装见[开发说明](docs/development.md#独立-web-工程迁移中--independent-web-component-migration)，打开 Web 不自动安装依赖。
+网页采用独立、可选的 Python 管理应用与服务组件，不内嵌 Rust HTTP 或页面资源，领域后端与单 writer 仍归 Rust。Python、模板和静态资源修改不要求 Cargo；只有显式 `--web` 才启动 Python，打开 Web 不会自动安装依赖。已验证的显式组件组装见[开发说明](docs/development.md#独立-web-工程迁移中--independent-web-component-migration)。
 
 不要以 root 身份运行安装命令。安装会修改受管宿主配置，并可能启用用户服务；它是单独的一步，不包含在上述命令中。
 

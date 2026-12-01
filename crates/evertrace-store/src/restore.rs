@@ -925,10 +925,6 @@ impl RestoreCandidate {
         Ok(())
     }
 
-    pub async fn rebuild_projections(&self) -> Result<(), StoreError> {
-        self.writer.rebuild_restore_projections().await
-    }
-
     /// The adapter validates its own fixed roles after the root has moved. No
     /// server or worker is started while the original sibling lock remains held.
     pub async fn activate(

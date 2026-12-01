@@ -1,7 +1,6 @@
 use evertrace_domain::evidence::{
     EvidenceError, EvidenceSurface, InstructionAuthority, SourceArchiveMode, SourceInstanceId,
-    SourceObservation, SourceReceipt, SourceRevision, UnsupportedRecordClassification,
-    evidence_span_hash, hex,
+    SourceObservation, SourceReceipt, SourceRevision, evidence_span_hash, hex,
 };
 use evertrace_domain::query::is_searchable_object_kind;
 use std::sync::Arc;
@@ -1845,15 +1844,6 @@ pub fn build_evidence_surface(
     };
     surface.validate()?;
     Ok(Some(surface))
-}
-
-pub fn unsupported_surface_reason(classification: UnsupportedRecordClassification) -> &'static str {
-    match classification {
-        UnsupportedRecordClassification::UnknownRecordType => "unsupported_record_type",
-        UnsupportedRecordClassification::Reasoning => "reasoning_not_searchable",
-        UnsupportedRecordClassification::Binary => "binary_not_searchable",
-        UnsupportedRecordClassification::UnboundedToolOutput => "unbounded_tool_output",
-    }
 }
 
 fn canonicalize_text(value: &str) -> String {

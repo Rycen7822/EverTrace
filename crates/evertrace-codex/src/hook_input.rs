@@ -25,19 +25,6 @@ pub enum HookEventKind {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct NormalizedHookEvent {
-    pub evidence_ref: String,
-    pub event_kind: HookEventKind,
-    pub session_id: String,
-    pub lane_id: String,
-    pub native_request_id: Option<String>,
-    pub sequence: u64,
-    pub physical_execution_ordinal: u32,
-    pub protected_digest: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct HookActivationEvidence {
     pub wiring_detected: bool,
     pub trusted: bool,

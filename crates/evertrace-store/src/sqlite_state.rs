@@ -502,9 +502,7 @@ impl SqliteState {
         Ok(())
     }
 
-    // ------------------------------------------------------------------
     // Journal family
-    // ------------------------------------------------------------------
 
     pub(crate) fn journal_epoch(&self) -> u64 {
         self.journal_epoch
@@ -1066,9 +1064,7 @@ impl SqliteState {
         Ok(())
     }
 
-    // ------------------------------------------------------------------
     // Objects family
-    // ------------------------------------------------------------------
 
     pub(crate) fn object_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
         self.with_connection(read_object_rows)
@@ -1427,9 +1423,7 @@ impl SqliteState {
         Ok(())
     }
 
-    // ------------------------------------------------------------------
     // Relations family
-    // ------------------------------------------------------------------
 
     pub(crate) fn relation_rows(&self) -> Result<Vec<RelationProjectionRow>, StoreError> {
         self.with_connection(read_relation_rows)
@@ -1521,9 +1515,7 @@ impl SqliteState {
         Ok(())
     }
 
-    // ------------------------------------------------------------------
     // Lifecycle and identity
-    // ------------------------------------------------------------------
 
     /// WAL checkpoint followed by an actual connection close. Used by the
     /// quiesced backup path before the caller copies the closed database file.

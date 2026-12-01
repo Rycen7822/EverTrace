@@ -52,12 +52,6 @@ pub enum AutoresearchResolution<T> {
     Revision(Box<T>),
 }
 
-#[derive(Debug)]
-pub struct AutoresearchCommandRevision<T> {
-    pub value: Box<T>,
-    pub command: JournalCommand,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AutoresearchCommandContext {
     pub command_id: CommandId,
@@ -7550,17 +7544,6 @@ impl ResultEvidenceService {
         Ok(result)
     }
 
-    pub fn parse_command(
-        &self,
-        context: AutoresearchCommandContext,
-        run: &ExperimentRun,
-        request: ResultParseRequest,
-    ) -> Result<(ResultEvidence, JournalCommand), AutoresearchError> {
-        let result = self.parse(run, request)?;
-        let command = self.validated_command(context, run, &result)?;
-        Ok((result, command))
-    }
-
     pub fn extend(
         &self,
         run: &ExperimentRun,
@@ -7671,41 +7654,6 @@ impl ResultEvidenceService {
             .validate_successor(&next)
             .map_err(|_| AutoresearchError::InvalidInput)?;
         Ok(AutoresearchResolution::Revision(Box::new(next)))
-    }
-
-    pub fn verify_command(
-        &self,
-        context: AutoresearchCommandContext,
-        run: &ExperimentRun,
-        current: &ResultEvidence,
-        created_at_us: i64,
-    ) -> Result<Option<AutoresearchCommandRevision<ResultEvidence>>, AutoresearchError> {
-        match self.verify(run, current, created_at_us)? {
-            AutoresearchResolution::NoDelta => Ok(None),
-            AutoresearchResolution::Revision(value) => {
-                let command = self.validated_command(context, run, &value)?;
-                Ok(Some(AutoresearchCommandRevision { value, command }))
-            }
-        }
-    }
-
-    fn validated_command(
-        &self,
-        context: AutoresearchCommandContext,
-        run: &ExperimentRun,
-        result: &ResultEvidence,
-    ) -> Result<JournalCommand, AutoresearchError> {
-        require_result_run(run, result)?;
-        self.read_all(&result.raw_cas_refs)?;
-        result
-            .validate()
-            .map_err(|_| AutoresearchError::InvalidInput)?;
-        payload_command(
-            context,
-            vec![JournalPayload::ResultEvidenceRecorded(Box::new(
-                result.clone(),
-            ))],
-        )
     }
 
     fn read_all(&self, refs: &[CasId]) -> Result<Vec<Vec<u8>>, AutoresearchError> {
@@ -8106,16 +8054,6 @@ impl ArtifactService {
         Ok(artifact)
     }
 
-    pub fn create_command(
-        &self,
-        context: AutoresearchCommandContext,
-        revision: ArtifactRevision,
-    ) -> Result<(WorkArtifact, JournalCommand), AutoresearchError> {
-        let artifact = self.create(revision)?;
-        let command = self.validated_command(context, &artifact)?;
-        Ok((artifact, command))
-    }
-
     pub fn create_for_run_command(
         &self,
         context: AutoresearchCommandContext,
@@ -8171,21 +8109,6 @@ impl ArtifactService {
         Ok(AutoresearchResolution::Revision(Box::new(next)))
     }
 
-    pub fn revise_command(
-        &self,
-        context: AutoresearchCommandContext,
-        current: &WorkArtifact,
-        revision: ArtifactRevision,
-    ) -> Result<Option<AutoresearchCommandRevision<WorkArtifact>>, AutoresearchError> {
-        match self.revise(current, revision)? {
-            AutoresearchResolution::NoDelta => Ok(None),
-            AutoresearchResolution::Revision(value) => {
-                let command = self.validated_command(context, &value)?;
-                Ok(Some(AutoresearchCommandRevision { value, command }))
-            }
-        }
-    }
-
     fn prepare_revision(&self, revision: &mut ArtifactRevision) -> Result<(), AutoresearchError> {
         if revision.scope == ArtifactScope::Global
             || revision.payload_status == ArtifactPayloadStatus::SourcePurged
@@ -8211,30 +8134,6 @@ impl ArtifactService {
             revision.content_fingerprint = None;
         }
         Ok(())
-    }
-
-    fn validated_command(
-        &self,
-        context: AutoresearchCommandContext,
-        artifact: &WorkArtifact,
-    ) -> Result<JournalCommand, AutoresearchError> {
-        if artifact.revision.scope == ArtifactScope::Global
-            || artifact.revision.payload_status == ArtifactPayloadStatus::SourcePurged
-        {
-            return Err(AutoresearchError::UnsupportedArtifactAuthority);
-        }
-        if let Some(id) = artifact.revision.content_blob_ref {
-            read_cas(&self.cas, &id)?;
-        }
-        artifact
-            .validate()
-            .map_err(|_| AutoresearchError::InvalidInput)?;
-        payload_command(
-            context,
-            vec![JournalPayload::WorkArtifactRecorded(Box::new(
-                artifact.clone(),
-            ))],
-        )
     }
 }
 

@@ -116,13 +116,6 @@ impl RepositoryCurrentView {
         Ok(view)
     }
 
-    pub fn worktrees_of(&self, repository_id: RepositoryId) -> Vec<&WorktreeInstance> {
-        self.worktrees
-            .values()
-            .filter(|worktree| worktree.repository_instance_id == repository_id)
-            .collect()
-    }
-
     /// Admin (`gitdir`) paths of non-terminal worktrees, passed to the probe
     /// so removal can only be declared on positive evidence.
     pub fn known_admin_paths(&self) -> Vec<String> {

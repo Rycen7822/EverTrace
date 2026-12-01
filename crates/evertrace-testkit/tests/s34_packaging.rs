@@ -1074,6 +1074,7 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
     )
     .unwrap();
     let reference = atom.atom_id.to_string();
+    let revision_reference = atom.revision_id.to_string();
     repository.validate().unwrap();
     atom.validate().unwrap();
     let mut writer = evertrace_engine::open_writer(&paths.data_root)
@@ -1239,12 +1240,17 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
             let items = result["items"]["evidence"].as_array().unwrap();
             if target <= 1 {
                 assert!(items.is_empty() && result["truncated"] == true);
+                let expected = if index == 1 {
+                    &revision_reference
+                } else {
+                    &reference
+                };
                 assert!(
                     result["next_refs"]
                         .as_array()
                         .unwrap()
-                        .contains(&json!(reference)),
-                    "action_index={index} target={target} expected_ref={reference} actual={result}"
+                        .contains(&json!(expected)),
+                    "action_index={index} target={target} expected_ref={expected} actual={result}"
                 );
             } else {
                 assert!(!items.is_empty(), "{result}");
@@ -1272,7 +1278,11 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
         if (search, get) == (1_200, 2_400) {
             fs::write(&paths.host_config, host_trust("untrusted")).unwrap();
             let denied = run_mcp();
-            for (index, status) in [(1, "no_match"), (2, "not_found"), (3, "not_found")] {
+            for (index, status, warning) in [
+                (1, "untrusted", "repository_read_restricted"),
+                (2, "not_found", "source_read_restricted"),
+                (3, "not_found", "source_read_restricted"),
+            ] {
                 let result = &denied[index]["result"]["structuredContent"];
                 assert_eq!(result["status"], status, "{result}");
                 assert!(
@@ -1287,7 +1297,7 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
                     result["warnings"]
                         .as_array()
                         .unwrap()
-                        .contains(&json!("source_read_restricted")),
+                        .contains(&json!(warning)),
                     "{result}"
                 );
             }

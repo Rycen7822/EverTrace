@@ -16,7 +16,6 @@ use crate::{
 
 use super::RepositoryError;
 
-pub const RECOVERY_CONTRACT_VERSION: u32 = 1;
 pub const SUPPORTED_MUTATION_DOMAIN: &str = "supported_codex_local_mutators";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

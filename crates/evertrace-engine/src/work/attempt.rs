@@ -74,13 +74,6 @@ fn attempt_command_with_source(
     JournalCommand::new(context.command_id, vec![event]).map_err(Into::into)
 }
 
-fn group_command(
-    context: WorkCommandContext,
-    group: CompetingAttemptGroup,
-) -> Result<JournalCommand, WorkIdentityError> {
-    group_command_with_source(context, group, SourceKind::System)
-}
-
 fn group_command_with_source(
     context: WorkCommandContext,
     group: CompetingAttemptGroup,
@@ -430,24 +423,6 @@ pub fn record_objective_verification(
     Ok(AttemptResolution::Revision(Box::new(next)))
 }
 
-pub fn supersede_attempt(
-    current: &Attempt,
-    evidence_refs: Vec<String>,
-    source_watermark: u64,
-) -> Result<AttemptResolution<Attempt>, WorkIdentityError> {
-    if current.lifecycle_status == AttemptLifecycleStatus::Superseded
-        && current.supersede_evidence_refs == evidence_refs
-    {
-        return Ok(AttemptResolution::NoDelta);
-    }
-    let mut next = successor(current, source_watermark)?;
-    next.lifecycle_status = AttemptLifecycleStatus::Superseded;
-    next.supersede_evidence_refs = evidence_refs;
-    next.validate()
-        .map_err(|_| WorkIdentityError::InvalidInput)?;
-    Ok(AttemptResolution::Revision(Box::new(next)))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn resume_same_attempt(
     current: &Attempt,
@@ -544,17 +519,6 @@ pub fn compose_attempt(
         .validate()
         .map_err(|_| WorkIdentityError::InvalidInput)?;
     Ok(attempt)
-}
-
-pub fn create_competing_group(
-    context: WorkCommandContext,
-    group: CompetingAttemptGroup,
-) -> Result<JournalCommand, WorkIdentityError> {
-    if group.revision_generation != 1 || group.resolution_status != CompetingResolutionStatus::Open
-    {
-        return Err(WorkIdentityError::InvalidInput);
-    }
-    group_command(context, group)
 }
 
 pub(crate) fn select_mark_new_attempt(
@@ -719,37 +683,4 @@ pub fn new_attempt(
         .validate()
         .map_err(|_| WorkIdentityError::InvalidInput)?;
     Ok(attempt)
-}
-
-pub fn record_attempt_and_group(
-    context: WorkCommandContext,
-    attempts: Vec<Attempt>,
-    group: CompetingAttemptGroup,
-) -> Result<JournalCommand, WorkIdentityError> {
-    for attempt in &attempts {
-        attempt
-            .validate()
-            .map_err(|_| WorkIdentityError::InvalidInput)?;
-    }
-    group
-        .validate()
-        .map_err(|_| WorkIdentityError::InvalidInput)?;
-    let events = attempts
-        .into_iter()
-        .map(|attempt| {
-            JournalEventDraft::runtime(
-                context.occurred_at_us,
-                context.effective_config_hash,
-                context.algorithm_revision,
-                JournalPayload::AttemptRecorded(Box::new(attempt)),
-            )
-        })
-        .chain(std::iter::once(JournalEventDraft::runtime(
-            context.occurred_at_us,
-            context.effective_config_hash,
-            context.algorithm_revision,
-            JournalPayload::CompetingAttemptGroupRecorded(Box::new(group)),
-        )))
-        .collect();
-    JournalCommand::new(context.command_id, events).map_err(Into::into)
 }

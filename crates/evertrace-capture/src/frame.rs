@@ -440,23 +440,16 @@ pub fn scan_frames(bytes: &[u8]) -> Result<FrameScan, SpoolFrameError> {
         {
             return Err(SpoolFrameError::Corrupt);
         }
-        let (
-            protocol_version,
-            spool_generation,
-            spool_record_id,
-            source_observation_id,
-            cas_refs,
-            payload_length,
-        ) = decode_header(header_bytes)?;
+        let header = decode_header(header_bytes)?;
         let record = SpoolRecord {
-            spool_generation,
-            spool_record_id,
-            source_observation_id,
-            cas_refs,
+            spool_generation: header.spool_generation,
+            spool_record_id: header.spool_record_id,
+            source_observation_id: header.source_observation_id,
+            cas_refs: header.cas_refs,
             record_body: body.to_vec(),
         };
-        if protocol_version != SPOOL_FRAME_VERSION
-            || payload_length != body_length_u64
+        if header.protocol_version != SPOOL_FRAME_VERSION
+            || header.payload_length != body_length_u64
             || validate_record(&record).is_err()
         {
             return Err(SpoolFrameError::Corrupt);
@@ -481,10 +474,16 @@ fn put_string(output: &mut Vec<u8>, value: &str) -> Result<(), SpoolFrameError> 
     Ok(())
 }
 
-#[allow(clippy::type_complexity)]
-fn decode_header(
-    bytes: &[u8],
-) -> Result<(u16, u64, String, String, Vec<String>, u64), SpoolFrameError> {
+struct DecodedHeader {
+    protocol_version: u16,
+    spool_generation: u64,
+    spool_record_id: String,
+    source_observation_id: String,
+    cas_refs: Vec<String>,
+    payload_length: u64,
+}
+
+fn decode_header(bytes: &[u8]) -> Result<DecodedHeader, SpoolFrameError> {
     let mut cursor = Cursor::new(bytes);
     let protocol_version = cursor.u16()?;
     let spool_generation = cursor.u64()?;
@@ -504,14 +503,14 @@ fn decode_header(
     if !cursor.remaining().is_empty() {
         return Err(SpoolFrameError::Corrupt);
     }
-    Ok((
+    Ok(DecodedHeader {
         protocol_version,
         spool_generation,
         spool_record_id,
         source_observation_id,
         cas_refs,
         payload_length,
-    ))
+    })
 }
 
 struct Cursor<'a> {

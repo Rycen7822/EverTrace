@@ -53,9 +53,6 @@ impl IncrementalSegmentationStep {
     pub const fn started_new_burst(&self) -> bool {
         self.burst.started_new()
     }
-    pub const fn meaningful_new_burst(&self) -> bool {
-        self.burst.meaningful_new()
-    }
     pub const fn boundary_status(&self) -> BoundaryStatus {
         self.detector.boundary_status()
     }

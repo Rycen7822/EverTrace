@@ -1468,8 +1468,6 @@ pub enum ArtifactActor {
     WorkEpisode(WorkEpisodeId),
 }
 
-pub type ArtifactProducer = ArtifactActor;
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactRevision {

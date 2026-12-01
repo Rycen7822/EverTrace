@@ -21,7 +21,7 @@ This describes the code, not completed real-data migration or release qualificat
 - Capture supported host events and import permitted session records into local storage.
 - Produce source-backed summaries with a configured background LLM.
 - Independently propose and review reusable methods; expose eligible unaccepted methods as explicitly unverified references.
-- Read memory through an MCP tool; inspect evidence, proposals and system state in a terminal UI.
+- Read memory through an MCP tool; inspect evidence, proposals and system state in the local WebUI or CLI.
 - Apply repository/worktree scope, source permissions, secret protection and deletion checks.
 - Provide backup, restore, export and guarded recovery operations.
 
@@ -35,7 +35,7 @@ The guides are bilingual; command blocks are shared between Chinese and English 
 |---|---|
 | [Getting started](docs/getting-started.md) | Requirements, build, first launch, host integration |
 | [Configuration](docs/configuration.md) | Paths, model credentials, budgets, reload |
-| [Usage](docs/usage.md) | Memory workflow, local read-only WebUI, MCP, TUI, session import |
+| [Usage](docs/usage.md) | Memory workflow, local WebUI, MCP, CLI, session import |
 | [Operations and privacy](docs/operations.md) | Data handling, backup, restore, upgrade, uninstall |
 | [Troubleshooting](docs/troubleshooting.md) | Missing memory, disabled gates, service and build failures |
 | [Architecture and limitations](docs/architecture.md) | Component responsibilities and actual capability boundaries |
@@ -70,57 +70,19 @@ Check that LLM processing is disabled; an existing file was not replaced. Then s
 
 In a second terminal, run `./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor` or `--web`.
 
-The former Rust Web implementation and its uncommitted extensions have been rolled back. `--web` now starts the independent Python service when its matching optional component has been explicitly assembled.
-
-Old Rust source/history/comparison logs are historical evidence, not proof of this implementation.
-
-The Python package supports current-only metadata browsing, native kind/Atom-axis filters, recording-order pages/counts and half-open windows on the current revision's native journal event or ingestion time.
-
-These windows are not source-message or generated time.
-
-The typed Task/Repository/Worktree directory supports explicit scopes and opt-in Global assets.
-
-Readable records have permission-checked stored titles/excerpts with explicit summary provenance, semantic details and original-revision semantic ranges of at most 8 KiB.
-
-Same-object history pages bind their continuations to the source and frontier, and reopen exact versions with fresh access checks.
-
-Native comparison reads two exact revisions of one logical memory and rechecks both sides.
-
-Its bounded fields distinguish missing, null and oversized values; full values link to exact semantic ranges.
-
-Native source/dependency links preserve the selected revision on return, while protected textual archives use exact-source 8 KiB ranges with native CAS verification.
-
-Counts describe metadata records, not readable bodies.
-
-Scope-directory reads use finite native candidate windows and direct source cohorts.
-
-Memory-page selection filters and counts borrowed canonical records before materializing the selected page.
-
-Previews, history and content still have separate full-snapshot costs; these changes do not qualify all large-corpus reads or resource use.
-
-The read-only source directory preserves distinct source instances per logical session.
-
-It shows recorded access/import status, archive watermarks and the current job without scanning, approving or importing sources.
-
-Readers can select retained exact archive revisions, page indexed records with sequence windows and fresh read gates, then open protected content and return to the original page without caching bodies or substituting current revisions.
-
-Formal CLI exec, isolated assembly and the basic lifecycle are verified. Further record filters, complete lineage links, full scopes/search, non-text/capture/artifact ranges and final resource acceptance remain pending. The one-time-link, session and read-only security requirements remain mandatory.
+The legacy TUI and embedded Rust Web page layer have been retired. `--web` starts the independent Python management application when its matching optional component has been explicitly assembled, while Rust retains the authoritative backend and single writer.
 
 Follow the [host setup and first-memory walkthrough](docs/getting-started.md) for the retained core workflow.
 
-### Web architecture migration
+### Web architecture
 
-Web uses an independent optional Python presentation/service component, not embedded Rust HTTP or page assets.
+Web uses an independent optional Python management application and service component, not embedded Rust HTTP or page assets. Rust retains the business backend and single writer.
 
-Rust retains the business backend and single writer.
+Templates/static assets and Python Web edits do not require Cargo; only explicit `--web` starts Python, and opening Web never installs dependencies.
 
-Templates/static assets and Python Web edits must not require Cargo; only explicit `--web` starts Python.
+Without Web, core CLI/MCP/daemon do not preload Web resources or start its worker/sessions/pollers, and work with the Web component absent.
 
-Without Web, core CLI/TUI/MCP/daemon must not preload Web resources or start its worker/sessions/pollers, and must work with the Web component absent.
-
-The current basic read-only slice has CLI/isolated-assembly, shared-session/expiry/visibility/reconnect and short-window three-state reclamation evidence. **Full functionality and final resource acceptance remain incomplete**; see [architecture](docs/architecture.md).
-
-See [development assembly](docs/development.md#独立-web-工程迁移中--independent-web-component-migration) for the verified explicit optional-component build; opening Web never installs dependencies.
+See [development assembly](docs/development.md#独立-web-工程迁移中--independent-web-component-migration) for the explicit optional-component build.
 
 ### Installation package
 
@@ -128,7 +90,7 @@ The Rust core build above produces four executables in `target/debug/` (not a co
 
 | Program | Purpose |
 |---|---|
-| `evertrace` | General CLI, diagnostics, administration and TUI; also provides the `--mcp` mode. |
+| `evertrace` | General CLI, diagnostics, administration and `--web` launcher; also provides the `--mcp` mode. |
 | `evertrace-mcp` | Dedicated stdio MCP transport used by new managed host wiring; accepts the `--mcp` mode only. |
 | `evertraced` | Daemon and sole runtime writer. |
 | `evertrace-hook` | Synchronous host capture entry point. |

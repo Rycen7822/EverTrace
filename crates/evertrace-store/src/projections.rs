@@ -2968,10 +2968,6 @@ fn procedure_repository(value: &ProcedureRevision) -> Option<RepositoryId> {
     }
 }
 
-pub fn inbox_payload_actionable(payload: &JournalPayload) -> bool {
-    InboxCandidate::from_payload(payload).is_some_and(|value| value.actionable())
-}
-
 pub fn inbox_review_reason(
     payload: &JournalPayload,
 ) -> Option<evertrace_domain::query::InboxReviewReason> {

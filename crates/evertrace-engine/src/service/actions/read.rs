@@ -208,17 +208,23 @@ impl McpActionService {
         mut scope: NormalSearchScope,
         query: String,
     ) -> Pin<Box<dyn Future<Output = Result<McpServiceResult, McpServiceError>> + Send + '_>> {
+        const MAX_NORMAL_SEARCH_RETRIES: u8 = 4;
         Box::pin(async move {
-            let mut retried_anchor = false;
+            let mut remaining_retries = MAX_NORMAL_SEARCH_RETRIES;
             loop {
                 // Drop the first read future before retrying against the same deadline on the refreshed scope.
-                match Box::pin(self.normal_search_inner(request_id, scope, &query, retried_anchor))
-                    .await?
+                match Box::pin(self.normal_search_inner(
+                    request_id,
+                    scope,
+                    &query,
+                    remaining_retries > 0,
+                ))
+                .await?
                 {
                     NormalSearchAttempt::Done(result) => return Ok(result),
                     NormalSearchAttempt::Retry(next) => {
                         scope = *next;
-                        retried_anchor = true;
+                        remaining_retries -= 1;
                     }
                 }
             }
@@ -230,7 +236,7 @@ impl McpActionService {
         request_id: RequestId,
         scope: NormalSearchScope,
         query: &str,
-        retried_anchor: bool,
+        can_retry: bool,
     ) -> Result<NormalSearchAttempt, McpServiceError> {
         let ready = |result| Ok(NormalSearchAttempt::Done(result));
         let now = unix_time_us_for_mcp();
@@ -816,7 +822,7 @@ impl McpActionService {
                     .then_some("read_access_frontier_changed")
             });
             if fresh_anchor.as_ref() != Some(&scope.anchor) || changed_frontier.is_some() {
-                if !retried_anchor && let Some(anchor) = fresh_anchor {
+                if can_retry && let Some(anchor) = fresh_anchor {
                     return Ok(NormalSearchAttempt::Retry(Box::new(NormalSearchScope {
                         anchor,
                         context: candidate_context.expect("checked above"),
@@ -854,7 +860,7 @@ impl McpActionService {
                 .take(3)
                 .any(|candidate| unavailable(&fresh.rows, candidate))
         });
-        if stale_candidate && !retried_anchor {
+        if stale_candidate && can_retry {
             return Ok(NormalSearchAttempt::Retry(Box::new(NormalSearchScope {
                 context: candidate_context.expect("checked above"),
                 ..scope

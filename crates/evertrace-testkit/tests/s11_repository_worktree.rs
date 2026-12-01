@@ -117,9 +117,7 @@ fn enter_reopen() -> GitReopenGate {
     GitReopenGate
 }
 
-// ---------------------------------------------------------------------------
 // Git fixture helpers (the only place tests may mutate Git state)
-// ---------------------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let _child_gate = enter_git_child();
@@ -210,9 +208,7 @@ fn head_oid(dir: &Path) -> GitOid {
     GitOid::parse(&git(dir, &["rev-parse", "HEAD"])).unwrap()
 }
 
-// ---------------------------------------------------------------------------
 // Store/probe harness: project -> view -> probe -> resolve -> commit
-// ---------------------------------------------------------------------------
 
 struct Refresh {
     resolution: RepositoryResolution,
@@ -452,9 +448,7 @@ fn current_snapshot_id(
     id
 }
 
-// ---------------------------------------------------------------------------
 // Identity tests
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn repository_move_keeps_identity_and_extends_path_history() {
@@ -845,9 +839,7 @@ async fn branch_switch_detach_and_commit_only_create_snapshots_and_transitions()
     );
 }
 
-// ---------------------------------------------------------------------------
 // Lifecycle safety and degraded evidence
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn missing_is_not_removed_and_terminal_worktrees_never_revive() {
@@ -1215,13 +1207,7 @@ async fn snapshot_capture_status_tracks_completeness() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Fresh UUIDv7 identity allocation
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Source-start boundary tests
-// ---------------------------------------------------------------------------
 
 fn assert_source_closure(
     view: &RepositoryCurrentView,
@@ -1744,9 +1730,7 @@ async fn fresh_v7_ids_carry_their_allocation_time() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Continuity requires positive evidence
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ancestry_from_another_repository_does_not_prove_continuity() {
@@ -1815,9 +1799,7 @@ async fn ancestry_from_another_repository_does_not_prove_continuity() {
     assert_eq!(replacement.derived_from, Some(instance_a.repository_id));
 }
 
-// ---------------------------------------------------------------------------
 // Continuity probe object presence: foreign, negative and damaged
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn foreign_known_head_is_a_not_applicable_negative_without_omission() {
@@ -2136,9 +2118,7 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
     assert!(after_restart.integrations.is_empty());
 }
 
-// ---------------------------------------------------------------------------
 // Remote fingerprints never persist locator text
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
@@ -2265,9 +2245,7 @@ async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Transition corrections
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn corrections_create_successor_revisions_and_conflicts_fail_closed() {
@@ -2420,9 +2398,7 @@ async fn corrections_create_successor_revisions_and_conflicts_fail_closed() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Integration events
-// ---------------------------------------------------------------------------
 
 struct IntegrationFixture {
     main: WorktreeInstance,
@@ -2729,9 +2705,7 @@ impl CloneForTest for IntegrationEvidence {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Physical identity stays independent from worktree scope
-// ---------------------------------------------------------------------------
 
 fn exact_correlation(source: &str, ordinal: u32) -> HostCorrelationEvidence {
     let fields = [
@@ -3024,9 +2998,7 @@ async fn one_operation_can_span_worktrees_and_ordinals_never_merge() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Journal/store closure
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn replay_stale_frontier_no_delta_and_projection_are_closed() {
