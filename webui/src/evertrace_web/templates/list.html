@@ -13,42 +13,39 @@
 } %}
 {% for item in items %}
 {% set preview = item.get('reading_preview') %}
-<button class="memory-item" data-key="{{ item.stable_key }}" data-revision="{{ item.revision_ref or '' }}"
+<button class="memory-item{% if item.proposal and item.proposal.status == 'accepted' %} memory-item-muted{% endif %}"
+  data-key="{{ item.stable_key }}" data-revision="{{ item.revision_ref or '' }}"
   data-kind="{{ item.object_kind }}" data-object="{{ item.object_ref or '' }}"
   {% if surface is defined %}data-surface="{{ surface }}"{% endif %}>
   <div class="item-topline">
     {% set display_kind = item.get("display_kind") or item.object_kind %}
     <span class="type-pill" title="{{ item.object_kind }}">{{ kinds.get(display_kind, display_kind) }}</span>
-    {% if item.epistemic %}<span class="badge">真值：{{ item.epistemic }}</span>{% endif %}
-    {% if item.proposal %}<span class="badge">提案：{{ item.proposal.status }}</span>{% endif %}
+    {% if item.proposal %}
+    <span class="badge">{{ '已采纳历史提案' if item.proposal.status == 'accepted' else item.proposal.status|zh_enum }}</span>
+    {% elif item.publication_state %}
+    <span class="badge">{{ item.publication_state|zh_enum }}</span>
+    {% elif item.epistemic and item.epistemic != 'not_applicable' %}
+    <span class="badge">{{ item.epistemic|zh_enum }}</span>
+    {% endif %}
   </div>
   <h3>{% if preview and preview.state == 'ready' and preview.title %}{{ preview.title }}{% else %}
-    {{ kinds.get(item.object_kind, item.object_kind) }} · {{ (item.revision_ref or item.object_ref or item.stable_key)[:12] }}
+    {{ kinds.get(item.object_kind, item.object_kind) }} · {{ (item.revision_ref or item.object_ref or item.stable_key)|short_ref }}
   {% endif %}</h3>
   {% if preview and preview.state == 'ready' %}
     {% if preview.excerpt %}<p class="reading-excerpt">{{ preview.excerpt }}</p>{% endif %}
-    <div class="reading-origin summary-origin">
-      {{ origins[preview.origin] }}{% if preview.truncated %} · 列表已截短{% endif %}
-    </div>
   {% elif preview and preview.state == 'access_denied' %}<p class="muted">当前不能读取正文。</p>
-  {% elif preview and preview.state == 'unsupported' %}<p class="muted">这类内容暂未提供摘录，可打开条目查看。</p>
+  {% elif preview and preview.state == 'unsupported' %}<p class="muted">点击查看详情。</p>
   {% elif preview and preview.state == 'missing' %}<p class="muted">原修订内容暂不可用。</p>
   {% elif preview %}<p class="muted">本次未能读取摘录，可稍后重试。</p>{% endif %}
   {% set reason = review_reasons.get(item.stable_key) if review_reasons is defined else none %}
   {% if reason %}{% include 'review_reason.html' %}{% endif %}
-  {% if item.proposal %}
-  <p class="reading-origin">提案操作：{{ item.proposal.operation }} · 当前资格：{{ item.proposal.eligibility }}</p>
-  {% endif %}
-  {% if item.authority or item.lifecycle or item.publication_state or item.support_state %}
-  <div class="reading-origin">
-    {% for label, value in [
-      ('权威', item.authority), ('生命周期', item.lifecycle), ('发布', item.publication_state), ('支持', item.support_state)
-    ] if value %}{% if not loop.first %} · {% endif %}{{ label }}：{{ value }}{% endfor %}
-  </div>
-  {% endif %}
-  <p class="scope-ref">{{ item.scope_ref or '范围未提供；不视为 global' }}</p>
-  {% if 'event_time_us' in item %}<p class="muted">
-    {% if item.event_time_us is not none %}事件时间：{{ item.event_time_us }} µs{% else %}事件时间未提供{% endif %}
-  </p>{% endif %}
+  <p class="scope-ref" title="{{ item.scope_ref or '' }}">
+    {% if preview and preview.state == 'ready' %}{{ origins[preview.origin] }} · {% endif %}
+    {% if item.authority %}{{ item.authority|zh_enum }} · {% endif %}
+    {% if item.get('event_time_us') is not none %}{{ item.event_time_us|local_time }}
+    {% elif item.get('recorded_at_us') is not none %}录入 {{ item.recorded_at_us|local_time }}
+    {% elif item.scope_ref %}{{ item.scope_ref|short_ref }}
+    {% else %}序号 #{{ item.get('source_event_seq', '-') }}{% endif %}
+  </p>
 </button>
 {% else %}<div class="empty">{{ empty_message }}</div>{% endfor %}

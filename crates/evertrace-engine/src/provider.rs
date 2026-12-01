@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 pub const PROVIDER_REQUEST_MAX_BYTES: usize = 128 * 1024;
 pub const PROVIDER_RESPONSE_MAX_BYTES: usize = 256 * 1024;
-pub(crate) const PROVIDER_OUTPUT_MAX_TOKENS: u64 = 4096;
+pub(crate) const PROVIDER_OUTPUT_MAX_TOKENS: u64 = 16_384;
 pub const SEMANTIC_SCHEMA_VERSION: u32 = 1;
 
 const SYSTEM_PROMPT: &str = concat!(
@@ -754,7 +754,11 @@ relative to strategy_base_revision when present, otherwise the full declared str
             .ok()
             .filter(|value| !value.is_empty())
             .ok_or(ProviderError::MissingSecret)?;
-        let limit = max_output_tokens.unwrap_or(self.max_output_tokens);
+        // Give reasoning models room for internal thinking tokens; visible output
+        // is still strictly verified against the job's max_output_tokens afterwards.
+        let limit = max_output_tokens
+            .map(|value| value.max(self.max_output_tokens))
+            .unwrap_or(self.max_output_tokens);
         let request = match self.protocol {
             WireProtocol::ChatCompletions => serde_json::json!({
                 "model": self.model,
@@ -884,10 +888,30 @@ fn response_content(
         .get(input_key)
         .and_then(serde_json::Value::as_u64)
         .ok_or(ProviderError::Schema)?;
-    let output_tokens = usage
+    let raw_output_tokens = usage
         .get(output_key)
         .and_then(serde_json::Value::as_u64)
         .ok_or(ProviderError::Schema)?;
+    // Reasoning models report thinking tokens inside completion/output_tokens; exclude them
+    // from the visible-output budget check while never exposing or persisting reasoning text.
+    let reasoning_tokens = match protocol {
+        WireProtocol::ChatCompletions => usage
+            .get("completion_tokens_details")
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        WireProtocol::Responses => usage
+            .get("output_tokens_details")
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        WireProtocol::Messages => 0,
+    };
+    let output_tokens = if reasoning_tokens > 0 && reasoning_tokens < raw_output_tokens {
+        raw_output_tokens - reasoning_tokens
+    } else {
+        raw_output_tokens
+    };
     if matches!(protocol, WireProtocol::Messages) {
         // Messages reports cached input separately; include it once in our input budget.
         for key in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
@@ -920,4 +944,26 @@ fn append_text_blocks(
         text.push_str(part);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_tokens_are_excluded_from_visible_output_budget() {
+        let envelope = serde_json::json!({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "{\"ok\":true}"}}],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 12_000,
+                "completion_tokens_details": {"reasoning_tokens": 10_800}
+            }
+        });
+        let (content, input, output) =
+            response_content(WireProtocol::ChatCompletions, &envelope).unwrap();
+        assert_eq!(content, "{\"ok\":true}");
+        assert_eq!(input, 500);
+        assert_eq!(output, 1_200);
+    }
 }

@@ -216,6 +216,7 @@ WARNINGS = {
     "recorded_at_fallback": "顺序采用录入时间，不代表事件先后。",
     "project_policy_support_unavailable": "缺少项目规则的加载证明。",
     "source_snippet_truncated": "部分引文已截断。",
+    "answer_pack_budget_exhausted": "命中较多，已优先展示最相关结果。",
 }
 STATUS = {"complete": "已读取", "partial": "结果不完整", "conflicted": "证据有冲突", "unknown": "结果未知"}
 ORIGINS = {"exact": "精确匹配", "evidence_exact": "精确来源", "fts": "全文匹配", "evidence_fts": "全文匹配",

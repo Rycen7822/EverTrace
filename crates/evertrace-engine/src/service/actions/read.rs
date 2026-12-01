@@ -2822,6 +2822,7 @@ impl McpActionService {
                 ["source_read_restricted"],
             ));
         }
+        let mut payload_omitted = false;
         let payload = if row.object_kind.as_deref() == Some("source_receipt") {
             let receipt = match row
                 .payload_json
@@ -2841,13 +2842,28 @@ impl McpActionService {
                 }))
                 .map_err(|_| McpServiceError::Store)?,
             )
+        } else if row.object_kind.as_deref() == Some("semantic_digest") {
+            let digest = match row
+                .payload_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<JournalPayload>(value).ok())
+            {
+                Some(JournalPayload::SemanticDigestRecorded(digest)) => digest,
+                _ => return Err(McpServiceError::Store),
+            };
+            let (formatted, truncated) =
+                format_semantic_digest_for_mcp(&digest, MCP_DIGEST_GET_MAX_BYTES);
+            payload_omitted = truncated;
+            Some(formatted)
         } else {
-            row.payload_json
+            let raw = row
+                .payload_json
                 .as_ref()
                 .filter(|payload| payload.len() <= 8_192)
-                .map(|payload| payload.to_owned_string())
+                .map(|payload| payload.to_owned_string());
+            payload_omitted = raw.is_none();
+            raw
         };
-        let payload_omitted = payload.is_none();
         let retained_forgotten_source = retained_forgotten_source(&scope.snapshot, row)?;
         let mut warnings = payload_omitted
             .then_some("payload_available_by_local_object_ref".into())

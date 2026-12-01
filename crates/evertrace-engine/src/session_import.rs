@@ -1530,7 +1530,16 @@ impl SessionImportAdminService {
                         SessionBodyState::Queued
                             | SessionBodyState::Importing
                             | SessionBodyState::Imported
-                    ) {
+                    ) || self
+                        .writer
+                        .session_import_context(&current.source_key())
+                        .await
+                        .map_err(map_writer)?
+                        .and_then(|context| context.job)
+                        .is_some_and(|job| {
+                            matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                        })
+                    {
                         continue;
                     }
                     let mut prepared_current = current.clone();

@@ -462,6 +462,10 @@ async function previewProposalEdit(button) {
   const editor = button.closest(`[data-${kind}-edit]`);
   const panel = editor.querySelector(`[data-${kind}-edit-content]`);
   const status = editor.querySelector(`[data-${kind}-edit-status]`);
+  if (!editor.hasAttribute("data-proposal-draft")) {
+    status.textContent = "请先修改至少一项内容，再预览确认稿。";
+    return;
+  }
   const edit = (kind === "atom" ? readAtomEdit : readProcedureEdit)(editor);
   if (!edit) return;
   cancel();
@@ -1580,6 +1584,27 @@ function showSearchPage(after = null) {
   void refresh();
 }
 
+function setSidebarOpen(open) {
+  const sidebar = document.querySelector(".sidebar");
+  const backdrop = $("sidebar-backdrop");
+  const toggle = $("nav-toggle");
+  if (!sidebar || !backdrop || !toggle) return;
+  sidebar.classList.toggle("open", Boolean(open));
+  backdrop.hidden = !open;
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+if ($("nav-toggle")) {
+  $("nav-toggle").onclick = () => {
+    const sidebar = document.querySelector(".sidebar");
+    setSidebarOpen(!sidebar?.classList.contains("open"));
+  };
+}
+if ($("sidebar-backdrop")) {
+  $("sidebar-backdrop").onclick = () => setSidebarOpen(false);
+}
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") setSidebarOpen(false);
+});
 $("search-open").onclick = () => {
   if (!state.active) return;
   route("search");
@@ -1808,15 +1833,17 @@ function route(name) {
     option.disabled = option.hidden;
   }
   $("work-record-help").textContent = name === "usage"
-    ? "使用记录和 RecallNeed 可指定原修订；复核填事件 ID，支持填合同 ID，效果填原键。"
+    ? "当前工作区尚无已记录的方法使用或召回账本；也可展开下方按精确 ID 查询。"
     : name === "research"
-    ? "选择记录类型并输入 ID；修订留空时读取当前版本。"
-    : "可从范围目录选择任务；修订留空时读取当前版本。";
+    ? "当前工作区尚无已记录的实验或研究结果；也可展开下方按精确 ID 查询。"
+    : "当前工作区尚无已绑定的任务或工作线；也可展开下方按精确 ID 查询。";
   if (["work", "research", "usage"].includes(name)) {
     $("work-record-kind").value = name === "usage" ? "recall_need" : name === "research" ? "experiment_run" : "task";
     $("work-record-id").value = "";
     $("work-record-revision").value = "";
   }
+  $("search-open").hidden = name === "search";
+  setSidebarOpen(false);
   $("time-filter").hidden = !reading;
   $("overview-limit-control").hidden = name !== "overview";
   $("first-page").parentElement.hidden = ["overview", "work", "research", "usage"].includes(name);
@@ -1981,7 +2008,7 @@ $("detail-body").onclick = (event) => {
       confirmBtn.dataset.target = JSON.stringify(target);
       confirmBtn.dataset.revisions = JSON.stringify(p.exact_revision_ids);
       confirmBtn.dataset.generation = String(p.deletion_generation);
-      confirmBtn.textContent = "确认提交遗忘 (C08)";
+      confirmBtn.textContent = "确认提交遗忘";
       panel.append(note, confirmBtn);
     });
     return;

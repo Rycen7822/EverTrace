@@ -8,12 +8,11 @@
   'not_read': '未取得足以说明生成状态的记录。'
 } %}
 <div class="overview-observation">
-  <p>读取时间：{{ page.observed_at_us }} µs · Native 水位：{{ page.frontier }}</p>
-  <p>下列数字统计当前修订的元数据，不是正文可读数量，也不是期间内的全部历史变更。</p>
+  <p title="原生微秒 {{ page.observed_at_us }} µs">更新于 {{ page.observed_at_us|local_time(true) }} · 水位 #{{ page.frontier }}</p>
   {% if not page.scope_available %}
-  <p>所选范围不可用；没有改查全部范围，计数未知。</p>
+  <p>所选范围当前不可用，计数未知。</p>
   {% elif not page.complete %}
-  <p>部分元数据或正文未能完整读取；请分别查看计数依据和条目提示。</p>
+  <p>部分条目尚未完整读取，请点击具体条目查看。</p>
   {% endif %}
 </div>
 {% for title, key, count, unit in [
@@ -42,8 +41,8 @@
     <ul>{% for reason in page.generation.observations %}<li>{{ reasons[reason] }}</li>{% endfor %}</ul>
     {% set run = page.generation.last_run %}
     {% if run %}
-    <p>最近匹配输入水位的记录：{{ run.run_id }} · 状态 {{ run.status }}</p>
-    <p>工作片段：{{ run.episode_id }} · 输入修订：{{ run.input_revision_id }} · {{ run.created_at_us }} µs</p>
+    <p>最近记录：{{ run.run_id|short_ref }} · 状态 {{ run.status }}</p>
+    <p>时间：{{ run.created_at_us|local_time(true) }}</p>
     {% endif %}
   </div>
   {% endif %}

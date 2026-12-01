@@ -1251,6 +1251,9 @@ pub(crate) fn synthesis_identity_is_current(
         && job.config_hash == effective_config_hash
 }
 
+pub(crate) const SYNTHESIS_JOB_MAX_INPUT_TOKENS: u64 = 32_768;
+pub(crate) const SYNTHESIS_JOB_MAX_OUTPUT_TOKENS: u64 = 8_192;
+
 pub(crate) fn synthesis_budget(
     llm: &LlmConfig,
     max_wall_time: std::time::Duration,
@@ -1267,8 +1270,14 @@ pub(crate) fn synthesis_budget(
     Ok(JobBudget {
         max_items: 64,
         max_bytes: Some(256 * 1024),
-        max_input_tokens: Some(llm.daily_input_token_budget.max(1)),
-        max_output_tokens: Some(llm.daily_output_token_budget.max(1)),
+        max_input_tokens: Some(
+            llm.daily_input_token_budget
+                .clamp(1, SYNTHESIS_JOB_MAX_INPUT_TOKENS),
+        ),
+        max_output_tokens: Some(
+            llm.daily_output_token_budget
+                .clamp(1, SYNTHESIS_JOB_MAX_OUTPUT_TOKENS),
+        ),
         max_calls: Some(1),
         max_wall_time_ms,
     })
@@ -1756,19 +1765,18 @@ impl<'a> DailyLlmUsage<'a> {
 
 pub(crate) fn claim_reservation(job: &DurableJob) -> DerivationQuotaUsage {
     DerivationQuotaUsage {
-        // The adapter enforces these byte/token ceilings even when an older
-        // durable job declares the larger daily ceilings. Its immutable audit
-        // remains valid without replacing queued work on upgrade.
+        // Cap per-job reservation to a single-call ceiling so legacy durable
+        // jobs storing full daily budgets do not self-deadlock on the second call.
         input_tokens: job
             .budget
             .max_input_tokens
             .unwrap_or(0)
-            .min(crate::provider::PROVIDER_REQUEST_MAX_BYTES as u64),
+            .min(SYNTHESIS_JOB_MAX_INPUT_TOKENS),
         output_tokens: job
             .budget
             .max_output_tokens
             .unwrap_or(0)
-            .min(crate::provider::PROVIDER_OUTPUT_MAX_TOKENS),
+            .min(SYNTHESIS_JOB_MAX_OUTPUT_TOKENS),
         calls: job.budget.max_calls.unwrap_or(0),
         wall_time_us: job.budget.max_wall_time_ms.saturating_mul(1000),
     }
@@ -2105,14 +2113,28 @@ fn materialize_application(
         .filter_map(Result::ok)
         .filter(|candidate| !evidence_refs.is_empty() && candidate.validate().is_ok())
         .collect();
+    fn canonicalize_deltas(
+        mut items: Vec<evertrace_domain::semantic::SemanticStructuredDelta>,
+    ) -> Vec<evertrace_domain::semantic::SemanticStructuredDelta> {
+        for item in &mut items {
+            item.direct_refs.sort();
+            item.direct_refs.dedup();
+        }
+        items
+    }
+    let mut omissions = provider.omissions;
+    for omission in &mut omissions {
+        omission.direct_refs.sort();
+        omission.direct_refs.dedup();
+    }
     Ok(SemanticDigestApplication {
-        progress_delta: provider.progress_delta,
-        decision_delta: provider.decision_delta,
-        failed_routes: provider.failed_routes,
-        resolved_items: provider.resolved_items,
-        open_loops: provider.open_loops,
-        outcome_delta: provider.outcome_delta,
-        omissions: provider.omissions,
+        progress_delta: canonicalize_deltas(provider.progress_delta),
+        decision_delta: canonicalize_deltas(provider.decision_delta),
+        failed_routes: canonicalize_deltas(provider.failed_routes),
+        resolved_items: canonicalize_deltas(provider.resolved_items),
+        open_loops: canonicalize_deltas(provider.open_loops),
+        outcome_delta: canonicalize_deltas(provider.outcome_delta),
+        omissions,
         candidates,
         completeness: provider.completeness,
     })
@@ -2464,5 +2486,45 @@ mod daily_usage_tests {
         assert_eq!(used.input_tokens, u64::MAX);
         assert_eq!(used.output_tokens, 4);
         assert_eq!(used.wall_time_us, 6);
+    }
+
+    #[test]
+    fn synthesis_budget_caps_per_job_reservation_below_daily_budget() {
+        let llm = LlmConfig::default();
+        let b = synthesis_budget(&llm, std::time::Duration::from_secs(600)).unwrap();
+        assert_eq!(b.max_input_tokens, Some(SYNTHESIS_JOB_MAX_INPUT_TOKENS));
+        assert_eq!(b.max_output_tokens, Some(SYNTHESIS_JOB_MAX_OUTPUT_TOKENS));
+        assert!(b.max_input_tokens.unwrap() < llm.daily_input_token_budget);
+        assert!(b.max_output_tokens.unwrap() < llm.daily_output_token_budget);
+    }
+
+    #[test]
+    fn materialize_application_sorts_and_dedups_direct_refs() {
+        let provider = ProviderSemanticApplication {
+            progress_delta: vec![evertrace_domain::semantic::SemanticStructuredDelta {
+                label: "step".into(),
+                value: "done".into(),
+                direct_refs: vec!["obs:bbb".into(), "obs:aaa".into(), "obs:bbb".into()],
+            }],
+            decision_delta: Vec::new(),
+            failed_routes: Vec::new(),
+            resolved_items: Vec::new(),
+            open_loops: Vec::new(),
+            outcome_delta: Vec::new(),
+            omissions: vec![evertrace_domain::semantic::SemanticOmission {
+                category: "gap".into(),
+                reason: "truncated".into(),
+                direct_refs: vec!["obs:ccc".into(), "obs:aaa".into()],
+            }],
+            candidates: Vec::new(),
+            completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+        };
+        let app = materialize_application(provider, None, &[], 1, None).unwrap();
+        assert_eq!(
+            app.progress_delta[0].direct_refs,
+            vec!["obs:aaa", "obs:bbb"]
+        );
+        assert_eq!(app.omissions[0].direct_refs, vec!["obs:aaa", "obs:ccc"]);
+        assert!(app.validate().is_ok());
     }
 }

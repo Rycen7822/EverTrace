@@ -1,20 +1,20 @@
 {% for group in groups %}
 <section class="catalog-session" data-catalog-session="{{ group.session_id }}">
 <div class="system-actions">
-  <p class="muted">Session {{ group.session_id }} · 本页 {{ group.entries|length }} 个独立来源；操作作用于整个逻辑 Session 下的可准入来源</p>
-  <button type="button" class="text-button" data-session-import="queue_import" data-session-id="{{ group.session_id }}">按 Session 排队导入</button>
-  <button type="button" class="text-button" data-session-import="revoke_access" data-session-id="{{ group.session_id }}">撤回 Session 读取许可</button>
+  <p class="muted" title="{{ group.session_id }}">会话 {{ group.session_id|short_ref }} · {{ group.entries|length }} 个来源</p>
+  <button type="button" class="button" data-session-import="queue_import" data-session-id="{{ group.session_id }}">按 Session 排队导入</button>
+  <button type="button" class="button" data-session-import="revoke_access" data-session-id="{{ group.session_id }}">撤回 Session 读取许可</button>
 </div>
 {% for item in group.entries %}
 <button type="button" class="memory-item source-catalog-item" data-catalog-source="{{ item.source_instance_id }}">
   <div class="item-top">
-    <span class="type-pill">已登记来源</span><span class="muted">{{ item.body_label }}</span>
+    <span class="type-pill">已登记来源</span><span class="badge">{{ item.body_label }}</span>
   </div>
-  <h3 class="item-title">{{ item.source_instance_id }}</h3>
+  <h3 class="item-title" title="{{ item.source_instance_id }}">{{ item.session_id|short_ref }}</h3>
   <p class="reading-excerpt">{{ item.progress_label }}</p>
   <div class="item-meta">
-    <span class="source-progress">历史归属：{{ item.workspace_resolution_kind }} · 目录修订 {{ item.catalog_revision }}</span>
-    <span class="source-progress">匹配依据：{{ item.selection_label }}</span>
+    <span class="source-progress">归属：{{ item.workspace_resolution_kind|zh_enum }} · 目录 v{{ item.catalog_revision }}</span>
+    <span class="source-progress">依据：{{ item.selection_label }}</span>
   </div>
   {% if item.selection_note %}<p class="muted" data-source-selection-note>{{ item.selection_note }}</p>{% endif %}
 </button>

@@ -22,36 +22,31 @@
 {% for hit in hits %}
   {% set candidate = candidates.get(hit.candidate_id) %}
   {% set kind = hit.object_kind or 'evidence_surface' %}
+  {% set parsed = candidate.text|human_jsonl if candidate and kind == 'evidence_surface' else none %}
   <article class="search-hit" data-search-hit="{{ hit.candidate_id }}">
-    <p class="muted">{{ types.get(kind, kind) }}
-      {% if hit.currentness %} · {{ '当前' if hit.currentness == 'current' else '历史' }}修订{% endif %}
-      {% if candidate and candidate.source_role %} · {{ candidate.source_role }}{% endif %}
-      {% if candidate and candidate.capture_completeness %} · 采集 {{ candidate.capture_completeness }}{% endif %}
-      {% if candidate and candidate.semantic_resolution %} · {{ candidate.semantic_resolution.state }}{% endif %}
-    </p>
+    <div class="item-topline">
+      <span class="type-pill">{{ parsed.label if parsed and not parsed.is_raw else types.get(kind, kind) }}</span>
+      {% if candidate and candidate.get('source_time') %}
+      {% set st = candidate.source_time %}
+      <span class="muted">
+        {{ source_time(dict(event_time_us=st.event_time_us, recorded_at_us=st.recorded_at_us, event_time_provenance=st.provenance)) }}
+      </span>
+      {% endif %}
+    </div>
     {% if candidate %}
-      <p class="memory-prose">{{ candidate.text }}</p>
-      <p class="muted">
-        {% for origin in candidate.retrieval_origins %}{{ origins.get(origin, origin) }}{{ ' · ' if not loop.last }}{% endfor %}
-      </p>
-      {% if candidate.content_trust or candidate.instruction_authority != 'none' %}
-      <p class="muted">内容信任 {{ candidate.content_trust or '未给出' }} · 指令权限 {{ candidate.instruction_authority }}</p>
-      {% endif %}
-      {% if candidate.get('source_time') %}
-      {% set time = candidate.source_time %}
-      <p class="muted">{{ source_time(dict(event_time_us=time.event_time_us, recorded_at_us=time.recorded_at_us,
-        event_time_provenance=time.provenance)) }}</p>
-      {% endif %}
+      <p class="memory-prose">{{ parsed.text if parsed and parsed.text else candidate.text }}</p>
     {% else %}
       <p class="muted">此命中未附引文。</p>
     {% endif %}
-    {{ citation(hit.candidate_id, '读取来源记录' if hit.row_variant == 'evidence_surface' else '读取原修订') }}
-    <small class="muted">{{ hit.source_ref }}</small>
+    <div class="search-hit-footer">
+      {{ citation(hit.candidate_id, '查看原对话' if hit.row_variant == 'evidence_surface' else '查看详情') }}
+      <small class="muted" title="{{ hit.source_ref }}">{{ hit.source_ref|short_ref }}</small>
+    </div>
   </article>
 {% endfor %}
 {% if view %}
-<details class="search-evidence" open>
-  <summary>本次证据与缺口</summary>
+<details class="search-evidence">
+  <summary>详细证据链与缺口</summary>
   {% if view.get('candidate_count') %}
     {% set count = view.candidate_count.value %}
     <p>计数：{{ count if count is not none else '未知' }}

@@ -1068,13 +1068,13 @@ async fn provider_wire_adapters_preserve_application_and_usage() {
             );
             assert_eq!(body["messages"].as_array().unwrap().len(), 1);
             assert_eq!(body["messages"][0]["role"], "user");
-            assert_eq!(body["max_tokens"], 4096);
+            assert_eq!(body["max_tokens"], 16_384);
         } else {
             assert!(headers.contains("authorization: bearer "));
             assert!(!headers.contains("x-api-key:"));
             assert_eq!(body["store"], false);
             assert_eq!(body["text"]["format"]["type"], "json_object");
-            assert_eq!(body["max_output_tokens"], 4096);
+            assert_eq!(body["max_output_tokens"], 16_384);
             assert!(
                 body["instructions"]
                     .as_str()

@@ -2,73 +2,70 @@
 <div class="source-archive">
 <div class="detail-actions">
   <button class="button" type="button" data-archive-up>返回上一页</button>
-  <button class="text-button" type="button" data-archive-first>本组首页</button>
+  <button class="button" type="button" data-archive-first>本组首页</button>
 </div>
 {% if page.matching_count is not none %}
-<p class="muted">共 {{ page.matching_count }} 个保留的{{ '归档修订' if page.query.kind == 'revisions' else '来源记录' }}，
-按已提交的精确来源和区间计数；不代表整份来源或 Session 已完成导入。</p>
+<p class="muted">共 {{ page.matching_count }} 条已保留{{ '归档修订' if page.query.kind == 'revisions' else '归档记录' }}</p>
 {% endif %}
 {% if page.query.kind == 'revisions' %}
 <h2>已保留的归档修订</h2>
-<p class="muted">仅列原生已提交水位中的修订身份，按修订键分页，不是发生时间排序或读取许可。</p>
 {% for revision in page.entries.revisions %}
 <button class="linked-record" type="button" data-archive-revision="{{ revision }}"
-  data-archive-source="{{ page.query.source_instance_id }}">
-  <strong>{{ revision }}</strong><span>打开该修订的已归档记录</span>
+  data-archive-source="{{ page.query.source_instance_id }}" title="{{ revision }}">
+  <strong>{{ revision|short_ref }}</strong> <span>打开该修订的归档对话</span>
 </button>
-{% else %}<p>没有可列出的已提交归档修订；不表示宿主没有原始记录。</p>{% endfor %}
+{% else %}<p>没有可列出的已提交归档修订。</p>{% endfor %}
 {% else %}
-<h2>来源记录</h2><p>归档修订：{{ page.query.source_revision }}</p>
-{% if page.progress %}
-<section class="reading-note" aria-label="来源导入区间" data-archive-progress="{{ page.progress.status }}">
-<h3>{{ page.progress.label }}</h3>
-<p>下列是该修订的整体导入进度，不是本次区间筛选的覆盖证明。</p>
-{% for note in page.progress.notes %}<p>{{ note }}</p>{% endfor %}
-<p>分页结束不是原文件 EOF。未处理区间不等于已证 capture gap；缺口是否存在或已调和，要看独立入账证据，不能只凭序号差补结论。</p>
-</section>
-{% if page.progress.capture_gaps %}
-<section class="reading-note" data-capture-gap-evidence="{{ page.progress.capture_gaps }}">
-<h3>已入账的捕获缺口</h3>
-{% if page.progress.capture_gaps in ('unresolved', 'both') %}<p>该来源修订有尚未调和的缺口标记。</p>{% endif %}
-{% if page.progress.capture_gaps in ('reconciled', 'both') %}<p>该来源修订有已调和的缺口标记。</p>{% endif %}
-<p>这里仅展示已证实归属的标记，不判断原文件末尾，也不证明该修订的完整覆盖。</p>
-</section>
-{% endif %}
-{% endif %}
-<form id="archive-range" class="time-filter">
-  <label>原生序号起点（含）<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
-    value="{{ page.query.from_sequence if page.query.from_sequence is not none else '' }}"></label>
-  <label>原生序号终点（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
-    value="{{ page.query.until_sequence if page.query.until_sequence is not none else '' }}"></label>
-  <button class="button" type="submit">读取此区间</button>
-</form>
-<p class="muted">按该来源修订的原生 sequence / receipt 排序。
-导入序号可能是字节终点，不把它当成消息数量；未归档区间不补造记录。</p>
+<h2>归档对话记录</h2>
+<details class="compact-meta">
+  <summary>导入水位、区间筛选与技术信息（修订 {{ page.query.source_revision|short_ref }}）</summary>
+  {% if page.progress %}
+  <section class="reading-note" aria-label="来源导入区间" data-archive-progress="{{ page.progress.status }}">
+    <h3>{{ page.progress.label }}</h3>
+    {% for note in page.progress.notes %}<p>{{ note }}</p>{% endfor %}
+  </section>
+  {% if page.progress.capture_gaps %}
+  <section class="reading-note" data-capture-gap-evidence="{{ page.progress.capture_gaps }}">
+    <h3>已入账的捕获缺口</h3>
+    {% if page.progress.capture_gaps in ('unresolved', 'both') %}<p>该来源修订有尚未调和的缺口标记。</p>{% endif %}
+    {% if page.progress.capture_gaps in ('reconciled', 'both') %}<p>该来源修订有已调和的缺口标记。</p>{% endif %}
+  </section>
+  {% endif %}
+  {% endif %}
+  <form id="archive-range" class="time-filter">
+    <label>序号起点（含）<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+      value="{{ page.query.from_sequence if page.query.from_sequence is not none else '' }}"></label>
+    <label>序号终点（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+      value="{{ page.query.until_sequence if page.query.until_sequence is not none else '' }}"></label>
+    <button class="button" type="submit">读取此区间</button>
+  </form>
+</details>
 {% if page.state == 'ready' %}
+<div class="chat-feed">
 {% for record in page.entries.records %}
-<button class="linked-record" type="button" data-archive-record data-link-key="{{ record.stable_key }}"
+{% set parsed = record.preview|human_jsonl if record.preview is not none else none %}
+<button class="linked-record chat-turn chat-role-{{ parsed.role if parsed else 'raw' }}" type="button"
+  data-archive-record data-link-key="{{ record.stable_key }}"
   data-revision="{{ record.observation_id }}" data-object="{{ record.observation_id }}" data-kind="source_observation">
-  <strong>{{ record.observation_role }} · {{ record.sequence }}</strong>
+  <div class="chat-turn-head">
+    <span class="type-pill">{{ parsed.label if parsed else record.source_role|zh_enum }}</span>
+    <span class="muted">{{ (record.event_time_us or record.recorded_at_us)|local_time(true) }}</span>
+    <span class="muted" title="{{ record.observation_id }}">{{ record.observation_id|short_ref }}</span>
+  </div>
   {% if record.default_retrieval_suppressed %}
-  <span>[FORGOTTEN OBJECT SOURCE RETAINED] 对象已遗忘，原证保留供审计。</span>
+  <span class="badge">对象已遗忘，原证保留</span>
   {% endif %}
-  <span>{{ record.source_role }} · {{ record.content_trust }} · 单条记录完整度 {{ record.completeness }} · {{ record.archive_mode }}</span>
-  <span>{{ source_time(record) }}</span>
-  {% if record.byte_range is not none %}
-  <span>来源字节 [{{ record.byte_range.start }}, {{ record.byte_range.end }})</span>
-  {% endif %}
-  {% if record.preview is not none %}
-  <span class="source-record-preview">{{ record.preview }}</span>
-  <span>已有 {{ record.presentation }} 的{% if record.preview_truncated %}截短{% endif %}节选，不是完整归档</span>
-  {% elif record.presentation == 'non_text' %}<span>已记录为非文本呈现</span>
-  {% else %}<span>没有保存呈现字段；不补造预览，可按精确引用尝试打开受保护归档。</span>{% endif %}
-  <span>observation {{ record.observation_id }} · receipt {{ record.receipt_id }}</span>
+  {% if parsed and parsed.text %}
+  <div class="chat-turn-body memory-prose">{{ parsed.text }}</div>
+  {% elif record.presentation == 'non_text' %}<span class="muted">非文本记录</span>
+  {% else %}<span class="muted">无预览文本，点击打开受保护归档</span>{% endif %}
 </button>
 {% else %}<p>当前区间没有可列出的已归档记录。</p>{% endfor %}
+</div>
 {% endif %}
 {% endif %}
 {% if page.state != 'ready' %}
-<p class="reading-note">归档读取状态：{{ page.state }}。未返回记录字段、预览、长度或续页引用，也未换成当前来源修订。</p>
+<p class="reading-note">归档读取状态：{{ page.state }}。</p>
 {% endif %}
 {% if page.state == 'ready' %}
 <button class="button" type="button" data-archive-next {% if page.next_cursor is none %}disabled{% endif %}>下一页</button>

@@ -1089,6 +1089,8 @@ impl McpActionService {
         let mut next_refs = Vec::new();
         let mut truncated = truncated;
         let mut trust_budget = crate::repository::SESSION_ROOT_PROBE_BUDGET;
+        let mut trusted_repos = std::collections::BTreeSet::new();
+        let mut seen_refs = std::collections::BTreeSet::new();
         for item in &current.items {
             let row = &item.selected;
             if blocked.contains(&row.row_id) {
@@ -1108,14 +1110,6 @@ impl McpActionService {
             }
             if let Some(digest) = source_digest(row)? {
                 let source = digest.source_target.as_ref().unwrap();
-                let window_text = if window {
-                    let Some(text) = digest_text.remove(reference) else {
-                        continue;
-                    };
-                    Some(text)
-                } else {
-                    None
-                };
                 if !repository_visible_current(
                     &current.repositories,
                     &current.worktrees,
@@ -1126,14 +1120,21 @@ impl McpActionService {
                 )? {
                     continue;
                 }
-                let text = if window {
-                    window_text
+                trusted_repos.insert(source.repository_id);
+                let (text, digest_truncated) = if window {
+                    let Some(text) = digest_text.remove(reference) else {
+                        continue;
+                    };
+                    (Some(text), false)
                 } else {
-                    row.payload_json
-                        .as_ref()
-                        .filter(|text| text.len() <= 8192)
-                        .map(|payload| payload.to_owned_string())
+                    let (formatted, cut) =
+                        format_semantic_digest_for_mcp(&digest, MCP_DIGEST_GET_MAX_BYTES);
+                    (Some(formatted), cut)
                 };
+                if digest_truncated {
+                    truncated = true;
+                }
+                seen_refs.insert(reference.clone());
                 items.push(classify_object_row(row, text, true, unix_time_us_for_mcp()));
             } else if let Some(source) = item.sources.first()
                 && let Some((receipt, observation)) = current_source_pair(source)?
@@ -1146,28 +1147,41 @@ impl McpActionService {
                 {
                     continue;
                 }
-                if let Some(repository) = receipt.repository_instance_id
-                    && !repository_visible_current(
+                if let Some(repository) = receipt.repository_instance_id {
+                    if !repository_visible_current(
                         &current.repositories,
                         &current.worktrees,
                         &binding,
                         repository,
                         receipt.worktree_instance_id.as_slice(),
                         &mut trust_budget,
-                    )?
-                {
-                    continue;
+                    )? {
+                        continue;
+                    }
+                    trusted_repos.insert(repository);
                 }
                 let text = presentation_text(&receipt);
                 if window && !text.to_lowercase().contains(&input.to_lowercase()) {
                     continue;
                 }
+                seen_refs.insert(reference.clone());
                 items.push(evidence_item(row, text, observation.content_trust));
             }
             if window && items.len() == 3 {
                 truncated = true;
                 break;
             }
+        }
+        if window && !input.trim().is_empty() && !trusted_repos.is_empty() {
+            self.append_trusted_repo_passive_recall(
+                &input,
+                &trusted_repos,
+                report,
+                &mut seen_refs,
+                &mut items,
+                &mut next_refs,
+            )
+            .await?;
         }
         let mut result = passive_result(
             request_id,
@@ -1182,6 +1196,121 @@ impl McpActionService {
                 .push("bounded_session_submission_window".into());
         }
         Ok(result)
+    }
+
+    async fn append_trusted_repo_passive_recall(
+        &self,
+        input: &str,
+        trusted_repos: &std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
+        report: Option<&evertrace_codex::probe::HostProbeReport>,
+        seen_refs: &mut std::collections::BTreeSet<String>,
+        items: &mut Vec<McpServiceItem>,
+        next_refs: &mut Vec<String>,
+    ) -> Result<(), McpServiceError> {
+        self.writer
+            .sync_frontier()
+            .await
+            .map_err(|_| McpServiceError::Store)?;
+        let search_snap = self
+            .search_index
+            .snapshot()
+            .await
+            .map_err(|_| McpServiceError::Store)?;
+        let mut extra_hits = Vec::new();
+        for repo_id in trusted_repos {
+            for kind in ["procedure_revision", "semantic_digest"] {
+                let filter = evertrace_store::SearchHardFilter {
+                    repository_id: Some(repo_id.to_string()),
+                    object_kind: Some(kind.into()),
+                    ..Default::default()
+                };
+                if let Ok(rows) = search_snap.fts(input, &filter, 4).await {
+                    extra_hits.extend(rows);
+                }
+            }
+        }
+        if extra_hits.is_empty() {
+            return Ok(());
+        }
+        let full_snap = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| McpServiceError::Store)?;
+        let mut candidate_rows = Vec::new();
+        for hit in &extra_hits {
+            let Some(cid) = hit.candidate_id.as_deref() else {
+                continue;
+            };
+            if !seen_refs.contains(cid)
+                && let Ok(Some((row, true))) = select_object_row(&full_snap, cid)
+            {
+                candidate_rows.push((cid, hit.text.clone(), row));
+            }
+        }
+        let row_refs = candidate_rows
+            .iter()
+            .map(|(_, _, r)| *r)
+            .collect::<Vec<_>>();
+        let repo_blocked = self
+            .blocked_read_rows(report, &full_snap, &row_refs, None)
+            .await?;
+        let now = unix_time_us_for_mcp();
+        for (cid, fts_text, row) in candidate_rows {
+            if repo_blocked.contains(&row.row_id) || !seen_refs.insert(cid.to_owned()) {
+                continue;
+            }
+            match row.object_kind.as_deref() {
+                Some("procedure_revision") => {
+                    let Some(JournalPayload::ProcedureRevisionRecorded(proc_rev)) = row
+                        .payload_json
+                        .as_deref()
+                        .and_then(|v| serde_json::from_str::<JournalPayload>(v).ok())
+                    else {
+                        continue;
+                    };
+                    let repo_ok = match proc_rev.draft.scope {
+                        evertrace_domain::procedure::ProcedureScope::Repository {
+                            repository_id,
+                        }
+                        | evertrace_domain::procedure::ProcedureScope::Worktree {
+                            repository_id,
+                            ..
+                        } => trusted_repos.contains(&repository_id),
+                        evertrace_domain::procedure::ProcedureScope::Global => true,
+                    };
+                    let active = matches!(
+                        row.publication_state.as_deref(),
+                        Some("active_probationary" | "active_stable")
+                    );
+                    if !repo_ok || !active {
+                        continue;
+                    }
+                    let d = &proc_rev.draft;
+                    let summary = format!(
+                        "{} — {}\nstage: {}\nstages: {}",
+                        d.title,
+                        d.summary,
+                        d.when.stage,
+                        d.actions.stages.join(" | ")
+                    );
+                    let mut proc_item = classify_object_row(row, Some(summary), true, now);
+                    proc_item.partition = McpItemPartition::Procedure;
+                    items.insert(0, proc_item);
+                }
+                Some("semantic_digest") => {
+                    if let Some(digest) = source_digest(row)?
+                        && let Some(src) = digest.source_target.as_ref()
+                        && trusted_repos.contains(&src.repository_id)
+                    {
+                        next_refs.push(cid.to_owned());
+                        items.push(classify_object_row(row, Some(fts_text), true, now));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn passive_work_read(
@@ -1300,12 +1429,14 @@ impl McpActionService {
                     &[source.worktree_id],
                     &mut trust_budget,
                 )? {
-                    let text = row
-                        .payload_json
-                        .as_ref()
-                        .filter(|text| text.len() <= 8192)
-                        .map(|payload| payload.to_owned_string());
-                    items.push(classify_object_row(row, text, true, unix_time_us_for_mcp()));
+                    let (formatted, _) =
+                        format_semantic_digest_for_mcp(&digest, MCP_DIGEST_GET_MAX_BYTES);
+                    items.push(classify_object_row(
+                        row,
+                        Some(formatted),
+                        true,
+                        unix_time_us_for_mcp(),
+                    ));
                 }
             } else if let Some((receipt, observation)) = source_pair(&snapshot, reference)?
                 && (submitted(&receipt, &observation, session)

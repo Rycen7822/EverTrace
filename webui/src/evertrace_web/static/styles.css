@@ -815,8 +815,11 @@ kbd {
 }
 
 .search-form {
-  max-height: 36vh;
-  overflow: auto;
+  margin-top: 10px;
+}
+
+.search-form label {
+  position: static;
 }
 
 .search-wide {
@@ -1687,4 +1690,221 @@ dialog::backdrop {
 .observation-facts dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+/* Responsive narrow-screen sidebar drawer (U4) */
+.nav-toggle {
+  display: none;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.35);
+  z-index: 50;
+}
+
+@media (max-width: 1100px) {
+  .nav-toggle {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .sidebar {
+    z-index: 60;
+  }
+
+  .sidebar.open {
+    transform: translateX(0);
+    box-shadow: 4px 0 24px rgba(15, 23, 42, 0.16);
+  }
+}
+
+/* Clickable citation pills & readable dialogue bubbles (U2) */
+.citation-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.citation-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 11px;
+  color: var(--accent, #2563eb);
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.citation-pill:hover {
+  background: #e2e8f0;
+  border-color: #94a3b8;
+}
+
+.chat-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.chat-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #fff;
+}
+
+.chat-turn.chat-role-user,
+.chat-bubble.chat-role-user {
+  border-left: 3px solid #2563eb;
+  background: #f8fafc;
+}
+
+.chat-turn.chat-role-assistant,
+.chat-bubble.chat-role-assistant {
+  border-left: 3px solid #16a34a;
+  background: #ffffff;
+}
+
+.chat-turn.chat-role-tool,
+.chat-bubble.chat-role-tool {
+  border-left: 3px solid #64748b;
+  background: #f9fafb;
+}
+
+.chat-turn-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.chat-turn-body {
+  font-size: 13px;
+  line-height: 1.55;
+  max-height: 220px;
+  overflow: hidden;
+}
+
+.chat-bubble {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 12px 0;
+  line-height: 1.6;
+}
+
+/* Vertical edit forms & collapsible metadata (U3, U5, U7, U8) */
+.edit-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  margin: 16px 0;
+  border: 1px solid var(--control);
+  border-radius: 8px;
+}
+
+.edit-form-stack label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.edit-form-stack input,
+.edit-form-stack textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  font: inherit;
+  font-weight: 400;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  resize: vertical;
+}
+
+.proposal-header-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.compact-meta,
+.compact-filters {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin: 4px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fafafa;
+}
+
+.compact-meta > summary,
+.compact-filters > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.compact-filter-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.browse-filters-primary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+}
+
+.memory-item-muted {
+  opacity: 0.72;
+}
+
+.button-primary {
+  background: #1d4ed8;
+  color: #ffffff;
+  border-color: #1d4ed8;
+}
+
+.button-primary:hover {
+  background: #1e40af;
+}
+
+.prose-list {
+  padding-left: 22px;
+}
+
+.prose-list li {
+  margin-bottom: 6px;
+}
+
+.search-hit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
 }

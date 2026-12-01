@@ -1,29 +1,35 @@
-{% from 'semantic_content.html' import text_list, exact_work_link %}
+{% from 'semantic_content.html' import text_list, exact_work_link, ref_pill %}
 {% from 'proposal_coverage.html' import procedure_coverage %}
 {% from 'procedure_usage_page.html' import procedure_usage_page %}
 {% from 'proposal_changes.html' import proposal_changes %}
 {% set summary = item.proposal %}
 {% set review = item.get('proposal_review') %}
 <section data-proposal-review>
-  <h3>提案与核对版本</h3>
-  <dl class="observation-facts">
-    <dt>提案</dt><dd>{{ summary.proposal_id }}</dd>
-    <dt>提案修订</dt><dd>{{ summary.current_revision_id }}</dd>
-    <dt>读取水位</dt><dd>{{ frontier }}</dd>
-    <dt>指纹</dt><dd>{{ summary.fingerprint }}</dd>
-    <dt>操作 / 目标类型</dt><dd>{{ summary.operation }} / {{ summary.target_kind }}</dd>
-    <dt>目标</dt><dd>{{ summary.target_id or '尚无目标对象' }}</dd>
-    {% set base_kind = {'atom': 'atom_revision', 'procedure': 'procedure_revision'}.get(summary.target_kind) %}
-    <dt>基准修订</dt><dd>
-      {% if summary.base_revision_id and base_kind and review and not review.get('reauthorization') %}
-        {{ exact_work_link(base_kind, summary.base_revision_id) }}
-      {% elif not summary.base_revision_id and summary.operation == 'create' %}新建，无基准修订
-      {% else %}{{ summary.base_revision_id or '未记录基准修订' }}{% endif %}
-    </dd>
-    <dt>提案状态 / 资格</dt><dd>{{ summary.status }} / {{ summary.eligibility }}</dd>
-  </dl>
+  <div class="proposal-header-bar">
+    <span class="badge">{{ summary.status|zh_enum }}</span>
+    <span class="badge">{{ summary.operation|zh_enum }} · {{ summary.target_kind|zh_enum }}</span>
+    <span class="badge">{{ summary.eligibility|zh_enum }}</span>
+  </div>
+  <details class="compact-meta">
+    <summary>版本与指纹元数据（{{ summary.proposal_id|short_ref }} · 水位 {{ frontier }}）</summary>
+    <dl class="observation-facts">
+      <dt>提案</dt><dd>{{ summary.proposal_id }}</dd>
+      <dt>提案修订</dt><dd>{{ summary.current_revision_id }}</dd>
+      <dt>读取水位</dt><dd>{{ frontier }}</dd>
+      <dt>指纹</dt><dd>{{ summary.fingerprint }}</dd>
+      <dt>操作 / 目标类型</dt><dd>{{ summary.operation|zh_enum }} / {{ summary.target_kind|zh_enum }}</dd>
+      <dt>目标</dt><dd>{{ summary.target_id or '尚无目标对象' }}</dd>
+      {% set base_kind = {'atom': 'atom_revision', 'procedure': 'procedure_revision'}.get(summary.target_kind) %}
+      <dt>基准修订</dt><dd>
+        {% if summary.base_revision_id and base_kind and review and not review.get('reauthorization') %}
+          {{ exact_work_link(base_kind, summary.base_revision_id) }}
+        {% elif not summary.base_revision_id and summary.operation == 'create' %}新建，无基准修订
+        {% else %}{{ summary.base_revision_id or '未记录基准修订' }}{% endif %}
+      </dd>
+      <dt>提案状态 / 资格</dt><dd>{{ summary.status|zh_enum }} / {{ summary.eligibility|zh_enum }}</dd>
+    </dl>
+  </details>
   {% if review %}
-    <h3>待确认内容（未作为当前记忆发布）</h3>
     {% set proposal = review.proposal %}
     {% set payload = proposal.payload %}
     {% set change = payload.value %}
@@ -197,35 +203,39 @@
       {% endif %}
       {% if web_edit_available and payload.kind == 'atom' %}
         {% set value = change.draft.value %}
-        <fieldset data-atom-edit>
-          <legend>编辑 Atom 正文</legend>
-          <p>编辑不会立即写入。先查看确认稿；范围、来源、条件和引用保持不变。</p>
-          <label>规范正文 <textarea name="text" required rows="6">{{ value.text }}</textarea></label>
+        <fieldset class="edit-form-stack" data-atom-edit>
+          <legend>编辑记忆正文</legend>
+          <p class="muted">编辑不会立即写入，先预览确认稿；范围、来源与条件保持不变。</p>
+          <label>规范正文 <textarea name="text" required rows="5">{{ value.text }}</textarea></label>
           <label>主体 <input name="subject" required value="{{ value.subject }}"></label>
           <label>关系 <input name="predicate" required value="{{ value.predicate }}"></label>
           <label>对象 <input name="object" value="{{ value.object if value.object is not none else '' }}"></label>
-          <button class="button" type="button" data-atom-edit-preview data-proposal-id="{{ summary.proposal_id }}"
-            data-revision="{{ summary.current_revision_id }}" data-frontier="{{ frontier }}"
-            data-review-digest="{{ confirmation_digest }}">查看编辑确认稿</button>
+          <div class="edit-form-actions">
+            <button class="button" type="button" data-atom-edit-preview data-proposal-id="{{ summary.proposal_id }}"
+              data-revision="{{ summary.current_revision_id }}" data-frontier="{{ frontier }}"
+              data-review-digest="{{ confirmation_digest }}">查看编辑确认稿</button>
+          </div>
           <p data-atom-edit-status role="status"></p>
           <div data-atom-edit-content></div>
         </fieldset>
       {% elif web_edit_available and payload.kind == 'procedure' %}
         {% set draft = change.draft %}
-        <fieldset data-procedure-edit>
-          <legend>编辑 Procedure 正文</legend>
-          <p>先核对编辑稿与重新计算的覆盖。范围、分支、编译条件和来源保持不变。列表每行一项，不留空行。</p>
+        <fieldset class="edit-form-stack" data-procedure-edit>
+          <legend>编辑方法正文</legend>
+          <p class="muted">先核对编辑稿与覆盖度，范围与条件保持不变；多条列表每行一项，不留空行。</p>
           <label>标题 <input name="title" required value="{{ draft.title }}"></label>
-          <label>摘要 <input name="summary" required value="{{ draft.summary }}"></label>
+          <label>摘要 <textarea name="summary" rows="3" required>{{ draft.summary }}</textarea></label>
           {% set aligned = draft.get('stage_alignment') is not none %}
-          {% if aligned %}<p>已有编译对齐条件的步骤在此只读。</p>{% endif %}
-          <label>步骤 <textarea name="stages" rows="4" required{{ ' readonly' if aligned }}>{{ draft.actions.stages|join('\n') }}</textarea></label>
+          {% if aligned %}<p class="muted">已有编译对齐条件的步骤在此只读。</p>{% endif %}
+          <label>步骤 <textarea name="stages" rows="5" required{{ ' readonly' if aligned }}>{{ draft.actions.stages|join('\n') }}</textarea></label>
           {% for name, label in [('success', '完成标准'), ('abort', '中止条件'), ('verify', '验证方式')] %}
-          <label>{{ label }} <textarea name="{{ name }}" rows="3" required>{{ draft.done[name]|join('\n') }}</textarea></label>
+          <label>{{ label }} <textarea name="{{ name }}" rows="4" required>{{ draft.done[name]|join('\n') }}</textarea></label>
           {% endfor %}
-          <button class="button" type="button" data-procedure-edit-preview data-proposal-id="{{ summary.proposal_id }}"
-            data-revision="{{ summary.current_revision_id }}" data-frontier="{{ frontier }}"
-            data-review-digest="{{ confirmation_digest }}">查看编辑确认稿</button>
+          <div class="edit-form-actions">
+            <button class="button" type="button" data-procedure-edit-preview data-proposal-id="{{ summary.proposal_id }}"
+              data-revision="{{ summary.current_revision_id }}" data-frontier="{{ frontier }}"
+              data-review-digest="{{ confirmation_digest }}">查看编辑确认稿</button>
+          </div>
           <p data-procedure-edit-status role="status"></p>
           <div data-procedure-edit-content></div>
         </fieldset>

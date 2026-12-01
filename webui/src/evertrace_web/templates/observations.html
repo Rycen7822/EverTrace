@@ -14,6 +14,7 @@
 } %}
 {% for item in items %}
 {% set proposal = item.pending_proposal %}
+{% set preview = item.get('reading_preview') %}
 <button
   class="memory-item"
   data-key="{{ item.row_id }}"
@@ -24,24 +25,30 @@
 >
   <div class="item-topline">
     <span class="type-pill">{{ categories.get(item.object_kind, item.object_kind) }}</span>
-    {% if proposal or item.lifecycle %}
-    <span class="badge">{{ proposal.status if proposal else item.lifecycle }}</span>
+    {% if proposal %}
+    <span class="badge">{{ proposal.status|zh_enum }}</span>
+    <span class="badge">{{ proposal.operation|zh_enum }} · {{ proposal.target_kind|zh_enum }}</span>
+    {% elif item.lifecycle %}
+    <span class="badge">{{ item.lifecycle|zh_enum }}</span>
     {% endif %}
   </div>
-  <h3>{{ '自动接受的提案' if automatic else proposal.target_kind if proposal else item.object_kind }}</h3>
-  {% if proposal %}
+  <h3>{% if preview and preview.state == 'ready' and preview.title %}{{ preview.title }}{% else %}
+    {% set fallback_kind = '自动接受的提案' if automatic else
+      (proposal.target_kind|zh_enum if proposal else categories.get(item.object_kind, item.object_kind)) %}
+    {{ fallback_kind }} · {{ (item.object_id or item.row_id)|short_ref }}
+  {% endif %}</h3>
+  {% if preview and preview.state == 'ready' and preview.excerpt %}
+    <p class="reading-excerpt">{{ preview.excerpt }}</p>
+  {% elif proposal %}
     {% with reason = {'kind': 'proposal', 'status': proposal.status, 'eligibility': proposal.eligibility} %}
       {% include 'review_reason.html' %}
     {% endwith %}
-    <p class="reading-excerpt">{{ proposal.operation }} · {{ proposal.eligibility }}</p>
-    <p class="muted">{{ item.object_id }}</p>
-  {% else %}
-    {% if item.object_kind == 'procedure_negative_review' %}
-      {% with reason = {'kind': 'negative', 'status': item.lifecycle} %}{% include 'review_reason.html' %}{% endwith %}
-    {% endif %}
-    <p class="muted">{{ item.current_revision_id or item.object_id or item.row_id }}</p>
+  {% elif item.object_kind == 'procedure_negative_review' %}
+    {% with reason = {'kind': 'negative', 'status': item.lifecycle} %}{% include 'review_reason.html' %}{% endwith %}
   {% endif %}
-  <p class="scope-ref">{{ item.scope_ref or '范围在打开详情时按原权限复验' }}</p>
+  <p class="scope-ref" title="{{ item.object_id or item.row_id }}">
+    {% if proposal %}{{ proposal.eligibility|zh_enum }} · {% endif %}{{ (item.object_id or item.current_revision_id or item.row_id)|short_ref }}
+  </p>
 </button>
 {% else %}
 <div class="empty">

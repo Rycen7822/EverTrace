@@ -1,27 +1,47 @@
 {% set names = {
   'session_import_v1': '导入会话',
-  'semantic_synthesis_v1': '整理来源',
+  'semantic_synthesis_v1': 'AI 整理摘要',
+  'procedure_review_v1': 'AI 方法提案复核',
+  'physical_normalization': '消息物理归一化',
   'quiesced_backup_create_v1': '创建备份',
-  'quiesced_backup_verify_v1': '验证备份'
+  'quiesced_backup_verify_v1': '验证备份',
+  'orphan_gc_v1': '孤儿垃圾回收'
 } %}
-{% set states = {'queued': '排队中', 'leased': '已领取', 'succeeded': '已结束', 'failed': '失败', 'cancelled': '已取消'} %}
-<p class="muted">以下是全局任务记录。历史失败不代表当前全局故障；已领取不表示模型正在响应。</p>
-{% for job in jobs %}
+{% set states = {'queued': '排队中', 'leased': '执行中', 'succeeded': '已完成', 'failed': '失败', 'cancelled': '已取消'} %}
+{% set norm_jobs = jobs|selectattr('kind', 'equalto', 'physical_normalization')|list %}
+{% set main_jobs = jobs|rejectattr('kind', 'equalto', 'physical_normalization')|list %}
+{% if norm_jobs %}
+<p class="muted">本页另有 {{ norm_jobs|length }} 条底层消息归一化任务已自动归类（展开底部可查看）。</p>
+{% endif %}
+{% for job in main_jobs %}
 <button class="memory-item" data-key="runtime:job:{{ job.job_id }}" data-revision=""
   data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system">
   <div class="item-topline">
-    <span class="type-pill">后台任务</span>
+    <span class="type-pill">{{ names.get(job.kind, job.kind) }}</span>
     <span class="badge">{{ states.get(job.state, job.state) }}</span>
   </div>
-  <h3>{{ names.get(job.kind, job.kind) }}</h3>
-  <p class="reading-excerpt">Job ID：{{ job.job_id }}</p>
-  <p class="muted">
-    尝试 {{ job.attempt }}
-    {% if job.get("terminal") %} · 终态原因：{{ job.terminal.reason }}
-    {% elif job.get("backoff_until_us") is not none %} · 有重试等待水位{% endif %}
+  <h3 title="{{ job.target_revision }}">{{ job.target_revision|short_ref }}</h3>
+  <p class="muted" title="{{ job.job_id }}">
+    任务 {{ job.job_id|short_ref }} · 尝试 {{ job.attempt }}
+    {% if job.get("terminal") %} · {{ job.terminal.reason|zh_enum }}
+    {% elif job.get("backoff_until_us") is not none %} · 重试于 {{ job.backoff_until_us|local_time }}{% endif %}
   </p>
-  <p class="scope-ref">目标：{{ job.target_revision }}</p>
 </button>
 {% else %}
-<div class="empty">当前没有已保存的任务记录；这不表示某个操作已成功。</div>
+{% if not norm_jobs %}<div class="empty">当前没有已保存的后台任务记录。</div>{% endif %}
 {% endfor %}
+{% if norm_jobs %}
+<details class="compact-meta">
+  <summary>底层归一化任务（{{ norm_jobs|length }} 条）</summary>
+  {% for job in norm_jobs %}
+  <button class="memory-item" data-key="runtime:job:{{ job.job_id }}" data-revision=""
+    data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system">
+    <div class="item-topline">
+      <span class="type-pill">归一化</span>
+      <span class="badge">{{ states.get(job.state, job.state) }}</span>
+    </div>
+    <p class="muted" title="{{ job.target_revision }}">{{ job.target_revision|short_ref }} · {{ job.job_id|short_ref }}</p>
+  </button>
+  {% endfor %}
+</details>
+{% endif %}

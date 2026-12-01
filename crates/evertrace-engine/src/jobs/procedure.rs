@@ -51,8 +51,12 @@ pub(crate) fn budget(
     budget.max_items = 16;
     budget.max_bytes = Some(16 * 1024);
     budget.max_input_tokens = Some(budget.max_input_tokens.unwrap().min(8192));
-    budget.max_output_tokens = Some(budget.max_output_tokens.unwrap().min(2048));
+    budget.max_output_tokens = Some(budget.max_output_tokens.unwrap().min(4096));
     Ok(budget)
+}
+
+fn estimate_tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(2)
 }
 
 // One planning snapshot, metadata only. Text is decoded only for a selected,
@@ -1102,7 +1106,8 @@ pub(crate) async fn execute(
         )
         .map_err(|_| SemanticServiceError::InvalidInput)?;
         if json.len() as u64 > job.budget.max_bytes.unwrap_or(0)
-            || (json.len() as u64).saturating_add(2048) > job.budget.max_input_tokens.unwrap_or(0)
+            || estimate_tokens(&json).saturating_add(1024)
+                > job.budget.max_input_tokens.unwrap_or(0)
         {
             reason = JobTerminalReason::BudgetExhausted;
         } else if let Some(provider) = &planner.provider {
@@ -1551,5 +1556,12 @@ mod tests {
             Some(&33),
             "source receipt/surface metadata must contribute even without non-source data rows"
         );
+    }
+
+    #[test]
+    fn estimate_tokens_handles_utf8_cjk_without_byte_inflation() {
+        let chinese = "中文测试".repeat(750); // 9000 UTF-8 bytes, 3000 chars
+        assert_eq!(chinese.len(), 9000);
+        assert!(estimate_tokens(&chinese) < 2000);
     }
 }

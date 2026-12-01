@@ -698,6 +698,74 @@ pub(super) fn select_object_row<'a>(
 
 pub(super) use evertrace_store::projections::select_object_row_rows;
 
+pub(super) const MCP_DIGEST_GET_MAX_BYTES: usize = 24_576;
+
+pub(super) fn format_semantic_digest_for_mcp(
+    digest: &evertrace_domain::semantic::SemanticDigest,
+    max_bytes: usize,
+) -> (String, bool) {
+    let mut out = String::new();
+    let app = &digest.application;
+    let sections: [(&str, &[evertrace_domain::semantic::SemanticStructuredDelta]); 6] = [
+        ("progress", &app.progress_delta),
+        ("decisions", &app.decision_delta),
+        ("failed_routes", &app.failed_routes),
+        ("resolved", &app.resolved_items),
+        ("open_loops", &app.open_loops),
+        ("outcomes", &app.outcome_delta),
+    ];
+    let mut truncated = false;
+    let push_bounded = |buf: &mut String, chunk: &str, trunc: &mut bool| {
+        if buf.len().saturating_add(chunk.len()) <= max_bytes {
+            buf.push_str(chunk);
+            return;
+        }
+        *trunc = true;
+        let remain = max_bytes.saturating_sub(buf.len());
+        if remain > 0 {
+            let mut end = remain.min(chunk.len());
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.push_str(&chunk[..end]);
+        }
+    };
+    push_bounded(
+        &mut out,
+        &format!(
+            "{} (completeness={:?})\n",
+            digest.semantic_digest_id, app.completeness
+        ),
+        &mut truncated,
+    );
+    for (name, items) in sections {
+        if items.is_empty() || truncated {
+            continue;
+        }
+        push_bounded(&mut out, &format!("\n[{name}]\n"), &mut truncated);
+        for item in items {
+            if truncated {
+                break;
+            }
+            let refs = item.direct_refs.join(", ");
+            let line = format!("- {}: {} [refs: {}]\n", item.label, item.value, refs);
+            push_bounded(&mut out, &line, &mut truncated);
+        }
+    }
+    if !app.omissions.is_empty() && !truncated {
+        push_bounded(&mut out, "\n[omissions]\n", &mut truncated);
+        for item in &app.omissions {
+            if truncated {
+                break;
+            }
+            let refs = item.direct_refs.join(", ");
+            let line = format!("- {}: {} [refs: {}]\n", item.category, item.reason, refs);
+            push_bounded(&mut out, &line, &mut truncated);
+        }
+    }
+    (out, truncated)
+}
+
 fn classify_object_row(
     row: &ObjectRow,
     text: Option<String>,
@@ -1218,5 +1286,54 @@ mod tests {
             classify_object_row(&row, None, false, now).partition,
             McpItemPartition::Evidence
         );
+    }
+
+    #[test]
+    fn format_semantic_digest_for_mcp_renders_large_digest_non_empty() {
+        let digest = evertrace_domain::semantic::SemanticDigest {
+            semantic_digest_id: evertrace_domain::ids::SemanticDigestId::new_v7(),
+            episode_id: None,
+            episode_revision_id: None,
+            task_id: None,
+            repository_id: None,
+            worktree_id: None,
+            from_watermark: 1,
+            to_watermark: 10,
+            episode_source_watermark: None,
+            episode_confirmation_watermark: None,
+            trigger: evertrace_domain::semantic::SemanticDigestTrigger::SourceMessages,
+            selected_direct_refs: vec!["obs:aaa".into()],
+            application: evertrace_domain::semantic::SemanticDigestApplication {
+                progress_delta: vec![evertrace_domain::semantic::SemanticStructuredDelta {
+                    label: "summary".into(),
+                    value: "x".repeat(12_000),
+                    direct_refs: vec!["obs:aaa".into()],
+                }],
+                decision_delta: Vec::new(),
+                failed_routes: Vec::new(),
+                resolved_items: Vec::new(),
+                open_loops: Vec::new(),
+                outcome_delta: Vec::new(),
+                omissions: Vec::new(),
+                candidates: Vec::new(),
+                completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+            },
+            model_id: "m".into(),
+            prompt_hash: [0; 32],
+            schema_version: 1,
+            algorithm_revision: "v1".into(),
+            effective_config_hash: [0; 32],
+            job_fingerprint: [0; 32],
+            status: evertrace_domain::semantic::SemanticDigestStatus::LlmEnriched,
+            created_at_us: 1,
+            source_target: None,
+        };
+        let (text, truncated) = format_semantic_digest_for_mcp(&digest, MCP_DIGEST_GET_MAX_BYTES);
+        assert!(!truncated);
+        assert!(text.contains("[progress]"));
+        assert!(text.contains("obs:aaa"));
+        let (short, cut) = format_semantic_digest_for_mcp(&digest, 512);
+        assert!(cut);
+        assert!(short.len() <= 512);
     }
 }

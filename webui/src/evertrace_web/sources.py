@@ -1,6 +1,6 @@
 """Source and revision reading models. Native owns identities, visibility, metadata counts and keyset selection."""
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import PurePosixPath
 
 from .backend import BackendError, _decode, _read_boundary, normalize_source_query, normalize_archive_query
@@ -25,11 +25,10 @@ _REVISION_ALGORITHM = "revision_metadata_v1"
 def _source_time(value):
     if value is None:
         return "未记录"
-    seconds, micros = divmod(value, 1_000_000)
     try:
-        return datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=micros).isoformat().replace("+00:00", "Z")
-    except (ValueError, OverflowError, OSError):
-        return f"{value} µs（UTC Unix）"
+        return datetime.fromtimestamp(int(value) / 1_000_000).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError, OverflowError, OSError):
+        return str(value)
 
 
 def _source_entry(record):

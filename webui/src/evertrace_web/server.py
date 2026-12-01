@@ -1,7 +1,9 @@
 """One foreground Python HTTP/presentation worker; no daemon state or DB access."""
 
 import asyncio
+from datetime import datetime
 import hmac
+import json
 from pathlib import Path
 import secrets
 import socket
@@ -31,7 +33,7 @@ from .sources import (
     read_attempt_verifiers, read_revisions, read_source_archive, read_source_catalog, read_source_detail, read_source_links,
 )
 from .scopes import read_scopes
-from .memories import read_memories, read_overview
+from .memories import _body as _memory_preview_body, read_memories, read_overview
 from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
 from .system import read_system_overview, submit_host_check, submit_repository_access, submit_session_import_admin
 from .configuration import precheck_toml_draft, read_config_view, submit_config_reload, submit_config_write
@@ -109,6 +111,10 @@ class App:
             value, option=orjson.OPT_INDENT_2
         ).decode()
         self.templates.filters["field_value"] = display_field_value
+        self.templates.filters["local_time"] = _format_local_time
+        self.templates.filters["short_ref"] = _shorten_ref
+        self.templates.filters["human_jsonl"] = _human_jsonl
+        self.templates.filters["zh_enum"] = _translate_enum
 
     def authenticated(self, request, touch=False):
         current = self.session
@@ -128,6 +134,24 @@ class App:
         if touch:
             current["seen"] = now
         return True
+
+    async def _enrich_observation_previews(self, records):
+        async def enrich_one(row):
+            item = dict(row)
+            if row.get("object_kind") != "revision_proposal_revision" or not row.get("current_revision_id"):
+                return item
+            try:
+                page = (await self.backend.read_exact(row["current_revision_id"]))["page"]
+                if page.get("content_state") == "ready" and isinstance(page.get("fields"), dict):
+                    preview, _ = _memory_preview_body(
+                        "revision_proposal_revision", page["fields"], not page.get("fields_complete", True)
+                    )
+                    item["reading_preview"] = preview
+            except (BackendError, KeyError, TypeError, ValueError):
+                pass
+            return item
+
+        return list(await asyncio.gather(*(enrich_one(row) for row in records)))
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -650,14 +674,15 @@ class App:
                     data = {"conflict": True}
                 else:
                     page = result["page"]
+                    records = await self._enrich_observation_previews(page["records"])
                     data = {
                         "html": self.templates.get_template("observations.html").render(
-                            items=page["records"], surface=surface, automatic=automatic,
+                            items=records, surface=surface, automatic=automatic,
                             continued=after is not None or page["next_cursor"] is not None,
                         ),
                         "frontier": str(page["frontier"]),
                         "next_cursor": page["next_cursor"],
-                        "count": len(page["records"]),
+                        "count": len(records),
                         "degraded": page["has_failed_job"],
                     }
             elif payload.get("kind") == "job" and set(payload) == {"kind", "job_id", "frontier"}:
@@ -1244,6 +1269,141 @@ def display_field_value(text):
     # Preserve Native's bounded JSON presentation instead of expanding deeply
     # nested values or re-encoding their numbers in the Web process.
     return value if isinstance(value, str) else text
+
+
+_ENUM_LABELS = {
+    "active": "活跃", "active_probationary": "试用中", "active_stable": "已稳定",
+    "review_hold": "待复核", "suspended": "已停用", "rolled_back": "已回滚",
+    "superseded": "已被替代", "deprecated": "已弃用", "immutable": "不可变",
+    "derived": "派生摘要", "not_applicable": "不适用", "unverified": "未验证",
+    "supported": "有支持", "disputed": "有争议", "refuted": "已反驳",
+    "user_explicit": "用户明确授权", "project_policy": "项目策略",
+    "objective_evidence": "客观证据", "agent_inferred": "模型归纳", "imported_claim": "导入声明",
+    "pending": "待审核", "accepted": "已接受", "rejected": "已拒绝", "deferred": "已延期",
+    "manual_required": "需人工确认", "auto_eligible": "可自动接受", "blocked": "已拦截",
+    "create": "新建", "replace": "替换", "merge": "合并", "split": "拆分", "deprecate": "弃用",
+    "procedure": "方法", "atom": "记忆", "core_membership": "长期规则",
+    "workflow": "工作流", "guardrail": "护栏", "checklist": "检查清单", "playbook": "手册",
+    "complete": "完整", "partial": "部分", "unknown": "未知", "opaque": "不可解析",
+    "user": "用户", "assistant": "助手", "tool": "工具", "system": "系统", "host": "宿主", "imported": "导入",
+    "message": "对话消息", "tool_call": "工具调用", "tool_result": "工具结果", "intent": "工具意图",
+    "ambiguous": "归属待定", "verified": "已核验", "exact": "精确归属",
+    "valid": "有效", "insufficient": "支持不足", "invalidated": "已失效", "revalidation_pending": "待复验",
+    "user_statement": "用户原话", "agent_claim": "助手陈述", "observed": "客观观察",
+    "completed": "正常完成", "unsupported": "不支持", "budget_exhausted": "预算不足",
+    "stale_generation": "版本已过期", "source_unavailable": "来源不可用",
+    "inventory_missing": "缺少库存快照", "historical_capture_unobserved": "历史未观测",
+    "natural_execution_unobserved": "自然执行未观测",
+}
+
+
+def _translate_enum(value):
+    if value is None:
+        return ""
+    return _ENUM_LABELS.get(str(value), str(value))
+
+
+def _format_local_time(value, seconds=False):
+    if value is None:
+        return "未记录"
+    try:
+        us = int(value)
+        fmt = "%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M"
+        return datetime.fromtimestamp(us / 1_000_000).strftime(fmt)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return str(value)
+
+
+def _shorten_ref(value):
+    if not isinstance(value, str):
+        return str(value)
+    if ":" in value:
+        prefix, rest = value.split(":", 1)
+        if len(rest) > 14:
+            return f"{prefix}:{rest[:8]}"
+    if len(value) > 20:
+        return f"{value[:12]}…"
+    return value
+
+
+def _extract_json_string_field(raw, field):
+    needle = f'"{field}": "'
+    idx = raw.find(needle)
+    if idx < 0:
+        needle = f'"{field}":"'
+        idx = raw.find(needle)
+    if idx < 0:
+        return None
+    pos = idx + len(needle)
+    chars, escaped = [], False
+    while pos < len(raw) and len(chars) < 1200:
+        ch = raw[pos]
+        pos += 1
+        if escaped:
+            chars.append({"n": "\n", "t": "\t", "r": "", '"': '"', "\\": "\\"}.get(ch, ch))
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            break
+        else:
+            chars.append(ch)
+    return "".join(chars).strip() or None
+
+
+def _human_jsonl(text):
+    if not isinstance(text, str) or not text.strip():
+        return {"role": "raw", "label": "原文", "text": "", "timestamp": None, "is_raw": True}
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return {"role": "raw", "label": "文本", "text": stripped, "timestamp": None, "is_raw": False}
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        role, label = "raw", "原始片段"
+        if '"user_message"' in stripped or '"role": "user"' in stripped:
+            role, label = "user", "用户"
+        elif '"agent_message"' in stripped or '"role": "assistant"' in stripped:
+            role, label = "assistant", "助手"
+        elif '"function_call"' in stripped or '"function_call_output"' in stripped:
+            role, label = "tool", "工具"
+        body = (
+            _extract_json_string_field(stripped, "message")
+            or _extract_json_string_field(stripped, "text")
+            or _extract_json_string_field(stripped, "output")
+            or _extract_json_string_field(stripped, "arguments")
+            or stripped
+        )
+        return {"role": role, "label": label, "text": body, "timestamp": None, "is_raw": body == stripped}
+    if not isinstance(obj, dict):
+        return {"role": "raw", "label": "原文", "text": stripped, "timestamp": None, "is_raw": True}
+    ts = obj.get("timestamp")
+    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+    ptype = payload.get("type") or obj.get("type") or ""
+    if ptype == "user_message":
+        return {"role": "user", "label": "用户", "text": str(payload.get("message") or ""), "timestamp": ts, "is_raw": False}
+    if ptype == "agent_message":
+        return {"role": "assistant", "label": "助手", "text": str(payload.get("message") or ""), "timestamp": ts, "is_raw": False}
+    if ptype == "message":
+        r = payload.get("role") or "assistant"
+        parts = []
+        for block in payload.get("content") or []:
+            if isinstance(block, dict) and block.get("text"):
+                parts.append(str(block["text"]))
+        return {
+            "role": r, "label": _translate_enum(r),
+            "text": "\n".join(parts) or stripped, "timestamp": ts, "is_raw": not parts,
+        }
+    if ptype == "function_call":
+        name = payload.get("name") or "tool"
+        args = str(payload.get("arguments") or "")
+        return {"role": "tool", "label": f"工具调用 · {name}", "text": args, "timestamp": ts, "is_raw": False}
+    if ptype == "function_call_output":
+        return {"role": "tool", "label": "工具返回", "text": str(payload.get("output") or ""), "timestamp": ts, "is_raw": False}
+    if ptype == "session_meta":
+        cwd = payload.get("cwd") or ""
+        return {"role": "system", "label": "会话元数据", "text": f"工作目录：{cwd}" if cwd else stripped, "timestamp": ts, "is_raw": not cwd}
+    return {"role": "raw", "label": _translate_enum(ptype) or "原文", "text": stripped, "timestamp": ts, "is_raw": True}
 
 
 def valid_ref(value, optional=False):

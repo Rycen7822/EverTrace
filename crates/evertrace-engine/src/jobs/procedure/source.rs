@@ -437,8 +437,10 @@ pub(super) async fn execute(
     drop(evidence);
     let mut payloads = Vec::new();
     let mut reason = JobTerminalReason::Completed;
-    if (json.len() + crate::provider::source_method_prompt().len()) as u64
-        > job.budget.max_input_tokens.unwrap_or(0)
+    if json.len() as u64 > job.budget.max_bytes.unwrap_or(0)
+        || super::estimate_tokens(&json).saturating_add(super::estimate_tokens(
+            &crate::provider::source_method_prompt(),
+        )) > job.budget.max_input_tokens.unwrap_or(0)
     {
         reason = JobTerminalReason::BudgetExhausted;
     } else if let Some(provider) = &planner.provider {

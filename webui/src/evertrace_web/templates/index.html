@@ -68,9 +68,11 @@
         </div>
       </div>
     </aside>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
     <div id="frame" class="app-main route-memories">
       <header class="topbar">
         <div class="breadcrumb">
+          <button id="nav-toggle" class="button nav-toggle" type="button" aria-label="展开导航菜单" aria-expanded="false">☰ 菜单</button>
           <span>本地工作区</span><span>›</span><strong id="breadcrumb">记忆</strong>
         </div>
         <button id="search-open" class="top-search" type="button" disabled>
@@ -131,144 +133,160 @@
               </div>
               {% include 'search_form.html' %}
               <form id="source-filter" class="time-filter" hidden>
-                <label
-                  >逻辑 Session（精确 ID）<input
-                    id="source-session"
-                    type="text"
-                    maxlength="512"
-                    autocomplete="off" /></label
-                ><label
-                  ><span>历史仓库归属</span
-                  ><span
-                    ><input id="source-unassigned" type="checkbox" /> 仅历史归属未确定</span
-                  ></label
-                >
-                <div class="time-actions">
-                  <button class="text-button" type="submit">应用条件</button
-                  ><button id="source-all" class="text-button" type="button">返回来源列表</button>
-                </div>
+                <details class="compact-filters">
+                  <summary>筛选会话来源</summary>
+                  <div class="compact-filter-body">
+                    <label>会话 ID<input id="source-session" type="text" maxlength="512" autocomplete="off" /></label>
+                    <label class="checkbox-row"><input id="source-unassigned" type="checkbox" /> 仅历史归属未确定</label>
+                    <div class="time-actions">
+                      <button class="button" type="submit">应用条件</button>
+                      <button id="source-all" class="button" type="button">返回来源列表</button>
+                    </div>
+                  </div>
+                </details>
                 <p id="source-picked" class="muted"></p>
               </form>
               <form id="source-record-lookup" class="time-filter" hidden>
-                <label>打开已知归档记录<input id="source-record-id" type="text" maxlength="256"
-                  autocomplete="off" spellcheck="false" required aria-label="来源记录 ID" /></label>
-                <label>记录类型<select id="source-record-kind" aria-label="来源记录类型">
-                  <option value="source_observation">来源观察（obs）</option>
-                  <option value="source_receipt">来源回执（src）</option>
-                </select></label>
-                <button class="text-button" type="submit">按 ID 打开记录</button>
-                <p class="muted">只读这个精确 ID，不改目录筛选，也不扫描原文件。</p>
+                <details class="compact-filters">
+                  <summary>按精确 ID 打开归档记录（高级）</summary>
+                  <div class="compact-filter-body">
+                    <label>来源记录 ID<input id="source-record-id" type="text" maxlength="256"
+                      autocomplete="off" spellcheck="false" required aria-label="来源记录 ID" /></label>
+                    <label>记录类型<select id="source-record-kind" aria-label="来源记录类型">
+                      <option value="source_observation">来源观察（obs）</option>
+                      <option value="source_receipt">来源回执（src）</option>
+                    </select></label>
+                    <button class="button" type="submit">按 ID 打开记录</button>
+                  </div>
+                </details>
               </form>
-              <label id="review-view-control" hidden>审核列表
+              <label id="review-view-control" class="compact-select" hidden>审核视图
                 <select id="review-view">
-                  <option value="pending">待处理</option>
+                  <option value="pending">待处理提案</option>
                   <option value="automatic">自动接受审计</option>
                 </select>
               </label>
               <form id="proposal-history-lookup" class="time-filter" hidden>
-                <label>提案修订 ID<input id="proposal-history-revision" type="text" maxlength="36"
-                  autocomplete="off" spellcheck="false" required /></label>
-                <button class="text-button" type="submit">读取指定提案修订</button>
-                <p class="muted">包括已终止的提案；只读指定修订，不会重新打开审核。</p>
+                <details class="compact-filters">
+                  <summary>按修订 ID 回查历史提案（高级）</summary>
+                  <div class="compact-filter-body">
+                    <label>提案修订 ID<input id="proposal-history-revision" type="text" maxlength="36"
+                      autocomplete="off" spellcheck="false" required /></label>
+                    <button class="button" type="submit">读取指定提案修订</button>
+                  </div>
+                </details>
               </form>
-              <details id="proposal-result-lookup" hidden>
+              <details id="proposal-result-lookup" class="compact-filters" hidden>
                 <summary>回查原审核请求</summary>
                 <form id="proposal-result-form" class="time-filter" autocomplete="off">
                   <label>原操作<select name="operation" required></select></label>
                   <label>原回查坐标<textarea name="coordinates" maxlength="2048" rows="3" spellcheck="false" required></textarea></label>
-                  <button class="text-button" type="submit">只读回查</button>
+                  <button class="button" type="submit">只读回查</button>
                   <p id="proposal-result-status" role="status"></p>
                 </form>
               </details>
               <form id="work-record-lookup" class="time-filter" hidden>
-                <label><span id="work-record-label">工作记录 ID</span><input id="work-record-id" type="text" maxlength="512"
-                  autocomplete="off" spellcheck="false" required aria-label="工作记录 ID" /></label>
-                <label>记录类型<select id="work-record-kind" aria-label="工作记录类型">
-                  <option value="task">Task · 根目标</option><option value="workstream">Workstream · 工作线</option>
-                  <option value="work_episode">Episode · 工作片段</option>
-                  <option value="work_checkpoint">Checkpoint · 检查点</option>
-                  <option value="attempt">Attempt · 策略尝试</option>
-                  <option value="competing_attempt_group">候选路线组</option>
-                  <option value="execution_lane">ExecutionLane · 执行通道</option>
-                  <option value="operation_burst">OperationBurst · 操作片段</option>
-                  <option value="operation">Operation · 操作记录</option>
-                  <option value="host_occurrence">HostOccurrence · 物理归一化</option>
-                  <option value="scope_effect">ScopeEffect · 作用与范围</option>
-                  <option value="worktree">Worktree · 工作树实例</option>
-                  <option value="worktree_snapshot">Snapshot · 工作树快照</option>
-                  <option value="work_binding">WorkBinding · 工作归属修订</option>
-                  <option value="worktree_transition">Transition · 状态谱系修订</option>
-                  <option value="integration_event">IntegrationEvent · 集成记录</option>
-                  <option value="recovery_capture_request">RecoveryRequest · 恢复捕获请求</option>
-                  <option value="recovery_bundle">RecoveryBundle · 恢复包</option>
-                  <option value="recovery_application_revision">RecoveryApplication · 恢复应用</option>
-                  <option value="work_artifact">Artifact · 工作产物</option>
-                  <option value="experiment_run">ExperimentRun · 实验执行</option>
-                  <option value="result_evidence">ResultEvidence · 结果证据</option>
-                  <option value="recall_need">RecallNeed · 召回账本</option>
-                  <option value="procedure_usage_revision">ProcedureUsage · 使用修订</option>
-                  <option value="procedure_negative_evidence">负面证据 · 原事实</option>
-                  <option value="procedure_negative_review">负面复核 · 原事件</option>
-                  <option value="procedure_context_effect">Context effect · 当前投影</option>
-                  <option value="global_support_contract">全局支持 · 原合同</option>
-                  <option value="global_support_validation">全局支持 · 校验事件</option>
-                  <option value="atom_revision">Atom · 假设 / 结果 / 主张 / 引用</option>
-                </select></label>
-                <label>精确修订（可选）<input id="work-record-revision" type="text" maxlength="512"
-                  autocomplete="off" spellcheck="false" aria-label="工作记录修订" /></label>
-                <button id="work-record-submit" class="text-button" type="submit">读取工作记录</button>
-                <p id="work-record-help" class="muted">可从范围目录选择任务；修订留空时读取当前版本。</p>
+                <p id="work-record-help" class="muted">当前工作区尚无已绑定的任务或使用记录；也可展开下方按精确 ID 查询。</p>
+                <details class="compact-filters">
+                  <summary>按精确 ID 查询（高级）</summary>
+                  <div class="compact-filter-body">
+                    <label><span id="work-record-label">工作记录 ID</span><input id="work-record-id" type="text" maxlength="512"
+                      autocomplete="off" spellcheck="false" required aria-label="工作记录 ID" /></label>
+                    <label>记录类型<select id="work-record-kind" aria-label="工作记录类型">
+                      <option value="task">Task · 根目标</option><option value="workstream">Workstream · 工作线</option>
+                      <option value="work_episode">Episode · 工作片段</option>
+                      <option value="work_checkpoint">Checkpoint · 检查点</option>
+                      <option value="attempt">Attempt · 策略尝试</option>
+                      <option value="competing_attempt_group">候选路线组</option>
+                      <option value="execution_lane">ExecutionLane · 执行通道</option>
+                      <option value="operation_burst">OperationBurst · 操作片段</option>
+                      <option value="operation">Operation · 操作记录</option>
+                      <option value="host_occurrence">HostOccurrence · 物理归一化</option>
+                      <option value="scope_effect">ScopeEffect · 作用与范围</option>
+                      <option value="worktree">Worktree · 工作树实例</option>
+                      <option value="worktree_snapshot">Snapshot · 工作树快照</option>
+                      <option value="work_binding">WorkBinding · 工作归属修订</option>
+                      <option value="worktree_transition">Transition · 状态谱系修订</option>
+                      <option value="integration_event">IntegrationEvent · 集成记录</option>
+                      <option value="recovery_capture_request">RecoveryRequest · 恢复捕获请求</option>
+                      <option value="recovery_bundle">RecoveryBundle · 恢复包</option>
+                      <option value="recovery_application_revision">RecoveryApplication · 恢复应用</option>
+                      <option value="work_artifact">Artifact · 工作产物</option>
+                      <option value="experiment_run">ExperimentRun · 实验执行</option>
+                      <option value="result_evidence">ResultEvidence · 结果证据</option>
+                      <option value="recall_need">RecallNeed · 召回账本</option>
+                      <option value="procedure_usage_revision">ProcedureUsage · 使用修订</option>
+                      <option value="procedure_negative_evidence">负面证据 · 原事实</option>
+                      <option value="procedure_negative_review">负面复核 · 原事件</option>
+                      <option value="procedure_context_effect">Context effect · 当前投影</option>
+                      <option value="global_support_contract">全局支持 · 原合同</option>
+                      <option value="global_support_validation">全局支持 · 校验事件</option>
+                      <option value="atom_revision">Atom · 假设 / 结果 / 主张 / 引用</option>
+                    </select></label>
+                    <label>精确修订（可选）<input id="work-record-revision" type="text" maxlength="512"
+                      autocomplete="off" spellcheck="false" aria-label="工作记录修订" /></label>
+                    <button id="work-record-submit" class="button" type="submit">读取记录</button>
+                  </div>
+                </details>
               </form>
               <form id="job-lookup" class="time-filter" hidden>
-                <label
-                  >用 CLI 返回的 Job ID 回查<input
-                    id="job-id"
-                    type="text"
-                    maxlength="36"
-                    autocomplete="off"
-                    spellcheck="false"
-                    required
-                    aria-label="Job ID" /></label
-                ><button class="button" type="submit">查看任务</button>
-                <p class="muted">只读取这一个任务，不提交、恢复或重试。</p>
+                <details class="compact-filters">
+                  <summary>按 Job ID 精确回查后台任务</summary>
+                  <div class="compact-filter-body">
+                    <label>Job ID<input id="job-id" type="text" maxlength="36" autocomplete="off"
+                      spellcheck="false" required aria-label="Job ID" /></label>
+                    <button class="button" type="submit">查看任务</button>
+                  </div>
+                </details>
               </form>
               <div class="browse-filters">
-                <select id="reading-kind" aria-label="阅读种类">
-                  <option value="all">全部种类</option>
-                  <option value="summaries">摘要</option>
-                  <option value="facts_and_constraints">事实与约束</option>
-                  <option value="methods">正式方法</option>
-                  <option value="references">提案参考</option>
-                  <option value="compiled_wiki">Wiki 编译视图</option>
-                  <option value="compiled_core">Core 编译视图</option></select
-                ><select id="browse-order" aria-label="排序依据" title="事件时间来自原生记录，不代表来源消息时间">
-                  <option value="recorded_newest">后录入在前</option>
-                  <option value="recorded_oldest">先录入在前</option>
-                  <option value="event_newest">事件时间从新到旧</option>
-                  <option value="event_oldest">事件时间从旧到新</option></select
-                ><select id="epistemic-filter" aria-label="Atom 真值状态">
-                  <option value="">全部真值状态</option>
-                  <option value="not_applicable">不适用</option>
-                  <option value="unverified">未验证</option>
-                  <option value="supported">有支持</option>
-                  <option value="disputed">有争议</option>
-                  <option value="refuted">已反驳</option></select
-                ><select id="authority-filter" aria-label="Atom 权威来源">
-                  <option value="">全部权威来源</option>
-                  <option value="user_explicit">用户明确授权</option>
-                  <option value="project_policy">项目策略</option>
-                  <option value="objective_evidence">客观证据</option>
-                  <option value="agent_inferred">Agent 推断</option>
-                  <option value="imported_claim">导入声明</option></select
-                ><select id="lifecycle-filter" aria-label="Atom 生命周期">
-                  <option value="">全部 Atom 生命周期</option>
-                  <option value="active">活跃</option>
-                  <option value="superseded">已被替代</option>
-                  <option value="deprecated">已弃用</option>
-                </select>
+                <div class="browse-filters-primary">
+                  <select id="reading-kind" aria-label="阅读种类">
+                    <option value="all">全部种类</option>
+                    <option value="summaries">摘要</option>
+                    <option value="facts_and_constraints">事实与约束</option>
+                    <option value="methods">正式方法</option>
+                    <option value="references">提案参考</option>
+                    <option value="compiled_wiki">Wiki 编译视图</option>
+                    <option value="compiled_core">Core 编译视图</option>
+                  </select>
+                  <select id="browse-order" aria-label="排序依据" title="事件时间来自原生记录，不代表来源消息时间">
+                    <option value="recorded_newest">最新录入在前</option>
+                    <option value="recorded_oldest">最早录入在前</option>
+                    <option value="event_newest">事件时间从新到旧</option>
+                    <option value="event_oldest">事件时间从旧到新</option>
+                  </select>
+                </div>
+                <details class="compact-filters">
+                  <summary>更多属性筛选</summary>
+                  <div class="compact-filter-body">
+                    <select id="epistemic-filter" aria-label="真值状态">
+                      <option value="">全部真值状态</option>
+                      <option value="not_applicable">不适用</option>
+                      <option value="unverified">未验证</option>
+                      <option value="supported">有支持</option>
+                      <option value="disputed">有争议</option>
+                      <option value="refuted">已反驳</option>
+                    </select>
+                    <select id="authority-filter" aria-label="权威来源">
+                      <option value="">全部权威来源</option>
+                      <option value="user_explicit">用户明确授权</option>
+                      <option value="project_policy">项目策略</option>
+                      <option value="objective_evidence">客观证据</option>
+                      <option value="agent_inferred">模型归纳</option>
+                      <option value="imported_claim">导入声明</option>
+                    </select>
+                    <select id="lifecycle-filter" aria-label="生命周期">
+                      <option value="">全部生命周期</option>
+                      <option value="active">活跃</option>
+                      <option value="superseded">已被替代</option>
+                      <option value="deprecated">已弃用</option>
+                    </select>
+                  </div>
+                </details>
               </div>
               <label id="overview-limit-control" class="overview-limit" hidden>
-                每栏最多显示
+                每栏显示
                 <select id="overview-limit" aria-label="最近每栏显示数量">
                   <option value="4">4 条</option>
                   <option value="8" selected>8 条</option>
@@ -276,28 +294,21 @@
                 </select>
               </label>
               <form id="time-filter" class="time-filter">
-                <label
-                  >当前修订 · 时间依据<select id="time-basis" aria-label="当前修订时间依据">
-                    <option value="recorded">原生录入时间</option>
-                    <option value="event">原生事件时间</option>
-                  </select></label
-                ><label
-                  >起点（含，本地时间）<input
-                    id="time-from"
-                    type="datetime-local"
-                    step="1"
-                    aria-label="时间起点" /></label
-                ><label
-                  >终点（不含，本地时间）<input
-                    id="time-until"
-                    type="datetime-local"
-                    step="1"
-                    aria-label="时间终点"
-                /></label>
-                <div class="time-actions">
-                  <button class="text-button" type="submit">应用时间窗</button
-                  ><button id="time-clear" class="text-button" type="button">清除</button>
-                </div>
+                <details class="compact-filters">
+                  <summary>时间窗筛选</summary>
+                  <div class="compact-filter-body">
+                    <label>时间依据<select id="time-basis" aria-label="当前修订时间依据">
+                      <option value="recorded">录入时间</option>
+                      <option value="event">事件时间</option>
+                    </select></label>
+                    <label>起点（含）<input id="time-from" type="datetime-local" step="1" aria-label="时间起点" /></label>
+                    <label>终点（不含）<input id="time-until" type="datetime-local" step="1" aria-label="时间终点" /></label>
+                    <div class="time-actions">
+                      <button class="button" type="submit">应用时间窗</button>
+                      <button id="time-clear" class="button" type="button">清除</button>
+                    </div>
+                  </div>
+                </details>
                 <p id="time-applied" class="muted"></p>
               </form>
             </div>
