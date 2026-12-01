@@ -136,6 +136,12 @@ async fn send_human(
             | HumanReadRequest::WebMarkNewAttemptOutcome { .. }
             | HumanReadRequest::WebCompetingChoices { .. }
             | HumanReadRequest::WebCompetingOutcome { .. }
+            | HumanReadRequest::Diagnostics
+            | HumanReadRequest::RepositoryAccessOverview { .. }
+            | HumanReadRequest::ForgetPreview { .. }
+            | HumanReadRequest::RepositoryPurgePreview { .. }
+            | HumanReadRequest::ExportDownload { .. }
+            | HumanReadRequest::WebManagementOutcome { .. }
             | HumanReadRequest::BrowseMemories { .. } => {
                 return Err(evertrace_protocol::error::ProtocolError::Wire(
                     evertrace_protocol::error::ErrorCode::InvalidInput,
@@ -206,6 +212,7 @@ pub(super) fn local_human_rejection(request: &HumanGovernanceRequest, reason: &s
             result: evertrace_protocol::dto::HumanExportResult {
                 status: evertrace_protocol::dto::HumanExportStatus::Failed,
                 path: None,
+                export_id: None,
                 frontier: 0,
                 object_count: 0,
                 total_bytes: 0,

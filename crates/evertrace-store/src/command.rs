@@ -344,6 +344,7 @@ pub enum ConfigReloadSource {
     Watcher,
     Cli,
     Tui,
+    Web,
 }
 
 impl ConfigAudit {
@@ -1148,6 +1149,7 @@ impl JournalPayload {
                                     ConfigReloadSource::Watcher => "watcher",
                                     ConfigReloadSource::Cli => "cli",
                                     ConfigReloadSource::Tui => "tui",
+                                    ConfigReloadSource::Web => "web",
                                 }),
                             ),
                             ("actor".into(), text(&detail.actor)),

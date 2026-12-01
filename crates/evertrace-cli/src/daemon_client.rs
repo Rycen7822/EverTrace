@@ -18,7 +18,7 @@ pub async fn system_diagnostics(
     socket: &Path,
 ) -> Result<evertrace_protocol::dto::HumanDiagnostics, ProtocolError> {
     use evertrace_protocol::dto::{
-        HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest, HumanSurface,
+        HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
     };
     let mut client = LocalClient::connect(
         socket,
@@ -31,22 +31,16 @@ pub async fn system_diagnostics(
         .request(
             RequestId::new_v7(),
             Command::HumanGovernance(HumanGovernanceRequest::Read {
-                request: HumanReadRequest::List {
-                    explorer_selection: None,
-                    system_selection: None,
-                    surface: HumanSurface::System,
-                    expected_frontier: None,
-                    after: None,
-                    limit: 1,
-                },
+                request: HumanReadRequest::Diagnostics,
             }),
         )
         .await?
     {
-        Response::HumanGovernance(HumanGovernanceResponse::Snapshot {
-            diagnostics: Some(value),
-            ..
-        }) if value.validate() => Ok(*value),
+        Response::HumanGovernance(HumanGovernanceResponse::Diagnostics { diagnostics, .. })
+            if diagnostics.validate() =>
+        {
+            Ok(*diagnostics)
+        }
         _ => Err(ProtocolError::UnexpectedMessage),
     }
 }

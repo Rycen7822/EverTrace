@@ -14,7 +14,10 @@ mod searching;
 pub use diagnostics::{
     HumanDiagnosticCheck, HumanDiagnosticState, HumanDiagnostics, HumanTableDiagnostic,
 };
-pub use export::{HumanExportResult, HumanExportSelection, HumanExportStatus};
+pub use export::{
+    EXPORT_DOWNLOAD_MAX_CHUNK, HumanExportDownloadFailure, HumanExportDownloadResult,
+    HumanExportFileEntry, HumanExportResult, HumanExportSelection, HumanExportStatus,
+};
 pub use presentation::{HumanContentState, HumanSemanticContent, HumanSemanticDetail, WebProposalReview};
 pub use reading::HumanMemoryPreview;
 
@@ -491,6 +494,108 @@ pub struct HumanRepositoryAccess {
     pub inventory_ref: Option<JobId>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeletionPreviewStatus {
+    Available,
+    NoDelta,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HumanDeletionPreview<T> {
+    pub frontier: u64,
+    pub status: DeletionPreviewStatus,
+    pub preview: Option<T>,
+    pub current_revision_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepositoryAccessWorktree {
+    pub worktree_id: WorktreeId,
+    pub worktree_revision: u32,
+    pub kind: evertrace_domain::repository::WorktreeKind,
+    pub label: Option<String>,
+    pub has_path: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepositoryInventoryRef {
+    pub job_id: JobId,
+    pub worktree_id: WorktreeId,
+    pub repository_revision: u32,
+    pub recorded_at_us: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepositoryAccessEntry {
+    pub repository_id: RepositoryId,
+    pub repository_revision: u32,
+    pub display_name: Option<String>,
+    pub user_disabled: bool,
+    pub trust_revoked: bool,
+    pub read_allowed: bool,
+    pub purged: bool,
+    pub revalidated_inventory_ref: Option<JobId>,
+    pub worktrees: Vec<RepositoryAccessWorktree>,
+    pub latest_inventory_refs: Vec<RepositoryInventoryRef>,
+    pub active_inventory_jobs: Vec<JobId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepositoryAccessOverview {
+    pub frontier: u64,
+    pub items: Vec<RepositoryAccessEntry>,
+    pub next_cursor: Option<RepositoryId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WebManagementOutcomeQuery {
+    SessionImport {
+        session_id: String,
+        action: String,
+    },
+    RepositoryAccess {
+        repository_id: RepositoryId,
+        expected_repository_revision: u32,
+        action: HumanRepositoryAccessAction,
+    },
+    ForgetObject {
+        target: ObjectDeletionTarget,
+        expected_deletion_generation: u64,
+    },
+    PurgeRepository {
+        repository_id: RepositoryId,
+        expected_repository_revision: u32,
+        expected_deletion_generation: u64,
+    },
+    MaintenanceJob {
+        kind: String,
+    },
+    Recovery {
+        recovery_bundle_id: evertrace_domain::ids::RecoveryBundleId,
+        target_worktree_instance_id: WorktreeId,
+    },
+    ConfigReload,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebManagementOutcomeResult {
+    pub status: String,
+    pub current_revision_ref: Option<String>,
+    pub audit_event_ref: Option<String>,
+    pub reason: Option<String>,
+    pub job_id: Option<JobId>,
+    pub job_status: Option<HumanJobState>,
+    pub job_terminal_reason: Option<HumanJobTerminalReason>,
+    pub deletion_phase: Option<evertrace_domain::purge::ObjectDeletionPhase>,
+    pub purge_stage: Option<evertrace_domain::purge::ScopePurgeStage>,
+    pub recovery_application_id: Option<evertrace_domain::ids::RecoveryApplicationId>,
+    pub recovery_status: Option<evertrace_domain::repository::RecoveryApplicationStatus>,
+    pub config_outcome: Option<evertrace_store::ConfigReloadOutcome>,
+    pub config_source: Option<evertrace_store::ConfigReloadSource>,
+    pub config_hash: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct HumanGovernanceService {
     writer: WriterHandle,
@@ -960,6 +1065,530 @@ impl HumanGovernanceService {
                 .await?;
         }
         Ok(Ok(result))
+    }
+
+    pub async fn diagnostics(
+        &self,
+        config: &evertrace_domain::config::EffectiveConfig,
+        host: Option<crate::HostCanaryDiagnostic>,
+    ) -> Result<(u64, HumanDiagnostics), HumanGovernanceError> {
+        let native = self
+            .writer
+            .read_diagnostics()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let observed_frontier = native.tables[0]
+            .checkpoint
+            .or(native.tables[1].checkpoint)
+            .ok_or(HumanGovernanceError::Store)?;
+        let mut diagnostic =
+            diagnostics::compile(config, self.runtime_snapshot.as_ref(), &native, host);
+        if native.objects.is_none()
+            && let Some(check) = diagnostic
+                .checks
+                .iter_mut()
+                .find(|check| check.name == "objects_rows")
+        {
+            check.state = HumanDiagnosticState::Unavailable;
+        }
+        Ok((observed_frontier, diagnostic))
+    }
+
+    pub async fn repository_access_overview(
+        &self,
+        after: Option<RepositoryId>,
+        limit: u16,
+    ) -> Result<RepositoryAccessOverview, HumanGovernanceError> {
+        use evertrace_store::projections::INVENTORY_JOB_KIND;
+        if limit == 0 || limit > MAX_PAGE {
+            return Err(HumanGovernanceError::InvalidInput);
+        }
+        let snapshot = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let repositories =
+            evertrace_store::repository::RepositoryCurrentView::from_snapshot(&snapshot)
+                .map_err(|_| HumanGovernanceError::Store)?;
+        let purges = evertrace_store::ScopePurgeCurrentView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let jobs = RuntimeSchedulerView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let mut inventories = BTreeMap::<RepositoryId, Vec<RepositoryInventoryRef>>::new();
+        for row in snapshot
+            .data_rows()
+            .filter(|row| row.object_kind.as_deref() == Some("capability_inventory"))
+        {
+            if let Some(json) = row.payload_json.as_deref()
+                && let Ok(JournalPayload::CapabilityInventoryRecorded(fact)) =
+                    serde_json::from_str::<JournalPayload>(json)
+            {
+                inventories
+                    .entry(fact.context.repository_id)
+                    .or_default()
+                    .push(RepositoryInventoryRef {
+                        job_id: fact.job_id,
+                        worktree_id: fact.context.worktree_id,
+                        repository_revision: fact.repository_revision,
+                        recorded_at_us: fact.recorded_at_us,
+                    });
+            }
+        }
+        for list in inventories.values_mut() {
+            list.sort_by(|left, right| {
+                right
+                    .recorded_at_us
+                    .cmp(&left.recorded_at_us)
+                    .then_with(|| right.job_id.cmp(&left.job_id))
+            });
+            list.truncate(8);
+        }
+        let mut all_ids = repositories
+            .repositories
+            .keys()
+            .copied()
+            .filter(|id| after.is_none_or(|cursor| *id > cursor))
+            .collect::<Vec<_>>();
+        all_ids.sort();
+        let next_cursor = (all_ids.len() > usize::from(limit))
+            .then(|| all_ids.get(usize::from(limit) - 1).copied())
+            .flatten();
+        let mut items = Vec::new();
+        for repo_id in all_ids.into_iter().take(usize::from(limit)) {
+            let repo = &repositories.repositories[&repo_id];
+            let purged = purges.events.contains_key(&repo_id);
+            let mut worktrees = repositories
+                .worktrees
+                .values()
+                .filter(|wt| wt.repository_instance_id == repo_id && !wt.lifecycle.is_terminal())
+                .map(|wt| RepositoryAccessWorktree {
+                    worktree_id: wt.worktree_instance_id,
+                    worktree_revision: wt.worktree_revision,
+                    kind: wt.kind,
+                    label: wt.current_path.as_deref().and_then(path_basename),
+                    has_path: wt.current_path.is_some(),
+                })
+                .collect::<Vec<_>>();
+            worktrees.sort_by_key(|item| item.worktree_id);
+            let active_inventory_jobs = jobs
+                .jobs
+                .iter()
+                .filter(|job| {
+                    job.kind == INVENTORY_JOB_KIND
+                        && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                        && job.target_revision.starts_with(&format!("{repo_id}@"))
+                })
+                .map(|job| job.job_id)
+                .collect();
+            items.push(RepositoryAccessEntry {
+                repository_id: repo_id,
+                repository_revision: repo.repository_revision,
+                display_name: path_basename(&repo.current_path),
+                user_disabled: repo.user_disabled,
+                trust_revoked: repo
+                    .capability_state
+                    .as_ref()
+                    .is_some_and(|state| state.trust_revoked),
+                read_allowed: crate::repository::repository_read_gate(repo, purged),
+                purged,
+                revalidated_inventory_ref: repo
+                    .capability_state
+                    .as_ref()
+                    .and_then(|state| state.revalidated_inventory_ref),
+                worktrees,
+                latest_inventory_refs: inventories.remove(&repo_id).unwrap_or_default(),
+                active_inventory_jobs,
+            });
+        }
+        Ok(RepositoryAccessOverview {
+            frontier: snapshot.frontier,
+            items,
+            next_cursor,
+        })
+    }
+
+    pub async fn forget_preview(
+        &self,
+        target: ObjectDeletionTarget,
+    ) -> Result<HumanDeletionPreview<HumanForgetPreview>, HumanGovernanceError> {
+        let snapshot = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        match select_object_forget(&snapshot, target).map_err(|_| HumanGovernanceError::Store)? {
+            ObjectForgetLookup::Available(preview) => Ok(HumanDeletionPreview {
+                frontier: snapshot.frontier,
+                status: DeletionPreviewStatus::Available,
+                current_revision_ref: Some(preview.current_revision_id.to_string()),
+                preview: Some(HumanForgetPreview {
+                    target: preview.target,
+                    current_revision_id: preview.current_revision_id,
+                    exact_revision_ids: preview.exact_revision_ids,
+                    deletion_generation: preview.deletion_generation,
+                    shared_source_count: preview.shared_source_count,
+                    suppressed_source_count: preview.suppressed_source_count,
+                    suppression_ref_count: preview.suppression_ref_count,
+                    downstream_support_revalidation_count: u32::try_from(
+                        preview.downstream_support_impacts.len(),
+                    )
+                    .map_err(|_| HumanGovernanceError::Store)?,
+                    dependent_procedure_review_hold_count: u32::try_from(
+                        preview.dependent_procedure_impacts.len(),
+                    )
+                    .map_err(|_| HumanGovernanceError::Store)?,
+                }),
+            }),
+            ObjectForgetLookup::NoDelta(event) => Ok(HumanDeletionPreview {
+                frontier: snapshot.frontier,
+                status: DeletionPreviewStatus::NoDelta,
+                preview: None,
+                current_revision_ref: Some(deletion_revision_ref(&event)),
+            }),
+            ObjectForgetLookup::Unavailable => Ok(HumanDeletionPreview {
+                frontier: snapshot.frontier,
+                status: DeletionPreviewStatus::Unavailable,
+                preview: None,
+                current_revision_ref: current_object_deletion_revision(&snapshot, target),
+            }),
+        }
+    }
+
+    pub async fn repository_purge_preview(
+        &self,
+        repository_id: RepositoryId,
+        expected_repository_revision: u32,
+    ) -> Result<HumanDeletionPreview<HumanRepositoryPurgePreview>, HumanGovernanceError> {
+        if expected_repository_revision == 0 {
+            return Err(HumanGovernanceError::InvalidInput);
+        }
+        let snapshot = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        match select_repository_purge(&snapshot, repository_id, expected_repository_revision)
+            .map_err(|_| HumanGovernanceError::Store)?
+        {
+            RepositoryPurgeLookup::Available(preview) => {
+                let estimated_reclaimable_bytes = self.runtime_snapshot.as_ref().and_then(|rt| {
+                    let cas = CasStore::open(rt.cas_dir.clone()).ok()?;
+                    preview
+                        .exclusive_cas_refs
+                        .iter()
+                        .try_fold(0_u64, |total, reference| {
+                            let digest = CasDigest::from_str(reference).ok()?;
+                            total.checked_add(cas.encoded_blob_length(&digest).ok()?)
+                        })
+                });
+                Ok(HumanDeletionPreview {
+                    frontier: snapshot.frontier,
+                    status: DeletionPreviewStatus::Available,
+                    current_revision_ref: Some(format!(
+                        "{repository_id}@{expected_repository_revision}"
+                    )),
+                    preview: Some(HumanRepositoryPurgePreview {
+                        repository_id,
+                        repository_revision: expected_repository_revision,
+                        deletion_generation: preview.deletion_generation,
+                        planned_exclusive_cas_count: preview
+                            .physical_item_count()
+                            .map_err(|_| HumanGovernanceError::Store)?,
+                        shared_cas_retained_count: preview.shared_cas_count,
+                        repository_derived_global_dependency_count: preview
+                            .repository_derived_global_dependency_count,
+                        affected_session_count: preview.affected_session_count,
+                        affected_evidence_receipt_capture_count: preview
+                            .affected_evidence_receipt_capture_count,
+                        affected_work_count: preview.affected_work_count,
+                        affected_atom_count: preview.affected_atom_count,
+                        affected_procedure_count: preview.affected_procedure_count,
+                        affected_experiment_run_count: preview.affected_experiment_run_count,
+                        affected_result_evidence_count: preview.affected_result_evidence_count,
+                        affected_artifact_count: preview.affected_artifact_count,
+                        affected_recovery_count: preview.affected_recovery_count,
+                        affected_recall_derived_count: preview.affected_recall_derived_count,
+                        relationship_only_count: preview.relationship_only_count,
+                        estimated_reclaimable_bytes,
+                        blockers: preview.blockers,
+                        downstream_support_revalidation_count: u32::try_from(
+                            preview.downstream_support_impacts.len(),
+                        )
+                        .map_err(|_| HumanGovernanceError::Store)?,
+                        dependent_procedure_review_hold_count: u32::try_from(
+                            preview.dependent_procedure_impacts.len(),
+                        )
+                        .map_err(|_| HumanGovernanceError::Store)?,
+                    }),
+                })
+            }
+            RepositoryPurgeLookup::NoDelta(progress) => Ok(HumanDeletionPreview {
+                frontier: snapshot.frontier,
+                status: DeletionPreviewStatus::NoDelta,
+                preview: None,
+                current_revision_ref: Some(scope_purge_revision_ref(&progress)),
+            }),
+            RepositoryPurgeLookup::Unavailable => Ok(HumanDeletionPreview {
+                frontier: snapshot.frontier,
+                status: DeletionPreviewStatus::Unavailable,
+                preview: None,
+                current_revision_ref: current_repository_purge_revision(&snapshot, repository_id),
+            }),
+        }
+    }
+
+    pub async fn web_management_outcome(
+        &self,
+        request_id: RequestId,
+        query: WebManagementOutcomeQuery,
+    ) -> Result<WebManagementOutcomeResult, HumanGovernanceError> {
+        let command_id = CommandId::from_uuid(request_id.as_uuid())
+            .map_err(|_| HumanGovernanceError::InvalidInput)?;
+        let committed = self
+            .writer
+            .committed_command(command_id)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let snapshot = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let job_id = JobId::from_uuid(request_id.as_uuid()).ok();
+        let scheduler = RuntimeSchedulerView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let find_job = |id: JobId| scheduler.jobs.iter().find(|job| job.job_id == id).cloned();
+        let mut base = WebManagementOutcomeResult {
+            status: "unknown".into(),
+            current_revision_ref: None,
+            audit_event_ref: None,
+            reason: None,
+            job_id: None,
+            job_status: None,
+            job_terminal_reason: None,
+            deletion_phase: None,
+            purge_stage: None,
+            recovery_application_id: None,
+            recovery_status: None,
+            config_outcome: None,
+            config_source: None,
+            config_hash: None,
+        };
+        let Some(committed) = committed else {
+            return Ok(base);
+        };
+        match query {
+            WebManagementOutcomeQuery::SessionImport { session_id, action } => {
+                use evertrace_store::{SessionAccessDecision, SessionBodyState, SessionImportEventKind};
+                let matched = committed.payloads.iter().enumerate().find(|(_, payload)| {
+                    matches!(
+                        payload,
+                        JournalPayload::SessionImportEventRecorded(event)
+                            if event.session_id == session_id
+                                && matches!(
+                                    (&event.event, action.as_str()),
+                                    (
+                                        SessionImportEventKind::BodyStateAdvanced {
+                                            body_state: SessionBodyState::Queued,
+                                            ..
+                                        },
+                                        "queue_import"
+                                    ) | (
+                                        SessionImportEventKind::AccessDecision {
+                                            decision: SessionAccessDecision::Revoked,
+                                            ..
+                                        },
+                                        "revoke_access"
+                                    )
+                                )
+                    )
+                });
+                if let Some((ordinal, _)) = matched {
+                    base.status = "applied".into();
+                    base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
+                }
+            }
+            WebManagementOutcomeQuery::RepositoryAccess {
+                repository_id,
+                expected_repository_revision,
+                action,
+            } => {
+                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
+                    match p {
+                        JournalPayload::RepositoryInstanceRecorded(repo)
+                            if action == HumanRepositoryAccessAction::Disable
+                                && repo.repository_id == repository_id
+                                && repo.user_disabled
+                                && repo.predecessor_revision
+                                    == Some(expected_repository_revision) =>
+                        {
+                            Some((ordinal, format!("{}@{}", repo.repository_id, repo.repository_revision), None))
+                        }
+                        JournalPayload::JobState(job)
+                            if action != HumanRepositoryAccessAction::Disable
+                                && Some(job.job_id) == job_id =>
+                        {
+                            Some((ordinal, job.job_id.to_string(), Some(job.job_id)))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((ordinal, rev_ref, jid)) = matched {
+                    base.status = "applied".into();
+                    base.current_revision_ref = Some(rev_ref);
+                    base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
+                    if let Some(jid) = jid {
+                        attach_job_outcome(&mut base, find_job(jid).as_ref(), jid);
+                    }
+                }
+            }
+            WebManagementOutcomeQuery::ForgetObject {
+                target,
+                expected_deletion_generation,
+            } => {
+                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
+                    match p {
+                        JournalPayload::ObjectDeletionLedgerRecorded(event)
+                            if event.target == target
+                                && event.deletion_generation == expected_deletion_generation =>
+                        {
+                            Some((ordinal, event))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((ordinal, event)) = matched {
+                    base.status = "applied".into();
+                    base.current_revision_ref = Some(deletion_revision_ref(event));
+                    base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
+                    let current = ObjectDeletionCurrentView::from_snapshot(&snapshot)
+                        .map_err(|_| HumanGovernanceError::Store)?;
+                    base.deletion_phase = current.events.get(&target).map(|item| item.phase);
+                    attach_job_outcome(
+                        &mut base,
+                        find_job(event.purge_job_id).as_ref(),
+                        event.purge_job_id,
+                    );
+                }
+            }
+            WebManagementOutcomeQuery::PurgeRepository {
+                repository_id,
+                expected_repository_revision,
+                expected_deletion_generation,
+            } => {
+                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
+                    match p {
+                        JournalPayload::ScopePurgeProgressRecorded(progress)
+                            if progress.target.repository_id() == repository_id
+                                && progress.target.repository_revision()
+                                    == expected_repository_revision
+                                && progress.deletion_generation
+                                    == expected_deletion_generation =>
+                        {
+                            Some((ordinal, progress))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((ordinal, progress)) = matched {
+                    base.status = "applied".into();
+                    base.current_revision_ref = Some(scope_purge_revision_ref(progress));
+                    base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
+                    let current = evertrace_store::ScopePurgeCurrentView::from_snapshot(&snapshot)
+                        .map_err(|_| HumanGovernanceError::Store)?;
+                    base.purge_stage = current
+                        .events
+                        .get(&repository_id)
+                        .map(|item| item.stage);
+                    attach_job_outcome(
+                        &mut base,
+                        find_job(progress.purge_job_id).as_ref(),
+                        progress.purge_job_id,
+                    );
+                }
+            }
+            WebManagementOutcomeQuery::MaintenanceJob { kind } => {
+                let expected_kind = match kind.as_str() {
+                    "create_backup" => QUIESCED_BACKUP_CREATE_JOB_KIND,
+                    "verify_backup" => QUIESCED_BACKUP_VERIFY_JOB_KIND,
+                    "collect_garbage" => evertrace_store::optimize::GC_ALGORITHM_REVISION,
+                    _ => return Err(HumanGovernanceError::InvalidInput),
+                };
+                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
+                    match p {
+                        JournalPayload::JobState(job)
+                            if Some(job.job_id) == job_id && job.kind == expected_kind =>
+                        {
+                            Some((ordinal, job))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((ordinal, job)) = matched {
+                    base.status = "applied".into();
+                    base.current_revision_ref = Some(job.job_id.to_string());
+                    base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
+                    let live = find_job(job.job_id);
+                    attach_job_outcome(&mut base, live.as_ref().or(Some(job)), job.job_id);
+                }
+            }
+            WebManagementOutcomeQuery::Recovery {
+                recovery_bundle_id,
+                target_worktree_instance_id,
+            } => {
+                let app_id = evertrace_domain::ids::RecoveryApplicationId::from_uuid(
+                    request_id.as_uuid(),
+                )
+                .map_err(|_| HumanGovernanceError::InvalidInput)?;
+                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
+                    match p {
+                        JournalPayload::RecoveryApplicationRecorded(app)
+                            if app.recovery_application_id == app_id
+                                && app.recovery_bundle_id == recovery_bundle_id
+                                && app.target_worktree_instance_id
+                                    == target_worktree_instance_id =>
+                        {
+                            Some((ordinal, app))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((ordinal, app)) = matched {
+                    let current =
+                        evertrace_store::projections::RecoveryCurrentView::from_snapshot(&snapshot)
+                            .map_err(|_| HumanGovernanceError::Store)?
+                            .state
+                            .applications
+                            .get(&app_id)
+                            .cloned();
+                    let active = current.as_ref().unwrap_or(app);
+                    base.status = "applied".into();
+                    base.current_revision_ref = Some(active.revision_id.to_string());
+                    base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
+                    base.recovery_application_id = Some(app_id);
+                    base.recovery_status = Some(active.application_status);
+                }
+            }
+            WebManagementOutcomeQuery::ConfigReload => {
+                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
+                    match p {
+                        JournalPayload::ConfigAudit(audit) => Some((ordinal, audit)),
+                        _ => None,
+                    }
+                });
+                if let Some((ordinal, audit)) = matched {
+                    base.status = "applied".into();
+                    base.config_hash = Some(hex(&audit.effective_config_hash));
+                    base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
+                    if let Some(detail) = &audit.reload {
+                        base.config_outcome = Some(detail.outcome);
+                        base.config_source = Some(detail.source);
+                    }
+                }
+            }
+        }
+        Ok(base)
     }
 
     pub async fn list_system(
@@ -6079,6 +6708,33 @@ fn work_command_context(
 
 fn deletion_revision_ref(event: &evertrace_domain::purge::ObjectDeletionLedgerEvent) -> String {
     format!("deletion-generation-{}", event.deletion_generation)
+}
+
+fn path_basename(raw: &str) -> Option<String> {
+    let name = std::path::Path::new(raw).file_name()?.to_str()?;
+    (!name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
+}
+
+fn attach_job_outcome(
+    target: &mut WebManagementOutcomeResult,
+    job: Option<&DurableJob>,
+    job_id: JobId,
+) {
+    target.job_id = Some(job_id);
+    let Some(job) = job else {
+        return;
+    };
+    target.job_status = Some(match job.state {
+        JobStatus::Queued => HumanJobState::Queued,
+        JobStatus::Leased => HumanJobState::Leased,
+        JobStatus::Succeeded => HumanJobState::Succeeded,
+        JobStatus::Failed => HumanJobState::Failed,
+    });
+    target.job_terminal_reason = job
+        .terminal
+        .as_ref()
+        .map(|t| map_job_terminal_reason(t.reason));
 }
 
 fn current_object_deletion_revision(

@@ -151,6 +151,7 @@ impl LocalServer {
                 | Command::ObserveSessionSource(_)
                 | Command::ObserveProcessSource { .. }
                 | Command::RunHostCanary(_)
+                | Command::RunRegisteredHostCanary(_)
                 | Command::RunExecutionCanary(_)
                 | Command::RunProcessCanary(_)
                 | Command::ConfigReload
@@ -474,8 +475,7 @@ where
             } else {
                 pending_mcp_return = None;
             }
-            let durable_web_action = context.web_launcher
-                && matches!(&command.command, Command::HumanGovernance(request) if request.is_web_action());
+            let durable_web_action = context.web_launcher && command.command.is_durable_web_action();
             let result = if durable_web_action {
                 // Once the Web decision is admitted, losing the socket is not a rollback.
                 Box::pin(command_handler(

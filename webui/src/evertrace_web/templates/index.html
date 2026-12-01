@@ -119,8 +119,11 @@
               <textarea id="acceptance-query" rows="3" readonly spellcheck="false"></textarea></label>
           </details>
         </div>
-        <section id="system-panel" class="system-connection" aria-label="连接状态" hidden>
-          <strong>连接状态</strong><span id="system-status"></span>
+        <section id="system-panel" class="system-connection" aria-label="系统管理" hidden>
+          <div class="system-status-bar">
+            <strong>连接状态</strong><span id="system-status"></span>
+          </div>
+          <div id="system-overview" class="system-overview"></div>
         </section>
         <section id="reader" class="browser" aria-label="记录阅读" hidden>
           <div class="browser-list">

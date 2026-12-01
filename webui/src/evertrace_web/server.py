@@ -31,6 +31,13 @@ from .sources import (
 from .scopes import read_scopes
 from .memories import read_memories, read_overview
 from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
+from .system import read_system_overview, submit_host_check, submit_repository_access, submit_session_import_admin
+from .configuration import precheck_toml_draft, read_config_view, submit_config_reload, submit_config_write
+from .maintenance import (
+    lookup_management_outcome, read_forget_preview, read_purge_preview, submit_forget_object,
+    submit_maintenance_job, submit_purge_repository, submit_recovery_apply,
+)
+from .exports import download_export_file, read_export_files, submit_export
 
 ROOT = Path(__file__).resolve().parent
 CSP = (
@@ -122,7 +129,8 @@ class App:
         messages = asyncio.Queue(maxsize=1)
         disconnected = asyncio.Event()
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 5
+        slow_route = scope.get("path") in ("/api/export", "/api/export-download", "/api/recovery-apply", "/api/host-check")
+        deadline = loop.time() + (36 if slow_route else 5)
         started = False
 
         async def incoming():
@@ -245,6 +253,19 @@ class App:
             "/api/proposal-correction-result": "POST",
             "/api/proposal-creation": "POST",
             "/api/proposal-creation-result": "POST",
+            "/api/session-import-admin": "POST",
+            "/api/repository-access": "POST",
+            "/api/forget-object": "POST",
+            "/api/purge-repository": "POST",
+            "/api/maintenance-job": "POST",
+            "/api/recovery-apply": "POST",
+            "/api/config-precheck": "POST",
+            "/api/config-write": "POST",
+            "/api/config-reload": "POST",
+            "/api/export": "POST",
+            "/api/export-download": "POST",
+            "/api/host-check": "POST",
+            "/api/management-result": "POST",
         }.get(path)
         if expected_method is None:
             return Response(status_code=404)
@@ -261,6 +282,10 @@ class App:
             body_limit = ordinary_limit
             if path == "/api/search":
                 body_limit = CURSOR_BYTES + 16 * 1024
+            elif path in ("/api/config-write", "/api/config-precheck"):
+                body_limit = 192 * 1024
+            elif path == "/api/export":
+                body_limit = 64 * 1024
             elif path in ("/api/proposal-creation", "/api/proposal-correction", "/api/proposal-accept", "/api/read"):
                 # A valid 16 KiB Atom plus JSON escapes and form coordinates can exceed 8 KiB.
                 body_limit = 128 * 1024
@@ -272,7 +297,7 @@ class App:
             payload = _decode(bytes(body))
             if not isinstance(payload, dict):
                 return JSONResponse({"error": "invalid_body"}, status_code=400)
-            if len(body) > ordinary_limit and (
+            if len(body) > ordinary_limit and path not in ("/api/config-write", "/api/config-precheck", "/api/export", "/api/search") and (
                 path == "/api/read" and payload.get("kind") not in ("proposal_atom_edit", "proposal_procedure_edit")
                 or path == "/api/proposal-accept" and not (payload.keys() & PROPOSAL_EDIT_FIELDS.keys())
             ):
@@ -458,6 +483,59 @@ class App:
                 data = {"mode": result["mode"], "config_hash": result["effective_config_hash"]}
             elif path == "/api/search":
                 data = await read_search(self.backend, self.templates, payload)
+            elif path == "/api/session-import-admin":
+                data = await _run_uncertain_on_transport(
+                    submit_session_import_admin(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/repository-access":
+                data = await _run_uncertain_on_transport(
+                    submit_repository_access(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/forget-object":
+                data = await _run_uncertain_on_transport(
+                    submit_forget_object(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/purge-repository":
+                data = await _run_uncertain_on_transport(
+                    submit_purge_repository(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/maintenance-job":
+                data = await _run_uncertain_on_transport(
+                    submit_maintenance_job(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/recovery-apply":
+                data = await _run_uncertain_on_transport(
+                    submit_recovery_apply(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/config-precheck":
+                data = precheck_toml_draft(payload)
+            elif path == "/api/config-write":
+                data = await _run_uncertain_on_transport(
+                    submit_config_write(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/config-reload":
+                data = await _run_uncertain_on_transport(
+                    submit_config_reload(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/export":
+                data = await submit_export(self.backend, payload)
+            elif path == "/api/export-download":
+                downloaded = await download_export_file(self.backend, payload)
+                if self.session is not current or not self.authenticated(request):
+                    return JSONResponse({"error": "session_expired"}, status_code=401)
+                return Response(
+                    content=downloaded["content"],
+                    media_type=downloaded["media_type"],
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{downloaded["file_name"]}"',
+                    },
+                )
+            elif path == "/api/host-check":
+                data = await submit_host_check(self.backend, payload)
+            elif path == "/api/management-result":
+                data = await lookup_management_outcome(self.backend, payload)
+            elif path != "/api/read":
+                return JSONResponse({"error": "read_unavailable"}, status_code=400)
             elif payload.get("kind") == "list" and not (
                 set(payload) - {"kind", "query", "after", "expected_frontier"}
             ):
@@ -935,15 +1013,35 @@ class App:
                             and page["selection"]["revision_ref"] == item["revision_ref"]):
                             result["suspend_frontier"] = body_frontier
                 data = present_detail(self.templates, result, surface)
+            elif payload.get("kind") == "system_diagnostics" and set(payload) == {"kind"}:
+                data = await read_system_overview(self.backend, self.templates)
+            elif payload.get("kind") == "repository_access" and set(payload) == {"kind"}:
+                data = await self.backend.repository_access_overview(limit=64)
+            elif payload.get("kind") == "config" and set(payload) == {"kind"}:
+                data = await read_config_view(self.backend)
+            elif payload.get("kind") == "forget_preview":
+                data = await read_forget_preview(self.backend, payload)
+            elif payload.get("kind") == "purge_preview":
+                data = await read_purge_preview(self.backend, payload)
+            elif payload.get("kind") == "export_files":
+                data = await read_export_files(self.backend, payload)
+            elif payload.get("kind") == "management_outcome" and set(payload) == {"kind", "request_id", "query"}:
+                data = await lookup_management_outcome(self.backend, {"request_id": payload["request_id"], "query": payload["query"]})
             else:
                 return JSONResponse({"error": "read_unavailable"}, status_code=400)
         except BackendError as error:
             if error.code == "read_deadline":
                 return JSONResponse({"error": "read_deadline"}, status_code=504)
-            code = 400 if error.code == "invalid_input" else 503
-            return JSONResponse(
-                {"error": "invalid_read" if code == 400 else "daemon_unavailable"}, status_code=code
-            )
+            status_map = {
+                "invalid_input": (400, "invalid_input"),
+                "conflict": (409, "conflict"),
+                "untrusted": (403, "untrusted"),
+                "not_found": (404, "not_found"),
+                "resource_exhausted": (413, "resource_exhausted"),
+                "maintenance_mode": (503, "maintenance_mode"),
+            }
+            code, label = status_map.get(error.code, (503, "daemon_unavailable"))
+            return JSONResponse({"error": label}, status_code=code)
         if self.session is not current or not self.authenticated(request):
             return JSONResponse({"error": "session_expired"}, status_code=401)
         return JSONResponse(data)
@@ -953,6 +1051,15 @@ def proposal_digest(digest):
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise BackendError("invalid_input")
     return digest
+
+
+async def _run_uncertain_on_transport(coro, request_id):
+    try:
+        return await coro
+    except BackendError as error:
+        if error.code in ("invalid_input", "conflict", "untrusted", "maintenance_mode"):
+            raise
+        return {"status": "unknown", "request_id": request_id}
 
 
 def proposal_creation_scope(value):

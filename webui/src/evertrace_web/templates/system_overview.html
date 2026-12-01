@@ -1,0 +1,178 @@
+<div class="system-deck" data-system-frontier="{{ frontier }}">
+  <section class="system-card">
+    <h3>原生诊断与运行事实</h3>
+    <p class="muted">
+      水位 {{ frontier }} · 配置版本 {{ diagnostics.config_version }} · 算法修订 {{ diagnostics.algorithm_revision }} ·
+      active={{ diagnostics.config_hash[:12] }}
+    </p>
+    <p class="muted">
+      not_checked / not_run / historical 均如实显示，不代表全部历史或未来配额，也不推算成本趋势。
+    </p>
+    <div class="system-grid">
+      <div>
+        <h4>存储表状态</h4>
+        <ul class="system-list">
+          {% for table in tables %}
+          <li>
+            <strong>{{ table.name }}</strong> · schema={{ table.schema_matches }} ·
+            version={{ table.version if table.version is not none else '未知' }} ·
+            checkpoint={{ table.checkpoint if table.checkpoint is not none else '未知' }}
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      <div>
+        <h4>检查项与配额事实</h4>
+        <ul class="system-list">
+          {% for check in checks %}
+          <li>
+            <strong>{{ check.name }}</strong>：{{ check.state_label }}
+            {% if check.count is not none %} · recorded={{ check.count }}{% endif %}
+            {% if check.limit is not none %} / limit={{ check.limit }} (remaining={{ check.remaining }}){% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="system-card">
+    <h3>已登记 Host 检查（C14）</h3>
+    <p class="muted">只允许触发受管已登记 Host；不接受任意路径或进程入口。付费 Provider 检查须单独授权（当前未启用）。</p>
+    {% for host in registered_hosts %}
+    <div class="system-row">
+      <span><strong>{{ host.label }}</strong> ({{ host.host_id }}) · 接线校验：{{ '已核验' if host.wiring_verified else '未就绪' }}</span>
+      <button type="button" class="button" data-run-host-check="{{ host.host_id }}"
+        {% if not host.wiring_verified %}disabled{% endif %}>运行已登记 Host 检查</button>
+    </div>
+    {% endfor %}
+    {% set diag_host = diagnostics.get('host') %}
+    {% if diag_host %}
+    <p class="muted" id="host-check-status">
+      最近观察：status={{ diag_host.status }} · native={{ diag_host.native_delivery_observed }} ·
+      mcp={{ diag_host.mcp_claim_consumed }} · capture={{ diag_host.capture_receipt_observed }}
+    </p>
+    {% else %}
+    <p class="muted" id="host-check-status">本 daemon 尚未运行安装路径检查。</p>
+    {% endif %}
+  </section>
+
+  <section class="system-card">
+    <h3>仓库许可与清空（C07 / C09）</h3>
+    {% for repo in repositories %}
+    <div class="system-repo" data-repo-id="{{ repo.repository_id }}" data-repo-rev="{{ repo.repository_revision }}">
+      <p>
+        <strong>{{ repo.get('display_name') or repo.repository_id }}</strong>
+        · {{ repo.repository_id }}@{{ repo.repository_revision }}
+        · 启用读取={{ '否' if not repo.read_allowed else '是' }}
+        · user_disabled={{ repo.user_disabled }}
+        · trust_revoked={{ repo.trust_revoked }}
+        · purged={{ repo.purged }}
+      </p>
+      <div class="system-actions">
+        <label>目标工作树
+          <select data-repo-worktree aria-label="目标工作树">
+            {% for wt in repo.worktrees %}
+            <option value="{{ wt.worktree_id }}" {% if not wt.has_path %}disabled{% endif %}>
+              {{ wt.get('label') or wt.worktree_id }} ({{ wt.worktree_id }})
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Inventory 参考（可选）
+          <select data-repo-inventory aria-label="Inventory 参考">
+            <option value="">自动选择最新</option>
+            {% for inv in repo.latest_inventory_refs %}
+            <option value="{{ inv.job_id }}">{{ inv.job_id }} (rev {{ inv.repository_revision }})</option>
+            {% endfor %}
+          </select>
+        </label>
+        <button type="button" class="button" data-repo-access="disable" {% if repo.purged %}disabled{% endif %}>禁用读取</button>
+        <button type="button" class="button" data-repo-access="enable"
+          {% if repo.purged or not repo.worktrees %}disabled{% endif %}>启用并扫描</button>
+        <button type="button" class="button" data-repo-access="rescan"
+          {% if repo.purged or not repo.worktrees %}disabled{% endif %}>重新扫描</button>
+        <button type="button" class="button" data-purge-preview="{{ repo.repository_id }}"
+          data-purge-rev="{{ repo.repository_revision }}" {% if repo.purged %}disabled{% endif %}>清空预览 (C09)</button>
+      </div>
+      <div class="muted" data-purge-box></div>
+    </div>
+    {% else %}
+    <p class="muted">尚无已登记仓库。</p>
+    {% endfor %}
+    <p id="repo-access-status" class="muted" role="status"></p>
+  </section>
+
+  <section class="system-card">
+    <h3>配置查看、预检与热加载（C12）</h3>
+    {% if config_doc %}
+    {% set pending_hash = config_doc.get('pending_hash') %}
+    <p class="muted" id="config-hashes">
+      active={{ config_doc.get('active_hash', '')[:16] }} ·
+      pending={{ pending_hash[:16] if pending_hash else '无' }} ·
+      file={{ config_doc.file_hash[:16] }}
+    </p>
+    <p class="muted">草稿语法预检仅辅助编辑，不替代 Native schema/预算/权限校验与乐观文件冲突检查。</p>
+    <textarea id="config-toml-editor" rows="10" spellcheck="false"
+      data-file-hash="{{ config_doc.file_hash }}">{{ config_doc.source }}</textarea>
+    <div class="system-actions">
+      <button type="button" class="button" id="config-precheck">草稿语法预检</button>
+      <button type="button" class="button" id="config-write">保存并热加载</button>
+      <button type="button" class="button" id="config-reload">仅重新加载磁盘配置</button>
+    </div>
+    {% else %}
+    <p class="muted">配置文档当前不可读。</p>
+    {% endif %}
+    <p id="config-feedback" class="muted" role="status"></p>
+  </section>
+
+  <section class="system-card">
+    <h3>备份、校验与孤儿 GC（C10）</h3>
+    <p class="muted">只调度持久后台任务。不支持在线数据库 Restore、任意修复/Shell 或通用 Job 重试/取消。</p>
+    <div class="system-actions">
+      <button type="button" class="button" id="maintenance-backup-create">创建静默备份</button>
+      <button type="button" class="button" id="maintenance-gc-collect">运行孤儿垃圾回收</button>
+      <input id="verify-backup-job-id" type="text" maxlength="36" placeholder="输入备份 Job ID" autocomplete="off" />
+      <button type="button" class="button" id="maintenance-backup-verify">校验备份</button>
+    </div>
+    <p id="maintenance-feedback" class="muted" role="status"></p>
+  </section>
+
+  <section class="system-card">
+    <h3>受保护导出（C13，最多 64 项精确引用）</h3>
+    <p class="muted">可在任意详情页点“加入导出”，或在此直接填入 object_ref。下载前仍会重验原权限，不暴露本机绝对路径或 CAS 地址。</p>
+    <div class="system-actions">
+      <input id="export-manual-ref" type="text" maxlength="256" placeholder="object_ref" autocomplete="off" />
+      <input id="export-manual-rev" type="text" maxlength="256" placeholder="expected_revision_ref (可选)" autocomplete="off" />
+      <button type="button" class="button" id="export-add-manual">加入列表</button>
+      <button type="button" class="button" id="export-clear-list">清空列表</button>
+      <button type="button" class="button" id="export-submit">生成受保护导出</button>
+    </div>
+    <ul id="export-selection-list" class="system-list"></ul>
+    <div id="export-result" class="muted" role="status"></div>
+  </section>
+
+  <section class="system-card">
+    <h3>命令结果跨会话回查（R14）</h3>
+    <p class="muted">只查询原 request_id 对应的持久账本/Job/审计；未知状态不会伪装成失败，也不会自动换 ID 重放。</p>
+    <form id="mgmt-outcome-form" class="system-actions" autocomplete="off">
+      <input id="mgmt-request-id" type="text" maxlength="36" placeholder="原 request_id (UUIDv7)" required />
+      <select id="mgmt-kind" aria-label="回查操作类型">
+        <option value="create_backup">创建备份</option>
+        <option value="verify_backup">校验备份</option>
+        <option value="collect_garbage">孤儿 GC</option>
+        <option value="config_reload">配置写入/重载</option>
+        <option value="session_import">来源导入/撤权</option>
+        <option value="repository_access">仓库权限调整</option>
+        <option value="forget_object">遗忘对象</option>
+        <option value="purge_repository">仓库清空</option>
+        <option value="recovery">显式工作恢复</option>
+      </select>
+      <input id="mgmt-target-a" type="text" maxlength="512" placeholder="主参数 (session_id / repo_id / bundle_id / atom_id)" />
+      <input id="mgmt-target-b" type="text" maxlength="512" placeholder="辅助参数 (action / rev / worktree_id / target_kind)" />
+      <input id="mgmt-target-c" type="text" maxlength="128" placeholder="代数/版本 (expected_rev / generation)" />
+      <button type="submit" class="button">只读回查</button>
+    </form>
+    <p id="mgmt-outcome-status" class="muted" role="status"></p>
+  </section>
+</div>

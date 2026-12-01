@@ -233,6 +233,28 @@ pub enum HumanReadRequest {
         expected_frontier: u64,
         expected_validation_revision_id: RevisionId,
     },
+    Diagnostics,
+    RepositoryAccessOverview {
+        after: Option<evertrace_domain::ids::RepositoryId>,
+        limit: u16,
+    },
+    ForgetPreview {
+        target: ObjectDeletionTarget,
+    },
+    RepositoryPurgePreview {
+        repository_id: evertrace_domain::ids::RepositoryId,
+        expected_repository_revision: u32,
+    },
+    ExportDownload {
+        export_id: String,
+        file_name: Option<String>,
+        offset: u64,
+        length: u32,
+    },
+    WebManagementOutcome {
+        request_id: RequestId,
+        query: WebManagementOutcomeQuery,
+    },
     Related {
         relation: HumanRelationKind,
         source_stable_key: String,
@@ -441,10 +463,148 @@ pub enum HumanExportStatus {
 pub struct HumanExportResult {
     pub status: HumanExportStatus,
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_id: Option<String>,
     pub frontier: u64,
     pub object_count: u16,
     pub total_bytes: u64,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredHostInfo {
+    pub host_id: String,
+    pub label: String,
+    pub wiring_verified: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletionPreviewStatus {
+    Available,
+    NoDelta,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryAccessWorktree {
+    pub worktree_id: evertrace_domain::ids::WorktreeId,
+    pub worktree_revision: u32,
+    pub kind: evertrace_domain::repository::WorktreeKind,
+    pub label: Option<String>,
+    pub has_path: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryInventoryRef {
+    pub job_id: JobId,
+    pub worktree_id: evertrace_domain::ids::WorktreeId,
+    pub repository_revision: u32,
+    pub recorded_at_us: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryAccessEntry {
+    pub repository_id: evertrace_domain::ids::RepositoryId,
+    pub repository_revision: u32,
+    pub display_name: Option<String>,
+    pub user_disabled: bool,
+    pub trust_revoked: bool,
+    pub read_allowed: bool,
+    pub purged: bool,
+    pub revalidated_inventory_ref: Option<JobId>,
+    pub worktrees: Vec<RepositoryAccessWorktree>,
+    pub latest_inventory_refs: Vec<RepositoryInventoryRef>,
+    pub active_inventory_jobs: Vec<JobId>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanExportFileEntry {
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanExportDownloadResult {
+    pub export_id: String,
+    pub files: Vec<HumanExportFileEntry>,
+    pub file_name: Option<String>,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub data_base64: String,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WebManagementOutcomeQuery {
+    SessionImport {
+        session_id: String,
+        action: String,
+    },
+    RepositoryAccess {
+        repository_id: evertrace_domain::ids::RepositoryId,
+        expected_repository_revision: u32,
+        action: RepositoryAccessAction,
+    },
+    ForgetObject {
+        target: ObjectDeletionTarget,
+        expected_deletion_generation: u64,
+    },
+    PurgeRepository {
+        repository_id: evertrace_domain::ids::RepositoryId,
+        expected_repository_revision: u32,
+        expected_deletion_generation: u64,
+    },
+    MaintenanceJob {
+        job_kind: String,
+    },
+    Recovery {
+        recovery_bundle_id: evertrace_domain::ids::RecoveryBundleId,
+        target_worktree_instance_id: evertrace_domain::ids::WorktreeId,
+    },
+    ConfigReload,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebManagementOutcomeResult {
+    pub status: String,
+    pub current_revision_ref: Option<String>,
+    pub audit_event_ref: Option<String>,
+    pub reason: Option<String>,
+    pub job_id: Option<JobId>,
+    pub job_status: Option<HumanJobState>,
+    pub job_terminal_reason: Option<HumanJobTerminalReason>,
+    pub deletion_phase: Option<evertrace_domain::purge::ObjectDeletionPhase>,
+    pub purge_stage: Option<evertrace_domain::purge::ScopePurgeStage>,
+    pub recovery_application_id: Option<evertrace_domain::ids::RecoveryApplicationId>,
+    pub recovery_status: Option<evertrace_domain::repository::RecoveryApplicationStatus>,
+    pub config_outcome: Option<ConfigReloadOutcome>,
+    pub config_source: Option<ConfigReloadSource>,
+    pub config_hash: Option<String>,
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = usize::from(chunk[0]);
+        let b1 = usize::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = usize::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -862,6 +1022,7 @@ pub enum ConfigReloadSource {
     Watcher,
     Cli,
     Tui,
+    Web,
 }
 
 impl ConfigReloadAudit {
@@ -1017,6 +1178,34 @@ pub enum HumanGovernanceResponse {
     Action {
         result: HumanActionResult,
     },
+    Diagnostics {
+        frontier: u64,
+        diagnostics: Box<HumanDiagnostics>,
+        registered_hosts: Vec<RegisteredHostInfo>,
+    },
+    RepositoryAccessOverview {
+        frontier: u64,
+        items: Vec<RepositoryAccessEntry>,
+        next_cursor: Option<evertrace_domain::ids::RepositoryId>,
+    },
+    ForgetPreview {
+        frontier: u64,
+        status: DeletionPreviewStatus,
+        preview: Option<Box<HumanForgetPreview>>,
+        current_revision_ref: Option<String>,
+    },
+    RepositoryPurgePreview {
+        frontier: u64,
+        status: DeletionPreviewStatus,
+        preview: Option<Box<HumanRepositoryPurgePreview>>,
+        current_revision_ref: Option<String>,
+    },
+    ExportDownload {
+        result: Box<HumanExportDownloadResult>,
+    },
+    WebManagementOutcome {
+        result: Box<WebManagementOutcomeResult>,
+    },
     Conflict {
         current_frontier: u64,
         current_revision_ref: Option<String>,
@@ -1170,7 +1359,7 @@ fn core_anchor_matches(
 }
 
 impl HumanGovernanceRequest {
-    pub fn is_web_action(&self) -> bool {
+    pub fn is_web_only_action(&self) -> bool {
         matches!(
             self,
             Self::Act {
@@ -1190,6 +1379,22 @@ impl HumanGovernanceRequest {
         )
     }
 
+    pub fn is_web_action(&self) -> bool {
+        self.is_web_only_action()
+            || matches!(
+                self,
+                Self::Act {
+                    action: HumanActionRequest::RepositoryAccess { .. }
+                        | HumanActionRequest::ForgetObject { .. }
+                        | HumanActionRequest::PurgeRepository { .. }
+                        | HumanActionRequest::CreateBackup
+                        | HumanActionRequest::VerifyBackup { .. }
+                        | HumanActionRequest::CollectGarbage,
+                    ..
+                }
+            )
+    }
+
     pub fn validate(&self) -> bool {
         match self {
             Self::Export { selections } => {
@@ -1204,7 +1409,7 @@ impl HumanGovernanceRequest {
             Self::Act {
                 action,
                 expected_frontier,
-            } => (!self.is_web_action() || *expected_frontier != 0) && action.validate(),
+            } => (!self.is_web_only_action() || *expected_frontier != 0) && action.validate(),
         }
     }
 }
@@ -1342,6 +1547,24 @@ impl HumanReadRequest {
                         || expected_digest.is_some())
                     && expected_digest.as_deref().is_none_or(valid_hex)
             }
+            Self::Diagnostics => true,
+            Self::RepositoryAccessOverview { limit, .. } => (1..=HUMAN_PAGE_LIMIT).contains(limit),
+            Self::ForgetPreview { .. } => true,
+            Self::RepositoryPurgePreview {
+                expected_repository_revision,
+                ..
+            } => *expected_repository_revision > 0,
+            Self::ExportDownload {
+                export_id,
+                file_name,
+                length,
+                ..
+            } => {
+                valid_export_id_ref(export_id)
+                    && file_name.as_deref().is_none_or(valid_export_file_ref)
+                    && (1..=262_144).contains(length)
+            }
+            Self::WebManagementOutcome { query, .. } => query.validate(),
             Self::Related {
                 source_stable_key,
                 expected_source_revision_ref,
@@ -1612,11 +1835,12 @@ impl HumanGovernanceResponse {
                         .path
                         .as_ref()
                         .is_none_or(|path| path.len() <= 4096 && path.starts_with('/'))
+                    && result.export_id.as_deref().is_none_or(valid_export_id_ref)
                     && result.reason.as_deref().is_none_or(valid_ref)
                     && (!matches!(
                         result.status,
                         HumanExportStatus::Published | HumanExportStatus::PublicationUncertain
-                    ) || result.path.is_some())
+                    ) || result.path.is_some() || result.export_id.is_some())
             }
             Self::MemoryPage {
                 diagnostics,
@@ -1828,6 +2052,54 @@ impl HumanGovernanceResponse {
             Self::CompetingChoices { selection } => selection.as_ref().is_none_or(HumanCompetingDetail::validate),
             Self::SupportActionEligibility { replace, deprecate } => !*deprecate || *replace,
             Self::Action { result } => result.validate(),
+            Self::Diagnostics {
+                diagnostics,
+                registered_hosts,
+                ..
+            } => {
+                diagnostics.validate()
+                    && registered_hosts.len() <= 16
+                    && registered_hosts.iter().all(|host| {
+                        valid_ref(&host.host_id)
+                            && !host.label.is_empty()
+                            && host.label.len() <= 128
+                            && !host.label.chars().any(char::is_control)
+                    })
+            }
+            Self::RepositoryAccessOverview { items, .. } => {
+                items.len() <= usize::from(HUMAN_PAGE_LIMIT)
+                    && items.iter().all(|item| {
+                        item.repository_revision > 0
+                            && item.display_name.as_deref().is_none_or(valid_short_label)
+                            && item.worktrees.len() <= 64
+                            && item.worktrees.iter().all(|wt| {
+                                wt.worktree_revision > 0
+                                    && wt.label.as_deref().is_none_or(valid_short_label)
+                            })
+                            && item.latest_inventory_refs.len() <= 8
+                            && item.active_inventory_jobs.len() <= 64
+                    })
+            }
+            Self::ForgetPreview {
+                preview,
+                current_revision_ref,
+                ..
+            } => {
+                preview.as_deref().is_none_or(HumanForgetPreview::validate)
+                    && current_revision_ref.as_deref().is_none_or(valid_ref)
+            }
+            Self::RepositoryPurgePreview {
+                preview,
+                current_revision_ref,
+                ..
+            } => {
+                preview
+                    .as_deref()
+                    .is_none_or(HumanRepositoryPurgePreview::validate)
+                    && current_revision_ref.as_deref().is_none_or(valid_ref)
+            }
+            Self::ExportDownload { result } => result.validate(),
+            Self::WebManagementOutcome { result } => result.validate(),
             Self::Conflict {
                 current_revision_ref,
                 ..
@@ -2683,6 +2955,96 @@ fn valid_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_short_label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+fn valid_export_id_ref(value: &str) -> bool {
+    let Some(raw) = value.strip_prefix("export-") else {
+        return false;
+    };
+    raw.parse::<RequestId>()
+        .is_ok_and(|parsed| parsed.to_string() == raw)
+}
+
+fn valid_export_file_ref(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return false;
+    }
+    let Ok(index) = name[..2].parse::<usize>() else {
+        return false;
+    };
+    (1..=64).contains(&index) && matches!(&name[2..], "-object.md" | "-protected.bin")
+}
+
+impl HumanForgetPreview {
+    fn validate(&self) -> bool {
+        self.deletion_generation > 0
+            && !self.exact_revision_ids.is_empty()
+            && self.exact_revision_ids.len() <= 256
+            && self.exact_revision_ids.windows(2).all(|p| p[0] < p[1])
+    }
+}
+
+impl HumanRepositoryPurgePreview {
+    fn validate(&self) -> bool {
+        self.repository_revision > 0 && self.deletion_generation > 0
+    }
+}
+
+impl HumanExportDownloadResult {
+    fn validate(&self) -> bool {
+        valid_export_id_ref(&self.export_id)
+            && self.files.len() <= 128
+            && self
+                .files
+                .iter()
+                .all(|entry| valid_export_file_ref(&entry.file_name))
+            && self.file_name.as_deref().is_none_or(valid_export_file_ref)
+            && self.data_base64.len() <= 380_000
+    }
+}
+
+impl WebManagementOutcomeQuery {
+    fn validate(&self) -> bool {
+        match self {
+            Self::SessionImport { session_id, action } => {
+                !session_id.is_empty()
+                    && session_id.len() <= 512
+                    && !session_id.chars().any(char::is_control)
+                    && matches!(action.as_str(), "queue_import" | "revoke_access")
+            }
+            Self::RepositoryAccess {
+                expected_repository_revision,
+                ..
+            }
+            | Self::PurgeRepository {
+                expected_repository_revision,
+                ..
+            } => *expected_repository_revision > 0,
+            Self::ForgetObject {
+                expected_deletion_generation,
+                ..
+            } => *expected_deletion_generation > 0,
+            Self::MaintenanceJob { job_kind } => {
+                matches!(job_kind.as_str(), "create_backup" | "verify_backup" | "collect_garbage")
+            }
+            Self::Recovery { .. } | Self::ConfigReload => true,
+        }
+    }
+}
+
+impl WebManagementOutcomeResult {
+    fn validate(&self) -> bool {
+        matches!(self.status.as_str(), "applied" | "unknown")
+            && self.current_revision_ref.as_deref().is_none_or(valid_ref)
+            && self.audit_event_ref.as_deref().is_none_or(valid_ref)
+            && self.reason.as_deref().is_none_or(valid_ref)
+            && self.config_hash.as_deref().is_none_or(valid_hex)
+    }
 }
 /// Current process-local observation, never a capability grant or durable audit.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

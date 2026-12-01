@@ -45,21 +45,25 @@ use evertrace_engine::{
         SessionCatalogService, SessionImportAdminAction as EngineSessionImportAdminAction,
         SessionImportAdminOutcome, SessionImportAdminService,
     },
+    WebManagementOutcomeQuery as EngineWebOutcomeQuery,
     spawn_writer,
 };
 use evertrace_protocol::{
     LocalServer, ServerOptions,
     command::{Command as ProtocolCommand, RecallCueCommand, SessionImportAdminAction},
     dto::{
-        ClientKind, HealthMode, HumanActionRequest, HumanActionResult, HumanActionStatus,
-        HumanBackupSummary, HumanBackupTableState, HumanBackupValidationResult,
-        HumanCompetingDetail, HumanDegradedReason, HumanForgetPreview, HumanGovernanceRequest,
-        HumanGovernanceResponse, HumanItemCategory, HumanItemKind, HumanJobBudget, HumanJobDetail,
-        HumanJobState, HumanJobTerminalReason, HumanNegativeReviewMetadata, HumanObjectFamily,
+        ClientKind, DeletionPreviewStatus, HealthMode, HumanActionRequest, HumanActionResult,
+        HumanActionStatus, HumanBackupSummary, HumanBackupTableState, HumanBackupValidationResult,
+        HumanCompetingDetail, HumanDegradedReason, HumanExportDownloadResult,
+        HumanExportFileEntry, HumanForgetPreview, HumanGovernanceRequest, HumanGovernanceResponse,
+        HumanItemCategory, HumanItemKind, HumanJobBudget, HumanJobDetail, HumanJobState,
+        HumanJobTerminalReason, HumanNegativeReviewMetadata, HumanObjectFamily,
         HumanProposalMetadata, HumanProposalReview, HumanReadRequest, HumanRelationKind,
         HumanRepositoryPurgePreview, HumanRowClass, HumanSnapshotItem, HumanSnapshotStatus,
         HumanSupportDetail, HumanSurface, HumanSystemDetail, NegativeReviewDecision,
-        PROTOCOL_VERSION, ProposalHumanDecision,
+        PROTOCOL_VERSION, ProposalHumanDecision, RegisteredHostInfo, RepositoryAccessAction,
+        RepositoryAccessEntry, RepositoryAccessWorktree, RepositoryInventoryRef,
+        WebManagementOutcomeQuery, WebManagementOutcomeResult,
     },
     error::ErrorCode,
     resolve_data_dir,
@@ -477,13 +481,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let maintenance_active = Arc::clone(&handler_maintenance_active);
             let dispatch_gate = Arc::clone(&handler_dispatch_gate);
             async move {
-                // Only the inherited launcher socket admits the closed Web actions.
-                let web_action = matches!(&command, ProtocolCommand::HumanGovernance(request) if request.is_web_action());
-                let governance_read = matches!(&command, ProtocolCommand::HumanGovernance(HumanGovernanceRequest::Read { .. }));
-                let verified_web = context.client_kind == ClientKind::Web && context.web_launcher;
-                if web_action && !verified_web || context.client_kind == ClientKind::Web
-                    && (context.peer_credentials.is_none() || !(web_action || governance_read || matches!(&command, ProtocolCommand::Health)))
-                { return Err(ErrorCode::Untrusted); }
+                // Only the inherited launcher socket admits closed durable Web actions.
+                let web_only = matches!(
+                    &command,
+                    ProtocolCommand::HumanGovernance(request) if request.is_web_only_action()
+                );
+                let web_read = matches!(
+                    &command,
+                    ProtocolCommand::Health
+                        | ProtocolCommand::ConfigRead
+                        | ProtocolCommand::HumanGovernance(HumanGovernanceRequest::Read { .. })
+                );
+                let web_durable = command.is_durable_web_action();
+                let verified_web = context.client_kind == ClientKind::Web
+                    && context.web_launcher
+                    && context.peer_credentials.is_some();
+                if (web_only && !verified_web)
+                    || (context.client_kind == ClientKind::Web
+                        && (context.peer_credentials.is_none()
+                            || !(web_read || (web_durable && verified_web))))
+                {
+                    return Err(ErrorCode::Untrusted);
+                }
                 let observation_deadline = match &command {
                     ProtocolCommand::ObserveProcessSource { .. } => {
                         if context.client_kind != ClientKind::Hook || context.peer_credentials.is_none() {
@@ -561,6 +580,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             host_executable: request.host_executable, host_config: request.host_config,
                         }).await)))
                     }
+                    ProtocolCommand::RunRegisteredHostCanary(request) => {
+                        if context.client_kind != ClientKind::Cli && !verified_web {
+                            return Err(ErrorCode::Untrusted);
+                        }
+                        let diagnostic = host_canary
+                            .run_registered(&request.host_id)
+                            .await
+                            .map_err(|_| ErrorCode::InvalidInput)?;
+                        Ok(Response::HostCanary(map_host_canary(diagnostic)))
+                    }
                     ProtocolCommand::RunExecutionCanary(request) => {
                         if context.client_kind != ClientKind::Cli { return Err(ErrorCode::Untrusted); }
                         let request = evertrace_engine::ExecutionCanaryRequest {
@@ -612,7 +641,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }))
                     }
                     ProtocolCommand::RequestRecovery(request) => {
-                        if context.client_kind != ClientKind::Cli {
+                        if context.client_kind != ClientKind::Cli && !verified_web {
                             return Err(ErrorCode::Untrusted);
                         }
                         let result = recovery_action_service
@@ -769,28 +798,72 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(response)
                     }
                     ProtocolCommand::ConfigRead => {
-                        if context.client_kind != ClientKind::Cli { return Err(ErrorCode::Untrusted); }
-                        let (source, file_hash) = config_reload.read_editable().map_err(|_| ErrorCode::InvalidInput)?;
-                        Ok(Response::ConfigDocument(evertrace_protocol::response::ConfigDocumentResponse { source, file_hash }))
+                        if context.client_kind != ClientKind::Cli
+                            && context.client_kind != ClientKind::Web
+                        {
+                            return Err(ErrorCode::Untrusted);
+                        }
+                        let (source, file_hash) =
+                            config_reload.read_editable().map_err(|_| ErrorCode::InvalidInput)?;
+                        let (active, pending) = config_reload.status();
+                        Ok(Response::ConfigDocument(
+                            evertrace_protocol::response::ConfigDocumentResponse {
+                                source,
+                                file_hash,
+                                active_hash: hex(&active),
+                                pending_hash: pending.map(|value| hex(&value)),
+                            },
+                        ))
                     }
                     ProtocolCommand::ConfigWrite(write) => {
-                        if context.client_kind != ClientKind::Cli { return Err(ErrorCode::Untrusted); }
-                        let result = config_reload.write_optimistic(&write.source, &write.expected_file_hash).await.map_err(|error| {
-                            if matches!(error, evertrace_engine::ConfigReloadError::Stopped) { let _ = config_shutdown.send(true); }
-                            ErrorCode::InvalidInput
-                        })?;
+                        if context.client_kind != ClientKind::Cli && !verified_web {
+                            return Err(ErrorCode::Untrusted);
+                        }
+                        let reload_source = if verified_web {
+                            evertrace_engine::ConfigReloadSource::Web
+                        } else {
+                            evertrace_engine::ConfigReloadSource::Tui
+                        };
+                        let result = config_reload
+                            .write_optimistic_with_source(
+                                &write.source,
+                                &write.expected_file_hash,
+                                reload_source,
+                                Some(request_id),
+                            )
+                            .await
+                            .map_err(|error| match error {
+                                evertrace_engine::ConfigReloadError::Stopped => {
+                                    let _ = config_shutdown.send(true);
+                                    ErrorCode::InvalidInput
+                                }
+                                evertrace_engine::ConfigReloadError::Conflict => ErrorCode::Conflict,
+                                evertrace_engine::ConfigReloadError::Busy => ErrorCode::ResourceExhausted,
+                                evertrace_engine::ConfigReloadError::Invalid => ErrorCode::InvalidInput,
+                            })?;
                         let next = (*session_import_wakeup.borrow()).wrapping_add(1);
                         session_import_wakeup.send_replace(next);
                         tracing::info!(target: "evertrace_lifecycle", outcome = ?result.outcome, "configuration result");
                         Ok(map_config_reload(result))
                     }
                     ProtocolCommand::ConfigReload => {
-                        if context.client_kind != ClientKind::Cli { return Err(ErrorCode::Untrusted); }
-                        let source = evertrace_engine::ConfigReloadSource::Cli;
-                        let result = config_reload.reload(source).await.map_err(|error| {
-                            if matches!(error, evertrace_engine::ConfigReloadError::Stopped) { let _ = config_shutdown.send(true); }
-                            ErrorCode::InvalidInput
-                        })?;
+                        if context.client_kind != ClientKind::Cli && !verified_web {
+                            return Err(ErrorCode::Untrusted);
+                        }
+                        let source = if verified_web {
+                            evertrace_engine::ConfigReloadSource::Web
+                        } else {
+                            evertrace_engine::ConfigReloadSource::Cli
+                        };
+                        let result = config_reload
+                            .reload_with_request_id(source, Some(request_id))
+                            .await
+                            .map_err(|error| {
+                                if matches!(error, evertrace_engine::ConfigReloadError::Stopped) {
+                                    let _ = config_shutdown.send(true);
+                                }
+                                ErrorCode::InvalidInput
+                            })?;
                         if result.outcome == evertrace_engine::ConfigReloadOutcome::Applied {
                             let next = (*session_import_wakeup.borrow()).wrapping_add(1);
                             session_import_wakeup.send_replace(next);
@@ -857,7 +930,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(Response::McpReturned)
                     }
                     ProtocolCommand::SessionImportAdmin(command) => {
-                        if context.client_kind != ClientKind::Cli {
+                        if context.client_kind != ClientKind::Cli && !verified_web {
                             return Err(ErrorCode::Untrusted);
                         }
                         let action = match command.action {
@@ -895,9 +968,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }))
                     }
                     ProtocolCommand::HumanGovernance(command) => {
-                        if context.client_kind != ClientKind::Cli && !web_action
-                            && !(context.client_kind == ClientKind::Web && governance_read)
-                        {
+                        if !matches!(context.client_kind, ClientKind::Cli | ClientKind::Web) {
                             return Err(ErrorCode::Untrusted);
                         }
                         if !command.validate() {
@@ -1032,6 +1103,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         object_ref: item.object_ref,
                                         expected_revision_ref: item.expected_revision_ref,
                                     }).collect()).await;
+                                let export_id = result.path.as_deref()
+                                    .and_then(|p| std::path::Path::new(p).file_name())
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_owned);
+                                let path = if context.client_kind == ClientKind::Web {
+                                    None
+                                } else {
+                                    result.path
+                                };
                                 HumanGovernanceResponse::Export {
                                     result: evertrace_protocol::dto::HumanExportResult {
                                         status: match result.status {
@@ -1042,7 +1122,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             evertrace_engine::HumanExportStatus::Denied => evertrace_protocol::dto::HumanExportStatus::Denied,
                                             evertrace_engine::HumanExportStatus::Failed => evertrace_protocol::dto::HumanExportStatus::Failed,
                                         },
-                                        path: result.path,
+                                        path,
+                                        export_id,
                                         frontier: result.frontier,
                                         object_count: result.object_count,
                                         total_bytes: result.total_bytes,
@@ -1308,6 +1389,226 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     )).await.map_err(map_human_error)?;
                                     HumanGovernanceResponse::Action { result: map_human_action(outcome) }
                                 }
+                                HumanReadRequest::Diagnostics => {
+                                    let (frontier, diagnostic) = human_governance
+                                        .diagnostics(&config_snapshot, host_canary.current())
+                                        .await
+                                        .map_err(map_human_error)?;
+                                    let registered_hosts = host_canary
+                                        .registered_hosts()
+                                        .into_iter()
+                                        .map(|host| RegisteredHostInfo {
+                                            host_id: host.host_id,
+                                            label: host.label,
+                                            wiring_verified: host.wiring_verified,
+                                        })
+                                        .collect();
+                                    HumanGovernanceResponse::Diagnostics {
+                                        frontier,
+                                        diagnostics: Box::new(map_diagnostics(diagnostic)),
+                                        registered_hosts,
+                                    }
+                                }
+                                HumanReadRequest::RepositoryAccessOverview { after, limit } => {
+                                    let overview = human_governance
+                                        .repository_access_overview(after, limit)
+                                        .await
+                                        .map_err(map_human_error)?;
+                                    let items = overview
+                                        .items
+                                        .into_iter()
+                                        .map(|item| RepositoryAccessEntry {
+                                            repository_id: item.repository_id,
+                                            repository_revision: item.repository_revision,
+                                            display_name: item.display_name,
+                                            user_disabled: item.user_disabled,
+                                            trust_revoked: item.trust_revoked,
+                                            read_allowed: item.read_allowed,
+                                            purged: item.purged,
+                                            revalidated_inventory_ref: item.revalidated_inventory_ref,
+                                            worktrees: item
+                                                .worktrees
+                                                .into_iter()
+                                                .map(|wt| RepositoryAccessWorktree {
+                                                    worktree_id: wt.worktree_id,
+                                                    worktree_revision: wt.worktree_revision,
+                                                    kind: wt.kind,
+                                                    label: wt.label,
+                                                    has_path: wt.has_path,
+                                                })
+                                                .collect(),
+                                            latest_inventory_refs: item
+                                                .latest_inventory_refs
+                                                .into_iter()
+                                                .map(|inv| RepositoryInventoryRef {
+                                                    job_id: inv.job_id,
+                                                    worktree_id: inv.worktree_id,
+                                                    repository_revision: inv.repository_revision,
+                                                    recorded_at_us: inv.recorded_at_us,
+                                                })
+                                                .collect(),
+                                            active_inventory_jobs: item.active_inventory_jobs,
+                                        })
+                                        .collect();
+                                    HumanGovernanceResponse::RepositoryAccessOverview {
+                                        frontier: overview.frontier,
+                                        items,
+                                        next_cursor: overview.next_cursor,
+                                    }
+                                }
+                                HumanReadRequest::ForgetPreview { target } => {
+                                    let preview = human_governance
+                                        .forget_preview(target)
+                                        .await
+                                        .map_err(map_human_error)?;
+                                    HumanGovernanceResponse::ForgetPreview {
+                                        frontier: preview.frontier,
+                                        status: map_deletion_preview_status(preview.status),
+                                        preview: preview
+                                            .preview
+                                            .map(|p| Box::new(map_forget_preview(p))),
+                                        current_revision_ref: preview.current_revision_ref,
+                                    }
+                                }
+                                HumanReadRequest::RepositoryPurgePreview {
+                                    repository_id,
+                                    expected_repository_revision,
+                                } => {
+                                    let preview = human_governance
+                                        .repository_purge_preview(
+                                            repository_id,
+                                            expected_repository_revision,
+                                        )
+                                        .await
+                                        .map_err(map_human_error)?;
+                                    HumanGovernanceResponse::RepositoryPurgePreview {
+                                        frontier: preview.frontier,
+                                        status: map_deletion_preview_status(preview.status),
+                                        preview: preview
+                                            .preview
+                                            .map(|p| Box::new(map_repository_purge_preview(p))),
+                                        current_revision_ref: preview.current_revision_ref,
+                                    }
+                                }
+                                HumanReadRequest::ExportDownload {
+                                    export_id,
+                                    file_name,
+                                    offset,
+                                    length,
+                                } => {
+                                    use evertrace_engine::HumanExportDownloadFailure as Fail;
+                                    let result = human_governance
+                                        .with_session_report(retained_read_report)
+                                        .read_export_download(
+                                            &export_id,
+                                            file_name.as_deref(),
+                                            offset,
+                                            length,
+                                        )
+                                        .await
+                                        .map_err(|failure| match failure {
+                                            Fail::InvalidInput => ErrorCode::InvalidInput,
+                                            Fail::NotFound => ErrorCode::NotFound,
+                                            Fail::Denied => ErrorCode::Untrusted,
+                                            Fail::Conflict => ErrorCode::Conflict,
+                                            Fail::Limit => ErrorCode::ResourceExhausted,
+                                            Fail::Corrupt => ErrorCode::StoreCorrupt,
+                                            Fail::Io => ErrorCode::Internal,
+                                        })?;
+                                    HumanGovernanceResponse::ExportDownload {
+                                        result: Box::new(HumanExportDownloadResult {
+                                            export_id: result.export_id,
+                                            files: result
+                                                .files
+                                                .into_iter()
+                                                .map(|f| HumanExportFileEntry {
+                                                    file_name: f.file_name,
+                                                    size_bytes: f.size_bytes,
+                                                })
+                                                .collect(),
+                                            file_name: result.file_name,
+                                            offset: result.offset,
+                                            total_bytes: result.total_bytes,
+                                            data_base64: evertrace_protocol::dto::encode_base64(
+                                                &result.bytes,
+                                            ),
+                                            has_more: result.has_more,
+                                        }),
+                                    }
+                                }
+                                HumanReadRequest::WebManagementOutcome { request_id: qid, query } => {
+                                    let engine_query = match query {
+                                        WebManagementOutcomeQuery::SessionImport { session_id, action } => {
+                                            EngineWebOutcomeQuery::SessionImport { session_id, action }
+                                        }
+                                        WebManagementOutcomeQuery::RepositoryAccess {
+                                            repository_id,
+                                            expected_repository_revision,
+                                            action,
+                                        } => EngineWebOutcomeQuery::RepositoryAccess {
+                                            repository_id,
+                                            expected_repository_revision,
+                                            action: map_repo_access_action(action),
+                                        },
+                                        WebManagementOutcomeQuery::ForgetObject {
+                                            target,
+                                            expected_deletion_generation,
+                                        } => EngineWebOutcomeQuery::ForgetObject {
+                                            target,
+                                            expected_deletion_generation,
+                                        },
+                                        WebManagementOutcomeQuery::PurgeRepository {
+                                            repository_id,
+                                            expected_repository_revision,
+                                            expected_deletion_generation,
+                                        } => EngineWebOutcomeQuery::PurgeRepository {
+                                            repository_id,
+                                            expected_repository_revision,
+                                            expected_deletion_generation,
+                                        },
+                                        WebManagementOutcomeQuery::MaintenanceJob { job_kind } => {
+                                            EngineWebOutcomeQuery::MaintenanceJob { kind: job_kind }
+                                        }
+                                        WebManagementOutcomeQuery::Recovery {
+                                            recovery_bundle_id,
+                                            target_worktree_instance_id,
+                                        } => EngineWebOutcomeQuery::Recovery {
+                                            recovery_bundle_id,
+                                            target_worktree_instance_id,
+                                        },
+                                        WebManagementOutcomeQuery::ConfigReload => {
+                                            EngineWebOutcomeQuery::ConfigReload
+                                        }
+                                    };
+                                    let outcome = human_governance
+                                        .web_management_outcome(qid, engine_query)
+                                        .await
+                                        .map_err(map_human_error)?;
+                                    HumanGovernanceResponse::WebManagementOutcome {
+                                        result: Box::new(WebManagementOutcomeResult {
+                                            status: outcome.status,
+                                            current_revision_ref: outcome.current_revision_ref,
+                                            audit_event_ref: outcome.audit_event_ref,
+                                            reason: outcome.reason,
+                                            job_id: outcome.job_id,
+                                            job_status: outcome.job_status.map(map_human_job_state),
+                                            job_terminal_reason: outcome
+                                                .job_terminal_reason
+                                                .map(map_human_job_terminal_reason),
+                                            deletion_phase: outcome.deletion_phase,
+                                            purge_stage: outcome.purge_stage,
+                                            recovery_application_id: outcome.recovery_application_id,
+                                            recovery_status: outcome.recovery_status,
+                                            config_outcome: outcome
+                                                .config_outcome
+                                                .map(map_config_reload_outcome),
+                                            config_source: outcome
+                                                .config_source
+                                                .map(map_config_reload_source),
+                                            config_hash: outcome.config_hash,
+                                        }),
+                                    }
+                                }
                                 HumanReadRequest::Related {
                                     relation,
                                     source_stable_key,
@@ -1547,14 +1848,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         human_governance.repository_access(request_id, expected_frontier,
                                             evertrace_engine::HumanRepositoryAccess {
                                                 repository_id, expected_repository_revision, worktree_id, inventory_ref,
-                                                action: match action {
-                                                    evertrace_protocol::dto::RepositoryAccessAction::Disable =>
-                                                        evertrace_engine::HumanRepositoryAccessAction::Disable,
-                                                    evertrace_protocol::dto::RepositoryAccessAction::Enable =>
-                                                        evertrace_engine::HumanRepositoryAccessAction::Enable,
-                                                    evertrace_protocol::dto::RepositoryAccessAction::Rescan =>
-                                                        evertrace_engine::HumanRepositoryAccessAction::Rescan,
-                                                },
+                                                action: map_repo_access_action(action),
                                             }).await
                                     }
                                     HumanActionRequest::CreateBackup => {
@@ -2346,78 +2640,10 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                     },
                 ),
                 competing_detail: item.competing_detail.map(map_competing_detail),
-                forget_preview: item.forget_preview.map(|preview| {
-                    let EngineHumanForgetPreview {
-                        target,
-                        current_revision_id,
-                        exact_revision_ids,
-                        deletion_generation,
-                        shared_source_count,
-                        suppressed_source_count,
-                        suppression_ref_count,
-                        downstream_support_revalidation_count,
-                        dependent_procedure_review_hold_count,
-                    } = *preview;
-                    Box::new(HumanForgetPreview {
-                        target,
-                        current_revision_id,
-                        exact_revision_ids,
-                        deletion_generation,
-                        shared_source_count,
-                        suppressed_source_count,
-                        suppression_ref_count,
-                        downstream_support_revalidation_count,
-                        dependent_procedure_review_hold_count,
-                    })
-                }),
-                repository_purge_preview: item.repository_purge_preview.map(|preview| {
-                    let EngineHumanRepositoryPurgePreview {
-                        repository_id,
-                        repository_revision,
-                        deletion_generation,
-                        planned_exclusive_cas_count,
-                        shared_cas_retained_count,
-                        repository_derived_global_dependency_count,
-                        affected_session_count,
-                        affected_evidence_receipt_capture_count,
-                        affected_work_count,
-                        affected_atom_count,
-                        affected_procedure_count,
-                        affected_experiment_run_count,
-                        affected_result_evidence_count,
-                        affected_artifact_count,
-                        affected_recovery_count,
-                        affected_recall_derived_count,
-                        relationship_only_count,
-                        estimated_reclaimable_bytes,
-                        blockers,
-                        downstream_support_revalidation_count,
-                        dependent_procedure_review_hold_count,
-                    } = *preview;
-                    Box::new(HumanRepositoryPurgePreview {
-                        repository_id,
-                        repository_revision,
-                        deletion_generation,
-                        planned_exclusive_cas_count,
-                        shared_cas_retained_count,
-                        repository_derived_global_dependency_count,
-                        affected_session_count,
-                        affected_evidence_receipt_capture_count,
-                        affected_work_count,
-                        affected_atom_count,
-                        affected_procedure_count,
-                        affected_experiment_run_count,
-                        affected_result_evidence_count,
-                        affected_artifact_count,
-                        affected_recovery_count,
-                        affected_recall_derived_count,
-                        relationship_only_count,
-                        estimated_reclaimable_bytes,
-                        blockers,
-                        downstream_support_revalidation_count,
-                        dependent_procedure_review_hold_count,
-                    })
-                }),
+                forget_preview: item.forget_preview.map(|p| Box::new(map_forget_preview(*p))),
+                repository_purge_preview: item
+                    .repository_purge_preview
+                    .map(|p| Box::new(map_repository_purge_preview(*p))),
                 negative_review: item
                     .negative_review
                     .map(|review| HumanNegativeReviewMetadata {
@@ -2487,12 +2713,7 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                                 algorithm_revision,
                                 model_id,
                                 priority,
-                                state: match state {
-                                    EngineHumanJobState::Queued => HumanJobState::Queued,
-                                    EngineHumanJobState::Leased => HumanJobState::Leased,
-                                    EngineHumanJobState::Succeeded => HumanJobState::Succeeded,
-                                    EngineHumanJobState::Failed => HumanJobState::Failed,
-                                },
+                                state: map_human_job_state(state),
                                 attempt,
                                 backoff_until_us,
                                 lease_until_us,
@@ -2505,32 +2726,7 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                                     max_calls: budget.max_calls,
                                     max_wall_time_ms: budget.max_wall_time_ms,
                                 },
-                                terminal_reason: terminal_reason.map(|reason| match reason {
-                                    EngineHumanJobTerminalReason::Completed => {
-                                        HumanJobTerminalReason::Completed
-                                    }
-                                    EngineHumanJobTerminalReason::StaleGeneration => {
-                                        HumanJobTerminalReason::StaleGeneration
-                                    }
-                                    EngineHumanJobTerminalReason::BudgetExhausted => {
-                                        HumanJobTerminalReason::BudgetExhausted
-                                    }
-                                    EngineHumanJobTerminalReason::SourceUnavailable => {
-                                        HumanJobTerminalReason::SourceUnavailable
-                                    }
-                                    EngineHumanJobTerminalReason::Unsupported => {
-                                        HumanJobTerminalReason::Unsupported
-                                    }
-                                    EngineHumanJobTerminalReason::SourceReplaced => {
-                                        HumanJobTerminalReason::SourceReplaced
-                                    }
-                                    EngineHumanJobTerminalReason::Revoked => {
-                                        HumanJobTerminalReason::Revoked
-                                    }
-                                    EngineHumanJobTerminalReason::IntegrityFailure => {
-                                        HumanJobTerminalReason::IntegrityFailure
-                                    }
-                                }),
+                                terminal_reason: terminal_reason.map(map_human_job_terminal_reason),
                                 terminal_result_ref,
                                 backup_summary: backup_summary.map(map_human_backup_summary),
                                 gc_summary: gc_report.map(|report| evertrace_protocol::dto::HumanGcSummary {
@@ -2561,19 +2757,8 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                         reload: reload.map(|detail| evertrace_protocol::dto::ConfigReloadAudit {
                             previous_config_hash: detail.previous_config_hash,
                             actor: detail.actor,
-                            source: match detail.source {
-                                evertrace_engine::ConfigReloadSource::Startup => evertrace_protocol::dto::ConfigReloadSource::Startup,
-                                evertrace_engine::ConfigReloadSource::Watcher => evertrace_protocol::dto::ConfigReloadSource::Watcher,
-                                evertrace_engine::ConfigReloadSource::Cli => evertrace_protocol::dto::ConfigReloadSource::Cli,
-                                evertrace_engine::ConfigReloadSource::Tui => evertrace_protocol::dto::ConfigReloadSource::Tui,
-                            },
-                            outcome: match detail.outcome {
-                                evertrace_engine::ConfigReloadOutcome::Prepared => evertrace_protocol::dto::ConfigReloadOutcome::Prepared,
-                                evertrace_engine::ConfigReloadOutcome::Applied => evertrace_protocol::dto::ConfigReloadOutcome::Applied,
-                                evertrace_engine::ConfigReloadOutcome::Rejected => evertrace_protocol::dto::ConfigReloadOutcome::Rejected,
-                                evertrace_engine::ConfigReloadOutcome::RestartRequired =>
-                                    evertrace_protocol::dto::ConfigReloadOutcome::RestartRequired,
-                            },
+                            source: map_config_reload_source(detail.source),
+                            outcome: map_config_reload_outcome(detail.outcome),
                         }),
                     },
                 }),
@@ -2593,6 +2778,126 @@ fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
                 native_event_time_us: item.native_event_time_us,
                 source_event_seq: item.source_event_seq,
             }
+}
+
+fn map_repo_access_action(
+    value: RepositoryAccessAction,
+) -> evertrace_engine::HumanRepositoryAccessAction {
+    match value {
+        RepositoryAccessAction::Disable => evertrace_engine::HumanRepositoryAccessAction::Disable,
+        RepositoryAccessAction::Enable => evertrace_engine::HumanRepositoryAccessAction::Enable,
+        RepositoryAccessAction::Rescan => evertrace_engine::HumanRepositoryAccessAction::Rescan,
+    }
+}
+
+fn map_deletion_preview_status(
+    value: evertrace_engine::DeletionPreviewStatus,
+) -> DeletionPreviewStatus {
+    match value {
+        evertrace_engine::DeletionPreviewStatus::Available => DeletionPreviewStatus::Available,
+        evertrace_engine::DeletionPreviewStatus::NoDelta => DeletionPreviewStatus::NoDelta,
+        evertrace_engine::DeletionPreviewStatus::Unavailable => DeletionPreviewStatus::Unavailable,
+    }
+}
+
+fn map_forget_preview(preview: EngineHumanForgetPreview) -> HumanForgetPreview {
+    HumanForgetPreview {
+        target: preview.target,
+        current_revision_id: preview.current_revision_id,
+        exact_revision_ids: preview.exact_revision_ids,
+        deletion_generation: preview.deletion_generation,
+        shared_source_count: preview.shared_source_count,
+        suppressed_source_count: preview.suppressed_source_count,
+        suppression_ref_count: preview.suppression_ref_count,
+        downstream_support_revalidation_count: preview.downstream_support_revalidation_count,
+        dependent_procedure_review_hold_count: preview.dependent_procedure_review_hold_count,
+    }
+}
+
+fn map_repository_purge_preview(
+    preview: EngineHumanRepositoryPurgePreview,
+) -> HumanRepositoryPurgePreview {
+    HumanRepositoryPurgePreview {
+        repository_id: preview.repository_id,
+        repository_revision: preview.repository_revision,
+        deletion_generation: preview.deletion_generation,
+        planned_exclusive_cas_count: preview.planned_exclusive_cas_count,
+        shared_cas_retained_count: preview.shared_cas_retained_count,
+        repository_derived_global_dependency_count: preview
+            .repository_derived_global_dependency_count,
+        affected_session_count: preview.affected_session_count,
+        affected_evidence_receipt_capture_count: preview.affected_evidence_receipt_capture_count,
+        affected_work_count: preview.affected_work_count,
+        affected_atom_count: preview.affected_atom_count,
+        affected_procedure_count: preview.affected_procedure_count,
+        affected_experiment_run_count: preview.affected_experiment_run_count,
+        affected_result_evidence_count: preview.affected_result_evidence_count,
+        affected_artifact_count: preview.affected_artifact_count,
+        affected_recovery_count: preview.affected_recovery_count,
+        affected_recall_derived_count: preview.affected_recall_derived_count,
+        relationship_only_count: preview.relationship_only_count,
+        estimated_reclaimable_bytes: preview.estimated_reclaimable_bytes,
+        blockers: preview.blockers,
+        downstream_support_revalidation_count: preview.downstream_support_revalidation_count,
+        dependent_procedure_review_hold_count: preview.dependent_procedure_review_hold_count,
+    }
+}
+
+fn map_human_job_state(value: EngineHumanJobState) -> HumanJobState {
+    match value {
+        EngineHumanJobState::Queued => HumanJobState::Queued,
+        EngineHumanJobState::Leased => HumanJobState::Leased,
+        EngineHumanJobState::Succeeded => HumanJobState::Succeeded,
+        EngineHumanJobState::Failed => HumanJobState::Failed,
+    }
+}
+
+fn map_human_job_terminal_reason(value: EngineHumanJobTerminalReason) -> HumanJobTerminalReason {
+    match value {
+        EngineHumanJobTerminalReason::Completed => HumanJobTerminalReason::Completed,
+        EngineHumanJobTerminalReason::StaleGeneration => HumanJobTerminalReason::StaleGeneration,
+        EngineHumanJobTerminalReason::BudgetExhausted => HumanJobTerminalReason::BudgetExhausted,
+        EngineHumanJobTerminalReason::SourceUnavailable => HumanJobTerminalReason::SourceUnavailable,
+        EngineHumanJobTerminalReason::Unsupported => HumanJobTerminalReason::Unsupported,
+        EngineHumanJobTerminalReason::SourceReplaced => HumanJobTerminalReason::SourceReplaced,
+        EngineHumanJobTerminalReason::Revoked => HumanJobTerminalReason::Revoked,
+        EngineHumanJobTerminalReason::IntegrityFailure => HumanJobTerminalReason::IntegrityFailure,
+    }
+}
+
+fn map_config_reload_source(
+    value: evertrace_engine::ConfigReloadSource,
+) -> evertrace_protocol::dto::ConfigReloadSource {
+    match value {
+        evertrace_engine::ConfigReloadSource::Startup => {
+            evertrace_protocol::dto::ConfigReloadSource::Startup
+        }
+        evertrace_engine::ConfigReloadSource::Watcher => {
+            evertrace_protocol::dto::ConfigReloadSource::Watcher
+        }
+        evertrace_engine::ConfigReloadSource::Cli => evertrace_protocol::dto::ConfigReloadSource::Cli,
+        evertrace_engine::ConfigReloadSource::Tui => evertrace_protocol::dto::ConfigReloadSource::Tui,
+        evertrace_engine::ConfigReloadSource::Web => evertrace_protocol::dto::ConfigReloadSource::Web,
+    }
+}
+
+fn map_config_reload_outcome(
+    value: evertrace_engine::ConfigReloadOutcome,
+) -> evertrace_protocol::dto::ConfigReloadOutcome {
+    match value {
+        evertrace_engine::ConfigReloadOutcome::Prepared => {
+            evertrace_protocol::dto::ConfigReloadOutcome::Prepared
+        }
+        evertrace_engine::ConfigReloadOutcome::Applied => {
+            evertrace_protocol::dto::ConfigReloadOutcome::Applied
+        }
+        evertrace_engine::ConfigReloadOutcome::Rejected => {
+            evertrace_protocol::dto::ConfigReloadOutcome::Rejected
+        }
+        evertrace_engine::ConfigReloadOutcome::RestartRequired => {
+            evertrace_protocol::dto::ConfigReloadOutcome::RestartRequired
+        }
+    }
 }
 
 fn map_diagnostics(

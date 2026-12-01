@@ -39,6 +39,10 @@ pub enum Response {
 pub struct ConfigDocumentResponse {
     pub source: String,
     pub file_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

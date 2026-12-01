@@ -150,4 +150,15 @@
 <button class="button" type="button" data-compare-base>设为比较左侧</button>
 <button class="button" type="button" data-revisions-open>查看此对象的修订历史</button>
 {% endif %}
+{% if item.object_kind not in ('capture_receipt', 'capture_receipt_revision') %}
+<button class="button" type="button" data-export-add data-export-ref="{{ item.object_ref or item.stable_key }}"
+  data-export-rev="{{ item.revision_ref or '' }}">加入导出 (C13)</button>
+{% endif %}
+{% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership') and item.object_ref %}
+<button class="button" type="button" data-forget-preview
+  data-forget-kind="{{ 'atom' if item.object_kind == 'atom_revision'
+    else 'procedure' if item.object_kind == 'procedure_revision' else item.object_kind }}"
+  data-forget-id="{{ item.object_ref }}">预览遗忘 (C08)</button>
+<div class="muted" data-forget-panel></div>
+{% endif %}
 {% endif %}

@@ -343,6 +343,7 @@ mod tests {
             export_result: Some(evertrace_protocol::dto::HumanExportResult {
                 status: evertrace_protocol::dto::HumanExportStatus::Published,
                 path: Some("/private/data/exports/export-selected".into()),
+                export_id: Some("export-selected".into()),
                 frontier: 9,
                 object_count: 2,
                 total_bytes: 100_001,

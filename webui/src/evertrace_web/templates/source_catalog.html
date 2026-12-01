@@ -1,6 +1,10 @@
 {% for group in groups %}
-<section class="catalog-session">
-<p class="muted">Session {{ group.session_id }} · 本页 {{ group.entries|length }} 个独立来源；分组只覆盖当前页</p>
+<section class="catalog-session" data-catalog-session="{{ group.session_id }}">
+<div class="system-actions">
+  <p class="muted">Session {{ group.session_id }} · 本页 {{ group.entries|length }} 个独立来源；操作作用于整个逻辑 Session 下的可准入来源</p>
+  <button type="button" class="text-button" data-session-import="queue_import" data-session-id="{{ group.session_id }}">按 Session 排队导入</button>
+  <button type="button" class="text-button" data-session-import="revoke_access" data-session-id="{{ group.session_id }}">撤回 Session 读取许可</button>
+</div>
 {% for item in group.entries %}
 <button type="button" class="memory-item source-catalog-item" data-catalog-source="{{ item.source_instance_id }}">
   <div class="item-top">

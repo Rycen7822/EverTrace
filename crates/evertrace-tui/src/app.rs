@@ -504,6 +504,12 @@ impl App {
                         | HumanGovernanceResponse::CompetingChoices { .. }
                         | HumanGovernanceResponse::SupportActionEligibility { .. }
                         | HumanGovernanceResponse::ProposalReview { .. }
+                        | HumanGovernanceResponse::Diagnostics { .. }
+                        | HumanGovernanceResponse::RepositoryAccessOverview { .. }
+                        | HumanGovernanceResponse::ForgetPreview { .. }
+                        | HumanGovernanceResponse::RepositoryPurgePreview { .. }
+                        | HumanGovernanceResponse::ExportDownload { .. }
+                        | HumanGovernanceResponse::WebManagementOutcome { .. }
                         | HumanGovernanceResponse::Export { .. },
                     ) => UiCommand::None,
                     (HumanReadLocator::Page { .. } | HumanReadLocator::View { .. }, _) => {
@@ -549,6 +555,12 @@ impl App {
                     | HumanGovernanceResponse::SupportActionEligibility { .. }
                     | HumanGovernanceResponse::ProposalReview { .. }
                     | HumanGovernanceResponse::ReviewRecords { .. }
+                    | HumanGovernanceResponse::Diagnostics { .. }
+                    | HumanGovernanceResponse::RepositoryAccessOverview { .. }
+                    | HumanGovernanceResponse::ForgetPreview { .. }
+                    | HumanGovernanceResponse::RepositoryPurgePreview { .. }
+                    | HumanGovernanceResponse::ExportDownload { .. }
+                    | HumanGovernanceResponse::WebManagementOutcome { .. }
                     | HumanGovernanceResponse::CompiledProjections { .. } => {
                         return UiCommand::None;
                     }
@@ -605,6 +617,7 @@ impl App {
                     self.state.export_result = Some(evertrace_protocol::dto::HumanExportResult {
                         status: evertrace_protocol::dto::HumanExportStatus::PublicationUncertain,
                         path: None,
+                        export_id: None,
                         frontier: 0,
                         object_count: self.state.export_selections.len() as u16,
                         total_bytes: 0,
@@ -2784,6 +2797,8 @@ mod tests {
             evertrace_protocol::response::ConfigDocumentResponse {
                 source: "# preserved comment\nconfig_version = 1\n".into(),
                 file_hash: "a".repeat(64),
+                active_hash: "a".repeat(64),
+                pending_hash: None,
             },
         ));
         app.handle(AppEvent::Key(KeyEvent::new(

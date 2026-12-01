@@ -25,6 +25,7 @@ pub enum Command {
     ConfigRead,
     ConfigWrite(ConfigWriteCommand),
     RunHostCanary(RunHostCanaryCommand),
+    RunRegisteredHostCanary(RunRegisteredHostCanaryCommand),
     RunExecutionCanary(RunExecutionCanaryCommand),
     RunProcessCanary(RunProcessCanaryCommand),
     RecoveryBarrier(RecoveryBarrierLocator),
@@ -57,6 +58,26 @@ pub struct ConfigWriteCommand {
 pub struct RunHostCanaryCommand {
     pub host_executable: String,
     pub host_config: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRegisteredHostCanaryCommand {
+    pub host_id: String,
+}
+
+impl Command {
+    pub fn is_durable_web_action(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionImportAdmin(_)
+                | Self::ConfigWrite(_)
+                | Self::ConfigReload
+                | Self::RequestRecovery(_)
+                | Self::RunRegisteredHostCanary(_)
+                | Self::HumanGovernance(HumanGovernanceRequest::Export { .. })
+        ) || matches!(self, Self::HumanGovernance(request) if request.is_web_action())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

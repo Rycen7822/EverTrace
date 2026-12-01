@@ -162,6 +162,28 @@ def valid_procedure_usage_cursor(value):
     return isinstance(value, str) and len(value) == 128 and all(char in "0123456789abcdef" for char in value)
 
 
+def _valid_uuid7(value):
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return False
+    return str(parsed) == value and parsed.version == 7 and parsed.variant == uuid.RFC_4122
+
+
+def _valid_prefixed_id(value, prefix):
+    return isinstance(value, str) and value.startswith(prefix) and _valid_uuid7(value[len(prefix):])
+
+
+def _valid_wire_ref(value):
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 512
+        and not any(ord(char) < 32 or 127 <= ord(char) < 160 for char in value)
+    )
+
+
 def _read_boundary(frontier, identity):
     if frontier is not None and (type(frontier) is not int or not 0 <= frontier < 2**64):
         raise BackendError("invalid_input")
@@ -844,7 +866,312 @@ class Backend:
             raise BackendError("invalid_read_response")
         return page
 
-    async def _request(self, read, *, confirmation=False, action=None, request_id=None):
+    async def diagnostics(self):
+        result = await self._request({"kind": "diagnostics"})
+        if result.get("kind") != "diagnostics":
+            raise BackendError("invalid_read_response")
+        return result
+
+    async def repository_access_overview(self, after=None, limit=32):
+        if after is not None and not _valid_prefixed_id(after, "repo:"):
+            raise BackendError("invalid_input")
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise BackendError("invalid_input")
+        result = await self._request({"kind": "repository_access_overview", "after": after, "limit": limit})
+        if result.get("kind") != "repository_access_overview":
+            raise BackendError("invalid_read_response")
+        return result
+
+    async def forget_preview(self, target):
+        result = await self._request({"kind": "forget_preview", "target": target})
+        if result.get("kind") != "forget_preview":
+            raise BackendError("invalid_read_response")
+        return result
+
+    async def repository_purge_preview(self, repository_id, expected_repository_revision):
+        if (
+            not _valid_prefixed_id(repository_id, "repo:")
+            or type(expected_repository_revision) is not int
+            or not 1 <= expected_repository_revision < 2**32
+        ):
+            raise BackendError("invalid_input")
+        result = await self._request({
+            "kind": "repository_purge_preview",
+            "repository_id": repository_id,
+            "expected_repository_revision": expected_repository_revision,
+        })
+        if result.get("kind") != "repository_purge_preview":
+            raise BackendError("invalid_read_response")
+        return result
+
+    async def session_import_admin(self, request_id, session_id, action):
+        if (
+            not _valid_uuid7(request_id)
+            or not _valid_wire_ref(session_id)
+            or action not in ("queue_import", "revoke_access")
+        ):
+            raise BackendError("invalid_input")
+        reply = await self._request(
+            None,
+            confirmation=True,
+            raw_command={"session_import_admin": {"session_id": session_id, "action": action}},
+            request_id=request_id,
+        )
+        return reply["session_import_admin"]
+
+    async def repository_access(
+        self,
+        request_id,
+        expected_frontier,
+        repository_id,
+        expected_repository_revision,
+        action,
+        worktree_id=None,
+        inventory_ref=None,
+    ):
+        if (
+            not _valid_uuid7(request_id)
+            or type(expected_frontier) is not int
+            or not 0 <= expected_frontier < 2**64
+            or not _valid_prefixed_id(repository_id, "repo:")
+            or type(expected_repository_revision) is not int
+            or not 1 <= expected_repository_revision < 2**32
+            or action not in ("disable", "enable", "rescan")
+        ):
+            raise BackendError("invalid_input")
+        if action == "disable" and (worktree_id is not None or inventory_ref is not None):
+            raise BackendError("invalid_input")
+        if action != "disable" and not _valid_prefixed_id(worktree_id, "wt:"):
+            raise BackendError("invalid_input")
+        if inventory_ref is not None and not _valid_uuid7(inventory_ref):
+            raise BackendError("invalid_input")
+        act = {
+            "operation": "act",
+            "expected_frontier": expected_frontier,
+            "action": {
+                "kind": "repository_access",
+                "repository_id": repository_id,
+                "expected_repository_revision": expected_repository_revision,
+                "action": action,
+                "worktree_id": worktree_id,
+                "inventory_ref": inventory_ref,
+            },
+        }
+        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        return proposal_action_result(reply)
+
+    async def forget_object(
+        self, request_id, expected_frontier, target, expected_revision_ids, expected_deletion_generation
+    ):
+        if (
+            not _valid_uuid7(request_id)
+            or type(expected_frontier) is not int
+            or not 0 <= expected_frontier < 2**64
+            or type(expected_deletion_generation) is not int
+            or not 1 <= expected_deletion_generation < 2**64
+            or not isinstance(expected_revision_ids, list)
+            or not 1 <= len(expected_revision_ids) <= 256
+            or not all(_valid_uuid7(rev) for rev in expected_revision_ids)
+        ):
+            raise BackendError("invalid_input")
+        act = {
+            "operation": "act",
+            "expected_frontier": expected_frontier,
+            "action": {
+                "kind": "forget_object",
+                "target": target,
+                "expected_revision_ids": expected_revision_ids,
+                "expected_deletion_generation": expected_deletion_generation,
+            },
+        }
+        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        return proposal_action_result(reply)
+
+    async def purge_repository(
+        self,
+        request_id,
+        expected_frontier,
+        repository_id,
+        repository_confirmation,
+        expected_repository_revision,
+        expected_deletion_generation,
+    ):
+        if (
+            not _valid_uuid7(request_id)
+            or type(expected_frontier) is not int
+            or not 0 <= expected_frontier < 2**64
+            or not _valid_prefixed_id(repository_id, "repo:")
+            or repository_confirmation != repository_id
+            or type(expected_repository_revision) is not int
+            or not 1 <= expected_repository_revision < 2**32
+            or type(expected_deletion_generation) is not int
+            or not 1 <= expected_deletion_generation < 2**64
+        ):
+            raise BackendError("invalid_input")
+        act = {
+            "operation": "act",
+            "expected_frontier": expected_frontier,
+            "action": {
+                "kind": "purge_repository",
+                "repository_id": repository_id,
+                "repository_confirmation": repository_confirmation,
+                "expected_repository_revision": expected_repository_revision,
+                "expected_deletion_generation": expected_deletion_generation,
+            },
+        }
+        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        return proposal_action_result(reply)
+
+    async def maintenance_job(self, request_id, expected_frontier, kind, backup_job_id=None):
+        if (
+            not _valid_uuid7(request_id)
+            or type(expected_frontier) is not int
+            or not 0 <= expected_frontier < 2**64
+            or kind not in ("create_backup", "verify_backup", "collect_garbage")
+        ):
+            raise BackendError("invalid_input")
+        if kind == "verify_backup":
+            if not _valid_uuid7(backup_job_id):
+                raise BackendError("invalid_input")
+            action_body = {"kind": "verify_backup", "backup_job_id": backup_job_id}
+        else:
+            if backup_job_id is not None:
+                raise BackendError("invalid_input")
+            action_body = {"kind": kind}
+        act = {"operation": "act", "expected_frontier": expected_frontier, "action": action_body}
+        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        return proposal_action_result(reply)
+
+    async def request_recovery(
+        self, request_id, recovery_bundle_id, target_worktree_instance_id, application_kind
+    ):
+        if (
+            not _valid_uuid7(request_id)
+            or not _valid_prefixed_id(recovery_bundle_id, "rec:")
+            or not _valid_prefixed_id(target_worktree_instance_id, "wt:")
+            or application_kind not in ("patch", "file_restore", "index_restore", "mixed")
+        ):
+            raise BackendError("invalid_input")
+        reply = await self._request(
+            None,
+            confirmation=True,
+            raw_command={
+                "request_recovery": {
+                    "recovery_bundle_id": recovery_bundle_id,
+                    "target_worktree_instance_id": target_worktree_instance_id,
+                    "application_kind": application_kind,
+                }
+            },
+            request_id=request_id,
+            timeout=35.0,
+        )
+        return reply["recovery_action"]
+
+    async def config_read(self):
+        reply = await self._request(None, raw_command="config_read")
+        return reply["config_document"]
+
+    async def config_write(self, request_id, source, expected_file_hash):
+        if (
+            not _valid_uuid7(request_id)
+            or not isinstance(source, str)
+            or len(source.encode("utf-8")) > 128 * 1024
+            or not isinstance(expected_file_hash, str)
+            or len(expected_file_hash) != 64
+        ):
+            raise BackendError("invalid_input")
+        reply = await self._request(
+            None,
+            confirmation=True,
+            raw_command={"config_write": {"source": source, "expected_file_hash": expected_file_hash}},
+            request_id=request_id,
+        )
+        result = reply["config_reload"]
+        self._sync_applied_config(result)
+        return result
+
+    async def config_reload(self, request_id):
+        if not _valid_uuid7(request_id):
+            raise BackendError("invalid_input")
+        reply = await self._request(None, confirmation=True, raw_command="config_reload", request_id=request_id)
+        result = reply["config_reload"]
+        self._sync_applied_config(result)
+        return result
+
+    def _sync_applied_config(self, result):
+        if result.get("outcome") in ("applied", "restart_required"):
+            active = result.get("active_hash")
+            if isinstance(active, (bytes, bytearray, list)) and len(active) == 32:
+                self.config_hash = bytes(active).hex()
+
+    async def export_objects(self, selections):
+        if not isinstance(selections, list) or not 1 <= len(selections) <= 64:
+            raise BackendError("invalid_input")
+        clean = []
+        for item in selections:
+            if not isinstance(item, dict) or set(item) - {"object_ref", "expected_revision_ref"}:
+                raise BackendError("invalid_input")
+            obj_ref = item.get("object_ref")
+            rev_ref = item.get("expected_revision_ref")
+            if not _valid_wire_ref(obj_ref) or (rev_ref is not None and not _valid_wire_ref(rev_ref)):
+                raise BackendError("invalid_input")
+            clean.append({"object_ref": obj_ref, "expected_revision_ref": rev_ref})
+        reply = await self._request(
+            None,
+            confirmation=True,
+            action={"operation": "export", "selections": clean},
+            timeout=35.0,
+        )
+        if reply.get("kind") != "export":
+            raise BackendError("invalid_action_response")
+        return reply["result"]
+
+    async def export_download(self, export_id, file_name=None, offset=0, length=131_072):
+        if (
+            not isinstance(export_id, str)
+            or not export_id.startswith("export-")
+            or not _valid_uuid7(export_id[7:])
+            or type(offset) is not int
+            or offset < 0
+            or type(length) is not int
+            or not 1 <= length <= 262_144
+        ):
+            raise BackendError("invalid_input")
+        result = await self._request({
+            "kind": "export_download",
+            "export_id": export_id,
+            "file_name": file_name,
+            "offset": offset,
+            "length": length,
+        })
+        if result.get("kind") != "export_download":
+            raise BackendError("invalid_read_response")
+        return result["result"]
+
+    async def run_registered_host_canary(self, host_id):
+        if host_id != "codex_installed":
+            raise BackendError("invalid_input")
+        reply = await self._request(
+            None,
+            confirmation=True,
+            raw_command={"run_registered_host_canary": {"host_id": host_id}},
+            timeout=35.0,
+        )
+        return reply["host_canary"]
+
+    async def web_management_outcome(self, request_id, query):
+        if not _valid_uuid7(request_id) or not isinstance(query, dict):
+            raise BackendError("invalid_input")
+        result = await self._request({
+            "kind": "web_management_outcome",
+            "request_id": request_id,
+            "query": query,
+        })
+        if result.get("kind") != "web_management_outcome":
+            raise BackendError("invalid_read_response")
+        return result["result"]
+
+    async def _request(self, read, *, confirmation=False, action=None, request_id=None, raw_command=None, timeout=5.0):
         async def execute():
             writer = None
             try:
@@ -902,22 +1229,27 @@ class Backend:
                         if body.get("request_id") != identity:
                             raise BackendError("response_mismatch")
                         if response.get("kind") == "error":
-                            raise BackendError(body.get("code", "backend_rejected"))
+                            raise BackendError(body.get("code", "backend_rejected"), keep_channel=True)
                         if response.get("kind") != "response":
                             raise BackendError("invalid_frame")
                         return body["response"]
                     raise BackendError("notification_budget")
 
                 health = (await call("health"))["health"]
+                pure_health = read is None and action is None and raw_command is None
+                if pure_health:
+                    return health
+                if health.get("mode") == "maintenance":
+                    raise BackendError("maintenance_mode", keep_channel=True)
                 if (
                     health.get("mode") != "normal"
-                    or health.get("effective_config_hash") != self.config_hash
+                    or raw_command != "config_reload" and health.get("effective_config_hash") != self.config_hash
                 ):
-                    raise BackendError("inactive_configuration")
+                    raise BackendError("inactive_configuration", keep_channel=True)
+                if raw_command is not None:
+                    return await call(raw_command, request_id)
                 if action is not None:
                     return (await call({"human_governance": action}, request_id))["human_governance"]
-                if read is None:
-                    return health
                 response = await call({"human_governance": {"operation": "read", "request": read}})
                 result = response["human_governance"]
                 if read["kind"] in ("web_acceptance_outcome", "web_proposal_disposition_outcome",
@@ -946,6 +1278,12 @@ class Backend:
                     "mark_new_attempt_availability",
                     "proposal_review",
                     "source_archive",
+                    "diagnostics",
+                    "repository_access_overview",
+                    "forget_preview",
+                    "repository_purge_preview",
+                    "export_download",
+                    "web_management_outcome",
                     "conflict",
                 ):
                     raise BackendError("invalid_read_response")
@@ -962,6 +1300,11 @@ class Backend:
             async with self.confirmation_lock:
                 try:
                     return await execute()
+                except BackendError as error:
+                    if not error.keep_channel and self.confirmation_channel is not None:
+                        self.confirmation_channel[1].transport.abort()
+                        self.confirmation_channel = None
+                    raise
                 except (Exception, asyncio.CancelledError):
                     # Never reuse a channel whose request/response boundary may be lost.
                     if self.confirmation_channel is not None:
@@ -970,7 +1313,7 @@ class Backend:
                     raise
 
         try:
-            return await asyncio.wait_for(confirm() if confirmation else execute(), 5)
+            return await asyncio.wait_for(confirm() if confirmation else execute(), timeout)
         except BackendError:
             raise
         except (

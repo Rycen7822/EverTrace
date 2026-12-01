@@ -74,7 +74,7 @@ pub async fn run(
                     "audit_event_ref": result.audit_event_ref,
                 })
             );
-            eprintln!("Job queued; completion has not been checked. Inspect this job in TUI System.");
+            eprintln!("Job queued; completion has not been checked. Inspect this job in Web System or via evertrace --doctor.");
             Ok(())
         }
         Response::HumanGovernance(response) => {

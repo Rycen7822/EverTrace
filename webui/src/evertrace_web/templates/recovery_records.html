@@ -51,4 +51,18 @@
 <p>受保护路径收据：{{ claim.affected_relative_path.cas_ref }} · 竞争组：{{ claim.competing_groups|length }}</p>
 {% else %}<p>未记录。</p>{% endfor %}
 <p class="reading-note">Partial、BestEffort 与脱敏缺项不会升级为可精确恢复。这里列的是受保护条目收据，不是原始文件或恢复许可。</p>
+<section class="semantic-section">
+  <h3>显式工作恢复（C11）</h3>
+  <p class="muted">仅对选定目标工作树执行受管恢复流程；不支持、缺项或部分应用不会标为 restored。</p>
+  <form class="system-actions" data-recovery-apply-form data-bundle-id="{{ value.recovery_bundle_id }}" autocomplete="off">
+    <input name="target_worktree_instance_id" type="text" maxlength="64"
+      value="{{ value.source_worktree_instance_id }}" placeholder="target_worktree_instance_id (wt:...)" required />
+    <select name="application_kind" aria-label="恢复方式">
+      <option value="patch">受监督补丁恢复 (patch)</option>
+      <option value="index_restore">暂存索引恢复 (index_restore)</option>
+    </select>
+    <button type="submit" class="button">执行显式恢复</button>
+  </form>
+  <p class="muted" data-recovery-apply-status role="status"></p>
+</section>
 {% endif %}

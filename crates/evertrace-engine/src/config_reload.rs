@@ -1,7 +1,10 @@
 //! The single daemon configuration commit boundary. No on-disk configuration copy.
 use crate::{EngineService, WriterHandle};
 use evertrace_capture::{MaintenanceFence, RuntimeSnapshot};
-use evertrace_domain::{config::EffectiveConfig, ids::CommandId};
+use evertrace_domain::{
+    config::EffectiveConfig,
+    ids::{CommandId, RequestId},
+};
 use evertrace_store::{
     ConfigAudit, ConfigReloadAudit, ConfigReloadOutcome, ConfigReloadSource, JournalCommand,
     JournalEventDraft, JournalPayload,
@@ -27,6 +30,8 @@ pub struct ConfigReloadResult {
 pub enum ConfigReloadError {
     #[error("configuration input is unavailable or invalid")]
     Invalid,
+    #[error("configuration file changed externally")]
+    Conflict,
     #[error("configuration commit is uncertain; stop admitting work")]
     Stopped,
     #[error("configuration publication is busy")]
@@ -158,12 +163,14 @@ impl ConfigReloadService {
             previous_hash,
             ConfigReloadOutcome::Applied,
             ConfigReloadSource::Startup,
+            None,
         )?;
         self.audit(
             &config,
             previous_hash,
             ConfigReloadOutcome::Prepared,
             ConfigReloadSource::Startup,
+            None,
         )
         .await?;
         let fence =
@@ -208,6 +215,15 @@ impl ConfigReloadService {
             .map(Some)
     }
 
+    pub fn status(&self) -> ([u8; 32], Option<[u8; 32]>) {
+        let active_hash = self.engine.operation_config().effective.hash();
+        let pending_hash = *self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (active_hash, pending_hash)
+    }
+
     /// Recall owns cues, not operational configuration. Merge only its cue
     /// update into the current file while serializing with configuration commits.
     pub(crate) async fn publish_recall_cues(
@@ -236,8 +252,19 @@ impl ConfigReloadService {
         &self,
         source: ConfigReloadSource,
     ) -> Result<ConfigReloadResult, ConfigReloadError> {
+        self.reload_with_request_id(source, None).await
+    }
+
+    pub async fn reload_with_request_id(
+        &self,
+        source: ConfigReloadSource,
+        request_id: Option<RequestId>,
+    ) -> Result<ConfigReloadResult, ConfigReloadError> {
         let _serial = self.serial.lock().await;
-        self.reload_inner(source).await
+        if let Some(replayed) = self.replayed_audit(request_id).await? {
+            return Ok(replayed);
+        }
+        self.reload_inner_with_request_id(source, request_id).await
     }
 
     pub fn read_editable(&self) -> Result<(String, String), ConfigReloadError> {
@@ -255,7 +282,21 @@ impl ConfigReloadService {
         source: &str,
         expected_hash: &str,
     ) -> Result<ConfigReloadResult, ConfigReloadError> {
+        self.write_optimistic_with_source(source, expected_hash, ConfigReloadSource::Tui, None)
+            .await
+    }
+
+    pub async fn write_optimistic_with_source(
+        &self,
+        source: &str,
+        expected_hash: &str,
+        reload_source: ConfigReloadSource,
+        request_id: Option<RequestId>,
+    ) -> Result<ConfigReloadResult, ConfigReloadError> {
         let _serial = self.serial.lock().await;
+        if let Some(replayed) = self.replayed_audit(request_id).await? {
+            return Ok(replayed);
+        }
         if self.stopped() {
             return Err(ConfigReloadError::Stopped);
         }
@@ -264,7 +305,7 @@ impl ConfigReloadService {
         }
         let previous = read_config(&self.config_path)?;
         if config_file_hash(&previous.bytes)? != expected_hash {
-            return Err(ConfigReloadError::Invalid);
+            return Err(ConfigReloadError::Conflict);
         }
         use std::{
             fs::OpenOptions,
@@ -309,7 +350,7 @@ impl ConfigReloadService {
                 .revalidate_stable()
                 .map_err(|_| ConfigReloadError::Invalid)?;
             if read_config(&self.config_path)? != previous {
-                return Err(ConfigReloadError::Invalid);
+                return Err(ConfigReloadError::Conflict);
             }
             Ok(())
         })();
@@ -327,12 +368,61 @@ impl ConfigReloadService {
             .and_then(|file| file.sync_all())
             .map_err(|_| self.stop())?;
         parent.revalidate_stable().map_err(|_| self.stop())?;
-        self.reload_inner(ConfigReloadSource::Tui).await
+        self.reload_inner_with_request_id(reload_source, request_id)
+            .await
+    }
+
+    async fn replayed_audit(
+        &self,
+        request_id: Option<RequestId>,
+    ) -> Result<Option<ConfigReloadResult>, ConfigReloadError> {
+        let Some(request_id) = request_id else {
+            return Ok(None);
+        };
+        let command_id =
+            CommandId::from_uuid(request_id.as_uuid()).map_err(|_| ConfigReloadError::Invalid)?;
+        let Some(committed) = self
+            .writer
+            .committed_command(command_id)
+            .await
+            .map_err(|_| ConfigReloadError::Invalid)?
+        else {
+            return Ok(None);
+        };
+        let [JournalPayload::ConfigAudit(audit)] = committed.payloads.as_slice() else {
+            return Err(ConfigReloadError::Invalid);
+        };
+        let Some(detail) = &audit.reload else {
+            return Err(ConfigReloadError::Invalid);
+        };
+        let (active_hash, pending_hash) = match detail.outcome {
+            ConfigReloadOutcome::Applied => (audit.effective_config_hash, None),
+            ConfigReloadOutcome::RestartRequired => (
+                self.engine.operation_config().effective.hash(),
+                Some(audit.effective_config_hash),
+            ),
+            ConfigReloadOutcome::Prepared | ConfigReloadOutcome::Rejected => {
+                (self.engine.operation_config().effective.hash(), None)
+            }
+        };
+        Ok(Some(ConfigReloadResult {
+            active_hash,
+            pending_hash,
+            outcome: detail.outcome,
+        }))
     }
 
     async fn reload_inner(
         &self,
         source: ConfigReloadSource,
+    ) -> Result<ConfigReloadResult, ConfigReloadError> {
+        self.reload_inner_with_request_id(source, None).await
+    }
+
+    async fn reload_inner_with_request_id(
+        &self,
+        source: ConfigReloadSource,
+        request_id: Option<RequestId>,
     ) -> Result<ConfigReloadResult, ConfigReloadError> {
         if self.stopped() {
             return Err(ConfigReloadError::Stopped);
@@ -356,8 +446,14 @@ impl ConfigReloadService {
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            self.audit(&old, old.hash(), ConfigReloadOutcome::Rejected, source)
-                .await?;
+            self.audit(
+                &old,
+                old.hash(),
+                ConfigReloadOutcome::Rejected,
+                source,
+                request_id,
+            )
+            .await?;
             *self.observed.lock().await = input.ok();
             return Ok(ConfigReloadResult {
                 active_hash: old.hash(),
@@ -376,6 +472,7 @@ impl ConfigReloadService {
                 old.hash(),
                 ConfigReloadOutcome::RestartRequired,
                 source,
+                request_id,
             )
             .await?;
             *self
@@ -397,13 +494,19 @@ impl ConfigReloadService {
             .engine
             .prepare_config(Arc::clone(&candidate))
             .map_err(|_| ConfigReloadError::Invalid)?;
-        let applied =
-            Self::prepare_audit(&candidate, old.hash(), ConfigReloadOutcome::Applied, source)?;
+        let applied = Self::prepare_audit(
+            &candidate,
+            old.hash(),
+            ConfigReloadOutcome::Applied,
+            source,
+            request_id,
+        )?;
         self.audit(
             &candidate,
             old.hash(),
             ConfigReloadOutcome::Prepared,
             source,
+            None,
         )
         .await?;
         let fence =
@@ -448,6 +551,7 @@ impl ConfigReloadService {
                     old.hash(),
                     ConfigReloadOutcome::Rejected,
                     source,
+                    None,
                 )
                 .await?;
                 return Err(ConfigReloadError::Invalid);
@@ -480,12 +584,14 @@ impl ConfigReloadService {
         previous_config_hash: [u8; 32],
         outcome: ConfigReloadOutcome,
         source: ConfigReloadSource,
+        request_id: Option<RequestId>,
     ) -> Result<(), ConfigReloadError> {
         self.commit_audit(Self::prepare_audit(
             candidate,
             previous_config_hash,
             outcome,
             source,
+            request_id,
         )?)
         .await
     }
@@ -495,12 +601,19 @@ impl ConfigReloadService {
         previous_config_hash: [u8; 32],
         outcome: ConfigReloadOutcome,
         source: ConfigReloadSource,
+        request_id: Option<RequestId>,
     ) -> Result<(JournalCommand, i64, JournalPayload), ConfigReloadError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|v| i64::try_from(v.as_micros()).ok())
             .ok_or(ConfigReloadError::Invalid)?;
+        let command_id = match request_id {
+            Some(id) => {
+                CommandId::from_uuid(id.as_uuid()).map_err(|_| ConfigReloadError::Invalid)?
+            }
+            None => CommandId::new_v7(),
+        };
         let payload = JournalPayload::ConfigAudit(ConfigAudit {
             config_version: candidate.config().config_version,
             effective_config_hash: candidate.hash(),
@@ -512,7 +625,7 @@ impl ConfigReloadService {
             }),
         });
         let command = JournalCommand::new(
-            CommandId::new_v7(),
+            command_id,
             vec![JournalEventDraft::runtime(
                 now,
                 previous_config_hash,

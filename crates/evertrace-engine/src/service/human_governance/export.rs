@@ -45,6 +45,25 @@ pub struct HumanExportResult {
     pub reason: Option<&'static str>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HumanExportFileEntry {
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HumanExportDownloadResult {
+    pub export_id: String,
+    pub files: Vec<HumanExportFileEntry>,
+    pub file_name: Option<String>,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub bytes: Vec<u8>,
+    pub has_more: bool,
+}
+
+pub const EXPORT_DOWNLOAD_MAX_CHUNK: u32 = 262_144;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Failure {
     Conflict,
@@ -173,6 +192,154 @@ impl HumanGovernanceService {
             HumanExportStatus::PublicationUncertain
         };
         result.reason = (!publication.1).then_some("publication_durability_unconfirmed");
+        Ok(())
+    }
+
+    pub async fn read_export_download(
+        &self,
+        export_id: &str,
+        file_name: Option<&str>,
+        offset: u64,
+        length: u32,
+    ) -> Result<HumanExportDownloadResult, HumanExportDownloadFailure> {
+        use std::io::{Read, Seek, SeekFrom};
+        let deadline = Instant::now() + EXPORT_DEADLINE;
+        if !valid_export_id(export_id)
+            || file_name.is_some_and(|name| !valid_export_file_name(name))
+            || length == 0
+            || length > EXPORT_DOWNLOAD_MAX_CHUNK
+        {
+            return Err(HumanExportDownloadFailure::InvalidInput);
+        }
+        let runtime = self
+            .runtime_snapshot
+            .as_ref()
+            .ok_or(HumanExportDownloadFailure::Denied)?;
+        let data_dir = runtime
+            .data_dir()
+            .map_err(|_| HumanExportDownloadFailure::Io)?
+            .to_owned();
+        let export_id_owned = export_id.to_owned();
+        let requested_name = file_name.map(str::to_owned);
+        let inspected = tokio::task::spawn_blocking(move || {
+            inspect_export_directory(&data_dir, &export_id_owned, requested_name.as_deref())
+        })
+        .await
+        .map_err(|_| HumanExportDownloadFailure::Io)??;
+        let current = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| HumanExportDownloadFailure::Io)?;
+        let reselected = select(&current, &inspected.selections, deadline).map_err(|failure| {
+            match failure {
+                Failure::Denied => HumanExportDownloadFailure::Denied,
+                Failure::Conflict => HumanExportDownloadFailure::Conflict,
+                Failure::Limit => HumanExportDownloadFailure::Limit,
+                _ => HumanExportDownloadFailure::Corrupt,
+            }
+        })?;
+        self.check_download_closures(&current, &reselected)?;
+        self.selected_access(&current, &reselected, None, None, deadline)
+            .await
+            .map_err(|failure| match failure {
+                Failure::Denied => HumanExportDownloadFailure::Denied,
+                Failure::Conflict => HumanExportDownloadFailure::Conflict,
+                Failure::Limit => HumanExportDownloadFailure::Limit,
+                _ => HumanExportDownloadFailure::Corrupt,
+            })?;
+        check_deadline(deadline).map_err(|_| HumanExportDownloadFailure::Limit)?;
+        let export_id_read = export_id.to_owned();
+        let file_name_read = file_name.map(str::to_owned);
+        let files_meta = inspected.files;
+        tokio::task::spawn_blocking(move || {
+            let Some(name) = file_name_read else {
+                return Ok(HumanExportDownloadResult {
+                    export_id: export_id_read,
+                    files: files_meta,
+                    file_name: None,
+                    offset: 0,
+                    total_bytes: 0,
+                    bytes: Vec::new(),
+                    has_more: false,
+                });
+            };
+            let entry = files_meta
+                .iter()
+                .find(|item| item.file_name == name)
+                .ok_or(HumanExportDownloadFailure::NotFound)?
+                .clone();
+            let mut file = open_private_export_file(&inspected.export_dir, &name)?;
+            let meta = file.metadata().map_err(|_| HumanExportDownloadFailure::Io)?;
+            if meta.len() != entry.size_bytes {
+                return Err(HumanExportDownloadFailure::Conflict);
+            }
+            inspected
+                .export_dir
+                .revalidate_stable()
+                .map_err(|_| HumanExportDownloadFailure::Io)?;
+            let total_bytes = entry.size_bytes;
+            if offset >= total_bytes {
+                return Ok(HumanExportDownloadResult {
+                    export_id: export_id_read,
+                    files: files_meta,
+                    file_name: Some(name),
+                    offset,
+                    total_bytes,
+                    bytes: Vec::new(),
+                    has_more: false,
+                });
+            }
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|_| HumanExportDownloadFailure::Io)?;
+            let to_read = usize::try_from((total_bytes - offset).min(u64::from(length)))
+                .map_err(|_| HumanExportDownloadFailure::Io)?;
+            let mut buffer = vec![0u8; to_read];
+            file.read_exact(&mut buffer)
+                .map_err(|_| HumanExportDownloadFailure::Io)?;
+            let end = offset.saturating_add(to_read as u64);
+            Ok(HumanExportDownloadResult {
+                export_id: export_id_read,
+                files: files_meta,
+                file_name: Some(name),
+                offset,
+                total_bytes,
+                bytes: buffer,
+                has_more: end < total_bytes,
+            })
+        })
+        .await
+        .map_err(|_| HumanExportDownloadFailure::Io)?
+    }
+
+    fn check_download_closures(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        selection: &Selection,
+    ) -> Result<(), HumanExportDownloadFailure> {
+        let deletions = ObjectDeletionCurrentView::from_snapshot(snapshot)
+            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
+        let purges = evertrace_store::ScopePurgeCurrentView::from_snapshot(snapshot)
+            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
+        for row in selection
+            .rows
+            .iter()
+            .chain(selection.dependencies.values().flatten())
+        {
+            if let Ok(Some(target)) = forget_target(row)
+                && deletions.events.contains_key(&target)
+            {
+                return Err(HumanExportDownloadFailure::Denied);
+            }
+            if row
+                .repository_id
+                .as_deref()
+                .and_then(|id| id.parse::<RepositoryId>().ok())
+                .is_some_and(|repo_id| purges.events.contains_key(&repo_id))
+            {
+                return Err(HumanExportDownloadFailure::Denied);
+            }
+        }
         Ok(())
     }
 
@@ -894,6 +1061,176 @@ impl Drop for Stage {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HumanExportDownloadFailure {
+    InvalidInput,
+    NotFound,
+    Denied,
+    Conflict,
+    Limit,
+    Corrupt,
+    Io,
+}
+
+struct InspectedExport {
+    export_dir: ConfinedRoot,
+    files: Vec<HumanExportFileEntry>,
+    selections: Vec<HumanExportSelection>,
+}
+
+fn valid_export_id(value: &str) -> bool {
+    let Some(raw) = value.strip_prefix("export-") else {
+        return false;
+    };
+    raw.parse::<RequestId>()
+        .is_ok_and(|parsed| parsed.to_string() == raw)
+}
+
+fn valid_export_file_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return false;
+    }
+    let Ok(index) = name[..2].parse::<usize>() else {
+        return false;
+    };
+    (1..=MAX_SELECTIONS).contains(&index)
+        && matches!(&name[2..], "-object.md" | "-protected.bin")
+}
+
+fn open_private_export_file(root: &ConfinedRoot, name: &str) -> Result<File, HumanExportDownloadFailure> {
+    let dir_path = root.proc_cwd_path().map_err(|_| HumanExportDownloadFailure::Io)?;
+    let path = dir_path.join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&path)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => HumanExportDownloadFailure::NotFound,
+            _ => HumanExportDownloadFailure::Io,
+        })?;
+    let meta = file.metadata().map_err(|_| HumanExportDownloadFailure::Io)?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::getuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(HumanExportDownloadFailure::Io);
+    }
+    Ok(file)
+}
+
+fn inspect_export_directory(
+    data_dir: &Path,
+    export_id: &str,
+    requested_file: Option<&str>,
+) -> Result<InspectedExport, HumanExportDownloadFailure> {
+    use std::io::Read;
+    let _data_root =
+        ConfinedRoot::open_owned_private(data_dir).map_err(|_| HumanExportDownloadFailure::Io)?;
+    let exports_path = data_dir.join("exports");
+    let _exports_root = ConfinedRoot::open_owned_private(&exports_path)
+        .map_err(|_| HumanExportDownloadFailure::NotFound)?;
+    let target_path = exports_path.join(export_id);
+    let export_dir = ConfinedRoot::open_owned_private(&target_path)
+        .map_err(|_| HumanExportDownloadFailure::NotFound)?;
+    let dir_path = export_dir
+        .proc_cwd_path()
+        .map_err(|_| HumanExportDownloadFailure::Io)?;
+    let entries = fs::read_dir(&dir_path).map_err(|_| HumanExportDownloadFailure::Io)?;
+    let uid = rustix::process::getuid().as_raw();
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| HumanExportDownloadFailure::Io)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| HumanExportDownloadFailure::Io)?;
+        if !valid_export_file_name(&name) {
+            return Err(HumanExportDownloadFailure::Io);
+        }
+        let meta = entry
+            .metadata()
+            .map_err(|_| HumanExportDownloadFailure::Io)?;
+        let symlink = fs::symlink_metadata(entry.path()).map_err(|_| HumanExportDownloadFailure::Io)?;
+        if !symlink.is_file()
+            || symlink.uid() != uid
+            || symlink.mode() & 0o077 != 0
+            || meta.len() > MAX_OUTPUT_BYTES
+        {
+            return Err(HumanExportDownloadFailure::Io);
+        }
+        files.push(HumanExportFileEntry {
+            file_name: name,
+            size_bytes: symlink.len(),
+        });
+    }
+    files.sort_by(|left, right| left.file_name.cmp(&right.file_name));
+    let has_corrupt_attachment = files
+        .iter()
+        .filter(|item| item.file_name.ends_with("-protected.bin"))
+        .any(|bin| {
+            let expected = format!("{}-object.md", &bin.file_name[..2]);
+            !files.iter().any(|md| md.file_name == expected)
+        });
+    if has_corrupt_attachment {
+        return Err(HumanExportDownloadFailure::Corrupt);
+    }
+    if let Some(name) = requested_file
+        && !files.iter().any(|entry| entry.file_name == name)
+    {
+        return Err(HumanExportDownloadFailure::NotFound);
+    }
+    let mut selections = Vec::new();
+    for entry in files.iter().filter(|item| item.file_name.ends_with("-object.md")) {
+        let mut file = open_private_export_file(&export_dir, &entry.file_name)?;
+        let mut buf = vec![0u8; 4096.min(entry.size_bytes as usize)];
+        file.read_exact(&mut buf)
+            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
+        let header_end = buf
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| *pair == b"\n\n")
+            .nth(4)
+            .map_or(buf.len(), |(idx, _)| idx);
+        let header = std::str::from_utf8(&buf[..header_end])
+            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
+        selections.push(parse_export_header(header)?);
+    }
+    if selections.is_empty() || selections.len() > MAX_SELECTIONS {
+        return Err(HumanExportDownloadFailure::Corrupt);
+    }
+    export_dir
+        .revalidate_stable()
+        .map_err(|_| HumanExportDownloadFailure::Io)?;
+    Ok(InspectedExport {
+        export_dir,
+        files,
+        selections,
+    })
+}
+
+fn parse_export_header(header: &str) -> Result<HumanExportSelection, HumanExportDownloadFailure> {
+    let mut object_ref = None;
+    let mut revision_ref = None;
+    for line in header.lines().take(12) {
+        if let Some(value) = line.strip_prefix("Object: ") {
+            object_ref = Some(value.to_owned());
+        } else if let Some(value) = line.strip_prefix("Revision: ") {
+            revision_ref = Some(value.to_owned());
+        }
+    }
+    let object_ref = object_ref.filter(|value| valid_ref(value)).ok_or(HumanExportDownloadFailure::Corrupt)?;
+    let expected_revision_ref = match revision_ref.as_deref() {
+        Some("none") => None,
+        Some(value) if valid_ref(value) => Some(value.to_owned()),
+        _ => return Err(HumanExportDownloadFailure::Corrupt),
+    };
+    Ok(HumanExportSelection {
+        object_ref,
+        expected_revision_ref,
+    })
 }
 
 pub(super) fn validate_source_archive(

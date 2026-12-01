@@ -54,6 +54,24 @@ pub struct HostCanaryRequest {
     pub host_config: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredHostInfo {
+    pub host_id: String,
+    pub label: String,
+    pub wiring_verified: bool,
+}
+
+const REGISTERED_CODEX_HOST_ID: &str = "codex_installed";
+
+fn managed_default_host_config() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|value| std::path::PathBuf::from(value).join(".codex"))
+        })?;
+    home.is_absolute().then(|| home.join("config.toml"))
+}
+
 /// One process-local installed-path probe. Its evaluated report is for current
 /// diagnostics/checks only; it never modifies pinned/runtime capability gates.
 #[derive(Clone)]
@@ -610,6 +628,46 @@ impl HostCanaryService {
         let mut diagnostic = current.diagnostic.clone();
         diagnostic.qualification = current.report.as_ref().map(|report| report.qualification());
         Some(diagnostic)
+    }
+
+    /// Lists registered hosts using Native wiring verification without probing children or providers.
+    pub fn registered_hosts(&self) -> Vec<RegisteredHostInfo> {
+        let wiring_verified = self.candidate.is_none()
+            && managed_default_host_config().is_some_and(|host_config| {
+                evertrace_codex::install::inventory_wiring_locators(
+                    &self.data_root,
+                    &self.config_path,
+                    &host_config,
+                )
+                .is_ok()
+            });
+        vec![RegisteredHostInfo {
+            host_id: REGISTERED_CODEX_HOST_ID.into(),
+            label: "Codex (受管接入)".into(),
+            wiring_verified,
+        }]
+    }
+
+    pub async fn run_registered(&self, host_id: &str) -> Result<HostCanaryDiagnostic, ()> {
+        if host_id != REGISTERED_CODEX_HOST_ID || self.candidate.is_some() {
+            return Err(());
+        }
+        let Some(host_config) = managed_default_host_config() else {
+            return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
+        };
+        let Ok((_, host_executable)) = evertrace_codex::install::inventory_wiring_locators(
+            &self.data_root,
+            &self.config_path,
+            &host_config,
+        ) else {
+            return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
+        };
+        Ok(self
+            .run(HostCanaryRequest {
+                host_executable: host_executable.to_string_lossy().into_owned(),
+                host_config: host_config.to_string_lossy().into_owned(),
+            })
+            .await)
     }
 
     pub async fn run(&self, request: HostCanaryRequest) -> HostCanaryDiagnostic {
