@@ -657,19 +657,6 @@ class Backend:
             raise BackendError("invalid_read_response")
         return result
 
-    async def detail(self, reference, frontier, revision, surface):
-        if surface not in ("explorer", "inbox", "system"):
-            raise BackendError("invalid_input")
-        return await self._request(
-            {
-                "kind": "detail",
-                "surface": surface,
-                "object_ref": reference,
-                "expected_frontier": frontier,
-                "expected_revision_ref": revision,
-            }
-        )
-
     async def proposal_review(self, proposal_id, revision, frontier, expected_digest=None, *, edit=None):
         request = {
             "kind": "proposal_review", "proposal_id": proposal_id, "expected_revision_id": revision,
@@ -1266,8 +1253,6 @@ class Backend:
                     "source_window",
                     "record_window",
                     "revision_pair",
-                    "snapshot",
-                    "memory_page",
                     "search",
                     "review_records",
                     "compiled_projections",

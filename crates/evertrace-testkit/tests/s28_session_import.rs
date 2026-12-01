@@ -30,6 +30,48 @@ use tokio::sync::RwLock;
 
 const CONFIG: [u8; 32] = [28; 32];
 
+async fn read_memories_batch(
+    writer: &evertrace_engine::WriterHandle,
+    expected_frontier: Option<u64>,
+    report: &Arc<RwLock<Option<evertrace_codex::HostProbeReport>>>,
+) -> evertrace_domain::query::MemoryMetadataPage {
+    match Box::pin(evertrace_engine::EngineService::read_metadata_batch(
+        writer.clone(),
+        Box::new(evertrace_domain::query::MetadataBatchQuery {
+            expected_frontier,
+            expected_data_identity: None,
+            items: vec![evertrace_domain::query::MetadataReadQuery::Memories {
+                query: Box::new(evertrace_domain::query::MemoryBrowseQuery {
+                    selection: evertrace_domain::query::MemoryScopeSelection::All,
+                    include_global: false,
+                    kind: evertrace_domain::query::MemoryReadingKind::All,
+                    order: evertrace_domain::query::MemoryBrowseOrder::RecordedNewest,
+                    epistemic_status: None,
+                    authority: None,
+                    atom_lifecycle: None,
+                    time_range: None,
+                }),
+                after: None,
+                limit: 32,
+            }],
+        }),
+        CONFIG,
+        &evertrace_domain::config::LlmConfig::default(),
+        Arc::clone(report),
+    ))
+    .await
+    .unwrap()
+    {
+        evertrace_domain::query::MetadataReadOutcome::Page(batch) => {
+            match batch.items.into_iter().next().unwrap() {
+                evertrace_domain::query::MetadataReadPage::Memories { page } => *page,
+                _ => panic!("memories page"),
+            }
+        }
+        other => panic!("expected memories page, got {other:?}"),
+    }
+}
+
 fn source_observation_deadline() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
@@ -1150,26 +1192,11 @@ async fn imported_messages_scenario(
         input["source_target"]["source_revision"],
         receipt.source_revision.as_str()
     );
-    let human = evertrace_engine::HumanGovernanceService::new(writer.clone(), CONFIG)
-        .with_session_report(Arc::clone(&report));
-    let memories = human
-        .list_selected(
-            evertrace_engine::HumanSurface::Explorer,
-            None,
-            None,
-            64,
-            Some(evertrace_engine::HumanExplorerListSelection::Memories),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        memories
-            .items
-            .iter()
-            .any(|item| item.object_kind == "semantic_digest"
-                && item.object_ref == Some(digest.semantic_digest_id.to_string()))
-    );
+    let memories = Box::pin(read_memories_batch(&writer, None, &report)).await;
+    assert!(memories.records.iter().any(|item| {
+        item["object_kind"] == "semantic_digest"
+            && item["object_id"] == digest.semantic_digest_id.to_string()
+    }));
     let bindings = evertrace_engine::McpBindingAuthority::new(
         DeviceKeyStore::new(temp.path().join("keys"))
             .load_or_create()
@@ -1957,27 +1984,13 @@ async fn imported_messages_scenario(
         .unwrap();
     let pending = writer.project().await.expect("purge pending projection");
     evertrace_store::RuntimeSchedulerView::from_snapshot(&pending).expect("purge pending jobs");
-    let human = evertrace_engine::HumanGovernanceService::new(writer.clone(), CONFIG)
-        .with_session_report(Arc::clone(&report));
-    let mut expected = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = human.list(evertrace_engine::HumanSurface::Explorer, Some(pending.frontier), cursor.as_deref(), 64)
-            .await.unwrap().unwrap();
-        expected.extend(page.items.into_iter().filter(|item| matches!(item.object_kind.as_str(),
-            "semantic_digest" | "atom_revision" | "procedure_revision" | "core_membership" | "revision_proposal_revision")));
-        cursor = page.next_cursor;
-        if cursor.is_none() { break; }
-    }
-    let mut actual = Vec::new();
-    loop {
-        let page = human.list_selected(evertrace_engine::HumanSurface::Explorer, Some(pending.frontier), cursor.as_deref(), 64,
-            Some(evertrace_engine::HumanExplorerListSelection::Memories)).await.unwrap().unwrap();
-        actual.extend(page.items);
-        cursor = page.next_cursor;
-        if cursor.is_none() { break; }
-    }
-    assert_eq!(actual, expected);
+    let memories = Box::pin(read_memories_batch(&writer, Some(pending.frontier), &report)).await;
+    assert!(
+        !memories
+            .records
+            .iter()
+            .any(|item| item["object_kind"] == "semantic_digest")
+    );
     release.send(()).unwrap();
     running.await.unwrap().unwrap();
     purged_stub.finish().await;
@@ -3721,19 +3734,40 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
             .all(|source| source.access_decision
                 == Some(evertrace_store::SessionAccessDecision::Revoked))
     );
-    let detail = evertrace_engine::HumanGovernanceService::new(handle.clone(), CONFIG)
-        .detail(
-            evertrace_engine::HumanSurface::System,
-            &evertrace_store::session_import::session_import_row_id(&source_b),
-            projected.frontier,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(detail.items[0].system_detail.as_ref(), Some(evertrace_engine::HumanSystemDetail::SessionImport { session_id: actual, source_instance_id, access, .. }) if actual == session_id && source_instance_id == &source_b && access == "Revoked")
-    );
+    let sources = match Box::pin(evertrace_engine::EngineService::read_metadata_batch(
+        handle.clone(),
+        Box::new(evertrace_domain::query::MetadataBatchQuery {
+            expected_frontier: Some(projected.frontier),
+            expected_data_identity: None,
+            items: vec![evertrace_domain::query::MetadataReadQuery::Sources {
+                query: evertrace_domain::source::SourceCatalogQuery {
+                    selection: evertrace_domain::query::MemoryScopeSelection::All,
+                    session_id: Some(session_id.into()),
+                    source_instance_id: Some(source_b.clone()),
+                    unassigned_only: false,
+                },
+                after: None,
+                limit: 8,
+            }],
+        }),
+        CONFIG,
+        &evertrace_domain::config::LlmConfig::default(),
+        Arc::new(RwLock::new(None)),
+    ))
+    .await
+    .unwrap()
+    {
+        evertrace_domain::query::MetadataReadOutcome::Page(batch) => match batch.items.into_iter().next().unwrap() {
+            evertrace_domain::query::MetadataReadPage::Sources { page } => page,
+            _ => panic!("sources page"),
+        },
+        other => panic!("expected sources page, got {other:?}"),
+    };
+    assert!(sources.records.iter().any(|entry| {
+        entry.session_id == session_id
+            && entry.source_instance_id == source_b
+            && entry.access_decision == Some(evertrace_store::SessionAccessDecision::Revoked)
+    }));
     handle.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
     let reopened = JournalWriter::open(&data_dir).await.unwrap();

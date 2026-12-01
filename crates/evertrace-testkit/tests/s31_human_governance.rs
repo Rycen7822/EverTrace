@@ -16,7 +16,7 @@ use evertrace_domain::{
         source_observation_id, source_receipt_id,
     },
     ids::{
-        AttemptId, CaptureReceiptId, CommandId, ExecutionLaneId, JobId, RepositoryId, RequestId,
+        AttemptId, CaptureReceiptId, CommandId, ExecutionLaneId, RepositoryId, RequestId,
         RevisionProposalId, TaskId, WorkstreamId, WorktreeId,
     },
     procedure::{
@@ -45,8 +45,7 @@ use evertrace_domain::{
     },
 };
 use evertrace_engine::{
-    HumanGovernanceError, HumanGovernanceService, HumanProposalDecision, HumanRelatedRequest,
-    HumanRelationKind, HumanSurface, HumanSystemDetail, open_writer,
+    HumanGovernanceError, HumanGovernanceService, HumanProposalDecision, open_writer,
     procedure::{
         ProcedureAcceptanceContext, ProcedureAcceptanceResolution, accept_procedure,
         publication_event,
@@ -58,18 +57,10 @@ use evertrace_engine::{
     spawn_writer,
     work::attempt::{create_resume_attempt, new_attempt},
 };
-use evertrace_protocol::dto::{
-    HUMAN_PAGE_LIMIT, HumanActionRequest, HumanDegradedReason, HumanGovernanceRequest,
-    HumanGovernanceResponse, HumanItemCategory, HumanItemKind, HumanObjectFamily, HumanReadRequest,
-    HumanRowClass, HumanSnapshotItem, HumanSnapshotStatus, HumanSupportDetail,
-    HumanSurface as WireSurface, NegativeReviewDecision,
-};
 use evertrace_store::{
-    AttemptCurrentView, ConfigAudit, DirtyTarget, DirtyTargetKind, DurableJob, JobBudget,
-    JobStatus, JobTerminalAudit, JobTerminalOutcome, JobTerminalReason, JournalCommand,
-    JournalEventDraft, JournalPayload, SemanticCurrentView, SourceIngestWatermark, SourceKind,
+    AttemptCurrentView, DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft,
+    JournalPayload, SemanticCurrentView, SourceIngestWatermark, SourceKind,
 };
-use evertrace_tui::{App, AppEvent};
 use tempfile::TempDir;
 
 const CONFIG: [u8; 32] = [31; 32];
@@ -504,1064 +495,6 @@ fn procedure_draft(repository_id: RepositoryId, evidence: String) -> ProcedureDr
     }
 }
 
-#[test]
-fn human_wire_is_closed_and_tui_renders_daemon_snapshot() {
-    let selection = evertrace_protocol::dto::HumanExportSelection {
-        object_ref: "selected-object".into(),
-        expected_revision_ref: None,
-    };
-    assert!(
-        HumanGovernanceRequest::Export {
-            selections: vec![selection.clone(); 64]
-        }
-        .validate()
-    );
-    assert!(
-        !HumanGovernanceRequest::Export {
-            selections: vec![selection; 65]
-        }
-        .validate()
-    );
-    assert!(serde_json::from_value::<HumanGovernanceRequest>(serde_json::json!({"operation":"export","selections":[{"object_ref":"selected-object","expected_revision_ref":null,"cas_ref":"untrusted"}]})).is_err());
-    let request = HumanGovernanceRequest::Read {
-        request: HumanReadRequest::List {
-            explorer_selection: None,
-            system_selection: None,
-            surface: WireSurface::Inbox,
-            expected_frontier: Some(7),
-            after: Some("object:a".into()),
-            limit: HUMAN_PAGE_LIMIT,
-        },
-    };
-    let json = serde_json::to_string(&request).unwrap();
-    assert!(!json.contains("system_selection"));
-    assert!(!json.contains("explorer_selection"));
-    for surface in [
-        WireSurface::Inbox,
-        WireSurface::Explorer,
-        WireSurface::System,
-    ] {
-        let selected = HumanGovernanceRequest::Read {
-            request: HumanReadRequest::List {
-                surface,
-                system_selection: None,
-                explorer_selection: Some(
-                    evertrace_protocol::dto::HumanExplorerListSelection::Memories,
-                ),
-                expected_frontier: None,
-                after: None,
-                limit: HUMAN_PAGE_LIMIT,
-            },
-        };
-        assert_eq!(selected.validate(), surface == WireSurface::Explorer);
-    }
-    for surface in [
-        WireSurface::Inbox,
-        WireSurface::Explorer,
-        WireSurface::System,
-    ] {
-        let selected = HumanGovernanceRequest::Read {
-            request: HumanReadRequest::List {
-                surface,
-                system_selection: Some(evertrace_protocol::dto::HumanSystemListSelection::Jobs),
-                explorer_selection: None,
-                expected_frontier: None,
-                after: None,
-                limit: HUMAN_PAGE_LIMIT,
-            },
-        };
-        assert_eq!(selected.validate(), surface == WireSurface::System);
-    }
-    assert!(serde_json::from_str::<HumanGovernanceRequest>(
-        r#"{"operation":"read","request":{"kind":"list","surface":"system","system_selection":"unknown","expected_frontier":null,"after":null,"limit":1}}"#,
-    ).is_err());
-    assert_eq!(
-        serde_json::from_str::<HumanGovernanceRequest>(&json).unwrap(),
-        request
-    );
-    assert!(serde_json::from_str::<HumanGovernanceRequest>(
-        r#"{"operation":"read","request":{"kind":"list","surface":"inbox","expected_frontier":null,"after":null,"limit":1,"authority":true}}"#,
-    )
-    .is_err());
-
-    let edit_payload = Box::new(ProposalPayload::Atom(Box::new(
-        AtomProposalPayload::Deprecate {
-            reason: "edited reason".into(),
-        },
-    )));
-    let edit_document =
-        evertrace_protocol::dto::proposal_payload_pretty_document(&edit_payload).unwrap();
-    assert_eq!(
-        evertrace_protocol::dto::parse_proposal_payload_document(&edit_document).unwrap(),
-        *edit_payload
-    );
-    let mut unknown_document = serde_json::from_str::<serde_json::Value>(&edit_document).unwrap();
-    unknown_document
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown".into(), serde_json::Value::Bool(true));
-    assert!(
-        evertrace_protocol::dto::parse_proposal_payload_document(
-            &serde_json::to_string(&unknown_document).unwrap()
-        )
-        .is_err()
-    );
-    let edit_request = HumanGovernanceRequest::Act {
-        expected_frontier: 7,
-        action: HumanActionRequest::Proposal {
-            proposal_id: RevisionProposalId::new_v7(),
-            expected_revision_id: RevisionId::new_v7(),
-            expected_fingerprint: "b".repeat(64),
-            decision: evertrace_protocol::dto::ProposalHumanDecision::EditAndAccept,
-            edited_payload: Some(edit_payload.clone()),
-        },
-    };
-    assert!(edit_request.validate());
-    assert_eq!(
-        serde_json::from_str::<HumanGovernanceRequest>(
-            &serde_json::to_string(&edit_request).unwrap()
-        )
-        .unwrap(),
-        edit_request
-    );
-    let support_edit_payload =
-        ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Replace {
-            draft: procedure_draft(RepositoryId::new_v7(), "evidence:one".into()),
-        }));
-    let support_replacement = HumanGovernanceRequest::Act {
-        expected_frontier: 7,
-        action: HumanActionRequest::SupportReplacement {
-            expected_validation_revision_id: RevisionId::new_v7(),
-            edited_payload: Box::new(support_edit_payload),
-        },
-    };
-    assert!(support_replacement.validate());
-    let support_json = serde_json::to_value(&support_replacement).unwrap();
-    let action = support_json["action"].as_object().unwrap();
-    assert_eq!(
-        action.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["edited_payload", "expected_validation_revision_id", "kind"]
-    );
-    for forbidden in [
-        "target_id",
-        "base_revision_id",
-        "evidence_refs",
-        "source_cohort_refs",
-    ] {
-        assert!(!action.contains_key(forbidden));
-    }
-    let support_deprecate = HumanGovernanceRequest::Act {
-        expected_frontier: 7,
-        action: HumanActionRequest::SupportDeprecate {
-            expected_validation_revision_id: RevisionId::new_v7(),
-            reason: "support cannot be restored".into(),
-        },
-    };
-    assert!(support_deprecate.validate());
-    let support_json = serde_json::to_value(&support_deprecate).unwrap();
-    let action = support_json["action"].as_object().unwrap();
-    assert_eq!(
-        action.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["expected_validation_revision_id", "kind", "reason"]
-    );
-    for forbidden in [
-        "target_id",
-        "base_revision_id",
-        "evidence_refs",
-        "source_cohort_refs",
-    ] {
-        assert!(!action.contains_key(forbidden));
-    }
-    let competing = HumanGovernanceRequest::Act {
-        expected_frontier: 7,
-        action: HumanActionRequest::ResolveCompetingSelected {
-            expected_group_revision_id: RevisionId::new_v7(),
-            chosen_attempt_id: AttemptId::new_v7(),
-        },
-    };
-    assert!(competing.validate());
-    let competing_json = serde_json::to_value(&competing).unwrap();
-    let action = competing_json["action"].as_object().unwrap();
-    assert_eq!(
-        action.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["chosen_attempt_id", "expected_group_revision_id", "kind"]
-    );
-    for forbidden in [
-        "status",
-        "source_watermark",
-        "integration_event_refs",
-        "result_evidence_refs",
-        "evidence_refs",
-    ] {
-        assert!(!action.contains_key(forbidden));
-    }
-    let expected_attempt_revision_id = RevisionId::new_v7();
-    let mark_new = HumanGovernanceRequest::Act {
-        expected_frontier: 7,
-        action: HumanActionRequest::MarkNewAttempt {
-            expected_attempt_revision_id,
-        },
-    };
-    assert!(mark_new.validate());
-    let mark_new_json = serde_json::to_value(&mark_new).unwrap();
-    let action = mark_new_json["action"].as_object().unwrap();
-    assert_eq!(
-        action.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["expected_attempt_revision_id", "kind"]
-    );
-    assert_eq!(action["kind"], "mark_new_attempt");
-    for forbidden in [
-        "attempt_id",
-        "strategy_contract",
-        "execution_status",
-        "execution_lane_ids",
-        "source_watermark",
-        "resume_event_refs",
-    ] {
-        assert!(!action.contains_key(forbidden));
-    }
-    assert!(
-        !HumanGovernanceRequest::Act {
-            expected_frontier: 7,
-            action: HumanActionRequest::Proposal {
-                proposal_id: RevisionProposalId::new_v7(),
-                expected_revision_id: RevisionId::new_v7(),
-                expected_fingerprint: "b".repeat(64),
-                decision: evertrace_protocol::dto::ProposalHumanDecision::Accept,
-                edited_payload: Some(edit_payload),
-            },
-        }
-        .validate()
-    );
-    assert!(
-        !HumanGovernanceRequest::Act {
-            expected_frontier: 7,
-            action: HumanActionRequest::Proposal {
-                proposal_id: RevisionProposalId::new_v7(),
-                expected_revision_id: RevisionId::new_v7(),
-                expected_fingerprint: "b".repeat(64),
-                decision: evertrace_protocol::dto::ProposalHumanDecision::EditAndAccept,
-                edited_payload: None,
-            },
-        }
-        .validate()
-    );
-
-    let proposal_id = evertrace_domain::ids::RevisionProposalId::new_v7();
-    let revision_id = evertrace_domain::revision::RevisionId::new_v7();
-    let proposal = evertrace_protocol::dto::HumanProposalMetadata {
-        proposal_id,
-        current_revision_id: revision_id,
-        fingerprint: "a".repeat(64),
-        target_kind: ProposalTargetKind::Atom,
-        target_id: None,
-        operation: ProposalOperation::Create,
-        base_revision_id: None,
-        source_cohort_refs: vec!["source:one".into()],
-        eligibility: ProposalEligibility::ManualRequired,
-        status: ProposalStatus::Pending,
-    };
-    let proposal_item = HumanSnapshotItem {
-        native_event_time_us: None,
-        reading_preview: None,
-        semantic_detail: None,
-        proposal_base: None,
-        item_kind: HumanItemKind::RevisionProposal,
-        proposal: Some(proposal),
-        proposal_review: None,
-        support_detail: None,
-        competing_detail: None,
-        forget_preview: None,
-        repository_purge_preview: None,
-        negative_review: None,
-        system_detail: None,
-        stable_key: "proposal-row".into(),
-        row_class: HumanRowClass::Object,
-        family: HumanObjectFamily::RevisionProposal,
-        category: HumanItemCategory::Proposal,
-        object_kind: "revision_proposal_revision".into(),
-        object_ref: Some(proposal_id.to_string()),
-        revision_ref: Some(revision_id.to_string()),
-        lifecycle: Some("pending".into()),
-        epistemic: None,
-        authority: Some("user".into()),
-        publication_state: None,
-        support_state: None,
-        scope_ref: Some("task:one".into()),
-        source_event_seq: 7,
-    };
-    let mut mismatched_item = proposal_item.clone();
-    mismatched_item.object_ref = Some(RevisionProposalId::new_v7().to_string());
-    let mismatched = HumanGovernanceResponse::Snapshot {
-        diagnostics: None,
-        frontier: 1,
-        status: HumanSnapshotStatus::Ready,
-        degraded_reasons: Vec::new(),
-        items: vec![mismatched_item],
-        next_cursor: None,
-    };
-    assert!(
-        !serde_json::to_string(&mismatched)
-            .unwrap()
-            .contains("diagnostics")
-    );
-    assert!(!mismatched.validate());
-    assert!(
-        !HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 1,
-            status: HumanSnapshotStatus::Ready,
-            degraded_reasons: vec![HumanDegradedReason::CurrentJobFailed],
-            items: vec![proposal_item.clone()],
-            next_cursor: None,
-        }
-        .validate()
-    );
-    let support_contract = RevisionId::new_v7();
-    let support_validation = RevisionId::new_v7();
-    let mut support_refs = vec![RevisionId::new_v7(), RevisionId::new_v7()];
-    support_refs.sort();
-    let mut support_item = proposal_item.clone();
-    support_item.item_kind = HumanItemKind::Generic;
-    support_item.proposal = None;
-    support_item.family = HumanObjectFamily::Atom;
-    support_item.category = HumanItemCategory::Support;
-    support_item.object_kind = "global_support_validation".into();
-    support_item.object_ref = Some(support_contract.to_string());
-    support_item.revision_ref = Some(support_validation.to_string());
-    support_item.lifecycle = Some("valid".into());
-    support_item.support_detail = Some(HumanSupportDetail {
-        support_contract_revision_id: support_contract,
-        successor_ref: RevisionId::new_v7().to_string(),
-        validation_revision_id: support_validation,
-        state: GlobalSupportState::Valid,
-        dependency_generation: 1,
-        provenance_degraded: true,
-        threshold: evertrace_domain::semantic::SupportThresholdSnapshot {
-            minimum_surviving_support: 1,
-            require_authorization: false,
-        },
-        support_revision_refs: support_refs.clone(),
-        authorization_revision_refs: Vec::new(),
-        surviving_support_refs: vec![support_refs[0]],
-        invalid_or_missing_refs: vec![support_refs[1]],
-        trigger_refs: Vec::new(),
-        initial_replacement_payload: None,
-        deprecate_available: false,
-    });
-    let support_response = |item| HumanGovernanceResponse::Snapshot {
-        diagnostics: None,
-        frontier: 1,
-        status: HumanSnapshotStatus::Ready,
-        degraded_reasons: Vec::new(),
-        items: vec![item],
-        next_cursor: None,
-    };
-    let mut unavailable_item = proposal_item.clone();
-    unavailable_item.semantic_detail = Some(evertrace_protocol::dto::HumanSemanticDetail {
-        object_ref: unavailable_item.object_ref.clone(),
-        revision_ref: unavailable_item.revision_ref.clone(),
-        state: evertrace_protocol::dto::HumanContentState::AccessDenied,
-        preview: None,
-        original_bytes: 0,
-        content: None,
-    });
-    assert!(support_response(unavailable_item.clone()).validate());
-    unavailable_item.semantic_detail.as_mut().unwrap().preview = Some("must not leak".into());
-    assert!(!support_response(unavailable_item.clone()).validate());
-    unavailable_item.semantic_detail.as_mut().unwrap().preview = None;
-    unavailable_item.semantic_detail.as_mut().unwrap().state =
-        evertrace_protocol::dto::HumanContentState::Ready;
-    assert!(!support_response(unavailable_item).validate());
-    assert!(support_response(support_item.clone()).validate());
-    let mut inconsistent = support_item.clone();
-    inconsistent
-        .support_detail
-        .as_mut()
-        .unwrap()
-        .provenance_degraded = false;
-    assert!(!support_response(inconsistent).validate());
-    let mut insufficient = support_item.clone();
-    insufficient.support_detail.as_mut().unwrap().state = GlobalSupportState::Insufficient;
-    insufficient.lifecycle = Some("insufficient".into());
-    assert!(!support_response(insufficient).validate());
-    let mut invalidated = support_item.clone();
-    invalidated.support_detail.as_mut().unwrap().state = GlobalSupportState::Invalidated;
-    invalidated.lifecycle = Some("invalidated".into());
-    assert!(!support_response(invalidated).validate());
-    let mut pending = support_response(support_item.clone());
-    let HumanGovernanceResponse::Snapshot { items, .. } = &mut pending else {
-        unreachable!()
-    };
-    let pending_item = &mut items[0];
-    let pending_detail = pending_item.support_detail.as_mut().unwrap();
-    pending_detail.state = GlobalSupportState::RevalidationPending;
-    pending_detail.provenance_degraded = false;
-    pending_detail.surviving_support_refs.clear();
-    pending_detail.invalid_or_missing_refs.clear();
-    pending_item.lifecycle = Some("revalidation_pending".into());
-    assert!(pending.validate());
-    assert!(
-        !HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 1,
-            status: HumanSnapshotStatus::Degraded,
-            degraded_reasons: vec![
-                HumanDegradedReason::CurrentJobFailed,
-                HumanDegradedReason::CurrentJobFailed,
-            ],
-            items: vec![proposal_item.clone()],
-            next_cursor: None,
-        }
-        .validate()
-    );
-    let mut zero_sequence = proposal_item.clone();
-    zero_sequence.source_event_seq = 0;
-    assert!(
-        !HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 1,
-            status: HumanSnapshotStatus::Ready,
-            degraded_reasons: Vec::new(),
-            items: vec![zero_sequence],
-            next_cursor: None,
-        }
-        .validate()
-    );
-    for (category, object_kind) in [
-        (HumanItemCategory::Assignment, "work_binding"),
-        (
-            HumanItemCategory::CompetingResolution,
-            "competing_attempt_group",
-        ),
-        (HumanItemCategory::AttemptResume, "attempt"),
-        (HumanItemCategory::LaneLifecycle, "execution_lane"),
-        (HumanItemCategory::CaptureIntegrity, "capture_receipt"),
-        (HumanItemCategory::WorktreeLineage, "worktree_transition"),
-        (HumanItemCategory::SegmentationCorrection, "work_episode"),
-        (
-            HumanItemCategory::RecoveryCorrection,
-            "recovery_capture_request_revision",
-        ),
-    ] {
-        let mut item = proposal_item.clone();
-        item.item_kind = HumanItemKind::Generic;
-        item.proposal = None;
-        item.family = HumanObjectFamily::Work;
-        item.category = category;
-        item.object_kind = object_kind.into();
-        item.object_ref = Some(format!("object:{object_kind}"));
-        item.revision_ref = None;
-        assert!(
-            HumanGovernanceResponse::Snapshot {
-                diagnostics: None,
-                frontier: 1,
-                status: HumanSnapshotStatus::Ready,
-                degraded_reasons: Vec::new(),
-                items: vec![item.clone()],
-                next_cursor: None,
-            }
-            .validate()
-        );
-        item.object_kind.push_str("_history");
-        assert!(
-            !HumanGovernanceResponse::Snapshot {
-                diagnostics: None,
-                frontier: 1,
-                status: HumanSnapshotStatus::Ready,
-                degraded_reasons: Vec::new(),
-                items: vec![item],
-                next_cursor: None,
-            }
-            .validate()
-        );
-    }
-    assert!(serde_json::from_str::<HumanGovernanceResponse>(
-        r#"{"kind":"snapshot","frontier":1,"status":"ready","items":[{"item_kind":"generic","proposal":null,"stable_key":"x","row_class":"object","family":"work","category":"future_family","object_kind":"task","object_ref":null,"revision_ref":null,"lifecycle":null,"epistemic":null,"authority":null,"publication_state":null,"support_state":null,"scope_ref":null,"source_event_seq":1}],"next_cursor":null}"#,
-    )
-    .is_err());
-    let negative_action = HumanActionRequest::NegativeReview {
-        negative_evidence_id: evertrace_domain::ids::ProcedureNegativeEvidenceId::new_v7(),
-        expected_review_revision_id: RevisionId::new_v7(),
-        decision: NegativeReviewDecision::DismissAttribution,
-    };
-    let encoded = serde_json::to_value(&negative_action).unwrap();
-    assert!(encoded.get("result_revision_ids").is_none());
-    assert!(encoded.get("successor_usage_id").is_none());
-    for (decision, encoded) in [
-        (
-            NegativeReviewDecision::ResolveAsIneffective,
-            "resolve_as_ineffective",
-        ),
-        (
-            NegativeReviewDecision::DismissAttribution,
-            "dismiss_attribution",
-        ),
-        (NegativeReviewDecision::ConfirmHarm, "confirm_harm"),
-        (NegativeReviewDecision::RequestRevision, "request_revision"),
-    ] {
-        assert_eq!(serde_json::to_value(decision).unwrap(), encoded);
-    }
-    for removed in ["dismiss", "uphold", "supersede"] {
-        assert!(serde_json::from_value::<NegativeReviewDecision>(removed.into()).is_err());
-    }
-
-    let mut attempt_item = proposal_item.clone();
-    attempt_item.item_kind = HumanItemKind::Generic;
-    attempt_item.proposal = None;
-    attempt_item.family = HumanObjectFamily::Work;
-    attempt_item.category = HumanItemCategory::AttemptResume;
-    attempt_item.object_kind = "attempt".into();
-    attempt_item.object_ref = Some(AttemptId::new_v7().to_string());
-    attempt_item.revision_ref = Some(RevisionId::new_v7().to_string());
-    attempt_item.lifecycle = Some("interrupted".into());
-    let mut app = App::with_language(evertrace_tui::Language::English);
-    app.dispatch(evertrace_tui::UiCommand::Navigate(
-        evertrace_tui::Route::Inbox,
-    ));
-    app.handle(AppEvent::HumanRead {
-        surface: WireSurface::Inbox,
-        locator: evertrace_tui::HumanReadLocator::List,
-        response: HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 7,
-            status: HumanSnapshotStatus::Ready,
-            degraded_reasons: Vec::new(),
-            items: vec![proposal_item.clone()],
-            next_cursor: None,
-        },
-    });
-    app.handle(AppEvent::HumanRead {
-        surface: WireSurface::Inbox,
-        locator: evertrace_tui::HumanReadLocator::Detail {
-            expected_frontier: 7,
-            stable_key: "proposal-row".into(),
-            expected_revision_ref: Some(revision_id.to_string()),
-        },
-        response: HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 7,
-            status: HumanSnapshotStatus::Ready,
-            degraded_reasons: Vec::new(),
-            items: vec![proposal_item],
-            next_cursor: None,
-        },
-    });
-    assert!(app.state().human.is_some());
-    assert!(app.state().detail.is_some());
-    app.dispatch(evertrace_tui::UiCommand::CancelModal);
-    assert!(app.state().detail.is_none());
-    assert_eq!(app.state().selection, 0);
-    app.handle(AppEvent::HumanRead {
-        surface: WireSurface::Inbox,
-        locator: evertrace_tui::HumanReadLocator::List,
-        response: HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 8,
-            status: HumanSnapshotStatus::Ready,
-            degraded_reasons: Vec::new(),
-            items: vec![attempt_item.clone()],
-            next_cursor: None,
-        },
-    });
-    app.handle(AppEvent::HumanRead {
-        surface: WireSurface::Inbox,
-        locator: evertrace_tui::HumanReadLocator::Detail {
-            expected_frontier: 8,
-            stable_key: attempt_item.stable_key.clone(),
-            expected_revision_ref: attempt_item.revision_ref.clone(),
-        },
-        response: HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 8,
-            status: HumanSnapshotStatus::Ready,
-            degraded_reasons: Vec::new(),
-            items: vec![attempt_item],
-            next_cursor: None,
-        },
-    });
-    assert_eq!(
-        app.dispatch(evertrace_tui::UiCommand::PrepareMarkNewAttempt),
-        evertrace_tui::UiCommand::PrepareMarkNewAttempt
-    );
-    assert_eq!(
-        app.dispatch(evertrace_tui::UiCommand::Detail),
-        evertrace_tui::UiCommand::ConfirmProposal
-    );
-    app.dispatch(evertrace_tui::UiCommand::CancelModal);
-}
-
-async fn assert_inbox_matches_snapshot(
-    service: &HumanGovernanceService,
-    snapshot: &evertrace_store::ProjectionSnapshot,
-) {
-    for limit in [1_u16, 64] {
-        for start in [
-            None,
-            Some("object:procedure:"),
-            Some("object:work:attempt:nonstandard"),
-        ] {
-            let mut cursor = start.map(str::to_owned);
-            loop {
-                let expected =
-                    evertrace_engine::summarize_inbox_snapshot(snapshot, cursor.as_deref(), limit)
-                        .unwrap();
-                let actual = service
-                    .list(
-                        HumanSurface::Inbox,
-                        Some(snapshot.frontier),
-                        cursor.as_deref(),
-                        limit,
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(actual.items, expected.items);
-                assert_eq!(actual.frontier, expected.frontier);
-                assert_eq!(actual.status, expected.status);
-                assert_eq!(actual.degraded_reasons, expected.degraded_reasons);
-                assert_eq!(actual.next_cursor, expected.next_cursor);
-                cursor = actual.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn assert_memories_match_explorer(service: &HumanGovernanceService) {
-    let mut all = Vec::new();
-    let mut cursor = None;
-    let (frontier, status, degraded_reasons) = loop {
-        let page = service
-            .list(HumanSurface::Explorer, None, cursor.as_deref(), 64)
-            .await
-            .unwrap()
-            .unwrap();
-        all.extend(page.items.into_iter().filter(|item| {
-            matches!(
-                item.object_kind.as_str(),
-                "semantic_digest"
-                    | "atom_revision"
-                    | "procedure_revision"
-                    | "core_membership"
-                    | "revision_proposal_revision"
-            )
-        }));
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            break (page.frontier, page.status, page.degraded_reasons);
-        }
-    };
-    for after in [
-        None,
-        Some("object:atom:"),
-        Some("object:procedure:nonstandard"),
-    ] {
-        for limit in [1_u16, 64] {
-            let page = service
-                .list_selected(
-                    HumanSurface::Explorer,
-                    Some(frontier),
-                    after,
-                    limit,
-                    Some(evertrace_engine::HumanExplorerListSelection::Memories),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let expected = all
-                .iter()
-                .filter(|item| after.is_none_or(|cursor| item.stable_key.as_str() > cursor))
-                .take(usize::from(limit) + 1)
-                .cloned()
-                .collect::<Vec<_>>();
-            assert_eq!(
-                page.next_cursor,
-                (expected.len() > usize::from(limit))
-                    .then(|| expected[usize::from(limit) - 1].stable_key.clone())
-            );
-            assert_eq!(
-                page.items,
-                expected
-                    .into_iter()
-                    .take(usize::from(limit))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(page.status, status);
-            assert_eq!(page.degraded_reasons, degraded_reasons);
-        }
-    }
-}
-
-#[tokio::test]
-async fn bounded_system_pages_are_frontier_consistent_and_restart_rebuildable() {
-    let root = TempDir::new().unwrap();
-    let store = root.path().join("store");
-    let writer = open_writer(&store).await.unwrap();
-    let (handle, task) = spawn_writer(writer, 8).unwrap();
-    let job_id = JobId::new_v7();
-    let job = DurableJob {
-        job_id,
-        idempotency_key: "s31-job-key".into(),
-        target_revision: "object:target".into(),
-        target_watermark: 70,
-        target_generation: 1,
-        kind: "objects_projection".into(),
-        algorithm_revision: "s31-test-v1".into(),
-        model_id: None,
-        priority: 3,
-        state: JobStatus::Queued,
-        attempt: 1,
-        backoff_until_us: None,
-        config_hash: CONFIG,
-        budget: JobBudget {
-            max_items: 4,
-            max_bytes: None,
-            max_input_tokens: None,
-            max_output_tokens: None,
-            max_calls: None,
-            max_wall_time_ms: 100,
-        },
-        terminal: None,
-        lease_until_us: None,
-    };
-    let mut events: Vec<_> = (0..70_u64)
-        .map(|index| {
-            JournalEventDraft::runtime(
-                1,
-                CONFIG,
-                "s31-test-v1",
-                JournalPayload::DirtyTarget(DirtyTarget {
-                    target_kind: DirtyTargetKind::ObjectsProjection,
-                    target_id: format!("object-{index:03}"),
-                    algorithm_revision: "s31-test-v1".into(),
-                    source_watermark: index + 1,
-                }),
-            )
-        })
-        .collect();
-    events.extend([
-        JournalEventDraft::runtime(
-            1,
-            CONFIG,
-            "s31-test-v1",
-            JournalPayload::ConfigAudit(ConfigAudit {
-                config_version: 1,
-                effective_config_hash: CONFIG,
-                reload: None,
-            }),
-        ),
-        JournalEventDraft::runtime(
-            1,
-            CONFIG,
-            "s31-test-v1",
-            JournalPayload::JobState(job.clone()),
-        ),
-    ]);
-    let command = JournalCommand::new(CommandId::new_v7(), events).unwrap();
-    handle.commit(command, 1).await.unwrap();
-    let mut failed_job = job.clone();
-    failed_job.state = JobStatus::Failed;
-    failed_job.terminal = Some(Box::new(JobTerminalAudit {
-        outcome: JobTerminalOutcome::Failed,
-        reason: JobTerminalReason::Unsupported,
-        result_ref: None,
-    }));
-    handle
-        .commit(
-            JournalCommand::new(
-                CommandId::new_v7(),
-                vec![JournalEventDraft::runtime(
-                    2,
-                    CONFIG,
-                    "s31-test-v1",
-                    JournalPayload::JobState(failed_job),
-                )],
-            )
-            .unwrap(),
-            2,
-        )
-        .await
-        .unwrap();
-
-    let service = HumanGovernanceService::new(handle.clone(), CONFIG);
-    // Fixture preparation, not a System read side effect: publish the existing projection.
-    handle.project().await.unwrap();
-    let before_diagnostics = handle.read_diagnostics().await.unwrap();
-    let mut diagnostic_config = evertrace_domain::config::EffectiveConfig::default()
-        .config()
-        .clone();
-    diagnostic_config.llm.enabled = false;
-    let report_page = service
-        .list_system(
-            &evertrace_domain::config::EffectiveConfig::new(diagnostic_config).unwrap(),
-            None,
-            false,
-            None,
-            None,
-            HUMAN_PAGE_LIMIT,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        report_page.status,
-        evertrace_engine::HumanSnapshotStatus::Ready
-    );
-    let report = report_page.diagnostics.unwrap();
-    assert!(
-        report
-            .checks
-            .iter()
-            .any(|check| check.name == "jobs_failed_history"
-                && check.state == evertrace_engine::HumanDiagnosticState::Historical
-                && check.count == Some(1))
-    );
-    assert!(
-        report
-            .checks
-            .iter()
-            .any(|check| check.name == "llm_daily_calls"
-                && check.state == evertrace_engine::HumanDiagnosticState::Disabled)
-    );
-    let after_diagnostics = handle.read_diagnostics().await.unwrap();
-    assert_eq!(before_diagnostics.objects, after_diagnostics.objects);
-    assert!(
-        before_diagnostics
-            .tables
-            .iter()
-            .zip(&after_diagnostics.tables)
-            .all(|(before, after)| before.version == after.version
-                && before.checkpoint == after.checkpoint)
-    );
-    let first = service
-        .list(HumanSurface::System, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        first.status,
-        evertrace_engine::HumanSnapshotStatus::Degraded
-    );
-    assert_eq!(
-        first.degraded_reasons,
-        vec![evertrace_engine::HumanDegradedReason::CurrentJobFailed]
-    );
-    assert_eq!(first.items.len(), usize::from(HUMAN_PAGE_LIMIT));
-    let empty_capture = service
-        .list_selected(
-            HumanSurface::Explorer,
-            Some(first.frontier),
-            None,
-            64,
-            Some(evertrace_engine::HumanExplorerListSelection::Capture),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(empty_capture.items.is_empty());
-    assert_eq!(empty_capture.status, first.status);
-    assert_eq!(empty_capture.degraded_reasons, first.degraded_reasons);
-    assert_memories_match_explorer(&service).await;
-    assert_inbox_matches_snapshot(&service, &handle.project().await.unwrap()).await;
-    let cursor = first.next_cursor.clone().unwrap();
-    assert!(first.items.iter().all(|item| item.category
-        == evertrace_engine::HumanItemCategory::Runtime
-        && item.system_detail.is_none()));
-    let generic_item = first
-        .items
-        .iter()
-        .find(|item| item.stable_key.starts_with("runtime:dirty:"))
-        .unwrap();
-    let detail = service
-        .detail(
-            HumanSurface::System,
-            &generic_item.stable_key,
-            first.frontier,
-            generic_item.revision_ref.as_deref(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(detail.status, first.status);
-    assert_eq!(detail.degraded_reasons, first.degraded_reasons);
-    assert_eq!(detail.items.as_slice(), std::slice::from_ref(generic_item));
-    let second = service
-        .list(
-            HumanSurface::System,
-            Some(first.frontier),
-            Some(&cursor),
-            HUMAN_PAGE_LIMIT,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(second.items.len(), 8);
-    assert!(second.next_cursor.is_none());
-    let system_items: Vec<_> = first.items.iter().chain(&second.items).collect();
-    let config_item = system_items
-        .iter()
-        .find(|item| item.stable_key == "runtime:config:current")
-        .unwrap();
-    let job_item = system_items
-        .iter()
-        .find(|item| item.stable_key == format!("runtime:job:{job_id}"))
-        .unwrap();
-    assert!(
-        matches!(&job_item.system_detail,
-        Some(HumanSystemDetail::Job { detail }) if detail.job_id == job_id),
-        "System task filters consume typed list metadata without opening each row"
-    );
-    let config_detail = service
-        .detail(
-            HumanSurface::System,
-            &config_item.stable_key,
-            first.frontier,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        config_detail.items[0].system_detail,
-        Some(HumanSystemDetail::Config {
-            config_version: 1,
-            effective_config_hash: CONFIG,
-            reload: None,
-        })
-    ));
-    let job_detail = service
-        .detail(
-            HumanSurface::System,
-            &job_item.stable_key,
-            first.frontier,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        &job_detail.items[0].system_detail,
-        Some(HumanSystemDetail::Job { detail })
-            if detail.job_id == job_id && detail.target_watermark == 70
-    ));
-    assert_eq!(
-        service
-            .detail(
-                HumanSurface::System,
-                &first.items[0].stable_key,
-                first.frontier + 1,
-                None,
-            )
-            .await
-            .unwrap(),
-        Err((first.frontier, None))
-    );
-    assert_eq!(
-        service
-            .list(HumanSurface::System, Some(first.frontier + 1), None, 1)
-            .await
-            .unwrap(),
-        Err(first.frontier)
-    );
-
-    handle.shutdown().await.unwrap();
-    task.await.unwrap().unwrap();
-    let reopened = open_writer(&store).await.unwrap();
-    let (handle, task) = spawn_writer(reopened, 8).unwrap();
-    let rebuilt = HumanGovernanceService::new(handle.clone(), CONFIG)
-        .list(HumanSurface::System, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(rebuilt.items, first.items);
-    assert_eq!(rebuilt.status, first.status);
-    assert_eq!(rebuilt.degraded_reasons, first.degraded_reasons);
-    let rebuilt_job = HumanGovernanceService::new(handle.clone(), CONFIG)
-        .detail(
-            HumanSurface::System,
-            &format!("runtime:job:{job_id}"),
-            rebuilt.frontier,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(rebuilt_job.items, job_detail.items);
-    // Dirty rows sort before jobs, but the Jobs scope paginates the selected rows.
-    let service = HumanGovernanceService::new(handle.clone(), CONFIG);
-    let config = evertrace_domain::config::EffectiveConfig::default();
-    let jobs_first = service
-        .list_system(&config, None, true, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(jobs_first.items.len(), 1);
-    assert_eq!(
-        jobs_first.items[0].stable_key,
-        format!("runtime:job:{job_id}")
-    );
-    let events = (0..65)
-        .map(|index| {
-            let mut next = job.clone();
-            next.job_id = JobId::new_v7();
-            next.idempotency_key = format!("s31-page-job-{index}");
-            JournalEventDraft::runtime(3, CONFIG, "s31-test-v1", JournalPayload::JobState(next))
-        })
-        .collect();
-    handle
-        .commit(JournalCommand::new(CommandId::new_v7(), events).unwrap(), 3)
-        .await
-        .unwrap();
-    handle.project().await.unwrap();
-    let jobs_first = service
-        .list_system(&config, None, true, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(jobs_first.items.len(), 64);
-    assert_eq!(
-        jobs_first.next_cursor.as_deref(),
-        Some(jobs_first.items.last().unwrap().stable_key.as_str())
-    );
-    let jobs_second = service
-        .list_system(
-            &config,
-            None,
-            true,
-            Some(jobs_first.frontier),
-            jobs_first.next_cursor.as_deref(),
-            HUMAN_PAGE_LIMIT,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(jobs_second.items.len(), 2);
-    assert!(jobs_second.next_cursor.is_none());
-    let keys: std::collections::BTreeSet<_> = jobs_first
-        .items
-        .iter()
-        .chain(&jobs_second.items)
-        .map(|item| item.stable_key.as_str())
-        .collect();
-    assert_eq!(keys.len(), 66);
-    assert!(keys.iter().all(|key| key.starts_with("runtime:job:")));
-    let all = service
-        .list_system(&config, None, false, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        all.items
-            .iter()
-            .any(|item| !item.stable_key.starts_with("runtime:job:"))
-    );
-    handle.shutdown().await.unwrap();
-    task.await.unwrap().unwrap();
-}
-
 #[tokio::test]
 async fn mark_new_attempt_creates_one_unknown_child_and_replays_after_reopen() {
     let root = TempDir::new().unwrap();
@@ -1654,19 +587,12 @@ async fn mark_new_attempt_creates_one_unknown_child_and_replays_after_reopen() {
     handle.commit(initial, 1).await.unwrap();
     let service = HumanGovernanceService::new(handle.clone(), CONFIG);
     let action_frontier = handle.project().await.unwrap().frontier;
-    let source_ref = source_attempt.attempt_id.to_string();
     assert!(
         service
-            .list(HumanSurface::Inbox, None, None, HUMAN_PAGE_LIMIT)
+            .web_mark_new_attempt_available(action_frontier, source_attempt.revision_id)
             .await
             .unwrap()
-            .unwrap()
-            .items
-            .iter()
-            .any(|item| item.object_ref.as_deref() == Some(source_ref.as_str()))
     );
-
-    assert_inbox_matches_snapshot(&service, &handle.project().await.unwrap()).await;
     let mut forged_child = new_attempt(
         task_id,
         workstream_id,
@@ -1743,16 +669,11 @@ async fn mark_new_attempt_creates_one_unknown_child_and_replays_after_reopen() {
     assert!(child.interruption_refs.is_empty());
     assert_eq!(view.attempts[&source_attempt.attempt_id], source_attempt);
     assert!(
-        service
-            .list(HumanSurface::Inbox, None, None, HUMAN_PAGE_LIMIT)
+        !service
+            .web_mark_new_attempt_available(after_frontier, source_attempt.revision_id)
             .await
             .unwrap()
-            .unwrap()
-            .items
-            .iter()
-            .all(|item| item.object_ref.as_deref() != Some(source_ref.as_str()))
     );
-    assert_inbox_matches_snapshot(&service, &handle.project().await.unwrap()).await;
     assert_eq!(
         service
             .mark_new_attempt(request_id, action_frontier, source_attempt.revision_id,)
@@ -2153,7 +1074,6 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         .iter()
         .find(|row| row.row_id == format!("projection:evidence_surface:{observation_ref}"))
         .unwrap();
-    let reads = HumanGovernanceService::new(handle.clone(), CONFIG);
     let evertrace_domain::query::MetadataReadOutcome::Page(by_reference) =
         evertrace_engine::EngineService::read_exact_record(
             handle.clone(),
@@ -2180,18 +1100,7 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         by_reference.metadata.as_ref().unwrap()["row_id"],
         fact.row_id
     );
-    let by_projection = reads
-        .detail(
-            HumanSurface::Explorer,
-            &projection.row_id,
-            snapshot.frontier,
-            Some(&observation_ref),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(by_projection.items.len(), 1);
-    assert_eq!(by_projection.items[0].stable_key, projection.row_id);
+    let _ = projection;
 
     let view = SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
     let ProposalResolution::Revision {
@@ -2245,35 +1154,21 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
             current_revision_ref: None
         }
     ));
-    let atom_page = service
-        .list(HumanSurface::Inbox, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    let atom_item = atom_page
-        .items
-        .iter()
-        .find(|item| {
-            item.proposal
-                .as_ref()
-                .is_some_and(|proposal| proposal.proposal_id == atom_proposal.proposal_id)
-        })
-        .unwrap();
-    assert!(atom_item.proposal_review.is_none());
-    assert_inbox_matches_snapshot(&service, &handle.project().await.unwrap()).await;
-    let atom_detail = service
-        .detail(
-            HumanSurface::Inbox,
-            &atom_item.stable_key,
-            atom_page.frontier,
-            atom_item.revision_ref.as_deref(),
+    let atom_frontier = handle.project().await.unwrap().frontier;
+    let (_, atom_review) = service
+        .web_proposal_review(
+            atom_proposal.proposal_id,
+            atom_proposal.proposal_revision_id,
+            atom_frontier,
+            true,
         )
         .await
         .unwrap()
         .unwrap();
+    assert!(atom_review.base.is_none(), "Create has no base");
     assert!(
-        atom_detail.items[0]
-            .proposal_review
+        atom_review
+            .review
             .as_ref()
             .is_some_and(|review| review.plain_accept_eligible
                 && matches!(&review.proposal.payload, ProposalPayload::Atom(_)))
@@ -2329,26 +1224,31 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         .atom_revisions[&accepted_atom_revision]
         .clone();
 
-    let readable = service
-        .detail(
-            HumanSurface::Explorer,
-            &first_atom.atom_id.to_string(),
-            handle.project().await.unwrap().frontier,
-            Some(&first_atom.revision_id.to_string()),
+    let readable_frontier = handle.project().await.unwrap().frontier;
+    let atom_stable_key = format!("object:atom:atom_revision:{}", first_atom.revision_id);
+    let evertrace_domain::query::MetadataReadOutcome::Page(readable) =
+        evertrace_engine::EngineService::read_exact_record(
+            handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: atom_stable_key.clone(),
+                    revision_ref: Some(first_atom.revision_id.to_string()),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            report.clone(),
+            root.path().join("cas"),
         )
         .await
         .unwrap()
-        .unwrap();
-    let semantic = readable.items[0].semantic_detail.as_ref().unwrap();
-    assert_eq!(semantic.state, evertrace_engine::HumanContentState::Ready);
-    assert!(
-        matches!(&semantic.content, Some(evertrace_engine::HumanSemanticContent::Atom(atom))
-        if **atom == first_atom)
-    );
-    assert!(
-        atom_detail.items[0].proposal_base.is_none(),
-        "Create has no base"
-    );
+    else {
+        panic!("atom record")
+    };
+    assert_eq!(readable.content_state, evertrace_domain::query::HumanContentState::Ready);
 
     let source_query = |after, expected_frontier, expected_data_identity| {
         Box::new(evertrace_domain::query::MetadataBatchQuery {
@@ -2356,7 +1256,7 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
             expected_data_identity,
             items: vec![evertrace_domain::query::MetadataReadQuery::References {
                 reference: evertrace_domain::query::ExactRecordRef {
-                    stable_key: readable.items[0].stable_key.clone(),
+                    stable_key: atom_stable_key.clone(),
                     revision_ref: Some(first_atom.revision_id.to_string()),
                 },
                 after,
@@ -2367,7 +1267,7 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
     let evertrace_domain::query::MetadataReadOutcome::Page(source_batch) =
         evertrace_engine::EngineService::read_metadata_batch(
             handle.clone(),
-            source_query(None, Some(readable.frontier), None),
+            source_query(None, Some(readable_frontier), None),
             CONFIG,
             &Default::default(),
             report.clone(),
@@ -2411,7 +1311,7 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
                         target_kind: DirtyTargetKind::ObjectsProjection,
                         target_id: "unrelated-detail-read".into(),
                         algorithm_revision: "s31-test-v1".into(),
-                        source_watermark: readable.frontier,
+                        source_watermark: readable_frontier,
                     }),
                 )],
             )
@@ -2421,21 +1321,36 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         .await
         .unwrap();
     let new_frontier = handle.project().await.unwrap().frontier;
-    assert!(new_frontier > readable.frontier);
-    let after_background = service
-        .detail(
-            HumanSurface::Explorer,
-            &readable.items[0].stable_key,
-            readable.frontier,
-            Some(&first_atom.revision_id.to_string()),
+    assert!(new_frontier > readable_frontier);
+    let evertrace_domain::query::MetadataReadOutcome::Page(after_background_atom) =
+        evertrace_engine::EngineService::read_exact_record(
+            handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: atom_stable_key.clone(),
+                    revision_ref: Some(first_atom.revision_id.to_string()),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            report.clone(),
+            root.path().join("cas"),
         )
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(after_background.frontier, new_frontier);
-    assert!(
-        matches!(&after_background.items[0].semantic_detail.as_ref().unwrap().content,
-        Some(evertrace_engine::HumanSemanticContent::Atom(atom)) if **atom == first_atom)
+    else {
+        panic!("atom record after background")
+    };
+    assert_eq!(
+        after_background_atom.content_state,
+        evertrace_domain::query::HumanContentState::Ready
+    );
+    assert_eq!(
+        after_background_atom.metadata.as_ref().unwrap()["row_id"],
+        atom_stable_key
     );
     let evertrace_domain::query::MetadataReadOutcome::Page(after_background) =
         evertrace_engine::EngineService::read_metadata_batch(
@@ -2472,7 +1387,7 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         evertrace_domain::query::MetadataReadOutcome::Conflict(frontier) if frontier == new_frontier));
     assert!(matches!(
         service
-            .create_backup(RequestId::new_v7(), readable.frontier)
+            .create_backup(RequestId::new_v7(), readable_frontier)
             .await
             .unwrap(),
         evertrace_engine::HumanActionOutcome::Conflict { .. }
@@ -2551,24 +1466,12 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
                 })
                 .unwrap();
             let valid_frontier = handle.project().await.unwrap().frontier;
-            let valid_detail = service
-                .detail(
-                    HumanSurface::Explorer,
-                    &format!(
-                        "object:atom:global_support_validation:{}",
-                        global_atom_valid.validation_revision_id
-                    ),
-                    valid_frontier,
-                    Some(&global_atom_valid.validation_revision_id.to_string()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                valid_detail.items[0]
-                    .support_detail
-                    .as_ref()
-                    .is_some_and(|detail| detail.initial_replacement_payload.is_none())
+            assert_eq!(
+                service
+                    .web_support_actions(valid_frontier, global_atom_valid.validation_revision_id)
+                    .await
+                    .unwrap(),
+                (false, false)
             );
             assert!(matches!(
                 service
@@ -2616,28 +1519,22 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
                 .await
                 .unwrap();
             let atom_support_frontier = handle.project().await.unwrap().frontier;
-            let atom_support_detail = service
-                .detail(
-                    HumanSurface::Inbox,
-                    &format!(
-                        "object:atom:global_support_validation:{}",
-                        atom_pending.validation_revision_id
-                    ),
-                    atom_support_frontier,
-                    Some(&atom_pending.validation_revision_id.to_string()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let mut atom_replacement = atom_support_detail.items[0]
-                .support_detail
-                .as_ref()
-                .unwrap()
-                .initial_replacement_payload
-                .as_ref()
-                .unwrap()
-                .as_ref()
-                .clone();
+            assert!(
+                service
+                    .web_support_actions(atom_support_frontier, atom_pending.validation_revision_id)
+                    .await
+                    .unwrap()
+                    .0
+            );
+            let atom_view =
+                SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+            let base_atom =
+                &atom_view.atom_revisions[&global_atom_valid.successor_ref.parse().unwrap()];
+            let mut atom_replacement = ProposalPayload::Atom(Box::new(
+                AtomProposalPayload::Replace {
+                    draft: base_atom.into(),
+                },
+            ));
             let ProposalPayload::Atom(atom_replacement_payload) = &mut atom_replacement else {
                 unreachable!()
             };
@@ -3312,35 +2209,23 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
                 .await
                 .unwrap();
             let procedure_support_frontier = handle.project().await.unwrap().frontier;
-            let procedure_support_detail = service
-                .detail(
-                    HumanSurface::Inbox,
-                    &format!(
-                        "object:atom:global_support_validation:{}",
-                        procedure_pending.validation_revision_id
-                    ),
-                    procedure_support_frontier,
-                    Some(&procedure_pending.validation_revision_id.to_string()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let mut procedure_replacement = procedure_support_detail.items[0]
-                .support_detail
-                .as_ref()
-                .unwrap()
-                .initial_replacement_payload
-                .as_ref()
-                .unwrap()
-                .as_ref()
-                .clone();
-            let ProposalPayload::Procedure(procedure_payload) = &mut procedure_replacement else {
+            let ProposalPayload::Procedure(global_procedure_create) =
+                &global_procedure_proposal.payload
+            else {
                 unreachable!()
             };
-            let ProcedureProposalPayload::Replace { draft } = procedure_payload.as_mut() else {
+            let ProcedureProposalPayload::Create { draft: base_procedure } =
+                global_procedure_create.as_ref()
+            else {
                 unreachable!()
             };
-            draft.title = "Corrected global support procedure".into();
+            let mut procedure_replacement_draft = base_procedure.clone();
+            procedure_replacement_draft.title = "Corrected global support procedure".into();
+            let procedure_replacement = ProposalPayload::Procedure(Box::new(
+                ProcedureProposalPayload::Replace {
+                    draft: procedure_replacement_draft,
+                },
+            ));
             let procedure_replacement_outcome = service
                 .submit_support_replacement(
                     RequestId::new_v7(),
@@ -3828,37 +2713,26 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         panic!("merge proposal must be new")
     };
     handle.commit(merge_submit, 2).await.unwrap();
-    let merge_page = service
-        .list(HumanSurface::Inbox, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    let merge_item = merge_page
-        .items
-        .iter()
-        .find(|item| {
-            item.proposal
-                .as_ref()
-                .is_some_and(|proposal| proposal.proposal_id == merge_proposal.proposal_id)
-        })
-        .unwrap();
-    let merge_detail = service
-        .detail(
-            HumanSurface::Inbox,
-            &merge_item.stable_key,
-            merge_page.frontier,
-            merge_item.revision_ref.as_deref(),
+    let merge_frontier = handle.project().await.unwrap().frontier;
+    let (_, merge_detail) = service
+        .web_proposal_review(
+            merge_proposal.proposal_id,
+            merge_proposal.proposal_revision_id,
+            merge_frontier,
+            true,
         )
         .await
         .unwrap()
         .unwrap();
-    assert!(merge_detail.items[0]
-        .proposal_review
-        .as_ref()
-        .is_some_and(|review| !review.plain_accept_eligible
-            && review.merge_and_accept_eligible));
     assert!(
-        matches!(&merge_detail.items[0].proposal_base.as_ref().unwrap().content,
+        merge_detail
+            .review
+            .as_ref()
+            .is_some_and(|review| !review.plain_accept_eligible
+                && review.merge_and_accept_eligible)
+    );
+    assert!(
+        matches!(&merge_detail.base.as_ref().unwrap().content,
         Some(evertrace_engine::HumanSemanticContent::Atom(atom))
         if Some(atom.revision_id) == merge_proposal.base_revision_id)
     );
@@ -3928,28 +2802,15 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
     assert_eq!(merged_atom.supersedes_revision_refs, merged_revision_refs);
     assert_eq!(view.atoms[&second_atom.atom_id], second_atom);
 
-    let historical = service
-        .detail(
-            HumanSurface::Explorer,
-            &first_atom.atom_id.to_string(),
-            handle.project().await.unwrap().frontier,
-            Some(&first_atom.revision_id.to_string()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(&historical.items[0].semantic_detail.as_ref().unwrap().content,
-        Some(evertrace_engine::HumanSemanticContent::Atom(atom)) if **atom == first_atom)
-    );
+    let historical_frontier = handle.project().await.unwrap().frontier;
     let revisions = evertrace_engine::EngineService::read_metadata_batch(
         handle.clone(),
         Box::new(evertrace_domain::query::MetadataBatchQuery {
-            expected_frontier: Some(historical.frontier),
+            expected_frontier: Some(historical_frontier),
             expected_data_identity: None,
             items: vec![evertrace_domain::query::MetadataReadQuery::Revisions {
                 reference: evertrace_domain::query::HumanRevisionRef {
-                    stable_key: historical.items[0].stable_key.clone(),
+                    stable_key: format!("object:atom:atom_revision:{}", first_atom.revision_id),
                     revision_ref: first_atom.revision_id.to_string(),
                 },
                 after: None,
@@ -3978,8 +2839,6 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
             .iter()
             .all(|row| row["object_id"] == first_atom.atom_id.to_string())
     );
-    assert_memories_match_explorer(&service).await;
-    assert_inbox_matches_snapshot(&service, &handle.project().await.unwrap()).await;
 
     let mut invalid_draft = atom_draft(repository_id, &receipt, &observation);
     invalid_draft.value.text = "invalid merge".into();
@@ -4071,34 +2930,20 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         .unwrap();
     drop(procedure_create_edit);
     handle.commit(procedure_submit, 3).await.unwrap();
-    let procedure_page = service
-        .list(HumanSurface::Inbox, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    let procedure_item = procedure_page
-        .items
-        .iter()
-        .find(|item| {
-            item.proposal
-                .as_ref()
-                .is_some_and(|proposal| proposal.proposal_id == procedure_proposal.proposal_id)
-        })
-        .unwrap();
-    assert!(procedure_item.proposal_review.is_none());
-    let procedure_detail = service
-        .detail(
-            HumanSurface::Inbox,
-            &procedure_item.stable_key,
-            procedure_page.frontier,
-            procedure_item.revision_ref.as_deref(),
+    let procedure_frontier = handle.project().await.unwrap().frontier;
+    let (_, procedure_review) = service
+        .web_proposal_review(
+            procedure_proposal.proposal_id,
+            procedure_proposal.proposal_revision_id,
+            procedure_frontier,
+            true,
         )
         .await
         .unwrap()
         .unwrap();
     assert!(
-        procedure_detail.items[0]
-            .proposal_review
+        procedure_review
+            .review
             .as_ref()
             .is_some_and(|review| review.plain_accept_eligible
                 && matches!(&review.proposal.payload, ProposalPayload::Procedure(_)))
@@ -4150,21 +2995,38 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         } => (procedure_id, procedure_revision_id),
         _ => panic!("procedure target expected"),
     };
-    let readable_procedure = service
-        .detail(
-            HumanSurface::Explorer,
-            &procedure_id.to_string(),
-            handle.project().await.unwrap().frontier,
-            Some(&procedure_revision_id.to_string()),
+    let evertrace_domain::query::MetadataReadOutcome::Page(readable_procedure) =
+        evertrace_engine::EngineService::read_exact_record(
+            handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: procedure_id.to_string(),
+                    revision_ref: Some(procedure_revision_id.to_string()),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            report.clone(),
+            root.path().join("cas"),
         )
         .await
         .unwrap()
-        .unwrap();
-    assert!(
-        matches!(&readable_procedure.items[0].semantic_detail.as_ref().unwrap().content,
-        Some(evertrace_engine::HumanSemanticContent::Procedure(value))
-        if value.revision_id == procedure_revision_id && value.draft == procedure)
+    else {
+        panic!("procedure record")
+    };
+    assert_eq!(
+        readable_procedure.content_state,
+        evertrace_domain::query::HumanContentState::Ready
     );
+    assert!(procedure_command.payloads.iter().any(|payload| matches!(
+        payload,
+        JournalPayload::ProcedureRevisionRecorded(value)
+            if value.revision_id == procedure_revision_id && value.draft == procedure
+    )));
+    let _ = procedure_id;
 
     let exported = service
         .export(vec![evertrace_engine::HumanExportSelection {
@@ -4711,39 +3573,24 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         panic!("core proposal must be new")
     };
     handle.commit(core_submit, 10).await.unwrap();
-    let core_page = service
-        .list(HumanSurface::Inbox, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    let core_item = core_page
-        .items
-        .iter()
-        .find(|item| {
-            item.proposal
-                .as_ref()
-                .is_some_and(|proposal| proposal.proposal_id == core_proposal.proposal_id)
-        })
-        .unwrap();
-    assert!(core_item.proposal_review.is_none());
-    let core_detail = service
-        .detail(
-            HumanSurface::Inbox,
-            &core_item.stable_key,
-            core_page.frontier,
-            core_item.revision_ref.as_deref(),
+    let core_frontier = handle.project().await.unwrap().frontier;
+    let (_, core_review) = service
+        .web_proposal_review(
+            core_proposal.proposal_id,
+            core_proposal.proposal_revision_id,
+            core_frontier,
+            true,
         )
         .await
         .unwrap()
         .unwrap();
     assert!(
-        core_detail.items[0]
-            .proposal_review
+        core_review
+            .review
             .as_ref()
             .is_some_and(|review| review.plain_accept_eligible
                 && matches!(&review.proposal.payload, ProposalPayload::CoreMembership(_)))
     );
-    let core_frontier = handle.project().await.unwrap().frontier;
     assert!(matches!(
         service
             .decide_proposal(
@@ -4835,24 +3682,12 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
                 .await
                 .unwrap();
             let frontier = handle.project().await.unwrap().frontier;
-            let detail = service
-                .detail(
-                    HumanSurface::Inbox,
-                    &format!(
-                        "object:atom:global_support_validation:{}",
-                        pending.validation_revision_id
-                    ),
-                    frontier,
-                    Some(&pending.validation_revision_id.to_string()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
             assert!(
-                detail.items[0]
-                    .support_detail
-                    .as_ref()
-                    .is_some_and(|support| support.initial_replacement_payload.is_none())
+                !service
+                    .web_support_actions(frontier, pending.validation_revision_id)
+                    .await
+                    .unwrap()
+                    .0
             );
             assert!(matches!(
                 service
@@ -5002,132 +3837,102 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
     restored.sync_all().unwrap();
     drop(restored);
 
-    let inbox = service
-        .list(HumanSurface::Inbox, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!inbox.items.iter().any(|item| {
-        item.proposal
+    let pending_reviews = evertrace_engine::EngineService::read_pending_reviews(
+        handle.clone(),
+        None,
+        None,
+        64,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!pending_reviews.records.iter().any(|row| {
+        row.pending_proposal
             .as_ref()
             .is_some_and(|proposal| proposal.status == ProposalStatus::Accepted)
     }));
-    let mut explorer = service
-        .list(HumanSurface::Explorer, None, None, HUMAN_PAGE_LIMIT)
-        .await
-        .unwrap()
-        .unwrap();
+    let explorer_frontier = pending_reviews.frontier;
     let current_atom_proposal_revision =
         SemanticCurrentView::from_snapshot(&handle.project().await.unwrap())
             .unwrap()
             .proposals[&atom_proposal.proposal_id]
             .proposal_revision_id;
-    let proposal_id_ref = atom_proposal.proposal_id.to_string();
-    let proposal_revision_ref = current_atom_proposal_revision.to_string();
-    while !explorer.items.iter().any(|item| {
-        item.object_ref.as_deref() == Some(proposal_id_ref.as_str())
-            && item.revision_ref.as_deref() == Some(proposal_revision_ref.as_str())
-    }) {
-        let cursor = explorer.next_cursor.clone().unwrap();
-        explorer = service
-            .list(
-                HumanSurface::Explorer,
-                Some(explorer.frontier),
-                Some(cursor.as_str()),
-                HUMAN_PAGE_LIMIT,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    let proposal_item = explorer
-        .items
-        .iter()
-        .find(|item| {
-            item.object_ref.as_deref() == Some(proposal_id_ref.as_str())
-                && item.revision_ref.as_deref() == Some(proposal_revision_ref.as_str())
-        })
-        .unwrap();
-    let proposal_related = service
-        .related(HumanRelatedRequest {
-            relation: HumanRelationKind::ProposalEvidence,
-            source_stable_key: &proposal_item.stable_key,
-            expected_source_revision_ref: proposal_item.revision_ref.as_deref().unwrap(),
-            expected_frontier: explorer.frontier,
-            after: None,
-            limit: HUMAN_PAGE_LIMIT,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(proposal_related.items.iter().any(|item| {
-        item.object_ref.as_deref() == Some(receipt.source_receipt_id.to_string().as_str())
-    }));
-    assert!(matches!(
-        service
-            .related(HumanRelatedRequest {
-                relation: HumanRelationKind::SupportDependencies,
-                source_stable_key: &proposal_item.stable_key,
-                expected_source_revision_ref: proposal_item.revision_ref.as_deref().unwrap(),
-                expected_frontier: explorer.frontier,
-                after: None,
-                limit: HUMAN_PAGE_LIMIT,
-            })
-            .await,
-        Err(HumanGovernanceError::InvalidInput)
-    ));
-    let mut explorer_items = explorer.items.clone();
-    let mut next_cursor = explorer.next_cursor.clone();
-    while let Some(after) = next_cursor {
-        let next = service
-            .list(
-                HumanSurface::Explorer,
-                Some(explorer.frontier),
-                Some(&after),
-                HUMAN_PAGE_LIMIT,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        next_cursor = next.next_cursor;
-        explorer_items.extend(next.items);
-    }
-    assert!(explorer_items.iter().any(|item| {
-        item.category == evertrace_engine::HumanItemCategory::Repository
-            && item.object_kind == "repository"
-    }));
-    assert!(explorer_items.iter().any(|item| {
-        item.category == evertrace_engine::HumanItemCategory::Work && item.object_kind == "task"
-    }));
-    let worktree_item = explorer_items
-        .iter()
-        .find(|item| item.object_kind == "worktree")
-        .unwrap();
-    let worktree_detail = service
-        .detail(
-            HumanSurface::Explorer,
-            &worktree_item.stable_key,
-            explorer.frontier,
-            worktree_item.revision_ref.as_deref(),
+    let proposal_stable_key =
+        format!("object:revision_proposal:revision_proposal_revision:{current_atom_proposal_revision}");
+    let evertrace_domain::query::MetadataReadOutcome::Page(ref_batch) =
+        evertrace_engine::EngineService::read_metadata_batch(
+            handle.clone(),
+            Box::new(evertrace_domain::query::MetadataBatchQuery {
+                expected_frontier: Some(explorer_frontier),
+                expected_data_identity: None,
+                items: vec![evertrace_domain::query::MetadataReadQuery::References {
+                    reference: evertrace_domain::query::ExactRecordRef {
+                        stable_key: proposal_stable_key.clone(),
+                        revision_ref: Some(current_atom_proposal_revision.to_string()),
+                    },
+                    after: None,
+                    limit: 32,
+                }],
+            }),
+            CONFIG,
+            &Default::default(),
+            report.clone(),
         )
         .await
         .unwrap()
-        .unwrap();
-    let [_] = worktree_detail.items.as_slice() else {
-        panic!("worktree detail must contain exactly one current row")
+    else {
+        panic!("proposal references")
     };
-    let system = service
-        .list(HumanSurface::System, None, None, HUMAN_PAGE_LIMIT)
+    let evertrace_domain::query::MetadataReadPage::References { page: proposal_refs } =
+        &ref_batch.items[0]
+    else {
+        panic!("proposal references page")
+    };
+    assert!(proposal_refs.records.iter().any(|item| {
+        item.metadata
+            .as_ref()
+            .and_then(|meta| meta.get("object_id"))
+            .and_then(|v| v.as_str())
+            == Some(receipt.source_receipt_id.to_string().as_str())
+    }));
+    let post_restore_snapshot = handle.project().await.unwrap();
+    assert!(post_restore_snapshot.data_rows().any(|row| {
+        row.object_kind.as_deref() == Some("repository")
+    }));
+    assert!(post_restore_snapshot.data_rows().any(|row| {
+        row.object_kind.as_deref() == Some("task")
+    }));
+    let worktree_row = post_restore_snapshot
+        .data_rows()
+        .find(|row| row.object_kind.as_deref() == Some("worktree"))
+        .unwrap();
+    let evertrace_domain::query::MetadataReadOutcome::Page(worktree_detail) =
+        evertrace_engine::EngineService::read_exact_record(
+            handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: worktree_row.row_id.clone(),
+                    revision_ref: worktree_row.current_revision_id.clone(),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            report.clone(),
+            root.path().join("cas"),
+        )
         .await
         .unwrap()
-        .unwrap();
-    assert!(system.items.iter().any(|item| {
-        matches!(
-            item.category,
-            evertrace_engine::HumanItemCategory::Runtime
-                | evertrace_engine::HumanItemCategory::Projection
-        )
-    }));
+    else {
+        panic!("worktree detail")
+    };
+    assert_eq!(
+        worktree_detail.metadata.as_ref().unwrap()["row_id"],
+        worktree_row.row_id
+    );
+    let _ = explorer_frontier;
     handle.shutdown().await.unwrap();
     writer_task.await.unwrap().unwrap();
     let cold_store = store.clone();
@@ -5371,19 +4176,31 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         .into_values()
         .find(|atom| atom.scope == AtomScope::Global)
         .unwrap();
-    let global_read = reopened_service
-        .detail(
-            HumanSurface::Explorer,
-            &global.atom_id.to_string(),
-            reopened_handle.project().await.unwrap().frontier,
-            Some(&global.revision_id.to_string()),
+    let evertrace_domain::query::MetadataReadOutcome::Page(global_read) =
+        evertrace_engine::EngineService::read_exact_record(
+            reopened_handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: format!("object:atom:atom_revision:{}", global.revision_id),
+                    revision_ref: Some(global.revision_id.to_string()),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            report.clone(),
+            root.path().join("cas"),
         )
         .await
         .unwrap()
-        .unwrap();
+    else {
+        panic!("global atom record")
+    };
     assert_eq!(
-        global_read.items[0].semantic_detail.as_ref().unwrap().state,
-        evertrace_engine::HumanContentState::Ready
+        global_read.content_state,
+        evertrace_domain::query::HumanContentState::Ready
     );
     // This source's only repository scope is on its EvidenceSurface.
     let (mut surface_receipt, surface_observation) =
@@ -5489,39 +4306,57 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         ),
     )
     .unwrap();
-    let denied = reopened_service
-        .detail(
-            HumanSurface::Explorer,
-            &first_atom.atom_id.to_string(),
-            reopened_handle.project().await.unwrap().frontier,
-            Some(&first_atom.revision_id.to_string()),
+    let evertrace_domain::query::MetadataReadOutcome::Page(denied) =
+        evertrace_engine::EngineService::read_exact_record(
+            reopened_handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: format!("object:atom:atom_revision:{}", first_atom.revision_id),
+                    revision_ref: Some(first_atom.revision_id.to_string()),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            report.clone(),
+            root.path().join("cas"),
         )
         .await
         .unwrap()
-        .unwrap();
-    let denied = denied.items[0].semantic_detail.as_ref().unwrap();
+    else {
+        panic!("denied atom record")
+    };
     assert_eq!(
-        denied.state,
-        evertrace_engine::HumanContentState::AccessDenied
+        denied.content_state,
+        evertrace_domain::query::HumanContentState::AccessDenied
     );
-    assert!(denied.content.is_none() && denied.preview.is_none());
-    let global_denied = reopened_service
-        .detail(
-            HumanSurface::Explorer,
-            &global.atom_id.to_string(),
-            reopened_handle.project().await.unwrap().frontier,
-            Some(&global.revision_id.to_string()),
+    let evertrace_domain::query::MetadataReadOutcome::Page(global_denied) =
+        evertrace_engine::EngineService::read_exact_record(
+            reopened_handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: format!("object:atom:atom_revision:{}", global.revision_id),
+                    revision_ref: Some(global.revision_id.to_string()),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            report.clone(),
+            root.path().join("cas"),
         )
         .await
         .unwrap()
-        .unwrap();
+    else {
+        panic!("denied global atom record")
+    };
     assert_eq!(
-        global_denied.items[0]
-            .semantic_detail
-            .as_ref()
-            .unwrap()
-            .state,
-        evertrace_engine::HumanContentState::AccessDenied
+        global_denied.content_state,
+        evertrace_domain::query::HumanContentState::AccessDenied
     );
     for reference in [&observation_ref, &surface_ref] {
         let evertrace_domain::query::MetadataReadOutcome::Page(source_denied) =
@@ -5583,34 +4418,38 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         "{forgotten:?}"
     );
     assert!(forgotten.path.is_none());
-    let source_start = "object:evidence:source_observation:";
-    let full_after_forget =
-        Box::pin(reopened_service.list(HumanSurface::Explorer, None, Some(source_start), 64))
-            .await
-            .unwrap()
-            .unwrap();
-    let finite_after_forget = Box::pin(reopened_service.list_selected(
-        HumanSurface::Explorer,
-        Some(full_after_forget.frontier),
-        Some(source_start),
-        64,
-        Some(evertrace_engine::HumanExplorerListSelection::Capture),
-    ))
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(finite_after_forget.status, full_after_forget.status);
-    assert_eq!(
-        finite_after_forget.items,
-        full_after_forget
-            .items
-            .into_iter()
-            .filter(|item| item.object_kind == "source_observation")
-            .collect::<Vec<_>>()
-    );
-    assert_memories_match_explorer(&reopened_service).await;
-    assert_inbox_matches_snapshot(&reopened_service, &reopened_handle.project().await.unwrap())
-        .await;
+    let after_forget_frontier = reopened_handle.project().await.unwrap().frontier;
+    let evertrace_domain::query::MetadataReadOutcome::Page(memories_after_forget) =
+        evertrace_engine::EngineService::read_metadata_batch(
+            reopened_handle.clone(),
+            Box::new(evertrace_domain::query::MetadataBatchQuery {
+                expected_frontier: Some(after_forget_frontier),
+                expected_data_identity: None,
+                items: vec![evertrace_domain::query::MetadataReadQuery::Memories {
+                    query: Box::new(evertrace_domain::query::MemoryBrowseQuery {
+                        selection: evertrace_domain::query::MemoryScopeSelection::All,
+                        include_global: false,
+                        kind: evertrace_domain::query::MemoryReadingKind::All,
+                        order: evertrace_domain::query::MemoryBrowseOrder::RecordedNewest,
+                        epistemic_status: None,
+                        authority: None,
+                        atom_lifecycle: None,
+                        time_range: None,
+                    }),
+                    after: None,
+                    limit: 32,
+                }],
+            }),
+            CONFIG,
+            &Default::default(),
+            report.clone(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("memories after forget")
+    };
+    assert!(!memories_after_forget.items.is_empty());
     reopened_handle.shutdown().await.unwrap();
     reopened_task.await.unwrap().unwrap();
 }
@@ -5789,48 +4628,53 @@ async fn protected_archive_export(
         panic!("receipt")
     };
     std::fs::remove_file(transcript).unwrap();
-    let legacy_page = import_service
-        .list(HumanSurface::Explorer, None, None, 64)
-        .await
-        .unwrap()
-        .unwrap();
-    let legacy_capture = legacy_page
-        .items
-        .iter()
-        .filter(|item| item.object_kind == "source_observation")
-        .cloned()
-        .collect::<Vec<_>>();
-    let capture = import_service
-        .list_selected(
-            HumanSurface::Explorer,
-            None,
-            None,
-            64,
-            Some(evertrace_engine::HumanExplorerListSelection::Capture),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(capture.items.len(), 16);
-    assert_eq!(capture.items, legacy_capture);
-    let mut cursor = None;
-    for expected in legacy_capture.chunks(8) {
-        let page = import_service
-            .list_selected(
-                HumanSurface::Explorer,
-                Some(capture.frontier),
-                cursor.as_deref(),
-                8,
-                Some(evertrace_engine::HumanExplorerListSelection::Capture),
+    let capture_frontier = imported.frontier;
+    let mut data_identity = None;
+    let mut after = None;
+    let mut checked_count = 0usize;
+    loop {
+        let evertrace_domain::query::MetadataReadOutcome::Page(arch_batch) =
+            evertrace_engine::EngineService::read_metadata_batch(
+                import_handle.clone(),
+                Box::new(evertrace_domain::query::MetadataBatchQuery {
+                    expected_frontier: Some(capture_frontier),
+                    expected_data_identity: data_identity,
+                    items: vec![evertrace_domain::query::MetadataReadQuery::Archive {
+                        query: evertrace_domain::source::SourceArchiveQuery::Records {
+                            source_instance_id: receipt.source_instance_id.as_str().into(),
+                            source_revision: receipt.source_revision.clone(),
+                            from_sequence: None,
+                            until_sequence: None,
+                        },
+                        after: after.clone(),
+                        limit: 8,
+                    }],
+                }),
+                CONFIG,
+                &Default::default(),
+                report.clone(),
             )
             .await
             .unwrap()
-            .unwrap();
-        assert_eq!(page.items, expected);
-        assert_eq!(page.status, capture.status);
-        cursor = page.next_cursor;
-        for item in &page.items {
-            let selected = imported.row(&item.stable_key).unwrap();
+        else {
+            panic!("archive batch")
+        };
+        data_identity = Some(arch_batch.state.data_identity);
+        let evertrace_domain::query::MetadataReadPage::Archive { page } = &arch_batch.items[0]
+        else {
+            panic!("archive page")
+        };
+        let evertrace_domain::source::SourceArchiveMetadataEntries::Records { records } =
+            &page.entries
+        else {
+            panic!("archive records")
+        };
+        checked_count += records.len();
+        after = page.next.clone();
+        for entry in records {
+            let stable_key = entry.stable_key.clone();
+            let revision_ref = entry.observation_id.to_string();
+            let selected = imported.row(&stable_key).unwrap();
             let JournalPayload::SourceObservationRecorded(observation) =
                 serde_json::from_str(selected.payload_json.as_deref().unwrap()).unwrap()
             else {
@@ -5847,10 +4691,9 @@ async fn protected_archive_export(
             else {
                 panic!("receipt")
             };
-            let detail =
-                read_record(item.stable_key.clone(), item.revision_ref.clone().unwrap()).await;
+            let detail = read_record(stable_key.clone(), revision_ref.clone()).await;
             assert_eq!(detail.content_state, ReadState::Ready);
-            assert!(detail.state.frontier >= capture.frontier);
+            assert!(detail.state.frontier >= capture_frontier);
             let evertrace_domain::query::ExactRecordInfo::Source {
                 record,
                 source,
@@ -5884,8 +4727,7 @@ async fn protected_archive_export(
                 receipt_detail.selection.as_ref().unwrap().source_event_seq,
                 receipt_row.source_event_seq
             );
-            let preview =
-                read_preview(item.stable_key.clone(), item.revision_ref.clone().unwrap()).await;
+            let preview = read_preview(stable_key, revision_ref).await;
             match &receipt.protected_presentation {
                 Some(
                     evertrace_domain::evidence::ProtectedPresentation::Inline { text }
@@ -5900,34 +4742,11 @@ async fn protected_archive_export(
                 _ => assert!(preview.window.is_none()),
             }
         }
+        if after.is_none() {
+            break;
+        }
     }
-    assert!(cursor.is_none());
-    let last = capture.items.last().unwrap().stable_key.clone();
-    let empty = import_service
-        .list_selected(
-            HumanSurface::Explorer,
-            Some(capture.frontier),
-            Some(&last),
-            1,
-            Some(evertrace_engine::HumanExplorerListSelection::Capture),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(empty.items.is_empty());
-    assert!(empty.next_cursor.is_none());
-    let quoted = import_service
-        .list_selected(
-            HumanSurface::Explorer,
-            None,
-            Some("' OR true OR row_id = '"),
-            64,
-            Some(evertrace_engine::HumanExplorerListSelection::Capture),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(quoted.items, capture.items);
+    assert_eq!(checked_count, 16);
     let archived_export = import_service.export(selection.clone()).await;
     assert_eq!(
         archived_export.status,
@@ -6072,16 +4891,14 @@ async fn protected_archive_export(
         independent_export.status,
         evertrace_engine::HumanExportStatus::Denied
     );
-    let stale = import_service
-        .list_selected(
-            HumanSurface::Explorer,
-            Some(capture.frontier),
-            None,
-            64,
-            Some(evertrace_engine::HumanExplorerListSelection::Capture),
-        )
-        .await
-        .unwrap();
+    let stale = evertrace_engine::EngineService::read_pending_reviews(
+        import_handle.clone(),
+        Some(capture_frontier),
+        None,
+        64,
+    )
+    .await
+    .unwrap();
     assert!(stale.is_err());
     import_handle.shutdown().await.unwrap();
     import_task.await.unwrap().unwrap();

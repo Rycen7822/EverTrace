@@ -998,9 +998,7 @@ class App:
                                 and page["state"]["frontier"] == body_frontier):
                                 result["correction_frontier"] = body_frontier
                 else:
-                    result = await self.backend.detail(
-                        payload["reference"], frontier, payload["revision"], surface
-                    )
+                    raise BackendError("invalid_input")
                 if (surface == "explorer" and kind == "procedure_revision" and result.get("items")
                     and self.backend.confirmation_channel is not None):
                     item = result["items"][0]

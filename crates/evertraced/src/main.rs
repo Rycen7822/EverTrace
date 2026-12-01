@@ -21,19 +21,12 @@ use std::{
 use evertrace_engine::semantic::{HumanAtomAuthoring, HumanAuthoringTarget};
 use evertrace_engine::{
     BackgroundScheduler, EngineService, HealthDispatchError,
-    HumanActionOutcome as EngineHumanActionOutcome, HumanBackupSummary as EngineHumanBackupSummary,
-    HumanBackupValidationResult as EngineHumanBackupValidationResult,
+    HumanActionOutcome as EngineHumanActionOutcome,
     HumanCompetingDetail as EngineHumanCompetingDetail,
     HumanForgetPreview as EngineHumanForgetPreview, HumanGovernanceError, HumanGovernanceService,
-    HumanItemCategory as EngineHumanItemCategory, HumanJobDetail as EngineHumanJobDetail,
     HumanJobState as EngineHumanJobState, HumanJobTerminalReason as EngineHumanJobTerminalReason,
     HumanNegativeDecision as EngineHumanNegativeDecision,
-    HumanObjectFamily as EngineHumanObjectFamily,
-    HumanProposalDecision as EngineHumanProposalDecision, HumanRelatedRequest,
-    HumanRelationKind as EngineHumanRelationKind,
     HumanRepositoryPurgePreview as EngineHumanRepositoryPurgePreview,
-    HumanRowClass as EngineHumanRowClass, HumanSupportDetail as EngineHumanSupportDetail,
-    HumanSurface as EngineHumanSurface, HumanSystemDetail as EngineHumanSystemDetail,
     McpActionService, McpBindingAuthority, McpBindingIssue, McpServiceAction, McpServiceRequest,
     RecallCueOutcome, RecallCueService, RecoveryActionOutcome, RecoveryActionService,
     RecoveryBarrierLocator as EngineRecoveryLocator, RecoveryBarrierService, RecoveryError,
@@ -53,17 +46,12 @@ use evertrace_protocol::{
     command::{Command as ProtocolCommand, RecallCueCommand, SessionImportAdminAction},
     dto::{
         ClientKind, DeletionPreviewStatus, HealthMode, HumanActionRequest, HumanActionResult,
-        HumanActionStatus, HumanBackupSummary, HumanBackupTableState, HumanBackupValidationResult,
-        HumanCompetingDetail, HumanDegradedReason, HumanExportDownloadResult,
-        HumanExportFileEntry, HumanForgetPreview, HumanGovernanceRequest, HumanGovernanceResponse,
-        HumanItemCategory, HumanItemKind, HumanJobBudget, HumanJobDetail, HumanJobState,
-        HumanJobTerminalReason, HumanNegativeReviewMetadata, HumanObjectFamily,
-        HumanProposalMetadata, HumanProposalReview, HumanReadRequest, HumanRelationKind,
-        HumanRepositoryPurgePreview, HumanRowClass, HumanSnapshotItem, HumanSnapshotStatus,
-        HumanSupportDetail, HumanSurface, HumanSystemDetail, NegativeReviewDecision,
-        PROTOCOL_VERSION, ProposalHumanDecision, RegisteredHostInfo, RepositoryAccessAction,
-        RepositoryAccessEntry, RepositoryAccessWorktree, RepositoryInventoryRef,
-        WebManagementOutcomeQuery, WebManagementOutcomeResult,
+        HumanActionStatus, HumanCompetingDetail, HumanExportDownloadResult, HumanExportFileEntry,
+        HumanForgetPreview, HumanGovernanceRequest, HumanGovernanceResponse, HumanJobState,
+        HumanJobTerminalReason, HumanProposalMetadata, HumanProposalReview, HumanReadRequest,
+        HumanRepositoryPurgePreview, NegativeReviewDecision, PROTOCOL_VERSION, RegisteredHostInfo,
+        RepositoryAccessAction, RepositoryAccessEntry, RepositoryAccessWorktree,
+        RepositoryInventoryRef, WebManagementOutcomeQuery, WebManagementOutcomeResult,
     },
     error::ErrorCode,
     resolve_data_dir,
@@ -822,7 +810,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let reload_source = if verified_web {
                             evertrace_engine::ConfigReloadSource::Web
                         } else {
-                            evertrace_engine::ConfigReloadSource::Tui
+                            evertrace_engine::ConfigReloadSource::Cli
                         };
                         let result = config_reload
                             .write_optimistic_with_source(
@@ -1148,94 +1136,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         None => HumanGovernanceResponse::Search { page: Box::new(page) },
                                     }
                                 }
-                                HumanReadRequest::BrowseMemories {
-                                    query,
-                                    expected_frontier,
-                                    after,
-                                    limit,
-                                } => {
-                                    match human_governance
-                                        .browse_memories(query, expected_frontier, after.as_deref(), limit)
-                                        .await
-                                        .map_err(map_human_error)?
-                                    {
-                                        Ok(value) => {
-                                            let HumanGovernanceResponse::Snapshot {
-                                                diagnostics, frontier, status, degraded_reasons, items, next_cursor,
-                                            } = map_human_page(value.page) else {
-                                                return Err(ErrorCode::Internal);
-                                            };
-                                            HumanGovernanceResponse::MemoryPage {
-                                                diagnostics, frontier, status, degraded_reasons, items, next_cursor,
-                                                query: value.query,
-                                                total_count: value.total_count,
-                                                matching_count: value.matching_count,
-                                                scope_available: value.scope_available,
-                                                counts_complete: value.counts_complete,
-                                                unresolved_scope_count: value.unresolved_scope_count,
-                                            }
-                                        }
-                                        Err(frontier) => HumanGovernanceResponse::Conflict {
-                                            current_frontier: frontier,
-                                            current_revision_ref: None,
-                                        },
-                                    }
-                                }
-                                HumanReadRequest::List {
-                                    surface,
-                                    system_selection,
-                                    explorer_selection,
-                                    expected_frontier,
-                                    after,
-                                    limit,
-                                } => match if surface == HumanSurface::System {
-                                    human_governance.list_system(&config_snapshot, host_canary.current(),
-                                        system_selection.is_some(), expected_frontier, after.as_deref(), limit).await
-                                } else { human_governance.list_selected(
-                                        map_human_surface(surface),
-                                        expected_frontier,
-                                        after.as_deref(),
-                                        limit,
-                                        explorer_selection.map(|value| match value {
-                                            evertrace_protocol::dto::HumanExplorerListSelection::Memories =>
-                                                evertrace_engine::HumanExplorerListSelection::Memories,
-                                            evertrace_protocol::dto::HumanExplorerListSelection::Capture =>
-                                                evertrace_engine::HumanExplorerListSelection::Capture,
-                                        }),
-                                    ).await }
-                                    .map_err(map_human_error)?
-                                {
-                                    Ok(page) => map_human_page(page),
-                                    Err(current_frontier) => {
-                                        HumanGovernanceResponse::Conflict {
-                                            current_frontier,
-                                            current_revision_ref: None,
-                                        }
-                                    }
-                                },
-                                HumanReadRequest::Detail {
-                                    surface,
-                                    object_ref,
-                                    expected_frontier,
-                                    expected_revision_ref,
-                                } => match human_governance
-                                        .detail(
-                                            map_human_surface(surface),
-                                            &object_ref,
-                                            expected_frontier,
-                                            expected_revision_ref.as_deref(),
-                                        )
-                                        .await
-                                        .map_err(map_human_error)?
-                                    {
-                                        Ok(page) => map_human_page(page),
-                                        Err((current_frontier, current_revision_ref)) => {
-                                            HumanGovernanceResponse::Conflict {
-                                                current_frontier,
-                                                current_revision_ref,
-                                            }
-                                        }
-                                    },
                                 HumanReadRequest::ProposalReview {
                                     proposal_id, expected_revision_id, expected_frontier, expected_digest, atom_edit, procedure_edit,
                                 } => {
@@ -1609,40 +1509,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         }),
                                     }
                                 }
-                                HumanReadRequest::Related {
-                                    relation,
-                                    source_stable_key,
-                                    expected_source_revision_ref,
-                                    expected_frontier,
-                                    after,
-                                    limit,
-                                } => match human_governance
-                                    .related(HumanRelatedRequest {
-                                        relation: match relation {
-                                            HumanRelationKind::ProposalEvidence => {
-                                                EngineHumanRelationKind::ProposalEvidence
-                                            }
-                                            HumanRelationKind::SupportDependencies => {
-                                                EngineHumanRelationKind::SupportDependencies
-                                            }
-                                        },
-                                        source_stable_key: &source_stable_key,
-                                        expected_source_revision_ref: &expected_source_revision_ref,
-                                        expected_frontier,
-                                        after: after.as_deref(),
-                                        limit,
-                                    })
-                                    .await
-                                    .map_err(map_human_error)?
-                                {
-                                    Ok(page) => map_human_page(page),
-                                    Err((current_frontier, current_revision_ref)) => {
-                                        HumanGovernanceResponse::Conflict {
-                                            current_frontier,
-                                            current_revision_ref,
-                                        }
-                                    }
-                                },
                             },
                             HumanGovernanceRequest::Act {
                                 expected_frontier,
@@ -1667,76 +1533,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     HumanActionRequest::WebProposalDisposition { review, decision } => Box::pin(dispose_web_review(
                                         &human_governance, request_id, expected_frontier, review, decision,
                                     )).await,
-                                    HumanActionRequest::Proposal {
-                                        proposal_id,
-                                        expected_revision_id,
-                                        expected_fingerprint,
-                                        decision,
-                                        edited_payload,
-                                    } => {
-                                        let decision = match (decision, edited_payload) {
-                                            (ProposalHumanDecision::Accept, None) => {
-                                                Ok(EngineHumanProposalDecision::Accept)
-                                            }
-                                            (
-                                                ProposalHumanDecision::EditAndAccept,
-                                                Some(payload),
-                                            ) => Ok(EngineHumanProposalDecision::EditAndAccept(
-                                                payload,
-                                            )),
-                                            (ProposalHumanDecision::Reauthorize, None) => {
-                                                Ok(EngineHumanProposalDecision::Reauthorize)
-                                            }
-                                            (ProposalHumanDecision::MergeAndAccept, None) => {
-                                                Ok(EngineHumanProposalDecision::MergeAndAccept)
-                                            }
-                                            (ProposalHumanDecision::Defer, None) => {
-                                                Ok(EngineHumanProposalDecision::Defer)
-                                            }
-                                            (ProposalHumanDecision::Reject, None) => {
-                                                Ok(EngineHumanProposalDecision::Reject)
-                                            }
-                                            _ => Err(HumanGovernanceError::InvalidInput),
-                                        };
-                                        match decision {
-                                            Ok(decision) => {
-                                                human_governance
-                                                    .decide_proposal(
-                                                        request_id,
-                                                        expected_frontier,
-                                                        proposal_id,
-                                                        expected_revision_id,
-                                                        &expected_fingerprint,
-                                                        decision,
-                                                    )
-                                                    .await
-                                            }
-                                            Err(error) => Err(error),
-                                        }
-                                    }
-                                    HumanActionRequest::NegativeReview {
-                                        negative_evidence_id,
-                                        expected_review_revision_id,
-                                        decision,
-                                    } => {
-                                        human_governance.review_negative(
-                                            request_id, expected_frontier, negative_evidence_id, expected_review_revision_id,
-                                            engine_negative_decision(decision),
-                                        ).await
-                                    }
-                                    HumanActionRequest::SupportReplacement {
-                                        expected_validation_revision_id,
-                                        edited_payload,
-                                    } => {
-                                        human_governance
-                                            .submit_support_replacement(
-                                                request_id,
-                                                expected_frontier,
-                                                expected_validation_revision_id,
-                                                *edited_payload,
-                                            )
-                                            .await
-                                    }
                                     HumanActionRequest::WebNegativeRevision { negative_evidence_id, expected_review_revision_id } => Box::pin(
                                         human_governance.with_session_report(retained_read_report)
                                             .submit_web_negative(
@@ -1763,53 +1559,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             request_id, expected_frontier, expected_validation_revision_id, reason,
                                         )
                                     ).await,
-                                    HumanActionRequest::SupportDeprecate {
-                                        expected_validation_revision_id,
-                                        reason,
-                                    } => {
-                                        human_governance
-                                            .submit_support_deprecate(
-                                                request_id,
-                                                expected_frontier,
-                                                expected_validation_revision_id,
-                                                reason,
-                                            )
-                                            .await
-                                    }
                                     HumanActionRequest::WebResolveCompeting { expected_group_revision_id, chosen_attempt_id } =>
                                         Box::pin(human_governance.with_session_report(retained_read_report)
                                             .submit_web_competing(
                                                 request_id, expected_frontier, expected_group_revision_id, chosen_attempt_id,
                                             )
                                         ).await,
-                                    HumanActionRequest::ResolveCompetingSelected {
-                                        expected_group_revision_id,
-                                        chosen_attempt_id,
-                                    } => {
-                                        human_governance
-                                            .resolve_competing_selected(
-                                                request_id,
-                                                expected_frontier,
-                                                expected_group_revision_id,
-                                                chosen_attempt_id,
-                                            )
-                                            .await
-                                    }
                                     HumanActionRequest::WebMarkNewAttempt { expected_attempt_revision_id } => Box::pin(
                                         human_governance.with_session_report(retained_read_report)
                                             .submit_web_mark_new_attempt(request_id, expected_frontier, expected_attempt_revision_id)
                                     ).await,
-                                    HumanActionRequest::MarkNewAttempt {
-                                        expected_attempt_revision_id,
-                                    } => {
-                                        human_governance
-                                            .mark_new_attempt(
-                                                request_id,
-                                                expected_frontier,
-                                                expected_attempt_revision_id,
-                                            )
-                                            .await
-                                    }
                                     HumanActionRequest::ForgetObject {
                                         target,
                                         expected_revision_ids,
@@ -1867,24 +1626,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 backup_job_id,
                                             )
                                             .await
-                                    }
-                                    HumanActionRequest::Unavailable { action } => {
-                                        Ok(EngineHumanActionOutcome::Unavailable {
-                                            reason: match action {
-                                                evertrace_protocol::dto::HumanUnavailableAction::SupportGovernance =>
-                                                    "support_governance_unavailable",
-                                                evertrace_protocol::dto::HumanUnavailableAction::SegmentationCorrection =>
-                                                    "segmentation_correction_unavailable",
-                                                evertrace_protocol::dto::HumanUnavailableAction::LaneCorrection => "lane_correction_unavailable",
-                                                evertrace_protocol::dto::HumanUnavailableAction::ResumeCorrection => "resume_correction_unavailable",
-                                                evertrace_protocol::dto::HumanUnavailableAction::LineageCorrection =>
-                                                    "lineage_correction_unavailable",
-                                                evertrace_protocol::dto::HumanUnavailableAction::ForgetOrPurge => "forget_or_purge_unavailable",
-                                                evertrace_protocol::dto::HumanUnavailableAction::ConfigurationWrite =>
-                                                    "configuration_write_unavailable",
-                                                evertrace_protocol::dto::HumanUnavailableAction::BackupRestoreOrGc => "offline_cli_or_future_s33",
-                                            },
-                                        })
                                     }
                                 }
                                 .map_err(map_human_error)?;
@@ -2129,14 +1870,6 @@ fn map_recovery_error(error: RecoveryError) -> ErrorCode {
         | RecoveryError::Cas
         | RecoveryError::InvalidBundle
         | RecoveryError::Probe => ErrorCode::Internal,
-    }
-}
-
-fn map_human_surface(surface: HumanSurface) -> EngineHumanSurface {
-    match surface {
-        HumanSurface::Inbox => EngineHumanSurface::Inbox,
-        HumanSurface::Explorer => EngineHumanSurface::Explorer,
-        HumanSurface::System => EngineHumanSurface::System,
     }
 }
 
@@ -2538,34 +2271,6 @@ fn map_competing_detail(detail: EngineHumanCompetingDetail) -> HumanCompetingDet
     }
 }
 
-fn map_human_page(page: evertrace_engine::HumanPage) -> HumanGovernanceResponse {
-    HumanGovernanceResponse::Snapshot {
-        diagnostics: page
-            .diagnostics
-            .map(|value| Box::new(map_diagnostics(value))),
-        frontier: page.frontier,
-        status: match page.status {
-            evertrace_engine::HumanSnapshotStatus::Ready => HumanSnapshotStatus::Ready,
-            evertrace_engine::HumanSnapshotStatus::Degraded => HumanSnapshotStatus::Degraded,
-        },
-        degraded_reasons: page
-            .degraded_reasons
-            .into_iter()
-            .map(|reason| match reason {
-                evertrace_engine::HumanDegradedReason::CurrentJobFailed => {
-                    HumanDegradedReason::CurrentJobFailed
-                }
-            })
-            .collect(),
-        items: map_human_items(page.items),
-        next_cursor: page.next_cursor,
-    }
-}
-
-fn map_human_items(items: Vec<evertrace_engine::HumanSummary>) -> Vec<HumanSnapshotItem> {
-    items.into_iter().map(map_human_item).collect()
-}
-
 fn map_proposal_metadata(proposal: evertrace_engine::HumanProposalSummary) -> HumanProposalMetadata {
     HumanProposalMetadata {
         proposal_id: proposal.proposal_id,
@@ -2589,195 +2294,6 @@ fn map_proposal_review(review: evertrace_engine::HumanProposalReview) -> HumanPr
         reauthorization: review.reauthorization,
         capability_coverage: review.capability_coverage,
     }
-}
-
-fn map_human_item(item: evertrace_engine::HumanSummary) -> HumanSnapshotItem {
-    HumanSnapshotItem {
-                reading_preview: item.reading_preview.map(|value| evertrace_protocol::dto::HumanMemoryPreview {
-                    state: value.state, title: value.title, excerpt: value.excerpt,
-                    origin: value.origin, truncated: value.truncated,
-                }),
-                semantic_detail: item.semantic_detail.map(map_semantic_detail),
-                proposal_base: item.proposal_base.map(map_semantic_detail),
-                item_kind: if item.proposal.is_some() {
-                    HumanItemKind::RevisionProposal
-                } else {
-                    HumanItemKind::Generic
-                },
-                proposal: item.proposal.map(map_proposal_metadata),
-                proposal_review: item.proposal_review.map(map_proposal_review),
-                support_detail: item.support_detail.map(
-                    |EngineHumanSupportDetail {
-                         support_contract_revision_id,
-                         successor_ref,
-                         validation_revision_id,
-                         state,
-                         dependency_generation,
-                         provenance_degraded,
-                         threshold,
-                         support_revision_refs,
-                         authorization_revision_refs,
-                         surviving_support_refs,
-                         invalid_or_missing_refs,
-                         trigger_refs,
-                         initial_replacement_payload,
-                         deprecate_available,
-                     }| HumanSupportDetail {
-                        support_contract_revision_id,
-                        successor_ref,
-                        validation_revision_id,
-                        state,
-                        dependency_generation,
-                        provenance_degraded,
-                        threshold,
-                        support_revision_refs,
-                        authorization_revision_refs,
-                        surviving_support_refs,
-                        invalid_or_missing_refs,
-                        trigger_refs,
-                        initial_replacement_payload,
-                        deprecate_available,
-                    },
-                ),
-                competing_detail: item.competing_detail.map(map_competing_detail),
-                forget_preview: item.forget_preview.map(|p| Box::new(map_forget_preview(*p))),
-                repository_purge_preview: item
-                    .repository_purge_preview
-                    .map(|p| Box::new(map_repository_purge_preview(*p))),
-                negative_review: item
-                    .negative_review
-                    .map(|review| HumanNegativeReviewMetadata {
-                        negative_evidence_id: review.negative_evidence_id,
-                        current_review_revision_id: review.current_review_revision_id,
-                        status: review.status,
-                        available_decisions: review
-                            .available_decisions
-                            .into_iter()
-                            .map(map_negative_decision)
-                            .collect(),
-                    }),
-                system_detail: item.system_detail.map(|detail| match detail {
-                    EngineHumanSystemDetail::Repository {
-                        repository_id, repository_revision, user_disabled, trust_revoked, revalidated_inventory_ref, worktree_id,
-                    } => HumanSystemDetail::Repository {
-                        repository_id, repository_revision, user_disabled, trust_revoked, revalidated_inventory_ref, worktree_id,
-                    },
-                    EngineHumanSystemDetail::CapabilityInventory {
-                        job_id, repository_id, repository_revision, worktree_id, cwd, state, source_count, signature_count,
-                        unobserved_source_count, unknown_contract_count, asset_names,
-                    } => HumanSystemDetail::CapabilityInventory {
-                        job_id, repository_id, repository_revision, worktree_id, cwd, state, source_count, signature_count,
-                        unobserved_source_count, unknown_contract_count, asset_names,
-                    },
-                    EngineHumanSystemDetail::SessionImport {
-                        session_id, source_instance_id, body_state, access, workspace, repository_read_restrictions,
-                    } => HumanSystemDetail::SessionImport {
-                        session_id, source_instance_id, body_state, access, workspace, repository_read_restrictions,
-                    },
-                    EngineHumanSystemDetail::Job { detail } => {
-                        let EngineHumanJobDetail {
-                            native_history_cleanup_availability,
-                            job_id,
-                            target_revision,
-                            target_watermark,
-                            target_generation,
-                            job_kind,
-                            algorithm_revision,
-                            model_id,
-                            priority,
-                            state,
-                            attempt,
-                            backoff_until_us,
-                            lease_until_us,
-                            config_hash,
-                            budget,
-                            terminal_reason,
-                            terminal_result_ref,
-                            backup_summary,
-                            gc_report,
-                        } = *detail;
-                        HumanSystemDetail::Job {
-                            detail: Box::new(HumanJobDetail {
-                                native_history_cleanup_availability: native_history_cleanup_availability.map(
-                                    |availability| match availability {
-                                        evertrace_engine::HumanNativeHistoryCleanupAvailability::ExternalReaderExclusionUnverified => {
-                                            evertrace_protocol::dto::HumanNativeHistoryCleanupAvailability::ExternalReaderExclusionUnverified
-                                        }
-                                    },
-                                ),
-                                job_id,
-                                target_revision,
-                                target_watermark,
-                                target_generation,
-                                job_kind,
-                                algorithm_revision,
-                                model_id,
-                                priority,
-                                state: map_human_job_state(state),
-                                attempt,
-                                backoff_until_us,
-                                lease_until_us,
-                                config_hash,
-                                budget: HumanJobBudget {
-                                    max_items: budget.max_items,
-                                    max_bytes: budget.max_bytes,
-                                    max_input_tokens: budget.max_input_tokens,
-                                    max_output_tokens: budget.max_output_tokens,
-                                    max_calls: budget.max_calls,
-                                    max_wall_time_ms: budget.max_wall_time_ms,
-                                },
-                                terminal_reason: terminal_reason.map(map_human_job_terminal_reason),
-                                terminal_result_ref,
-                                backup_summary: backup_summary.map(map_human_backup_summary),
-                                gc_summary: gc_report.map(|report| evertrace_protocol::dto::HumanGcSummary {
-                                    examined_files: report.examined_files as u32,
-                                    marked_candidates: report.marked_candidates as u32,
-                                    deleted_count: report.deleted_count() as u32,
-                                    deleted_bytes: report.deleted_bytes(),
-                                    unknown_count: report.unknown_count() as u32,
-                                    mark_watermark: report.mark_watermark,
-                                    sweep_watermark: report.sweep_watermark,
-                                    checksum: report.checksum,
-                                    conservative_prune: report.conservative_prune.into_iter().map(|result| {
-                                        evertrace_protocol::dto::HumanConservativePruneResult {
-                                            table: result.table, bytes_removed: result.bytes_removed, old_versions: result.old_versions,
-                                        }
-                                    }).collect(),
-                                }),
-                            }),
-                        }
-                    }
-                    EngineHumanSystemDetail::Config {
-                        config_version,
-                        effective_config_hash,
-                        reload,
-                    } => HumanSystemDetail::Config {
-                        config_version,
-                        effective_config_hash,
-                        reload: reload.map(|detail| evertrace_protocol::dto::ConfigReloadAudit {
-                            previous_config_hash: detail.previous_config_hash,
-                            actor: detail.actor,
-                            source: map_config_reload_source(detail.source),
-                            outcome: map_config_reload_outcome(detail.outcome),
-                        }),
-                    },
-                }),
-                stable_key: item.stable_key,
-                row_class: map_human_row_class(item.row_class),
-                family: map_human_object_family(item.family),
-                category: map_human_item_category(item.category),
-                object_kind: item.object_kind,
-                object_ref: item.object_ref,
-                revision_ref: item.revision_ref,
-                lifecycle: item.lifecycle,
-                epistemic: item.epistemic,
-                authority: item.authority,
-                publication_state: item.publication_state,
-                support_state: item.support_state,
-                scope_ref: item.scope_ref,
-                native_event_time_us: item.native_event_time_us,
-                source_event_seq: item.source_event_seq,
-            }
 }
 
 fn map_repo_access_action(
@@ -2941,104 +2457,6 @@ fn map_diagnostics(
             })
             .collect(),
         host: value.host.map(map_host_canary),
-    }
-}
-
-fn map_human_backup_summary(value: EngineHumanBackupSummary) -> HumanBackupSummary {
-    let table = |state: evertrace_engine::HumanBackupTableState| HumanBackupTableState {
-        version: state.version,
-        frontier: state.frontier,
-    };
-    HumanBackupSummary {
-        frontier: value.frontier,
-        journal: table(value.journal),
-        objects: table(value.objects),
-        relations: value.relations.map(table),
-        search: value.search.map(table),
-        committed_source_watermark_count: value.committed_source_watermark_count,
-        spool_source_watermark_count: value.spool_source_watermark_count,
-        live_cas_count: value.live_cas_count,
-        spool_cas_count: value.spool_cas_count,
-        spool_file_count: value.spool_file_count,
-        spool_generation_count: value.spool_generation_count,
-        normal_spool_frame_count: value.normal_spool_frame_count,
-        isolated_spool_frame_count: value.isolated_spool_frame_count,
-        emergency_gap_count: value.emergency_gap_count,
-        quarantine_count: value.quarantine_count,
-        runtime_outbox_watermark: value.runtime_outbox_watermark,
-        index_generation: value.index_generation,
-        compiler_watermark: value.compiler_watermark,
-        effective_config_hash: value.effective_config_hash,
-        runtime_generation: value.runtime_generation,
-        hook_current_generation: value.hook_current_generation,
-        hook_retained_generations: value.hook_retained_generations,
-        hook_pin_count: value.hook_pin_count,
-        session_pinned_hook_artifact_count: value.session_pinned_hook_artifact_count,
-        object_deletion_generation: value.object_deletion_generation,
-        repository_purge_generation: value.repository_purge_generation,
-        file_count: value.file_count,
-        total_bytes: value.total_bytes,
-        required_space_bytes: value.required_space_bytes,
-        available_space_bytes_at_preflight: value.available_space_bytes_at_preflight,
-        validation_result: match value.validation_result {
-            EngineHumanBackupValidationResult::VerifiedBeforePublish => {
-                HumanBackupValidationResult::VerifiedBeforePublish
-            }
-            EngineHumanBackupValidationResult::VerifyJobPassed => {
-                HumanBackupValidationResult::VerifyJobPassed
-            }
-        },
-    }
-}
-
-fn map_human_row_class(value: EngineHumanRowClass) -> HumanRowClass {
-    match value {
-        EngineHumanRowClass::Object => HumanRowClass::Object,
-        EngineHumanRowClass::Runtime => HumanRowClass::Runtime,
-        EngineHumanRowClass::Projection => HumanRowClass::Projection,
-    }
-}
-
-fn map_human_object_family(value: EngineHumanObjectFamily) -> HumanObjectFamily {
-    match value {
-        EngineHumanObjectFamily::Evidence => HumanObjectFamily::Evidence,
-        EngineHumanObjectFamily::Work => HumanObjectFamily::Work,
-        EngineHumanObjectFamily::Atom => HumanObjectFamily::Atom,
-        EngineHumanObjectFamily::Procedure => HumanObjectFamily::Procedure,
-        EngineHumanObjectFamily::RevisionProposal => HumanObjectFamily::RevisionProposal,
-        EngineHumanObjectFamily::Runtime => HumanObjectFamily::Runtime,
-        EngineHumanObjectFamily::Projection => HumanObjectFamily::Projection,
-    }
-}
-
-fn map_human_item_category(value: EngineHumanItemCategory) -> HumanItemCategory {
-    match value {
-        EngineHumanItemCategory::Proposal => HumanItemCategory::Proposal,
-        EngineHumanItemCategory::ProposalRevision => HumanItemCategory::ProposalRevision,
-        EngineHumanItemCategory::Support => HumanItemCategory::Support,
-        EngineHumanItemCategory::NegativeReview => HumanItemCategory::NegativeReview,
-        EngineHumanItemCategory::SegmentationCorrection => {
-            HumanItemCategory::SegmentationCorrection
-        }
-        EngineHumanItemCategory::RecoveryCorrection => HumanItemCategory::RecoveryCorrection,
-        EngineHumanItemCategory::Assignment => HumanItemCategory::Assignment,
-        EngineHumanItemCategory::CompetingResolution => HumanItemCategory::CompetingResolution,
-        EngineHumanItemCategory::AttemptResume => HumanItemCategory::AttemptResume,
-        EngineHumanItemCategory::LaneLifecycle => HumanItemCategory::LaneLifecycle,
-        EngineHumanItemCategory::CaptureIntegrity => HumanItemCategory::CaptureIntegrity,
-        EngineHumanItemCategory::WorktreeLineage => HumanItemCategory::WorktreeLineage,
-        EngineHumanItemCategory::ReviewHold => HumanItemCategory::ReviewHold,
-        EngineHumanItemCategory::Repository => HumanItemCategory::Repository,
-        EngineHumanItemCategory::Work => HumanItemCategory::Work,
-        EngineHumanItemCategory::Semantic => HumanItemCategory::Semantic,
-        EngineHumanItemCategory::Procedure => HumanItemCategory::Procedure,
-        EngineHumanItemCategory::Research => HumanItemCategory::Research,
-        EngineHumanItemCategory::RecoveryEvidence => HumanItemCategory::RecoveryEvidence,
-        EngineHumanItemCategory::Evidence => HumanItemCategory::Evidence,
-        EngineHumanItemCategory::Runtime => HumanItemCategory::Runtime,
-        EngineHumanItemCategory::Projection => HumanItemCategory::Projection,
-        EngineHumanItemCategory::SessionImport => HumanItemCategory::SessionImport,
-        EngineHumanItemCategory::SemanticDerivation => HumanItemCategory::SemanticDerivation,
     }
 }
 

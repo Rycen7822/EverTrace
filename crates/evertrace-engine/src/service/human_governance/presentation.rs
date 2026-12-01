@@ -48,31 +48,6 @@ pub struct WebProposalReview {
 const MAX_CONTENT_BYTES: usize = 32 * 1024;
 pub(super) const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 
-pub(super) fn display_name(value: &str) -> String {
-    value
-        .split(|ch: char| ch.is_whitespace() || ch.is_control())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub(super) fn capture_page(context: evertrace_store::CaptureCurrentContext) -> HumanPage {
-    let items = context
-        .items
-        .iter()
-        .map(|current| summary_fields(&current.selected, HumanSurface::Explorer))
-        .collect();
-    let (status, degraded_reasons) = failed_job_status(context.has_failed_job);
-    HumanPage {
-        diagnostics: None,
-        frontier: context.frontier,
-        status,
-        degraded_reasons,
-        items,
-        next_cursor: context.next_cursor,
-    }
-}
-
 impl HumanGovernanceService {
     pub async fn web_proposal_review(
         &self,
@@ -632,78 +607,6 @@ impl HumanGovernanceService {
             ),
         };
         Ok((Some(detail), readable_current))
-    }
-
-    pub(super) async fn semantic_details(
-        &self,
-        snapshot: &ProjectionSnapshot,
-        items: &mut [HumanSummary],
-    ) -> Result<(), HumanGovernanceError> {
-        if !items.iter().any(|item| {
-            matches!(
-                item.object_kind.as_str(),
-                "atom_revision"
-                    | "procedure_revision"
-                    | "core_membership"
-                    | "revision_proposal_revision"
-                    | "semantic_digest"
-            )
-        }) {
-            return Ok(());
-        }
-        let deadline = std::time::Instant::now() + READ_DEADLINE;
-        let index = export::presentation_index(snapshot, deadline)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        for item in items {
-            let Some(row) = snapshot.row(&item.stable_key) else {
-                continue;
-            };
-            if !matches!(
-                row.object_kind.as_deref(),
-                Some(
-                    "atom_revision"
-                        | "semantic_digest"
-                        | "procedure_revision"
-                        | "core_membership"
-                        | "revision_proposal_revision"
-                )
-            ) {
-                continue;
-            }
-            // Candidate and base have separate access decisions. A missing base
-            // must never change proposal eligibility or substitute the current revision.
-            match self
-                .readable_indexed_row(snapshot, row, &index, deadline)
-                .await
-            {
-                Ok(()) => {}
-                Err(export::Failure::Corrupt) => return Err(HumanGovernanceError::Store),
-                Err(error) => {
-                    item.proposal_review = None;
-                    item.semantic_detail = Some(unavailable(
-                        row.object_id.clone(),
-                        row.current_revision_id.clone(),
-                        access_state(error),
-                    ));
-                    continue;
-                }
-            }
-            if row.object_kind.as_deref() != Some("revision_proposal_revision") {
-                item.semantic_detail = Some(present(row)?);
-            }
-            if let Some(proposal) = &item.proposal {
-                item.proposal_base = self
-                    .read_proposal_base(
-                        snapshot,
-                        proposal.target_id,
-                        proposal.base_revision_id,
-                        deadline,
-                    )
-                    .await?
-                    .0;
-            }
-        }
-        Ok(())
     }
 }
 

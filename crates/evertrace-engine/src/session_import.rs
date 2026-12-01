@@ -3271,27 +3271,6 @@ pub(crate) fn validate_source_summary_receipts(
     Ok(receipts)
 }
 
-pub(crate) async fn blocked_source_rows(
-    writer: &WriterHandle,
-    report: Option<&HostProbeReport>,
-    snapshot: &evertrace_store::ProjectionSnapshot,
-    rows: &[&evertrace_store::ObjectRow],
-) -> Result<std::collections::BTreeSet<String>, SessionImportServiceError> {
-    if rows.len() > 64 {
-        return Err(SessionImportServiceError::Unavailable);
-    }
-    Ok(source_rows_read_assessment(
-        writer,
-        &crate::repository::RepositoryReadAuthority::observed(report),
-        &snapshot.rows,
-        rows,
-        None,
-        None,
-    )
-    .await?
-    .0)
-}
-
 /// Typed background admission for a bounded source observation cohort. Search
 /// and detail readers continue to use the row-based path below.
 pub(crate) async fn blocked_source_observations(
@@ -5169,9 +5148,16 @@ mod tests {
             .await
             .unwrap();
         let snapshot = writer.project().await.unwrap();
-        let rows = blocked_source_rows(&writer, None, &snapshot, &[])
-            .await
-            .unwrap();
+        let (rows, _) = source_rows_read_assessment(
+            &writer,
+            &crate::repository::RepositoryReadAuthority::observed(None),
+            &snapshot.rows,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(typed, rows);
         assert!(typed.is_empty());
         task.shutdown_and_join().await.unwrap();

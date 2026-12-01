@@ -68,7 +68,7 @@ Check that LLM processing is disabled; an existing file was not replaced. Then s
 ./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --daemon
 ```
 
-In a second terminal, run `./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor` or `--tui`.
+In a second terminal, run `./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor` or `--web`.
 
 The former Rust Web implementation and its uncommitted extensions have been rolled back. `--web` now starts the independent Python service when its matching optional component has been explicitly assembled.
 

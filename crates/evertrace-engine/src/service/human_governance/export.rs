@@ -634,7 +634,7 @@ fn select(
     let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
     for row in snapshot
         .data_rows()
-        .filter(|row| surface_matches(HumanSurface::Explorer, row))
+        .filter(|row| row.row_kind == ObjectRowKind::Data && row.row_class != Some(ObjectRowClass::Runtime))
     {
         check_deadline(deadline)?;
         for key in [
@@ -1414,7 +1414,7 @@ mod tests {
             row_id: format!("object:work:task:{id}"),
             row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
-            object_family: Some(ObjectFamily::Work),
+            object_family: Some(evertrace_store::ObjectFamily::Work),
             object_kind: Some("task".into()),
             object_id: Some(id.to_string()),
             current_revision_id: Some(task.revision_id.to_string()),

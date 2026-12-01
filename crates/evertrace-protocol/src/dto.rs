@@ -1,11 +1,11 @@
 use evertrace_domain::{
-    ids::{AtomId, AttemptId, JobId, ProcedureNegativeEvidenceId, RepositoryId, WorktreeId},
+    ids::{AtomId, AttemptId, JobId, ProcedureNegativeEvidenceId},
     procedure::{ProcedureDraft, ProcedureNegativeReviewStatus},
     purge::{ObjectDeletionTarget, ObjectReauthorizationRef},
     semantic::{
-        AtomDraft, AtomProposalPayload, CoreMembershipProposalPayload, GlobalSupportState,
+        AtomDraft, AtomProposalPayload, CoreMembershipProposalPayload,
         ProcedureProposalPayload, ProposalEligibility, ProposalOperation, ProposalPayload,
-        ProposalStatus, ProposalTargetId, ProposalTargetKind, SupportThresholdSnapshot,
+        ProposalStatus, ProposalTargetId, ProposalTargetKind,
     },
 };
 pub use evertrace_domain::{
@@ -21,17 +21,6 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_SIZE: usize = 1_048_576;
-pub fn proposal_payload_pretty_document(
-    payload: &ProposalPayload,
-) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(payload)
-}
-
-pub fn parse_proposal_payload_document(
-    document: &str,
-) -> Result<ProposalPayload, serde_json::Error> {
-    serde_json::from_str(document)
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,21 +64,6 @@ pub enum HealthMode {
 
 pub const HUMAN_PAGE_LIMIT: u16 = 64;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanSurface {
-    Inbox,
-    Explorer,
-    System,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanRelationKind {
-    ProposalEvidence,
-    SupportDependencies,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HumanReadRequest {
@@ -115,33 +89,11 @@ pub enum HumanReadRequest {
     Search {
         query: Box<evertrace_domain::query::HumanSearchQuery>,
     },
-    BrowseMemories {
-        query: evertrace_domain::query::MemoryBrowseQuery,
-        expected_frontier: Option<u64>,
-        after: Option<String>,
-        limit: u16,
-    },
     ReviewRecords {
         automatic: bool,
         expected_frontier: Option<u64>,
         after: Option<String>,
         limit: u16,
-    },
-    List {
-        surface: HumanSurface,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        system_selection: Option<HumanSystemListSelection>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        explorer_selection: Option<HumanExplorerListSelection>,
-        expected_frontier: Option<u64>,
-        after: Option<String>,
-        limit: u16,
-    },
-    Detail {
-        surface: HumanSurface,
-        object_ref: String,
-        expected_frontier: u64,
-        expected_revision_ref: Option<String>,
     },
     ProposalReview {
         proposal_id: RevisionProposalId,
@@ -255,38 +207,6 @@ pub enum HumanReadRequest {
         request_id: RequestId,
         query: WebManagementOutcomeQuery,
     },
-    Related {
-        relation: HumanRelationKind,
-        source_stable_key: String,
-        expected_source_revision_ref: String,
-        expected_frontier: u64,
-        after: Option<String>,
-        limit: u16,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanSystemListSelection {
-    Jobs,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanExplorerListSelection {
-    Memories,
-    Capture,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProposalHumanDecision {
-    Accept,
-    EditAndAccept,
-    Reauthorize,
-    MergeAndAccept,
-    Defer,
-    Reject,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -296,19 +216,6 @@ pub enum NegativeReviewDecision {
     DismissAttribution,
     ConfirmHarm,
     RequestRevision,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanUnavailableAction {
-    SupportGovernance,
-    SegmentationCorrection,
-    LaneCorrection,
-    ResumeCorrection,
-    LineageCorrection,
-    ForgetOrPurge,
-    ConfigurationWrite,
-    BackupRestoreOrGc,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -370,34 +277,6 @@ pub enum HumanActionRequest {
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
     },
-    Proposal {
-        proposal_id: RevisionProposalId,
-        expected_revision_id: RevisionId,
-        expected_fingerprint: String,
-        decision: ProposalHumanDecision,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        edited_payload: Option<Box<ProposalPayload>>,
-    },
-    NegativeReview {
-        negative_evidence_id: ProcedureNegativeEvidenceId,
-        expected_review_revision_id: RevisionId,
-        decision: NegativeReviewDecision,
-    },
-    SupportReplacement {
-        expected_validation_revision_id: RevisionId,
-        edited_payload: Box<ProposalPayload>,
-    },
-    SupportDeprecate {
-        expected_validation_revision_id: RevisionId,
-        reason: String,
-    },
-    ResolveCompetingSelected {
-        expected_group_revision_id: RevisionId,
-        chosen_attempt_id: AttemptId,
-    },
-    MarkNewAttempt {
-        expected_attempt_revision_id: RevisionId,
-    },
     ForgetObject {
         target: ObjectDeletionTarget,
         expected_revision_ids: Vec<RevisionId>,
@@ -420,9 +299,6 @@ pub enum HumanActionRequest {
     CollectGarbage,
     VerifyBackup {
         backup_job_id: JobId,
-    },
-    Unavailable {
-        action: HumanUnavailableAction,
     },
 }
 
@@ -607,75 +483,6 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanSnapshotStatus {
-    Ready,
-    Degraded,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanDegradedReason {
-    CurrentJobFailed,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanItemKind {
-    Generic,
-    RevisionProposal,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanRowClass {
-    Object,
-    Runtime,
-    Projection,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanObjectFamily {
-    Evidence,
-    Work,
-    Atom,
-    Procedure,
-    RevisionProposal,
-    Runtime,
-    Projection,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanItemCategory {
-    Proposal,
-    ProposalRevision,
-    Support,
-    NegativeReview,
-    SegmentationCorrection,
-    RecoveryCorrection,
-    Assignment,
-    CompetingResolution,
-    AttemptResume,
-    LaneLifecycle,
-    CaptureIntegrity,
-    WorktreeLineage,
-    ReviewHold,
-    Repository,
-    Work,
-    Semantic,
-    Procedure,
-    Research,
-    RecoveryEvidence,
-    Evidence,
-    Runtime,
-    Projection,
-    SessionImport,
-    SemanticDerivation,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanProposalMetadata {
@@ -701,26 +508,6 @@ pub struct HumanProposalReview {
     pub reauthorization: Option<ObjectReauthorizationRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_coverage: Option<evertrace_domain::inventory::CapabilityCoverageSummary>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanSupportDetail {
-    pub support_contract_revision_id: RevisionId,
-    pub successor_ref: String,
-    pub validation_revision_id: RevisionId,
-    pub state: GlobalSupportState,
-    pub dependency_generation: u64,
-    pub provenance_degraded: bool,
-    pub threshold: SupportThresholdSnapshot,
-    pub support_revision_refs: Vec<RevisionId>,
-    pub authorization_revision_refs: Vec<RevisionId>,
-    pub surviving_support_refs: Vec<RevisionId>,
-    pub invalid_or_missing_refs: Vec<RevisionId>,
-    pub trigger_refs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_replacement_payload: Option<Box<ProposalPayload>>,
-    pub deprecate_available: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -777,43 +564,6 @@ pub struct HumanRepositoryPurgePreview {
     pub dependent_procedure_review_hold_count: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanSnapshotItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reading_preview: Option<HumanMemoryPreview>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semantic_detail: Option<HumanSemanticDetail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proposal_base: Option<HumanSemanticDetail>,
-    pub item_kind: HumanItemKind,
-    pub proposal: Option<HumanProposalMetadata>,
-    pub proposal_review: Option<HumanProposalReview>,
-    pub support_detail: Option<HumanSupportDetail>,
-    pub competing_detail: Option<HumanCompetingDetail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forget_preview: Option<Box<HumanForgetPreview>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repository_purge_preview: Option<Box<HumanRepositoryPurgePreview>>,
-    pub negative_review: Option<HumanNegativeReviewMetadata>,
-    pub system_detail: Option<HumanSystemDetail>,
-    pub stable_key: String,
-    pub row_class: HumanRowClass,
-    pub family: HumanObjectFamily,
-    pub category: HumanItemCategory,
-    pub object_kind: String,
-    pub object_ref: Option<String>,
-    pub revision_ref: Option<String>,
-    pub lifecycle: Option<String>,
-    pub epistemic: Option<String>,
-    pub authority: Option<String>,
-    pub publication_state: Option<String>,
-    pub support_state: Option<String>,
-    pub scope_ref: Option<String>,
-    pub native_event_time_us: Option<i64>,
-    pub source_event_seq: u64,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HumanJobState {
@@ -836,176 +586,6 @@ pub enum HumanJobTerminalReason {
     IntegrityFailure,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanJobBudget {
-    pub max_items: u32,
-    pub max_bytes: Option<u64>,
-    pub max_input_tokens: Option<u64>,
-    pub max_output_tokens: Option<u64>,
-    pub max_calls: Option<u32>,
-    pub max_wall_time_ms: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanBackupTableState {
-    pub version: Option<u64>,
-    pub frontier: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanBackupValidationResult {
-    VerifiedBeforePublish,
-    VerifyJobPassed,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanBackupSummary {
-    pub frontier: u64,
-    pub journal: HumanBackupTableState,
-    pub objects: HumanBackupTableState,
-    pub relations: Option<HumanBackupTableState>,
-    pub search: Option<HumanBackupTableState>,
-    pub committed_source_watermark_count: u32,
-    pub spool_source_watermark_count: u32,
-    pub live_cas_count: u32,
-    pub spool_cas_count: u32,
-    pub spool_file_count: u32,
-    pub spool_generation_count: u32,
-    pub normal_spool_frame_count: u32,
-    pub isolated_spool_frame_count: u32,
-    pub emergency_gap_count: u32,
-    pub quarantine_count: u32,
-    pub runtime_outbox_watermark: u64,
-    pub index_generation: u64,
-    pub compiler_watermark: u64,
-    pub effective_config_hash: [u8; 32],
-    pub runtime_generation: u64,
-    pub hook_current_generation: Option<u64>,
-    pub hook_retained_generations: Vec<u64>,
-    pub hook_pin_count: u32,
-    pub session_pinned_hook_artifact_count: u32,
-    pub object_deletion_generation: u64,
-    pub repository_purge_generation: u64,
-    pub file_count: u32,
-    pub total_bytes: u64,
-    pub required_space_bytes: u64,
-    pub available_space_bytes_at_preflight: u64,
-    pub validation_result: HumanBackupValidationResult,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanJobDetail {
-    /// Current capability only; never an execution audit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_history_cleanup_availability: Option<HumanNativeHistoryCleanupAvailability>,
-    pub job_id: JobId,
-    pub target_revision: String,
-    pub target_watermark: u64,
-    pub target_generation: u64,
-    pub job_kind: String,
-    pub algorithm_revision: String,
-    pub model_id: Option<String>,
-    pub priority: i16,
-    pub state: HumanJobState,
-    pub attempt: u32,
-    pub backoff_until_us: Option<i64>,
-    pub lease_until_us: Option<i64>,
-    pub config_hash: [u8; 32],
-    pub budget: HumanJobBudget,
-    pub terminal_reason: Option<HumanJobTerminalReason>,
-    pub terminal_result_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup_summary: Option<HumanBackupSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gc_summary: Option<HumanGcSummary>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanNativeHistoryCleanupAvailability {
-    ExternalReaderExclusionUnverified,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanGcSummary {
-    pub examined_files: u32,
-    pub marked_candidates: u32,
-    pub deleted_count: u32,
-    pub deleted_bytes: u64,
-    pub unknown_count: u32,
-    pub mark_watermark: u64,
-    pub sweep_watermark: u64,
-    pub checksum: String,
-    pub conservative_prune: Vec<HumanConservativePruneResult>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanConservativePruneResult {
-    pub table: String,
-    pub bytes_removed: Option<u64>,
-    pub old_versions: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HumanSystemDetail {
-    Repository {
-        repository_id: RepositoryId,
-        repository_revision: u32,
-        user_disabled: bool,
-        trust_revoked: bool,
-        revalidated_inventory_ref: Option<JobId>,
-        worktree_id: Option<WorktreeId>,
-    },
-    CapabilityInventory {
-        job_id: JobId,
-        repository_id: RepositoryId,
-        repository_revision: u32,
-        worktree_id: WorktreeId,
-        cwd: String,
-        state: String,
-        source_count: Option<u32>,
-        signature_count: Option<u32>,
-        unobserved_source_count: Option<u32>,
-        unknown_contract_count: Option<u32>,
-        asset_names: Vec<String>,
-    },
-    SessionImport {
-        session_id: String,
-        source_instance_id: String,
-        body_state: String,
-        access: String,
-        workspace: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        repository_read_restrictions: Option<Vec<RepositoryId>>,
-    },
-    Job {
-        detail: Box<HumanJobDetail>,
-    },
-    Config {
-        config_version: u32,
-        effective_config_hash: [u8; 32],
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reload: Option<ConfigReloadAudit>,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfigReloadAudit {
-    pub previous_config_hash: [u8; 32],
-    pub outcome: ConfigReloadOutcome,
-    pub source: ConfigReloadSource,
-    pub actor: String,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigReloadOutcome {
@@ -1025,14 +605,6 @@ pub enum ConfigReloadSource {
     Web,
 }
 
-impl ConfigReloadAudit {
-    fn validate(&self) -> bool {
-        !self.actor.is_empty()
-            && self.actor.len() <= 128
-            && !self.actor.chars().any(char::is_control)
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NegativeReviewEvidence {
@@ -1046,15 +618,6 @@ pub struct NegativeReviewEvidence {
 pub struct NegativeReviewEvidenceChoice {
     pub decision: NegativeReviewDecision,
     pub result_revisions: Vec<RevisionId>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanNegativeReviewMetadata {
-    pub negative_evidence_id: ProcedureNegativeEvidenceId,
-    pub current_review_revision_id: RevisionId,
-    pub status: ProcedureNegativeReviewStatus,
-    pub available_decisions: Vec<NegativeReviewDecision>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1109,32 +672,8 @@ pub enum HumanGovernanceResponse {
     ReviewRecords {
         page: Box<evertrace_domain::query::ReviewRecords>,
     },
-    MemoryPage {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diagnostics: Option<Box<HumanDiagnostics>>,
-        frontier: u64,
-        status: HumanSnapshotStatus,
-        degraded_reasons: Vec<HumanDegradedReason>,
-        items: Vec<HumanSnapshotItem>,
-        next_cursor: Option<String>,
-        query: evertrace_domain::query::MemoryBrowseQuery,
-        total_count: Option<u64>,
-        matching_count: Option<u64>,
-        scope_available: bool,
-        counts_complete: bool,
-        unresolved_scope_count: u64,
-    },
     Export {
         result: HumanExportResult,
-    },
-    Snapshot {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diagnostics: Option<Box<HumanDiagnostics>>,
-        frontier: u64,
-        status: HumanSnapshotStatus,
-        degraded_reasons: Vec<HumanDegradedReason>,
-        items: Vec<HumanSnapshotItem>,
-        next_cursor: Option<String>,
     },
     ProposalCreationScope {
         available: bool,
@@ -1439,18 +978,6 @@ impl HumanReadRequest {
                         .is_none_or(|v| !v.is_empty() && v.len() <= 4096)
             }
             Self::Search { query } => query.validate().is_ok(),
-            Self::BrowseMemories {
-                query,
-                expected_frontier,
-                after,
-                limit,
-            } => {
-                query.validate().is_ok()
-                    && (1..=HUMAN_PAGE_LIMIT).contains(limit)
-                    && after
-                        .as_ref()
-                        .is_none_or(|value| value.len() <= 2048 && expected_frontier.is_some())
-            }
             Self::ReviewRecords {
                 automatic,
                 expected_frontier,
@@ -1467,24 +994,6 @@ impl HumanReadRequest {
                         valid_ref(value) && value.len() <= max_cursor && expected_frontier.is_some()
                     })
             }
-            Self::List {
-                surface,
-                system_selection,
-                explorer_selection,
-                after,
-                limit,
-                ..
-            } => {
-                (system_selection.is_none() || *surface == HumanSurface::System)
-                    && (explorer_selection.is_none() || *surface == HumanSurface::Explorer)
-                    && (1..=HUMAN_PAGE_LIMIT).contains(limit)
-                    && after.as_deref().is_none_or(valid_ref)
-            }
-            Self::Detail {
-                object_ref,
-                expected_revision_ref,
-                ..
-            } => valid_ref(object_ref) && expected_revision_ref.as_deref().is_none_or(valid_ref),
             Self::WebCreationScope {
                 expected_frontier, ..
             }
@@ -1565,18 +1074,6 @@ impl HumanReadRequest {
                     && (1..=262_144).contains(length)
             }
             Self::WebManagementOutcome { query, .. } => query.validate(),
-            Self::Related {
-                source_stable_key,
-                expected_source_revision_ref,
-                after,
-                limit,
-                ..
-            } => {
-                valid_ref(source_stable_key)
-                    && valid_ref(expected_source_revision_ref)
-                    && (1..=HUMAN_PAGE_LIMIT).contains(limit)
-                    && after.as_deref().is_none_or(valid_ref)
-            }
         }
     }
 }
@@ -1611,48 +1108,17 @@ impl HumanActionRequest {
                     && valid_hex(&review.expected_digest)
             }
             Self::WebProposalDisposition { review, .. } => valid_hex(&review.expected_digest),
-            Self::Proposal {
-                expected_fingerprint,
-                decision,
-                edited_payload,
-                ..
-            } => {
-                valid_hex(expected_fingerprint)
-                    && match decision {
-                        ProposalHumanDecision::EditAndAccept => edited_payload.is_some(),
-                        ProposalHumanDecision::Reauthorize => edited_payload.is_none(),
-                        ProposalHumanDecision::Accept
-                        | ProposalHumanDecision::MergeAndAccept
-                        | ProposalHumanDecision::Defer
-                        | ProposalHumanDecision::Reject => edited_payload.is_none(),
-                    }
-            }
-            Self::NegativeReview { .. }
-            | Self::WebNegativeRevision { .. }
+            Self::WebNegativeRevision { .. }
             | Self::WebProcedureSuspend { .. }
             | Self::WebMarkNewAttempt { .. }
             | Self::WebResolveCompeting { .. } => true,
             Self::WebNegativeReview { decision, .. } => {
                 *decision != NegativeReviewDecision::RequestRevision
             }
-            Self::SupportReplacement { edited_payload, .. } => {
-                matches!(
-                    edited_payload.as_ref(),
-                    ProposalPayload::Atom(payload)
-                        if matches!(payload.as_ref(), AtomProposalPayload::Replace { .. })
-                ) || matches!(
-                    edited_payload.as_ref(),
-                    ProposalPayload::Procedure(payload)
-                        if matches!(payload.as_ref(), ProcedureProposalPayload::Replace { .. })
-                )
-            }
             Self::WebSupportReplace {
                 support_revisions, ..
             } => valid_web_support_revisions(support_revisions),
-            Self::SupportDeprecate { reason, .. } | Self::WebSupportDeprecate { reason, .. } => {
-                valid_support_deprecation_reason(reason)
-            }
-            Self::ResolveCompetingSelected { .. } | Self::MarkNewAttempt { .. } => true,
+            Self::WebSupportDeprecate { reason, .. } => valid_support_deprecation_reason(reason),
             Self::ForgetObject {
                 expected_revision_ids,
                 expected_deletion_generation,
@@ -1697,7 +1163,6 @@ impl HumanActionRequest {
                         }
                     }
             }
-            Self::Unavailable { .. } => true,
         }
     }
 }
@@ -1841,91 +1306,6 @@ impl HumanGovernanceResponse {
                         result.status,
                         HumanExportStatus::Published | HumanExportStatus::PublicationUncertain
                     ) || result.path.is_some() || result.export_id.is_some())
-            }
-            Self::MemoryPage {
-                diagnostics,
-                frontier,
-                status,
-                degraded_reasons,
-                items,
-                next_cursor,
-                query,
-                total_count,
-                matching_count,
-                scope_available,
-                counts_complete,
-                unresolved_scope_count,
-            } => {
-                use evertrace_domain::query::{MemoryBrowseCursor, MemoryBrowseOrder};
-                let newest = matches!(
-                    query.order,
-                    MemoryBrowseOrder::RecordedNewest | MemoryBrowseOrder::EventNewest
-                );
-                let rank = |item: &HumanSnapshotItem| {
-                    let event = if query.order.uses_event_time() {
-                        i128::from(item.native_event_time_us?)
-                    } else {
-                        0
-                    };
-                    let seq = i128::from(item.source_event_seq);
-                    Some((
-                        if newest { -event } else { event },
-                        if newest { -seq } else { seq },
-                        item.stable_key.clone(),
-                    ))
-                };
-                query.validate().is_ok()
-                    && items.iter().all(|item| rank(item).is_some())
-                    && if *scope_available {
-                        total_count
-                            .zip(*matching_count)
-                            .is_some_and(|(total, matching)| {
-                                matching <= total && items.len() as u64 <= matching
-                            })
-                            && (!*counts_complete
-                                || query.selection
-                                    == evertrace_domain::query::MemoryScopeSelection::All
-                                || *unresolved_scope_count == 0)
-                    } else {
-                        !*counts_complete
-                            && total_count.is_none()
-                            && matching_count.is_none()
-                            && items.is_empty()
-                            && next_cursor.is_none()
-                    }
-                    && valid_human_page(diagnostics, status, degraded_reasons, items, next_cursor)
-                    && items.windows(2).all(|pair| rank(&pair[0]) < rank(&pair[1]))
-                    && items
-                        .iter()
-                        .map(|item| &item.stable_key)
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len()
-                        == items.len()
-                    && next_cursor.as_ref().is_none_or(|raw| {
-                        raw.len() <= 2048
-                            && serde_json::from_str::<MemoryBrowseCursor>(raw).is_ok_and(|cursor| {
-                                cursor.validate_for(query).is_ok()
-                                    && cursor.frontier == *frontier
-                                    && items.last().is_some_and(|last| {
-                                        last.stable_key == cursor.row_id
-                                            && last.source_event_seq == cursor.source_event_seq
-                                            && last.native_event_time_us == cursor.event_time_us
-                                    })
-                            })
-                    })
-            }
-            Self::Snapshot {
-                diagnostics,
-                status,
-                degraded_reasons,
-                items,
-                next_cursor,
-                ..
-            } => {
-                valid_human_page(diagnostics, status, degraded_reasons, items, next_cursor)
-                    && items
-                        .windows(2)
-                        .all(|pair| pair[0].stable_key < pair[1].stable_key)
             }
             Self::ProposalReview {
                 frontier,
@@ -2124,37 +1504,6 @@ pub enum HumanSemanticContent {
 
 pub use evertrace_domain::query::HumanContentState;
 
-#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanMemoryPreview {
-    pub state: HumanContentState,
-    pub title: Option<String>,
-    pub excerpt: Option<String>,
-    pub origin: Option<evertrace_domain::query::MemorySummaryOrigin>,
-    pub truncated: bool,
-}
-impl HumanMemoryPreview {
-    fn validate(&self) -> bool {
-        if self.state == HumanContentState::Ready {
-            self.title.as_ref().is_none_or(|value| {
-                !value.trim().is_empty()
-                    && value.len() <= 512
-                    && !value.chars().any(char::is_control)
-            }) && (self.title.is_some() || self.excerpt.is_some())
-                && self
-                    .excerpt
-                    .as_ref()
-                    .is_none_or(|value| !value.is_empty() && value.len() <= 1024)
-                && self.origin.is_some()
-        } else {
-            self.title.is_none()
-                && self.excerpt.is_none()
-                && self.origin.is_none()
-                && !self.truncated
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanSemanticDetail {
@@ -2306,149 +1655,6 @@ impl HumanSemanticDetail {
     }
 }
 
-impl HumanSnapshotItem {
-    fn validate(&self) -> bool {
-        if !self.reading_preview.as_ref().is_none_or(|preview| {
-            preview.validate()
-                && matches!(
-                    self.object_kind.as_str(),
-                    "semantic_digest"
-                        | "atom_revision"
-                        | "procedure_revision"
-                        | "core_membership"
-                        | "revision_proposal_revision"
-                        | "work_episode"
-                )
-        }) {
-            return false;
-        }
-        self.semantic_detail.as_ref().is_none_or(|detail| {
-            detail.validate()
-                && detail.object_ref == self.object_ref
-                && detail.revision_ref == self.revision_ref
-                && detail.content.as_ref().is_none_or(|content| match content {
-                    HumanSemanticContent::Digest(_) => self.object_kind == "semantic_digest",
-                    HumanSemanticContent::Atom(_) => self.object_kind == "atom_revision",
-                    HumanSemanticContent::Procedure(_) => self.object_kind == "procedure_revision",
-                    HumanSemanticContent::CoreMembership(_) => {
-                        self.object_kind == "core_membership"
-                    }
-                })
-        }) && self.proposal_base.as_ref().is_none_or(|detail| {
-            self.proposal.as_ref().is_some_and(|proposal| {
-                detail.matches_proposal_base(proposal.base_revision_id, proposal.target_id)
-            })
-        }) && ((self.item_kind == HumanItemKind::RevisionProposal) == self.proposal.is_some())
-            && ((self.category == HumanItemCategory::NegativeReview)
-                == self.negative_review.is_some())
-            && self.proposal.as_ref().is_none_or(|proposal| {
-                proposal.validate()
-                    && self.object_ref.as_deref() == Some(proposal.proposal_id.to_string().as_str())
-                    && self.revision_ref.as_deref()
-                        == Some(proposal.current_revision_id.to_string().as_str())
-            })
-            && self.proposal_review.as_ref().is_none_or(|review| {
-                let Some(summary) = self.proposal.as_ref() else {
-                    return false;
-                };
-                let proposal = &review.proposal;
-                review.validate()
-                    && proposal.proposal_id == summary.proposal_id
-                    && proposal.proposal_revision_id == summary.current_revision_id
-                    && evertrace_domain::evidence::hex(&proposal.fingerprint) == summary.fingerprint
-                    && proposal.target_kind == summary.target_kind
-                    && proposal.target_id == summary.target_id
-                    && proposal.operation == summary.operation
-                    && proposal.base_revision_id == summary.base_revision_id
-                    && proposal.source_cohort_refs == summary.source_cohort_refs
-                    && proposal.eligibility == summary.eligibility
-                    && proposal.status == summary.status
-            })
-            && self
-                .support_detail
-                .as_ref()
-                .is_none_or(|detail| detail.validate(self))
-            && self.competing_detail.as_ref().is_none_or(|detail| {
-                self.category == HumanItemCategory::CompetingResolution
-                    && self.object_kind == "competing_attempt_group"
-                    && self.revision_ref.as_deref()
-                        == Some(detail.expected_group_revision_id.to_string().as_str())
-                    && detail.validate()
-            })
-            && self.forget_preview.as_ref().is_none_or(|preview| {
-                preview.deletion_generation > 0
-                    && !preview.exact_revision_ids.is_empty()
-                    && preview.exact_revision_ids.len() <= 256
-                    && preview
-                        .exact_revision_ids
-                        .windows(2)
-                        .all(|pair| pair[0] < pair[1])
-                    && preview
-                        .exact_revision_ids
-                        .binary_search(&preview.current_revision_id)
-                        .is_ok()
-                    && self.revision_ref.as_deref()
-                        == Some(preview.current_revision_id.to_string().as_str())
-                    && self.object_ref.as_deref() == Some(preview.target.object_ref().as_str())
-            })
-            && self
-                .repository_purge_preview
-                .as_ref()
-                .is_none_or(|preview| {
-                    preview.repository_revision > 0
-                        && preview.deletion_generation > 0
-                        && self.object_kind == "repository"
-                        && self.object_ref.as_deref()
-                            == Some(preview.repository_id.to_string().as_str())
-                        && self.revision_ref.as_deref()
-                            == Some(
-                                format!(
-                                    "{}@{}",
-                                    preview.repository_id, preview.repository_revision
-                                )
-                                .as_str(),
-                            )
-                })
-            && self.negative_review.as_ref().is_none_or(|review| {
-                self.revision_ref.as_deref()
-                    == Some(review.current_review_revision_id.to_string().as_str())
-                    && (!matches!(
-                        review.status,
-                        ProcedureNegativeReviewStatus::Upheld
-                            | ProcedureNegativeReviewStatus::Dismissed
-                            | ProcedureNegativeReviewStatus::Superseded
-                    ) || review.available_decisions.is_empty())
-                    && review.available_decisions.len() <= 4
-                    && review
-                        .available_decisions
-                        .windows(2)
-                        .all(|pair| pair[0] < pair[1])
-            })
-            && self
-                .system_detail
-                .as_ref()
-                .is_none_or(|detail| detail.validate(self))
-            && valid_ref(&self.stable_key)
-            && valid_short(&self.object_kind)
-            && self.source_event_seq > 0
-            && family_matches_class(self.row_class, self.family)
-            && category_matches(self)
-            && [
-                self.object_ref.as_deref(),
-                self.revision_ref.as_deref(),
-                self.lifecycle.as_deref(),
-                self.epistemic.as_deref(),
-                self.authority.as_deref(),
-                self.publication_state.as_deref(),
-                self.support_state.as_deref(),
-                self.scope_ref.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .all(valid_ref)
-    }
-}
-
 fn plain_accept_eligible(proposal: &RevisionProposal) -> bool {
     proposal.status.is_open()
         && proposal.eligibility != ProposalEligibility::AutoEligibleFull
@@ -2470,439 +1676,6 @@ fn plain_accept_eligible(proposal: &RevisionProposal) -> bool {
             ),
             ProposalPayload::ReservedTarget { .. } => false,
         }
-}
-
-impl HumanSupportDetail {
-    fn validate(&self, item: &HumanSnapshotItem) -> bool {
-        let sorted_unique = |values: &[RevisionId]| values.windows(2).all(|pair| pair[0] < pair[1]);
-        let mut classified = self.surviving_support_refs.clone();
-        classified.extend(&self.invalid_or_missing_refs);
-        classified.sort();
-        let support_sufficient = self.surviving_support_refs.len()
-            >= usize::from(self.threshold.minimum_surviving_support);
-        let state_consistent = match self.state {
-            GlobalSupportState::Valid => {
-                support_sufficient
-                    && self.provenance_degraded == !self.invalid_or_missing_refs.is_empty()
-            }
-            GlobalSupportState::Insufficient => !support_sufficient,
-            GlobalSupportState::Invalidated => self.threshold.require_authorization,
-            GlobalSupportState::RevalidationPending => true,
-        };
-        item.row_class == HumanRowClass::Object
-            && item.family == HumanObjectFamily::Atom
-            && matches!(
-                item.category,
-                HumanItemCategory::Support | HumanItemCategory::Semantic
-            )
-            && item.object_kind == "global_support_validation"
-            && item.lifecycle.as_deref()
-                == Some(match self.state {
-                    GlobalSupportState::Valid => "valid",
-                    GlobalSupportState::RevalidationPending => "revalidation_pending",
-                    GlobalSupportState::Insufficient => "insufficient",
-                    GlobalSupportState::Invalidated => "invalidated",
-                })
-            && item.object_ref.as_deref()
-                == Some(self.support_contract_revision_id.to_string().as_str())
-            && item.revision_ref.as_deref()
-                == Some(self.validation_revision_id.to_string().as_str())
-            && valid_ref(&self.successor_ref)
-            && self.dependency_generation > 0
-            && self.threshold.validate().is_ok()
-            && !self.support_revision_refs.is_empty()
-            && self.support_revision_refs.len() <= 256
-            && self.authorization_revision_refs.len() <= 256
-            && self.surviving_support_refs.len() <= 256
-            && self.invalid_or_missing_refs.len() <= 256
-            && self.trigger_refs.len() <= 256
-            && sorted_unique(&self.support_revision_refs)
-            && sorted_unique(&self.authorization_revision_refs)
-            && sorted_unique(&self.surviving_support_refs)
-            && sorted_unique(&self.invalid_or_missing_refs)
-            && self.trigger_refs.windows(2).all(|pair| pair[0] < pair[1])
-            && self.trigger_refs.iter().all(|value| valid_ref(value))
-            && usize::from(self.threshold.minimum_surviving_support)
-                <= self.support_revision_refs.len()
-            && (!self.threshold.require_authorization
-                || !self.authorization_revision_refs.is_empty())
-            && state_consistent
-            && self.surviving_support_refs.iter().all(|reference| {
-                self.support_revision_refs.contains(reference)
-                    && !self.invalid_or_missing_refs.contains(reference)
-            })
-            && self
-                .invalid_or_missing_refs
-                .iter()
-                .all(|reference| self.support_revision_refs.contains(reference))
-            && (self.state == GlobalSupportState::RevalidationPending
-                || classified == self.support_revision_refs)
-            && self.initial_replacement_payload.as_ref().is_none_or(|payload| {
-                self.state != GlobalSupportState::Valid
-                    && (matches!(
-                        payload.as_ref(),
-                        ProposalPayload::Atom(value)
-                            if matches!(value.as_ref(), AtomProposalPayload::Replace { .. })
-                    ) || matches!(
-                        payload.as_ref(),
-                        ProposalPayload::Procedure(value)
-                            if matches!(value.as_ref(), ProcedureProposalPayload::Replace { .. })
-                    ))
-            })
-            && (!self.deprecate_available
-                || self.state != GlobalSupportState::Valid
-                    && matches!(
-                        self.initial_replacement_payload.as_deref(),
-                        Some(ProposalPayload::Atom(payload))
-                            if matches!(payload.as_ref(), AtomProposalPayload::Replace { .. })
-                    ))
-    }
-}
-
-impl HumanSystemDetail {
-    fn validate(&self, item: &HumanSnapshotItem) -> bool {
-        if matches!(self, Self::Job { .. } | Self::Config { .. })
-            && (item.row_class != HumanRowClass::Runtime
-                || item.family != HumanObjectFamily::Runtime
-                || item.category != HumanItemCategory::Runtime
-                || item.object_kind != "runtime_event"
-                || item.object_ref.is_some()
-                || item.revision_ref.is_some())
-        {
-            return false;
-        }
-        match self {
-            Self::Repository {
-                repository_id,
-                repository_revision,
-                ..
-            } => {
-                item.object_kind == "repository"
-                    && *repository_revision > 0
-                    && item.object_ref.as_deref() == Some(repository_id.to_string().as_str())
-            }
-            Self::CapabilityInventory {
-                job_id,
-                repository_id: _,
-                repository_revision,
-                worktree_id: _,
-                cwd,
-                state,
-                source_count,
-                signature_count,
-                unobserved_source_count,
-                unknown_contract_count,
-                asset_names,
-            } => {
-                item.object_kind == "capability_inventory"
-                    && *repository_revision > 0
-                    && item.object_ref.as_deref() == Some(job_id.to_string().as_str())
-                    && cwd.starts_with('/')
-                    && cwd.len() <= 4096
-                    && !cwd.chars().any(char::is_control)
-                    && matches!(
-                        state.as_str(),
-                        "recorded"
-                            | "ready"
-                            | "stale"
-                            | "disabled"
-                            | "revoked"
-                            | "purged"
-                            | "unobserved"
-                    )
-                    && asset_names.len() <= 16
-                    && asset_names.iter().all(|name| valid_short(name))
-                    && (state == "ready"
-                        || source_count.is_none()
-                            && signature_count.is_none()
-                            && unobserved_source_count.is_none()
-                            && unknown_contract_count.is_none()
-                            && asset_names.is_empty())
-            }
-            Self::Job { detail } => {
-                let HumanJobDetail {
-                    job_id,
-                    target_revision,
-                    target_generation,
-                    job_kind,
-                    algorithm_revision,
-                    model_id,
-                    state,
-                    attempt,
-                    backoff_until_us,
-                    lease_until_us,
-                    budget,
-                    terminal_reason,
-                    terminal_result_ref,
-                    backup_summary,
-                    gc_summary,
-                    ..
-                } = detail.as_ref();
-                let terminal = terminal_reason.is_some();
-                item.stable_key == format!("runtime:job:{job_id}")
-                    && [
-                        target_revision.as_str(),
-                        job_kind.as_str(),
-                        algorithm_revision.as_str(),
-                    ]
-                    .into_iter()
-                    .all(valid_ref)
-                    && model_id.as_deref().is_none_or(valid_ref)
-                    && terminal_result_ref.as_deref().is_none_or(valid_ref)
-                    && *target_generation > 0
-                    && *attempt > 0
-                    && backoff_until_us.is_none_or(|value| value >= 0)
-                    && lease_until_us.is_none_or(|value| value > 0)
-                    && (*state == HumanJobState::Leased) == lease_until_us.is_some()
-                    && matches!(state, HumanJobState::Queued | HumanJobState::Leased) != terminal
-                    && (*state == HumanJobState::Succeeded)
-                        == (*terminal_reason == Some(HumanJobTerminalReason::Completed))
-                    && (*state == HumanJobState::Failed)
-                        == terminal_reason
-                            .is_some_and(|reason| reason != HumanJobTerminalReason::Completed)
-                    && (terminal_result_ref.is_none() || terminal)
-                    && backup_summary.as_ref().is_none_or(|summary| {
-                        *state == HumanJobState::Succeeded
-                            && *terminal_reason == Some(HumanJobTerminalReason::Completed)
-                            && match summary.validation_result {
-                                HumanBackupValidationResult::VerifiedBeforePublish => {
-                                    job_kind == "quiesced_backup_create_v1"
-                                }
-                                HumanBackupValidationResult::VerifyJobPassed => {
-                                    job_kind == "quiesced_backup_verify_v1"
-                                }
-                            }
-                            && summary.validate()
-                    })
-                    && budget.validate()
-                    && gc_summary.as_ref().is_none_or(|summary| {
-                        job_kind == "two_pass_gc_v1"
-                            && valid_hex(&summary.checksum)
-                            && summary.mark_watermark <= summary.sweep_watermark
-                            && summary.marked_candidates <= summary.examined_files
-                            && summary.examined_files <= budget.max_items
-                            && summary.deleted_count <= summary.marked_candidates
-                            && summary.unknown_count <= summary.marked_candidates
-                            && summary
-                                .deleted_count
-                                .checked_add(summary.unknown_count)
-                                .is_some_and(|count| count <= summary.marked_candidates)
-                            && summary.conservative_prune.len() <= 4
-                            && summary.conservative_prune.iter().all(|result| {
-                                valid_short(&result.table)
-                                    && result.bytes_removed.is_some()
-                                        == result.old_versions.is_some()
-                            })
-                            && (*state != HumanJobState::Succeeded
-                                || (summary.unknown_count == 0
-                                    && summary.conservative_prune.len() == 4
-                                    && summary
-                                        .conservative_prune
-                                        .iter()
-                                        .all(|result| result.bytes_removed.is_some())))
-                    })
-            }
-            Self::SessionImport {
-                session_id,
-                source_instance_id,
-                body_state,
-                access,
-                workspace,
-                repository_read_restrictions,
-            } => {
-                valid_ref(session_id)
-                    && repository_read_restrictions.as_ref().is_none_or(|ids| {
-                        ids.len() <= 16 && ids.windows(2).all(|pair| pair[0] < pair[1])
-                    })
-                    && valid_ref(source_instance_id)
-                    && item.object_kind == "session_import_current"
-                    && matches!(
-                        body_state.as_str(),
-                        "NotImported"
-                            | "Queued"
-                            | "Importing"
-                            | "Imported"
-                            | "BlockedUntrusted"
-                            | "BlockedUnapproved"
-                            | "BlockedScopeUnresolved"
-                            | "Partial"
-                            | "Failed"
-                            | "SourceReplaced"
-                    )
-                    && matches!(access.as_str(), "None" | "Approved" | "Revoked")
-                    && matches!(
-                        workspace.as_str(),
-                        "Repository" | "NonRepository" | "Ambiguous" | "Unavailable"
-                    )
-            }
-            Self::Config {
-                config_version,
-                reload,
-                ..
-            } => {
-                *config_version > 0
-                    && match item.stable_key.as_str() {
-                        "runtime:config:current" => reload.as_ref().is_none_or(|detail| {
-                            detail.outcome == ConfigReloadOutcome::Applied && detail.validate()
-                        }),
-                        "runtime:config:attempt" => {
-                            reload.as_ref().is_some_and(ConfigReloadAudit::validate)
-                        }
-                        _ => false,
-                    }
-            }
-        }
-    }
-}
-
-impl HumanJobBudget {
-    fn validate(&self) -> bool {
-        self.max_items > 0
-            && self.max_wall_time_ms > 0
-            && self.max_bytes != Some(0)
-            && self.max_input_tokens != Some(0)
-            && self.max_output_tokens != Some(0)
-            && self.max_calls != Some(0)
-    }
-}
-
-impl HumanBackupSummary {
-    fn validate(&self) -> bool {
-        let legacy = match (self.journal.version, self.objects.version) {
-            (None, None) => false,
-            (Some(journal), Some(objects)) if journal > 0 && objects > 0 => true,
-            _ => return false,
-        };
-        self.frontier > 0
-            && self.journal.frontier == self.frontier
-            && self.objects.frontier > 0
-            && self.objects.frontier <= self.frontier
-            && (legacy || self.objects.frontier == self.frontier)
-            && self.compiler_watermark == self.objects.frontier
-            && match (&self.relations, &self.search) {
-                (None, None) => self.index_generation == 0,
-                (Some(relations), Some(search)) => {
-                    (if legacy {
-                        relations.version.is_some_and(|version| version > 0)
-                    } else {
-                        relations.version.is_none()
-                    }) && relations.frontier <= self.frontier
-                        && search.version.is_some_and(|version| version > 0)
-                        && search.frontier <= self.frontier
-                        && self.index_generation > 0
-                }
-                _ => false,
-            }
-            && self.effective_config_hash != [0; 32]
-            && self.runtime_generation > 0
-            && match self.hook_current_generation {
-                Some(generation) => {
-                    generation > 0
-                        && self.hook_retained_generations.contains(&generation)
-                        && !self.hook_retained_generations.is_empty()
-                        && self.hook_retained_generations.len() <= 4096
-                        && self
-                            .hook_retained_generations
-                            .windows(2)
-                            .all(|pair| pair[0] < pair[1])
-                        && usize::try_from(self.session_pinned_hook_artifact_count)
-                            .is_ok_and(|count| count <= self.hook_retained_generations.len())
-                        && self.session_pinned_hook_artifact_count <= self.hook_pin_count
-                }
-                None => {
-                    self.hook_retained_generations.is_empty()
-                        && self.hook_pin_count == 0
-                        && self.session_pinned_hook_artifact_count == 0
-                }
-            }
-            && self.file_count > 0
-            && self.total_bytes > 0
-            && self.required_space_bytes <= self.available_space_bytes_at_preflight
-    }
-}
-
-fn family_matches_class(row_class: HumanRowClass, family: HumanObjectFamily) -> bool {
-    match row_class {
-        HumanRowClass::Object => !matches!(
-            family,
-            HumanObjectFamily::Runtime | HumanObjectFamily::Projection
-        ),
-        HumanRowClass::Runtime => family == HumanObjectFamily::Runtime,
-        HumanRowClass::Projection => family == HumanObjectFamily::Projection,
-    }
-}
-
-fn valid_human_page(
-    diagnostics: &Option<Box<HumanDiagnostics>>,
-    status: &HumanSnapshotStatus,
-    reasons: &[HumanDegradedReason],
-    items: &[HumanSnapshotItem],
-    next: &Option<String>,
-) -> bool {
-    ((matches!(status, HumanSnapshotStatus::Ready) && reasons.is_empty())
-        || (matches!(status, HumanSnapshotStatus::Degraded) && !reasons.is_empty()))
-        && reasons.windows(2).all(|pair| pair[0] < pair[1])
-        && items.len() <= usize::from(HUMAN_PAGE_LIMIT)
-        && items.iter().all(HumanSnapshotItem::validate)
-        && next.as_deref().is_none_or(valid_ref)
-        && diagnostics.as_ref().is_none_or(|value| value.validate())
-}
-
-fn category_matches(item: &HumanSnapshotItem) -> bool {
-    use HumanItemCategory as Category;
-    match item.category {
-        Category::Proposal => {
-            item.item_kind == HumanItemKind::RevisionProposal
-                && item.object_kind == "revision_proposal_revision"
-        }
-        Category::ProposalRevision => {
-            item.item_kind == HumanItemKind::Generic
-                && item.object_kind == "revision_proposal_revision"
-        }
-        Category::Support => matches!(
-            item.object_kind.as_str(),
-            "global_support_contract" | "global_support_validation"
-        ),
-        Category::NegativeReview => matches!(
-            item.object_kind.as_str(),
-            "procedure_negative_evidence" | "procedure_negative_review"
-        ),
-        Category::SegmentationCorrection => item.object_kind == "work_episode",
-        Category::RecoveryCorrection => item.object_kind == "recovery_capture_request_revision",
-        Category::Assignment => item.object_kind == "work_binding",
-        Category::CompetingResolution => item.object_kind == "competing_attempt_group",
-        Category::AttemptResume => item.object_kind == "attempt",
-        Category::LaneLifecycle => item.object_kind == "execution_lane",
-        Category::CaptureIntegrity => item.object_kind == "capture_receipt",
-        Category::WorktreeLineage => item.object_kind == "worktree_transition",
-        Category::ReviewHold => item.publication_state.as_deref() == Some("review_hold"),
-        Category::Repository => matches!(
-            item.object_kind.as_str(),
-            "repository"
-                | "worktree"
-                | "worktree_snapshot"
-                | "worktree_transition"
-                | "integration_event"
-        ),
-        Category::Research => matches!(
-            item.object_kind.as_str(),
-            "experiment_run" | "result_evidence" | "work_artifact"
-        ),
-        Category::RecoveryEvidence => matches!(
-            item.object_kind.as_str(),
-            "recovery_capture_request_revision"
-                | "recovery_bundle"
-                | "recovery_application_revision"
-        ),
-        Category::SessionImport => item.object_kind == "session_import_current",
-        Category::SemanticDerivation => item.object_kind == "semantic_derivation_run",
-        Category::Runtime => item.row_class == HumanRowClass::Runtime,
-        Category::Projection => item.row_class == HumanRowClass::Projection,
-        Category::Evidence => item.family == HumanObjectFamily::Evidence,
-        Category::Work => item.family == HumanObjectFamily::Work,
-        Category::Semantic => item.family == HumanObjectFamily::Atom,
-        Category::Procedure => item.family == HumanObjectFamily::Procedure,
-    }
 }
 
 impl HumanActionResult {
@@ -3222,137 +1995,5 @@ impl HostCanaryDiagnostic {
                         && !self.capture_receipt_observed
                 }
             }
-    }
-}
-
-#[cfg(test)]
-mod human_backup_summary_tests {
-    use super::*;
-
-    fn summary(legacy: bool) -> HumanBackupSummary {
-        HumanBackupSummary {
-            frontier: 5,
-            journal: HumanBackupTableState {
-                version: legacy.then_some(3),
-                frontier: 5,
-            },
-            objects: HumanBackupTableState {
-                version: legacy.then_some(3),
-                frontier: if legacy { 3 } else { 5 },
-            },
-            relations: Some(HumanBackupTableState {
-                version: legacy.then_some(3),
-                frontier: 4,
-            }),
-            search: Some(HumanBackupTableState {
-                version: Some(3),
-                frontier: 4,
-            }),
-            committed_source_watermark_count: 0,
-            spool_source_watermark_count: 0,
-            live_cas_count: 0,
-            spool_cas_count: 0,
-            spool_file_count: 0,
-            spool_generation_count: 0,
-            normal_spool_frame_count: 0,
-            isolated_spool_frame_count: 0,
-            emergency_gap_count: 0,
-            quarantine_count: 0,
-            runtime_outbox_watermark: 0,
-            index_generation: 1,
-            compiler_watermark: if legacy { 3 } else { 5 },
-            effective_config_hash: [1; 32],
-            runtime_generation: 1,
-            hook_current_generation: None,
-            hook_retained_generations: Vec::new(),
-            hook_pin_count: 0,
-            session_pinned_hook_artifact_count: 0,
-            object_deletion_generation: 0,
-            repository_purge_generation: 0,
-            file_count: 1,
-            total_bytes: 1,
-            required_space_bytes: 1,
-            available_space_bytes_at_preflight: 1,
-            validation_result: HumanBackupValidationResult::VerifiedBeforePublish,
-        }
-    }
-
-    fn response(summary: HumanBackupSummary) -> HumanGovernanceResponse {
-        let job_id = JobId::new_v7();
-        HumanGovernanceResponse::Snapshot {
-            diagnostics: None,
-            frontier: 1,
-            status: HumanSnapshotStatus::Ready,
-            degraded_reasons: Vec::new(),
-            items: vec![HumanSnapshotItem {
-                reading_preview: None,
-                semantic_detail: None,
-                proposal_base: None,
-                item_kind: HumanItemKind::Generic,
-                proposal: None,
-                proposal_review: None,
-                support_detail: None,
-                competing_detail: None,
-                forget_preview: None,
-                repository_purge_preview: None,
-                negative_review: None,
-                system_detail: Some(HumanSystemDetail::Job {
-                    detail: Box::new(HumanJobDetail {
-                        native_history_cleanup_availability: None,
-                        job_id,
-                        target_revision: "revision:1".into(),
-                        target_watermark: 1,
-                        target_generation: 1,
-                        job_kind: "quiesced_backup_create_v1".into(),
-                        algorithm_revision: "algorithm:1".into(),
-                        model_id: None,
-                        priority: 0,
-                        state: HumanJobState::Succeeded,
-                        attempt: 1,
-                        backoff_until_us: None,
-                        lease_until_us: None,
-                        config_hash: [1; 32],
-                        budget: HumanJobBudget {
-                            max_items: 1,
-                            max_bytes: None,
-                            max_input_tokens: None,
-                            max_output_tokens: None,
-                            max_calls: None,
-                            max_wall_time_ms: 1,
-                        },
-                        terminal_reason: Some(HumanJobTerminalReason::Completed),
-                        terminal_result_ref: Some("backup:1".into()),
-                        backup_summary: Some(summary),
-                        gc_summary: None,
-                    }),
-                }),
-                stable_key: format!("runtime:job:{job_id}"),
-                row_class: HumanRowClass::Runtime,
-                family: HumanObjectFamily::Runtime,
-                category: HumanItemCategory::Runtime,
-                object_kind: "runtime_event".into(),
-                object_ref: None,
-                revision_ref: None,
-                lifecycle: None,
-                epistemic: None,
-                authority: None,
-                publication_state: None,
-                support_state: None,
-                scope_ref: None,
-                native_event_time_us: None,
-                source_event_seq: 1,
-            }],
-            next_cursor: None,
-        }
-    }
-
-    #[test]
-    fn human_response_accepts_supported_current_and_legacy_backup_shapes() {
-        assert!(response(summary(false)).validate());
-        assert!(response(summary(true)).validate());
-
-        let mut mixed = summary(true);
-        mixed.objects.version = None;
-        assert!(!response(mixed).validate());
     }
 }

@@ -12,7 +12,7 @@ fn online_cli_modules_do_not_import_offline_services() {
         "commands/config.rs",
         "commands/doctor.rs",
         "commands/mcp.rs",
-        "commands/tui.rs",
+        "commands/web.rs",
         "daemon_client.rs",
     ] {
         let source = std::fs::read_to_string(root.join(module)).unwrap();
@@ -56,7 +56,6 @@ fn workspace_members_and_product_dependency_dag_are_exact() {
         "evertrace-protocol",
         "evertrace-store",
         "evertrace-testkit",
-        "evertrace-tui",
         "evertraced",
     ]);
     let actual_members = packages
@@ -86,7 +85,6 @@ fn workspace_members_and_product_dependency_dag_are_exact() {
             "evertrace-engine",
             "evertrace-protocol",
             "evertrace-store",
-            "evertrace-tui",
         ])
     );
 
@@ -100,7 +98,6 @@ fn workspace_members_and_product_dependency_dag_are_exact() {
                 "evertrace-engine",
                 "evertrace-protocol",
                 "evertrace-store",
-                "evertrace-tui",
             ]),
         ),
         ("evertrace-codex", BTreeSet::from(["evertrace-domain"])),
@@ -129,10 +126,6 @@ fn workspace_members_and_product_dependency_dag_are_exact() {
             BTreeSet::from(["evertrace-capture", "evertrace-domain"]),
         ),
         ("evertrace-testkit", BTreeSet::new()),
-        (
-            "evertrace-tui",
-            BTreeSet::from(["evertrace-domain", "evertrace-protocol"]),
-        ),
         (
             "evertraced",
             BTreeSet::from(["evertrace-engine", "evertrace-protocol"]),

@@ -282,7 +282,7 @@ impl ConfigReloadService {
         source: &str,
         expected_hash: &str,
     ) -> Result<ConfigReloadResult, ConfigReloadError> {
-        self.write_optimistic_with_source(source, expected_hash, ConfigReloadSource::Tui, None)
+        self.write_optimistic_with_source(source, expected_hash, ConfigReloadSource::Cli, None)
             .await
     }
 

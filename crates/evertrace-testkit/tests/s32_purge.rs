@@ -34,7 +34,7 @@ use evertrace_domain::{
     },
 };
 use evertrace_engine::{
-    HumanActionOutcome, HumanGovernanceService, HumanProposalDecision, HumanSurface,
+    HumanActionOutcome, HumanGovernanceService, HumanProposalDecision,
     McpActionService, McpBindingAuthority, McpServiceAction, McpServiceRequest, McpServiceStatus,
     open_writer,
     semantic::{
@@ -1635,34 +1635,34 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     let reauthorization_frontier = handle.project().await.unwrap().frontier;
     // Reopening the writer does not grant the new Human service Host trust.
     // Without its current report, the candidate body must remain unavailable.
-    let denied = restarted_service
-        .detail(
-            HumanSurface::Inbox,
-            &reauthorization_proposal.proposal_id.to_string(),
+    let (_, denied) = restarted_service
+        .web_proposal_review(
+            reauthorization_proposal.proposal_id,
+            reauthorization_proposal.proposal_revision_id,
             reauthorization_frontier,
-            Some(&reauthorization_proposal.proposal_revision_id.to_string()),
+            true,
         )
         .await
         .unwrap()
         .unwrap();
-    assert!(denied.items[0].proposal_review.is_none());
+    assert!(denied.review.is_none());
     assert_eq!(
-        denied.items[0].semantic_detail.as_ref().unwrap().state,
+        denied.restricted.as_ref().unwrap().1,
         evertrace_engine::HumanContentState::AccessDenied
     );
     let restarted_service = restarted_service.with_session_report(report);
-    let detail = restarted_service
-        .detail(
-            HumanSurface::Inbox,
-            &reauthorization_proposal.proposal_id.to_string(),
+    let (_, detail) = restarted_service
+        .web_proposal_review(
+            reauthorization_proposal.proposal_id,
+            reauthorization_proposal.proposal_revision_id,
             reauthorization_frontier,
-            Some(&reauthorization_proposal.proposal_revision_id.to_string()),
+            true,
         )
         .await
         .unwrap()
         .unwrap();
-    let displayed_reauthorization = detail.items[0]
-        .proposal_review
+    let displayed_reauthorization = detail
+        .review
         .as_ref()
         .and_then(|review| {
             (!review.plain_accept_eligible)

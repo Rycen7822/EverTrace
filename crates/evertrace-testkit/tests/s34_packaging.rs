@@ -73,7 +73,7 @@ fn cli_help_succeeds_without_config_or_daemon_and_lists_available_commands() {
             let text = String::from_utf8(output.stdout).unwrap();
             for entry in [
                 "--daemon [--maintenance]",
-                "--tui",
+                "--web [--port PORT]",
                 "--doctor [--refresh-host",
                 "--config-check",
                 "--config-show",
@@ -92,7 +92,18 @@ fn cli_help_succeeds_without_config_or_daemon_and_lists_available_commands() {
             ] {
                 assert!(text.contains(entry), "missing {entry}: {text}");
             }
+            assert!(!text.contains("--tui"), "retired --tui in usage: {text}");
         }
+    }
+    for retired in [vec!["--tui"], vec!["tui"]] {
+        let output = Command::new(&paths.cli)
+            .env_clear()
+            .args(&retired)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{retired:?} should fail");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--web"), "{stderr}");
     }
     assert!(!paths.data_root.exists());
 }
@@ -171,9 +182,7 @@ async fn cli_backup_queues_real_daemon_jobs_and_reports_completion_separately() 
         LocalClient,
         command::Command as Rpc,
         dto::{
-            ClientKind, HumanBackupValidationResult, HumanGovernanceRequest,
-            HumanGovernanceResponse, HumanJobState, HumanJobTerminalReason, HumanReadRequest,
-            HumanSurface, HumanSystemDetail,
+            ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
         },
         error::{ErrorCode, ProtocolError},
         response::Response,
@@ -266,21 +275,23 @@ async fn cli_backup_queues_real_daemon_jobs_and_reports_completion_separately() 
 
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut delay = Duration::from_millis(100);
-        let detail = loop {
+        let job: evertrace_store::DurableJob = loop {
             assert!(Instant::now() < deadline && daemon.0.try_wait().unwrap().is_none());
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(1));
+            let parsed_job_id = job_id.parse().unwrap();
             let response = client
                 .request(
                     RequestId::new_v7(),
                     Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                        request: HumanReadRequest::List {
-                            explorer_selection: None,
-                            system_selection: None,
-                            surface: HumanSurface::System,
-                            expected_frontier: None,
-                            after: None,
-                            limit: 1,
+                        request: HumanReadRequest::Jobs {
+                            query: Box::new(evertrace_domain::query::JobsReadQuery {
+                                expected_frontier: None,
+                                expected_data_identity: None,
+                                after: None,
+                                job_id: Some(parsed_job_id),
+                                limit: 1,
+                            }),
                         },
                     }),
                 )
@@ -289,67 +300,45 @@ async fn cli_backup_queues_real_daemon_jobs_and_reports_completion_separately() 
                 Err(ProtocolError::Wire(ErrorCode::MaintenanceMode)) => continue,
                 other => other.unwrap(),
             };
-            let Response::HumanGovernance(HumanGovernanceResponse::Snapshot { frontier, .. }) =
-                response
-            else {
-                panic!("System snapshot unavailable");
-            };
-            let response = client
-                .request(
-                    RequestId::new_v7(),
-                    Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                        request: HumanReadRequest::Detail {
-                            surface: HumanSurface::System,
-                            object_ref: format!("runtime:job:{job_id}"),
-                            expected_frontier: frontier,
-                            expected_revision_ref: None,
-                        },
-                    }),
-                )
-                .await;
-            let response = match response {
-                Err(ProtocolError::Wire(ErrorCode::MaintenanceMode)) => continue,
-                other => other.unwrap(),
-            };
-            if let Response::HumanGovernance(HumanGovernanceResponse::Snapshot { items, .. }) =
-                response
-                && let Some(HumanSystemDetail::Job { detail }) =
-                    items.into_iter().find_map(|item| item.system_detail)
-                && matches!(
-                    detail.state,
-                    HumanJobState::Succeeded | HumanJobState::Failed
-                )
+            if let Response::HumanGovernance(HumanGovernanceResponse::Jobs { page }) = response
+                && let Some(row) = page.records.first()
             {
-                break detail;
+                let job: evertrace_store::DurableJob =
+                    serde_json::from_value(row.clone()).unwrap();
+                if matches!(
+                    job.state,
+                    evertrace_store::JobStatus::Succeeded | evertrace_store::JobStatus::Failed
+                ) {
+                    if phase == 2 {
+                        assert!(page.result.is_none());
+                    } else {
+                        assert!(matches!(
+                            page.result,
+                            Some(evertrace_domain::query::JobReadResult::Backup { verify_job, .. })
+                            if verify_job == (phase != 0)
+                        ));
+                    }
+                    break job;
+                }
             }
         };
-        assert_eq!(detail.job_id.to_string(), job_id);
+        assert_eq!(job.job_id.to_string(), job_id);
         if phase == 2 {
-            assert_eq!(detail.state, HumanJobState::Failed);
+            assert_eq!(job.state, evertrace_store::JobStatus::Failed);
             assert_eq!(
-                detail.terminal_reason,
-                Some(HumanJobTerminalReason::SourceUnavailable)
+                job.terminal.as_ref().map(|t| t.reason),
+                Some(evertrace_store::JobTerminalReason::SourceUnavailable)
             );
-            assert!(detail.backup_summary.is_none());
-            assert!(detail.terminal_result_ref.is_none());
+            assert!(job.terminal.as_ref().and_then(|t| t.result_ref.as_ref()).is_none());
         } else {
-            assert_eq!(detail.state, HumanJobState::Succeeded);
+            assert_eq!(job.state, evertrace_store::JobStatus::Succeeded);
             assert_eq!(
-                detail.terminal_reason,
-                Some(HumanJobTerminalReason::Completed)
+                job.terminal.as_ref().map(|t| t.reason),
+                Some(evertrace_store::JobTerminalReason::Completed)
             );
             assert_eq!(
-                detail.terminal_result_ref.as_deref(),
+                job.terminal.as_ref().and_then(|t| t.result_ref.as_deref()),
                 Some(backup_id.as_str())
-            );
-            let summary = detail.backup_summary.unwrap();
-            assert_eq!(
-                summary.validation_result,
-                if phase == 0 {
-                    HumanBackupValidationResult::VerifiedBeforePublish
-                } else {
-                    HumanBackupValidationResult::VerifyJobPassed
-                }
             );
             assert!(
                 paths
@@ -369,8 +358,8 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
     use evertrace_protocol::{
         command::Command as Rpc,
         dto::{
-            ClientKind, HumanExportStatus, HumanGovernanceRequest, HumanGovernanceResponse,
-            HumanReadRequest, HumanSurface,
+            ClientKind, HumanExportSelection, HumanExportStatus, HumanGovernanceRequest,
+            HumanGovernanceResponse, HumanReadRequest,
         },
         response::Response,
     };
@@ -425,40 +414,22 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
     )
     .await
     .unwrap();
-    let (snapshot, index) = loop {
-        let Response::HumanGovernance(snapshot) = client
-            .request(
-                RequestId::new_v7(),
-                Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                    request: HumanReadRequest::List {
-                        explorer_selection: None,
-                        system_selection: None,
-                        surface: HumanSurface::Explorer,
-                        expected_frontier: None,
-                        after: None,
-                        limit: 64,
-                    },
-                }),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("snapshot");
-        };
-        if let HumanGovernanceResponse::Snapshot { items, .. } = &snapshot
-            && let Some(index) = items
-                .iter()
-                .position(|item| item.object_kind == "source_receipt")
+    let (stable_key, revision_ref) = loop {
+        if let Ok(store) = evertrace_store::StoreReadHandle::open_read_only(&paths.data_root).await
+            && let Ok(rows) = store.journal_rows().await
+            && let Some(receipt) = rows.iter().find_map(|row| match row.payload().ok()? {
+                JournalPayload::SourceReceiptRecorded(receipt) => Some(receipt),
+                _ => None,
+            })
         {
-            break (snapshot, index);
+            break (
+                format!("object:evidence:source_receipt:{}", receipt.source_receipt_id),
+                receipt.source_receipt_id.to_string(),
+            );
         }
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let HumanGovernanceResponse::Snapshot { items, .. } = &snapshot else {
-        unreachable!()
-    };
-    let selected = &items[index];
     let mut protected_text = String::new();
     let mut offset = 0;
     loop {
@@ -471,8 +442,8 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
                             evertrace_domain::query::ExactSourceTextQuery {
                                 field: evertrace_domain::query::SourceTextField::Protected,
                                 reference: evertrace_domain::query::HumanRevisionRef {
-                                    stable_key: selected.stable_key.clone(),
-                                    revision_ref: selected.revision_ref.clone().unwrap(),
+                                    stable_key: stable_key.clone(),
+                                    revision_ref: revision_ref.clone(),
                                 },
                                 range: Some(evertrace_domain::query::ExactUtf8Range {
                                     offset,
@@ -509,7 +480,7 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
         .arg("--config")
         .arg(&paths.config)
         .arg("--export")
-        .arg(&selected.stable_key)
+        .arg(&stable_key)
         .env_clear()
         .env("HOME", paths.data_root.parent().unwrap())
         .output()
@@ -538,39 +509,23 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
         assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
     };
     verify(&cli_result);
-    let mut app = evertrace_tui::App::new();
-    app.dispatch(evertrace_tui::UiCommand::Navigate(
-        evertrace_tui::Route::Explorer,
-    ));
-    app.handle(evertrace_tui::AppEvent::HumanRead {
-        surface: HumanSurface::Explorer,
-        locator: evertrace_tui::HumanReadLocator::List,
-        response: snapshot,
-    });
-    for _ in 0..index {
-        app.dispatch(evertrace_tui::UiCommand::SelectNext);
-    }
-    app.dispatch(evertrace_tui::UiCommand::ToggleExportSelection);
-    app.dispatch(evertrace_tui::UiCommand::Navigate(
-        evertrace_tui::Route::System,
-    ));
-    assert_eq!(
-        app.dispatch(evertrace_tui::UiCommand::ExportSelection),
-        evertrace_tui::UiCommand::ExportSelection
-    );
-    let request = app.take_export_request().unwrap();
-    let Response::HumanGovernance(response @ HumanGovernanceResponse::Export { .. }) = client
-        .request(RequestId::new_v7(), Rpc::HumanGovernance(request.clone()))
-        .await
-        .unwrap()
+    let request = HumanGovernanceRequest::Export {
+        selections: vec![HumanExportSelection {
+            object_ref: stable_key,
+            expected_revision_ref: Some(revision_ref),
+        }],
+    };
+    let Response::HumanGovernance(HumanGovernanceResponse::Export { result: daemon_result }) =
+        client
+            .request(RequestId::new_v7(), Rpc::HumanGovernance(request.clone()))
+            .await
+            .unwrap()
     else {
         panic!("export");
     };
-    app.handle(evertrace_tui::AppEvent::HumanAction(response));
-    let system_result = app.state().export_result.as_ref().unwrap();
-    assert_eq!(system_result.status, HumanExportStatus::Published);
-    assert_ne!(system_result.path, cli_result.path);
-    verify(system_result);
+    assert_eq!(daemon_result.status, HumanExportStatus::Published);
+    assert_ne!(daemon_result.path, cli_result.path);
+    verify(&daemon_result);
     // Locate the owned blob from the complete, Native-verified protected bytes, not an old UI CAS locator.
     let cas = evertrace_capture::CasStore::open_existing(paths.data_root.join("cas")).unwrap();
     let digest = evertrace_capture::CasDigest::for_protected_bytes(protected_text.as_bytes());
@@ -1598,7 +1553,6 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
         command::Command as Rpc,
         dto::{
             ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
-            HumanSurface,
         },
         response::Response,
     };
@@ -1657,31 +1611,55 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
     )
     .await
     .unwrap();
+    let search_facets: evertrace_domain::query::QueryFacetSet = serde_json::from_value(
+        serde_json::json!({
+            "parse_status": "complete",
+            "target_anchors": [],
+            "exact_identifiers": [],
+            "condition_literals": [],
+            "relation_requirements": [],
+            "polarity": "positive",
+            "explicit_exclusions": [],
+            "temporal_mode": "any",
+            "temporal_qualifiers": [],
+            "quantity_constraints": [{"kind": "result_limit", "limit": 8}],
+            "scope_boundary": null,
+            "source_boundary": null,
+            "answer_shape": "source_snippet",
+            "statement_role": "unknown",
+            "lifecycle_boundary": "any",
+            "object_kind": "evidence_surface",
+        }),
+    )
+    .unwrap();
     let saved = loop {
-        let Response::HumanGovernance(HumanGovernanceResponse::Snapshot { items, .. }) = client
+        let Response::HumanGovernance(HumanGovernanceResponse::Search { page }) = client
             .request(
                 RequestId::new_v7(),
                 Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                    request: HumanReadRequest::List {
-                        explorer_selection: None,
-                        system_selection: None,
-                        surface: HumanSurface::Explorer,
-                        expected_frontier: None,
-                        after: None,
-                        limit: 32,
+                    request: HumanReadRequest::Search {
+                        query: Box::new(evertrace_domain::query::HumanSearchQuery {
+                            text: "preserved memory".into(),
+                            selection: evertrace_domain::query::MemoryScopeSelection::All,
+                            facets: search_facets.clone(),
+                            limit: 8,
+                            paging: None,
+                        }),
                     },
                 }),
             )
             .await
             .unwrap()
         else {
-            panic!("Explorer unavailable");
+            panic!("Search unavailable");
         };
-        if let Some(item) = items
-            .into_iter()
-            .find(|item| item.object_kind == "source_receipt")
+        if let Some(hit) = page
+            .hit_window
+            .iter()
+            .flatten()
+            .find(|hit| hit.row_variant == evertrace_domain::query::SearchCandidateVariant::EvidenceSurface)
         {
-            break item.object_ref.unwrap();
+            break hit.source_ref.clone();
         }
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1743,55 +1721,25 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
         .await
         .unwrap();
         loop {
-            let Response::HumanGovernance(HumanGovernanceResponse::Snapshot { items, .. }) = client
-                .request(
-                    RequestId::new_v7(),
-                    Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                        request: HumanReadRequest::List {
-                            explorer_selection: None,
-                            system_selection: None,
-                            surface: HumanSurface::Explorer,
-                            expected_frontier: None,
-                            after: None,
-                            limit: 64,
-                        },
-                    }),
-                )
-                .await
-                .unwrap()
-            else {
-                panic!("Explorer unavailable during recovery");
-            };
-            assert!(!items.iter().any(|item| matches!(
-                item.object_kind.as_str(),
-                "execution_lane" | "capture_receipt"
-            )));
-            if items
-                .iter()
-                .filter(|item| item.object_kind == "capture_gap_marker")
-                .count()
-                == 2
+            let result = client.request(RequestId::new_v7(),
+                Rpc::HumanGovernance(HumanGovernanceRequest::Read {
+                    request: HumanReadRequest::ReadExact {
+                        query: Box::new(evertrace_domain::query::ExactReadQuery::SourceText(
+                            evertrace_domain::query::ExactSourceTextQuery {
+                                field: evertrace_domain::query::SourceTextField::Presentation,
+                                reference: evertrace_domain::query::HumanRevisionRef {
+                                    stable_key: saved.clone(), revision_ref: saved.clone(),
+                                },
+                                range: Some(evertrace_domain::query::ExactUtf8Range { offset: 0, length: 8192 }),
+                                expected_data_identity: None, expected_source: None,
+                            })),
+                    },
+                })).await.unwrap();
+            if let Response::HumanGovernance(HumanGovernanceResponse::SourceWindow { page }) =
+                result
+                && page.window.as_ref().is_some_and(|w| w.text.contains("preserved memory"))
             {
-                let result = client.request(RequestId::new_v7(),
-                    Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                        request: HumanReadRequest::ReadExact {
-                            query: Box::new(evertrace_domain::query::ExactReadQuery::SourceText(
-                                evertrace_domain::query::ExactSourceTextQuery {
-                                    field: evertrace_domain::query::SourceTextField::Presentation,
-                                    reference: evertrace_domain::query::HumanRevisionRef {
-                                        stable_key: saved.clone(), revision_ref: saved.clone(),
-                                    },
-                                    range: Some(evertrace_domain::query::ExactUtf8Range { offset: 0, length: 8192 }),
-                                    expected_data_identity: None, expected_source: None,
-                                })),
-                        },
-                    })).await.unwrap();
-                if let Response::HumanGovernance(HumanGovernanceResponse::SourceWindow { page }) =
-                    result
-                {
-                    assert!(page.window.unwrap().text.contains("preserved memory"));
-                    break;
-                }
+                break;
             }
             assert!(Instant::now() < deadline && daemon.0.try_wait().unwrap().is_none());
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1966,7 +1914,7 @@ async fn ordinary_daemon_imports_offline_active_and_replay_but_never_acks_bad_ca
                 command::Command as Rpc,
                 dto::{
                     ClientKind, HumanActionRequest, HumanActionStatus, HumanGovernanceRequest,
-                    HumanGovernanceResponse, HumanReadRequest, HumanSurface,
+                    HumanGovernanceResponse, HumanReadRequest,
                 },
                 response::Response,
             };
@@ -1999,27 +1947,19 @@ async fn ordinary_daemon_imports_offline_active_and_replay_but_never_acks_bad_ca
                 matches!(response, Response::ConfigReload(result) if result.outcome == evertrace_protocol::dto::ConfigReloadOutcome::Applied)
             );
             for _ in 0..4 {
-                let Response::HumanGovernance(HumanGovernanceResponse::Snapshot {
-                    frontier, ..
-                }) = client
+                let Response::HumanGovernance(HumanGovernanceResponse::State { state }) = client
                     .request(
                         evertrace_domain::ids::RequestId::new_v7(),
                         Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                            request: HumanReadRequest::List {
-                                explorer_selection: None,
-                                system_selection: None,
-                                surface: HumanSurface::System,
-                                expected_frontier: None,
-                                after: None,
-                                limit: 16,
-                            },
+                            request: HumanReadRequest::State,
                         }),
                     )
                     .await
                     .unwrap()
                 else {
-                    panic!("system snapshot");
+                    panic!("state unavailable");
                 };
+                let frontier = state.frontier;
                 let response = client
                     .request(
                         evertrace_domain::ids::RequestId::new_v7(),
@@ -2143,7 +2083,6 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
         command::Command as Rpc,
         dto::{
             ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
-            HumanSurface,
         },
         response::Response,
     };
@@ -2302,29 +2241,38 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
                     .unwrap();
                     let mut observed = false;
                     while Instant::now() < deadline {
-                        let Response::HumanGovernance(HumanGovernanceResponse::Snapshot {
-                            items,
-                            ..
+                        let Response::HumanGovernance(HumanGovernanceResponse::MetadataBatch {
+                            page,
                         }) = client
                             .request(
                                 RequestId::new_v7(),
                                 Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                                    request: HumanReadRequest::List {
-                                        explorer_selection: None,
-                                        system_selection: None,
-                                        surface: HumanSurface::Explorer,
-                                        expected_frontier: None,
-                                        after: None,
-                                        limit: 16,
+                                    request: HumanReadRequest::ReadBatch {
+                                        query: Box::new(evertrace_domain::query::MetadataBatchQuery {
+                                            expected_frontier: None,
+                                            expected_data_identity: None,
+                                            items: vec![
+                                                evertrace_domain::query::MetadataReadQuery::Sources {
+                                                    query: evertrace_domain::source::SourceCatalogQuery {
+                                                        selection: evertrace_domain::query::MemoryScopeSelection::All,
+                                                        session_id: Some("submission-session".into()),
+                                                        source_instance_id: None,
+                                                        unassigned_only: false,
+                                                    },
+                                                    after: None,
+                                                    limit: 8,
+                                                },
+                                            ],
+                                        }),
                                     },
                                 }),
                             )
                             .await
                             .unwrap()
                         else {
-                            panic!("explorer list");
+                            panic!("sources batch");
                         };
-                        let list = serde_json::to_string(&items).unwrap();
+                        let list = serde_json::to_string(&page).unwrap();
                         assert!(!list.contains("protected_presentation"));
                         use evertrace_domain::query::{
                             ExactReadQuery, ExactRecordInfo, ExactRecordQuery, ExactRecordRef,
@@ -4063,14 +4011,7 @@ async fn doctor_reads_current_state_and_only_cli_refresh_runs_the_selected_host(
         .request(
             evertrace_domain::ids::RequestId::new_v7(),
             Rpc::HumanGovernance(evertrace_protocol::dto::HumanGovernanceRequest::Read {
-                request: evertrace_protocol::dto::HumanReadRequest::List {
-                    explorer_selection: None,
-                    system_selection: None,
-                    surface: evertrace_protocol::dto::HumanSurface::System,
-                    expected_frontier: None,
-                    after: None,
-                    limit: 1,
-                },
+                request: evertrace_protocol::dto::HumanReadRequest::Diagnostics,
             }),
         )
         .await
@@ -4078,8 +4019,8 @@ async fn doctor_reads_current_state_and_only_cli_refresh_runs_the_selected_host(
     let evertrace_protocol::response::Response::HumanGovernance(system_response) = response else {
         panic!("current System response missing")
     };
-    let evertrace_protocol::dto::HumanGovernanceResponse::Snapshot {
-        diagnostics: Some(report),
+    let evertrace_protocol::dto::HumanGovernanceResponse::Diagnostics {
+        diagnostics: report,
         ..
     } = &system_response
     else {
@@ -4103,16 +4044,6 @@ async fn doctor_reads_current_state_and_only_cli_refresh_runs_the_selected_host(
         Err(evertrace_protocol::frame::FrameError::Oversize)
     ));
     assert!(small_frame.is_empty());
-    let mut app = evertrace_tui::App::new();
-    app.dispatch(evertrace_tui::UiCommand::Navigate(
-        evertrace_tui::Route::System,
-    ));
-    app.handle(evertrace_tui::AppEvent::HumanRead {
-        surface: evertrace_protocol::dto::HumanSurface::System,
-        locator: evertrace_tui::HumanReadLocator::List,
-        response: system_response.clone(),
-    });
-    assert_eq!(app.state().human.as_ref(), Some(&system_response));
     assert!(!marker.exists());
     let mut hook = LocalClient::connect(
         &socket,

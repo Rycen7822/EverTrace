@@ -258,7 +258,7 @@ mod controlled_projection_proof {
         },
     };
     use evertrace_engine::{
-        EvidenceIngestor, HumanActionOutcome, HumanGovernanceService, HumanSurface,
+        EvidenceIngestor, HumanActionOutcome, HumanGovernanceService,
         autoresearch::{
             AutoresearchCommandContext, ControlledRunCommand, ControlledRunResolver,
             RunCreateInput, RunSourceRequest, create_experiment_run,
@@ -2772,39 +2772,18 @@ mod controlled_projection_proof {
         let writer = reopened;
         let (handle, task_handle) = spawn_writer(writer, 8).unwrap();
         let service = governance(handle.clone());
-        let page = service
-            .list(HumanSurface::Inbox, None, None, 64)
+        let frontier = handle.project().await.unwrap().frontier;
+        let competing = service
+            .web_competing_choices(frontier, group.revision_id)
             .await
             .unwrap()
             .unwrap();
-        let item = page
-            .items
-            .iter()
-            .find(|item| item.object_ref.as_deref() == Some(group_id.to_string().as_str()))
-            .unwrap();
-        let detail = service
-            .detail(
-                HumanSurface::Inbox,
-                &item.stable_key,
-                page.frontier,
-                item.revision_ref.as_deref(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            detail.items[0]
-                .competing_detail
-                .as_ref()
-                .unwrap()
-                .eligible_attempt_ids,
-            vec![winner.attempt_id]
-        );
+        assert_eq!(competing.eligible_attempt_ids, vec![winner.attempt_id]);
         let request_id = RequestId::new_v7();
         let first = service
             .resolve_competing_selected(
                 request_id,
-                page.frontier,
+                frontier,
                 group.revision_id,
                 winner.attempt_id,
             )
@@ -2842,7 +2821,7 @@ mod controlled_projection_proof {
             service
                 .resolve_competing_selected(
                     request_id,
-                    page.frontier,
+                    frontier,
                     group.revision_id,
                     winner.attempt_id,
                 )
@@ -2862,7 +2841,7 @@ mod controlled_projection_proof {
             reopened_service
                 .resolve_competing_selected(
                     request_id,
-                    page.frontier,
+                    frontier,
                     group.revision_id,
                     winner.attempt_id,
                 )

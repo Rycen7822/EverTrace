@@ -88,16 +88,6 @@ pub(crate) fn repository_read_gate(repository: &RepositoryInstance, purged: bool
             .is_some_and(|state| state.trust_revoked)
 }
 
-/// Physical Task/Worktree-scoped rows need not duplicate a repository column.
-/// Resolve only the selected rows' direct typed scope references, once per
-/// request, from the same current projection; never infer scope from a path.
-pub(crate) fn row_repository_contexts<'a>(
-    snapshot: &evertrace_store::ProjectionSnapshot,
-    rows: &[&'a evertrace_store::ObjectRow],
-) -> Result<std::collections::BTreeMap<&'a str, BTreeSet<RepositoryId>>, crate::WriterActorError> {
-    row_repository_contexts_from_scopes(snapshot.data_rows(), rows)
-}
-
 pub(crate) fn row_repository_contexts_from_scopes<'a, 'b>(
     scope_rows: impl Iterator<Item = &'b evertrace_store::ObjectRow>,
     rows: &[&'a evertrace_store::ObjectRow],
@@ -362,22 +352,6 @@ pub(crate) async fn read_inventory_before(
         bindings.inventory_context_stale(&fact.context);
     }
     Ok(assessment.snapshot)
-}
-
-/// Management reads enforce current authorization but do not observe or schedule.
-pub(crate) async fn inventory_read_assessment(
-    writer: &crate::WriterHandle,
-    bindings: &crate::McpBindingAuthority,
-    runtime: &evertrace_capture::RuntimeSnapshot,
-    fact: &evertrace_domain::inventory::CapabilityInventoryRecorded,
-    deadline: Instant,
-) -> Result<Option<evertrace_domain::inventory::CapabilityInventorySnapshot>, crate::WriterActorError>
-{
-    Ok(
-        assess_inventory_before(writer, bindings, runtime, fact, deadline)
-            .await?
-            .snapshot,
-    )
 }
 
 #[derive(Default)]

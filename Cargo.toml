@@ -6,7 +6,6 @@ members = [
     "crates/evertrace-codex",
     "crates/evertrace-engine",
     "crates/evertrace-protocol",
-    "crates/evertrace-tui",
     "crates/evertrace-hook",
     "crates/evertraced",
     "crates/evertrace-cli",
@@ -23,11 +22,9 @@ version = "0.0.0"
 [workspace.dependencies]
 arrow-array = "=58.3.0"
 arrow-schema = "=58.3.0"
-crossterm = "=0.28.1"
 fs2 = "=0.4.3"
 hmac = "=0.12.1"
 lancedb = { version = "=0.37.1", default-features = false }
-ratatui = { version = "=0.29.0", default-features = false, features = ["crossterm"] }
 reqwest = { version = "=0.12.24", default-features = false, features = ["json", "rustls-tls"] }
 roxmltree = "=0.21.1"
 rusqlite = { version = "=0.40.1", default-features = false, features = ["bundled", "hooks"] }

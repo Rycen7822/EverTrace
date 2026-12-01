@@ -49,8 +49,8 @@ use evertrace_engine::semantic::{
 };
 use evertrace_engine::session_import::SessionCatalogService;
 use evertrace_engine::{
-    BackgroundScheduler, EvidenceIngestor, HumanActionOutcome, HumanGovernanceService,
-    HumanSurface, HumanSystemDetail, SessionImportWorker, SynthesisPlanner, spawn_writer,
+    BackgroundScheduler, EngineService, EvidenceIngestor, HumanActionOutcome, HumanGovernanceService,
+    SessionImportWorker, SynthesisPlanner, spawn_writer,
     work::{WorkCommandContext, activate_episode, new_episode},
 };
 use evertrace_store::{
@@ -3112,23 +3112,12 @@ async fn repository_purge_closes_immediately_batches_cas_and_resumes_after_reope
             .any(|row| row.object_id.as_deref() == Some(target_id.to_string().as_str()))
     );
     let unavailable_space = HumanGovernanceService::new(handle.clone(), CONFIG)
-        .detail(
-            HumanSurface::Explorer,
-            &target_id.to_string(),
-            before.frontier,
-            None,
-        )
+        .repository_purge_preview(target_id, 1)
         .await
         .unwrap()
+        .preview
         .unwrap();
-    assert_eq!(
-        unavailable_space.items[0]
-            .repository_purge_preview
-            .as_ref()
-            .unwrap()
-            .estimated_reclaimable_bytes,
-        None
-    );
+    assert_eq!(unavailable_space.estimated_reclaimable_bytes, None);
     let service = HumanGovernanceService::with_acceptance(
         handle.clone(),
         CONFIG,
@@ -3137,17 +3126,12 @@ async fn repository_purge_closes_immediately_batches_cas_and_resumes_after_reope
     );
     let store_preview =
         evertrace_store::repository_scope_purge_preview(&before, target_id, 1).unwrap();
-    let detail = service
-        .detail(
-            HumanSurface::Explorer,
-            &target_id.to_string(),
-            before.frontier,
-            None,
-        )
+    let preview = service
+        .repository_purge_preview(target_id, 1)
         .await
         .unwrap()
+        .preview
         .unwrap();
-    let preview = detail.items[0].repository_purge_preview.as_ref().unwrap();
     assert_eq!(
         preview.planned_exclusive_cas_count,
         store_preview.physical_item_count().unwrap()
@@ -3454,43 +3438,40 @@ async fn repository_purge_closes_immediately_batches_cas_and_resumes_after_reope
     let background = scheduler(handle.clone(), runtime.clone());
     background.run_once().await.unwrap();
     let terminal_frontier = handle.project().await.unwrap().frontier;
-    let service = HumanGovernanceService::new(handle.clone(), CONFIG);
-    let detail = service
-        .detail(
-            HumanSurface::System,
-            &format!("runtime:job:{}", purge_job.job_id),
-            terminal_frontier,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let Some(HumanSystemDetail::Job { detail }) = detail.items[0].system_detail.as_ref() else {
-        panic!("purge job detail");
+    let query = || {
+        Box::new(evertrace_domain::query::JobsReadQuery {
+            expected_frontier: Some(terminal_frontier),
+            expected_data_identity: None,
+            after: None,
+            job_id: Some(purge_job.job_id),
+            limit: 1,
+        })
     };
-    assert_eq!(detail.state, evertrace_engine::HumanJobState::Succeeded);
-    assert_eq!(
-        detail.terminal_reason,
-        Some(evertrace_engine::HumanJobTerminalReason::Completed)
-    );
-    assert_eq!(detail.native_history_cleanup_availability, Some(evertrace_engine::HumanNativeHistoryCleanupAvailability::ExternalReaderExclusionUnverified));
-    let after_release = service
-        .detail(
-            HumanSurface::System,
-            &format!("runtime:job:{}", purge_job.job_id),
-            terminal_frontier,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let Some(HumanSystemDetail::Job {
-        detail: after_release,
-    }) = after_release.items[0].system_detail.as_ref()
+    let evertrace_domain::query::MetadataReadOutcome::Page(jobs) =
+        EngineService::read_jobs(handle.clone(), query(), CONFIG, &store)
+            .await
+            .unwrap()
     else {
         panic!("purge job detail");
     };
-    assert_eq!(after_release, detail);
+    let job_record: DurableJob = serde_json::from_value(jobs.records[0].clone()).unwrap();
+    assert_eq!(job_record.state, JobStatus::Succeeded);
+    assert_eq!(
+        job_record.terminal.as_ref().map(|t| t.reason),
+        Some(JobTerminalReason::Completed)
+    );
+    assert_eq!(
+        jobs.result,
+        Some(evertrace_domain::query::JobReadResult::HistoryCleanupUnverified)
+    );
+    let evertrace_domain::query::MetadataReadOutcome::Page(after_release) =
+        EngineService::read_jobs(handle.clone(), query(), CONFIG, &store)
+            .await
+            .unwrap()
+    else {
+        panic!("purge job detail");
+    };
+    assert_eq!(after_release, jobs);
     background.run_once().await.unwrap();
     assert_eq!(handle.project().await.unwrap().frontier, terminal_frontier);
     let projected = handle.project().await.unwrap();
@@ -3966,50 +3947,54 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     );
     assert_eq!(verify_scheduler.run_once().await.unwrap().completed, 1);
     let detail_frontier = handle.project().await.unwrap().frontier;
-    let detail = governance
-        .detail(
-            HumanSurface::System,
-            &format!("runtime:job:{backup_job_id}"),
-            detail_frontier,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let Some(HumanSystemDetail::Job { detail }) = detail.items[0].system_detail.as_ref() else {
+    let evertrace_domain::query::MetadataReadOutcome::Page(jobs) = EngineService::read_jobs(
+        handle.clone(),
+        Box::new(evertrace_domain::query::JobsReadQuery {
+            expected_frontier: Some(detail_frontier),
+            expected_data_identity: None,
+            after: None,
+            job_id: Some(verify_job_id),
+            limit: 1,
+        }),
+        CONFIG,
+        &data_dir,
+    )
+    .await
+    .unwrap()
+    else {
         panic!("backup job detail must remain typed");
     };
-    let summary = detail
-        .backup_summary
-        .as_ref()
-        .expect("completed backup detail must read the small manifest summary");
-    assert_eq!(summary.frontier, manifest.frontier);
+    let Some(evertrace_domain::query::JobReadResult::Backup { summary, verify_job }) = jobs.result else {
+        panic!("completed backup detail must read the small manifest summary");
+    };
+    assert!(verify_job);
+    assert_eq!(summary["frontier"], manifest.frontier);
     assert_eq!(
-        summary.journal.frontier,
+        summary["table_states"]["journal"]["checkpoint"],
         manifest.table_states.journal.checkpoint
     );
     assert_eq!(
-        summary.objects.frontier,
+        summary["table_states"]["objects"]["checkpoint"],
         manifest.table_states.objects.checkpoint
     );
     assert_eq!(
-        summary.relations.as_ref().unwrap().frontier,
+        summary["table_states"]["relations"]["checkpoint"],
         manifest.table_states.relations.as_ref().unwrap().checkpoint
     );
     assert_eq!(
-        summary.search.as_ref().unwrap().frontier,
+        summary["table_states"]["search"]["checkpoint"],
         manifest.table_states.search.as_ref().unwrap().checkpoint
     );
     assert_eq!(
-        summary.index_generation,
+        summary["index_generation"],
         evertrace_store::SEARCH_PROJECTION_GENERATION
     );
-    assert_eq!(summary.compiler_watermark, summary.frontier);
-    assert_eq!(summary.spool_source_watermark_count, 1);
-    assert_eq!(summary.hook_current_generation, Some(2));
-    assert_eq!(summary.hook_retained_generations, [1, 2]);
-    assert_eq!(summary.hook_pin_count, 1);
-    assert_eq!(summary.session_pinned_hook_artifact_count, 1);
+    assert_eq!(summary["compiler_watermark"], summary["frontier"]);
+    assert_eq!(summary["spool_source_watermark_count"], 1);
+    assert_eq!(summary["hook_current_generation"], 2);
+    assert_eq!(summary["hook_retained_generations"], serde_json::json!([1, 2]));
+    assert_eq!(summary["hook_pin_count"], 1);
+    assert_eq!(summary["session_pinned_hook_artifact_count"], 1);
     assert_eq!(
         handle
             .create_backup(backup_job_id, config_path.clone(), runtime.clone())

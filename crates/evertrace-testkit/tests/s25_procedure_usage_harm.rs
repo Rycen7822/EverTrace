@@ -2747,55 +2747,44 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     let expected_review_revision = selection.review_revision_id;
     let (handle, writer_task) = spawn_writer(writer, 8).unwrap();
     let service = HumanGovernanceService::new(handle.clone(), CONFIG);
-    let page = service
-        .list(evertrace_engine::HumanSurface::Inbox, None, None, 64)
+    let pending = evertrace_engine::EngineService::read_pending_reviews(handle.clone(), None, None, 64)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        !page.items.iter().any(|item| {
-            item.negative_review
-                .as_ref()
-                .is_some_and(|review| review.negative_evidence_id == localized_id)
+        !pending.records.iter().any(|row| {
+            row.object_kind == "procedure_negative_review"
+                && row.current_revision_id.as_deref() == Some(expected_review_revision.to_string().as_str())
         }),
-        "context-local quarantine must stay out of the global inbox"
+        "context-local quarantine must stay out of the pending review queue"
     );
-    let full_snapshot = handle.project().await.unwrap();
-    for (after, limit) in [
-        (None, 64_u16),
-        (Some("object:procedure_negative_review:"), 1),
-    ] {
-        let expected =
-            evertrace_engine::summarize_inbox_snapshot(&full_snapshot, after, limit).unwrap();
-        let actual = service
-            .list(
-                evertrace_engine::HumanSurface::Inbox,
-                Some(full_snapshot.frontier),
-                after,
-                limit,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(actual.items, expected.items);
-        assert_eq!(actual.next_cursor, expected.next_cursor);
-        assert_eq!(actual.status, expected.status);
-        assert_eq!(actual.degraded_reasons, expected.degraded_reasons);
-    }
     let review_ref = expected_review_revision.to_string();
-    let detail = service
-        .detail(
-            evertrace_engine::HumanSurface::Explorer,
-            &format!("object:procedure_negative_review:{review_ref}"),
-            page.frontier,
-            Some(&review_ref),
+    let evertrace_domain::query::MetadataReadOutcome::Page(page) =
+        evertrace_engine::EngineService::read_exact_record(
+            handle.clone(),
+            Box::new(evertrace_domain::query::ExactRecordQuery {
+                reference: evertrace_domain::query::ExactRecordRef {
+                    stable_key: format!("object:procedure_negative_review:{review_ref}"),
+                    revision_ref: Some(review_ref.clone()),
+                },
+                field: None,
+                range: None,
+                expected_data_identity: None,
+                expected_selection: None,
+            }),
+            CONFIG,
+            std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+            store_path.join("cas"),
         )
         .await
         .unwrap()
-        .unwrap();
-    let review = detail.items[0].negative_review.as_ref().unwrap();
-    assert_eq!(review.negative_evidence_id, localized_id);
-    assert_eq!(review.current_review_revision_id, expected_review_revision);
+    else {
+        panic!("expected exact record page");
+    };
+    assert_eq!(page.state.frontier, pending.frontier);
+    let row = page.selection.as_ref().unwrap();
+    assert_eq!(row.object_kind, "procedure_negative_review");
+    assert_eq!(row.revision_ref, review_ref);
     let request_id = RequestId::new_v7();
     assert!(matches!(
         service
@@ -2824,20 +2813,19 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
                 && proposal.operation == ProposalOperation::Replace
         })
         .unwrap();
-    let request_page = service
-        .list(
-            evertrace_engine::HumanSurface::Inbox,
-            Some(after_request),
-            None,
-            64,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(request_page.items.iter().any(|item| {
-        item.proposal.as_ref().is_some_and(|proposal| {
-            proposal.current_revision_id == request_proposal.proposal_revision_id
-        })
+    let request_page = evertrace_engine::EngineService::read_pending_reviews(
+        handle.clone(),
+        Some(after_request),
+        None,
+        64,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(request_page.records.iter().any(|row| {
+        row.pending_proposal.is_some()
+            && row.current_revision_id.as_deref()
+                == Some(request_proposal.proposal_revision_id.to_string().as_str())
     }));
     let ProposalPayload::Procedure(request_payload) = &request_proposal.payload else {
         panic!("revision request must create a Procedure proposal")
@@ -6511,22 +6499,13 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             let mut unchanged_since = Instant::now();
             loop {
                 use evertrace_protocol::dto::{
-                    HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest, HumanSurface,
+                    HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
                 };
-                let Response::HumanGovernance(HumanGovernanceResponse::Snapshot {
-                    frontier, ..
-                }) = observer
+                let Response::HumanGovernance(HumanGovernanceResponse::State { state }) = observer
                     .request(
                         RequestId::new_v7(),
                         Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                            request: HumanReadRequest::List {
-                                explorer_selection: None,
-                                system_selection: None,
-                                surface: HumanSurface::System,
-                                expected_frontier: None,
-                                after: None,
-                                limit: 1,
-                            },
+                            request: HumanReadRequest::State,
                         }),
                     )
                     .await
@@ -6534,6 +6513,7 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
                 else {
                     panic!("source setup frontier");
                 };
+                let frontier = state.frontier;
                 if previous != Some(frontier) {
                     previous = Some(frontier);
                     unchanged_since = Instant::now();

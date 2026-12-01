@@ -677,13 +677,23 @@ mod tests {
         scoped_asset.row_id = "scoped-asset".into();
         scoped_asset.repository_id = None;
         scoped_asset.worktree_id = Some(worktree_id.to_string());
-        let access = crate::repository::row_repository_contexts(&typed, &[&scoped_asset]).unwrap();
+        let access = crate::repository::row_repository_contexts_from_scopes(
+            typed.data_rows(),
+            &[&scoped_asset],
+        )
+        .unwrap();
         assert_eq!(
             access["scoped-asset"],
             [repository_id].into_iter().collect()
         );
         typed.rows.pop();
-        assert!(crate::repository::row_repository_contexts(&typed, &[&scoped_asset]).is_err());
+        assert!(
+            crate::repository::row_repository_contexts_from_scopes(
+                typed.data_rows(),
+                &[&scoped_asset],
+            )
+            .is_err()
+        );
         assert!(
             resolve_query_anchor(
                 &snapshot,
