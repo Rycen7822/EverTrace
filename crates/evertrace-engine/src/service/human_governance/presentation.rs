@@ -543,7 +543,7 @@ impl HumanGovernanceService {
         id: &str,
         reference: &str,
     ) -> Result<bool, HumanGovernanceError> {
-        let Some((row, true)) = super::super::actions::select_object_row(snapshot, &reference)
+        let Some((row, true)) = super::super::actions::select_object_row(snapshot, reference)
             .map_err(|_| HumanGovernanceError::Store)?
         else {
             return Ok(false);

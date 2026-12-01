@@ -24,7 +24,7 @@ struct SearchCandidateReview {
 
 enum NormalSearchAttempt {
     Done(McpServiceResult),
-    Retry(NormalSearchScope),
+    Retry(Box<NormalSearchScope>),
 }
 
 // Candidate review uses the request's scope and pinned frontier; callers only supply the selected rows.
@@ -217,7 +217,7 @@ impl McpActionService {
                 {
                     NormalSearchAttempt::Done(result) => return Ok(result),
                     NormalSearchAttempt::Retry(next) => {
-                        scope = next;
+                        scope = *next;
                         retried_anchor = true;
                     }
                 }
@@ -700,10 +700,14 @@ impl McpActionService {
         }
         // Keep nested archive and relation readers off the dispatch stack.
         let mut archive_budget = RelationArchiveBudget::default();
-        let (page, temporal_operands) =
-            Box::pin(search.search_with_access(context.clone(), &read_access, now, &mut archive_budget))
-                .await
-                .map_err(|_| McpServiceError::Store)?;
+        let (page, temporal_operands) = Box::pin(search.search_with_access(
+            context.clone(),
+            &read_access,
+            now,
+            &mut archive_budget,
+        ))
+        .await
+        .map_err(|_| McpServiceError::Store)?;
         let mut found = page.result;
         // Only the sole admitted exact-gap delta may quote a different span of its protected source.
         let follow_up = page.grounded_view.as_ref().and_then(|view| {
@@ -813,11 +817,11 @@ impl McpActionService {
             });
             if fresh_anchor.as_ref() != Some(&scope.anchor) || changed_frontier.is_some() {
                 if !retried_anchor && let Some(anchor) = fresh_anchor {
-                    return Ok(NormalSearchAttempt::Retry(NormalSearchScope {
+                    return Ok(NormalSearchAttempt::Retry(Box::new(NormalSearchScope {
                         anchor,
                         context: candidate_context.expect("checked above"),
                         ..scope
-                    }));
+                    })));
                 }
                 if let Some(reason) = changed_frontier {
                     return ready(empty_result(
@@ -851,10 +855,10 @@ impl McpActionService {
                 .any(|candidate| unavailable(&fresh.rows, candidate))
         });
         if stale_candidate && !retried_anchor {
-            return Ok(NormalSearchAttempt::Retry(NormalSearchScope {
+            return Ok(NormalSearchAttempt::Retry(Box::new(NormalSearchScope {
                 context: candidate_context.expect("checked above"),
                 ..scope
-            }));
+            })));
         }
         let mut blocked_candidates = BTreeSet::new();
         let mut methods = BTreeSet::new();
@@ -1231,7 +1235,9 @@ impl McpActionService {
         }
         if !found.omitted_refs.is_empty() {
             found.omitted_refs.clear();
-            found.degraded_reasons.insert("retrieval_budget_exhausted".into());
+            found
+                .degraded_reasons
+                .insert("retrieval_budget_exhausted".into());
             if found.completeness == RetrievalCompleteness::Complete {
                 found.completeness = RetrievalCompleteness::Partial;
             }
@@ -2034,6 +2040,7 @@ impl McpActionService {
             .flatten()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn authorize_search_candidates(
         &self,
         access: &SearchReadAccess<'_>,
@@ -2694,7 +2701,7 @@ impl McpActionService {
         let selected = select_object_row(&scope.snapshot, &identifier);
         let Some((row, is_current)) = (match selected {
             Ok(value) => value,
-            Err(()) => {
+            Err(_) => {
                 return Ok(empty_result(
                     request_id,
                     McpServiceStatus::InvalidInput,
@@ -2792,7 +2799,10 @@ impl McpActionService {
                     .check_procedure_revision(key, revision)
                     .await
                     .is_err(),
-                _ => read_access.check_current(key, revision, kind).await.is_err(),
+                _ => read_access
+                    .check_current(key, revision, kind)
+                    .await
+                    .is_err(),
             }
         } else {
             false
@@ -3190,9 +3200,16 @@ fn normal_search_candidate_matches_row(
             let excerpt = follow_up
                 .filter(|(added, _)| *added == candidate.candidate_id)
                 .map(|(_, identifier)| identifier);
-            search_surface(row, &candidate.source_ref, &candidate.candidate_id).is_some_and(|surface| {
-                crate::search::matches_packed_snippet(&surface.protected_text, &candidate.text, excerpt, quote_facets)
-            })
+            search_surface(row, &candidate.source_ref, &candidate.candidate_id).is_some_and(
+                |surface| {
+                    crate::search::matches_packed_snippet(
+                        &surface.protected_text,
+                        &candidate.text,
+                        excerpt,
+                        quote_facets,
+                    )
+                },
+            )
         }
     }
 }
@@ -3220,8 +3237,13 @@ async fn check_search_continuation(
 ) -> bool {
     if let Some((source, _, _)) = EvidenceSurface::parse_candidate_ref(reference) {
         let source = source.to_string();
-        return rows.iter().any(|row| search_surface(row, &source, reference).is_some())
-            && access.checked_source_receipt(&source, Some(archive)).await.is_ok();
+        return rows
+            .iter()
+            .any(|row| search_surface(row, &source, reference).is_some())
+            && access
+                .checked_source_receipt(&source, Some(archive))
+                .await
+                .is_ok();
     }
     let Ok(Some((row, _))) = select_object_row_rows(rows, reference) else {
         return false;
@@ -3278,7 +3300,9 @@ fn episode_search_prefix(rows: &[ObjectRow], row: &ObjectRow) -> Option<String> 
     else {
         return None;
     };
-    let snapshot = episode.exit_worktree_snapshot_id.or(episode.entry_worktree_snapshot_id);
+    let snapshot = episode
+        .exit_worktree_snapshot_id
+        .or(episode.entry_worktree_snapshot_id);
     if let Some(snapshot) = snapshot {
         Some(format!(
             "{label} [WORKTREE {:?}; SNAPSHOT {snapshot}] ",

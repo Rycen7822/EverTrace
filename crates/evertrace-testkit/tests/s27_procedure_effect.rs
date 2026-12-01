@@ -2781,12 +2781,7 @@ mod controlled_projection_proof {
         assert_eq!(competing.eligible_attempt_ids, vec![winner.attempt_id]);
         let request_id = RequestId::new_v7();
         let first = service
-            .resolve_competing_selected(
-                request_id,
-                frontier,
-                group.revision_id,
-                winner.attempt_id,
-            )
+            .resolve_competing_selected(request_id, frontier, group.revision_id, winner.attempt_id)
             .await
             .unwrap();
         let (selected_revision_ref, audit_event_ref) = match &first {

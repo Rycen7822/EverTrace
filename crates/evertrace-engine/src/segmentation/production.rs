@@ -137,36 +137,36 @@ pub(super) async fn source_operation_activity(
         let mut strategies = Vec::new();
         let mut declaration_refs = std::collections::BTreeSet::new();
         for (observation, receipt, bytes) in &protected {
-            if results.contains(&observation.source_observation_id) {
-                if let Some(code) = evertrace_capture::execution_source::execution_exit_code(
+            if results.contains(&observation.source_observation_id)
+                && let Some(code) = evertrace_capture::execution_source::execution_exit_code(
                     observation,
                     receipt,
                     bytes,
-                ) {
-                    exits.insert(code);
-                    exit_refs.insert(observation.source_observation_id);
-                }
+                )
+            {
+                exits.insert(code);
+                exit_refs.insert(observation.source_observation_id);
             }
             for (native, native_receipt, native_bytes) in &protected {
-                if inputs.contains(&native.source_observation_id) {
-                    if let Some((phase, strategy)) = crate::autoresearch::declared_work_contract(
+                if inputs.contains(&native.source_observation_id)
+                    && let Some((phase, strategy)) = crate::autoresearch::declared_work_contract(
                         receipt,
                         bytes,
                         native,
                         native_receipt,
                         native_bytes,
-                    ) {
-                        if !phases.contains(&phase) {
-                            phases.push(phase);
-                        }
-                        if !strategies.contains(&strategy) {
-                            strategies.push(strategy);
-                        }
-                        declaration_refs.extend([
-                            observation.source_observation_id,
-                            native.source_observation_id,
-                        ]);
+                    )
+                {
+                    if !phases.contains(&phase) {
+                        phases.push(phase);
                     }
+                    if !strategies.contains(&strategy) {
+                        strategies.push(strategy);
+                    }
+                    declaration_refs.extend([
+                        observation.source_observation_id,
+                        native.source_observation_id,
+                    ]);
                 }
             }
         }
@@ -402,7 +402,7 @@ pub(super) async fn readable_context(
     let policy = if selected.repository_ids.is_empty() {
         None
     } else {
-        source_policy(current, &selected)
+        source_policy(current, selected)
             .await
             .map_err(|_| Error::Store)?
     };
@@ -668,7 +668,7 @@ pub(crate) async fn advance_activity(
                 progress.retryable = true;
                 return Ok(progress);
             }
-            Err(crate::WriterActorError::StaleFrontier { .. }) => {
+            Err(crate::WriterActorError::StaleFrontier) => {
                 *after = previous;
                 progress.retryable = true;
                 return Ok(progress);

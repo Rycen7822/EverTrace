@@ -1248,7 +1248,10 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
     else {
         panic!("atom record")
     };
-    assert_eq!(readable.content_state, evertrace_domain::query::HumanContentState::Ready);
+    assert_eq!(
+        readable.content_state,
+        evertrace_domain::query::HumanContentState::Ready
+    );
 
     let source_query = |after, expected_frontier, expected_data_identity| {
         Box::new(evertrace_domain::query::MetadataBatchQuery {
@@ -1375,7 +1378,7 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
         source_query(
             Some(cursor),
             Some(source_batch.state.frontier),
-            Some(source_batch.state.data_identity.clone()),
+            Some(source_batch.state.data_identity),
         ),
         CONFIG,
         &Default::default(),
@@ -1530,11 +1533,10 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
                 SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
             let base_atom =
                 &atom_view.atom_revisions[&global_atom_valid.successor_ref.parse().unwrap()];
-            let mut atom_replacement = ProposalPayload::Atom(Box::new(
-                AtomProposalPayload::Replace {
+            let mut atom_replacement =
+                ProposalPayload::Atom(Box::new(AtomProposalPayload::Replace {
                     draft: base_atom.into(),
-                },
-            ));
+                }));
             let ProposalPayload::Atom(atom_replacement_payload) = &mut atom_replacement else {
                 unreachable!()
             };
@@ -2214,18 +2216,18 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
             else {
                 unreachable!()
             };
-            let ProcedureProposalPayload::Create { draft: base_procedure } =
-                global_procedure_create.as_ref()
+            let ProcedureProposalPayload::Create {
+                draft: base_procedure,
+            } = global_procedure_create.as_ref()
             else {
                 unreachable!()
             };
             let mut procedure_replacement_draft = base_procedure.clone();
             procedure_replacement_draft.title = "Corrected global support procedure".into();
-            let procedure_replacement = ProposalPayload::Procedure(Box::new(
-                ProcedureProposalPayload::Replace {
+            let procedure_replacement =
+                ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Replace {
                     draft: procedure_replacement_draft,
-                },
-            ));
+                }));
             let procedure_replacement_outcome = service
                 .submit_support_replacement(
                     RequestId::new_v7(),
@@ -2731,11 +2733,9 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
             .is_some_and(|review| !review.plain_accept_eligible
                 && review.merge_and_accept_eligible)
     );
-    assert!(
-        matches!(&merge_detail.base.as_ref().unwrap().content,
+    assert!(matches!(&merge_detail.base.as_ref().unwrap().content,
         Some(evertrace_engine::HumanSemanticContent::Atom(atom))
-        if Some(atom.revision_id) == merge_proposal.base_revision_id)
-    );
+        if Some(atom.revision_id) == merge_proposal.base_revision_id));
     let before_plain_merge = handle.project().await.unwrap().frontier;
     assert!(matches!(
         service
@@ -3837,15 +3837,11 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
     restored.sync_all().unwrap();
     drop(restored);
 
-    let pending_reviews = evertrace_engine::EngineService::read_pending_reviews(
-        handle.clone(),
-        None,
-        None,
-        64,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let pending_reviews =
+        evertrace_engine::EngineService::read_pending_reviews(handle.clone(), None, None, 64)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(!pending_reviews.records.iter().any(|row| {
         row.pending_proposal
             .as_ref()
@@ -3857,8 +3853,9 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
             .unwrap()
             .proposals[&atom_proposal.proposal_id]
             .proposal_revision_id;
-    let proposal_stable_key =
-        format!("object:revision_proposal:revision_proposal_revision:{current_atom_proposal_revision}");
+    let proposal_stable_key = format!(
+        "object:revision_proposal:revision_proposal_revision:{current_atom_proposal_revision}"
+    );
     let evertrace_domain::query::MetadataReadOutcome::Page(ref_batch) =
         evertrace_engine::EngineService::read_metadata_batch(
             handle.clone(),
@@ -3883,8 +3880,9 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
     else {
         panic!("proposal references")
     };
-    let evertrace_domain::query::MetadataReadPage::References { page: proposal_refs } =
-        &ref_batch.items[0]
+    let evertrace_domain::query::MetadataReadPage::References {
+        page: proposal_refs,
+    } = &ref_batch.items[0]
     else {
         panic!("proposal references page")
     };
@@ -3896,12 +3894,16 @@ async fn plain_accept_uses_one_real_command_for_atom_procedure_and_core_inner() 
             == Some(receipt.source_receipt_id.to_string().as_str())
     }));
     let post_restore_snapshot = handle.project().await.unwrap();
-    assert!(post_restore_snapshot.data_rows().any(|row| {
-        row.object_kind.as_deref() == Some("repository")
-    }));
-    assert!(post_restore_snapshot.data_rows().any(|row| {
-        row.object_kind.as_deref() == Some("task")
-    }));
+    assert!(
+        post_restore_snapshot
+            .data_rows()
+            .any(|row| { row.object_kind.as_deref() == Some("repository") })
+    );
+    assert!(
+        post_restore_snapshot
+            .data_rows()
+            .any(|row| { row.object_kind.as_deref() == Some("task") })
+    );
     let worktree_row = post_restore_snapshot
         .data_rows()
         .find(|row| row.object_kind.as_deref() == Some("worktree"))

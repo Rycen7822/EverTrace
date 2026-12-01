@@ -3757,10 +3757,12 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
     .await
     .unwrap()
     {
-        evertrace_domain::query::MetadataReadOutcome::Page(batch) => match batch.items.into_iter().next().unwrap() {
-            evertrace_domain::query::MetadataReadPage::Sources { page } => page,
-            _ => panic!("sources page"),
-        },
+        evertrace_domain::query::MetadataReadOutcome::Page(batch) => {
+            match batch.items.into_iter().next().unwrap() {
+                evertrace_domain::query::MetadataReadPage::Sources { page } => page,
+                _ => panic!("sources page"),
+            }
+        }
         other => panic!("expected sources page, got {other:?}"),
     };
     assert!(sources.records.iter().any(|entry| {

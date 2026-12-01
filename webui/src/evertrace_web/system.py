@@ -1,6 +1,6 @@
 """System diagnostics, session/repository admission, and registered host check controllers."""
 
-from .backend import BackendError, _valid_prefixed_id, _valid_uuid7, _valid_wire_ref
+from .backend import BackendError, _valid_prefixed_id, _valid_uuid7, _valid_wire_ref, parse_frontier
 
 _STATE_LABELS = {
     "checked": "已核验",
@@ -31,9 +31,9 @@ async def read_system_overview(backend, templates):
             **check,
             "state_label": _STATE_LABELS.get(check["state"], check["state"]),
             "remaining": (
-                check["limit"] - check["count"]
-                if check["limit"] is not None and check["count"] is not None and check["limit"] >= check["count"]
-                else (0 if check["limit"] is not None and check["count"] is not None else None)
+                max(0, check["limit"] - check["count"])
+                if check["limit"] is not None and check["count"] is not None
+                else None
             ),
         }
         for check in diagnostics["checks"]
@@ -84,7 +84,7 @@ async def submit_repository_access(backend, payload):
     ):
         raise BackendError("invalid_input")
     request_id = payload["request_id"]
-    frontier = int(payload["frontier"]) if str(payload["frontier"]).isdecimal() else -1
+    frontier = parse_frontier(payload["frontier"], positive=True)
     repo_id = payload["repository_id"]
     rev = payload["repository_revision"]
     action = payload["action"]
@@ -92,7 +92,6 @@ async def submit_repository_access(backend, payload):
     inventory_ref = payload.get("inventory_ref")
     if (
         not _valid_uuid7(request_id)
-        or frontier <= 0
         or not _valid_prefixed_id(repo_id, "repo:")
         or type(rev) is not int
         or rev <= 0

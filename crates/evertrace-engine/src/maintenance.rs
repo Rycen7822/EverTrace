@@ -2049,7 +2049,7 @@ impl BackgroundScheduler {
                     self.controlled_cursor.lock().await.resume_after(source);
                     return Ok((outcome, false));
                 }
-                Err(WriterActorError::StaleFrontier { .. }) => {
+                Err(WriterActorError::StaleFrontier) => {
                     self.controlled_cursor.lock().await.retry();
                     outcome.retryable = true;
                     return Ok((outcome, false));
@@ -2212,8 +2212,7 @@ impl BackgroundScheduler {
                 }
             }
             let scenarios =
-                crate::semantic::advance_scenarios(&self.writer, &snapshot, &self.runtime)
-                    .await?;
+                crate::semantic::advance_scenarios(&self.writer, &snapshot, &self.runtime).await?;
             retryable |= scenarios.retryable;
             completed += scenarios.completed;
             if scenarios.completed != 0 {

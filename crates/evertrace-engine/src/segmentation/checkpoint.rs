@@ -291,19 +291,15 @@ async fn save_selected_checkpoint(
         .commit_if_frontier(command, occurred_at_us, current.frontier())
         .await
     {
-        Ok(_) => {
-            return Ok(BackgroundProgress {
-                completed: 1,
-                retryable: true,
-            });
-        }
-        Err(crate::WriterActorError::StaleFrontier { .. }) => {
-            return Ok(BackgroundProgress {
-                completed: 0,
-                retryable: true,
-            });
-        }
-        Err(_) => return Err(Error::Writer),
+        Ok(_) => Ok(BackgroundProgress {
+            completed: 1,
+            retryable: true,
+        }),
+        Err(crate::WriterActorError::StaleFrontier) => Ok(BackgroundProgress {
+            completed: 0,
+            retryable: true,
+        }),
+        Err(_) => Err(Error::Writer),
     }
 }
 

@@ -565,6 +565,7 @@ impl super::JournalAdmissionState {
 
 pub const CORE_AUTOMATIC_JOB: &str = "core_automatic_membership_v1";
 
+#[allow(clippy::too_many_arguments)]
 fn validate_core_automatic_command(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
     all_atoms: &BTreeMap<RevisionId, (Atom, u64)>,
@@ -704,6 +705,7 @@ fn validate_core_automatic_command(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_command_boundary<'a>(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
     all_atoms: &BTreeMap<RevisionId, (Atom, u64)>,
@@ -1416,10 +1418,7 @@ fn validate_human_authoring_boundary(
             }
             JournalPayload::SourceReceiptRecorded(value) if value.as_ref() == receipt => (),
             JournalPayload::SourceIngestWatermark(value)
-                if value.confirmed_prefix_digest.is_none() && value.earlier_prefix.is_none() =>
-            {
-                ()
-            }
+                if value.confirmed_prefix_digest.is_none() && value.earlier_prefix.is_none() => {}
             JournalPayload::DirtyTarget(_) => (),
             _ => return Err(error),
         }

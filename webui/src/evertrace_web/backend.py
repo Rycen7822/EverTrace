@@ -184,6 +184,21 @@ def _valid_wire_ref(value):
     )
 
 
+def valid_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def parse_frontier(value, optional=False, positive=False):
+    if optional and value is None:
+        return None
+    # Browser-visible 64-bit sequence values use decimal strings, never float.
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
+        value = int(value)
+    if type(value) is not int or not (1 if positive else 0) <= value < 2**64:
+        raise BackendError("invalid_input")
+    return value
+
+
 def _read_boundary(frontier, identity):
     if frontier is not None and (type(frontier) is not int or not 0 <= frontier < 2**64):
         raise BackendError("invalid_input")

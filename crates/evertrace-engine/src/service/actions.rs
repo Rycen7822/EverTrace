@@ -692,7 +692,7 @@ fn contains_protected_patch_key(value: &Value) -> bool {
 pub(super) fn select_object_row<'a>(
     snapshot: &'a ProjectionSnapshot,
     identifier: &str,
-) -> Result<Option<(&'a ObjectRow, bool)>, ()> {
+) -> Result<Option<(&'a ObjectRow, bool)>, evertrace_store::StoreError> {
     select_object_row_rows(&snapshot.rows, identifier)
 }
 

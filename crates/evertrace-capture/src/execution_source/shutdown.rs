@@ -398,9 +398,7 @@ impl Tracker {
         if close {
             if let Some(start) = Close::decode(raw, false) {
                 let child = start.child();
-                let Some(current) = self.0.get_mut(child) else {
-                    return None;
-                };
+                let current = self.0.get_mut(child)?;
                 if current.closing.is_some() || current.aborted.is_some() {
                     self.0.remove(child);
                 } else {

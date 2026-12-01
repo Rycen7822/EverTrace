@@ -6668,13 +6668,13 @@ impl JournalAdmissionState {
         {
             rows.push(burst_row(value, *seq)?);
         }
-        if let Some((value, seq)) = self.checkpoints.get(reference) {
-            if let Some(row) = self.scope_fact_row(
+        if let Some((value, seq)) = self.checkpoints.get(reference)
+            && let Some(row) = self.scope_fact_row(
                 &JournalPayload::WorkCheckpointRecorded(Box::new(value.clone())),
                 *seq,
-            )? {
-                rows.push(row);
-            }
+            )?
+        {
+            rows.push(row);
         }
         // Immutable HostOccurrence facts use the revision as their canonical row key.
         for row in &mut rows {
@@ -7365,6 +7365,7 @@ impl JournalAdmissionState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stored_fields_context_with_operation_fence(
         &self,
         selected: Option<ObjectRow>,
@@ -8858,7 +8859,9 @@ impl JournalAdmissionState {
             if row.row_id != row_id {
                 return Err(StoreError::StoreCorrupt);
             }
-            if proof_limit != 0 && let InboxCandidate::Negative(review) = value {
+            if proof_limit != 0
+                && let InboxCandidate::Negative(review) = value
+            {
                 let facts = self
                     .negative_review_facts(review, seq, deleted, proof_limit)?
                     .ok_or(StoreError::StoreCorrupt)?;
@@ -9806,10 +9809,16 @@ impl JournalAdmissionState {
             .get(&observation.source_receipt_ref)
             .ok_or(StoreError::StoreCorrupt)?;
         let key = source_revision_ref(&receipt.source_instance_id, &receipt.source_revision);
-        let known = self.source_ranges.get(&key).ok_or(StoreError::StoreCorrupt)?;
+        let known = self
+            .source_ranges
+            .get(&key)
+            .ok_or(StoreError::StoreCorrupt)?;
         let mut roots = BTreeSet::from([anchor]);
         for id in known.receipt_ids.range(..=through).flat_map(|(_, ids)| ids) {
-            let (member, _) = self.source_receipts.get(id).ok_or(StoreError::StoreCorrupt)?;
+            let (member, _) = self
+                .source_receipts
+                .get(id)
+                .ok_or(StoreError::StoreCorrupt)?;
             roots.insert(member.source_observation_id);
             if roots.len() > limit {
                 return Ok(None);
@@ -10067,7 +10076,7 @@ impl SourceFactsRef<'_> {
         rows: Vec<ObjectRow>,
         checkpoint: u64,
     ) -> Result<ProjectionSnapshot, StoreError> {
-        self.snapshot_with_checked_source_prefix(rows, checkpoint, &|| Ok(()))
+        self.snapshot_with_checked_source_prefix(rows, checkpoint, || Ok(()))
     }
 
     pub(crate) fn snapshot_with_checked_source_prefix(
@@ -10436,7 +10445,8 @@ fn derive_repository_scope_purge_plan(
     target_source_instances.extend(
         process_scopes
             .iter()
-            .filter_map(|(source, ids)| ids.contains(&repository_id).then(|| source.clone())),
+            .filter(|&(_, ids)| ids.contains(&repository_id))
+            .map(|(source, _)| source.clone()),
     );
     let target_snapshot_ids = inputs
         .worktree_snapshots
@@ -13201,8 +13211,10 @@ impl JournalAdmissionState {
                 break;
             }
             if let Some(worktree) = view.worktrees.get(&snapshot.worktree_instance_id)
-                && represented_heads
-                    .insert((worktree.repository_instance_id, snapshot.head_oid.as_deref()))
+                && represented_heads.insert((
+                    worktree.repository_instance_id,
+                    snapshot.head_oid.as_deref(),
+                ))
             {
                 view.snapshots.insert(*id, snapshot.clone());
             }
@@ -14283,7 +14295,9 @@ impl JournalAdmissionState {
         Ok(Some(MarkNewAttemptCurrentView {
             frontier: self.frontier,
             source: source.clone(),
-            child_revision: self.resumed_attempt(source.attempt_id).map(|child| child.revision_id),
+            child_revision: self
+                .resumed_attempt(source.attempt_id)
+                .map(|child| child.revision_id),
         }))
     }
 

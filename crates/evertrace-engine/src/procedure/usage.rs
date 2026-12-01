@@ -3453,6 +3453,7 @@ impl ProcedureUsageCurrentView {
         .then_some(binding)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matching_operations(
         &self,
         attempt: &evertrace_domain::work::Attempt,

@@ -20,6 +20,7 @@ use evertrace_domain::evidence::HostCorrelationEvidence;
 pub struct CanaryError;
 
 /// Only a verified live source can construct these measurements. No runtime gate is changed here.
+#[non_exhaustive]
 pub struct CanaryFacts {
     pub profile: super::Profile,
     pub measurements: Vec<(String, HostCorrelationEvidence)>,
@@ -30,7 +31,6 @@ pub struct CanaryFacts {
     pub nonidentity_similarity_not_merged: bool,
     pub missing_field_rejected: bool,
     pub field_conflict_rejected: bool,
-    _verified: (),
 }
 
 type Result<T> = std::result::Result<T, CanaryError>;
@@ -319,7 +319,6 @@ pub fn collect(
         nonidentity_similarity_not_merged: false,
         missing_field_rejected: true,
         field_conflict_rejected: true,
-        _verified: (),
     };
     let mut capture = Capture {
         runtime,

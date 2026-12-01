@@ -354,7 +354,7 @@ impl HostCanaryService {
     }
 }
 
-fn study_or_work_key<'a>(value: &'a Value, work: bool) -> &'a Value {
+fn study_or_work_key(value: &Value, work: bool) -> &Value {
     if work {
         &value["work_key"]
     } else {

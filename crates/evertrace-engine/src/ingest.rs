@@ -1411,8 +1411,8 @@ impl EvidenceIngestor {
                 if let Some(committed_command) = committed_command {
                     let fresh_work_presentation =
                         work_source && committed_command.command_id != verified.body.command_id;
-                    if native_profile || runtime_image {
-                        if let Some(original) =
+                    if (native_profile || runtime_image)
+                        && let Some(original) =
                             committed_command
                                 .payloads
                                 .iter()
@@ -1425,36 +1425,33 @@ impl EvidenceIngestor {
                                     }
                                     _ => None,
                                 })
+                    {
+                        // Lost-ack replay preserves first admission, even after qualification or restart.
+                        let mut weak = original.clone();
+                        weak.correlation.admission =
+                            evertrace_domain::evidence::CorrelationAdmission::Unavailable;
+                        weak.correlation.strong_gate_receipt_ref = None;
+                        if frozen_process {
+                            weak.content_trust = verified.observation.content_trust;
+                            weak.capture_completeness = verified.observation.capture_completeness;
+                        }
+                        if weak == verified.observation
+                            && (frozen_process
+                                || evertrace_capture::execution_source::is_execution(
+                                    original,
+                                    &verified.receipt,
+                                ))
                         {
-                            // Lost-ack replay preserves first admission, even after qualification or restart.
-                            let mut weak = original.clone();
-                            weak.correlation.admission =
-                                evertrace_domain::evidence::CorrelationAdmission::Unavailable;
-                            weak.correlation.strong_gate_receipt_ref = None;
+                            verified.observation.correlation = original.correlation.clone();
                             if frozen_process {
-                                weak.content_trust = verified.observation.content_trust;
-                                weak.capture_completeness =
-                                    verified.observation.capture_completeness;
-                            }
-                            if weak == verified.observation
-                                && (frozen_process
-                                    || evertrace_capture::execution_source::is_execution(
-                                        original,
-                                        &verified.receipt,
-                                    ))
-                            {
-                                verified.observation.correlation = original.correlation.clone();
-                                if frozen_process {
-                                    verified.observation.content_trust = original.content_trust;
-                                    verified.observation.capture_completeness =
-                                        original.capture_completeness;
-                                    verified.receipt.capture_completeness =
-                                        original.capture_completeness;
-                                    if let Some(surface) = &mut verified.surface {
-                                        surface.content_trust = original.content_trust;
-                                        surface.capture_completeness =
-                                            original.capture_completeness;
-                                    }
+                                verified.observation.content_trust = original.content_trust;
+                                verified.observation.capture_completeness =
+                                    original.capture_completeness;
+                                verified.receipt.capture_completeness =
+                                    original.capture_completeness;
+                                if let Some(surface) = &mut verified.surface {
+                                    surface.content_trust = original.content_trust;
+                                    surface.capture_completeness = original.capture_completeness;
                                 }
                             }
                         }
@@ -1534,8 +1531,8 @@ impl EvidenceIngestor {
                     continue;
                 }
                 let live_terminal = self.observe_live_process(&mut verified).await?;
-                if native_profile {
-                    if let Some(report) = self.execution_canary.as_ref().and_then(|canary| {
+                if native_profile
+                    && let Some(report) = self.execution_canary.as_ref().and_then(|canary| {
                         if process_profile {
                             canary.process_source_report_for(
                                 verified.receipt.source_revision.as_str(),
@@ -1543,21 +1540,20 @@ impl EvidenceIngestor {
                         } else {
                             canary.execution_source_report()
                         }
-                    }) {
-                        let correlation = &mut verified.observation.correlation;
-                        if report.manifest().adapter_manifest_id
-                            == verified.receipt.adapter_manifest_ref
-                            && correlation.native_request_id.is_some()
-                        {
-                            let weak = correlation.clone();
-                            correlation.admission =
-                                evertrace_domain::evidence::CorrelationAdmission::ExactCapable;
-                            correlation.strong_gate_receipt_ref =
-                                Some(report.strong_normalization().protected_digest().into());
-                            if correlation.validate().is_err() || correlation.exact_key().is_none()
-                            {
-                                *correlation = weak;
-                            }
+                    })
+                {
+                    let correlation = &mut verified.observation.correlation;
+                    if report.manifest().adapter_manifest_id
+                        == verified.receipt.adapter_manifest_ref
+                        && correlation.native_request_id.is_some()
+                    {
+                        let weak = correlation.clone();
+                        correlation.admission =
+                            evertrace_domain::evidence::CorrelationAdmission::ExactCapable;
+                        correlation.strong_gate_receipt_ref =
+                            Some(report.strong_normalization().protected_digest().into());
+                        if correlation.validate().is_err() || correlation.exact_key().is_none() {
+                            *correlation = weak;
                         }
                     }
                 }
@@ -1609,7 +1605,7 @@ impl EvidenceIngestor {
                 if !outcome.replayed {
                     // L0 is accepted first. A measured live directory gets one bounded
                     // physical pass; replay never probes a historical process/path.
-                    self.normalize_live_native(&verified, &spool, recorded_at_us)
+                    self.normalize_live_native(&verified, spool, recorded_at_us)
                         .await?;
                 }
                 committed += 1;

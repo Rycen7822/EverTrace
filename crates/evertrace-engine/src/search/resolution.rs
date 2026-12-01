@@ -37,6 +37,7 @@ pub(crate) struct SemanticSearchResolution {
 }
 
 impl SemanticSearchResolution {
+    #[allow(clippy::too_many_arguments)]
     pub async fn for_human_read<F>(
         snapshot: &ProjectionSnapshot,
         readable: &BTreeSet<String>,
@@ -382,7 +383,7 @@ fn rule_precondition(
         context
             .current_policy_bindings
             .extend(current_policy_binding(
-                &atom,
+                atom,
                 report,
                 &evidence,
                 |reference| {

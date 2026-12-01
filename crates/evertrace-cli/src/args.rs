@@ -222,7 +222,7 @@ impl Args {
     }
 }
 
-/// A path value never absorbs a top-level mode token, so `--restore --tui` is an
+/// A path value never absorbs a top-level mode token, so `--restore --web` is an
 /// argument error rather than a backup path. Non-UTF-8 paths stay byte-exact.
 fn argument_path(values: &mut impl Iterator<Item = OsString>) -> Result<PathBuf, ParseError> {
     let value = values.next().ok_or(ParseError::Usage)?;

@@ -697,9 +697,10 @@ impl<'a> NativeRetrieval<'a> {
                 changes_result: true,
             }));
         }
-        if let Some((endpoint, _)) = self.time_scope.and_then(|scope| {
-            scope.missing_revision_bridge(&self.result.candidates, &self.deadline)
-        }) {
+        if let Some((endpoint, _)) = self
+            .time_scope
+            .and_then(|scope| scope.missing_revision_bridge(&self.result.candidates, self.deadline))
+        {
             gaps.push(NamedGap {
                 kind: NamedGapKind::TemporalEvidence,
                 identifier: endpoint.to_owned(),
@@ -1150,8 +1151,8 @@ impl<'a> NativeRetrieval<'a> {
                             }
                         }
                     }
-                } else if let Some(kind) = &edge.relation_kind {
-                    if budget_blocked
+                } else if let Some(kind) = &edge.relation_kind
+                    && (budget_blocked
                         || discover
                         || matches!(
                             kind.as_str(),
@@ -1159,10 +1160,9 @@ impl<'a> NativeRetrieval<'a> {
                                 | ATTEMPT_RUN_RELATION
                                 | RUN_RESULT_RELATION
                                 | super::TASK_WORKSTREAM_RELATION
-                        )
-                    {
-                        incomplete.insert(kind.clone());
-                    }
+                        ))
+                {
+                    incomplete.insert(kind.clone());
                 }
             }
             frontier = if predecessors {
@@ -1188,7 +1188,7 @@ impl<'a> NativeRetrieval<'a> {
             }
         }
         let revision_bridge = self.time_scope.and_then(|scope| {
-            scope.missing_revision_bridge(&self.result.candidates, &self.deadline)
+            scope.missing_revision_bridge(&self.result.candidates, self.deadline)
         });
         // The hit stream is independent of display and quote packing; GEV keeps its own compact base.
         let mut hit_window = self.include_hit_window.then(Vec::new);
@@ -1550,7 +1550,7 @@ impl<'a> NativeRetrieval<'a> {
                 &mut self.result.candidates,
                 &self.context.query_facets,
                 &mut self.result.budget,
-                &self.deadline,
+                self.deadline,
             )?;
         }
         let qualifiers = &self.context.query_facets.temporal_qualifiers;

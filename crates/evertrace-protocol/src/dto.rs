@@ -3,9 +3,9 @@ use evertrace_domain::{
     procedure::{ProcedureDraft, ProcedureNegativeReviewStatus},
     purge::{ObjectDeletionTarget, ObjectReauthorizationRef},
     semantic::{
-        AtomDraft, AtomProposalPayload, CoreMembershipProposalPayload,
-        ProcedureProposalPayload, ProposalEligibility, ProposalOperation, ProposalPayload,
-        ProposalStatus, ProposalTargetId, ProposalTargetKind,
+        AtomDraft, AtomProposalPayload, CoreMembershipProposalPayload, ProcedureProposalPayload,
+        ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus, ProposalTargetId,
+        ProposalTargetKind,
     },
 };
 pub use evertrace_domain::{
@@ -13,8 +13,8 @@ pub use evertrace_domain::{
     query::{ExactReadQuery, MetadataReadOutcome},
     revision::RevisionId,
     semantic::{
-        HumanAtomCorrection, HumanAtomCreation, HumanCreationScope, RevisionProposal, WebAcceptanceIntent,
-        WebAtomEdit, WebProcedureCoverage, WebProcedureEdit, WebProposalEdit,
+        HumanAtomCorrection, HumanAtomCreation, HumanCreationScope, RevisionProposal,
+        WebAcceptanceIntent, WebAtomEdit, WebProcedureCoverage, WebProcedureEdit, WebProposalEdit,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -477,8 +477,16 @@ pub fn encode_base64(input: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[(n >> 18) & 63] as char);
         out.push(TABLE[(n >> 12) & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -520,7 +528,10 @@ pub struct HumanCompetingDetail {
 impl HumanCompetingDetail {
     fn validate(&self) -> bool {
         (1..=64).contains(&self.eligible_attempt_ids.len())
-            && self.eligible_attempt_ids.windows(2).all(|pair| pair[0] < pair[1])
+            && self
+                .eligible_attempt_ids
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
     }
 }
 
@@ -1305,7 +1316,8 @@ impl HumanGovernanceResponse {
                     && (!matches!(
                         result.status,
                         HumanExportStatus::Published | HumanExportStatus::PublicationUncertain
-                    ) || result.path.is_some() || result.export_id.is_some())
+                    ) || result.path.is_some()
+                        || result.export_id.is_some())
             }
             Self::ProposalReview {
                 frontier,
@@ -1422,14 +1434,23 @@ impl HumanGovernanceResponse {
             }
             Self::ProposalCreationScope { .. } | Self::MarkNewAttemptAvailability { .. } => true,
             Self::NegativeReviewEvidence { review } => review.as_ref().is_none_or(|review| {
-                (review.status == ProcedureNegativeReviewStatus::Pending || review.choices.is_empty())
-                    && review.choices.windows(2).all(|pair| pair[0].decision < pair[1].decision)
+                (review.status == ProcedureNegativeReviewStatus::Pending
+                    || review.choices.is_empty())
+                    && review
+                        .choices
+                        .windows(2)
+                        .all(|pair| pair[0].decision < pair[1].decision)
                     && review.choices.iter().all(|choice| {
                         (1..=64).contains(&choice.result_revisions.len())
-                            && choice.result_revisions.windows(2).all(|pair| pair[0] < pair[1])
+                            && choice
+                                .result_revisions
+                                .windows(2)
+                                .all(|pair| pair[0] < pair[1])
                     })
             }),
-            Self::CompetingChoices { selection } => selection.as_ref().is_none_or(HumanCompetingDetail::validate),
+            Self::CompetingChoices { selection } => selection
+                .as_ref()
+                .is_none_or(HumanCompetingDetail::validate),
             Self::SupportActionEligibility { replace, deprecate } => !*deprecate || *replace,
             Self::Action { result } => result.validate(),
             Self::Diagnostics {
@@ -1803,7 +1824,10 @@ impl WebManagementOutcomeQuery {
                 ..
             } => *expected_deletion_generation > 0,
             Self::MaintenanceJob { job_kind } => {
-                matches!(job_kind.as_str(), "create_backup" | "verify_backup" | "collect_garbage")
+                matches!(
+                    job_kind.as_str(),
+                    "create_backup" | "verify_backup" | "collect_garbage"
+                )
             }
             Self::Recovery { .. } | Self::ConfigReload => true,
         }

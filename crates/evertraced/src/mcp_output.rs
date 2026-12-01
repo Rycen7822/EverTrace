@@ -303,7 +303,9 @@ fn mark_search_omitted(envelope: &mut McpResultEnvelope) {
 
 fn note_trimmed_item(next_refs: &mut Vec<String>, item: &McpItem, action: McpAction) {
     let reference = if action == McpAction::Search {
-        item.object_revision_ref.as_ref().or(item.object_ref.as_ref())
+        item.object_revision_ref
+            .as_ref()
+            .or(item.object_ref.as_ref())
     } else {
         item.object_ref.as_ref()
     };

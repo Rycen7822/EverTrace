@@ -1150,7 +1150,7 @@ impl SqliteState {
             connection
                 .progress_handler(1000, Some(stop.clone()))
                 .map_err(|_| StoreError::Io)?;
-            let result = read_object_rows_query(connection, query, &check);
+            let result = read_object_rows_query(connection, query, check);
             connection
                 .progress_handler(0, None::<fn() -> bool>)
                 .map_err(|_| StoreError::StoreCorrupt)?;
@@ -1922,13 +1922,15 @@ pub(crate) fn validate_read_header(connection: &Connection) -> Result<(), StoreE
 
 /// Scan at most 256 journal positions. Only one Need's existing ledger facts leave SQL.
 /// Old plans/source references are not returned through this metadata selector.
+pub(crate) type RecallLedgerPage = (Vec<serde_json::Value>, Option<u64>);
+
 pub(crate) fn read_recall_ledger_page(
     connection: &Connection,
     need_id: evertrace_domain::ids::RecallNeedId,
     after: u64,
     frontier: u64,
     limit: u16,
-) -> Result<Option<(Vec<serde_json::Value>, Option<u64>)>, StoreError> {
+) -> Result<Option<RecallLedgerPage>, StoreError> {
     use evertrace_domain::recall::RecallLedgerEvent as Event;
     let selected = "event_type = 'recall_ledger_recorded_v1' AND COALESCE(\
         json_extract(payload_json, '$.value.need.recall_need_id'), \
@@ -2071,13 +2073,13 @@ pub(crate) fn read_all_rows(connection: &Connection) -> Result<Vec<JournalRow>, 
 }
 
 fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>, StoreError> {
-    read_object_rows_query(connection, SELECT_OBJECT_ROWS, &|| Ok(()))
+    read_object_rows_query(connection, SELECT_OBJECT_ROWS, || Ok(()))
 }
 
 fn read_object_rows_without_source_facts(
     connection: &Connection,
 ) -> Result<Vec<ObjectRow>, StoreError> {
-    read_object_rows_query(connection, SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS, &|| {
+    read_object_rows_query(connection, SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS, || {
         Ok(())
     })
 }
@@ -2141,18 +2143,17 @@ fn relations_at_frontier(connection: &Connection, frontier: u64) -> Result<bool,
     Ok(row.source_event_seq == frontier)
 }
 
+pub(crate) type AutomaticAcceptancePage = (
+    Vec<evertrace_domain::revision::RevisionId>,
+    Option<evertrace_domain::revision::RevisionId>,
+);
+
 pub(crate) fn read_automatic_acceptance_refs(
     connection: &Connection,
     frontier: u64,
     after: Option<evertrace_domain::revision::RevisionId>,
     limit: usize,
-) -> Result<
-    Option<(
-        Vec<evertrace_domain::revision::RevisionId>,
-        Option<evertrace_domain::revision::RevisionId>,
-    )>,
-    StoreError,
-> {
+) -> Result<Option<AutomaticAcceptancePage>, StoreError> {
     use crate::{JournalPayload, projections::PROPOSAL_REVISION_PREFIX as PREFIX};
     use evertrace_domain::semantic::{
         ProposalAcceptanceAuthority, ProposalEligibility, ProposalStatus,

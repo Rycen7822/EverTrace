@@ -2747,14 +2747,16 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     let expected_review_revision = selection.review_revision_id;
     let (handle, writer_task) = spawn_writer(writer, 8).unwrap();
     let service = HumanGovernanceService::new(handle.clone(), CONFIG);
-    let pending = evertrace_engine::EngineService::read_pending_reviews(handle.clone(), None, None, 64)
-        .await
-        .unwrap()
-        .unwrap();
+    let pending =
+        evertrace_engine::EngineService::read_pending_reviews(handle.clone(), None, None, 64)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(
         !pending.records.iter().any(|row| {
             row.object_kind == "procedure_negative_review"
-                && row.current_revision_id.as_deref() == Some(expected_review_revision.to_string().as_str())
+                && row.current_revision_id.as_deref()
+                    == Some(expected_review_revision.to_string().as_str())
         }),
         "context-local quarantine must stay out of the pending review queue"
     );

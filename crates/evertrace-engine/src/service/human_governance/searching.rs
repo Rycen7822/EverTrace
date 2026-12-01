@@ -360,7 +360,9 @@ fn named_research_plan<'a>(
     let mut recorded_partial = false;
     let mut ordinary = Vec::new();
     for anchor in anchors {
-        if facets.permits_evidence_surfaces() && let Some(source) = source_target_observation(anchor) {
+        if facets.permits_evidence_surfaces()
+            && let Some(source) = source_target_observation(anchor)
+        {
             if !allow_excerpts {
                 return None; // Source counts and ordering keep their own operand contract.
             }
@@ -407,7 +409,8 @@ fn named_research_plan<'a>(
                     results.push((result.revision_id, current_only));
                 }
             }
-        } else if requested_kind.is_none() && row.object_kind.as_deref() != Some("wiki_projection") {
+        } else if requested_kind.is_none() && row.object_kind.as_deref() != Some("wiki_projection")
+        {
             if facets.temporal_mode.has_temporal_predicate() {
                 return None; // Leave non-Result time evidence to its existing reader.
             }
@@ -593,7 +596,7 @@ fn scope_effect_binding_path(mut proof: ScopedWorkRead, effect: &str) -> Option<
         .retain(|(_, to, kind)| to == effect && kind == BINDING_EFFECT_RELATION);
     let binding = match proof.path.edges.as_slice() {
         [] => {
-            proof.path.missing.insert(BINDING_EFFECT_RELATION.into());
+            proof.path.missing.insert(BINDING_EFFECT_RELATION);
             None
         }
         [(binding, _, _)] => Some(binding.as_str()),
@@ -1005,6 +1008,7 @@ fn decode_search_state(row: &ObjectRow) -> Result<JournalPayload, HumanGovernanc
 type AssignmentInputs = std::collections::BTreeMap<String, String>;
 
 /// Filter immutable record conditions at the pinned frontier, without supplying execution or granting access.
+#[allow(clippy::too_many_arguments)]
 async fn search_state_selection(
     service: &HumanGovernanceService,
     snapshot: &ProjectionSnapshot,
@@ -2587,6 +2591,7 @@ impl HumanGovernanceService {
         Ok((sources, checks, incomplete))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_checks_readable(
         &self,
         snapshot: &ProjectionSnapshot,
@@ -3155,6 +3160,7 @@ impl HumanGovernanceService {
         Some(proof)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_scoped_work(
         &self,
         search: &evertrace_store::SearchIndex,
@@ -3345,6 +3351,7 @@ impl HumanGovernanceService {
     }
 
     // The inputs are only nominations. The existing retrieval and cursor paths still recheck access.
+    #[allow(clippy::too_many_arguments)]
     async fn exact_search_snapshot(
         &self,
         frontier: u64,
@@ -3373,7 +3380,8 @@ impl HumanGovernanceService {
             .ok()?
             .ok()?;
         }
-        let exact_sequence = crate::search::exact_source_sequence_refs(raw, text, facets, protected);
+        let exact_sequence =
+            crate::search::exact_source_sequence_refs(raw, text, facets, protected);
         let ordering = requested_ordering(&facets.temporal_qualifiers);
         let read_coverage = prefix.is_some()
             || exact_sequence.is_some()
@@ -3513,6 +3521,7 @@ impl HumanGovernanceService {
         Some(snapshot)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_snapshot(
         &self,
         frontier: u64,
@@ -3523,9 +3532,9 @@ impl HumanGovernanceService {
         prefix: Option<SourcePrefixBound>,
         deadline: std::time::Instant,
     ) -> Result<Option<ProjectionSnapshot>, HumanGovernanceError> {
-        let exact = Box::pin(
-            self.exact_search_snapshot(frontier, selection, text, facets, protected, prefix, deadline),
-        )
+        let exact = Box::pin(self.exact_search_snapshot(
+            frontier, selection, text, facets, protected, prefix, deadline,
+        ))
         .await;
         if exact.is_some() || prefix.is_some() {
             // No other source can repair an unresolved or oversized closed prefix.
@@ -3873,6 +3882,7 @@ impl HumanGovernanceService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_closed_work(
         &self,
         search: &evertrace_store::SearchIndex,
@@ -4194,7 +4204,7 @@ impl HumanGovernanceService {
             if prefix.is_some() {
                 return search_inputs_unavailable(search, state.0, "count_domain_unverified").await;
             }
-            return objects_unavailable(&search, deadline).await;
+            return objects_unavailable(search, deadline).await;
         };
         let report = self.search_report().await;
         let selected_repository = selected_shard_repository(query.selection, &snapshot);
@@ -4246,7 +4256,7 @@ impl HumanGovernanceService {
                     } else {
                         None
                     };
-                    research_neighbours(&search, snapshot.frontier, attempt, worktree, results)
+                    research_neighbours(search, snapshot.frontier, attempt, worktree, results)
                         .await?
                 }
             } else {
@@ -4308,7 +4318,7 @@ impl HumanGovernanceService {
         let mut work_proof = None;
         let work_path = if let Some(plan) = work_plan.as_ref() {
             work_proof = Box::pin(self.read_scoped_work(
-                &search,
+                search,
                 plan,
                 (query.selection, shard_repository),
                 &snapshot,
@@ -4841,7 +4851,7 @@ impl HumanGovernanceService {
                 MemoryScopeSelection::Global | MemoryScopeSelection::Unassigned
             )
             && let Some(row) = current_operation_binding(
-                &search,
+                search,
                 &index,
                 &protected.facets,
                 snapshot.frontier,
@@ -5236,13 +5246,13 @@ impl HumanGovernanceService {
             let revision_order = (unqualified_latest || supersession_order || research_timeline)
                 .then(|| object_revision_order(&index, reference))
                 .flatten();
-            (validity.is_some() || revision_order.is_some()).then(|| {
+            (validity.is_some() || revision_order.is_some()).then_some(
                 crate::search::TemporalPosition::Object {
                     validity,
                     revision_order,
                     contextual,
-                }
-            })
+                },
+            )
         };
         let time_query = sequence_query
             || context.query_facets.temporal_mode.has_temporal_predicate()
@@ -5465,7 +5475,7 @@ impl HumanGovernanceService {
         let current_report = self.search_report().await;
         let mut access_changed = if let Some(plan) = work_plan.as_ref() {
             let current = Box::pin(self.read_scoped_work(
-                &search,
+                search,
                 plan,
                 (query.selection, shard_repository),
                 &snapshot,

@@ -49,8 +49,8 @@ use evertrace_engine::semantic::{
 };
 use evertrace_engine::session_import::SessionCatalogService;
 use evertrace_engine::{
-    BackgroundScheduler, EngineService, EvidenceIngestor, HumanActionOutcome, HumanGovernanceService,
-    SessionImportWorker, SynthesisPlanner, spawn_writer,
+    BackgroundScheduler, EngineService, EvidenceIngestor, HumanActionOutcome,
+    HumanGovernanceService, SessionImportWorker, SynthesisPlanner, spawn_writer,
     work::{WorkCommandContext, activate_episode, new_episode},
 };
 use evertrace_store::{
@@ -3960,11 +3960,14 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
         &data_dir,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("backup job detail must remain typed");
     };
-    let Some(evertrace_domain::query::JobReadResult::Backup { summary, verify_job }) = jobs.result else {
+    let Some(evertrace_domain::query::JobReadResult::Backup {
+        summary,
+        verify_job,
+    }) = jobs.result
+    else {
         panic!("completed backup detail must read the small manifest summary");
     };
     assert!(verify_job);
@@ -3992,7 +3995,10 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     assert_eq!(summary["compiler_watermark"], summary["frontier"]);
     assert_eq!(summary["spool_source_watermark_count"], 1);
     assert_eq!(summary["hook_current_generation"], 2);
-    assert_eq!(summary["hook_retained_generations"], serde_json::json!([1, 2]));
+    assert_eq!(
+        summary["hook_retained_generations"],
+        serde_json::json!([1, 2])
+    );
     assert_eq!(summary["hook_pin_count"], 1);
     assert_eq!(summary["session_pinned_hook_artifact_count"], 1);
     assert_eq!(

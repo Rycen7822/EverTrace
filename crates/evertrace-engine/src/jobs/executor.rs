@@ -23,6 +23,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ingest::CapturePurgeScope;
 
+type ProcedureRestorationResult =
+    Result<Option<(evertrace_store::JournalPayload, Option<&'static str>)>, WriterActorError>;
+
 enum WriterRequest {
     ConfirmProcedureReturn {
         original_request: evertrace_domain::ids::RequestId,
@@ -41,12 +44,7 @@ enum WriterRequest {
     ProcedureRestoration {
         trigger: evertrace_store::projections::ProcedureRestorationTrigger,
         frontier: u64,
-        reply: oneshot::Sender<
-            Result<
-                Option<(evertrace_store::JournalPayload, Option<&'static str>)>,
-                WriterActorError,
-            >,
-        >,
+        reply: oneshot::Sender<ProcedureRestorationResult>,
     },
     MarkGc {
         runtime: Box<evertrace_capture::RuntimeSnapshot>,

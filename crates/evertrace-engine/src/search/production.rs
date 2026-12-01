@@ -259,9 +259,7 @@ impl TemporalReadScope<'_> {
             return None;
         };
         for candidate in candidates {
-            if deadline.remaining().is_none() {
-                return None;
-            }
+            deadline.remaining()?;
             if let Some(TemporalPosition::Source { receipt, .. }) =
                 (self.read)(&candidate.source_ref)
                 && receipt.source_instance_id == bridge.source_instance_id
@@ -1911,6 +1909,7 @@ impl ProductionSearch {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_snapshot(
         &self,
         mut context: SearchContext,

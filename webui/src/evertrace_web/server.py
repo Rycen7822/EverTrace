@@ -6,7 +6,6 @@ from pathlib import Path
 import secrets
 import socket
 import time
-import uuid
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 from starlette.requests import ClientDisconnect, Request
@@ -15,7 +14,10 @@ import uvicorn
 import orjson
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from .backend import Backend, BackendError, _decode, _request_id, valid_procedure_usage_cursor, verify_peer
+from .backend import (
+    Backend, BackendError, _decode, _request_id, _valid_uuid7 as _uuid7,
+    parse_frontier, valid_hex64, valid_procedure_usage_cursor, verify_peer,
+)
 from .jobs import read_job, read_jobs
 from .comparison import read_comparison
 from .research import read_research_comparison
@@ -1050,7 +1052,7 @@ class App:
 
 
 def proposal_digest(digest):
-    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+    if not valid_hex64(digest):
         raise BackendError("invalid_input")
     return digest
 
@@ -1126,16 +1128,6 @@ def proposal_coordinates(proposal_id, revision):
         or not _uuid7(proposal_id[len(prefix):]) or not _uuid7(revision)):
         raise BackendError("invalid_input")
     return proposal_id, revision
-
-
-def _uuid7(value):
-    if not isinstance(value, str) or len(value) != 36:
-        return False
-    try:
-        parsed = uuid.UUID(value)
-    except ValueError:
-        return False
-    return str(parsed) == value and parsed.version == 7 and parsed.variant == uuid.RFC_4122
 
 
 async def read_review_detail(backend, proposal_id, revision, frontier, usage_after=None):
@@ -1262,17 +1254,6 @@ def valid_ref(value, optional=False):
         and 0 < len(value) <= 4096
         and not any(ord(char) < 32 for char in value)
     )
-
-
-def parse_frontier(value, optional=False):
-    if optional and value is None:
-        return None
-    # Browser-visible 64-bit sequence values use decimal strings, never float.
-    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
-        value = int(value)
-    if type(value) is not int or not 0 <= value < 2**64:
-        raise ValueError("invalid frontier")
-    return value
 
 
 async def serve(context, port, channel):

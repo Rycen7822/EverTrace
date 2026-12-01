@@ -444,6 +444,9 @@ impl SourceArchiveMetadataPage {
             SourceArchiveMetadataEntries::Records { records } => records.len(),
         }
     }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     pub fn clear(&mut self, state: crate::query::HumanContentState) {
         self.state = state;
         self.progress = None;
@@ -499,7 +502,7 @@ impl SourceArchiveMetadataPage {
                             }
                     })
             } else {
-                self.len() == 0
+                self.is_empty()
                     && self.matching_count.is_none()
                     && self.next.is_none()
                     && self.progress.is_none()

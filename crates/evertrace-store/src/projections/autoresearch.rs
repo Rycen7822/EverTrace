@@ -1166,6 +1166,7 @@ fn validate_native_study(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_native_launch_close(
     view: &ControlledRunAdmissionView<'_>,
     run: &ExperimentRun,

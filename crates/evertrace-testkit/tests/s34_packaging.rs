@@ -181,9 +181,7 @@ async fn cli_backup_queues_real_daemon_jobs_and_reports_completion_separately() 
     use evertrace_protocol::{
         LocalClient,
         command::Command as Rpc,
-        dto::{
-            ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
-        },
+        dto::{ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest},
         error::{ErrorCode, ProtocolError},
         response::Response,
     };
@@ -303,8 +301,7 @@ async fn cli_backup_queues_real_daemon_jobs_and_reports_completion_separately() 
             if let Response::HumanGovernance(HumanGovernanceResponse::Jobs { page }) = response
                 && let Some(row) = page.records.first()
             {
-                let job: evertrace_store::DurableJob =
-                    serde_json::from_value(row.clone()).unwrap();
+                let job: evertrace_store::DurableJob = serde_json::from_value(row.clone()).unwrap();
                 if matches!(
                     job.state,
                     evertrace_store::JobStatus::Succeeded | evertrace_store::JobStatus::Failed
@@ -329,7 +326,12 @@ async fn cli_backup_queues_real_daemon_jobs_and_reports_completion_separately() 
                 job.terminal.as_ref().map(|t| t.reason),
                 Some(evertrace_store::JobTerminalReason::SourceUnavailable)
             );
-            assert!(job.terminal.as_ref().and_then(|t| t.result_ref.as_ref()).is_none());
+            assert!(
+                job.terminal
+                    .as_ref()
+                    .and_then(|t| t.result_ref.as_ref())
+                    .is_none()
+            );
         } else {
             assert_eq!(job.state, evertrace_store::JobStatus::Succeeded);
             assert_eq!(
@@ -423,7 +425,10 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
             })
         {
             break (
-                format!("object:evidence:source_receipt:{}", receipt.source_receipt_id),
+                format!(
+                    "object:evidence:source_receipt:{}",
+                    receipt.source_receipt_id
+                ),
                 receipt.source_receipt_id.to_string(),
             );
         }
@@ -515,11 +520,12 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
             expected_revision_ref: Some(revision_ref),
         }],
     };
-    let Response::HumanGovernance(HumanGovernanceResponse::Export { result: daemon_result }) =
-        client
-            .request(RequestId::new_v7(), Rpc::HumanGovernance(request.clone()))
-            .await
-            .unwrap()
+    let Response::HumanGovernance(HumanGovernanceResponse::Export {
+        result: daemon_result,
+    }) = client
+        .request(RequestId::new_v7(), Rpc::HumanGovernance(request.clone()))
+        .await
+        .unwrap()
     else {
         panic!("export");
     };
@@ -1551,9 +1557,7 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
     use evertrace_protocol::{
         LocalClient,
         command::Command as Rpc,
-        dto::{
-            ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
-        },
+        dto::{ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest},
         response::Response,
     };
     use std::time::{Duration, Instant};
@@ -1611,8 +1615,8 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
     )
     .await
     .unwrap();
-    let search_facets: evertrace_domain::query::QueryFacetSet = serde_json::from_value(
-        serde_json::json!({
+    let search_facets: evertrace_domain::query::QueryFacetSet =
+        serde_json::from_value(serde_json::json!({
             "parse_status": "complete",
             "target_anchors": [],
             "exact_identifiers": [],
@@ -1629,9 +1633,8 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
             "statement_role": "unknown",
             "lifecycle_boundary": "any",
             "object_kind": "evidence_surface",
-        }),
-    )
-    .unwrap();
+        }))
+        .unwrap();
     let saved = loop {
         let Response::HumanGovernance(HumanGovernanceResponse::Search { page }) = client
             .request(
@@ -1653,12 +1656,9 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
         else {
             panic!("Search unavailable");
         };
-        if let Some(hit) = page
-            .hit_window
-            .iter()
-            .flatten()
-            .find(|hit| hit.row_variant == evertrace_domain::query::SearchCandidateVariant::EvidenceSurface)
-        {
+        if let Some(hit) = page.hit_window.iter().flatten().find(|hit| {
+            hit.row_variant == evertrace_domain::query::SearchCandidateVariant::EvidenceSurface
+        }) {
             break hit.source_ref.clone();
         }
         assert!(Instant::now() < deadline);
@@ -1721,23 +1721,37 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
         .await
         .unwrap();
         loop {
-            let result = client.request(RequestId::new_v7(),
-                Rpc::HumanGovernance(HumanGovernanceRequest::Read {
-                    request: HumanReadRequest::ReadExact {
-                        query: Box::new(evertrace_domain::query::ExactReadQuery::SourceText(
-                            evertrace_domain::query::ExactSourceTextQuery {
-                                field: evertrace_domain::query::SourceTextField::Presentation,
-                                reference: evertrace_domain::query::HumanRevisionRef {
-                                    stable_key: saved.clone(), revision_ref: saved.clone(),
+            let result = client
+                .request(
+                    RequestId::new_v7(),
+                    Rpc::HumanGovernance(HumanGovernanceRequest::Read {
+                        request: HumanReadRequest::ReadExact {
+                            query: Box::new(evertrace_domain::query::ExactReadQuery::SourceText(
+                                evertrace_domain::query::ExactSourceTextQuery {
+                                    field: evertrace_domain::query::SourceTextField::Presentation,
+                                    reference: evertrace_domain::query::HumanRevisionRef {
+                                        stable_key: saved.clone(),
+                                        revision_ref: saved.clone(),
+                                    },
+                                    range: Some(evertrace_domain::query::ExactUtf8Range {
+                                        offset: 0,
+                                        length: 8192,
+                                    }),
+                                    expected_data_identity: None,
+                                    expected_source: None,
                                 },
-                                range: Some(evertrace_domain::query::ExactUtf8Range { offset: 0, length: 8192 }),
-                                expected_data_identity: None, expected_source: None,
-                            })),
-                    },
-                })).await.unwrap();
+                            )),
+                        },
+                    }),
+                )
+                .await
+                .unwrap();
             if let Response::HumanGovernance(HumanGovernanceResponse::SourceWindow { page }) =
                 result
-                && page.window.as_ref().is_some_and(|w| w.text.contains("preserved memory"))
+                && page
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.text.contains("preserved memory"))
             {
                 break;
             }
@@ -2081,9 +2095,7 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
     use evertrace_protocol::{
         LocalClient,
         command::Command as Rpc,
-        dto::{
-            ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
-        },
+        dto::{ClientKind, HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest},
         response::Response,
     };
     use std::time::{Duration, Instant};

@@ -3279,7 +3279,7 @@ fn search_observation_pair<'a>(
         && receipt.validate().is_ok())
     .then_some(SearchObservationPair {
         observation: row,
-        receipt: *receipt_row,
+        receipt: receipt_row,
         surface,
         reference: id,
     })

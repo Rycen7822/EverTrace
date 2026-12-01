@@ -95,7 +95,7 @@ fn metadata_position<T: std::str::FromStr>(
     token: &str,
 ) -> Result<T, crate::WriterActorError> {
     use crate::WriterActorError as E;
-    if token.len() % 2 != 0 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !token.len().is_multiple_of(2) || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(E::InvalidInput);
     }
     let mut bytes = (0..token.len())
@@ -1190,9 +1190,7 @@ impl EngineService {
             || before.selected != current.selected
             || before.rows != current.rows
             || before.source_suppressed != current.source_suppressed
-        {
-            return Ok(Outcome::Conflict(current.state.frontier));
-        } else if before.analysis_entry() != current.analysis_entry()
+            || before.analysis_entry() != current.analysis_entry()
             || before.current_support_validation != current.current_support_validation
             || before.current_support != current.current_support
         {
@@ -1536,6 +1534,7 @@ impl EngineService {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_scopes_metadata(
         writer: &crate::WriterHandle,
         query: &evertrace_domain::query::ScopeDirectoryQuery,
@@ -1762,6 +1761,7 @@ impl EngineService {
         Ok(O::Page(Box::new(page)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_archive_metadata(
         writer: &crate::WriterHandle,
         query: &evertrace_domain::source::SourceArchiveQuery,
@@ -1834,6 +1834,7 @@ impl EngineService {
         Ok(O::Page(Box::new(page)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_reference_metadata(
         writer: &crate::WriterHandle,
         reference: &evertrace_domain::query::ExactRecordRef,
@@ -1870,7 +1871,7 @@ impl EngineService {
                 field: None,
                 range: None,
                 expected_selection: None,
-                expected_data_identity: Some(state.data_identity.clone()),
+                expected_data_identity: Some(state.data_identity),
             });
             let source = match writer
                 .read_stored_fields_context(
@@ -2017,6 +2018,7 @@ impl EngineService {
         Ok(O::Page(Box::new(page)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_independent_task_members(
         writer: &crate::WriterHandle,
         reference: &evertrace_domain::query::ExactRecordRef,
@@ -2361,6 +2363,7 @@ impl EngineService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_procedure_usages(
         writer: &crate::WriterHandle,
         procedure_revision_id: RevisionId,
@@ -2507,6 +2510,7 @@ impl EngineService {
         Ok(O::Page(Box::new(page)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_recall_ledger_metadata(
         writer: &crate::WriterHandle,
         reference: &evertrace_domain::query::ExactRecordRef,
@@ -2533,7 +2537,7 @@ impl EngineService {
             field: None,
             range: None,
             expected_selection: None,
-            expected_data_identity: Some(state.data_identity.clone()),
+            expected_data_identity: Some(state.data_identity),
         }));
         let context = match writer
             .read_stored_fields_context(request, cancelled.clone(), deadline, effective_config_hash)
@@ -2815,7 +2819,8 @@ impl EngineService {
         report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
     ) -> Result<Result<evertrace_domain::query::ReviewRecords, u64>, ErrorCode> {
         use evertrace_domain::query::{
-            ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome as O, ReviewRecords,
+            ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome as O,
+            ReviewRecords,
         };
         if !(1..=8).contains(&limit)
             || after

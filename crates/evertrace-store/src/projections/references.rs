@@ -5,7 +5,7 @@ use super::*;
 pub fn select_object_row_rows<'a>(
     rows: &'a [ObjectRow],
     identifier: &str,
-) -> Result<Option<(&'a ObjectRow, bool)>, ()> {
+) -> Result<Option<(&'a ObjectRow, bool)>, StoreError> {
     let eligible = |row: &&ObjectRow| {
         row.row_kind == ObjectRowKind::Data && row.row_class == Some(ObjectRowClass::Object)
     };
@@ -17,10 +17,10 @@ pub fn select_object_row_rows<'a>(
         .filter(|row| row.current_revision_id.as_deref() == Some(identifier));
     if let Some(row) = exact.next() {
         if exact.next().is_some() {
-            return Err(());
+            return Err(StoreError::StoreCorrupt);
         }
-        let object_id = row.object_id.as_deref().ok_or(())?;
-        let current = current_object_row_rows(rows, object_id)?.ok_or(())?;
+        let object_id = row.object_id.as_deref().ok_or(StoreError::StoreCorrupt)?;
+        let current = current_object_row_rows(rows, object_id)?.ok_or(StoreError::StoreCorrupt)?;
         return Ok(Some((row, current == row)));
     }
     Ok(current_object_row_rows(rows, identifier)?.map(|row| (row, true)))
@@ -29,7 +29,7 @@ pub fn select_object_row_rows<'a>(
 fn current_object_row_rows<'a>(
     rows: &'a [ObjectRow],
     object_id: &str,
-) -> Result<Option<&'a ObjectRow>, ()> {
+) -> Result<Option<&'a ObjectRow>, StoreError> {
     let mut rows = rows.iter().filter(|row| {
         row.row_kind == ObjectRowKind::Data
             && row.row_class == Some(ObjectRowClass::Object)
@@ -39,12 +39,12 @@ fn current_object_row_rows<'a>(
         return Ok(None);
     };
     if current.object_id.is_none() || current.current_revision_id.is_none() {
-        return Err(());
+        return Err(StoreError::StoreCorrupt);
     }
     let mut tied = false;
     for row in rows {
         if row.object_id.is_none() || row.current_revision_id.is_none() {
-            return Err(());
+            return Err(StoreError::StoreCorrupt);
         }
         match row.source_event_seq.cmp(&current.source_event_seq) {
             std::cmp::Ordering::Greater => {
@@ -55,7 +55,9 @@ fn current_object_row_rows<'a>(
             std::cmp::Ordering::Less => {}
         }
     }
-    (!tied).then_some(Some(current)).ok_or(())
+    (!tied)
+        .then_some(Some(current))
+        .ok_or(StoreError::StoreCorrupt)
 }
 
 pub fn source_references_for(row: &ObjectRow, payload: &JournalPayload) -> BTreeSet<String> {
@@ -275,6 +277,7 @@ impl JournalAdmissionState {
         Ok(Some(attempt.revision_id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reference_metadata_context(
         &self,
         reference: &evertrace_domain::query::ExactRecordRef,
@@ -1006,7 +1009,7 @@ impl JournalAdmissionState {
                     Some(crate::JournalWriter::metadata_record(row, None)),
                 ),
                 Ok(None) => (reference.clone(), S::Missing, None),
-                Err(()) => (reference.clone(), S::Unavailable, None),
+                Err(_) => (reference.clone(), S::Unavailable, None),
             };
             records
                 .entry(key.clone())

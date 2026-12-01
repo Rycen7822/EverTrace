@@ -3497,12 +3497,16 @@ pub(crate) async fn source_rows_read_assessment(
         .await
         .map_err(map_writer)?;
         revoked.extend(observations);
-        blocked.extend(physical_sources.iter().filter_map(|(row, id)| {
-            scopes
-                .get(id)
-                .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
-                .then(|| row.clone())
-        }));
+        blocked.extend(
+            physical_sources
+                .iter()
+                .filter(|(_, id)| {
+                    scopes
+                        .get(id)
+                        .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
+                })
+                .map(|(row, _)| row.clone()),
+        );
     }
     Ok((blocked, revoked))
 }

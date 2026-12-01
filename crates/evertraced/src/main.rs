@@ -26,19 +26,18 @@ use evertrace_engine::{
     HumanForgetPreview as EngineHumanForgetPreview, HumanGovernanceError, HumanGovernanceService,
     HumanJobState as EngineHumanJobState, HumanJobTerminalReason as EngineHumanJobTerminalReason,
     HumanNegativeDecision as EngineHumanNegativeDecision,
-    HumanRepositoryPurgePreview as EngineHumanRepositoryPurgePreview,
-    McpActionService, McpBindingAuthority, McpBindingIssue, McpServiceAction, McpServiceRequest,
-    RecallCueOutcome, RecallCueService, RecoveryActionOutcome, RecoveryActionService,
+    HumanRepositoryPurgePreview as EngineHumanRepositoryPurgePreview, McpActionService,
+    McpBindingAuthority, McpBindingIssue, McpServiceAction, McpServiceRequest, RecallCueOutcome,
+    RecallCueService, RecoveryActionOutcome, RecoveryActionService,
     RecoveryBarrierLocator as EngineRecoveryLocator, RecoveryBarrierService, RecoveryError,
     RecoveryRequest, RecoveryUnsupportedReason as EngineUnsupportedReason, RuntimeMode,
-    SessionImportWorker, open_writer,
+    SessionImportWorker, WebManagementOutcomeQuery as EngineWebOutcomeQuery, open_writer,
     recall::spawn_recall_worker_with_config,
     repository::{observe_session_catalog_report, observe_session_source_report},
     session_import::{
         SessionCatalogService, SessionImportAdminAction as EngineSessionImportAdminAction,
         SessionImportAdminOutcome, SessionImportAdminService,
     },
-    WebManagementOutcomeQuery as EngineWebOutcomeQuery,
     spawn_writer,
 };
 use evertrace_protocol::{
@@ -171,6 +170,40 @@ fn map_config_reload(result: evertrace_engine::ConfigReloadResult) -> Response {
             }
         },
     })
+}
+
+fn config_reload_source(
+    client_kind: ClientKind,
+    verified_web: bool,
+) -> Result<evertrace_engine::ConfigReloadSource, ErrorCode> {
+    if client_kind != ClientKind::Cli && !verified_web {
+        return Err(ErrorCode::Untrusted);
+    }
+    Ok(if verified_web {
+        evertrace_engine::ConfigReloadSource::Web
+    } else {
+        evertrace_engine::ConfigReloadSource::Cli
+    })
+}
+
+fn map_config_reload_error(
+    error: evertrace_engine::ConfigReloadError,
+    config_shutdown: &tokio::sync::watch::Sender<bool>,
+) -> ErrorCode {
+    match error {
+        evertrace_engine::ConfigReloadError::Stopped => {
+            let _ = config_shutdown.send(true);
+            ErrorCode::InvalidInput
+        }
+        evertrace_engine::ConfigReloadError::Conflict => ErrorCode::Conflict,
+        evertrace_engine::ConfigReloadError::Busy => ErrorCode::ResourceExhausted,
+        evertrace_engine::ConfigReloadError::Invalid => ErrorCode::InvalidInput,
+    }
+}
+
+fn notify_session_import(wakeup: &tokio::sync::watch::Sender<u64>) {
+    let next = (*wakeup.borrow()).wrapping_add(1);
+    wakeup.send_replace(next);
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -804,59 +837,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ))
                     }
                     ProtocolCommand::ConfigWrite(write) => {
-                        if context.client_kind != ClientKind::Cli && !verified_web {
-                            return Err(ErrorCode::Untrusted);
-                        }
-                        let reload_source = if verified_web {
-                            evertrace_engine::ConfigReloadSource::Web
-                        } else {
-                            evertrace_engine::ConfigReloadSource::Cli
-                        };
+                        let source = config_reload_source(context.client_kind, verified_web)?;
                         let result = config_reload
                             .write_optimistic_with_source(
                                 &write.source,
                                 &write.expected_file_hash,
-                                reload_source,
+                                source,
                                 Some(request_id),
                             )
                             .await
-                            .map_err(|error| match error {
-                                evertrace_engine::ConfigReloadError::Stopped => {
-                                    let _ = config_shutdown.send(true);
-                                    ErrorCode::InvalidInput
-                                }
-                                evertrace_engine::ConfigReloadError::Conflict => ErrorCode::Conflict,
-                                evertrace_engine::ConfigReloadError::Busy => ErrorCode::ResourceExhausted,
-                                evertrace_engine::ConfigReloadError::Invalid => ErrorCode::InvalidInput,
-                            })?;
-                        let next = (*session_import_wakeup.borrow()).wrapping_add(1);
-                        session_import_wakeup.send_replace(next);
-                        tracing::info!(target: "evertrace_lifecycle", outcome = ?result.outcome, "configuration result");
+                            .map_err(|err| map_config_reload_error(err, &config_shutdown))?;
+                        notify_session_import(&session_import_wakeup);
+                        tracing::info!(
+                            target: "evertrace_lifecycle",
+                            outcome = ?result.outcome,
+                            "configuration result"
+                        );
                         Ok(map_config_reload(result))
                     }
                     ProtocolCommand::ConfigReload => {
-                        if context.client_kind != ClientKind::Cli && !verified_web {
-                            return Err(ErrorCode::Untrusted);
-                        }
-                        let source = if verified_web {
-                            evertrace_engine::ConfigReloadSource::Web
-                        } else {
-                            evertrace_engine::ConfigReloadSource::Cli
-                        };
+                        let source = config_reload_source(context.client_kind, verified_web)?;
                         let result = config_reload
                             .reload_with_request_id(source, Some(request_id))
                             .await
-                            .map_err(|error| {
-                                if matches!(error, evertrace_engine::ConfigReloadError::Stopped) {
-                                    let _ = config_shutdown.send(true);
-                                }
-                                ErrorCode::InvalidInput
-                            })?;
+                            .map_err(|err| map_config_reload_error(err, &config_shutdown))?;
                         if result.outcome == evertrace_engine::ConfigReloadOutcome::Applied {
-                            let next = (*session_import_wakeup.borrow()).wrapping_add(1);
-                            session_import_wakeup.send_replace(next);
+                            notify_session_import(&session_import_wakeup);
                         }
-                        tracing::info!(target: "evertrace_lifecycle", outcome = ?result.outcome, "configuration result");
+                        tracing::info!(
+                            target: "evertrace_lifecycle",
+                            outcome = ?result.outcome,
+                            "configuration result"
+                        );
                         Ok(map_config_reload(result))
                     }
                     ProtocolCommand::McpCall(call) => {
@@ -2271,7 +2283,9 @@ fn map_competing_detail(detail: EngineHumanCompetingDetail) -> HumanCompetingDet
     }
 }
 
-fn map_proposal_metadata(proposal: evertrace_engine::HumanProposalSummary) -> HumanProposalMetadata {
+fn map_proposal_metadata(
+    proposal: evertrace_engine::HumanProposalSummary,
+) -> HumanProposalMetadata {
     HumanProposalMetadata {
         proposal_id: proposal.proposal_id,
         current_revision_id: proposal.current_revision_id,
@@ -2373,7 +2387,9 @@ fn map_human_job_terminal_reason(value: EngineHumanJobTerminalReason) -> HumanJo
         EngineHumanJobTerminalReason::Completed => HumanJobTerminalReason::Completed,
         EngineHumanJobTerminalReason::StaleGeneration => HumanJobTerminalReason::StaleGeneration,
         EngineHumanJobTerminalReason::BudgetExhausted => HumanJobTerminalReason::BudgetExhausted,
-        EngineHumanJobTerminalReason::SourceUnavailable => HumanJobTerminalReason::SourceUnavailable,
+        EngineHumanJobTerminalReason::SourceUnavailable => {
+            HumanJobTerminalReason::SourceUnavailable
+        }
         EngineHumanJobTerminalReason::Unsupported => HumanJobTerminalReason::Unsupported,
         EngineHumanJobTerminalReason::SourceReplaced => HumanJobTerminalReason::SourceReplaced,
         EngineHumanJobTerminalReason::Revoked => HumanJobTerminalReason::Revoked,
@@ -2391,9 +2407,15 @@ fn map_config_reload_source(
         evertrace_engine::ConfigReloadSource::Watcher => {
             evertrace_protocol::dto::ConfigReloadSource::Watcher
         }
-        evertrace_engine::ConfigReloadSource::Cli => evertrace_protocol::dto::ConfigReloadSource::Cli,
-        evertrace_engine::ConfigReloadSource::Tui => evertrace_protocol::dto::ConfigReloadSource::Tui,
-        evertrace_engine::ConfigReloadSource::Web => evertrace_protocol::dto::ConfigReloadSource::Web,
+        evertrace_engine::ConfigReloadSource::Cli => {
+            evertrace_protocol::dto::ConfigReloadSource::Cli
+        }
+        evertrace_engine::ConfigReloadSource::Tui => {
+            evertrace_protocol::dto::ConfigReloadSource::Tui
+        }
+        evertrace_engine::ConfigReloadSource::Web => {
+            evertrace_protocol::dto::ConfigReloadSource::Web
+        }
     }
 }
 
@@ -2462,8 +2484,12 @@ fn map_diagnostics(
 
 fn engine_negative_decision(decision: NegativeReviewDecision) -> EngineHumanNegativeDecision {
     match decision {
-        NegativeReviewDecision::ResolveAsIneffective => EngineHumanNegativeDecision::ResolveAsIneffective,
-        NegativeReviewDecision::DismissAttribution => EngineHumanNegativeDecision::DismissAttribution,
+        NegativeReviewDecision::ResolveAsIneffective => {
+            EngineHumanNegativeDecision::ResolveAsIneffective
+        }
+        NegativeReviewDecision::DismissAttribution => {
+            EngineHumanNegativeDecision::DismissAttribution
+        }
         NegativeReviewDecision::ConfirmHarm => EngineHumanNegativeDecision::ConfirmHarm,
         NegativeReviewDecision::RequestRevision => EngineHumanNegativeDecision::RequestRevision,
     }

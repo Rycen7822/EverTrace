@@ -73,6 +73,17 @@ pub(super) enum Failure {
     Io,
 }
 
+impl From<Failure> for HumanExportDownloadFailure {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Denied => Self::Denied,
+            Failure::Conflict => Self::Conflict,
+            Failure::Limit => Self::Limit,
+            Failure::Corrupt | Failure::Io => Self::Corrupt,
+        }
+    }
+}
+
 type ExportResult<T> = Result<T, Failure>;
 
 struct Selection {
@@ -231,23 +242,10 @@ impl HumanGovernanceService {
             .project()
             .await
             .map_err(|_| HumanExportDownloadFailure::Io)?;
-        let reselected = select(&current, &inspected.selections, deadline).map_err(|failure| {
-            match failure {
-                Failure::Denied => HumanExportDownloadFailure::Denied,
-                Failure::Conflict => HumanExportDownloadFailure::Conflict,
-                Failure::Limit => HumanExportDownloadFailure::Limit,
-                _ => HumanExportDownloadFailure::Corrupt,
-            }
-        })?;
+        let reselected = select(&current, &inspected.selections, deadline)?;
         self.check_download_closures(&current, &reselected)?;
         self.selected_access(&current, &reselected, None, None, deadline)
-            .await
-            .map_err(|failure| match failure {
-                Failure::Denied => HumanExportDownloadFailure::Denied,
-                Failure::Conflict => HumanExportDownloadFailure::Conflict,
-                Failure::Limit => HumanExportDownloadFailure::Limit,
-                _ => HumanExportDownloadFailure::Corrupt,
-            })?;
+            .await?;
         check_deadline(deadline).map_err(|_| HumanExportDownloadFailure::Limit)?;
         let export_id_read = export_id.to_owned();
         let file_name_read = file_name.map(str::to_owned);
@@ -270,7 +268,9 @@ impl HumanGovernanceService {
                 .ok_or(HumanExportDownloadFailure::NotFound)?
                 .clone();
             let mut file = open_private_export_file(&inspected.export_dir, &name)?;
-            let meta = file.metadata().map_err(|_| HumanExportDownloadFailure::Io)?;
+            let meta = file
+                .metadata()
+                .map_err(|_| HumanExportDownloadFailure::Io)?;
             if meta.len() != entry.size_bytes {
                 return Err(HumanExportDownloadFailure::Conflict);
             }
@@ -632,10 +632,9 @@ fn select(
         return Err(Failure::Limit);
     }
     let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
-    for row in snapshot
-        .data_rows()
-        .filter(|row| row.row_kind == ObjectRowKind::Data && row.row_class != Some(ObjectRowClass::Runtime))
-    {
+    for row in snapshot.data_rows().filter(|row| {
+        row.row_kind == ObjectRowKind::Data && row.row_class != Some(ObjectRowClass::Runtime)
+    }) {
         check_deadline(deadline)?;
         for key in [
             Some(row.row_id.as_str()),
@@ -1096,12 +1095,16 @@ fn valid_export_file_name(name: &str) -> bool {
     let Ok(index) = name[..2].parse::<usize>() else {
         return false;
     };
-    (1..=MAX_SELECTIONS).contains(&index)
-        && matches!(&name[2..], "-object.md" | "-protected.bin")
+    (1..=MAX_SELECTIONS).contains(&index) && matches!(&name[2..], "-object.md" | "-protected.bin")
 }
 
-fn open_private_export_file(root: &ConfinedRoot, name: &str) -> Result<File, HumanExportDownloadFailure> {
-    let dir_path = root.proc_cwd_path().map_err(|_| HumanExportDownloadFailure::Io)?;
+fn open_private_export_file(
+    root: &ConfinedRoot,
+    name: &str,
+) -> Result<File, HumanExportDownloadFailure> {
+    let dir_path = root
+        .proc_cwd_path()
+        .map_err(|_| HumanExportDownloadFailure::Io)?;
     let path = dir_path.join(name);
     let file = OpenOptions::new()
         .read(true)
@@ -1111,7 +1114,9 @@ fn open_private_export_file(root: &ConfinedRoot, name: &str) -> Result<File, Hum
             std::io::ErrorKind::NotFound => HumanExportDownloadFailure::NotFound,
             _ => HumanExportDownloadFailure::Io,
         })?;
-    let meta = file.metadata().map_err(|_| HumanExportDownloadFailure::Io)?;
+    let meta = file
+        .metadata()
+        .map_err(|_| HumanExportDownloadFailure::Io)?;
     if !meta.is_file()
         || meta.uid() != rustix::process::getuid().as_raw()
         || meta.mode() & 0o077 != 0
@@ -1153,7 +1158,8 @@ fn inspect_export_directory(
         let meta = entry
             .metadata()
             .map_err(|_| HumanExportDownloadFailure::Io)?;
-        let symlink = fs::symlink_metadata(entry.path()).map_err(|_| HumanExportDownloadFailure::Io)?;
+        let symlink =
+            fs::symlink_metadata(entry.path()).map_err(|_| HumanExportDownloadFailure::Io)?;
         if !symlink.is_file()
             || symlink.uid() != uid
             || symlink.mode() & 0o077 != 0
@@ -1183,7 +1189,10 @@ fn inspect_export_directory(
         return Err(HumanExportDownloadFailure::NotFound);
     }
     let mut selections = Vec::new();
-    for entry in files.iter().filter(|item| item.file_name.ends_with("-object.md")) {
+    for entry in files
+        .iter()
+        .filter(|item| item.file_name.ends_with("-object.md"))
+    {
         let mut file = open_private_export_file(&export_dir, &entry.file_name)?;
         let mut buf = vec![0u8; 4096.min(entry.size_bytes as usize)];
         file.read_exact(&mut buf)
@@ -1221,7 +1230,9 @@ fn parse_export_header(header: &str) -> Result<HumanExportSelection, HumanExport
             revision_ref = Some(value.to_owned());
         }
     }
-    let object_ref = object_ref.filter(|value| valid_ref(value)).ok_or(HumanExportDownloadFailure::Corrupt)?;
+    let object_ref = object_ref
+        .filter(|value| valid_ref(value))
+        .ok_or(HumanExportDownloadFailure::Corrupt)?;
     let expected_revision_ref = match revision_ref.as_deref() {
         Some("none") => None,
         Some(value) if valid_ref(value) => Some(value.to_owned()),

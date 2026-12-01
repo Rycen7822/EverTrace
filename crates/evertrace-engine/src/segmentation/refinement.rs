@@ -571,6 +571,7 @@ pub(crate) async fn input(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn jobs(
     writer: &WriterHandle,
     snapshot: &CurrentFacts,

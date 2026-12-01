@@ -2,7 +2,7 @@
 
 import tomllib
 
-from .backend import BackendError, _valid_uuid7
+from .backend import BackendError, _valid_uuid7, valid_hex64
 
 
 async def read_config_view(backend):
@@ -32,20 +32,7 @@ def precheck_toml_draft(payload):
     return {"valid": True, "error": None, "authoritative": False}
 
 
-async def submit_config_write(backend, payload):
-    if set(payload) != {"request_id", "source", "expected_file_hash"}:
-        raise BackendError("invalid_input")
-    request_id, source, expected_hash = payload["request_id"], payload["source"], payload["expected_file_hash"]
-    if (
-        not _valid_uuid7(request_id)
-        or not isinstance(source, str)
-        or len(source.encode("utf-8")) > 128 * 1024
-        or not isinstance(expected_hash, str)
-        or len(expected_hash) != 64
-    ):
-        raise BackendError("invalid_input")
-    result = await backend.config_write(request_id, source, expected_hash)
-    doc = await backend.config_read()
+def _config_response(request_id, result, doc):
     return {
         "request_id": request_id,
         "outcome": result["outcome"],
@@ -56,16 +43,23 @@ async def submit_config_write(backend, payload):
     }
 
 
+async def submit_config_write(backend, payload):
+    if set(payload) != {"request_id", "source", "expected_file_hash"}:
+        raise BackendError("invalid_input")
+    request_id, source, expected_hash = payload["request_id"], payload["source"], payload["expected_file_hash"]
+    if (
+        not _valid_uuid7(request_id)
+        or not isinstance(source, str)
+        or len(source.encode("utf-8")) > 128 * 1024
+        or not valid_hex64(expected_hash)
+    ):
+        raise BackendError("invalid_input")
+    result = await backend.config_write(request_id, source, expected_hash)
+    return _config_response(request_id, result, await backend.config_read())
+
+
 async def submit_config_reload(backend, payload):
     if set(payload) != {"request_id"} or not _valid_uuid7(payload["request_id"]):
         raise BackendError("invalid_input")
     result = await backend.config_reload(payload["request_id"])
-    doc = await backend.config_read()
-    return {
-        "request_id": payload["request_id"],
-        "outcome": result["outcome"],
-        "active_hash": bytes(result["active_hash"]).hex(),
-        "pending_hash": bytes(result["pending_hash"]).hex() if result.get("pending_hash") else None,
-        "file_hash": doc["file_hash"],
-        "source": doc["source"],
-    }
+    return _config_response(payload["request_id"], result, await backend.config_read())

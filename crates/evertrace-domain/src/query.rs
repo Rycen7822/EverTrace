@@ -1805,8 +1805,8 @@ impl GroundedEvidenceView {
         if let Some(comparison) = &self.candidate_comparison {
             comparison.validate(&self.evidence_need, &self.active_evidence)?;
         }
-        if let Some(latest) = &self.candidate_latest {
-            if self.evidence_need.answer_shape != Some(AnswerShape::Latest)
+        if let Some(latest) = &self.candidate_latest
+            && (self.evidence_need.answer_shape != Some(AnswerShape::Latest)
                 || latest.operator_revision != 1
                 || latest.operand_indices.iter().any(|index| {
                     self.active_evidence
@@ -1818,16 +1818,15 @@ impl GroundedEvidenceView {
                     .as_ref()
                     .is_some_and(|indices| !indices.is_subset(&latest.operand_indices))
                 || serde_json::to_vec(latest)
-                    .map_or(true, |bytes| bytes.len() > MAX_GROUNDED_LATEST_BYTES)
-            {
-                return Err(QueryError::Invalid);
-            }
+                    .map_or(true, |bytes| bytes.len() > MAX_GROUNDED_LATEST_BYTES))
+        {
+            return Err(QueryError::Invalid);
         }
         self.candidate_set.validate()?;
         self.validate_entity_list()?;
         self.validate_follow_up_trace()?;
-        if let Some(count) = &self.candidate_count {
-            if self.evidence_need.answer_shape != Some(AnswerShape::Count)
+        if let Some(count) = &self.candidate_count
+            && (self.evidence_need.answer_shape != Some(AnswerShape::Count)
                 || self.evidence_need.count_unit.is_none()
                 || count.operator_revision != 1
                 || (self.evidence_need.target.is_empty()
@@ -1845,10 +1844,9 @@ impl GroundedEvidenceView {
                 || serde_json::to_vec(count)
                     .map_err(|_| QueryError::Invalid)?
                     .len()
-                    > MAX_GROUNDED_COUNT_BYTES
-            {
-                return Err(QueryError::Invalid);
-            }
+                    > MAX_GROUNDED_COUNT_BYTES)
+        {
+            return Err(QueryError::Invalid);
         }
         let mut covered = BTreeSet::new();
         for step in &self.trace {
@@ -5084,21 +5082,20 @@ impl HumanSearchPage {
                     return false;
                 }
             }
-            if let Some(position) = &candidate.source_time {
-                if !position.validate()
+            if let Some(position) = &candidate.source_time
+                && (!position.validate()
                     || candidate.row_variant != SearchCandidateVariant::EvidenceSurface
                     || view.is_none_or(|view| {
                         !matches!(
                             view.evidence_need.temporal_scope.qualifiers.as_slice(),
                             [qualifier] if qualifier.is_event_time()
                         ) && !chronology
-                    })
-                {
-                    return false;
-                }
+                    }))
+            {
+                return false;
             }
-            if let Some(interval) = &candidate.validity_interval {
-                if interval.validate().is_err()
+            if let Some(interval) = &candidate.validity_interval
+                && (interval.validate().is_err()
                     || candidate.source_time.is_some()
                     || candidate.row_variant != SearchCandidateVariant::Object
                     || candidate.object_kind.as_deref() != Some("atom_revision")
@@ -5107,10 +5104,9 @@ impl HumanSearchPage {
                             view.evidence_need.temporal_scope.qualifiers.as_slice(),
                             [qualifier] if qualifier.is_validity()
                         ) && !chronology
-                    })
-                {
-                    return false;
-                }
+                    }))
+            {
+                return false;
             }
             if let Some(view) = view {
                 let scope = &view.evidence_need.temporal_scope;

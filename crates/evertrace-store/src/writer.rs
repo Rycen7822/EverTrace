@@ -936,7 +936,8 @@ impl JournalWriter {
         if frontier != self.frontier() {
             return Ok(None);
         }
-        self.admission_state.search_source_prefix_roots(anchor, through, limit)
+        self.admission_state
+            .search_source_prefix_roots(anchor, through, limit)
     }
 
     pub fn session_import_prefix_page(
@@ -1701,7 +1702,7 @@ impl JournalWriter {
         let snapshot = if source_prefix_proven {
             self.admission_state
                 .source_facts()
-                .snapshot_with_checked_source_prefix(rows, live.frontier, &check)?
+                .snapshot_with_checked_source_prefix(rows, live.frontier, check)?
         } else {
             ProjectionSnapshot {
                 frontier: live.frontier,

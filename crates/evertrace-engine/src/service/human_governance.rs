@@ -17,7 +17,9 @@ pub use export::{
     EXPORT_DOWNLOAD_MAX_CHUNK, HumanExportDownloadFailure, HumanExportDownloadResult,
     HumanExportFileEntry, HumanExportResult, HumanExportSelection, HumanExportStatus,
 };
-pub use presentation::{HumanContentState, HumanSemanticContent, HumanSemanticDetail, WebProposalReview};
+pub use presentation::{
+    HumanContentState, HumanSemanticContent, HumanSemanticDetail, WebProposalReview,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,11 +49,11 @@ use evertrace_domain::{
     work::CompetingResolutionStatus,
 };
 use evertrace_store::{
-    DurableJob, JobBudget, JobStatus, JobTerminalReason,
-    JournalCommand, JournalEventDraft, JournalPayload, ObjectDeletionCandidateAdmissionView,
-    ObjectDeletionCurrentView, ObjectRow, ObjectRowClass, ObjectRowKind,
-    ProjectionSnapshot, QUIESCED_BACKUP_ALGORITHM_REVISION, QUIESCED_BACKUP_CREATE_JOB_KIND,
-    QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView, SemanticCurrentView, SourceKind,
+    DurableJob, JobBudget, JobStatus, JobTerminalReason, JournalCommand, JournalEventDraft,
+    JournalPayload, ObjectDeletionCandidateAdmissionView, ObjectDeletionCurrentView, ObjectRow,
+    ObjectRowClass, ObjectRowKind, ProjectionSnapshot, QUIESCED_BACKUP_ALGORITHM_REVISION,
+    QUIESCED_BACKUP_CREATE_JOB_KIND, QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView,
+    SemanticCurrentView, SourceKind,
     projections::{MarkNewAttemptCurrentView, WEB_PROCEDURE_SUSPEND_REVISION},
 };
 
@@ -739,7 +741,9 @@ impl HumanGovernanceService {
         };
         match query {
             WebManagementOutcomeQuery::SessionImport { session_id, action } => {
-                use evertrace_store::{SessionAccessDecision, SessionBodyState, SessionImportEventKind};
+                use evertrace_store::{
+                    SessionAccessDecision, SessionBodyState, SessionImportEventKind,
+                };
                 let matched = committed.payloads.iter().enumerate().find(|(_, payload)| {
                     matches!(
                         payload,
@@ -773,26 +777,33 @@ impl HumanGovernanceService {
                 expected_repository_revision,
                 action,
             } => {
-                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
-                    match p {
-                        JournalPayload::RepositoryInstanceRecorded(repo)
-                            if action == HumanRepositoryAccessAction::Disable
-                                && repo.repository_id == repository_id
-                                && repo.user_disabled
-                                && repo.predecessor_revision
-                                    == Some(expected_repository_revision) =>
-                        {
-                            Some((ordinal, format!("{}@{}", repo.repository_id, repo.repository_revision), None))
-                        }
-                        JournalPayload::JobState(job)
-                            if action != HumanRepositoryAccessAction::Disable
-                                && Some(job.job_id) == job_id =>
-                        {
-                            Some((ordinal, job.job_id.to_string(), Some(job.job_id)))
-                        }
-                        _ => None,
-                    }
-                });
+                let matched =
+                    committed
+                        .payloads
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ordinal, p)| match p {
+                            JournalPayload::RepositoryInstanceRecorded(repo)
+                                if action == HumanRepositoryAccessAction::Disable
+                                    && repo.repository_id == repository_id
+                                    && repo.user_disabled
+                                    && repo.predecessor_revision
+                                        == Some(expected_repository_revision) =>
+                            {
+                                Some((
+                                    ordinal,
+                                    format!("{}@{}", repo.repository_id, repo.repository_revision),
+                                    None,
+                                ))
+                            }
+                            JournalPayload::JobState(job)
+                                if action != HumanRepositoryAccessAction::Disable
+                                    && Some(job.job_id) == job_id =>
+                            {
+                                Some((ordinal, job.job_id.to_string(), Some(job.job_id)))
+                            }
+                            _ => None,
+                        });
                 if let Some((ordinal, rev_ref, jid)) = matched {
                     base.status = "applied".into();
                     base.current_revision_ref = Some(rev_ref);
@@ -806,17 +817,21 @@ impl HumanGovernanceService {
                 target,
                 expected_deletion_generation,
             } => {
-                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
-                    match p {
-                        JournalPayload::ObjectDeletionLedgerRecorded(event)
-                            if event.target == target
-                                && event.deletion_generation == expected_deletion_generation =>
-                        {
-                            Some((ordinal, event))
-                        }
-                        _ => None,
-                    }
-                });
+                let matched =
+                    committed
+                        .payloads
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ordinal, p)| match p {
+                            JournalPayload::ObjectDeletionLedgerRecorded(event)
+                                if event.target == target
+                                    && event.deletion_generation
+                                        == expected_deletion_generation =>
+                            {
+                                Some((ordinal, event))
+                            }
+                            _ => None,
+                        });
                 if let Some((ordinal, event)) = matched {
                     base.status = "applied".into();
                     base.current_revision_ref = Some(deletion_revision_ref(event));
@@ -836,30 +851,30 @@ impl HumanGovernanceService {
                 expected_repository_revision,
                 expected_deletion_generation,
             } => {
-                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
-                    match p {
-                        JournalPayload::ScopePurgeProgressRecorded(progress)
-                            if progress.target.repository_id() == repository_id
-                                && progress.target.repository_revision()
-                                    == expected_repository_revision
-                                && progress.deletion_generation
-                                    == expected_deletion_generation =>
-                        {
-                            Some((ordinal, progress))
-                        }
-                        _ => None,
-                    }
-                });
+                let matched =
+                    committed
+                        .payloads
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ordinal, p)| match p {
+                            JournalPayload::ScopePurgeProgressRecorded(progress)
+                                if progress.target.repository_id() == repository_id
+                                    && progress.target.repository_revision()
+                                        == expected_repository_revision
+                                    && progress.deletion_generation
+                                        == expected_deletion_generation =>
+                            {
+                                Some((ordinal, progress))
+                            }
+                            _ => None,
+                        });
                 if let Some((ordinal, progress)) = matched {
                     base.status = "applied".into();
                     base.current_revision_ref = Some(scope_purge_revision_ref(progress));
                     base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
                     let current = evertrace_store::ScopePurgeCurrentView::from_snapshot(&snapshot)
                         .map_err(|_| HumanGovernanceError::Store)?;
-                    base.purge_stage = current
-                        .events
-                        .get(&repository_id)
-                        .map(|item| item.stage);
+                    base.purge_stage = current.events.get(&repository_id).map(|item| item.stage);
                     attach_job_outcome(
                         &mut base,
                         find_job(progress.purge_job_id).as_ref(),
@@ -874,16 +889,19 @@ impl HumanGovernanceService {
                     "collect_garbage" => evertrace_store::optimize::GC_ALGORITHM_REVISION,
                     _ => return Err(HumanGovernanceError::InvalidInput),
                 };
-                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
-                    match p {
-                        JournalPayload::JobState(job)
-                            if Some(job.job_id) == job_id && job.kind == expected_kind =>
-                        {
-                            Some((ordinal, job))
-                        }
-                        _ => None,
-                    }
-                });
+                let matched =
+                    committed
+                        .payloads
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ordinal, p)| match p {
+                            JournalPayload::JobState(job)
+                                if Some(job.job_id) == job_id && job.kind == expected_kind =>
+                            {
+                                Some((ordinal, job))
+                            }
+                            _ => None,
+                        });
                 if let Some((ordinal, job)) = matched {
                     base.status = "applied".into();
                     base.current_revision_ref = Some(job.job_id.to_string());
@@ -896,23 +914,25 @@ impl HumanGovernanceService {
                 recovery_bundle_id,
                 target_worktree_instance_id,
             } => {
-                let app_id = evertrace_domain::ids::RecoveryApplicationId::from_uuid(
-                    request_id.as_uuid(),
-                )
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
-                    match p {
-                        JournalPayload::RecoveryApplicationRecorded(app)
-                            if app.recovery_application_id == app_id
-                                && app.recovery_bundle_id == recovery_bundle_id
-                                && app.target_worktree_instance_id
-                                    == target_worktree_instance_id =>
-                        {
-                            Some((ordinal, app))
-                        }
-                        _ => None,
-                    }
-                });
+                let app_id =
+                    evertrace_domain::ids::RecoveryApplicationId::from_uuid(request_id.as_uuid())
+                        .map_err(|_| HumanGovernanceError::InvalidInput)?;
+                let matched =
+                    committed
+                        .payloads
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ordinal, p)| match p {
+                            JournalPayload::RecoveryApplicationRecorded(app)
+                                if app.recovery_application_id == app_id
+                                    && app.recovery_bundle_id == recovery_bundle_id
+                                    && app.target_worktree_instance_id
+                                        == target_worktree_instance_id =>
+                            {
+                                Some((ordinal, app))
+                            }
+                            _ => None,
+                        });
                 if let Some((ordinal, app)) = matched {
                     let current =
                         evertrace_store::projections::RecoveryCurrentView::from_snapshot(&snapshot)
@@ -930,12 +950,15 @@ impl HumanGovernanceService {
                 }
             }
             WebManagementOutcomeQuery::ConfigReload => {
-                let matched = committed.payloads.iter().enumerate().find_map(|(ordinal, p)| {
-                    match p {
-                        JournalPayload::ConfigAudit(audit) => Some((ordinal, audit)),
-                        _ => None,
-                    }
-                });
+                let matched =
+                    committed
+                        .payloads
+                        .iter()
+                        .enumerate()
+                        .find_map(|(ordinal, p)| match p {
+                            JournalPayload::ConfigAudit(audit) => Some((ordinal, audit)),
+                            _ => None,
+                        });
                 if let Some((ordinal, audit)) = matched {
                     base.status = "applied".into();
                     base.config_hash = Some(hex(&audit.effective_config_hash));
@@ -2031,8 +2054,14 @@ impl HumanGovernanceService {
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        self.resolve_competing_inner(request_id, expected_frontier, expected_group_revision_id, chosen_attempt_id, None)
-            .await
+        self.resolve_competing_inner(
+            request_id,
+            expected_frontier,
+            expected_group_revision_id,
+            chosen_attempt_id,
+            None,
+        )
+        .await
     }
 
     pub async fn submit_web_competing(
@@ -2059,7 +2088,14 @@ impl HumanGovernanceService {
         let cause = web_competing_cause(frontier, revision, attempt);
         let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
         Ok(self
-            .competing_selection_receipt(command_id, frontier, revision, attempt, Some(&cause), deadline)
+            .competing_selection_receipt(
+                command_id,
+                frontier,
+                revision,
+                attempt,
+                Some(&cause),
+                deadline,
+            )
             .await?
             .unwrap_or(HumanActionOutcome::Unknown))
     }
@@ -2152,9 +2188,10 @@ impl HumanGovernanceService {
         {
             return Ok(Some(hidden()));
         }
-        let ([JournalPayload::CompetingAttemptGroupRecorded(group)], [audit_event_ref]) =
-            (committed.payloads.as_slice(), committed.event_ids.as_slice())
-        else {
+        let ([JournalPayload::CompetingAttemptGroupRecorded(group)], [audit_event_ref]) = (
+            committed.payloads.as_slice(),
+            committed.event_ids.as_slice(),
+        ) else {
             return Err(HumanGovernanceError::Store);
         };
         if group.predecessor_revision_id != Some(expected_group_revision_id)
@@ -2471,7 +2508,12 @@ impl HumanGovernanceService {
             return Ok(None);
         };
         if !self
-            .work_action_record_readable(current.frontier, "attempt", &revision.to_string(), deadline)
+            .work_action_record_readable(
+                current.frontier,
+                "attempt",
+                &revision.to_string(),
+                deadline,
+            )
             .await?
         {
             return Ok(None);
@@ -2925,8 +2967,12 @@ impl HumanGovernanceService {
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let frontier = current.frontier;
         let revision = match select_mark_new_attempt(current, expected) {
-            MarkNewAttemptLookup::Conflict { current_revision_id }
-            | MarkNewAttemptLookup::NoDelta { current_revision_id } => current_revision_id,
+            MarkNewAttemptLookup::Conflict {
+                current_revision_id,
+            }
+            | MarkNewAttemptLookup::NoDelta {
+                current_revision_id,
+            } => current_revision_id,
             MarkNewAttemptLookup::Available { source } => source.revision_id,
             MarkNewAttemptLookup::Unavailable { .. } => expected,
         }
@@ -3806,10 +3852,12 @@ impl HumanGovernanceService {
             return Ok(Some(HumanActionOutcome::Unknown));
         }
         let (kind, reference) = match (decision, committed.payloads.as_slice()) {
-            (HumanNegativeDecision::RequestRevision, [JournalPayload::RevisionProposalRecorded(proposal)])
-                if proposal.target_kind == ProposalTargetKind::Procedure
-                    && proposal.operation == ProposalOperation::Replace
-                    && proposal.evidence_refs.contains(&negative.to_string()) =>
+            (
+                HumanNegativeDecision::RequestRevision,
+                [JournalPayload::RevisionProposalRecorded(proposal)],
+            ) if proposal.target_kind == ProposalTargetKind::Procedure
+                && proposal.operation == ProposalOperation::Replace
+                && proposal.evidence_refs.contains(&negative.to_string()) =>
             {
                 ("revision_proposal_revision", proposal.proposal_revision_id)
             }
@@ -3822,7 +3870,10 @@ impl HumanGovernanceService {
             }
             _ => return Ok(Some(HumanActionOutcome::Unknown)),
         };
-        let audit = committed.event_ids.first().ok_or(HumanGovernanceError::Store)?;
+        let audit = committed
+            .event_ids
+            .first()
+            .ok_or(HumanGovernanceError::Store)?;
         let (current, _) = self
             .writer
             .read_handle()
@@ -3965,12 +4016,20 @@ impl HumanGovernanceService {
                     .await?;
             }
             if !permitted {
-                let (current, _) = self.writer.read_handle().state().await
+                let (current, _) = self
+                    .writer
+                    .read_handle()
+                    .state()
+                    .await
                     .map_err(|_| HumanGovernanceError::Store)?;
                 return Ok(if current != expected_frontier {
-                    HumanActionOutcome::Conflict { current_revision_ref: None }
+                    HumanActionOutcome::Conflict {
+                        current_revision_ref: None,
+                    }
                 } else {
-                    HumanActionOutcome::Unavailable { reason: "negative_review_source_unavailable" }
+                    HumanActionOutcome::Unavailable {
+                        reason: "negative_review_source_unavailable",
+                    }
                 });
             }
         }
@@ -4114,7 +4173,9 @@ impl HumanGovernanceService {
                 }
                 Ok(None) => {}
                 Err(crate::WriterActorError::StaleFrontier) if web => {
-                    return Ok(HumanActionOutcome::Conflict { current_revision_ref: None });
+                    return Ok(HumanActionOutcome::Conflict {
+                        current_revision_ref: None,
+                    });
                 }
                 Err(crate::WriterActorError::StaleFrontier) => {
                     let latest = self
@@ -4157,10 +4218,13 @@ impl HumanGovernanceService {
             .await
         {
             Ok(outcome) => outcome,
-            Err(crate::WriterActorError::StaleFrontier | crate::WriterActorError::IdempotencyConflict)
-                if web =>
-            {
-                return Ok(HumanActionOutcome::Conflict { current_revision_ref: None });
+            Err(
+                crate::WriterActorError::StaleFrontier
+                | crate::WriterActorError::IdempotencyConflict,
+            ) if web => {
+                return Ok(HumanActionOutcome::Conflict {
+                    current_revision_ref: None,
+                });
             }
             Err(crate::WriterActorError::StaleFrontier) => {
                 let latest = self
@@ -4177,7 +4241,11 @@ impl HumanGovernanceService {
             }
             Err(_) => return Err(HumanGovernanceError::Store),
         };
-        let audit = outcome.event_ids.first().cloned().ok_or(HumanGovernanceError::Store)?;
+        let audit = outcome
+            .event_ids
+            .first()
+            .cloned()
+            .ok_or(HumanGovernanceError::Store)?;
         Ok(HumanActionOutcome::Applied {
             current_revision_ref: revision,
             audit_event_ref: audit,
@@ -4316,7 +4384,9 @@ fn proposal_summary(value: &RevisionProposal) -> HumanProposalSummary {
     }
 }
 
-pub(super) fn forget_target(row: &ObjectRow) -> Result<Option<ObjectDeletionTarget>, HumanGovernanceError> {
+pub(super) fn forget_target(
+    row: &ObjectRow,
+) -> Result<Option<ObjectDeletionTarget>, HumanGovernanceError> {
     if row.row_class != Some(ObjectRowClass::Object) {
         return Ok(None);
     }

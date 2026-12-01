@@ -1,6 +1,6 @@
 """Forget/Purge previews & actions, backup/verify/GC jobs, explicit recovery, and R14 outcome lookup."""
 
-from .backend import BackendError, _valid_prefixed_id, _valid_uuid7, _valid_wire_ref
+from .backend import BackendError, _valid_prefixed_id, _valid_uuid7, _valid_wire_ref, parse_frontier
 
 _FORGET_TARGETS = {
     "atom": ("atom_id", "atom:"),
@@ -40,13 +40,12 @@ async def submit_forget_object(backend, payload):
     if set(payload) != {"request_id", "frontier", "target", "expected_revision_ids", "expected_deletion_generation"}:
         raise BackendError("invalid_input")
     request_id = payload["request_id"]
-    frontier = int(payload["frontier"]) if str(payload["frontier"]).isdecimal() else -1
+    frontier = parse_frontier(payload["frontier"], positive=True)
     target = normalize_forget_target(payload["target"])
     revisions = payload["expected_revision_ids"]
     generation = payload["expected_deletion_generation"]
     if (
         not _valid_uuid7(request_id)
-        or frontier <= 0
         or type(generation) is not int
         or generation <= 0
         or not isinstance(revisions, list)
@@ -84,14 +83,13 @@ async def submit_purge_repository(backend, payload):
     if set(payload) != req_keys:
         raise BackendError("invalid_input")
     request_id = payload["request_id"]
-    frontier = int(payload["frontier"]) if str(payload["frontier"]).isdecimal() else -1
+    frontier = parse_frontier(payload["frontier"], positive=True)
     repo_id = payload["repository_id"]
     confirm = payload["repository_confirmation"]
     rev = payload["repository_revision"]
     generation = payload["expected_deletion_generation"]
     if (
         not _valid_uuid7(request_id)
-        or frontier <= 0
         or not _valid_prefixed_id(repo_id, "repo:")
         or confirm != repo_id
         or type(rev) is not int
@@ -110,13 +108,14 @@ async def submit_maintenance_job(backend, payload):
     ):
         raise BackendError("invalid_input")
     request_id = payload["request_id"]
-    frontier = int(payload["frontier"]) if str(payload["frontier"]).isdecimal() else -1
+    frontier = parse_frontier(payload["frontier"], positive=True)
     job_kind = payload["job_kind"]
     backup_job_id = payload.get("backup_job_id")
     if (
         not _valid_uuid7(request_id)
-        or frontier <= 0
         or job_kind not in ("create_backup", "verify_backup", "collect_garbage")
+        or (job_kind == "verify_backup" and not _valid_uuid7(backup_job_id))
+        or (job_kind != "verify_backup" and backup_job_id is not None)
     ):
         raise BackendError("invalid_input")
     result = await backend.maintenance_job(request_id, frontier, job_kind, backup_job_id)

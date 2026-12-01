@@ -101,6 +101,7 @@ async fn checked_phase(
     Some(fields)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn from_facts(
     frontier: u64,
     facts: &[JournalPayload],

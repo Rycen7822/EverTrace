@@ -2476,6 +2476,9 @@ $("detail-body").onsubmit = (event) => {
     archive.parent,
   );
 };
+function currentSystemFrontier() {
+  return state.frontier || $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
+}
 $("system-overview").oninput = (event) => {
   if (event.target.id === "config-toml-editor") state.configDirty = true;
 };
@@ -2494,8 +2497,7 @@ $("system-overview").onclick = (event) => {
   const repoBtn = event.target.closest("[data-repo-access]");
   if (repoBtn && !repoBtn.disabled) {
     const row = repoBtn.closest("[data-repo-id]");
-    const frontier = state.frontier
-      || $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
+    const frontier = currentSystemFrontier();
     const action = repoBtn.dataset.repoAccess;
     const reqId = genUuidV7();
     const payload = {
@@ -2603,8 +2605,7 @@ $("system-overview").onclick = (event) => {
     });
   } else if (btn.id === "maintenance-backup-create" || btn.id === "maintenance-gc-collect" || btn.id === "maintenance-backup-verify") {
     const reqId = genUuidV7();
-    const frontier = state.frontier
-      || $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
+    const frontier = currentSystemFrontier();
     const jobKind = btn.id === "maintenance-backup-create" ? "create_backup"
       : btn.id === "maintenance-gc-collect" ? "collect_garbage" : "verify_backup";
     const payload = { request_id: reqId, frontier, job_kind: jobKind };

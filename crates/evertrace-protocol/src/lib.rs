@@ -475,7 +475,8 @@ where
             } else {
                 pending_mcp_return = None;
             }
-            let durable_web_action = context.web_launcher && command.command.is_durable_web_action();
+            let durable_web_action =
+                context.web_launcher && command.command.is_durable_web_action();
             let result = if durable_web_action {
                 // Once the Web decision is admitted, losing the socket is not a rollback.
                 Box::pin(command_handler(

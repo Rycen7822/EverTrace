@@ -34,9 +34,8 @@ use evertrace_domain::{
     },
 };
 use evertrace_engine::{
-    HumanActionOutcome, HumanGovernanceService, HumanProposalDecision,
-    McpActionService, McpBindingAuthority, McpServiceAction, McpServiceRequest, McpServiceStatus,
-    open_writer,
+    HumanActionOutcome, HumanGovernanceService, HumanProposalDecision, McpActionService,
+    McpBindingAuthority, McpServiceAction, McpServiceRequest, McpServiceStatus, open_writer,
     semantic::{
         DeletionAwareProposalResolution, ProposalCommandContext, ProposalResolution,
         RevisionProposalService, SubmitProposalRequest,
