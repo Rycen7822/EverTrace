@@ -255,6 +255,7 @@ impl ControlledRunSourceEnvelope {
 pub const NATIVE_TEST_RESULT_PARSER_VERSION: &str = "evertrace.native_test_result.v1";
 pub const NATIVE_TEST_CONTRACT_PARSER_VERSION: &str = "evertrace.native_test_result.v2";
 pub const NATIVE_TEST_COHORT_PARSER_VERSION: &str = "evertrace.native_test_result.v3";
+pub const NATIVE_CHECKER_CONTRACT_PARSER_VERSION: &str = "evertrace.native_checker_result.v1";
 
 pub fn is_native_test_contract_parser(version: &str) -> bool {
     matches!(
@@ -263,8 +264,19 @@ pub fn is_native_test_contract_parser(version: &str) -> bool {
     )
 }
 
+pub fn is_native_checker_parser(version: &str) -> bool {
+    version == NATIVE_CHECKER_CONTRACT_PARSER_VERSION
+}
+
 pub fn is_native_test_parser(version: &str) -> bool {
     version == NATIVE_TEST_RESULT_PARSER_VERSION || is_native_test_contract_parser(version)
+}
+
+fn hex_len(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// Transient compilation of the fixed original launch, never a second persisted contract.
@@ -520,6 +532,258 @@ impl NativeTestResult {
             unit: "tests".into(),
             uncertainty_decimal: None,
         })
+    }
+}
+
+/// Generic verification contract derived from a work-v2 `exec_launch(verify)` and clean snapshot.
+#[derive(Debug)]
+pub struct NativeCheckerContract {
+    pub started_at_us: i64,
+    pub data_fingerprint: String,
+    pub metric_definition: String,
+    pub environment_fingerprint: String,
+    pub normalized_config: Vec<ContractField>,
+    pub variable_declaration: VariableDeclaration,
+}
+
+impl NativeCheckerContract {
+    pub fn decode(
+        launch_raw: &[u8],
+        witness: &crate::repository::WorktreeSnapshot,
+        source: SourceObservationId,
+        harness_revision: &str,
+    ) -> Option<Self> {
+        let prefix = format!("native-execution-directory:{source}:");
+        if !witness
+            .evidence_refs
+            .iter()
+            .any(|reference| reference.starts_with(&prefix))
+        {
+            return None;
+        }
+        let clean = crate::evidence::hex(
+            &sha256(
+                crate::repository::TRACKED_DIFF_DIGEST_TAG,
+                1,
+                &CanonicalValue::Bytes(Vec::new()),
+            )
+            .ok()?,
+        );
+        let value: serde_json::Value = serde_json::from_slice(launch_raw).ok()?;
+        let started_at_us = value["time_us"].as_i64()?;
+        let step = value["step_selector"].as_str()?;
+        let checker_name = value["checker"]["name"].as_str()?;
+        let rule_sha256 = value["checker"]["rule_sha256"].as_str()?;
+        let commit = value["source_anchor"]["commit"].as_str()?;
+        let tree = value["source_anchor"]["tree"].as_str()?;
+        if value["format"] != "process-work-source-v1"
+            || value["protocol_version"] != 2
+            || value["event"] != "exec_launch"
+            || value["exec_kind"] != "verify"
+            || started_at_us < 0
+            || !valid_text(step)
+            || !valid_text(checker_name)
+            || !valid_text(harness_revision)
+            || !hex_len(rule_sha256, 64)
+            || !hex_len(commit, 40)
+            || !hex_len(tree, 40)
+            || witness.capture_status != crate::repository::SnapshotCaptureStatus::Complete
+            || witness.head_oid.as_deref() != Some(commit)
+            || witness.tree_oid.as_deref() != Some(tree)
+            || witness.tracked_diff_digest.as_deref() != Some(clean.as_str())
+        {
+            return None;
+        }
+        let normalized_config = [
+            ("checker_name", checker_name),
+            ("harness_revision", harness_revision),
+            ("step_selector", step),
+        ]
+        .into_iter()
+        .map(|(name, val)| ContractField {
+            name: name.into(),
+            value: val.into(),
+        })
+        .collect::<Vec<_>>();
+        Some(Self {
+            started_at_us,
+            data_fingerprint: format!("checker-rule-sha256:{rule_sha256}"),
+            metric_definition: format!("{checker_name} passed checks"),
+            environment_fingerprint: format!("work-checker-v1:{harness_revision}"),
+            normalized_config,
+            variable_declaration: VariableDeclaration {
+                varied: vec!["step_selector".into()],
+                fixed: vec!["checker_name".into(), "harness_revision".into()],
+                uncontrolled: Vec::new(),
+            },
+        })
+    }
+
+    pub fn matches_run(&self, run: &ExperimentRun) -> bool {
+        run.data_fingerprint == self.data_fingerprint
+            && run.normalized_config == self.normalized_config
+            && run.variable_declaration == self.variable_declaration
+            && run.seed_policy == SeedPolicy::Unspecified
+            && run.seed_values.is_empty()
+            && !run.nondeterministic
+            && run.metric_definition == self.metric_definition
+            && run.environment_fingerprint == self.environment_fingerprint
+            && is_native_checker_parser(&run.metric_extractor_version)
+            && run.multi_cas_metric_policy == MultiCasMetricPolicy::RejectMultipleParsed
+            && run.created_at_us <= self.started_at_us
+    }
+}
+
+#[derive(Deserialize)]
+struct RawCheckerResultEnvelope {
+    format: String,
+    protocol_version: Option<u32>,
+    event: String,
+    exec_kind: Option<String>,
+    event_key: String,
+    source_epoch: String,
+    execution_key: String,
+    launch_event: String,
+    request_key: String,
+    execution_ordinal: u32,
+    time_us: i64,
+    returncode: i32,
+    strategy_fingerprint: String,
+    checker_report: RawCheckerReportEnvelope,
+}
+
+#[derive(Deserialize)]
+struct RawCheckerReportEnvelope {
+    report_sha256: String,
+    report_json: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCheckerReportPayload {
+    format: String,
+    checker_name: String,
+    rule_sha256: String,
+    target: RawCheckerTarget,
+    verdict: String,
+    passed_checks: u32,
+    total_checks: u32,
+    failure_signature: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCheckerTarget {
+    commit: String,
+    tree: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct NativeCheckerResult {
+    pub event_key: String,
+    pub source_epoch: String,
+    pub execution_key: String,
+    pub launch_event: String,
+    pub request_key: String,
+    pub execution_ordinal: u32,
+    pub time_us: i64,
+    pub returncode: i32,
+    pub strategy_fingerprint: String,
+    pub checker_name: String,
+    pub rule_sha256: String,
+    pub target_commit: String,
+    pub target_tree: String,
+    pub verdict: String,
+    pub passed_checks: u32,
+    pub total_checks: u32,
+    pub failure_signature: Option<String>,
+}
+
+impl NativeCheckerResult {
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        if raw.len() > 65536 {
+            return None;
+        }
+        let env: RawCheckerResultEnvelope = serde_json::from_slice(raw).ok()?;
+        let keys = [
+            &env.event_key,
+            &env.source_epoch,
+            &env.execution_key,
+            &env.launch_event,
+            &env.request_key,
+        ];
+        if env.format != "process-work-source-v1"
+            || env.protocol_version != Some(2)
+            || env.event != "exec_finished"
+            || env.exec_kind.as_deref() != Some("verify")
+            || env.execution_ordinal == 0
+            || env.time_us < 0
+            || !hex_len(&env.strategy_fingerprint, 64)
+            || !keys
+                .iter()
+                .all(|key| uuid::Uuid::parse_str(key).is_ok_and(|id| id.to_string() == **key))
+            || !hex_len(&env.checker_report.report_sha256, 64)
+            || format!(
+                "{:x}",
+                Sha256::digest(env.checker_report.report_json.as_bytes())
+            ) != env.checker_report.report_sha256
+        {
+            return None;
+        }
+        let payload: RawCheckerReportPayload =
+            serde_json::from_str(&env.checker_report.report_json).ok()?;
+        let verdict_ok = match (payload.verdict.as_str(), env.returncode) {
+            ("passed", 0) => {
+                payload.passed_checks == payload.total_checks && payload.failure_signature.is_none()
+            }
+            ("failed", code) if code != 0 => {
+                payload.passed_checks < payload.total_checks
+                    && payload.failure_signature.as_deref().is_some_and(valid_text)
+            }
+            _ => false,
+        };
+        if payload.format != "evertrace-checker-report-v1"
+            || !valid_text(&payload.checker_name)
+            || !hex_len(&payload.rule_sha256, 64)
+            || !hex_len(&payload.target.commit, 40)
+            || !hex_len(&payload.target.tree, 40)
+            || payload.total_checks == 0
+            || !verdict_ok
+        {
+            return None;
+        }
+        Some(Self {
+            event_key: env.event_key,
+            source_epoch: env.source_epoch,
+            execution_key: env.execution_key,
+            launch_event: env.launch_event,
+            request_key: env.request_key,
+            execution_ordinal: env.execution_ordinal,
+            time_us: env.time_us,
+            returncode: env.returncode,
+            strategy_fingerprint: env.strategy_fingerprint,
+            checker_name: payload.checker_name,
+            rule_sha256: payload.rule_sha256,
+            target_commit: payload.target.commit,
+            target_tree: payload.target.tree,
+            verdict: payload.verdict,
+            passed_checks: payload.passed_checks,
+            total_checks: payload.total_checks,
+            failure_signature: payload.failure_signature,
+        })
+    }
+
+    pub fn metric(&self) -> MetricValue {
+        MetricValue {
+            decimal: self.passed_checks.to_string(),
+            unit: "checks".into(),
+            uncertainty_decimal: None,
+        }
+    }
+
+    pub fn passed(&self) -> bool {
+        self.verdict == "passed"
     }
 }
 

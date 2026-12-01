@@ -2142,53 +2142,81 @@ impl BackgroundScheduler {
             }
         }
         if optional_allowed {
+            let mut controlled_pending = false;
             // A page without a write can still leave candidates ahead. Advance the cursor
             // within this bounded turn; refresh the facts only after a durable change.
             for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
                 if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
                 {
+                    controlled_pending = true;
                     break;
                 }
                 let (controlled, more_sources) = self.resolve_controlled_sources(&snapshot).await?;
                 retryable |= controlled.retryable;
                 completed += controlled.completed;
+                controlled_pending = controlled.retryable || more_sources;
                 if controlled.completed != 0 {
                     snapshot = self
                         .writer
                         .project_current(true)
                         .await
                         .map_err(map_writer)?;
-                } else if !more_sources {
+                } else if !more_sources || controlled.retryable {
                     break;
                 }
             }
-        }
-        if optional_allowed {
-            let mut after = self.segmentation_after.lock().await;
-            let segmentation = crate::segmentation::advance_activity(
-                &self.writer,
-                &snapshot,
-                &self.runtime,
-                &mut after,
-            )
-            .await?;
-            retryable |= segmentation.retryable;
-            completed += segmentation.completed;
-            if segmentation.completed != 0 {
-                snapshot = self
-                    .writer
-                    .project_current(true)
-                    .await
-                    .map_err(map_writer)?;
+            let mut segmentation_pending = false;
+            for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
+                if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
+                {
+                    segmentation_pending = true;
+                    break;
+                }
+                let mut after = self.segmentation_after.lock().await;
+                let segmentation = crate::segmentation::advance_activity(
+                    &self.writer,
+                    &snapshot,
+                    &self.runtime,
+                    &mut after,
+                )
+                .await?;
+                drop(after);
+                retryable |= segmentation.retryable;
+                completed += segmentation.completed;
+                segmentation_pending = segmentation.retryable;
+                if segmentation.completed != 0 {
+                    snapshot = self
+                        .writer
+                        .project_current(true)
+                        .await
+                        .map_err(map_writer)?;
+                } else {
+                    break;
+                }
             }
-        }
-        if optional_allowed {
-            let checkpoints =
-                crate::segmentation::advance_checkpoints(&self.writer, &snapshot, &self.runtime)
+            if !controlled_pending && !segmentation_pending {
+                let checkpoints = crate::segmentation::advance_checkpoints(
+                    &self.writer,
+                    &snapshot,
+                    &self.runtime,
+                )
+                .await?;
+                retryable |= checkpoints.retryable;
+                completed += checkpoints.completed;
+                if checkpoints.completed != 0 {
+                    snapshot = self
+                        .writer
+                        .project_current(true)
+                        .await
+                        .map_err(map_writer)?;
+                }
+            }
+            let scenarios =
+                crate::semantic::advance_scenarios(&self.writer, &snapshot, &self.runtime)
                     .await?;
-            retryable |= checkpoints.retryable;
-            completed += checkpoints.completed;
-            if checkpoints.completed != 0 {
+            retryable |= scenarios.retryable;
+            completed += scenarios.completed;
+            if scenarios.completed != 0 {
                 snapshot = self
                     .writer
                     .project_current(true)
@@ -5759,20 +5787,29 @@ fn is_process_source(
     observation: &evertrace_domain::evidence::SourceObservation,
     receipt: &evertrace_domain::evidence::SourceReceipt,
 ) -> bool {
+    use evertrace_capture::process_source;
     use evertrace_domain::evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
         ObservationRole, SourceRole,
     };
+    let is_v4 = receipt.source_revision.as_str() == process_source::SOURCE_REVISION
+        && receipt.adapter_revision == process_source::ADAPTER_REVISION
+        && receipt.eligible_event_manifest_ref == process_source::ELIGIBLE_EVENTS;
+    let is_work_v2 = process_source::is_work_revision(receipt.source_revision.as_str())
+        && process_source::is_work_native_profile(
+            receipt.adapter_revision,
+            receipt.parser_revision,
+        )
+        && receipt.eligible_event_manifest_ref == process_source::WORK_ELIGIBLE_EVENTS_V2;
     let measured_terminal = observation.observation_role == ObservationRole::Result
-        && observation.parser_revision == evertrace_capture::process_source::PARSER_REVISION
+        && ((is_v4 && observation.parser_revision == process_source::PARSER_REVISION)
+            || is_work_v2)
         && observation.parser_revision == receipt.parser_revision
         && observation.content_trust == ContentTrust::Observed
         && observation.capture_completeness == CaptureCompleteness::Complete
         && observation.correlation.exact_key().is_some();
     receipt.source_kind == EvidenceSourceKind::Other
-        && receipt.source_revision.as_str() == evertrace_capture::process_source::SOURCE_REVISION
-        && receipt.adapter_revision == evertrace_capture::process_source::ADAPTER_REVISION
-        && receipt.eligible_event_manifest_ref == evertrace_capture::process_source::ELIGIBLE_EVENTS
+        && (is_v4 || is_work_v2)
         && receipt.source_observation_id == observation.source_observation_id
         && observation.source_receipt_ref == receipt.source_receipt_id
         && observation.source_instance_id == receipt.source_instance_id
@@ -5986,13 +6023,48 @@ fn resolve_capture_report(
         .ok()?;
         return capture_item_manifest_matches(item, &report).then_some(report);
     }
-    if item.dependencies.iter().any(|dependency| {
-        matches!(&dependency.payload, JournalPayload::SourceReceiptRecorded(receipt)
-            if receipt.source_kind == evertrace_domain::evidence::EvidenceSourceKind::Other
-                && receipt.source_revision.as_str() == evertrace_capture::process_source::SOURCE_REVISION
-                && receipt.adapter_revision == evertrace_capture::process_source::ADAPTER_REVISION
-                && receipt.eligible_event_manifest_ref == evertrace_capture::process_source::ELIGIBLE_EVENTS)
-    }) {
+    if let Some((adapter_ver, eligible, host_ver)) =
+        item.dependencies
+            .iter()
+            .find_map(|dependency| match &dependency.payload {
+                JournalPayload::SourceReceiptRecorded(receipt)
+                    if receipt.source_kind
+                        == evertrace_domain::evidence::EvidenceSourceKind::Other
+                        && receipt.source_revision.as_str()
+                            == evertrace_capture::process_source::SOURCE_REVISION
+                        && receipt.adapter_revision
+                            == evertrace_capture::process_source::ADAPTER_REVISION
+                        && receipt.eligible_event_manifest_ref
+                            == evertrace_capture::process_source::ELIGIBLE_EVENTS =>
+                {
+                    Some((
+                        evertrace_capture::process_source::adapter_version(),
+                        evertrace_capture::process_source::ELIGIBLE_EVENTS,
+                        evertrace_capture::process_source::FORMAT,
+                    ))
+                }
+                JournalPayload::SourceReceiptRecorded(receipt)
+                    if receipt.source_kind
+                        == evertrace_domain::evidence::EvidenceSourceKind::Other
+                        && evertrace_capture::process_source::is_work_revision(
+                            receipt.source_revision.as_str(),
+                        )
+                        && evertrace_capture::process_source::is_work_native_profile(
+                            receipt.adapter_revision,
+                            receipt.parser_revision,
+                        )
+                        && receipt.eligible_event_manifest_ref
+                            == evertrace_capture::process_source::WORK_ELIGIBLE_EVENTS_V2 =>
+                {
+                    Some((
+                        evertrace_capture::process_source::work_adapter_version_v2(),
+                        evertrace_capture::process_source::WORK_ELIGIBLE_EVENTS_V2,
+                        evertrace_capture::process_source::WORK_FORMAT,
+                    ))
+                }
+                _ => None,
+            })
+    {
         if item.target_kind != DirtyTargetKind::PhysicalNormalization {
             return None;
         }
@@ -6001,11 +6073,17 @@ fn resolve_capture_report(
             let JournalPayload::SourceObservationRecorded(observation) = &dependency.payload else {
                 continue;
             };
-            let receipt = item.dependencies.iter().find_map(|dependency| match &dependency.payload {
-                JournalPayload::SourceReceiptRecorded(receipt)
-                    if receipt.source_receipt_id == observation.source_receipt_ref => Some(receipt),
-                _ => None,
-            })?;
+            let receipt =
+                item.dependencies
+                    .iter()
+                    .find_map(|dependency| match &dependency.payload {
+                        JournalPayload::SourceReceiptRecorded(receipt)
+                            if receipt.source_receipt_id == observation.source_receipt_ref =>
+                        {
+                            Some(receipt)
+                        }
+                        _ => None,
+                    })?;
             if !is_process_source(observation, receipt) {
                 return None;
             }
@@ -6014,12 +6092,8 @@ fn resolve_capture_report(
         if !observed {
             return None;
         }
-        let report = HostProbeReport::native_source_contract(
-            &evertrace_capture::process_source::adapter_version(),
-            evertrace_capture::process_source::ELIGIBLE_EVENTS,
-            evertrace_capture::process_source::FORMAT,
-        )
-        .ok()?;
+        let report =
+            HostProbeReport::native_source_contract(&adapter_ver, eligible, host_ver).ok()?;
         return capture_item_manifest_matches(item, &report).then_some(report);
     }
     if let Some(report) = current.filter(|report| capture_item_manifest_matches(item, report)) {

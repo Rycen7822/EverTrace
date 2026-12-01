@@ -621,8 +621,20 @@ impl EvidenceIngestor {
                     continue;
                 };
                 if id == observation_id
-                    && body.source_revision.as_str() == process_source::SOURCE_REVISION
-                    && body.observation_role == ObservationRole::Intent
+                    && (body.source_revision.as_str() == process_source::SOURCE_REVISION
+                        || (process_source::is_work_revision(body.source_revision.as_str())
+                            && process_source::is_work_native_profile(
+                                body.adapter_revision,
+                                body.parser_revision,
+                            )))
+                    && (body.observation_role == ObservationRole::Intent
+                        || (process_source::is_work_revision(body.source_revision.as_str())
+                            && process_source::is_work_native_profile(
+                                body.adapter_revision,
+                                body.parser_revision,
+                            )
+                            && body.observation_role == ObservationRole::Other
+                            && body.source_sequence == 1))
                 {
                     // Preserve the live repository witness window; the original object and writer guards still apply.
                     completion = DrainCompletion::JournalOnly;
@@ -698,10 +710,12 @@ impl EvidenceIngestor {
             else {
                 return Err(IngestError::InvalidRecord);
             };
+            let work_rev = process_source::is_work_revision(receipt.source_revision.as_str());
             if !matches!(
                 receipt.source_revision.as_str(),
                 process_source::SOURCE_REVISION | process_source::IMAGE_SOURCE_REVISION
-            ) || receipt.source_observation_id != observation_id
+            ) && !work_rev
+                || receipt.source_observation_id != observation_id
                 || observation.source_observation_id != observation_id
             {
                 return Ok(false);
@@ -710,10 +724,32 @@ impl EvidenceIngestor {
             if image && authority.is_none() {
                 return Ok(false);
             }
-            if image || observation.observation_role == ObservationRole::Result {
+            let pre_read = if !image && observation.observation_role == ObservationRole::Result {
+                if work_rev
+                    && observation.content_trust == ContentTrust::Observed
+                    && observation.capture_completeness == CaptureCompleteness::Complete
+                {
+                    let digest =
+                        CasDigest::from_str(&receipt.cas_ref).map_err(|_| IngestError::Cas)?;
+                    let (raw, _) = cas
+                        .read_bounded(&digest, 128 * 1024, 65_536)
+                        .map_err(|_| IngestError::Cas)?;
+                    let integration = serde_json::from_slice::<serde_json::Value>(&raw)
+                        .is_ok_and(|value| value["event"] == "git_integration_finished");
+                    if !integration {
+                        return Ok(true);
+                    }
+                    Some(raw)
+                } else {
+                    return Ok(observation.content_trust == ContentTrust::Observed
+                        && observation.capture_completeness == CaptureCompleteness::Complete);
+                }
+            } else if image {
                 return Ok(observation.content_trust == ContentTrust::Observed
                     && observation.capture_completeness == CaptureCompleteness::Complete);
-            }
+            } else {
+                None
+            };
             let Some(authority) = authority.as_ref() else {
                 return Ok(false);
             };
@@ -727,10 +763,14 @@ impl EvidenceIngestor {
             {
                 return Ok(false);
             }
-            let digest = CasDigest::from_str(&receipt.cas_ref).map_err(|_| IngestError::Cas)?;
-            let (raw, _) = cas
-                .read_bounded(&digest, 128 * 1024, 65_536)
-                .map_err(|_| IngestError::Cas)?;
+            let raw = if let Some(raw) = pre_read {
+                raw
+            } else {
+                let digest = CasDigest::from_str(&receipt.cas_ref).map_err(|_| IngestError::Cas)?;
+                cas.read_bounded(&digest, 128 * 1024, 65_536)
+                    .map_err(|_| IngestError::Cas)?
+                    .0
+            };
             let authority = authority.clone();
             let path = snapshot_path.clone();
             let located = tokio::task::spawn_blocking(move || {
@@ -779,17 +819,23 @@ impl EvidenceIngestor {
             .map_err(|_| IngestError::InvalidRecord)?;
             let identity = location.common_dir_filesystem;
             let resolved = tokio::task::spawn_blocking(move || {
-                let heads = view
+                let mut heads = view
                     .snapshots
                     .values()
                     .filter_map(|row| row.head_oid.as_deref())
                     .map(GitOid::parse)
                     .collect::<Result<Vec<_>, _>>()
                     .ok()?;
+                if let Some((_, source_commit, before_commit)) = launch.integration_ancestry() {
+                    heads.push(GitOid::parse(source_commit).ok()?);
+                    heads.push(GitOid::parse(before_commit).ok()?);
+                }
+                heads.sort();
+                heads.dedup();
                 // Time spent waiting for the writer is not Git probe time. Both
                 // stages still share the Hook request deadline and live-source guard.
                 let deadline = (Instant::now() + Duration::from_millis(500)).min(request_deadline);
-                let evidence = crate::repository::with_probe_deadline(deadline, || {
+                let mut evidence = crate::repository::with_probe_deadline(deadline, || {
                     crate::repository::probe_repository(
                         Path::new(&namespace.cwd),
                         HostTrustDecision::Trusted,
@@ -811,6 +857,32 @@ impl EvidenceIngestor {
                         != Some(location.git_dir.as_path())
                 {
                     return None;
+                }
+                if let Some((kind, source_commit, before_commit)) = launch.integration_ancestry() {
+                    let source_oid = GitOid::parse(source_commit).ok()?;
+                    let before_oid = GitOid::parse(before_commit).ok()?;
+                    let after_oid = GitOid::parse(commit).ok()?;
+                    let ancestry_ok = match kind {
+                        "fast_forward" => {
+                            source_oid == after_oid
+                                && evidence.head_ancestors.contains(&before_oid)
+                        }
+                        "merge_commit" => {
+                            source_oid != after_oid
+                                && before_oid != after_oid
+                                && evidence.head_ancestors.contains(&source_oid)
+                                && evidence.head_ancestors.contains(&before_oid)
+                        }
+                        _ => false,
+                    };
+                    if !ancestry_ok {
+                        return None;
+                    }
+                    evidence.evidence_refs.push(format!(
+                        "git-ancestry-proven:{observation_id}:{kind}:{source_commit}:{before_commit}->{commit}"
+                    ));
+                    evidence.evidence_refs.sort();
+                    evidence.evidence_refs.dedup();
                 }
                 let incomplete = view.repositories.keys().copied().collect();
                 let input = RepositoryResolveInput {
@@ -957,7 +1029,7 @@ impl EvidenceIngestor {
             normalize_live_observation_once,
         };
         use evertrace_capture::execution_source::{Profile, is_execution};
-        let process_terminal = verified.receipt.source_revision.as_str()
+        let process_terminal = (verified.receipt.source_revision.as_str()
             == evertrace_capture::process_source::SOURCE_REVISION
             && (
                 verified.receipt.adapter_revision,
@@ -966,6 +1038,12 @@ impl EvidenceIngestor {
                 evertrace_capture::process_source::ADAPTER_REVISION,
                 evertrace_capture::process_source::PARSER_REVISION,
             )
+            || evertrace_capture::process_source::is_work_revision(
+                verified.receipt.source_revision.as_str(),
+            ) && evertrace_capture::process_source::is_work_native_profile(
+                verified.receipt.adapter_revision,
+                verified.receipt.parser_revision,
+            ))
             && verified.observation.observation_role
                 == evertrace_domain::evidence::ObservationRole::Result
             && verified.observation.content_trust
@@ -988,9 +1066,12 @@ impl EvidenceIngestor {
             return Ok(());
         };
         let (report, source) = if process_terminal {
-            let Some(report) = canary.process_source_report().filter(|report| {
-                report.manifest().adapter_manifest_id == verified.receipt.adapter_manifest_ref
-            }) else {
+            let Some(report) = canary
+                .process_source_report_for(verified.receipt.source_revision.as_str())
+                .filter(|report| {
+                    report.manifest().adapter_manifest_id == verified.receipt.adapter_manifest_ref
+                })
+            else {
                 return Ok(());
             };
             // The source owns its namespace; no directory or authority is inherited from the parent.
@@ -1284,12 +1365,18 @@ impl EvidenceIngestor {
                     } else {
                         (None, None)
                     };
-                let process_profile = verified.body.source_revision.as_str()
+                let process_profile = (verified.body.source_revision.as_str()
                     == evertrace_capture::process_source::SOURCE_REVISION
                     && evertrace_capture::process_source::is_native_profile(
                         verified.body.adapter_revision,
                         verified.body.parser_revision,
-                    );
+                    ))
+                    || (evertrace_capture::process_source::is_work_revision(
+                        verified.body.source_revision.as_str(),
+                    ) && evertrace_capture::process_source::is_work_native_profile(
+                        verified.body.adapter_revision,
+                        verified.body.parser_revision,
+                    ));
                 let runtime_image = verified.body.source_revision.as_str()
                     == evertrace_capture::process_source::IMAGE_SOURCE_REVISION;
                 let frozen_process = process_profile || runtime_image;
@@ -1450,7 +1537,9 @@ impl EvidenceIngestor {
                 if native_profile {
                     if let Some(report) = self.execution_canary.as_ref().and_then(|canary| {
                         if process_profile {
-                            canary.process_source_report()
+                            canary.process_source_report_for(
+                                verified.receipt.source_revision.as_str(),
+                            )
                         } else {
                             canary.execution_source_report()
                         }
@@ -1669,12 +1758,15 @@ fn canonical_body(record: &SpoolRecord) -> Result<CaptureRecordBody, IngestError
 
 fn live_process_terminal(body: &CaptureRecordBody) -> bool {
     use evertrace_capture::process_source;
-    body.source_revision.as_str() == process_source::SOURCE_REVISION
+    let v4 = body.source_revision.as_str() == process_source::SOURCE_REVISION
         && (body.adapter_revision, body.parser_revision)
             == (
                 process_source::ADAPTER_REVISION,
                 process_source::PARSER_REVISION,
-            )
+            );
+    let work_v2 = process_source::is_work_revision(body.source_revision.as_str())
+        && process_source::is_work_native_profile(body.adapter_revision, body.parser_revision);
+    (v4 || work_v2)
         && body.observation_role == evertrace_domain::evidence::ObservationRole::Result
         && body.correlation.native_request_id.is_some()
         && body.correlation.physical_execution_ordinal.is_some()

@@ -381,6 +381,55 @@ pub fn revise_verification(
     Ok(AttemptResolution::Revision(Box::new(next)))
 }
 
+pub fn record_objective_verification(
+    current: &Attempt,
+    verification: AttemptVerification,
+    result_revision: evertrace_domain::revision::RevisionId,
+    failure_signature: Option<String>,
+    source_watermark: u64,
+) -> Result<AttemptResolution<Attempt>, WorkIdentityError> {
+    if !matches!(
+        verification,
+        AttemptVerification::Passed | AttemptVerification::Failed
+    ) || current.execution_status == AttemptExecutionStatus::Interrupted
+    {
+        return Err(WorkIdentityError::InvalidInput);
+    }
+    let reference = result_revision.to_string();
+    let expected_failure = if verification == AttemptVerification::Failed {
+        Some(
+            current
+                .failure_signature
+                .clone()
+                .or(failure_signature)
+                .ok_or(WorkIdentityError::InvalidInput)?,
+        )
+    } else {
+        current.failure_signature.clone()
+    };
+    if current.verification == verification
+        && current.outcome_state == AttemptOutcomeState::Known
+        && current.parent_verification_refs.contains(&reference)
+        && current.outcome_refs.contains(&reference)
+        && current.failure_signature == expected_failure
+    {
+        return Ok(AttemptResolution::NoDelta);
+    }
+    let mut next = successor(current, source_watermark)?;
+    next.verification = verification;
+    next.outcome_state = AttemptOutcomeState::Known;
+    next.failure_signature = expected_failure;
+    for refs in [&mut next.parent_verification_refs, &mut next.outcome_refs] {
+        refs.push(reference.clone());
+        refs.sort();
+        refs.dedup();
+    }
+    current
+        .validate_successor(&next)
+        .map_err(|_| WorkIdentityError::InvalidInput)?;
+    Ok(AttemptResolution::Revision(Box::new(next)))
+}
+
 pub fn supersede_attempt(
     current: &Attempt,
     evidence_refs: Vec<String>,
@@ -518,7 +567,9 @@ pub(crate) fn select_mark_new_attempt(
         };
     }
     if let Some(current_revision_id) = current.child_revision {
-        return MarkNewAttemptLookup::NoDelta { current_revision_id };
+        return MarkNewAttemptLookup::NoDelta {
+            current_revision_id,
+        };
     }
     if current.source.lifecycle_status != AttemptLifecycleStatus::Active
         || current.source.execution_status != AttemptExecutionStatus::Interrupted

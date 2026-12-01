@@ -780,6 +780,7 @@ impl ProcedureUsageCurrentView {
                         | "result_evidence"
                         | "work_episode"
                         | "work_checkpoint"
+                        | "segmentation_correction"
                         | "host_occurrence"
                         | "operation"
                         | "scope_effect"
@@ -878,6 +879,12 @@ impl ProcedureUsageCurrentView {
                     }
                     JournalPayload::WorkEpisodeRecorded(value) => {
                         wanted.extend(value.checkpoint_refs);
+                        wanted.extend(
+                            value
+                                .segmentation_correction_refs
+                                .iter()
+                                .map(ToString::to_string),
+                        );
                     }
                     JournalPayload::AttemptRecorded(value) => {
                         wanted.extend(value.experiment_run_ids.iter().map(ToString::to_string));
@@ -3141,6 +3148,7 @@ pub(crate) fn procedure_input_watermark_rows(rows: &[evertrace_store::ObjectRow]
                         | "result_evidence"
                         | "work_episode"
                         | "work_checkpoint"
+                        | "segmentation_correction"
                         | "task"
                         | "workstream"
                         | "procedure_state_event"
@@ -3357,6 +3365,69 @@ impl ProcedureUsageCurrentView {
         (bytes == surface.protected_text.as_bytes()).then_some(surface.protected_text.as_str())
     }
 
+    fn archived_text<'a>(
+        &'a self,
+        id: &evertrace_domain::ids::SourceObservationId,
+        cas: &evertrace_capture::CasStore,
+    ) -> Option<&'a str> {
+        use evertrace_domain::evidence::{SourceArchiveMode, SourceRole};
+        let observation = self.observations.get(id)?;
+        let receipt = self.receipts.get(&observation.source_receipt_ref)?;
+        let surface = self.surfaces.get(id)?;
+        if !matches!(observation.source_role, SourceRole::Host | SourceRole::Tool)
+            || receipt.archive_mode != SourceArchiveMode::Exact
+            || receipt.protected_secret_digest.is_some()
+            || !receipt.redaction_spans.is_empty()
+            || receipt.unsupported_record_classification.is_some()
+            || receipt.protected_length > 65_536
+        {
+            return None;
+        }
+        let digest = receipt.cas_ref.parse().ok()?;
+        let (bytes, _) = cas.read_bounded(&digest, 65_536, 65_536).ok()?;
+        (bytes == surface.protected_text.as_bytes()).then_some(surface.protected_text.as_str())
+    }
+
+    fn work_exec_step(
+        &self,
+        operation: &evertrace_domain::evidence::Operation,
+        step: &str,
+        cas: &evertrace_capture::CasStore,
+    ) -> bool {
+        use evertrace_capture::process_source as ps;
+        use evertrace_domain::evidence::OperationKind;
+        let expected_kind = match operation.operation_kind {
+            OperationKind::Other => "action",
+            OperationKind::Verify => "verify",
+            _ => return false,
+        };
+        operation.input_source_observation_refs.iter().any(|in_id| {
+            let Some(obs) = self.observations.get(in_id) else {
+                return false;
+            };
+            let Some(receipt) = self.receipts.get(&obs.source_receipt_ref) else {
+                return false;
+            };
+            if !ps::is_work_revision(receipt.source_revision.as_str())
+                || !ps::is_work_native_profile(receipt.adapter_revision, receipt.parser_revision)
+            {
+                return false;
+            }
+            let Some(launch) = self.archived_text(in_id, cas) else {
+                return false;
+            };
+            ps::work_exec_selector_matches(launch.as_bytes(), expected_kind, step)
+                && operation
+                    .result_source_observation_refs
+                    .iter()
+                    .any(|res_id| {
+                        self.archived_text(res_id, cas).is_some_and(|term| {
+                            ps::same_work_execution(launch.as_bytes(), term.as_bytes())
+                        })
+                    })
+        })
+    }
+
     fn physical_operation(
         &self,
         operation: &evertrace_domain::evidence::Operation,
@@ -3487,14 +3558,15 @@ impl ProcedureUsageCurrentView {
                         .is_none_or(|before| self.operation_end(operation) <= before)
                     && self.operation_after_return(usage, &operation.operation_id)
                     && self.physical_operation(operation, attempt).is_some()
-                    && operation
+                    && (operation
                         .input_source_observation_refs
                         .iter()
                         .any(|id| self.observed_text(id, cas) == Some(window.text.as_str()))
-                    && operation
-                        .result_source_observation_refs
-                        .iter()
-                        .all(|id| self.observed_text(id, cas).is_some())
+                        && operation
+                            .result_source_observation_refs
+                            .iter()
+                            .all(|id| self.observed_text(id, cas).is_some())
+                        || self.work_exec_step(operation, window.text.as_str(), cas))
             })
             .min_by_key(|(operation, _)| self.operation_end(operation))
             .map(|(operation, _)| operation.operation_id)

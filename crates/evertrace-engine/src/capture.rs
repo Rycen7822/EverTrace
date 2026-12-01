@@ -245,10 +245,29 @@ pub(crate) fn verify_capture_frame_presented(
     }
     if evertrace_capture::process_source::is_work_revision(body.source_revision.as_str()) {
         use evertrace_capture::process_source;
-        let contract = evertrace_codex::probe::HostProbeReport::unobserved_source_contract(
-            &process_source::work_adapter_version(),
-            process_source::WORK_ELIGIBLE_EVENTS,
-        )
+        use evertrace_codex::probe::HostProbeReport;
+        let contract = if process_source::is_work_native_profile(
+            body.adapter_revision,
+            body.parser_revision,
+        ) {
+            HostProbeReport::native_source_contract(
+                &process_source::work_adapter_version_v2(),
+                process_source::WORK_ELIGIBLE_EVENTS_V2,
+                process_source::WORK_FORMAT,
+            )
+        } else if (body.adapter_revision, body.parser_revision)
+            == (
+                process_source::WORK_ADAPTER_REVISION,
+                process_source::WORK_PARSER_REVISION,
+            )
+        {
+            HostProbeReport::unobserved_source_contract(
+                &process_source::work_adapter_version(),
+                process_source::WORK_ELIGIBLE_EVENTS,
+            )
+        } else {
+            return Err(IngestError::InvalidRecord);
+        }
         .map_err(|_| IngestError::InvalidRecord)?;
         if body.adapter_manifest_ref != contract.manifest().adapter_manifest_id
             || !process_source::record_matches(&protected, &body)

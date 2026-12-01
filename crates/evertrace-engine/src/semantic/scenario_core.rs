@@ -924,6 +924,118 @@ impl ScenarioCompiler {
     }
 }
 
+pub(crate) async fn advance_scenarios(
+    writer: &crate::WriterHandle,
+    current: &evertrace_store::CurrentFacts,
+    runtime: &evertrace_capture::RuntimeSnapshot,
+) -> Result<crate::maintenance::BackgroundProgress, crate::maintenance::BackgroundSchedulerError> {
+    use crate::maintenance::{BackgroundProgress, BackgroundSchedulerError as Error};
+    let scope_key = |scope: &ScenarioScope| {
+        (
+            scope.task_id,
+            scope.repository_instance_id,
+            scope.worktree_instance_id,
+        )
+    };
+    let mut tasks = BTreeSet::new();
+    let mut workstreams: BTreeMap<evertrace_domain::ids::WorkstreamId, (Workstream, u64)> =
+        BTreeMap::new();
+    let mut scenarios: BTreeMap<_, Scenario> = BTreeMap::new();
+    for row in current.other_data_rows() {
+        let Some(kind) = row.object_kind.as_deref() else {
+            continue;
+        };
+        if !matches!(kind, "task" | "workstream" | "scenario") {
+            continue;
+        }
+        let Some(json) = row.payload_json.as_deref() else {
+            return Err(Error::Store);
+        };
+        let payload: JournalPayload = serde_json::from_str(json).map_err(|_| Error::Store)?;
+        match payload {
+            JournalPayload::TaskRecorded(task) => {
+                tasks.insert(task.task_id);
+            }
+            JournalPayload::WorkstreamRecorded(stream) => {
+                replace_seq(
+                    &mut workstreams,
+                    stream.workstream_id,
+                    *stream,
+                    row.source_event_seq,
+                );
+            }
+            JournalPayload::ScenarioRecorded(scenario) => {
+                let key = scope_key(&scenario.scope);
+                let replace = scenarios
+                    .get(&key)
+                    .is_none_or(|old| old.revision_generation < scenario.revision_generation);
+                if replace {
+                    scenarios.insert(key, *scenario);
+                }
+            }
+            _ => return Err(Error::Store),
+        }
+    }
+    let mut scopes = BTreeMap::new();
+    for (stream, _) in workstreams.values() {
+        if tasks.contains(&stream.task_id) {
+            let scope = ScenarioScope {
+                task_id: stream.task_id,
+                repository_instance_id: stream.repository_instance_id,
+                worktree_instance_id: stream.active_worktree_instance_id,
+            };
+            scopes.insert(scope_key(&scope), scope);
+        }
+    }
+    for (key, scenario) in &scenarios {
+        if tasks.contains(&key.0) {
+            scopes.entry(*key).or_insert_with(|| scenario.scope.clone());
+        }
+    }
+    for (key, scope) in scopes {
+        let next = match ScenarioCompiler::compile_rows(
+            current.frontier(),
+            current.other_rows(),
+            scope,
+            scenarios.get(&key),
+        ) {
+            Ok(Some(scenario)) => scenario,
+            Ok(None)
+            | Err(SemanticServiceError::ImmutableConflict | SemanticServiceError::InvalidInput) => {
+                continue;
+            }
+            Err(_) => return Err(Error::Store),
+        };
+        let occurred_at_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_micros()).ok())
+            .ok_or(Error::Store)?;
+        let command = ScenarioCompiler::journal_command(
+            CommandId::new_v7(),
+            next,
+            runtime.effective_config_hash,
+            occurred_at_us,
+        )
+        .map_err(|_| Error::Store)?;
+        return match writer
+            .commit_if_frontier(command, occurred_at_us, current.frontier())
+            .await
+        {
+            Ok(_) => Ok(BackgroundProgress {
+                completed: 1,
+                retryable: true,
+            }),
+            Err(crate::WriterActorError::StaleFrontier) => Ok(BackgroundProgress {
+                completed: 0,
+                retryable: true,
+            }),
+            Err(_) => Err(Error::Writer),
+        };
+    }
+    Ok(BackgroundProgress::default())
+}
+
 pub(crate) fn current_core_candidate<'a>(
     view: &'a SemanticCurrentView,
     scope: &CoreScopeIdentity,

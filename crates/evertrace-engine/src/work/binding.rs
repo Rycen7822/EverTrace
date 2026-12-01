@@ -22,13 +22,25 @@ pub(crate) fn source_run_binding(
     operation: &evertrace_domain::evidence::Operation,
     current: Option<&WorkBindingRevision>,
     primary: PrimaryWorkBinding,
+    evidence_refs: Vec<String>,
+) -> Result<BindingResolution, WorkIdentityError> {
+    if primary.experiment_run_id.is_none() {
+        return Err(WorkIdentityError::InvalidInput);
+    }
+    source_attempt_binding(operation, current, primary, evidence_refs)
+}
+
+/// Attach a proven physical Operation to a resolved Task/Workstream/Attempt (with optional Run).
+pub(crate) fn source_attempt_binding(
+    operation: &evertrace_domain::evidence::Operation,
+    current: Option<&WorkBindingRevision>,
+    primary: PrimaryWorkBinding,
     mut evidence_refs: Vec<String>,
 ) -> Result<BindingResolution, WorkIdentityError> {
     if operation.pairing_state != evertrace_domain::evidence::PairingState::Paired
         || primary.task_id.is_none()
         || primary.workstream_id.is_none()
         || primary.attempt_id.is_none()
-        || primary.experiment_run_id.is_none()
         || evidence_refs.is_empty()
     {
         return Err(WorkIdentityError::InvalidInput);

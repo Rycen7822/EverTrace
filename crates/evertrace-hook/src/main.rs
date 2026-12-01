@@ -136,7 +136,14 @@ fn run() -> Result<(), ()> {
         Some("--runtime-snapshot") => {
             let path = Path::new(&path);
             if evertrace_capture::process_source::is_record(&bytes) {
-                let contract = if evertrace_capture::process_source::is_work_record(&bytes) {
+                let is_work = evertrace_capture::process_source::is_work_record(&bytes);
+                let contract = if evertrace_capture::process_source::is_work_v2_record(&bytes) {
+                    evertrace_codex::probe::HostProbeReport::native_source_contract(
+                        &evertrace_capture::process_source::work_adapter_version_v2(),
+                        evertrace_capture::process_source::WORK_ELIGIBLE_EVENTS_V2,
+                        evertrace_capture::process_source::WORK_FORMAT,
+                    )
+                } else if is_work {
                     evertrace_codex::probe::HostProbeReport::unobserved_source_contract(
                         &evertrace_capture::process_source::work_adapter_version(),
                         evertrace_capture::process_source::WORK_ELIGIBLE_EVENTS,
@@ -198,12 +205,13 @@ fn run() -> Result<(), ()> {
                     );
                 };
                 let launch = record.is_launch();
+                let boundary = record.has_boundary_anchor();
                 let mut runtime =
                     CaptureRuntime::open_for_admission(snapshot.clone()).map_err(|_| ())?;
                 let outcome = runtime
                     .capture_process_observation(record)
                     .map_err(|_| ())?;
-                if launch {
+                if boundary {
                     drop(runtime);
                     // Preserve the original short-lived repository snapshot before any image IO.
                     if matches!(outcome, CaptureOutcome::Durable { .. })
@@ -211,29 +219,31 @@ fn run() -> Result<(), ()> {
                     {
                         observe(source);
                     }
-                    let contract =
-                        evertrace_codex::probe::HostProbeReport::unobserved_source_contract(
-                            &evertrace_capture::process_source::image_adapter_version(
-                                evertrace_capture::process_source::IMAGE_ADAPTER_REVISION,
-                            ),
-                            evertrace_capture::process_source::IMAGE_ELIGIBLE_EVENTS,
-                        )
-                        .map_err(|_| ())?;
-                    if let Ok(image) = evertrace_capture::process_source::image_record(
-                        &bytes,
-                        path,
-                        &contract.manifest().adapter_manifest_id,
-                    ) {
-                        let locator = image.execution_locator().map_err(|_| ())?;
-                        runtime =
-                            CaptureRuntime::open_for_admission(snapshot.clone()).map_err(|_| ())?;
-                        let captured =
-                            runtime.capture_process_observation(image).map_err(|_| ())?;
-                        drop(runtime);
-                        if matches!(captured, CaptureOutcome::Durable { .. })
-                            && let Some(source) = locator
-                        {
-                            observe(source);
+                    if launch && !is_work {
+                        let contract =
+                            evertrace_codex::probe::HostProbeReport::unobserved_source_contract(
+                                &evertrace_capture::process_source::image_adapter_version(
+                                    evertrace_capture::process_source::IMAGE_ADAPTER_REVISION,
+                                ),
+                                evertrace_capture::process_source::IMAGE_ELIGIBLE_EVENTS,
+                            )
+                            .map_err(|_| ())?;
+                        if let Ok(image) = evertrace_capture::process_source::image_record(
+                            &bytes,
+                            path,
+                            &contract.manifest().adapter_manifest_id,
+                        ) {
+                            let locator = image.execution_locator().map_err(|_| ())?;
+                            runtime = CaptureRuntime::open_for_admission(snapshot.clone())
+                                .map_err(|_| ())?;
+                            let captured =
+                                runtime.capture_process_observation(image).map_err(|_| ())?;
+                            drop(runtime);
+                            if matches!(captured, CaptureOutcome::Durable { .. })
+                                && let Some(source) = locator
+                            {
+                                observe(source);
+                            }
                         }
                     }
                     // Only now release the runtime inputs used by first Run declaration.

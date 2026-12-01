@@ -14,7 +14,10 @@ use evertrace_domain::{
         SourceObservationId, SourceReceiptId, WorkArtifactId,
     },
     procedure::{ProcedureRevision, ProcedureUsageRevision},
-    repository::{WorktreeInstance, WorktreeSnapshot},
+    repository::{
+        IntegrationEvent, IntegrationKind, LineageAssessment, RepositoryInstance, WorktreeInstance,
+        WorktreeSnapshot,
+    },
     revision::RevisionId,
     semantic::{
         EvidenceCompleteness, MetricValue, ParserFailureCode, ParserReceipt, ParserStatus,
@@ -23,11 +26,13 @@ use evertrace_domain::{
     },
     work::{
         ArtifactActor, ArtifactPayloadStatus, ArtifactRevision, ArtifactScope, AssignmentStatus,
-        Attempt, AttemptBindingStatus, CaptureReceipt, ContractField, ControlledRunSourceEnvelope,
-        ExecutionLane, ExperimentRun, LaneStatus, MultiCasMetricPolicy, ResultCohortAssessment,
-        ResultComparisonIssue, ResultComparisonReason, RunContractValidity, RunExecutionStatus,
-        RunObservability, RunOrigin, SeedPolicy, Task, VariableDeclaration, WorkArtifact,
-        WorkBindingRevision, WorkEpisode, Workstream,
+        Attempt, AttemptAdoptionStatus, AttemptBindingStatus, AttemptVerification, CaptureReceipt,
+        CompetingAttemptGroup, CompetingConflictKind, CompetingResolutionStatus, ContractField,
+        ControlledRunSourceEnvelope, ExecutionLane, ExperimentRun, LaneStatus,
+        MultiCasMetricPolicy, ResultCohortAssessment, ResultComparisonIssue,
+        ResultComparisonReason, RunContractValidity, RunExecutionStatus, RunObservability,
+        RunOrigin, SeedPolicy, Task, VariableDeclaration, WorkArtifact, WorkBindingRevision,
+        WorkEpisode, Workstream,
     },
 };
 use evertrace_store::{
@@ -462,6 +467,138 @@ fn source_resolved(
                 })
         });
     }
+    if let SourceCandidate::WorkRoute(route) = envelope {
+        let Some((opening, _)) = process_opening(current, observation.source_observation_id)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        return work_route_attempt(current, opening, &route.strategy).is_some();
+    }
+    if let SourceCandidate::WorkCompetingGroup(group_decl) = envelope {
+        let Some((opening, _)) = process_opening(current, observation.source_observation_id)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(members) =
+            work_group_member_ids(current, opening, &group_decl.member_strategy_fingerprints)
+        else {
+            return false;
+        };
+        return current.other_data_rows().any(|row| {
+            row.object_kind.as_deref() == Some("competing_attempt_group")
+                && row.payload_json.as_deref().is_some_and(|json| {
+                    matches!(
+                        serde_json::from_str::<JournalPayload>(json),
+                        Ok(JournalPayload::CompetingAttemptGroupRecorded(group))
+                            if group.decision_boundary_ref == group_decl.decision_boundary_ref
+                                && group.conflict_kind == group_decl.conflict_kind
+                                && group.member_attempt_ids == members.0
+                    )
+                })
+        });
+    }
+    if let SourceCandidate::WorkExecLaunch(launch) = envelope {
+        if observation.correlation.exact_key().is_none() {
+            return true;
+        }
+        let external_key = format!("{}/{}", launch.source_epoch, launch.execution_key);
+        let run = current.other_data_rows().find_map(|row| {
+            if row.object_kind.as_deref() != Some("experiment_run") {
+                return None;
+            }
+            let JournalPayload::ExperimentRunRecorded(run) = row
+                .payload_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())?
+            else {
+                return None;
+            };
+            (run.external_system_id.as_deref()
+                == Some(evertrace_capture::process_source::WORK_FORMAT)
+                && run.external_run_key.as_deref() == Some(external_key.as_str())
+                && run
+                    .source_receipt_refs
+                    .contains(&observation.source_receipt_ref))
+            .then_some((run.run_id, run.attempt_id))
+        });
+        let Some((run, attempt)) = run else {
+            return false;
+        };
+        if observation.correlation.exact_key().is_none() {
+            return true;
+        }
+        return work_exec_bindings_settled(
+            current,
+            observation.source_observation_id,
+            run,
+            attempt,
+        );
+    }
+    if let SourceCandidate::WorkExecResult(exec) = envelope {
+        if observation.correlation.exact_key().is_none() {
+            return true;
+        }
+        if exec.exec_kind == "verify" {
+            let external_key = format!("{}/{}", exec.source_epoch, exec.execution_key);
+            return current.other_data_rows().any(|row| {
+                row.object_kind.as_deref() == Some("experiment_run")
+                    && row.payload_json.as_deref().is_some_and(|json| {
+                        matches!(
+                            serde_json::from_str::<JournalPayload>(json),
+                            Ok(JournalPayload::ExperimentRunRecorded(run))
+                                if run.external_system_id.as_deref()
+                                    == Some(evertrace_capture::process_source::WORK_FORMAT)
+                                    && run.external_run_key.as_deref() == Some(external_key.as_str())
+                                    && !run.is_declaration_only()
+                                    && run
+                                        .terminal_evidence_refs
+                                        .contains(&observation.source_receipt_ref)
+                        )
+                    })
+            });
+        }
+        let Some((opening, _)) = process_opening(current, observation.source_observation_id)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(stream_id) = work_stream_for_opening(current, opening) else {
+            return false;
+        };
+        return work_terminal_bindings_settled(
+            current,
+            observation.source_observation_id,
+            stream_id,
+            &exec.strategy_fingerprint,
+            false,
+        );
+    }
+    if let SourceCandidate::WorkGitIntegration(git) = envelope {
+        if observation.correlation.exact_key().is_none() {
+            return true;
+        }
+        let Some((opening, _)) = process_opening(current, observation.source_observation_id)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(stream_id) = work_stream_for_opening(current, opening) else {
+            return false;
+        };
+        return work_terminal_bindings_settled(
+            current,
+            observation.source_observation_id,
+            stream_id,
+            &git.strategy_fingerprint,
+            true,
+        );
+    }
     let SourceCandidate::Run(envelope) = envelope else {
         return false;
     };
@@ -591,6 +728,359 @@ pub(crate) fn declared_work_contract(
         declaration.definition.phase,
         declaration.definition.strategy,
     ))
+}
+
+#[derive(Deserialize)]
+struct ProcessWorkRoute {
+    format: String,
+    event: String,
+    source_epoch: String,
+    #[serde(alias = "work_key")]
+    study_key: String,
+    strategy: evertrace_domain::work::StrategyContract,
+}
+
+impl ProcessWorkRoute {
+    fn decode(raw: &[u8], _obs: &SourceObservation, receipt: &SourceReceipt) -> Option<Self> {
+        let val: Self = serde_json::from_slice(raw).ok()?;
+        (val.format == evertrace_capture::process_source::WORK_FORMAT
+            && val.event == "route_started"
+            && receipt.source_sequence > 1
+            && val.strategy.validate().is_ok())
+        .then_some(val)
+    }
+}
+
+#[derive(Deserialize)]
+struct ProcessWorkCompetingGroup {
+    format: String,
+    event: String,
+    source_epoch: String,
+    #[serde(alias = "work_key")]
+    study_key: String,
+    decision_boundary_ref: String,
+    comparison_contract_ref: Option<String>,
+    conflict_kind: CompetingConflictKind,
+    member_strategy_fingerprints: Vec<String>,
+    #[serde(default)]
+    target_refs: Vec<String>,
+}
+
+impl ProcessWorkCompetingGroup {
+    fn decode(raw: &[u8], _obs: &SourceObservation, receipt: &SourceReceipt) -> Option<Self> {
+        let mut val: Self = serde_json::from_slice(raw).ok()?;
+        val.target_refs.sort();
+        val.target_refs.dedup();
+        (val.format == evertrace_capture::process_source::WORK_FORMAT
+            && val.event == "competing_group_opened"
+            && receipt.source_sequence > 1
+            && !val.decision_boundary_ref.trim().is_empty()
+            && val.member_strategy_fingerprints.len() >= 2)
+            .then_some(val)
+    }
+}
+
+#[derive(Deserialize)]
+struct ProcessWorkExecLaunch {
+    format: String,
+    event: String,
+    event_key: String,
+    source_epoch: String,
+    #[serde(alias = "work_key")]
+    study_key: String,
+    sequence: u64,
+    time_us: i64,
+    execution_key: String,
+    request_key: String,
+    execution_ordinal: u32,
+    exec_kind: String,
+    step_selector: String,
+    strategy_fingerprint: String,
+}
+
+impl ProcessWorkExecLaunch {
+    fn decode(raw: &[u8], obs: &SourceObservation, receipt: &SourceReceipt) -> Option<Self> {
+        let val: Self = serde_json::from_slice(raw).ok()?;
+        (val.format == evertrace_capture::process_source::WORK_FORMAT
+            && val.event == "exec_launch"
+            && val.sequence == receipt.source_sequence
+            && val.time_us >= 0
+            && !val.step_selector.trim().is_empty()
+            && receipt.source_record_identity.as_str() == val.event_key
+            && obs.correlation.native_request_id.as_deref() == Some(val.request_key.as_str())
+            && obs.correlation.physical_execution_ordinal == Some(val.execution_ordinal)
+            && val.execution_ordinal > 0)
+            .then_some(val)
+    }
+}
+
+#[derive(Deserialize)]
+struct ProcessWorkExecTerminal {
+    format: String,
+    event: String,
+    event_key: String,
+    source_epoch: String,
+    #[serde(alias = "work_key")]
+    study_key: String,
+    launch_event: String,
+    execution_key: String,
+    request_key: String,
+    execution_ordinal: u32,
+    exec_kind: String,
+    strategy_fingerprint: String,
+    time_us: i64,
+}
+
+impl ProcessWorkExecTerminal {
+    fn decode(raw: &[u8], obs: &SourceObservation, receipt: &SourceReceipt) -> Option<Self> {
+        let val: Self = serde_json::from_slice(raw).ok()?;
+        (val.format == evertrace_capture::process_source::WORK_FORMAT
+            && val.event == "exec_finished"
+            && matches!(val.exec_kind.as_str(), "action" | "verify")
+            && val.time_us >= 0
+            && receipt.source_record_identity.as_str() == val.event_key
+            && obs.correlation.native_request_id.as_deref() == Some(val.request_key.as_str())
+            && obs.correlation.physical_execution_ordinal == Some(val.execution_ordinal))
+        .then_some(val)
+    }
+}
+
+#[derive(Deserialize)]
+struct ProcessWorkGitIntegration {
+    format: String,
+    event: String,
+    event_key: String,
+    source_epoch: String,
+    #[serde(alias = "work_key")]
+    study_key: String,
+    declared_kind: String,
+    strategy_fingerprint: String,
+    time_us: i64,
+}
+
+impl ProcessWorkGitIntegration {
+    fn decode(raw: &[u8], obs: &SourceObservation, receipt: &SourceReceipt) -> Option<Self> {
+        let val: Self = serde_json::from_slice(raw).ok()?;
+        (val.format == evertrace_capture::process_source::WORK_FORMAT
+            && val.event == "git_integration_finished"
+            && matches!(val.declared_kind.as_str(), "merge_commit" | "fast_forward")
+            && receipt.source_record_identity.as_str() == val.event_key
+            && obs.correlation.exact_key().is_some())
+        .then_some(val)
+    }
+}
+
+fn work_stream_for_opening(
+    current: &evertrace_store::CurrentFacts,
+    opening: SourceObservationId,
+) -> Option<evertrace_domain::ids::WorkstreamId> {
+    let key = opening.to_string();
+    current.other_data_rows().find_map(|row| {
+        if row.object_kind.as_deref() != Some("workstream") {
+            return None;
+        }
+        let JournalPayload::WorkstreamRecorded(stream) = row
+            .payload_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())?
+        else {
+            return None;
+        };
+        stream
+            .worktree_lineage_refs
+            .contains(&key)
+            .then_some(stream.workstream_id)
+    })
+}
+
+fn work_route_attempt(
+    current: &evertrace_store::CurrentFacts,
+    opening: SourceObservationId,
+    strategy: &evertrace_domain::work::StrategyContract,
+) -> Option<AttemptId> {
+    let stream_id = work_stream_for_opening(current, opening)?;
+    let attempt = current.other_data_rows().find_map(|row| {
+        if row.object_kind.as_deref() != Some("attempt") {
+            return None;
+        }
+        let JournalPayload::AttemptRecorded(value) = row
+            .payload_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())?
+        else {
+            return None;
+        };
+        (value.workstream_id == stream_id
+            && value.strategy_contract == *strategy
+            && value.episode_id.is_some())
+        .then_some(*value)
+    })?;
+    let ep_id = attempt.episode_id?.to_string();
+    current
+        .other_data_rows()
+        .any(|row| {
+            row.object_kind.as_deref() == Some("work_episode")
+                && row.object_id.as_deref() == Some(ep_id.as_str())
+                && matches!(
+                    row.payload_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
+                    Some(JournalPayload::WorkEpisodeRecorded(ep))
+                        if ep.attempt_ids.contains(&attempt.attempt_id)
+                )
+        })
+        .then_some(attempt.attempt_id)
+}
+
+fn work_group_member_ids(
+    current: &evertrace_store::CurrentFacts,
+    opening: SourceObservationId,
+    fingerprints: &[String],
+) -> Option<(Vec<AttemptId>, evertrace_domain::ids::WorkstreamId)> {
+    let stream_id = work_stream_for_opening(current, opening)?;
+    let mut ids = Vec::with_capacity(fingerprints.len());
+    for fp in fingerprints {
+        let found = current.other_data_rows().find_map(|row| {
+            if row.object_kind.as_deref() != Some("attempt") {
+                return None;
+            }
+            let JournalPayload::AttemptRecorded(value) = row
+                .payload_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())?
+            else {
+                return None;
+            };
+            (value.workstream_id == stream_id
+                && value.episode_id.is_some()
+                && hex(&value.strategy_contract_fingerprint) == *fp)
+                .then_some(value.attempt_id)
+        })?;
+        ids.push(found);
+    }
+    ids.sort();
+    ids.dedup();
+    (ids.len() == fingerprints.len()).then_some((ids, stream_id))
+}
+
+fn work_exec_bindings_settled(
+    current: &evertrace_store::CurrentFacts,
+    launch_id: SourceObservationId,
+    run_id: evertrace_domain::ids::ExperimentRunId,
+    attempt_id: Option<AttemptId>,
+) -> bool {
+    let Some(attempt_id) = attempt_id else {
+        return false;
+    };
+    let mut paired_ops = Vec::new();
+    for row in current
+        .other_data_rows()
+        .filter(|row| row.object_kind.as_deref() == Some("operation"))
+    {
+        if let Some(JournalPayload::OperationDerived(op)) = row
+            .payload_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            && op.pairing_state == PairingState::Paired
+            && op.input_source_observation_refs.contains(&launch_id)
+        {
+            paired_ops.push(op.operation_id);
+        }
+    }
+    if paired_ops.is_empty() {
+        return false;
+    }
+    paired_ops.into_iter().all(|op_id| {
+        current.other_data_rows().any(|row| {
+            row.object_kind.as_deref() == Some("work_binding")
+                && matches!(
+                    row.payload_json.as_deref().and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
+                    Some(JournalPayload::WorkBindingRecorded(b))
+                        if b.operation_id == op_id
+                            && b.assignment_status == AssignmentStatus::Resolved
+                            && b.primary_binding.experiment_run_id == Some(run_id)
+                            && b.primary_binding.attempt_id == Some(attempt_id)
+                )
+        })
+    })
+}
+
+fn work_terminal_bindings_settled(
+    current: &evertrace_store::CurrentFacts,
+    terminal_id: SourceObservationId,
+    stream_id: evertrace_domain::ids::WorkstreamId,
+    strategy_fp: &str,
+    require_integrated: bool,
+) -> bool {
+    let attempt = current
+        .other_data_rows()
+        .filter_map(|row| {
+            if row.object_kind.as_deref() != Some("attempt") {
+                return None;
+            }
+            let JournalPayload::AttemptRecorded(value) = row
+                .payload_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())?
+            else {
+                return None;
+            };
+            (value.workstream_id == stream_id
+                && hex(&value.strategy_contract_fingerprint) == strategy_fp)
+                .then_some(*value)
+        })
+        .max_by_key(|a| a.revision_generation);
+    let Some(attempt) = attempt else {
+        return false;
+    };
+    if require_integrated {
+        let terminal_ref = terminal_id.to_string();
+        let has_proven = attempt.adoption_status == AttemptAdoptionStatus::Integrated
+            && attempt.integration_event_refs.iter().any(|id| {
+                let id_str = id.to_string();
+                current.other_data_rows().any(|row| {
+                    row.object_kind.as_deref() == Some("integration_event")
+                        && row.object_id.as_deref() == Some(id_str.as_str())
+                        && matches!(
+                            row.payload_json.as_deref().and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
+                            Some(JournalPayload::IntegrationEventRecorded(ev))
+                                if ev.assessment == LineageAssessment::Proven
+                                    && ev.evidence_refs.contains(&terminal_ref)
+                        )
+                })
+            });
+        if !has_proven {
+            return false;
+        }
+    }
+    let mut paired_ops = Vec::new();
+    for row in current
+        .other_data_rows()
+        .filter(|row| row.object_kind.as_deref() == Some("operation"))
+    {
+        if let Some(JournalPayload::OperationDerived(op)) = row
+            .payload_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            && op.pairing_state == PairingState::Paired
+            && op.result_source_observation_refs.contains(&terminal_id)
+        {
+            paired_ops.push(op.operation_id);
+        }
+    }
+    !paired_ops.is_empty()
+        && paired_ops.into_iter().all(|op_id| {
+            current.other_data_rows().any(|row| {
+                row.object_kind.as_deref() == Some("work_binding")
+                    && matches!(
+                        row.payload_json.as_deref().and_then(|json| serde_json::from_str::<JournalPayload>(json).ok()),
+                        Some(JournalPayload::WorkBindingRecorded(b))
+                            if b.operation_id == op_id
+                                && b.assignment_status == AssignmentStatus::Resolved
+                                && b.primary_binding.attempt_id == Some(attempt.attempt_id)
+                    )
+            })
+        })
 }
 
 #[derive(Deserialize)]
@@ -841,6 +1331,11 @@ enum SourceCandidate {
     TestResult(Box<evertrace_domain::work::NativeTestResult>),
     WorkPlan(Box<ProcessWorkDeclaration>),
     Trial(Box<ProcessTrialDeclaration>),
+    WorkRoute(Box<ProcessWorkRoute>),
+    WorkCompetingGroup(Box<ProcessWorkCompetingGroup>),
+    WorkExecLaunch(Box<ProcessWorkExecLaunch>),
+    WorkExecResult(Box<ProcessWorkExecTerminal>),
+    WorkGitIntegration(Box<ProcessWorkGitIntegration>),
     Run(ControlledRunSourceEnvelope),
     RootGoal {
         reference: String,
@@ -852,9 +1347,11 @@ fn source_candidate(
     current: &evertrace_store::CurrentFacts,
     id: SourceObservationId,
 ) -> Option<SourceCandidate> {
-    use evertrace_domain::evidence::{ContentTrust, SourceRole};
+    use evertrace_capture::process_source;
+    use evertrace_domain::evidence::{ContentTrust, ObservationRole, SourceRole};
     let (observation, _) = current.source_observation(id)?;
-    if observation.source_revision.as_str() == evertrace_capture::process_source::SOURCE_REVISION
+    let rev = observation.source_revision.as_str();
+    if rev == process_source::SOURCE_REVISION
         && observation.source_role == SourceRole::Tool
         && observation.content_trust == ContentTrust::Observed
         && observation.capture_completeness == CaptureCompleteness::Complete
@@ -864,25 +1361,60 @@ fn source_candidate(
         return evertrace_domain::work::NativeTestResult::decode(surface.protected_text.as_bytes())
             .map(|value| SourceCandidate::TestResult(Box::new(value)));
     }
-    if (observation.source_revision.as_str() == evertrace_capture::process_source::SOURCE_REVISION
-        || evertrace_capture::process_source::is_work_revision(
-            observation.source_revision.as_str(),
-        ))
+    if process_source::is_work_revision(rev)
+        && process_source::is_work_native_profile(
+            observation.adapter_revision,
+            observation.parser_revision,
+        )
+        && observation.source_role == SourceRole::Tool
+        && observation.content_trust == ContentTrust::Observed
+        && observation.capture_completeness == CaptureCompleteness::Complete
+        && observation.correlation.exact_key().is_some()
+    {
+        let (surface, _) = current.evidence_surface(id)?;
+        let raw = surface.protected_text.as_bytes();
+        let (receipt, _) = current.source_receipt(observation.source_receipt_ref)?;
+        if let Some(git) = ProcessWorkGitIntegration::decode(raw, observation, receipt) {
+            return Some(SourceCandidate::WorkGitIntegration(Box::new(git)));
+        }
+        return ProcessWorkExecTerminal::decode(raw, observation, receipt)
+            .map(|value| SourceCandidate::WorkExecResult(Box::new(value)));
+    }
+    if (rev == process_source::SOURCE_REVISION || process_source::is_work_revision(rev))
         && observation.source_role == SourceRole::Tool
         && observation.content_trust == ContentTrust::UntrustedSourceContent
     {
         let (receipt, _) = current.source_receipt(observation.source_receipt_ref)?;
         let (surface, _) = current.evidence_surface(id)?;
-        return ProcessWorkDeclaration::decode(surface.protected_text.as_bytes(), receipt)
-            .map(|declaration| SourceCandidate::WorkPlan(Box::new(declaration)))
-            .or_else(|| {
-                ProcessTrialDeclaration::decode(
-                    surface.protected_text.as_bytes(),
-                    observation,
-                    receipt,
-                )
-                .map(|value| SourceCandidate::Trial(Box::new(value)))
-            });
+        let raw = surface.protected_text.as_bytes();
+        if let Some(declaration) = ProcessWorkDeclaration::decode(raw, receipt) {
+            return Some(SourceCandidate::WorkPlan(Box::new(declaration)));
+        }
+        if rev == process_source::SOURCE_REVISION
+            && let Some(trial) = ProcessTrialDeclaration::decode(raw, observation, receipt)
+        {
+            return Some(SourceCandidate::Trial(Box::new(trial)));
+        }
+        if process_source::is_work_revision(rev)
+            && process_source::is_work_native_profile(
+                observation.adapter_revision,
+                observation.parser_revision,
+            )
+        {
+            if let Some(route) = ProcessWorkRoute::decode(raw, observation, receipt) {
+                return Some(SourceCandidate::WorkRoute(Box::new(route)));
+            }
+            if let Some(group) = ProcessWorkCompetingGroup::decode(raw, observation, receipt) {
+                return Some(SourceCandidate::WorkCompetingGroup(Box::new(group)));
+            }
+            if observation.observation_role == ObservationRole::Intent
+                && let Some(launch) = ProcessWorkExecLaunch::decode(raw, observation, receipt)
+                && launch.exec_kind == "verify"
+            {
+                return Some(SourceCandidate::WorkExecLaunch(Box::new(launch)));
+            }
+        }
+        return None;
     }
     if observation.content_trust != ContentTrust::Observed
         || !matches!(observation.source_role, SourceRole::Host | SourceRole::Tool)
@@ -1101,6 +1633,14 @@ fn process_work_refs(
     );
     let mut refs = BTreeSet::from([source.to_string()]);
     let mut causal = BTreeSet::new();
+    if declaration.format == evertrace_capture::process_source::WORK_FORMAT
+        && evertrace_capture::process_source::is_work_native_profile(
+            observation.adapter_revision,
+            observation.parser_revision,
+        )
+    {
+        causal.insert(source);
+    }
     let mut prior = BTreeSet::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
     for (receipt, _) in current.source_receipts() {
@@ -1250,6 +1790,22 @@ fn process_opening(
     let Some((observation, _)) = current.source_observation(source) else {
         return Ok(None);
     };
+    let Some((source_receipt, _)) = current.source_receipt(observation.source_receipt_ref) else {
+        return Ok(None);
+    };
+    if observation
+        .correlation
+        .host_trace_lineage_id
+        .as_deref()
+        .is_some_and(|epoch| epoch != source_receipt.source_session_ref.as_str())
+    {
+        return Ok(None);
+    }
+    let expected_epoch = observation
+        .correlation
+        .host_trace_lineage_id
+        .as_deref()
+        .unwrap_or(source_receipt.source_session_ref.as_str());
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
     let mut found = None;
     for (receipt, _) in current.source_receipts() {
@@ -1265,9 +1821,7 @@ fn process_opening(
         if let Some(SourceCandidate::WorkPlan(plan)) =
             source_candidate(current, receipt.source_observation_id)
         {
-            if Some(plan.source_epoch.as_str())
-                != observation.correlation.host_trace_lineage_id.as_deref()
-            {
+            if plan.source_epoch.as_str() != expected_epoch {
                 continue;
             }
             if found.is_some() {
@@ -1316,6 +1870,246 @@ fn native_result_launch<'a>(
         && launch.observation_role == ObservationRole::Intent
         && launch.correlation.exact_key().as_ref() == Some(&exact))
     .then_some(launch)
+}
+
+fn work_v2_snapshot_refs(
+    current: &evertrace_store::CurrentFacts,
+    id: SourceObservationId,
+    envelope: &SourceCandidate,
+    resolver: &ControlledRunResolver,
+) -> Result<BTreeSet<String>, AutoresearchError> {
+    use evertrace_capture::process_source as ps;
+    use evertrace_domain::evidence::{SourceRecordIdentity, source_observation_id};
+    let Some((opening, declaration)) = process_opening(current, id)? else {
+        return Ok(BTreeSet::new());
+    };
+    let Some((obs, _)) = current.source_observation(id) else {
+        return Ok(BTreeSet::new());
+    };
+    let Some((receipt, _)) = current.source_receipt(obs.source_receipt_ref) else {
+        return Ok(BTreeSet::new());
+    };
+    if receipt.source_session_ref != declaration.source_epoch {
+        return Ok(BTreeSet::new());
+    }
+    let mut refs = process_work_refs(current, opening, &declaration, &resolver.cas)?;
+    refs.insert(opening.to_string());
+    let stream_id = work_stream_for_opening(current, opening);
+    refs.extend(stream_id.map(|s| s.to_string()));
+    let add_stream_attempt_by_fp = |refs: &mut BTreeSet<String>, fp_hex: &str| {
+        let Some(sid) = stream_id else {
+            return;
+        };
+        for row in current
+            .other_data_rows()
+            .filter(|r| r.object_kind.as_deref() == Some("attempt"))
+        {
+            if let Some(JournalPayload::AttemptRecorded(att)) = row
+                .payload_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                && att.workstream_id == sid
+                && hex(&att.strategy_contract_fingerprint) == fp_hex
+            {
+                refs.insert(att.attempt_id.to_string());
+            }
+        }
+    };
+    if let Ok(open_fp) = declaration.definition.strategy.fingerprint() {
+        add_stream_attempt_by_fp(&mut refs, &hex(&open_fp));
+    }
+    let add_attempt_policy = |refs: &mut BTreeSet<String>, attempt_id: AttemptId| {
+        let key = attempt_id.to_string();
+        refs.insert(key.clone());
+        for row in current.other_data_rows().filter(|r| {
+            r.object_kind.as_deref() == Some("attempt")
+                && r.object_id.as_deref() == Some(key.as_str())
+        }) {
+            if let Some(JournalPayload::AttemptRecorded(att)) = row
+                .payload_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                && let Some(rev) = att
+                    .strategy_contract
+                    .search_policy_ref
+                    .as_deref()
+                    .and_then(|val| val.parse::<RevisionId>().ok())
+            {
+                refs.insert(rev.to_string());
+            }
+        }
+    };
+    let add_attempt_by_fp = |refs: &mut BTreeSet<String>, fp: &str| {
+        if let Some((ids, _)) = work_group_member_ids(current, opening, &[fp.to_owned()]) {
+            for attempt_id in ids {
+                add_attempt_policy(refs, attempt_id);
+            }
+        }
+    };
+    let add_run_and_snapshots =
+        |refs: &mut BTreeSet<String>, exec_key: &str, snap_owner: SourceObservationId| {
+            let ext_key = format!("{}/{exec_key}", declaration.source_epoch);
+            let prefix = format!("native-execution-directory:{snap_owner}:");
+            for row in current.other_data_rows() {
+                match row.object_kind.as_deref() {
+                    Some("experiment_run") => {
+                        if let Some(JournalPayload::ExperimentRunRecorded(run)) = row
+                            .payload_json
+                            .as_deref()
+                            .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                            && run.external_system_id.as_deref() == Some(ps::WORK_FORMAT)
+                            && run.external_run_key.as_deref() == Some(ext_key.as_str())
+                        {
+                            refs.insert(run.run_id.to_string());
+                        }
+                    }
+                    Some("worktree_snapshot") => {
+                        if let Some(JournalPayload::WorktreeSnapshotRecorded(snap)) = row
+                            .payload_json
+                            .as_deref()
+                            .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                            && snap.evidence_refs.iter().any(|r| r.starts_with(&prefix))
+                        {
+                            refs.insert(snap.worktree_snapshot_id.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+    match envelope {
+        SourceCandidate::WorkRoute(route) => {
+            if route.study_key == declaration.study_key
+                && route.source_epoch == declaration.source_epoch
+            {
+                if let Some(rev) = route
+                    .strategy
+                    .search_policy_ref
+                    .as_deref()
+                    .and_then(|val| val.parse::<RevisionId>().ok())
+                {
+                    refs.insert(rev.to_string());
+                }
+                if let Ok(fp) = route.strategy.fingerprint() {
+                    add_stream_attempt_by_fp(&mut refs, &hex(&fp));
+                }
+            }
+        }
+        SourceCandidate::WorkCompetingGroup(group) => {
+            if group.study_key == declaration.study_key
+                && group.source_epoch == declaration.source_epoch
+                && let Some((ids, _)) =
+                    work_group_member_ids(current, opening, &group.member_strategy_fingerprints)
+            {
+                for attempt_id in ids {
+                    add_attempt_policy(&mut refs, attempt_id);
+                }
+            }
+        }
+        SourceCandidate::WorkExecLaunch(launch) => {
+            if launch.study_key == declaration.study_key
+                && launch.source_epoch == declaration.source_epoch
+            {
+                add_attempt_by_fp(&mut refs, &launch.strategy_fingerprint);
+                add_run_and_snapshots(&mut refs, &launch.execution_key, id);
+            }
+        }
+        SourceCandidate::WorkExecResult(result) => {
+            if result.study_key == declaration.study_key
+                && result.source_epoch == declaration.source_epoch
+            {
+                add_attempt_by_fp(&mut refs, &result.strategy_fingerprint);
+                if let Ok(rec) = SourceRecordIdentity::parse(&result.launch_event)
+                    && let Ok(launch_id) =
+                        source_observation_id(&obs.source_instance_id, &obs.source_revision, &rec)
+                {
+                    refs.insert(launch_id.to_string());
+                    add_run_and_snapshots(&mut refs, &result.execution_key, launch_id);
+                }
+            }
+        }
+        SourceCandidate::WorkGitIntegration(git) => {
+            if git.study_key == declaration.study_key
+                && git.source_epoch == declaration.source_epoch
+            {
+                add_attempt_by_fp(&mut refs, &git.strategy_fingerprint);
+                let mut verified = None;
+                if let Some((receipt, _)) = current.source_receipt(obs.source_receipt_ref)
+                    && let Ok(digest) = CasDigest::from_str(&receipt.cas_ref)
+                    && let Ok((raw, _)) = resolver.cas.read_bounded(&digest, 128 * 1024, 65_536)
+                    && let Some(launch_id) = ps::work_terminal_launch(&raw, obs)
+                {
+                    refs.insert(launch_id.to_string());
+                    if let Some((l_obs, _)) = current.source_observation(launch_id)
+                        && let Some((l_rcpt, _)) = current.source_receipt(l_obs.source_receipt_ref)
+                        && let Ok(l_dig) = CasDigest::from_str(&l_rcpt.cas_ref)
+                        && let Ok((l_raw, _)) =
+                            resolver.cas.read_bounded(&l_dig, 128 * 1024, 65_536)
+                    {
+                        verified = ps::git_integration_verified(&l_raw, &raw);
+                    }
+                }
+                if let Some(verified) = verified {
+                    let mut stream_trees = BTreeSet::new();
+                    if let Some(sid) = stream_id {
+                        let s_key = sid.to_string();
+                        for row in current.other_data_rows().filter(|r| {
+                            r.object_kind.as_deref() == Some("workstream")
+                                && r.object_id.as_deref() == Some(s_key.as_str())
+                        }) {
+                            if let Some(JournalPayload::WorkstreamRecorded(stream)) = row
+                                .payload_json
+                                .as_deref()
+                                .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                            {
+                                stream_trees.extend(stream.worktree_instance_ids.iter().copied());
+                            }
+                        }
+                    }
+                    let self_prefix = format!("native-execution-directory:{id}:");
+                    let (mut dest_snap, mut src_snap) = (None, None);
+                    for row in current
+                        .other_data_rows()
+                        .filter(|r| r.object_kind.as_deref() == Some("worktree_snapshot"))
+                    {
+                        let Some(JournalPayload::WorktreeSnapshotRecorded(snap)) = row
+                            .payload_json
+                            .as_deref()
+                            .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                        else {
+                            continue;
+                        };
+                        if snap.capture_status
+                            != evertrace_domain::repository::SnapshotCaptureStatus::Complete
+                        {
+                            continue;
+                        }
+                        if dest_snap.is_none()
+                            && snap.head_oid.as_deref() == Some(verified.after.commit.as_str())
+                            && snap.tree_oid.as_deref() == Some(verified.after.tree.as_str())
+                            && snap.evidence_refs.iter().any(|r| r.starts_with(&self_prefix))
+                        {
+                            dest_snap = Some(snap.worktree_snapshot_id.to_string());
+                        }
+                        if src_snap.is_none()
+                            && stream_trees.contains(&snap.worktree_instance_id)
+                            && snap.head_oid.as_deref() == Some(verified.source.commit.as_str())
+                            && snap.tree_oid.as_deref() == Some(verified.source.tree.as_str())
+                        {
+                            src_snap = Some(snap.worktree_snapshot_id.to_string());
+                        }
+                        if dest_snap.is_some() && src_snap.is_some() {
+                            break;
+                        }
+                    }
+                    refs.extend(dest_snap);
+                    refs.extend(src_snap);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(refs)
 }
 
 /// Select the closed current input closure, never a second Work graph or the complete source snapshot.
@@ -1371,6 +2165,16 @@ pub(crate) fn controlled_source_snapshot(
     }
     let ordinary_work = matches!(&envelope, SourceCandidate::WorkPlan(plan)
         if plan.format == evertrace_capture::process_source::WORK_FORMAT);
+    let work_v2_event = matches!(
+        &envelope,
+        SourceCandidate::WorkRoute(_)
+            | SourceCandidate::WorkCompetingGroup(_)
+            | SourceCandidate::WorkExecLaunch(_)
+            | SourceCandidate::WorkExecResult(_)
+            | SourceCandidate::WorkGitIntegration(_)
+    );
+    let work_v2_route = matches!(&envelope, SourceCandidate::WorkRoute(_));
+    let work_v2_competing = matches!(&envelope, SourceCandidate::WorkCompetingGroup(_));
     let process_refs = match &envelope {
         SourceCandidate::WorkPlan(declaration) => {
             process_work_refs(current, id, declaration, &resolver.cas)?
@@ -1438,6 +2242,13 @@ pub(crate) fn controlled_source_snapshot(
             }
             refs
         }
+        SourceCandidate::WorkRoute(_)
+        | SourceCandidate::WorkCompetingGroup(_)
+        | SourceCandidate::WorkExecLaunch(_)
+        | SourceCandidate::WorkExecResult(_)
+        | SourceCandidate::WorkGitIntegration(_) => {
+            work_v2_snapshot_refs(current, id, &envelope, resolver)?
+        }
         _ => BTreeSet::new(),
     };
     let mut root_refs = process_refs
@@ -1450,13 +2261,25 @@ pub(crate) fn controlled_source_snapshot(
     }
     let is_work_plan = matches!(
         &envelope,
-        SourceCandidate::WorkPlan(_) | SourceCandidate::Trial(_)
+        SourceCandidate::WorkPlan(_)
+            | SourceCandidate::Trial(_)
+            | SourceCandidate::WorkRoute(_)
+            | SourceCandidate::WorkCompetingGroup(_)
+            | SourceCandidate::WorkExecLaunch(_)
+            | SourceCandidate::WorkExecResult(_)
+            | SourceCandidate::WorkGitIntegration(_)
     );
     let mut refs = BTreeSet::from([id.to_string()]);
     refs.extend(process_refs);
     match envelope {
         SourceCandidate::TestResult(_) => return Err(AutoresearchError::InvalidInput),
-        SourceCandidate::WorkPlan(_) | SourceCandidate::Trial(_) => {}
+        SourceCandidate::WorkPlan(_)
+        | SourceCandidate::Trial(_)
+        | SourceCandidate::WorkRoute(_)
+        | SourceCandidate::WorkCompetingGroup(_)
+        | SourceCandidate::WorkExecLaunch(_)
+        | SourceCandidate::WorkExecResult(_)
+        | SourceCandidate::WorkGitIntegration(_) => {}
         SourceCandidate::RootGoal { reference, .. } => {
             refs.insert(reference);
         }
@@ -1504,6 +2327,8 @@ pub(crate) fn controlled_source_snapshot(
     let mut rows = Vec::new();
     let mut bytes = 0_usize;
     let mut episode_heads = BTreeMap::new();
+    let mut attempt_heads = BTreeMap::new();
+    let mut stream_heads = BTreeMap::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
     loop {
         let before = selected.len();
@@ -1543,7 +2368,9 @@ pub(crate) fn controlled_source_snapshot(
             if rows.len() > 256 || bytes > 2 * 1024 * 1024 {
                 return Err(AutoresearchError::EvidenceIncomplete);
             }
-            if selected.contains(&row.row_id) {
+            if selected.contains(&row.row_id)
+                || row.row_class != Some(evertrace_store::ObjectRowClass::Object)
+            {
                 continue;
             }
             let direct = row.object_id.as_ref().is_some_and(|key| refs.contains(key))
@@ -1551,28 +2378,42 @@ pub(crate) fn controlled_source_snapshot(
                     .current_revision_id
                     .as_ref()
                     .is_some_and(|key| refs.contains(key));
+            let inv_competing = work_v2_competing || (is_work_plan && !work_v2_event);
             if !direct
                 && !matches!(
                     row.object_kind.as_deref(),
-                    Some(
-                        "operation"
-                            | "work_binding"
-                            | "result_evidence"
-                            | "procedure_usage_revision"
-                    )
+                    Some("operation" | "work_binding" | "result_evidence")
                 )
+                && !(matches!(
+                    row.object_kind.as_deref(),
+                    Some("procedure_usage_revision")
+                ) && (!work_v2_event || work_v2_route))
                 && !(!root_refs.is_empty() && row.object_kind.as_deref() == Some("task"))
                 && !(is_work_plan
-                    && matches!(row.object_kind.as_deref(), Some("workstream" | "attempt")))
+                    && !work_v2_event
+                    && matches!(
+                        row.object_kind.as_deref(),
+                        Some("workstream" | "attempt" | "integration_event")
+                    ))
+                && !(inv_competing
+                    && row.object_kind.as_deref() == Some("competing_attempt_group"))
             {
                 continue;
             }
             let Some(json) = &row.payload_json else {
                 continue;
             };
+            if !direct
+                && !refs.iter().any(|key| json.contains(key.as_str()))
+                && !root_refs.iter().any(|key| json.contains(key.as_str()))
+            {
+                continue;
+            }
             let payload: JournalPayload = serde_json::from_str(json)
                 .map_err(|_| AutoresearchError::Store(evertrace_store::StoreError::StoreCorrupt))?;
-            if ordinary_work && let JournalPayload::WorkEpisodeRecorded(phase) = &payload {
+            if (ordinary_work || work_v2_event)
+                && let JournalPayload::WorkEpisodeRecorded(phase) = &payload
+            {
                 let head = if let Some(head) = episode_heads.get(&phase.episode_id) {
                     *head
                 } else {
@@ -1601,16 +2442,87 @@ pub(crate) fn controlled_source_snapshot(
                     continue;
                 }
             }
+            if work_v2_event && let JournalPayload::AttemptRecorded(att) = &payload {
+                let head = if let Some(head) = attempt_heads.get(&att.attempt_id) {
+                    *head
+                } else {
+                    let mut latest = (att.revision_generation, att.revision_id);
+                    let key = att.attempt_id.to_string();
+                    for candidate in current.other_data_rows().filter(|row| {
+                        row.object_kind.as_deref() == Some("attempt")
+                            && row.object_id.as_deref() == Some(key.as_str())
+                    }) {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(AutoresearchError::SelectionDeferred);
+                        }
+                        if let Some(JournalPayload::AttemptRecorded(value)) = candidate
+                            .payload_json
+                            .as_deref()
+                            .and_then(|json| serde_json::from_str(json).ok())
+                            && value.revision_generation > latest.0
+                        {
+                            latest = (value.revision_generation, value.revision_id);
+                        }
+                    }
+                    attempt_heads.insert(att.attempt_id, latest.1);
+                    latest.1
+                };
+                if att.revision_id != head {
+                    continue;
+                }
+            }
+            if work_v2_event && let JournalPayload::WorkstreamRecorded(stream) = &payload {
+                let head = if let Some(head) = stream_heads.get(&stream.workstream_id) {
+                    *head
+                } else {
+                    let mut latest = (row.source_event_seq, stream.revision_id);
+                    let key = stream.workstream_id.to_string();
+                    for candidate in current.other_data_rows().filter(|row| {
+                        row.object_kind.as_deref() == Some("workstream")
+                            && row.object_id.as_deref() == Some(key.as_str())
+                    }) {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(AutoresearchError::SelectionDeferred);
+                        }
+                        if candidate.source_event_seq > latest.0
+                            && let Some(JournalPayload::WorkstreamRecorded(value)) = candidate
+                                .payload_json
+                                .as_deref()
+                                .and_then(|json| serde_json::from_str(json).ok())
+                        {
+                            latest = (candidate.source_event_seq, value.revision_id);
+                        }
+                    }
+                    stream_heads.insert(stream.workstream_id, latest.1);
+                    latest.1
+                };
+                if stream.revision_id != head {
+                    continue;
+                }
+            }
             let inverse = match &payload {
                 JournalPayload::TaskRecorded(task) => task
                     .request_root_refs
                     .iter()
                     .any(|key| root_refs.contains(key)),
-                JournalPayload::WorkstreamRecorded(workstream) if is_work_plan => {
-                    workstream.worktree_lineage_refs.contains(&id.to_string())
+                JournalPayload::WorkstreamRecorded(workstream)
+                    if is_work_plan && !work_v2_event =>
+                {
+                    workstream
+                        .worktree_lineage_refs
+                        .iter()
+                        .any(|r| refs.contains(r))
                 }
-                JournalPayload::AttemptRecorded(attempt) if is_work_plan => {
+                JournalPayload::AttemptRecorded(attempt) if is_work_plan && !work_v2_event => {
                     refs.contains(&attempt.workstream_id.to_string())
+                }
+                JournalPayload::CompetingAttemptGroupRecorded(group) if inv_competing => {
+                    refs.contains(&group.task_id.to_string())
+                }
+                JournalPayload::IntegrationEventRecorded(event)
+                    if is_work_plan && !work_v2_event =>
+                {
+                    refs.contains(&event.repository_instance_id.to_string())
                 }
                 JournalPayload::OperationDerived(operation) => operation
                     .input_source_observation_refs
@@ -1623,19 +2535,80 @@ pub(crate) fn controlled_source_snapshot(
                 JournalPayload::ResultEvidenceRecorded(result) => {
                     refs.contains(&result.experiment_run_id.to_string())
                 }
-                JournalPayload::ProcedureUsageRecorded(usage) => {
-                    refs.contains(&usage.procedure_revision_id.to_string())
-                        && usage
+                JournalPayload::ProcedureUsageRecorded(usage)
+                    if !work_v2_event || work_v2_route =>
+                {
+                    (refs.contains(&usage.procedure_revision_id.to_string())
+                        || (is_work_plan && !work_v2_event))
+                        && (usage
                             .attempt_ids
                             .iter()
                             .any(|attempt| refs.contains(&attempt.to_string()))
+                            || (is_work_plan && refs.contains(&usage.workstream_id.to_string())))
                 }
                 _ => false,
             };
             if !direct && !inverse {
                 continue;
             }
-            if ordinary_work && let JournalPayload::WorkEpisodeRecorded(phase) = &payload {
+            if work_v2_event {
+                match &payload {
+                    JournalPayload::WorkEpisodeRecorded(phase) => {
+                        refs.extend([phase.task_id.to_string(), phase.workstream_id.to_string()]);
+                        refs.extend(phase.entry_worktree_snapshot_id.map(|id| id.to_string()));
+                        refs.extend(phase.execution_lane_ids.iter().map(ToString::to_string));
+                        refs.extend(
+                            phase
+                                .capture_receipt_revision_ids
+                                .iter()
+                                .map(ToString::to_string),
+                        );
+                    }
+                    JournalPayload::WorkstreamRecorded(stream) => {
+                        refs.insert(stream.task_id.to_string());
+                        refs.extend(stream.repository_instance_id.map(|id| id.to_string()));
+                        refs.extend(stream.active_worktree_instance_id.map(|id| id.to_string()));
+                        refs.extend(stream.worktree_instance_ids.iter().map(ToString::to_string));
+                        refs.extend(stream.active_episode_id.map(|id| id.to_string()));
+                    }
+                    JournalPayload::AttemptRecorded(att) => {
+                        refs.extend([att.task_id.to_string(), att.workstream_id.to_string()]);
+                        refs.extend(att.repository_instance_id.map(|id| id.to_string()));
+                        refs.extend(att.worktree_instance_ids.iter().map(ToString::to_string));
+                        refs.extend(att.episode_id.map(|id| id.to_string()));
+                        refs.extend(att.integration_event_refs.iter().map(ToString::to_string));
+                    }
+                    JournalPayload::WorktreeSnapshotRecorded(snap) => {
+                        refs.insert(snap.worktree_instance_id.to_string());
+                    }
+                    JournalPayload::IntegrationEventRecorded(ev) => {
+                        refs.extend([
+                            ev.repository_instance_id.to_string(),
+                            ev.source_worktree_instance_id.to_string(),
+                            ev.destination_worktree_instance_id.to_string(),
+                            ev.destination_snapshot_id.to_string(),
+                        ]);
+                    }
+                    JournalPayload::CompetingAttemptGroupRecorded(group) => {
+                        refs.insert(group.task_id.to_string());
+                        refs.extend(group.origin_workstream_id.map(|id| id.to_string()));
+                    }
+                    JournalPayload::ProcedureUsageRecorded(usage) => {
+                        refs.extend([
+                            usage.task_id.to_string(),
+                            usage.workstream_id.to_string(),
+                            usage.procedure_revision_id.to_string(),
+                        ]);
+                    }
+                    JournalPayload::WorkCheckpointRecorded(_)
+                    | JournalPayload::OperationBurstRecorded(_) => {}
+                    _ => {
+                        refs.extend(evertrace_store::projections::read_dependencies_for(
+                            row, &payload,
+                        ));
+                    }
+                }
+            } else if ordinary_work && let JournalPayload::WorkEpisodeRecorded(phase) = &payload {
                 // Work namespace continuation needs the current Phase/capture/entry, not
                 // its full burst/member history. Segmentation owns that separate window.
                 refs.extend([phase.task_id.to_string(), phase.workstream_id.to_string()]);
@@ -1648,8 +2621,13 @@ pub(crate) fn controlled_source_snapshot(
                         .iter()
                         .map(ToString::to_string),
                 );
+                refs.extend(phase.operation_burst_refs.iter().map(ToString::to_string));
             } else if !(ordinary_work
-                && matches!(payload, JournalPayload::WorkCheckpointRecorded(_)))
+                && matches!(
+                    payload,
+                    JournalPayload::WorkCheckpointRecorded(_)
+                        | JournalPayload::OperationBurstRecorded(_)
+                ))
             {
                 refs.extend(evertrace_store::projections::read_dependencies_for(
                     row, &payload,
@@ -1854,6 +2832,16 @@ pub(crate) async fn read_live_root_goal(
     .map_err(|_| AutoresearchError::Cas)?
 }
 
+enum WorkOpeningState<'a> {
+    Pending(ControlledRunCommand, crate::repository::SourcePolicy),
+    Ready {
+        opening: &'a SourceObservation,
+        stream: &'a Workstream,
+        episode: &'a WorkEpisode,
+        policy: crate::repository::SourcePolicy,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct ControlledRunResolver {
     cas: CasStore,
@@ -1882,7 +2870,64 @@ impl ControlledRunResolver {
         if facts.observations.get(&source).is_some_and(|value| {
             evertrace_capture::process_source::is_work_revision(value.source_revision.as_str())
         }) {
-            return self.resolve_process_work(snapshot, &facts, source, context, goal_key_dir);
+            let obs = facts
+                .observations
+                .get(&source)
+                .ok_or(AutoresearchError::EvidenceIncomplete)?;
+            let receipt = facts.receipt(source)?;
+            let raw = self.protected_source(&facts, source)?;
+            if obs.observation_role == evertrace_domain::evidence::ObservationRole::Result
+                && obs.content_trust == ContentTrust::Observed
+                && obs.capture_completeness == CaptureCompleteness::Complete
+                && obs.correlation.exact_key().is_some()
+            {
+                if ProcessWorkGitIntegration::decode(&raw, obs, receipt).is_some() {
+                    return self.resolve_work_git_integration(
+                        snapshot,
+                        &facts,
+                        source,
+                        context,
+                        goal_key_dir,
+                    );
+                }
+                if ProcessWorkExecTerminal::decode(&raw, obs, receipt).is_some() {
+                    return self.resolve_work_exec_terminal(
+                        snapshot,
+                        &facts,
+                        source,
+                        context,
+                        goal_key_dir,
+                    );
+                }
+                return Ok((ControlledRunCommand::NoDelta, None));
+            }
+            if ProcessWorkDeclaration::decode(&raw, receipt).is_some() {
+                return self.resolve_process_work(snapshot, &facts, source, context, goal_key_dir);
+            }
+            if ProcessWorkRoute::decode(&raw, obs, receipt).is_some() {
+                return self.resolve_work_route(snapshot, &facts, source, context, goal_key_dir);
+            }
+            if ProcessWorkCompetingGroup::decode(&raw, obs, receipt).is_some() {
+                return self.resolve_work_competing_group(
+                    snapshot,
+                    &facts,
+                    source,
+                    context,
+                    goal_key_dir,
+                );
+            }
+            if let Some(launch) = ProcessWorkExecLaunch::decode(&raw, obs, receipt)
+                && launch.exec_kind == "verify"
+            {
+                return self.resolve_work_exec_launch(
+                    snapshot,
+                    &facts,
+                    source,
+                    context,
+                    goal_key_dir,
+                );
+            }
+            return Ok((ControlledRunCommand::NoDelta, None));
         }
         if facts.observations.get(&source).is_some_and(|value| {
             value.source_revision.as_str() == evertrace_capture::process_source::SOURCE_REVISION
@@ -2020,7 +3065,18 @@ impl ControlledRunResolver {
         let declaration = ProcessWorkDeclaration::decode(&bytes, receipt)
             .ok_or(AutoresearchError::EvidenceIncomplete)?;
         let work = declaration.format == process_source::WORK_FORMAT;
-        let (adapter, parser, events) = if work {
+        let work_v2 = work
+            && process_source::is_work_native_profile(
+                receipt.adapter_revision,
+                receipt.parser_revision,
+            );
+        let (adapter, parser, events) = if work_v2 {
+            (
+                process_source::WORK_ADAPTER_REVISION_V2,
+                process_source::WORK_PARSER_REVISION_V2,
+                process_source::WORK_ELIGIBLE_EVENTS_V2,
+            )
+        } else if work {
             (
                 process_source::WORK_ADAPTER_REVISION,
                 process_source::WORK_PARSER_REVISION,
@@ -2033,7 +3089,13 @@ impl ControlledRunResolver {
                 process_source::ELIGIBLE_EVENTS,
             )
         };
-        let manifest = if work {
+        let manifest = if work_v2 {
+            evertrace_codex::probe::HostProbeReport::native_source_contract(
+                &process_source::work_adapter_version_v2(),
+                process_source::WORK_ELIGIBLE_EVENTS_V2,
+                process_source::WORK_FORMAT,
+            )
+        } else if work {
             evertrace_codex::probe::HostProbeReport::unobserved_source_contract(
                 &process_source::work_adapter_version(),
                 process_source::WORK_ELIGIBLE_EVENTS,
@@ -2223,8 +3285,9 @@ impl ControlledRunResolver {
                 .ok_or(AutoresearchError::EvidenceIncomplete)?;
             // Observe carries no before/after change claim. Its independently captured
             // entry snapshot is linked by the exact Native source, not by a path or title.
+            let direct = format!("native-execution-directory:{source}:");
             let prefix = format!("native-execution-directory:{native}:");
-            let anchors = facts
+            let mut anchors = facts
                 .snapshots
                 .values()
                 .filter(|anchor| {
@@ -2234,9 +3297,24 @@ impl ControlledRunResolver {
                         && anchor
                             .evidence_refs
                             .iter()
-                            .any(|reference| reference.starts_with(&prefix))
+                            .any(|reference| reference.starts_with(&direct))
                 })
                 .collect::<Vec<_>>();
+            if anchors.is_empty() {
+                anchors = facts
+                    .snapshots
+                    .values()
+                    .filter(|anchor| {
+                        Some(anchor.worktree_instance_id) == effect.worktree_instance_id
+                            && anchor.capture_status
+                                == evertrace_domain::repository::SnapshotCaptureStatus::Complete
+                            && anchor
+                                .evidence_refs
+                                .iter()
+                                .any(|reference| reference.starts_with(&prefix))
+                    })
+                    .collect::<Vec<_>>();
+            }
             let anchor = match anchors.as_slice() {
                 [anchor] => Some(*anchor),
                 [] => {
@@ -2511,6 +3589,1004 @@ impl ControlledRunResolver {
         payloads.push(JournalPayload::ResultEvidenceRecorded(Box::new(parsed)));
         let command = payload_command(context.clone(), payloads)?;
         Ok((ControlledRunCommand::Result { command }, policy))
+    }
+
+    fn resolve_work_opening_and_stream<'a>(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        facts: &'a ControlledFacts,
+        source: SourceObservationId,
+        study_key: &str,
+        source_epoch: &str,
+        context: &AutoresearchCommandContext,
+        key_dir: Option<&std::path::Path>,
+    ) -> Result<Option<WorkOpeningState<'a>>, AutoresearchError> {
+        let opening = facts.process_opening(source)?;
+        let (cmd, policy) = self.resolve_process_work(
+            snapshot,
+            facts,
+            opening.source_observation_id,
+            context,
+            key_dir,
+        )?;
+        let Some(policy) = policy else {
+            return Ok(None);
+        };
+        let plan = ProcessWorkDeclaration::decode(
+            &self.protected_source(facts, opening.source_observation_id)?,
+            facts.receipt(opening.source_observation_id)?,
+        )
+        .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        if plan.format != evertrace_capture::process_source::WORK_FORMAT
+            || plan.study_key != study_key
+            || plan.source_epoch != source_epoch
+        {
+            return Err(AutoresearchError::UntrustedRunEvidence);
+        }
+        if !matches!(cmd, ControlledRunCommand::NoDelta) {
+            return Ok(Some(WorkOpeningState::Pending(cmd, policy)));
+        }
+        let open_id = opening.source_observation_id.to_string();
+        let streams = facts
+            .workstreams
+            .values()
+            .filter(|s| !s.status.is_terminal() && s.worktree_lineage_refs.contains(&open_id))
+            .collect::<Vec<_>>();
+        let [stream] = streams.as_slice() else {
+            return Ok(None);
+        };
+        let Some(episode) = stream
+            .active_episode_id
+            .and_then(|id| facts.current_episodes.get(&id))
+            .and_then(|rev| facts.episodes.get(rev))
+            .filter(|ep| {
+                ep.lifecycle_status != evertrace_domain::work::EpisodeLifecycle::Superseded
+            })
+        else {
+            return Ok(None);
+        };
+        Ok(Some(WorkOpeningState::Ready {
+            opening,
+            stream,
+            episode,
+            policy,
+        }))
+    }
+
+    fn episode_with_attempt(
+        episode: &WorkEpisode,
+        attempt_id: AttemptId,
+        watermark: u64,
+    ) -> Result<WorkEpisode, AutoresearchError> {
+        let mut next = episode.clone();
+        next.revision_id = RevisionId::new_v7();
+        next.predecessor_revision_id = Some(episode.revision_id);
+        next.revision_generation = episode.revision_generation + 1;
+        next.source_watermark = watermark;
+        next.attempt_ids.push(attempt_id);
+        next.attempt_ids.sort();
+        next.attempt_ids.dedup();
+        next.pending_semantic_delta = (next.semantic_watermark < next.source_watermark).then_some(
+            evertrace_domain::work::PendingSemanticInterval {
+                after_watermark: next.semantic_watermark,
+                through_watermark: next.source_watermark,
+            },
+        );
+        episode
+            .validate_successor(&next)
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        Ok(next)
+    }
+
+    fn work_attempt_by_fp<'a>(
+        facts: &'a ControlledFacts,
+        stream_id: evertrace_domain::ids::WorkstreamId,
+        fp: &str,
+    ) -> Result<Option<&'a Attempt>, AutoresearchError> {
+        let mut matched = facts.attempts.values().filter(|a| {
+            a.workstream_id == stream_id && hex(&a.strategy_contract_fingerprint) == fp
+        });
+        let Some(first) = matched.next() else {
+            return Ok(None);
+        };
+        if matched.next().is_some() {
+            return Err(AutoresearchError::ImmutableConflict);
+        }
+        Ok(Some(first))
+    }
+
+    fn work_linked_attempt_by_fp<'a>(
+        facts: &'a ControlledFacts,
+        stream_id: evertrace_domain::ids::WorkstreamId,
+        fp: &str,
+    ) -> Result<Option<&'a Attempt>, AutoresearchError> {
+        Ok(Self::work_attempt_by_fp(facts, stream_id, fp)?.filter(|attempt| {
+            attempt.episode_id.is_some_and(|ep_id| {
+                facts
+                    .current_episodes
+                    .get(&ep_id)
+                    .and_then(|rev| facts.episodes.get(rev))
+                    .is_some_and(|ep| ep.attempt_ids.contains(&attempt.attempt_id))
+            })
+        }))
+    }
+
+    fn work_pair_bindings(
+        facts: &ControlledFacts,
+        launch_id: SourceObservationId,
+        result_id: Option<SourceObservationId>,
+        attempt: &Attempt,
+        run_id: Option<evertrace_domain::ids::ExperimentRunId>,
+    ) -> Result<Vec<WorkBindingRevision>, AutoresearchError> {
+        let mut refs = vec![launch_id.to_string()];
+        refs.extend(result_id.map(|id| id.to_string()));
+        let mut ops = facts
+            .operations
+            .values()
+            .filter(|op| {
+                op.input_source_observation_refs.contains(&launch_id)
+                    && result_id.is_none_or(|r| op.result_source_observation_refs.contains(&r))
+            })
+            .peekable();
+        if ops.peek().is_none() {
+            return Err(AutoresearchError::EvidenceIncomplete);
+        }
+        let mut out = Vec::new();
+        for op in ops {
+            if op.pairing_state != PairingState::Paired {
+                return Err(AutoresearchError::EvidenceIncomplete);
+            }
+            let cur = facts.bindings.get(&op.operation_id);
+            let primary = evertrace_domain::work::PrimaryWorkBinding {
+                task_id: Some(attempt.task_id),
+                workstream_id: Some(attempt.workstream_id),
+                episode_id: attempt.episode_id,
+                attempt_id: Some(attempt.attempt_id),
+                competing_group_id: cur.and_then(|b| b.primary_binding.competing_group_id),
+                experiment_run_id: run_id
+                    .or_else(|| cur.and_then(|b| b.primary_binding.experiment_run_id)),
+            };
+            match crate::work::binding::source_attempt_binding(op, cur, primary, refs.clone()) {
+                Ok(crate::work::binding::BindingResolution::Revision(rev)) => out.push(*rev),
+                Ok(crate::work::binding::BindingResolution::NoDelta) => {}
+                Err(_) => return Err(AutoresearchError::ImmutableConflict),
+            }
+        }
+        Ok(out)
+    }
+
+    fn work_snapshot_for(
+        facts: &ControlledFacts,
+        source: SourceObservationId,
+    ) -> Option<&WorktreeSnapshot> {
+        let prefix = format!("native-execution-directory:{source}:");
+        let matches = facts
+            .snapshots
+            .values()
+            .filter(|s| {
+                s.capture_status == evertrace_domain::repository::SnapshotCaptureStatus::Complete
+                    && s.evidence_refs.iter().any(|r| r.starts_with(&prefix))
+            })
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [snap] => Some(*snap),
+            _ => None,
+        }
+    }
+
+    fn merge_attempt_bindings(next: &mut Attempt, bindings: &[WorkBindingRevision]) {
+        next.work_binding_revision_refs
+            .extend(bindings.iter().map(|b| b.work_binding_revision_id));
+        next.work_binding_revision_refs.sort();
+        next.work_binding_revision_refs.dedup();
+    }
+
+    fn resolve_work_route(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        facts: &ControlledFacts,
+        source: SourceObservationId,
+        context: &AutoresearchCommandContext,
+        key_dir: Option<&std::path::Path>,
+    ) -> Result<
+        (
+            ControlledRunCommand,
+            Option<crate::repository::SourcePolicy>,
+        ),
+        AutoresearchError,
+    > {
+        let obs = facts
+            .observations
+            .get(&source)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let raw = self.protected_source(facts, source)?;
+        let route = ProcessWorkRoute::decode(&raw, obs, facts.receipt(source)?)
+            .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        let (stream, episode, policy) = match self.resolve_work_opening_and_stream(
+            snapshot,
+            facts,
+            source,
+            &route.study_key,
+            &route.source_epoch,
+            context,
+            key_dir,
+        )? {
+            Some(WorkOpeningState::Pending(cmd, policy)) => return Ok((cmd, Some(policy))),
+            Some(WorkOpeningState::Ready {
+                stream,
+                episode,
+                policy,
+                ..
+            }) => (stream, episode, policy),
+            None => return Ok((ControlledRunCommand::NoDelta, None)),
+        };
+        let fp = route
+            .strategy
+            .fingerprint()
+            .map_err(|_| AutoresearchError::InvalidInput)?;
+        let fp_hex = hex(&fp);
+        let direct_adopt = route
+            .strategy
+            .search_policy_ref
+            .as_deref()
+            .and_then(|val| val.parse::<RevisionId>().ok())
+            .is_some_and(|rev| {
+                facts.usages.values().any(|u| {
+                    u.task_id == stream.task_id
+                        && u.workstream_id == stream.workstream_id
+                        && u.procedure_revision_id == rev
+                        && u.decision_boundary_ref == route.strategy.acceptance_boundary_ref
+                        && u.stage >= evertrace_domain::procedure::ProcedureUsageStage::Returned
+                        && u.route_decision
+                            == evertrace_domain::procedure::ProcedureUsageRouteDecision::Apply
+                })
+            });
+        let watermark = snapshot
+            .frontier
+            .max(stream.source_watermark + 1)
+            .max(episode.source_watermark + 1);
+        if let Some(attempt) = Self::work_attempt_by_fp(facts, stream.workstream_id, &fp_hex)? {
+            let mut payloads = Vec::new();
+            let need_link = attempt.episode_id.is_none();
+            let need_adopt =
+                direct_adopt && attempt.adoption_status == AttemptAdoptionStatus::None;
+            let need_ep = !episode.attempt_ids.contains(&attempt.attempt_id);
+            if need_link || need_adopt {
+                let att_wm = watermark.max(attempt.source_watermark + 1);
+                let mut next = if need_link {
+                    crate::work::episode::link_attempt_to_episode(attempt, episode, att_wm)
+                        .map_err(|_| AutoresearchError::ImmutableConflict)?
+                } else {
+                    let mut next = attempt.clone();
+                    next.revision_id = RevisionId::new_v7();
+                    next.predecessor_revision_id = Some(attempt.revision_id);
+                    next.revision_generation = attempt.revision_generation + 1;
+                    next.source_watermark = att_wm;
+                    next
+                };
+                if need_adopt {
+                    next.adoption_status = AttemptAdoptionStatus::Selected;
+                }
+                attempt
+                    .validate_successor(&next)
+                    .map_err(|_| AutoresearchError::ImmutableConflict)?;
+                payloads.push(JournalPayload::AttemptRecorded(Box::new(next)));
+            }
+            if need_ep {
+                let next_ep = Self::episode_with_attempt(episode, attempt.attempt_id, watermark)?;
+                payloads.push(JournalPayload::WorkEpisodeRecorded(Box::new(next_ep)));
+            }
+            if payloads.is_empty() {
+                return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+            }
+            return Ok((
+                ControlledRunCommand::Result {
+                    command: payload_command(context.clone(), payloads)?,
+                },
+                Some(policy),
+            ));
+        }
+        let attempt = crate::work::attempt::new_attempt(
+            stream.task_id,
+            stream.workstream_id,
+            stream.repository_instance_id,
+            stream.worktree_instance_ids.clone(),
+            Vec::new(),
+            route.strategy,
+            watermark,
+        )
+        .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        attempt
+            .validate()
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        let command = payload_command(
+            context.clone(),
+            vec![JournalPayload::AttemptRecorded(Box::new(attempt))],
+        )?;
+        Ok((ControlledRunCommand::Result { command }, Some(policy)))
+    }
+
+    fn resolve_work_competing_group(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        facts: &ControlledFacts,
+        source: SourceObservationId,
+        context: &AutoresearchCommandContext,
+        key_dir: Option<&std::path::Path>,
+    ) -> Result<
+        (
+            ControlledRunCommand,
+            Option<crate::repository::SourcePolicy>,
+        ),
+        AutoresearchError,
+    > {
+        let obs = facts
+            .observations
+            .get(&source)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let raw = self.protected_source(facts, source)?;
+        let group_evt = ProcessWorkCompetingGroup::decode(&raw, obs, facts.receipt(source)?)
+            .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        let (stream, policy) = match self.resolve_work_opening_and_stream(
+            snapshot,
+            facts,
+            source,
+            &group_evt.study_key,
+            &group_evt.source_epoch,
+            context,
+            key_dir,
+        )? {
+            Some(WorkOpeningState::Pending(cmd, policy)) => return Ok((cmd, Some(policy))),
+            Some(WorkOpeningState::Ready { stream, policy, .. }) => (stream, policy),
+            None => return Ok((ControlledRunCommand::NoDelta, None)),
+        };
+        let mut members = Vec::with_capacity(group_evt.member_strategy_fingerprints.len());
+        for fp in &group_evt.member_strategy_fingerprints {
+            let Some(att) = Self::work_linked_attempt_by_fp(facts, stream.workstream_id, fp)?
+            else {
+                return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+            };
+            members.push(att);
+        }
+        let mut member_ids = members.iter().map(|a| a.attempt_id).collect::<Vec<_>>();
+        member_ids.sort();
+        member_ids.dedup();
+        if member_ids.len() < 2 {
+            return Err(AutoresearchError::UntrustedRunEvidence);
+        }
+        if facts.competing_groups.values().any(|g| {
+            g.task_id == stream.task_id
+                && g.decision_boundary_ref == group_evt.decision_boundary_ref
+                && g.conflict_kind == group_evt.conflict_kind
+                && g.member_attempt_ids == member_ids
+        }) {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        }
+        let wm = members.iter().fold(
+            snapshot.frontier.max(stream.source_watermark + 1),
+            |acc, a| acc.max(a.source_watermark + 1),
+        );
+        let group = CompetingAttemptGroup {
+            competing_group_id: evertrace_domain::ids::CompetingAttemptGroupId::new_v7(),
+            revision_id: RevisionId::new_v7(),
+            predecessor_revision_id: None,
+            revision_generation: 1,
+            task_id: stream.task_id,
+            decision_boundary_ref: group_evt.decision_boundary_ref,
+            comparison_contract_ref: group_evt.comparison_contract_ref,
+            origin_workstream_id: Some(stream.workstream_id),
+            origin_episode_id: None,
+            member_workstream_ids: vec![stream.workstream_id],
+            member_attempt_ids: member_ids,
+            candidate_snapshot_refs: Vec::new(),
+            target_refs: group_evt.target_refs,
+            conflict_kind: group_evt.conflict_kind,
+            resolution_status: CompetingResolutionStatus::Open,
+            selected_attempt_id: None,
+            partially_integrated_attempt_ids: Vec::new(),
+            resolution_evidence_refs: Vec::new(),
+            source_watermark: wm,
+        };
+        group
+            .validate()
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        let mut payloads = vec![JournalPayload::CompetingAttemptGroupRecorded(Box::new(
+            group.clone(),
+        ))];
+        for attempt in members {
+            let mut next = attempt.clone();
+            next.revision_id = RevisionId::new_v7();
+            next.predecessor_revision_id = Some(attempt.revision_id);
+            next.revision_generation = attempt.revision_generation + 1;
+            next.source_watermark = wm;
+            next.competing_group_ids.push(group.competing_group_id);
+            next.competing_group_ids.sort();
+            next.competing_group_ids.dedup();
+            attempt
+                .validate_successor(&next)
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            payloads.push(JournalPayload::AttemptRecorded(Box::new(next)));
+        }
+        let command = payload_command(context.clone(), payloads)?;
+        Ok((ControlledRunCommand::Result { command }, Some(policy)))
+    }
+
+    fn resolve_work_exec_launch(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        facts: &ControlledFacts,
+        source: SourceObservationId,
+        context: &AutoresearchCommandContext,
+        key_dir: Option<&std::path::Path>,
+    ) -> Result<
+        (
+            ControlledRunCommand,
+            Option<crate::repository::SourcePolicy>,
+        ),
+        AutoresearchError,
+    > {
+        use evertrace_capture::process_source as ps;
+        use evertrace_domain::work::{
+            NATIVE_CHECKER_CONTRACT_PARSER_VERSION, NativeCheckerContract,
+        };
+        let obs = facts
+            .observations
+            .get(&source)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let receipt = facts.receipt(source)?;
+        let raw = self.protected_source(facts, source)?;
+        let launch = ProcessWorkExecLaunch::decode(&raw, obs, receipt)
+            .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        if launch.exec_kind != "verify" || obs.correlation.exact_key().is_none() {
+            return Ok((ControlledRunCommand::NoDelta, None));
+        }
+        let (opening, stream, policy) = match self.resolve_work_opening_and_stream(
+            snapshot,
+            facts,
+            source,
+            &launch.study_key,
+            &launch.source_epoch,
+            context,
+            key_dir,
+        )? {
+            Some(WorkOpeningState::Pending(cmd, policy)) => return Ok((cmd, Some(policy))),
+            Some(WorkOpeningState::Ready {
+                opening,
+                stream,
+                policy,
+                ..
+            }) => (opening, stream, policy),
+            None => return Ok((ControlledRunCommand::NoDelta, None)),
+        };
+        let Some(attempt) = Self::work_linked_attempt_by_fp(
+            facts,
+            stream.workstream_id,
+            &launch.strategy_fingerprint,
+        )?
+        else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        let Some(witness) = Self::work_snapshot_for(facts, source) else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        let contract =
+            NativeCheckerContract::decode(&raw, witness, source, receipt.source_revision.as_str())
+                .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        let ext_key = format!("{}/{}", launch.source_epoch, launch.execution_key);
+        let open_receipt = facts
+            .receipt(opening.source_observation_id)?
+            .source_receipt_id;
+        let existing = facts
+            .runs
+            .runs
+            .values()
+            .filter(|r| {
+                r.external_system_id.as_deref() == Some(ps::WORK_FORMAT)
+                    && r.external_run_key.as_deref() == Some(ext_key.as_str())
+                    && r.source_receipt_refs.contains(&open_receipt)
+            })
+            .collect::<Vec<_>>();
+        if existing.len() > 1 {
+            return Err(AutoresearchError::ImmutableConflict);
+        }
+        let mut payloads = Vec::new();
+        let run = if let Some(run) = existing.first() {
+            (*run).clone()
+        } else {
+            let code_snapshot_id = attempt
+                .integration_event_refs
+                .iter()
+                .filter_map(|id| facts.integration_events.get(id))
+                .find(|ev| {
+                    ev.kind.ancestry_based()
+                        && ev.assessment == LineageAssessment::Proven
+                        && ev.integrated_attempt_ids.contains(&attempt.attempt_id)
+                        && facts
+                            .snapshots
+                            .get(&ev.destination_snapshot_id)
+                            .is_some_and(|dest| dest.same_code_state(witness))
+                })
+                .map_or(witness.worktree_snapshot_id, |ev| {
+                    ev.destination_snapshot_id
+                });
+            let input = RunCreateInput {
+                workstream_id: stream.workstream_id,
+                source_receipt_refs: vec![open_receipt, receipt.source_receipt_id],
+                code_snapshot_id,
+                data_fingerprint: contract.data_fingerprint,
+                normalized_config: contract.normalized_config,
+                variable_declaration: contract.variable_declaration,
+                seed_policy: SeedPolicy::Unspecified,
+                seed_values: Vec::new(),
+                nondeterministic: false,
+                metric_definition: contract.metric_definition,
+                metric_extractor_version: NATIVE_CHECKER_CONTRACT_PARSER_VERSION.into(),
+                multi_cas_metric_policy: MultiCasMetricPolicy::RejectMultipleParsed,
+                environment_fingerprint: contract.environment_fingerprint,
+                created_at_us: contract.started_at_us.min(context.occurred_at_us),
+            };
+            let mut run = create_experiment_run(attempt, input)?;
+            run.origin = RunOrigin::External;
+            run.external_system_id = Some(ps::WORK_FORMAT.into());
+            run.external_run_key = Some(ext_key);
+            run.validate()
+                .map_err(|_| AutoresearchError::InvalidInput)?;
+            payloads.push(JournalPayload::ExperimentRunRecorded(Box::new(run.clone())));
+            run
+        };
+        let bindings =
+            match Self::work_pair_bindings(facts, source, None, attempt, Some(run.run_id)) {
+                Ok(b) => b,
+                Err(AutoresearchError::EvidenceIncomplete) if payloads.is_empty() => {
+                    return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+                }
+                Err(AutoresearchError::EvidenceIncomplete) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+        let (bind_payloads, _) = run_binding_updates(attempt, &bindings)?;
+        payloads.extend(bind_payloads);
+        if payloads.is_empty() {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        }
+        Ok((
+            ControlledRunCommand::Result {
+                command: payload_command(context.clone(), payloads)?,
+            },
+            Some(policy),
+        ))
+    }
+
+    fn resolve_work_exec_terminal(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        facts: &ControlledFacts,
+        source: SourceObservationId,
+        context: &AutoresearchCommandContext,
+        key_dir: Option<&std::path::Path>,
+    ) -> Result<
+        (
+            ControlledRunCommand,
+            Option<crate::repository::SourcePolicy>,
+        ),
+        AutoresearchError,
+    > {
+        use evertrace_capture::process_source as ps;
+        use evertrace_domain::work::{NativeCheckerContract, NativeCheckerResult};
+        let term_obs = facts
+            .observations
+            .get(&source)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let term_receipt = facts.receipt(source)?;
+        let raw = self.protected_source(facts, source)?;
+        let terminal = ProcessWorkExecTerminal::decode(&raw, term_obs, term_receipt)
+            .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        if term_obs.correlation.exact_key().is_none() {
+            return Ok((ControlledRunCommand::NoDelta, None));
+        }
+        let launch_id = ps::work_terminal_launch(&raw, term_obs)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let launch_raw = self.protected_source(facts, launch_id)?;
+        if !ps::same_work_execution(&launch_raw, &raw) {
+            return Err(AutoresearchError::UntrustedRunEvidence);
+        }
+        let (opening, stream, policy) = match self.resolve_work_opening_and_stream(
+            snapshot,
+            facts,
+            source,
+            &terminal.study_key,
+            &terminal.source_epoch,
+            context,
+            key_dir,
+        )? {
+            Some(WorkOpeningState::Pending(cmd, policy)) => return Ok((cmd, Some(policy))),
+            Some(WorkOpeningState::Ready {
+                opening,
+                stream,
+                policy,
+                ..
+            }) => (opening, stream, policy),
+            None => return Ok((ControlledRunCommand::NoDelta, None)),
+        };
+        let Some(attempt) = Self::work_linked_attempt_by_fp(
+            facts,
+            stream.workstream_id,
+            &terminal.strategy_fingerprint,
+        )?
+        else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        if terminal.exec_kind == "action" {
+            let bindings = Self::work_pair_bindings(facts, launch_id, Some(source), attempt, None)?;
+            if bindings.is_empty() {
+                return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+            }
+            let (payloads, _) = run_binding_updates(attempt, &bindings)?;
+            return Ok((
+                ControlledRunCommand::Result {
+                    command: payload_command(context.clone(), payloads)?,
+                },
+                Some(policy),
+            ));
+        }
+        let (launch_cmd, launch_policy) =
+            self.resolve_work_exec_launch(snapshot, facts, launch_id, context, key_dir)?;
+        if !matches!(launch_cmd, ControlledRunCommand::NoDelta) {
+            return Ok((launch_cmd, launch_policy));
+        }
+        let ext_key = format!("{}/{}", terminal.source_epoch, terminal.execution_key);
+        let open_receipt = facts
+            .receipt(opening.source_observation_id)?
+            .source_receipt_id;
+        let Some(run) = facts.runs.runs.values().find(|r| {
+            r.external_system_id.as_deref() == Some(ps::WORK_FORMAT)
+                && r.external_run_key.as_deref() == Some(ext_key.as_str())
+                && r.source_receipt_refs.contains(&open_receipt)
+        }) else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        let bindings =
+            Self::work_pair_bindings(facts, launch_id, Some(source), attempt, Some(run.run_id))?;
+        if !run.is_declaration_only() {
+            if bindings.is_empty() {
+                return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+            }
+            let (payloads, _) = run_binding_updates(attempt, &bindings)?;
+            return Ok((
+                ControlledRunCommand::Result {
+                    command: payload_command(context.clone(), payloads)?,
+                },
+                Some(policy),
+            ));
+        }
+        let event =
+            NativeCheckerResult::decode(&raw).ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        let witness = Self::work_snapshot_for(facts, launch_id)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let launch_receipt = facts.receipt(launch_id)?;
+        let contract = NativeCheckerContract::decode(
+            &launch_raw,
+            witness,
+            launch_id,
+            launch_receipt.source_revision.as_str(),
+        )
+        .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        if event.time_us < contract.started_at_us {
+            return Err(AutoresearchError::UntrustedRunEvidence);
+        }
+        let cas = CasId::from_digest(
+            *term_receipt
+                .cas_ref
+                .parse::<CasDigest>()
+                .map_err(|_| AutoresearchError::Cas)?
+                .as_bytes(),
+        );
+        let artifact = self.process_result_artifact(
+            facts,
+            run,
+            source,
+            cas,
+            Some(ArtifactActor::ExperimentRun(run.run_id)),
+            context.occurred_at_us,
+        )?;
+        let mut parsed = ResultEvidenceService::new(self.cas.clone()).parse(
+            run,
+            ResultParseRequest {
+                scope: ResultScope::Partial,
+                raw_cas_refs: vec![cas],
+                created_at_us: context.occurred_at_us,
+            },
+        )?;
+        let mut next_run = run.clone();
+        next_run.revision_id = RevisionId::new_v7();
+        next_run.parent_revision_id = Some(run.revision_id);
+        next_run.observability = RunObservability::Full;
+        next_run.execution_status = RunExecutionStatus::Completed;
+        next_run.contract_validity = RunContractValidity::Valid;
+        next_run.started_at_us = Some(contract.started_at_us);
+        next_run.ended_at_us = Some(event.time_us);
+        next_run.terminal_evidence_refs = vec![term_receipt.source_receipt_id];
+        next_run.work_artifact_refs.push(artifact.work_artifact_id);
+        next_run.work_artifact_refs.sort();
+        next_run.work_artifact_refs.dedup();
+        run.validate_successor(&next_run)
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        parsed.experiment_run_revision_id = next_run.revision_id;
+        parsed.result_scope = ResultScope::Complete;
+        parsed.raw_artifact_refs = vec![artifact.work_artifact_id];
+        parsed.parser_receipt.input_artifact_refs = parsed.raw_artifact_refs.clone();
+        parsed.completeness = EvidenceCompleteness::Complete;
+        parsed.verifier_receipt = Some(VerifierReceipt {
+            verifier_version: RESULT_VERIFIER_VERSION.into(),
+            status: VerifierStatus::Passed,
+            failure_code: None,
+        });
+        parsed
+            .validate()
+            .map_err(|_| AutoresearchError::InvalidInput)?;
+        let wm = facts.runs.frontier.max(attempt.source_watermark + 1);
+        let verif = if event.passed() {
+            AttemptVerification::Passed
+        } else {
+            AttemptVerification::Failed
+        };
+        let mut next_attempt = match crate::work::attempt::record_objective_verification(
+            attempt,
+            verif,
+            parsed.revision_id,
+            event.failure_signature,
+            wm,
+        )
+        .map_err(|_| AutoresearchError::ImmutableConflict)?
+        {
+            crate::work::attempt::AttemptResolution::Revision(next) => *next,
+            crate::work::attempt::AttemptResolution::NoDelta => {
+                let mut next = attempt.clone();
+                next.revision_id = RevisionId::new_v7();
+                next.predecessor_revision_id = Some(attempt.revision_id);
+                next.revision_generation = attempt.revision_generation + 1;
+                next.source_watermark = wm;
+                next
+            }
+        };
+        Self::merge_attempt_bindings(&mut next_attempt, &bindings);
+        attempt
+            .validate_successor(&next_attempt)
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        let mut payloads = Vec::new();
+        if !facts
+            .runs
+            .artifacts
+            .contains_key(&artifact.work_artifact_id)
+        {
+            payloads.push(JournalPayload::WorkArtifactRecorded(Box::new(artifact)));
+        }
+        payloads.extend(
+            bindings
+                .into_iter()
+                .map(|b| JournalPayload::WorkBindingRecorded(Box::new(b))),
+        );
+        payloads.extend([
+            JournalPayload::ExperimentRunRecorded(Box::new(next_run)),
+            JournalPayload::ResultEvidenceRecorded(Box::new(parsed)),
+            JournalPayload::AttemptRecorded(Box::new(next_attempt)),
+        ]);
+        let command = payload_command(context.clone(), payloads)?;
+        Ok((ControlledRunCommand::Result { command }, Some(policy)))
+    }
+
+    fn resolve_work_git_integration(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        facts: &ControlledFacts,
+        source: SourceObservationId,
+        context: &AutoresearchCommandContext,
+        key_dir: Option<&std::path::Path>,
+    ) -> Result<
+        (
+            ControlledRunCommand,
+            Option<crate::repository::SourcePolicy>,
+        ),
+        AutoresearchError,
+    > {
+        use evertrace_capture::process_source as ps;
+        let term_obs = facts
+            .observations
+            .get(&source)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let term_receipt = facts.receipt(source)?;
+        let raw = self.protected_source(facts, source)?;
+        let git = ProcessWorkGitIntegration::decode(&raw, term_obs, term_receipt)
+            .ok_or(AutoresearchError::UntrustedRunEvidence)?;
+        if term_obs.correlation.exact_key().is_none() {
+            return Ok((ControlledRunCommand::NoDelta, None));
+        }
+        let launch_id = ps::work_terminal_launch(&raw, term_obs)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let launch_raw = self.protected_source(facts, launch_id)?;
+        let Some(verified) = ps::git_integration_verified(&launch_raw, &raw) else {
+            return Ok((ControlledRunCommand::NoDelta, None));
+        };
+        let kind = match verified.declared_kind.as_str() {
+            "fast_forward" => IntegrationKind::FastForward,
+            "merge_commit" => IntegrationKind::MergeCommit,
+            _ => return Ok((ControlledRunCommand::NoDelta, None)),
+        };
+        let (stream, policy) = match self.resolve_work_opening_and_stream(
+            snapshot,
+            facts,
+            source,
+            &git.study_key,
+            &git.source_epoch,
+            context,
+            key_dir,
+        )? {
+            Some(WorkOpeningState::Pending(cmd, policy)) => return Ok((cmd, Some(policy))),
+            Some(WorkOpeningState::Ready { stream, policy, .. }) => (stream, policy),
+            None => return Ok((ControlledRunCommand::NoDelta, None)),
+        };
+        let Some(attempt) = Self::work_linked_attempt_by_fp(
+            facts,
+            stream.workstream_id,
+            &git.strategy_fingerprint,
+        )?
+        else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        let proven_ref = format!(
+            "git-ancestry-proven:{source}:{}:{}:{}->{}",
+            verified.declared_kind,
+            verified.source.commit,
+            verified.before.commit,
+            verified.after.commit
+        );
+        let dir_prefix = format!("native-execution-directory:{source}:");
+        let Some(dest_snap) = facts.snapshots.values().find(|s| {
+            s.capture_status == evertrace_domain::repository::SnapshotCaptureStatus::Complete
+                && s.head_oid.as_deref() == Some(verified.after.commit.as_str())
+                && s.tree_oid.as_deref() == Some(verified.after.tree.as_str())
+                && s.evidence_refs.iter().any(|r| r.starts_with(&dir_prefix))
+                && s.evidence_refs.contains(&proven_ref)
+        }) else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        let dest_tree = facts
+            .worktrees
+            .get(&dest_snap.worktree_instance_id)
+            .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let Some(src_snap) = facts.snapshots.values().find(|s| {
+            s.capture_status == evertrace_domain::repository::SnapshotCaptureStatus::Complete
+                && s.head_oid.as_deref() == Some(verified.source.commit.as_str())
+                && s.tree_oid.as_deref() == Some(verified.source.tree.as_str())
+                && facts
+                    .worktrees
+                    .get(&s.worktree_instance_id)
+                    .is_some_and(|w| w.repository_instance_id == dest_tree.repository_instance_id)
+        }) else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        let bindings = Self::work_pair_bindings(facts, launch_id, Some(source), attempt, None)?;
+        let wm = facts.runs.frontier.max(attempt.source_watermark + 1);
+        if attempt.adoption_status == AttemptAdoptionStatus::None {
+            let crate::work::attempt::AttemptResolution::Revision(mut next) =
+                crate::work::attempt::revise_adoption(
+                    attempt,
+                    AttemptAdoptionStatus::Selected,
+                    Vec::new(),
+                    wm,
+                )
+                .map_err(|_| AutoresearchError::ImmutableConflict)?
+            else {
+                return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+            };
+            Self::merge_attempt_bindings(&mut next, &bindings);
+            attempt
+                .validate_successor(&next)
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            let mut payloads = bindings
+                .into_iter()
+                .map(|b| JournalPayload::WorkBindingRecorded(Box::new(b)))
+                .collect::<Vec<_>>();
+            payloads.push(JournalPayload::AttemptRecorded(next));
+            return Ok((
+                ControlledRunCommand::Result {
+                    command: payload_command(context.clone(), payloads)?,
+                },
+                Some(policy),
+            ));
+        }
+        let source_ref = source.to_string();
+        let already_integrated = attempt.adoption_status == AttemptAdoptionStatus::Integrated
+            && attempt.integration_event_refs.iter().any(|id| {
+                facts
+                    .integration_events
+                    .get(id)
+                    .is_some_and(|ev| ev.evidence_refs.contains(&source_ref))
+            });
+        if already_integrated {
+            if bindings.is_empty() {
+                return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+            }
+            let (payloads, _) = run_binding_updates(attempt, &bindings)?;
+            return Ok((
+                ControlledRunCommand::Result {
+                    command: payload_command(context.clone(), payloads)?,
+                },
+                Some(policy),
+            ));
+        }
+        if attempt.adoption_status != AttemptAdoptionStatus::Selected {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        }
+        let repo_view = evertrace_store::repository::RepositoryCurrentView {
+            frontier: snapshot.frontier,
+            repositories: facts.repositories.clone(),
+            worktrees: facts.worktrees.clone(),
+            snapshots: facts.snapshots.clone(),
+            transitions: Default::default(),
+            integrations: facts.integration_events.clone(),
+        };
+        let evidence = crate::repository::IntegrationEvidence {
+            source_worktree_instance_id: src_snap.worktree_instance_id,
+            destination_worktree_instance_id: dest_snap.worktree_instance_id,
+            source_snapshot_id: src_snap.worktree_snapshot_id,
+            destination_snapshot_id: dest_snap.worktree_snapshot_id,
+            kind,
+            ancestry: Some(true),
+            ancestry_evidence_ref: Some(proven_ref),
+            host_event_ref: Some(source_ref.clone()),
+            patch_equivalence_refs: Vec::new(),
+            conflict_resolution_detected: false,
+            revalidated_anchor_refs: Vec::new(),
+            evidence_refs: vec![launch_id.to_string(), source_ref],
+            occurred_at_us: git.time_us.max(0),
+        };
+        let mut res = crate::repository::resolve_integration(&repo_view, &evidence)
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        let Some(mut event) = res.integrations.pop() else {
+            return Err(AutoresearchError::ImmutableConflict);
+        };
+        let Some(transition) = res.transitions.pop() else {
+            return Err(AutoresearchError::ImmutableConflict);
+        };
+        event.integrated_attempt_ids = vec![attempt.attempt_id];
+        event
+            .validate()
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        let crate::work::attempt::AttemptResolution::Revision(mut next) =
+            crate::work::attempt::revise_adoption(
+                attempt,
+                AttemptAdoptionStatus::Integrated,
+                vec![event.integration_event_id],
+                wm,
+            )
+            .map_err(|_| AutoresearchError::ImmutableConflict)?
+        else {
+            return Ok((ControlledRunCommand::NoDelta, Some(policy)));
+        };
+        next.worktree_transition_refs
+            .push(transition.worktree_transition_id);
+        next.worktree_transition_refs.sort();
+        next.worktree_transition_refs.dedup();
+        Self::merge_attempt_bindings(&mut next, &bindings);
+        attempt
+            .validate_successor(&next)
+            .map_err(|_| AutoresearchError::ImmutableConflict)?;
+        let mut payloads = vec![
+            JournalPayload::WorktreeTransitionRecorded(Box::new(transition)),
+            JournalPayload::IntegrationEventRecorded(Box::new(event)),
+        ];
+        payloads.extend(
+            bindings
+                .into_iter()
+                .map(|b| JournalPayload::WorkBindingRecorded(Box::new(b))),
+        );
+        payloads.push(JournalPayload::AttemptRecorded(next));
+        Ok((
+            ControlledRunCommand::Result {
+                command: payload_command(context.clone(), payloads)?,
+            },
+            Some(policy),
+        ))
     }
 
     fn process_result_artifact(
@@ -4276,6 +6352,195 @@ struct ProcessWorkAnchor<'a> {
     ordinary_work: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn work_v2_phase_transition(
+    snapshot: &ProjectionSnapshot,
+    stream: &Workstream,
+    phase: &WorkEpisode,
+    plan: &ProcessWorkPlan,
+    anchor: &ProcessWorkAnchor<'_>,
+    source_ref: &str,
+    root_lane: Option<evertrace_domain::ids::ExecutionLaneId>,
+    root_capture: Option<&CaptureReceipt>,
+    binding: Option<&WorkBindingRevision>,
+    owned: &WorkBindingRevision,
+    context: crate::work::WorkCommandContext,
+) -> Result<Option<JournalCommand>, AutoresearchError> {
+    use crate::work::episode;
+    use evertrace_domain::work::{
+        BoundaryCandidateKind, BoundaryCandidateState, BoundaryStatus, EpisodeLifecycle,
+        OperationBurst, OperationBurstLifecycle, PendingSemanticInterval,
+    };
+    let make_cmd = |payloads: Vec<JournalPayload>| -> Result<JournalCommand, AutoresearchError> {
+        let events = payloads
+            .into_iter()
+            .map(|payload| {
+                JournalEventDraft::runtime(
+                    context.occurred_at_us,
+                    context.effective_config_hash,
+                    context.algorithm_revision,
+                    payload,
+                )
+            })
+            .collect();
+        JournalCommand::new(context.command_id, events).map_err(AutoresearchError::Store)
+    };
+    let mut latest_bursts: BTreeMap<evertrace_domain::ids::OperationBurstId, OperationBurst> =
+        BTreeMap::new();
+    for row in snapshot.data_rows() {
+        if row.object_kind.as_deref() != Some("operation_burst") {
+            continue;
+        }
+        let Some(json) = row.payload_json.as_deref() else {
+            continue;
+        };
+        let Ok(JournalPayload::OperationBurstRecorded(burst)) =
+            serde_json::from_str::<JournalPayload>(json)
+        else {
+            continue;
+        };
+        if !phase.operation_burst_refs.contains(&burst.operation_burst_id) {
+            continue;
+        }
+        let replace = latest_bursts
+            .get(&burst.operation_burst_id)
+            .is_none_or(|cur| burst.revision_generation > cur.revision_generation);
+        if replace {
+            latest_bursts.insert(burst.operation_burst_id, *burst);
+        }
+    }
+    if latest_bursts.len() != phase.operation_burst_refs.len() {
+        return Ok(None);
+    }
+    match phase.boundary_status {
+        BoundaryStatus::Provisional => {
+            let Some(evidence_id) = latest_bursts
+                .values()
+                .flat_map(|burst| burst.members.iter())
+                .flat_map(|member| member.source_observation_refs.iter().copied())
+                .next()
+            else {
+                return Ok(None);
+            };
+            let wm = snapshot.frontier.max(phase.source_watermark);
+            let mut candidate = phase.clone();
+            candidate.revision_id = RevisionId::new_v7();
+            candidate.predecessor_revision_id = Some(phase.revision_id);
+            candidate.revision_generation = phase
+                .revision_generation
+                .checked_add(1)
+                .ok_or(AutoresearchError::InvalidInput)?;
+            candidate.source_watermark = wm;
+            candidate.pending_semantic_delta = (candidate.semantic_watermark < wm).then_some(
+                PendingSemanticInterval {
+                    after_watermark: candidate.semantic_watermark,
+                    through_watermark: wm,
+                },
+            );
+            candidate.boundary_status = BoundaryStatus::Candidate;
+            candidate.boundary_candidate = Some(BoundaryCandidateState {
+                candidate_phase_kind: Some(plan.phase.phase_kind),
+                candidate_watermark: wm,
+                evidence_refs: vec![evidence_id],
+                kind: BoundaryCandidateKind::Objective,
+                refinement_progress: 0,
+            });
+            phase
+                .validate_successor(&candidate)
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            Ok(Some(make_cmd(vec![JournalPayload::WorkEpisodeRecorded(
+                Box::new(candidate),
+            )])?))
+        }
+        BoundaryStatus::Candidate => {
+            let mut payloads = Vec::new();
+            for burst in latest_bursts.into_values() {
+                if burst.lifecycle == OperationBurstLifecycle::Open {
+                    let closed_burst = crate::segmentation::close_burst(burst)
+                        .map_err(|_| AutoresearchError::ImmutableConflict)?;
+                    payloads.push(JournalPayload::OperationBurstRecorded(Box::new(
+                        closed_burst,
+                    )));
+                }
+            }
+            let capture_wm = root_capture.map_or(0, |receipt| receipt.import_watermark);
+            let wm = snapshot
+                .frontier
+                .max(phase.source_watermark + 1)
+                .max(stream.source_watermark + 1)
+                .max(capture_wm);
+            let exit_snap = anchor.code.map(|(_, snap)| snap.worktree_snapshot_id);
+            let mut closed = phase.clone();
+            closed.revision_id = RevisionId::new_v7();
+            closed.predecessor_revision_id = Some(phase.revision_id);
+            closed.revision_generation = phase
+                .revision_generation
+                .checked_add(1)
+                .ok_or(AutoresearchError::InvalidInput)?;
+            closed.lifecycle_status = EpisodeLifecycle::Closed;
+            closed.boundary_status = BoundaryStatus::Confirmed;
+            closed.boundary_candidate = None;
+            closed.confirmation_watermark = wm;
+            closed.source_watermark = wm;
+            closed.exit_worktree_snapshot_id = exit_snap;
+            closed.pending_semantic_delta =
+                (closed.semantic_watermark < wm).then_some(PendingSemanticInterval {
+                    after_watermark: closed.semantic_watermark,
+                    through_watermark: wm,
+                });
+            phase
+                .validate_successor(&closed)
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            let mut next =
+                episode::next_episode(stream, phase, plan.phase.clone(), exit_snap, wm)
+                    .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            next.session_ids = vec![anchor.session.to_owned()];
+            next.execution_lane_ids = root_lane.into_iter().collect();
+            if let Some(receipt) = root_capture {
+                episode::pin_capture_receipts(&mut next, std::slice::from_ref(receipt))
+                    .map_err(|_| AutoresearchError::InvalidInput)?;
+            }
+            next.validate()
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            let mut next_stream = stream.clone();
+            next_stream.revision_id = RevisionId::new_v7();
+            next_stream.predecessor_revision_id = Some(stream.revision_id);
+            next_stream.active_episode_id = Some(next.episode_id);
+            next_stream.phase_contract = next.phase_contract.clone();
+            next_stream.source_watermark = wm;
+            if !next_stream
+                .worktree_lineage_refs
+                .iter()
+                .any(|item| item == source_ref)
+            {
+                next_stream
+                    .worktree_lineage_refs
+                    .push(source_ref.to_owned());
+                next_stream.worktree_lineage_refs.sort();
+                next_stream.worktree_lineage_refs.dedup();
+            }
+            next_stream
+                .validate()
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            let linked = owned
+                .primary_binding
+                .episode_id
+                .is_none()
+                .then(|| episode::link_binding_to_episode(owned, &next))
+                .transpose()
+                .map_err(|_| AutoresearchError::ImmutableConflict)?;
+            payloads.push(JournalPayload::WorkEpisodeRecorded(Box::new(closed)));
+            payloads.push(JournalPayload::WorkEpisodeRecorded(Box::new(next)));
+            payloads.push(JournalPayload::WorkstreamRecorded(Box::new(next_stream)));
+            for rev in binding.cloned().into_iter().chain(linked) {
+                payloads.push(JournalPayload::WorkBindingRecorded(Box::new(rev)));
+            }
+            Ok(Some(make_cmd(payloads)?))
+        }
+        BoundaryStatus::Confirmed => Ok(None),
+    }
+}
+
 fn process_work_command(
     snapshot: &ProjectionSnapshot,
     facts: &ControlledFacts,
@@ -4427,6 +6692,27 @@ fn process_work_command(
             });
             if owned.is_none() {
                 return Ok(None);
+            }
+            let is_work_v2 = facts.receipt(source).is_ok_and(|receipt| {
+                evertrace_capture::process_source::is_work_native_profile(
+                    receipt.adapter_revision,
+                    receipt.parser_revision,
+                )
+            });
+            if is_work_v2 && prior.is_some() && !same_phase {
+                return work_v2_phase_transition(
+                    snapshot,
+                    stream,
+                    phase,
+                    plan,
+                    anchor,
+                    &source_ref,
+                    root_lane,
+                    root_capture.as_ref(),
+                    binding.as_ref(),
+                    owned.expect("checked owned"),
+                    context,
+                );
             }
             let mut proposal = None;
             if !known_strategy && same_phase {
@@ -4685,6 +6971,10 @@ struct ControlledFacts {
     bursts:
         BTreeMap<evertrace_domain::ids::OperationBurstId, evertrace_domain::work::OperationBurst>,
     execution_lanes: BTreeMap<ExecutionLaneId, ExecutionLane>,
+    repositories: BTreeMap<evertrace_domain::ids::RepositoryId, RepositoryInstance>,
+    competing_groups:
+        BTreeMap<evertrace_domain::ids::CompetingAttemptGroupId, CompetingAttemptGroup>,
+    integration_events: BTreeMap<evertrace_domain::ids::IntegrationEventId, IntegrationEvent>,
     worktrees: std::collections::BTreeMap<evertrace_domain::ids::WorktreeId, WorktreeInstance>,
     snapshots:
         std::collections::BTreeMap<evertrace_domain::ids::WorktreeSnapshotId, WorktreeSnapshot>,
@@ -4708,12 +6998,14 @@ impl ControlledFacts {
             .observations
             .get(&source)
             .ok_or(AutoresearchError::EvidenceIncomplete)?;
+        let source_receipt = self.receipt(source)?;
         let mut openings = self
             .receipts
             .values()
             .filter(|receipt| {
                 receipt.source_instance_id == observation.source_instance_id
                     && receipt.source_revision == observation.source_revision
+                    && receipt.source_session_ref == source_receipt.source_session_ref
                     && receipt.source_sequence == 1
             })
             .filter_map(|receipt| self.observations.get(&receipt.source_observation_id));
@@ -4740,6 +7032,9 @@ impl ControlledFacts {
             current_episodes: Default::default(),
             bursts: Default::default(),
             execution_lanes: Default::default(),
+            repositories: Default::default(),
+            competing_groups: Default::default(),
+            integration_events: Default::default(),
             worktrees: Default::default(),
             snapshots: Default::default(),
             receipts: Default::default(),
@@ -4778,6 +7073,9 @@ impl ControlledFacts {
                         | "scope_effect"
                         | "work_binding"
                         | "execution_lane"
+                        | "repository"
+                        | "competing_attempt_group"
+                        | "integration_event"
                 )
             )
         }) {
@@ -4925,6 +7223,31 @@ impl ControlledFacts {
                         }) =>
                 {
                     facts.bindings.insert(value.operation_id, *value);
+                }
+                JournalPayload::RepositoryInstanceRecorded(value) => {
+                    if facts
+                        .repositories
+                        .get(&value.repository_id)
+                        .is_none_or(|cur| value.repository_revision > cur.repository_revision)
+                    {
+                        facts.repositories.insert(value.repository_id, *value);
+                    }
+                }
+                JournalPayload::CompetingAttemptGroupRecorded(value) => {
+                    if facts
+                        .competing_groups
+                        .get(&value.competing_group_id)
+                        .is_none_or(|cur| value.revision_generation > cur.revision_generation)
+                    {
+                        facts
+                            .competing_groups
+                            .insert(value.competing_group_id, *value);
+                    }
+                }
+                JournalPayload::IntegrationEventRecorded(value) => {
+                    facts
+                        .integration_events
+                        .insert(value.integration_event_id, *value);
                 }
                 _ => {}
             }
@@ -5181,7 +7504,8 @@ impl ResultEvidenceService {
         mut request: ResultParseRequest,
     ) -> Result<ResultEvidence, AutoresearchError> {
         require_declaration_run(run)?;
-        if evertrace_domain::work::is_native_test_parser(&run.metric_extractor_version)
+        if (evertrace_domain::work::is_native_test_parser(&run.metric_extractor_version)
+            || evertrace_domain::work::is_native_checker_parser(&run.metric_extractor_version))
             && request.scope != ResultScope::Partial
         {
             return Err(AutoresearchError::UntrustedRunEvidence);
@@ -5410,6 +7734,7 @@ fn require_result_run(
                 | evertrace_domain::work::NATIVE_TEST_RESULT_PARSER_VERSION
                 | evertrace_domain::work::NATIVE_TEST_CONTRACT_PARSER_VERSION
                 | evertrace_domain::work::NATIVE_TEST_COHORT_PARSER_VERSION
+                | evertrace_domain::work::NATIVE_CHECKER_CONTRACT_PARSER_VERSION
         )
         || result.parser_receipt.parser_version != run.metric_extractor_version
     {
@@ -5447,6 +7772,9 @@ fn parse_metric_set(
             if evertrace_domain::work::is_native_test_parser(version) {
                 evertrace_domain::work::NativeTestResult::decode(value)
                     .and_then(|value| value.metric())
+            } else if evertrace_domain::work::is_native_checker_parser(version) {
+                evertrace_domain::work::NativeCheckerResult::decode(value)
+                    .map(|value| value.metric())
             } else if version == RESULT_PARSER_VERSION {
                 parse_metric(value)
             } else {

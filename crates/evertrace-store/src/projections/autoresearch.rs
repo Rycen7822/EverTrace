@@ -52,6 +52,10 @@ pub(crate) struct ControlledRunAdmissionView<'a> {
     >,
     pub episode_revisions: &'a BTreeMap<RevisionId, (WorkEpisode, u64)>,
     pub worktrees: &'a BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
+    pub integration_events: &'a BTreeMap<
+        evertrace_domain::ids::IntegrationEventId,
+        (evertrace_domain::repository::IntegrationEvent, u64),
+    >,
 }
 
 impl super::JournalAdmissionState {
@@ -74,6 +78,7 @@ impl super::JournalAdmissionState {
             bursts: &self.operation_bursts,
             episode_revisions: &self.episode_revisions,
             worktrees: &self.worktrees,
+            integration_events: &self.integration_events,
         }
     }
 }
@@ -337,6 +342,10 @@ pub(crate) fn validate_controlled_command<'a>(
         };
         if evertrace_domain::work::is_native_test_parser(&result.parser_receipt.parser_version) {
             validate_native_test_result(&view, result, &payloads, error)?;
+        } else if evertrace_domain::work::is_native_checker_parser(
+            &result.parser_receipt.parser_version,
+        ) {
+            validate_native_checker_result(&view, result, &payloads, error)?;
         }
         // A controlled result requires its exact terminal Run in this command,
         // including when the command contains no Run at all.
@@ -385,7 +394,11 @@ pub(crate) fn validate_controlled_command<'a>(
     }
     for run in &runs {
         if run.comparison_execution_binding.is_none() && !run.is_declaration_only() {
-            validate_native_terminal_cohort(&view, run, &payloads, replaying, error)?;
+            if evertrace_domain::work::is_native_checker_parser(&run.metric_extractor_version) {
+                validate_native_checker_terminal(&view, run, &payloads, error)?;
+            } else {
+                validate_native_terminal_cohort(&view, run, &payloads, replaying, error)?;
+            }
         } else if evertrace_domain::work::is_native_test_contract_parser(
             &run.metric_extractor_version,
         ) {
@@ -395,6 +408,8 @@ pub(crate) fn validate_controlled_command<'a>(
                 close.map(|episode| (episode, payloads.as_slice())),
                 error,
             )?;
+        } else if evertrace_domain::work::is_native_checker_parser(&run.metric_extractor_version) {
+            validate_native_checker_contract(&view, run, error)?;
         }
     }
     if !runs
@@ -1598,6 +1613,456 @@ fn validate_native_test_result(
     Ok(())
 }
 
+fn checker_launch_and_witness<'a>(
+    view: &'a ControlledRunAdmissionView<'_>,
+    run: &ExperimentRun,
+    error: StoreError,
+) -> Result<
+    (
+        &'a SourceReceipt,
+        &'a evertrace_domain::evidence::SourceObservation,
+        &'a [u8],
+        &'a WorktreeSnapshot,
+        evertrace_domain::work::NativeCheckerContract,
+    ),
+    StoreError,
+> {
+    use evertrace_capture::process_source;
+    use evertrace_domain::{evidence::ObservationRole, work::NativeCheckerContract};
+    let mut launches = run.source_receipt_refs.iter().filter_map(|id| {
+        let (receipt, observation, raw) =
+            native_source_bytes(view, *id, ObservationRole::Intent, false, error).ok()?;
+        (process_source::is_work_revision(receipt.source_revision.as_str())
+            && process_source::is_work_native_profile(
+                receipt.adapter_revision,
+                receipt.parser_revision,
+            ))
+        .then_some((receipt, observation, raw))
+    });
+    let (receipt, launch, raw) = launches
+        .next()
+        .filter(|_| launches.next().is_none())
+        .ok_or(error)?;
+    let prefix = format!(
+        "native-execution-directory:{}:",
+        launch.source_observation_id
+    );
+    let witnesses = view
+        .snapshots
+        .values()
+        .filter(|(snapshot, _)| {
+            snapshot
+                .evidence_refs
+                .iter()
+                .any(|reference| reference.starts_with(&prefix))
+        })
+        .map(|(snapshot, _)| snapshot)
+        .collect::<Vec<_>>();
+    let [witness] = witnesses.as_slice() else {
+        return Err(error);
+    };
+    let contract = NativeCheckerContract::decode(
+        raw,
+        witness,
+        launch.source_observation_id,
+        receipt.source_revision.as_str(),
+    )
+    .ok_or(error)?;
+    Ok((receipt, launch, raw, witness, contract))
+}
+
+fn validate_native_checker_contract(
+    view: &ControlledRunAdmissionView<'_>,
+    run: &ExperimentRun,
+    error: StoreError,
+) -> Result<(evertrace_domain::work::NativeCheckerContract, &'static str), StoreError> {
+    use evertrace_capture::process_source;
+    use evertrace_domain::evidence::ObservationRole;
+    let (receipt, launch, raw, witness, contract) = checker_launch_and_witness(view, run, error)?;
+    let value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| error)?;
+    let key = format!(
+        "{}/{}",
+        value["source_epoch"].as_str().ok_or(error)?,
+        value["execution_key"].as_str().ok_or(error)?
+    );
+    let attempt = &view
+        .attempts
+        .get(&run.attempt_id.ok_or(error)?)
+        .ok_or(error)?
+        .0;
+    let stream = &view.workstreams.get(&run.workstream_id).ok_or(error)?.0;
+    let episode = &view
+        .episodes
+        .get(&attempt.episode_id.ok_or(error)?)
+        .ok_or(error)?
+        .0;
+    let tree = &view
+        .worktrees
+        .get(&witness.worktree_instance_id)
+        .ok_or(error)?
+        .0;
+    let valid_dest = run.code_snapshot_id != witness.worktree_snapshot_id
+        && view
+            .snapshots
+            .get(&run.code_snapshot_id)
+            .is_some_and(|(dest, _)| {
+                dest.same_code_state(witness)
+                    && attempt.integration_event_refs.iter().any(|id| {
+                        view.integration_events.get(id).is_some_and(|(event, _)| {
+                            event.kind.ancestry_based()
+                                && event.assessment
+                                    == evertrace_domain::repository::LineageAssessment::Proven
+                                && event.integrated_attempt_ids.contains(&attempt.attempt_id)
+                                && event.destination_snapshot_id == run.code_snapshot_id
+                        })
+                    })
+            });
+    let mut openings = run.source_receipt_refs.iter().filter_map(|id| {
+        let (value, _) = view.receipts.get(id)?;
+        (value.source_instance_id == receipt.source_instance_id
+            && value.source_revision == receipt.source_revision
+            && value.source_sequence == 1)
+            .then_some(value.source_receipt_id)
+    });
+    let opening = openings
+        .next()
+        .filter(|_| openings.next().is_none())
+        .ok_or(error)?;
+    let (_, opening_obs, opening_raw) =
+        native_source_bytes(view, opening, ObservationRole::Other, false, error)?;
+    let opening_json: serde_json::Value = serde_json::from_slice(opening_raw).map_err(|_| error)?;
+    if !contract.matches_run(run)
+        || (run.code_snapshot_id != witness.worktree_snapshot_id && !valid_dest)
+        || run.comparison_execution_binding.is_some()
+        || run.origin != evertrace_domain::work::RunOrigin::External
+        || run.external_system_id.as_deref() != Some(process_source::WORK_FORMAT)
+        || run.external_run_key.as_deref() != Some(key.as_str())
+        || launch.correlation.exact_key().is_none()
+        || !process_source::work_correlation_matches(raw, &launch.correlation)
+        || value["strategy_fingerprint"].as_str()
+            != Some(hex(&attempt.strategy_contract_fingerprint).as_str())
+        || opening_json["format"] != process_source::WORK_FORMAT
+        || opening_json["event"] != "work_started"
+        || opening_json["source_epoch"] != value["source_epoch"]
+        || opening_json["work_key"] != value["work_key"]
+        || !stream
+            .worktree_lineage_refs
+            .contains(&opening_obs.source_observation_id.to_string())
+        || run.attempt_binding_status != AttemptBindingStatus::Resolved
+        || attempt.workstream_id != stream.workstream_id
+        || attempt.task_id != stream.task_id
+        || attempt.strategy_contract_fingerprint != run.strategy_contract_fingerprint
+        || episode.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Superseded
+        || !episode.attempt_ids.contains(&attempt.attempt_id)
+        || episode.workstream_id != stream.workstream_id
+        || episode.task_id != stream.task_id
+        || episode.worktree_instance_id != Some(tree.worktree_instance_id)
+        || attempt.repository_instance_id != Some(tree.repository_instance_id)
+        || stream.repository_instance_id != Some(tree.repository_instance_id)
+        || !attempt
+            .worktree_instance_ids
+            .contains(&tree.worktree_instance_id)
+        || !stream
+            .worktree_instance_ids
+            .contains(&tree.worktree_instance_id)
+    {
+        return Err(error);
+    }
+    Ok((contract, process_source::WORK_FORMAT))
+}
+
+fn validate_native_checker_terminal(
+    view: &ControlledRunAdmissionView<'_>,
+    run: &ExperimentRun,
+    payloads: &[&JournalPayload],
+    error: StoreError,
+) -> Result<(), StoreError> {
+    use evertrace_domain::{
+        semantic::{EvidenceCompleteness, ParserStatus, ResultScope},
+        work::{AttemptOutcomeState, AttemptVerification, NativeCheckerResult},
+    };
+    let current = &view.runs.get(&run.run_id).ok_or(error)?.0;
+    let (contract, _) = validate_native_checker_contract(view, run, error)?;
+    current.validate_successor(run).map_err(|_| error)?;
+    let results = payloads
+        .iter()
+        .filter_map(|payload| match payload {
+            JournalPayload::ResultEvidenceRecorded(result)
+                if result.experiment_run_id == run.run_id =>
+            {
+                Some(result.as_ref())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [result] = results.as_slice() else {
+        return Err(error);
+    };
+    let [terminal] = run.terminal_evidence_refs.as_slice() else {
+        return Err(error);
+    };
+    let (_, _, raw) = native_source_bytes(
+        view,
+        *terminal,
+        evertrace_domain::evidence::ObservationRole::Result,
+        true,
+        error,
+    )?;
+    let event = NativeCheckerResult::decode(raw).ok_or(error)?;
+    let digest = hex(&result.raw_cas_refs.first().ok_or(error)?.as_digest());
+    let mut artifacts = current.work_artifact_refs.clone();
+    artifacts.extend(&result.raw_artifact_refs);
+    artifacts.sort();
+    artifacts.dedup();
+    if !current.is_declaration_only()
+        || run.parent_revision_id != Some(current.revision_id)
+        || current.metric_extractor_version != run.metric_extractor_version
+        || run.source_receipt_refs != current.source_receipt_refs
+        || run.created_at_us != current.created_at_us
+        || run.attempt_id != current.attempt_id
+        || run.attempt_binding_status != current.attempt_binding_status
+        || run.observability != RunObservability::Full
+        || run.execution_status != RunExecutionStatus::Completed
+        || run.contract_validity != RunContractValidity::Valid
+        || run.started_at_us != Some(contract.started_at_us)
+        || run.ended_at_us != Some(event.time_us)
+        || event.time_us < contract.started_at_us
+        || result.experiment_run_revision_id != run.revision_id
+        || result.result_scope != ResultScope::Complete
+        || result.completeness != EvidenceCompleteness::Complete
+        || result.parser_receipt.status != ParserStatus::Parsed
+        || result.parsed_metric.as_ref() != Some(&event.metric())
+        || result.failure.is_some()
+        || run.work_artifact_refs != artifacts
+        || result.raw_cas_refs.len() != 1
+        || view
+            .receipts
+            .get(terminal)
+            .is_none_or(|(receipt, _)| receipt.cas_ref != digest)
+    {
+        return Err(error);
+    }
+    let attempt_id = run.attempt_id.ok_or(error)?;
+    let current_attempt = &view.attempts.get(&attempt_id).ok_or(error)?.0;
+    let attempts = payloads
+        .iter()
+        .filter_map(|payload| match payload {
+            JournalPayload::AttemptRecorded(value) if value.attempt_id == attempt_id => {
+                Some(value.as_ref())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [updated] = attempts.as_slice() else {
+        return Err(error);
+    };
+    current_attempt
+        .validate_successor(updated)
+        .map_err(|_| error)?;
+    let expected_verification = if event.passed() {
+        AttemptVerification::Passed
+    } else {
+        AttemptVerification::Failed
+    };
+    let result_ref = result.revision_id.to_string();
+    let expected_failure = if event.passed() {
+        current_attempt.failure_signature.clone()
+    } else {
+        current_attempt
+            .failure_signature
+            .clone()
+            .or_else(|| event.failure_signature.clone())
+    };
+    if updated.verification != expected_verification
+        || updated.outcome_state != AttemptOutcomeState::Known
+        || !updated.parent_verification_refs.contains(&result_ref)
+        || !updated.outcome_refs.contains(&result_ref)
+        || updated.failure_signature != expected_failure
+        || updated.execution_status != current_attempt.execution_status
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_native_checker_result(
+    view: &ControlledRunAdmissionView<'_>,
+    result: &ResultEvidence,
+    payloads: &[&JournalPayload],
+    error: StoreError,
+) -> Result<(), StoreError> {
+    use evertrace_capture::process_source;
+    use evertrace_domain::{
+        evidence::ObservationRole,
+        semantic::{EvidenceCompleteness, ParserStatus, ResultScope, VerifierStatus},
+        work::{ArtifactPayloadStatus, NativeCheckerResult, WorkArtifactKind},
+    };
+    let command_run = payloads.iter().find_map(|payload| match payload {
+        JournalPayload::ExperimentRunRecorded(run) if run.run_id == result.experiment_run_id => {
+            Some(run.as_ref())
+        }
+        _ => None,
+    });
+    let run = command_run.ok_or(error)?;
+    if result.experiment_run_revision_id != run.revision_id
+        || !evertrace_domain::work::is_native_checker_parser(&run.metric_extractor_version)
+        || result.parser_receipt.parser_version != run.metric_extractor_version
+        || run.observability != RunObservability::Full
+        || run.execution_status != RunExecutionStatus::Completed
+        || run.contract_validity != RunContractValidity::Valid
+        || result.result_scope != ResultScope::Complete
+        || result.completeness != EvidenceCompleteness::Complete
+        || result.verifier_receipt.as_ref().is_none_or(|receipt| {
+            receipt.status != VerifierStatus::Passed
+                || receipt.verifier_version != "evertrace.result_reparse.v1"
+                || receipt.failure_code.is_some()
+        })
+        || run.attempt_binding_status != AttemptBindingStatus::Resolved
+        || result.parent_revision_id.is_some()
+        || result.raw_artifact_refs.len() != 1
+        || result.parser_receipt.input_artifact_refs != result.raw_artifact_refs
+        || result.raw_cas_refs.len() != 1
+        || result.parser_receipt.input_cas_refs != result.raw_cas_refs
+    {
+        return Err(error);
+    }
+    let digest = hex(&result.raw_cas_refs[0].as_digest());
+    let artifact_id = result.raw_artifact_refs[0];
+    let artifact = payloads
+        .iter()
+        .rev()
+        .find_map(|payload| match payload {
+            JournalPayload::WorkArtifactRecorded(value)
+                if value.work_artifact_id == artifact_id =>
+            {
+                Some(value.as_ref())
+            }
+            _ => None,
+        })
+        .or_else(|| view.artifacts.get(&artifact_id).map(|(value, _)| value))
+        .ok_or(error)?;
+    let snapshot = &view.snapshots.get(&run.code_snapshot_id).ok_or(error)?.0;
+    let worktree = &view
+        .worktrees
+        .get(&snapshot.worktree_instance_id)
+        .ok_or(error)?
+        .0;
+    let [id] = artifact.revision.source_observation_refs.as_slice() else {
+        return Err(error);
+    };
+    let id = *id;
+    if artifact.revision.kind != WorkArtifactKind::ExperimentOutput
+        || artifact.revision.payload_status != ArtifactPayloadStatus::Available
+        || artifact.revision.produced_by_refs != [ArtifactActor::ExperimentRun(run.run_id)]
+        || artifact.revision.content_blob_ref != result.raw_cas_refs.first().copied()
+        || artifact.revision.scope
+            != (ArtifactScope::Worktree {
+                repository_instance_id: worktree.repository_instance_id,
+                worktree_instance_id: snapshot.worktree_instance_id,
+            })
+    {
+        return Err(error);
+    }
+    let receipt_id = view
+        .observations
+        .get(&id)
+        .ok_or(error)?
+        .0
+        .source_receipt_ref;
+    let (receipt, observation, raw) =
+        native_source_bytes(view, receipt_id, ObservationRole::Result, true, error)?;
+    if receipt.source_observation_id != id
+        || receipt.cas_ref != digest
+        || !process_source::is_work_revision(receipt.source_revision.as_str())
+        || !process_source::is_work_native_profile(
+            receipt.adapter_revision,
+            receipt.parser_revision,
+        )
+        || receipt.identity_domain != process_source::WORK_FORMAT
+        || run.terminal_evidence_refs != [receipt_id]
+        || !process_source::work_correlation_matches(raw, &observation.correlation)
+    {
+        return Err(error);
+    }
+    let event = NativeCheckerResult::decode(raw).ok_or(error)?;
+    let mut launches = run.source_receipt_refs.iter().filter_map(|id| {
+        let (value, _) = view.receipts.get(id)?;
+        let (obs, _) = view.observations.get(&value.source_observation_id)?;
+        (obs.source_receipt_ref == *id
+            && obs.source_revision == observation.source_revision
+            && obs.source_instance_id == observation.source_instance_id
+            && obs.source_record_identity.as_str() == event.launch_event
+            && obs.observation_role == ObservationRole::Intent)
+            .then_some(obs)
+    });
+    let launch = launches
+        .next()
+        .filter(|_| launches.next().is_none())
+        .ok_or(error)?;
+    let (_, _, launch_raw) = native_source_bytes(
+        view,
+        launch.source_receipt_ref,
+        ObservationRole::Intent,
+        false,
+        error,
+    )?;
+    if !process_source::same_work_execution(launch_raw, raw) {
+        return Err(error);
+    }
+    let key = format!("{}/{}", event.source_epoch, event.execution_key);
+    if receipt.source_record_identity.as_str() != event.event_key
+        || observation.correlation.exact_key().is_none()
+        || observation.correlation.exact_key() != launch.correlation.exact_key()
+        || observation.correlation.host_trace_lineage_id.as_deref()
+            != Some(event.source_epoch.as_str())
+        || observation.correlation.native_request_id.as_deref() != Some(event.request_key.as_str())
+        || observation.correlation.physical_execution_ordinal != Some(event.execution_ordinal)
+        || run.external_system_id.as_deref() != Some(process_source::WORK_FORMAT)
+        || run.external_run_key.as_deref() != Some(key.as_str())
+    {
+        return Err(error);
+    }
+    let mut binding_values = view
+        .work_bindings
+        .values()
+        .map(|(value, _)| value.clone())
+        .collect::<Vec<_>>();
+    binding_values.extend(payloads.iter().filter_map(|payload| match payload {
+        JournalPayload::WorkBindingRecorded(value) => Some(value.as_ref().clone()),
+        _ => None,
+    }));
+    let bindings = current_binding_lineage(binding_values.iter()).map_err(|_| error)?;
+    let operations = view
+        .operations
+        .values()
+        .filter(|(value, _)| value.result_source_observation_refs.contains(&id))
+        .map(|(value, _)| value)
+        .collect::<Vec<_>>();
+    if operations.is_empty()
+        || operations.iter().any(|operation| {
+            operation.pairing_state != PairingState::Paired
+                || !operation
+                    .input_source_observation_refs
+                    .contains(&launch.source_observation_id)
+                || bindings.get(&operation.operation_id).is_none_or(|binding| {
+                    binding.assignment_status != AssignmentStatus::Resolved
+                        || binding.primary_binding.experiment_run_id != Some(run.run_id)
+                        || binding.primary_binding.attempt_id != run.attempt_id
+                        || binding.primary_binding.workstream_id != Some(run.workstream_id)
+                })
+        })
+    {
+        return Err(error);
+    }
+    if result.parsed_metric.as_ref() != Some(&event.metric())
+        || result.parser_receipt.failure_code.is_some()
+        || result.parser_receipt.status != ParserStatus::Parsed
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AutoresearchCurrentView {
     pub frontier: u64,
@@ -1674,6 +2139,7 @@ pub(crate) fn validate_relations(input: AutoresearchRelationInputs<'_>) -> Resul
                     | evertrace_domain::work::NATIVE_TEST_RESULT_PARSER_VERSION
                     | evertrace_domain::work::NATIVE_TEST_CONTRACT_PARSER_VERSION
                     | evertrace_domain::work::NATIVE_TEST_COHORT_PARSER_VERSION
+                    | evertrace_domain::work::NATIVE_CHECKER_CONTRACT_PARSER_VERSION
             )
             || result
                 .verifier_receipt
@@ -2186,7 +2652,8 @@ fn allowed_run_shape(value: &ExperimentRun) -> bool {
         || (value.comparison_execution_binding.is_some()
             || evertrace_domain::work::is_native_test_contract_parser(
                 &value.metric_extractor_version,
-            ))
+            )
+            || evertrace_domain::work::is_native_checker_parser(&value.metric_extractor_version))
             && value.observability == RunObservability::Full
             && value.execution_status == RunExecutionStatus::Completed
             && value.contract_validity == RunContractValidity::Valid

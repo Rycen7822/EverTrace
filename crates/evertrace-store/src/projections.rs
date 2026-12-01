@@ -13161,8 +13161,9 @@ impl JournalAdmissionState {
         Ok(false)
     }
 
-    /// Only current snapshots are selected. Resolution callers must mark the
-    /// omitted snapshot history incomplete; absence is never continuity proof.
+    /// Only current snapshots plus one bounded historical snapshot per distinct
+    /// `(repository_id, head_oid)` are selected. Callers must still mark
+    /// history incomplete; absence is never continuity proof.
     pub(crate) fn repository_resolution_context(
         &self,
         identity: evertrace_domain::repository::FilesystemIdentity,
@@ -13179,6 +13180,7 @@ impl JournalAdmissionState {
             repositories: read.repositories,
             ..Default::default()
         };
+        let mut represented_heads = BTreeSet::new();
         for (id, (worktree, _)) in &self.worktrees {
             if view
                 .repositories
@@ -13188,8 +13190,21 @@ impl JournalAdmissionState {
                 if let Some(snapshot) = worktree.current_snapshot_id
                     && let Some((value, _)) = self.worktree_snapshots.get(&snapshot)
                 {
+                    represented_heads
+                        .insert((worktree.repository_instance_id, value.head_oid.as_deref()));
                     view.snapshots.insert(snapshot, value.clone());
                 }
+            }
+        }
+        for (id, (snapshot, _)) in &self.worktree_snapshots {
+            if view.snapshots.len() >= 16 {
+                break;
+            }
+            if let Some(worktree) = view.worktrees.get(&snapshot.worktree_instance_id)
+                && represented_heads
+                    .insert((worktree.repository_instance_id, snapshot.head_oid.as_deref()))
+            {
+                view.snapshots.insert(*id, snapshot.clone());
             }
         }
         Ok((view, read.purged))

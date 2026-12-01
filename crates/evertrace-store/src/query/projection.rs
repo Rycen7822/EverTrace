@@ -1285,6 +1285,9 @@ fn commit_relation_rows(
         .map_err(|_| StoreError::StoreCorrupt)?
         .commit_relation_rows(&changed, &removed, checkpoint)
 }
+const SEARCH_COMPACT_VERSION_INTERVAL: u64 = 32;
+const SEARCH_COMPACT_FRAGMENT_THRESHOLD: usize = 16;
+
 async fn commit_search_rows(
     table: &Table,
     current: &[SearchProjectionRow],
@@ -1327,6 +1330,27 @@ async fn commit_search_rows(
         .execute(reader)
         .await
         .map_err(|_| StoreError::Projection)?;
+    if table
+        .version()
+        .await
+        .is_ok_and(|version| version > 0 && version % SEARCH_COMPACT_VERSION_INTERVAL == 0)
+        && let Ok(stats) = table.stats().await
+        && stats.fragment_stats.num_fragments >= SEARCH_COMPACT_FRAGMENT_THRESHOLD
+    {
+        table
+            .optimize(lancedb::table::OptimizeAction::Compact {
+                options: lancedb::table::CompactionOptions::default(),
+                remap_options: None,
+            })
+            .await
+            .map_err(|_| StoreError::Projection)?;
+        if stats.num_indices > 0 {
+            table
+                .optimize(lancedb::table::OptimizeAction::Index(Default::default()))
+                .await
+                .map_err(|_| StoreError::Projection)?;
+        }
+    }
     Ok(())
 }
 pub(super) fn checkpoint_relation(rows: &[RelationProjectionRow]) -> Result<u64, StoreError> {
