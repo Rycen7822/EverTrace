@@ -30,7 +30,7 @@ use crate::{
     relations::{RELATIONS_CHECKPOINT_ID, RelationProjectionRow},
     search::{
         RelationDirection, RelationNeighbourhood, SEARCH_CHECKPOINT_ID,
-        SEARCH_PROJECTION_GENERATION, SearchProjectionRow, supported_search_input_generation,
+        SEARCH_PROJECTION_GENERATION, SearchProjectionRow,
     },
 };
 
@@ -548,7 +548,7 @@ impl SqliteState {
         } else {
             crate::relations::checkpoint_from_rows(&relation_rows)?
         };
-        let search_rows = read_search_rows_internal(&connection, true, false)?;
+        let search_rows = read_search_rows_internal(&connection, false)?;
         let (search_checkpoint, search_generation) = if search_rows.is_empty() {
             (0, 0)
         } else {
@@ -1671,11 +1671,7 @@ impl SqliteState {
     // Search family
 
     pub(crate) fn search_rows(&self) -> Result<Vec<SearchProjectionRow>, StoreError> {
-        self.with_connection(|connection| read_search_rows_internal(connection, false, true))
-    }
-
-    pub(crate) fn search_rows_for_rebuild(&self) -> Result<Vec<SearchProjectionRow>, StoreError> {
-        self.with_connection(|connection| read_search_rows_internal(connection, true, true))
+        self.with_connection(|connection| read_search_rows_internal(connection, true))
     }
 
     pub(crate) fn search_checkpoint_row(&self) -> Result<Option<(u64, u64)>, StoreError> {
@@ -2360,7 +2356,7 @@ pub(crate) fn verify_store_database(native_dir: &Path) -> Result<VerifiedSqliteS
             .ok_or(StoreError::StoreCorrupt)?;
         (row.source_event_seq, row.projection_generation)
     };
-    let search = read_search_rows_internal(&connection, true, true)?;
+    let search = read_search_rows_internal(&connection, true)?;
     let search_marker = search
         .iter()
         .find(|row| row.row_id == SEARCH_CHECKPOINT_ID)
@@ -2430,10 +2426,7 @@ fn read_search_checkpoint_optional(
         return Ok(None);
     };
     let row = search_row_from_sql(sql_row)?;
-    if !supported_search_input_generation(row.projection_generation) {
-        return Err(StoreError::StoreCorrupt);
-    }
-    row.validate_at_generation(row.projection_generation)?;
+    row.validate()?;
     if queried
         .next()
         .map_err(|_| StoreError::StoreCorrupt)?
@@ -2462,12 +2455,11 @@ pub(crate) fn read_all_search_rows_ro(
     connection: &Connection,
 ) -> Result<Vec<SearchProjectionRow>, StoreError> {
     validate_read_header(connection)?;
-    read_search_rows_internal(connection, false, true)
+    read_search_rows_internal(connection, true)
 }
 
 fn read_search_rows_internal(
     connection: &Connection,
-    upgrade_input: bool,
     require_checkpoint: bool,
 ) -> Result<Vec<SearchProjectionRow>, StoreError> {
     let mut statement = connection
@@ -2481,17 +2473,8 @@ fn read_search_rows_internal(
     if rows.is_empty() && !require_checkpoint {
         return Ok(rows);
     }
-    let generation = if upgrade_input {
-        rows.iter()
-            .find(|row| row.row_id == SEARCH_CHECKPOINT_ID)
-            .map(|row| row.projection_generation)
-            .filter(|value| supported_search_input_generation(*value))
-            .ok_or(StoreError::StoreCorrupt)?
-    } else {
-        SEARCH_PROJECTION_GENERATION
-    };
     for row in &rows {
-        row.validate_at_generation(generation)?;
+        row.validate()?;
     }
     rows.sort();
     if rows

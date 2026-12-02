@@ -2920,18 +2920,13 @@ pub(super) fn retained_forgotten_source(
     let suppressed = ObjectDeletionCurrentView::from_snapshot(snapshot)
         .map_err(|_| McpServiceError::Store)?
         .suppression_ref_hashes();
-    for generation in [
-        evertrace_store::DefaultRetrievalSuppressionGeneration::ObservationSpanV1,
+    let reference = evertrace_store::default_retrieval_suppression_ref_hash(
+        &surface,
+        &receipt,
         evertrace_store::DefaultRetrievalSuppressionGeneration::ContentSpanV2,
-    ] {
-        let reference =
-            evertrace_store::default_retrieval_suppression_ref_hash(&surface, &receipt, generation)
-                .map_err(|_| McpServiceError::Store)?;
-        if suppressed.contains(&reference) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    )
+    .map_err(|_| McpServiceError::Store)?;
+    Ok(suppressed.contains(&reference))
 }
 
 impl McpActionService {

@@ -12,7 +12,6 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DefaultRetrievalSuppressionGeneration {
-    ObservationSpanV1,
     ContentSpanV2,
 }
 
@@ -26,21 +25,16 @@ pub fn default_retrieval_suppression_ref_hash(
     if receipt.source_observation_id != surface.source_observation_revision_ref {
         return Err(StoreError::StoreCorrupt);
     }
-    let (version, span_identity) = match generation {
-        DefaultRetrievalSuppressionGeneration::ObservationSpanV1 => (1, surface.span_hash.clone()),
-        DefaultRetrievalSuppressionGeneration::ContentSpanV2 => (
-            2,
-            hex(payload_fingerprint(
-                surface.canonicalization_version,
-                surface.protected_text.as_bytes(),
-                None,
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?),
-        ),
-    };
+    let DefaultRetrievalSuppressionGeneration::ContentSpanV2 = generation;
+    let span_identity = hex(payload_fingerprint(
+        surface.canonicalization_version,
+        surface.protected_text.as_bytes(),
+        None,
+    )
+    .map_err(|_| StoreError::StoreCorrupt)?);
     sha256(
         "evertrace_default_retrieval_suppression_ref",
-        version,
+        2,
         &CanonicalValue::Sequence(vec![
             CanonicalValue::String(source_kind(receipt.source_kind).into()),
             CanonicalValue::String(receipt.identity_domain.clone()),
@@ -107,20 +101,6 @@ pub(super) fn exact_identifier_row(
     source_event_seq: u64,
     is_current: bool,
 ) -> Result<Option<SearchProjectionRow>, StoreError> {
-    exact_identifier_row_at_search_generation(
-        row,
-        source_event_seq,
-        is_current,
-        SEARCH_PROJECTION_GENERATION,
-    )
-}
-
-pub(super) fn exact_identifier_row_at_search_generation(
-    row: &crate::ObjectRow,
-    source_event_seq: u64,
-    is_current: bool,
-    search_generation: u64,
-) -> Result<Option<SearchProjectionRow>, StoreError> {
     let Some(id) = row.object_id.as_ref() else {
         return Ok(None);
     };
@@ -133,7 +113,6 @@ pub(super) fn exact_identifier_row_at_search_generation(
     let Some((semantic, event_time_us)) = allowlisted_object_text(
         &payload,
         (8_usize * 1024).saturating_sub(id.len().saturating_add(1)),
-        search_generation,
     ) else {
         return Ok(None);
     };
@@ -518,7 +497,6 @@ fn object_identifier_row(
 fn allowlisted_object_text(
     payload: &JournalPayload,
     max_text_bytes: usize,
-    search_generation: u64,
 ) -> Option<(Vec<String>, i64)> {
     match payload {
         JournalPayload::AtomRecorded(value) => {
@@ -605,12 +583,10 @@ fn allowlisted_object_text(
         }
         JournalPayload::ProcedureRevisionRecorded(value) => {
             let mut fields = value.route_text_fields(max_text_bytes);
-            if search_generation >= 4 {
-                // ICU treats a colon between letters as part of the same word.
-                for field in &mut fields {
-                    if let Some(separator) = field.find(':') {
-                        field.replace_range(separator..=separator, " ");
-                    }
+            // ICU treats a colon between letters as part of the same word.
+            for field in &mut fields {
+                if let Some(separator) = field.find(':') {
+                    field.replace_range(separator..=separator, " ");
                 }
             }
             Some((fields, value.created_at_us))

@@ -296,8 +296,6 @@ pub enum SpoolFrameError {
     Oversize,
     #[error("spool frame serialization failed")]
     Serialization,
-    #[error("legacy capture record bodies are unsupported")]
-    LegacyUnsupported,
 }
 
 pub fn encode_record_body(body: &CaptureRecordBody) -> Result<Vec<u8>, SpoolFrameError> {
@@ -322,9 +320,6 @@ pub fn decode_record_body(bytes: &[u8]) -> Result<CaptureRecordBody, SpoolFrameE
         });
     }
     let version = u16::from_be_bytes([bytes[0], bytes[1]]);
-    if version == 1 {
-        return Err(SpoolFrameError::LegacyUnsupported);
-    }
     if version != CAPTURE_RECORD_BODY_VERSION {
         return Err(SpoolFrameError::Invalid);
     }

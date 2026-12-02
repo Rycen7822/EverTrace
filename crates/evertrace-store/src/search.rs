@@ -16,10 +16,6 @@ pub const SEARCH_TABLE: &str = "evertrace_search";
 pub const SEARCH_CHECKPOINT_ID: &str = "checkpoint:evertrace_search";
 pub const SEARCH_PROJECTION_GENERATION: u64 = 4;
 
-pub(crate) fn supported_search_input_generation(generation: u64) -> bool {
-    matches!(generation, 1..=SEARCH_PROJECTION_GENERATION)
-}
-
 #[derive(Clone)]
 pub struct SearchIndex {
     data_dir: PathBuf,
@@ -1116,11 +1112,7 @@ impl SearchProjectionRow {
     }
 
     pub fn validate(&self) -> Result<(), StoreError> {
-        self.validate_kind(false, SEARCH_PROJECTION_GENERATION)
-    }
-
-    pub(crate) fn validate_at_generation(&self, generation: u64) -> Result<(), StoreError> {
-        self.validate_kind(false, generation)
+        self.validate_kind(false)
     }
 
     fn validate_canonical_source(&self) -> Result<(), StoreError> {
@@ -1149,12 +1141,12 @@ impl SearchProjectionRow {
         {
             return Err(StoreError::StoreCorrupt);
         }
-        self.validate_kind(true, SEARCH_PROJECTION_GENERATION)
+        self.validate_kind(true)
     }
 
-    fn validate_kind(&self, canonical: bool, generation: u64) -> Result<(), StoreError> {
+    fn validate_kind(&self, canonical: bool) -> Result<(), StoreError> {
         if self.row_id.is_empty()
-            || self.projection_generation != generation
+            || self.projection_generation != SEARCH_PROJECTION_GENERATION
             || self.instruction_authority != "none"
             || self.event_time_us < 0
             || self.recorded_at_us < 0
@@ -1219,11 +1211,7 @@ impl SearchProjectionRow {
                         ))
                 || (self.object_kind.as_deref() == Some("work_episode")
                     && !canonical
-                    && (generation < 2 || self.lifecycle.as_deref() != Some("terminal")))
-                || (matches!(
-                    self.object_kind.as_deref(),
-                    Some("operation" | "scope_effect")
-                ) && generation < 3)
+                    && self.lifecycle.as_deref() != Some("terminal"))
                 || !matches!(self.currentness.as_deref(), Some("current" | "historical"))
                 || !matches!(
                     self.lifecycle.as_deref(),

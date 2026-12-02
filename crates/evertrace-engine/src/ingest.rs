@@ -944,7 +944,6 @@ fn canonical_body(record: &SpoolRecord) -> Result<CaptureRecordBody, IngestError
     decode_validated_record_body(record)
         .map(|(body, _)| body)
         .map_err(|error| match error {
-            evertrace_capture::SpoolFrameError::LegacyUnsupported => IngestError::LegacyRecord,
             evertrace_capture::SpoolFrameError::Corrupt => IngestError::IdentityMismatch,
             _ => IngestError::InvalidRecord,
         })
@@ -1426,8 +1425,6 @@ pub enum IngestError {
     Spool,
     #[error("capture spool requires recovery")]
     Recovering,
-    #[error("capture record uses an unsupported legacy format")]
-    LegacyRecord,
     #[error("capture record is invalid")]
     InvalidRecord,
     #[error("capture record identity does not match its source tuple")]

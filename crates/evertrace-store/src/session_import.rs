@@ -155,7 +155,7 @@ pub struct SessionImportPrefixPage {
 }
 
 pub fn is_session_import_source(instance: &str) -> bool {
-    instance.starts_with("codex-session:") || instance.starts_with("session-rollout:")
+    instance.starts_with("session-rollout:")
 }
 
 pub use evertrace_domain::source::{
@@ -345,9 +345,7 @@ impl SessionImportCurrent {
     }
 
     pub fn source_instance(&self) -> String {
-        self.source_instance_id
-            .clone()
-            .unwrap_or_else(|| format!("codex-session:{}", self.session_id))
+        self.source_key()
     }
 
     /// Resolve one newly imported record's scope. File safety and current trust
@@ -906,7 +904,7 @@ fn reason_matches(state: SessionBodyState, reason: BodyStateReason) -> bool {
 }
 
 fn valid_source_instance(session: &str, source: Option<&str>) -> bool {
-    source.is_none_or(|source| {
+    source.is_some_and(|source| {
         source
             .strip_prefix(&format!("session-rollout:{session}:"))
             .is_some_and(|rollout| {
@@ -961,9 +959,12 @@ mod tests {
         }
     }
 
+    const TEST_SOURCE_INSTANCE: &str =
+        "session-rollout:session-a:019d0000-0000-7000-8000-000000000001";
+
     fn event(revision: u64, event: SessionImportEventKind) -> SessionImportEvent {
         SessionImportEvent {
-            source_instance_id: None,
+            source_instance_id: Some(TEST_SOURCE_INSTANCE.into()),
             session_id: "session-a".into(),
             revision,
             predecessor_revision: revision.checked_sub(1).filter(|value| *value != 0),
@@ -973,35 +974,36 @@ mod tests {
     }
 
     #[test]
-    fn optional_source_preserves_legacy_bytes_and_separates_rows() {
+    fn canonical_rollout_source_is_required_and_separates_rows() {
         let digest = "1".repeat(64);
-        let old = event(
+        let mut missing = event(
             1,
             SessionImportEventKind::MetadataObserved {
                 metadata: Box::new(metadata(&digest, &digest)),
             },
         );
-        let bytes = serde_json::to_vec(&old).unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("source_instance_id"));
-        assert!(!String::from_utf8_lossy(&bytes).contains("repository_read_restrictions"));
-        assert!(!String::from_utf8_lossy(&bytes).contains("prospective_origin"));
-        let decoded: SessionImportEvent = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
-        let legacy = apply_session_event(None, &decoded, 1).unwrap();
-        let legacy_row = current_row(&legacy, 1).unwrap();
-        assert_eq!(legacy_row.row_id, session_import_row_id("session-a"));
-        assert_eq!(legacy.source_instance(), "codex-session:session-a");
-        let mut next = old;
+        missing.source_instance_id = None;
+        assert!(apply_session_event(None, &missing, 1).is_err());
+
+        let first = event(
+            1,
+            SessionImportEventKind::MetadataObserved {
+                metadata: Box::new(metadata(&digest, &digest)),
+            },
+        );
+        let current = apply_session_event(None, &first, 1).unwrap();
+        let row = current_row(&current, 1).unwrap();
+        assert_eq!(row.row_id, session_import_row_id(TEST_SOURCE_INSTANCE));
+        assert_eq!(current.source_instance(), TEST_SOURCE_INSTANCE);
+        let mut next = first;
         next.source_instance_id =
             Some("session-rollout:session-a:019d0000-0000-7000-8000-000000000002".into());
         let separate = apply_session_event(None, &next, 2).unwrap();
-        assert_ne!(current_row(&separate, 1).unwrap().row_id, legacy_row.row_id);
-        assert_eq!(restore_current(&legacy_row).unwrap(), Some(legacy));
+        assert_ne!(current_row(&separate, 1).unwrap().row_id, row.row_id);
+        assert_eq!(restore_current(&row).unwrap(), Some(current));
         next.revision = 2;
         next.predecessor_revision = Some(1);
-        assert!(
-            apply_session_event(restore_current(&legacy_row).unwrap().as_ref(), &next, 3).is_err()
-        );
+        assert!(apply_session_event(restore_current(&row).unwrap().as_ref(), &next, 3).is_err());
     }
 
     #[test]

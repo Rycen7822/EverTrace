@@ -34,9 +34,7 @@ pub(crate) async fn verify_native_store_tables(
             .is_none_or(|relations| relations.checkpoint != frontier)
         || verified.states.search.as_ref().is_none_or(|search| {
             search.checkpoint != frontier
-                || !search
-                    .projection_generation
-                    .is_some_and(crate::search::supported_search_input_generation)
+                || search.projection_generation != Some(crate::SEARCH_PROJECTION_GENERATION)
         })
     {
         return Err(StoreError::Projection.into());
@@ -45,14 +43,7 @@ pub(crate) async fn verify_native_store_tables(
     if expected != verified.objects {
         return Err(StoreError::Projection.into());
     }
-    let generation = verified
-        .states
-        .search
-        .as_ref()
-        .and_then(|value| value.projection_generation)
-        .ok_or(StoreError::StoreCorrupt)?;
-    let derived =
-        crate::query::derive_l0002_projections_at_search_generation(&expected, generation)?;
+    let derived = crate::query::derive_l0002_projections(&expected)?;
     let actual = verified.projected;
     if actual.frontier != frontier
         || actual.relation_hash()? != derived.relation_hash()?

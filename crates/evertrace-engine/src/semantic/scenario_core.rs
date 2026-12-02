@@ -1550,25 +1550,7 @@ pub async fn reconcile_support_on_startup(
         let command = JournalCommand::new(CommandId::new_v7(), events)?;
         writer.commit(&command, occurred_at_us).await?;
     }
-    // Re-read committed facts after withdrawing any newly invalid old support above.
-    let restorations = writer.missed_legacy_procedure_support_restores(occurred_at_us);
-    for batch in restorations.chunks(usize::from(u16::MAX)) {
-        let events = batch
-            .iter()
-            .cloned()
-            .map(|payload| {
-                JournalEventDraft::runtime(
-                    occurred_at_us,
-                    config_hash,
-                    evertrace_store::projections::STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION,
-                    payload,
-                )
-            })
-            .collect();
-        let command = JournalCommand::new(CommandId::new_v7(), events)?;
-        writer.commit(&command, occurred_at_us).await?;
-    }
-    if changed || !restorations.is_empty() {
+    if changed {
         writer.project().await?;
     }
     Ok(())

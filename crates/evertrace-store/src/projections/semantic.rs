@@ -453,18 +453,6 @@ type AuthoringScopes<'a> = (
 
 pub const WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v2";
 pub const WEB_ATOM_SUCCESSOR_SUPPORT_REVISION: &str = "web_atom_successor_support_v1";
-const DIRECT_WEB_CONFLICT_SUPPORT_REVISION: &str = "web_conflict_support_v1";
-
-fn conflict_support_depth(revision: &str, error: StoreError) -> Result<Option<bool>, StoreError> {
-    match revision {
-        WEB_CONFLICT_SUPPORT_REVISION => Ok(Some(true)),
-        DIRECT_WEB_CONFLICT_SUPPORT_REVISION if error == StoreError::StoreCorrupt => {
-            Ok(Some(false))
-        }
-        _ if error == StoreError::StoreCorrupt => Ok(None),
-        _ => Err(error),
-    }
-}
 
 pub fn web_conflict_support_seeds(
     atom: &Atom,
@@ -523,11 +511,6 @@ impl super::JournalAdmissionState {
                 .procedure
                 .global_review_restoration(&self.scenario_core, *negative, *at),
         }
-    }
-
-    pub(crate) fn missed_legacy_procedure_support_restores(&self, at: i64) -> Vec<JournalPayload> {
-        self.procedure
-            .missed_legacy_support_restores(&self.scenario_core, at)
     }
 
     pub(crate) fn missed_web_atom_support_impacts(
@@ -736,17 +719,7 @@ pub(crate) fn validate_command_boundary<'a>(
     }
     current_procedures.validate_web_support_holds(&events, error)?;
     current_procedures.validate_web_suspension(&events, error)?;
-    if events.iter().any(|(_, _, _, revision)| {
-        *revision == super::STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
-    }) {
-        current_procedures.validate_startup_legacy_support_restores(
-            current_support,
-            &events,
-            error,
-        )?;
-    } else {
-        current_procedures.validate_support_restoration(current_support, &events, error)?;
-    }
+    current_procedures.validate_support_restoration(current_support, &events, error)?;
     let payloads = events
         .iter()
         .map(|(payload, _, _, _)| *payload)
@@ -847,12 +820,7 @@ pub(crate) fn validate_command_boundary<'a>(
                 .collect();
             current_support
                 .validate_deletion_support_fanout(&impacts, at, config, &fanout, error)?;
-        } else if let Some(member) = withdrawn_member
-            && (revision == WEB_ATOM_SUCCESSOR_SUPPORT_REVISION
-                || error != StoreError::StoreCorrupt)
-        {
-            // Historical withdrawals retain their original direct batch. New admission
-            // must prove the closure from both exact predecessors in the same command.
+        } else if let Some(member) = withdrawn_member {
             if revision != WEB_ATOM_SUCCESSOR_SUPPORT_REVISION {
                 return Err(error);
             }
@@ -860,12 +828,13 @@ pub(crate) fn validate_command_boundary<'a>(
             let impacts = current_support.conflict_support_impacts(&seeds, true)?;
             current_support
                 .validate_deletion_support_fanout(&impacts, at, config, &payloads, error)?;
-        } else if let Some(kept) = kept
-            && let Some(transitive) = conflict_support_depth(revision, error)?
-        {
+        } else if let Some(kept) = kept {
+            if revision != WEB_CONFLICT_SUPPORT_REVISION {
+                return Err(error);
+            }
             let impacts = current_support.conflict_support_impacts(
                 &web_conflict_support_seeds(atom, None, Some(kept)),
-                transitive,
+                true,
             )?;
             current_support
                 .validate_deletion_support_fanout(&impacts, at, config, &payloads, error)?;
@@ -1043,20 +1012,18 @@ pub(crate) fn validate_command_boundary<'a>(
             let base = current_atoms.get(&accepted_atom_id).map(|(value, _)| value);
             let predecessor = web_atom_support_predecessor(accepted_atom, base);
             let mut seeds = web_conflict_support_seeds(accepted_atom, base, None);
-            let transitive = match (*algorithm, predecessor) {
+            let run_fanout = match (*algorithm, predecessor) {
                 (WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, Some(predecessor)) => {
                     seeds.insert(predecessor);
-                    Some(true)
+                    true
                 }
-                (WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, None) => return Err(error),
-                // Replay keeps the exact earlier algorithm: before this marker an ordinary
-                // correction only scheduled work if it introduced a contradiction.
-                (_, Some(_)) if error != StoreError::StoreCorrupt => return Err(error),
-                _ if seeds.is_empty() => None,
-                _ => conflict_support_depth(algorithm, error)?,
+                (WEB_ATOM_SUCCESSOR_SUPPORT_REVISION, None) | (_, Some(_)) => return Err(error),
+                _ if seeds.is_empty() => false,
+                (WEB_CONFLICT_SUPPORT_REVISION, None) => true,
+                _ => return Err(error),
             };
-            if let Some(transitive) = transitive {
-                let impacts = current_support.conflict_support_impacts(&seeds, transitive)?;
+            if run_fanout {
+                let impacts = current_support.conflict_support_impacts(&seeds, true)?;
                 current_support.validate_deletion_support_fanout(
                     &impacts,
                     *occurred_at_us,

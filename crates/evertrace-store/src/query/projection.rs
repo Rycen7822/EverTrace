@@ -25,13 +25,11 @@ use crate::{
         build_work_identity_relation_rows, rebuild_procedure_relation_rows,
         rebuild_semantic_relation_rows,
     },
-    search::{
-        SEARCH_PROJECTION_GENERATION, SearchProjectionRow, supported_search_input_generation,
-    },
+    search::SearchProjectionRow,
     sqlite_state::{SqliteHandle, SqliteStamp},
 };
 
-use super::derive::{exact_identifier_row_at_search_generation, surface_row, wiki_search_row};
+use super::derive::{exact_identifier_row, surface_row, wiki_search_row};
 use super::relation_assembly::{
     add_artifact, add_attempt, add_burst, add_capture, add_correction, add_episode, add_physical,
     add_recovery, add_repository, add_semantic, add_work_binding, add_work_identity,
@@ -83,7 +81,6 @@ struct L0002Handoff {
     search: Vec<SearchProjectionRow>,
     relation_frontier: u64,
     search_frontier: u64,
-    search_generation: u64,
     versions: [u64; 2],
 }
 
@@ -165,7 +162,7 @@ impl L0002ProjectionWorker {
         let expected = derive_l0002_projections(objects)?;
         let (relations, search) = {
             let state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            (state.relation_rows()?, state.search_rows_for_rebuild()?)
+            (state.relation_rows()?, state.search_rows()?)
         };
         commit_relation_rows(&self.sqlite, &relations, &expected.relations)?;
         commit_search_rows(&self.sqlite, &search, &expected.search, false)?;
@@ -279,14 +276,10 @@ impl L0002ProjectionWorker {
             .await?;
         if handoff.relation_frontier == handoff.frontier
             && handoff.search_frontier == handoff.frontier
-            && handoff.search_generation == SEARCH_PROJECTION_GENERATION
         {
             return Ok(handoff.versions);
         }
-        if handoff.relation_frontier != base_frontier
-            || handoff.search_frontier != base_frontier
-            || handoff.search_generation != SEARCH_PROJECTION_GENERATION
-        {
+        if handoff.relation_frontier != base_frontier || handoff.search_frontier != base_frontier {
             return Err(StoreError::StoreCorrupt);
         }
         let relations = update_capture_relations(&handoff.relation_rows, changed_rows, frontier)?;
@@ -318,7 +311,6 @@ impl L0002ProjectionWorker {
             .await?;
         if handoff.relation_frontier == handoff.frontier
             && handoff.search_frontier == handoff.frontier
-            && handoff.search_generation == SEARCH_PROJECTION_GENERATION
         {
             return Ok((
                 L0002ProjectionSnapshot {
@@ -334,7 +326,6 @@ impl L0002ProjectionWorker {
             objects.frontier(),
             objects.rows(),
             objects.current_facts(),
-            SEARCH_PROJECTION_GENERATION,
         )?;
         let (snapshot, versions) = self
             .commit_expected(handoff, expected, fail_relation_commit, fail_search_commit)
@@ -351,16 +342,16 @@ impl L0002ProjectionWorker {
         journal_delta: Option<ProjectionJournalDelta>,
         mut startup: Option<&mut StartupL0002Base>,
     ) -> Result<L0002Handoff, StoreError> {
-        let (stamp, relation_frontier, search_frontier, search_generation) = {
+        let (stamp, relation_frontier, search_frontier) = {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             let stamp = state.stamp()?;
             let (relation_frontier, _) = state
                 .relation_checkpoint_row()?
                 .ok_or(StoreError::StoreCorrupt)?;
-            let (search_frontier, search_generation) = state
+            let (search_frontier, _) = state
                 .search_checkpoint_row()?
                 .ok_or(StoreError::StoreCorrupt)?;
-            (stamp, relation_frontier, search_frontier, search_generation)
+            (stamp, relation_frontier, search_frontier)
         };
         let current_versions = [stamp.relations_epoch, stamp.search_epoch];
         let journal_delta = journal_delta.and_then(|delta| delta.at_epoch(stamp.journal_epoch));
@@ -411,7 +402,7 @@ impl L0002ProjectionWorker {
                 .and_then(|base| base.search_rows.take());
             let search = match preloaded_search {
                 Some(rows) => rows,
-                None => state.search_rows_for_rebuild()?,
+                None => state.search_rows()?,
             };
             (relation_rows, search)
         };
@@ -449,7 +440,6 @@ impl L0002ProjectionWorker {
             search,
             relation_frontier,
             search_frontier,
-            search_generation,
             versions: current_versions,
         })
     }
@@ -471,7 +461,6 @@ impl L0002ProjectionWorker {
             stamp,
             relation_rows,
             search,
-            search_generation,
             versions,
             ..
         } = handoff;
@@ -540,8 +529,7 @@ impl L0002ProjectionWorker {
             } else {
                 versions[1]
             };
-            if search_generation == SEARCH_PROJECTION_GENERATION
-                && after_stamp.search_epoch == expected_search_epoch
+            if after_stamp.search_epoch == expected_search_epoch
                 && search_diff.changed.len() + search_diff.removed.len() <= DELTA_VERIFY_LIMIT
             {
                 if !state.verify_search_delta(
@@ -673,25 +661,13 @@ fn capture_delta_search(
 pub fn derive_l0002_projections(
     objects: &ProjectionSnapshot,
 ) -> Result<L0002ProjectionSnapshot, StoreError> {
-    derive_l0002_projections_at_search_generation(objects, SEARCH_PROJECTION_GENERATION)
-}
-
-/// Compile the generation declared by a frozen input without changing live publication.
-pub(crate) fn derive_l0002_projections_at_search_generation(
-    objects: &ProjectionSnapshot,
-    search_generation: u64,
-) -> Result<L0002ProjectionSnapshot, StoreError> {
-    if !supported_search_input_generation(search_generation) {
-        return Err(StoreError::StoreCorrupt);
-    }
-    derive_l0002_projection_rows(objects.frontier, &objects.rows, None, search_generation)
+    derive_l0002_projection_rows(objects.frontier, &objects.rows, None)
 }
 
 fn derive_l0002_projection_rows(
     frontier: u64,
     rows: &[ObjectRow],
     source_facts: Option<&CurrentFacts>,
-    search_generation: u64,
 ) -> Result<L0002ProjectionSnapshot, StoreError> {
     if rows
         .iter()
@@ -1071,12 +1047,7 @@ fn derive_l0002_projection_rows(
                 .get(object_id)
                 .is_some_and(|(_, revision)| row.current_revision_id.as_ref() == Some(revision))
         });
-        if let Some(candidate) = exact_identifier_row_at_search_generation(
-            row,
-            row.source_event_seq,
-            is_current,
-            search_generation,
-        )? {
+        if let Some(candidate) = exact_identifier_row(row, row.source_event_seq, is_current)? {
             exact_rows.insert(candidate.row_id.clone(), candidate);
         }
     }
@@ -1303,21 +1274,10 @@ fn derive_l0002_projection_rows(
         search.insert(surface_row(&surface, receipt, seq)?);
     }
     search.insert(SearchProjectionRow::checkpoint(frontier));
-    let mut search = search.into_iter().collect::<Vec<_>>();
-    if search_generation != SEARCH_PROJECTION_GENERATION {
-        search.retain(|row| match row.object_kind.as_deref() {
-            Some("operation" | "scope_effect") => search_generation >= 3,
-            Some("work_episode") => search_generation >= 2,
-            _ => true,
-        });
-        for row in &mut search {
-            row.projection_generation = search_generation;
-        }
-    }
     Ok(L0002ProjectionSnapshot {
         frontier,
         relations: relations.into_iter().collect(),
-        search,
+        search: search.into_iter().collect(),
     })
 }
 

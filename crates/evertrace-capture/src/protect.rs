@@ -12,9 +12,8 @@ pub const DETECTOR_REVISION: u32 = 2;
 pub const REDACTION_REVISION: u32 = 2;
 pub const REDACTION_TOKEN: &[u8] = b"[REDACTED]";
 
-/// v1 is retained for immutable captured frames; mixed or unknown formats are not admitted.
 pub fn supports_revisions(detector: u32, redaction: u32) -> bool {
-    matches!((detector, redaction), (1, 1) | (2, 2))
+    detector == DETECTOR_REVISION && redaction == REDACTION_REVISION
 }
 
 const ASSIGNMENTS: &[(&[u8], SecretKind)] = &[

@@ -113,7 +113,6 @@ struct ProcedureHistoryIndex<'a> {
         )>,
     >,
     initial_usage_watermarks: BTreeMap<ProcedureUsageId, u64>,
-    legacy_returned_usages: BTreeSet<ProcedureUsageId>,
     first_returned_times: BTreeMap<ProcedureUsageId, i64>,
 }
 
@@ -128,7 +127,6 @@ impl<'a> ProcedureHistoryIndex<'a> {
             usages: BTreeMap::new(),
             reviews: BTreeMap::new(),
             initial_usage_watermarks: BTreeMap::new(),
-            legacy_returned_usages: BTreeSet::new(),
             first_returned_times: BTreeMap::new(),
         };
         for (value, seq) in state.work_bindings.values() {
@@ -160,13 +158,6 @@ impl<'a> ProcedureHistoryIndex<'a> {
                 .push((value, *seq));
         }
         for (value, seq) in state.procedure.usage_revision_entries() {
-            if value.revision_generation == 1
-                && value.stage == evertrace_domain::procedure::ProcedureUsageStage::Returned
-            {
-                index
-                    .legacy_returned_usages
-                    .insert(value.procedure_usage_id);
-            }
             if value.stage >= evertrace_domain::procedure::ProcedureUsageStage::Returned {
                 index
                     .first_returned_times
@@ -598,28 +589,25 @@ impl ProcedureRelationInputs<'_> {
                         .iter()
                         .any(matches_episode));
             if operation_seq <= exposure_watermark
-                || !history
-                    .legacy_returned_usages
-                    .contains(&usage.procedure_usage_id)
-                    && operation.input_source_observation_refs.iter().any(|id| {
-                        self.source_observations
-                            .get(id)
-                            .is_none_or(|(observation, seq)| {
-                                *seq <= exposure_watermark
-                                    || *seq >= as_of_seq
-                                    || history
-                                        .first_returned_times
-                                        .get(&usage.procedure_usage_id)
-                                        .is_none_or(|returned_at| {
-                                            self.source_receipts
-                                                .get(&observation.source_receipt_ref)
-                                                .is_none_or(|(receipt, seq)| {
-                                                    *seq >= as_of_seq
-                                                        || receipt.recorded_at_us <= *returned_at
-                                                })
-                                        })
-                            })
-                    })
+                || operation.input_source_observation_refs.iter().any(|id| {
+                    self.source_observations
+                        .get(id)
+                        .is_none_or(|(observation, seq)| {
+                            *seq <= exposure_watermark
+                                || *seq >= as_of_seq
+                                || history
+                                    .first_returned_times
+                                    .get(&usage.procedure_usage_id)
+                                    .is_none_or(|returned_at| {
+                                        self.source_receipts
+                                            .get(&observation.source_receipt_ref)
+                                            .is_none_or(|(receipt, seq)| {
+                                                *seq >= as_of_seq
+                                                    || receipt.recorded_at_us <= *returned_at
+                                            })
+                                    })
+                        })
+                })
                 || operation.pairing_state != evertrace_domain::evidence::PairingState::Paired
                 || occurrence.correlation_strength
                     != evertrace_domain::evidence::CorrelationStrength::Exact

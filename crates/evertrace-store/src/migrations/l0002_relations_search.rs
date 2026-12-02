@@ -47,17 +47,14 @@ impl L0002 {
         crash_before_marker: bool,
         mut startup: Option<&mut crate::sqlite_state::StartupSqliteState>,
     ) -> Result<(MigrationOutcome, Option<u64>), StoreError> {
-        let (has_relation, has_search, compiler_upgrade) = {
+        let (has_relation, has_search) = {
             let state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             if !state.search_fts_present()? {
                 return Err(StoreError::StoreCorrupt);
             }
             let has_relation = state.relation_checkpoint_row()?.is_some();
-            let search_checkpoint = state.search_checkpoint_row()?;
-            let has_search = search_checkpoint.is_some();
-            let compiler_upgrade = search_checkpoint
-                .is_some_and(|(_, generation)| generation != crate::SEARCH_PROJECTION_GENERATION);
-            (has_relation, has_search, compiler_upgrade)
+            let has_search = state.search_checkpoint_row()?.is_some();
+            (has_relation, has_search)
         };
         let base_outcome =
             L0001::apply_with_startup(sqlite, has_relation || has_search, startup.as_deref_mut())
@@ -158,7 +155,7 @@ impl L0002 {
             MigrationOutcome::Applied
         } else if base_outcome == MigrationOutcome::RebuiltObjects {
             MigrationOutcome::RebuiltObjects
-        } else if appended || created_relation || created_search || compiler_upgrade {
+        } else if appended || created_relation || created_search {
             MigrationOutcome::Reconciled
         } else {
             MigrationOutcome::Noop

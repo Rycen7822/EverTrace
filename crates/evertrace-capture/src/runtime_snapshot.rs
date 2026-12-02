@@ -238,7 +238,6 @@ pub struct RuntimeSnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryGateMode {
     Disabled,
-    BestEffort,
     Active,
 }
 
@@ -554,7 +553,6 @@ fn encode_snapshot(value: &RuntimeSnapshot) -> Result<Vec<u8>, RuntimeSnapshotEr
     bytes.extend_from_slice(&value.effective_config_hash);
     bytes.push(match value.recovery_gate {
         RecoveryGateMode::Disabled => 0,
-        RecoveryGateMode::BestEffort => 1,
         RecoveryGateMode::Active => 2,
     });
     match &value.recovery_adapter_manifest_id {
@@ -626,7 +624,6 @@ fn decode_snapshot(bytes: &[u8]) -> Result<RuntimeSnapshot, RuntimeSnapshotError
     effective_config_hash.copy_from_slice(cursor.take(32)?);
     let recovery_gate = match cursor.take(1)?[0] {
         0 => RecoveryGateMode::Disabled,
-        1 => RecoveryGateMode::BestEffort,
         2 => RecoveryGateMode::Active,
         _ => return Err(RuntimeSnapshotError::Invalid),
     };

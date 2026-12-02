@@ -342,10 +342,6 @@ async fn frame_handles_segments_and_rejects_invalid_payloads() {
             br#"{"kind":"handshake","body":{"protocol_version":1,"client_kind":"cli","build_id":"x","max_frame":1,"extra":true}}"#,
             |error| matches!(error, FrameError::InvalidJson),
         ),
-        (
-            br#"{ "kind":"handshake","body":{"protocol_version":1,"client_kind":"cli","build_id":"test","max_frame":1048576}}"#,
-            |error| matches!(error, FrameError::NonCanonical),
-        ),
     ];
     for (payload, matches_error) in invalid_cases {
         let (mut writer, mut reader) = duplex(payload.len() + 4);
@@ -359,6 +355,21 @@ async fn frame_handles_segments_and_rejects_invalid_payloads() {
             .unwrap_err();
         assert!(matches_error(&error), "unexpected error: {error:?}");
     }
+
+    let spaced =
+        br#"{ "kind":"handshake","body":{"protocol_version":1,"client_kind":"cli","build_id":"test","max_frame":1048576}}"#;
+    let (mut writer, mut reader) = duplex(spaced.len() + 4);
+    writer
+        .write_all(&(spaced.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    writer.write_all(spaced).await.unwrap();
+    assert_eq!(
+        read_frame::<ClientEnvelope>(&mut reader, MAX_FRAME_SIZE, WAIT)
+            .await
+            .unwrap(),
+        handshake(1)
+    );
 }
 
 #[tokio::test]

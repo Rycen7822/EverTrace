@@ -1640,8 +1640,10 @@ async fn repository_pending_revokes_target_producers_and_rejects_successors() {
         parser_version: 1,
         metadata_state: MetadataState::Indexed,
     };
+    let source_instance_id =
+        format!("session-rollout:{session_id}:019d0000-0000-7000-8000-000000000001");
     let metadata_event = SessionImportEvent {
-        source_instance_id: None,
+        source_instance_id: Some(source_instance_id.clone()),
         session_id: session_id.into(),
         revision: 1,
         predecessor_revision: None,
@@ -1668,7 +1670,7 @@ async fn repository_pending_revokes_target_producers_and_rejects_successors() {
         .unwrap();
     let job_id = JobId::new_v7();
     let queued = SessionImportEvent {
-        source_instance_id: None,
+        source_instance_id: Some(source_instance_id.clone()),
         session_id: session_id.into(),
         revision: 2,
         predecessor_revision: Some(1),
@@ -1681,7 +1683,7 @@ async fn repository_pending_revokes_target_producers_and_rejects_successors() {
     let job_frontier = handle.project().await.unwrap().frontier;
     let job = DurableJob {
         job_id,
-        idempotency_key: format!("session_import:{session_id}"),
+        idempotency_key: format!("session_import:{source_instance_id}"),
         target_revision: source_revision.as_str().into(),
         target_watermark: job_frontier,
         target_generation: 1,
@@ -1924,7 +1926,7 @@ async fn repository_pending_revokes_target_producers_and_rejects_successors() {
     );
 
     let metadata_successor = SessionImportEvent {
-        source_instance_id: None,
+        source_instance_id: Some(source_instance_id),
         session_id: session_id.into(),
         revision: 3,
         predecessor_revision: Some(2),

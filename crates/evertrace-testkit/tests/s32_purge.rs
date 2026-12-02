@@ -958,7 +958,7 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     assert_eq!(atom_preview.shared_source_count, 1);
     assert_eq!(atom_preview.suppressed_source_count, 2);
-    assert_eq!(atom_preview.suppression_ref_count, 4);
+    assert_eq!(atom_preview.suppression_ref_count, 2);
     assert_eq!(atom_preview.downstream_support_impacts.len(), 1);
     assert_eq!(atom_preview.dependent_procedure_impacts.len(), 1);
     let support_contracts = before_pending

@@ -3554,9 +3554,8 @@ pub(crate) async fn source_instance_read_assessment(
         if contexts.contains_key(source) {
             continue;
         }
-        let key = source.strip_prefix("codex-session:").unwrap_or(source);
         let context = writer
-            .session_import_context(key)
+            .session_import_context(source)
             .await
             .map_err(map_writer)?;
         contexts.insert(source.clone(), context);

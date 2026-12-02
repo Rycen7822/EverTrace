@@ -205,7 +205,7 @@ fn typed_body_is_closed_versioned_bounded_and_persists_uuidv7_command() {
     assert_eq!(decode_record_body(&unknown), Err(SpoolFrameError::Invalid));
     assert_eq!(
         decode_record_body(&[0, 1, 0]),
-        Err(SpoolFrameError::LegacyUnsupported)
+        Err(SpoolFrameError::Invalid)
     );
     assert_eq!(
         decode_record_body(&vec![0; evertrace_capture::frame::MAX_RECORD_BODY + 1]),
@@ -735,8 +735,9 @@ async fn selected_codex_frame_replays_with_exact_prefix_before_mixed_segment_ack
     let payload = b"codex record";
     let end = u64::try_from(payload.len() + 1).unwrap();
     let record_identity = format!("bytes:0-{end}");
+    let codex_source = "session-rollout:session-mixed:019d0000-0000-7000-8000-000000000001";
     let mut codex = input(&record_identity, payload);
-    codex.source_instance_id = "codex-session:session-mixed".into();
+    codex.source_instance_id = codex_source.into();
     codex.source_revision = "session-revision-a".into();
     codex.source_record_identity = Some(record_identity.clone());
     codex.identity_strength = Some(IdentityStrength::StableSourceSequence);
@@ -759,7 +760,7 @@ async fn selected_codex_frame_replays_with_exact_prefix_before_mixed_segment_ack
     drop(runtime);
 
     let codex_id = source_observation_id(
-        &SourceInstanceId::parse("codex-session:session-mixed").unwrap(),
+        &SourceInstanceId::parse(codex_source).unwrap(),
         &SourceRevision::parse("session-revision-a").unwrap(),
         &SourceRecordIdentity::parse(record_identity).unwrap(),
     )
@@ -798,7 +799,7 @@ async fn selected_codex_frame_replays_with_exact_prefix_before_mixed_segment_ack
         })
         .collect::<Vec<_>>();
     assert!(watermarks.iter().any(|watermark| {
-        watermark.source_instance_id.as_str() == "codex-session:session-mixed"
+        watermark.source_instance_id.as_str() == codex_source
             && watermark.confirmed_prefix_digest.is_some()
     }));
     assert!(watermarks.iter().any(|watermark| {

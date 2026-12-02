@@ -4472,14 +4472,6 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
     else {
         panic!("the independent failed attempt needs one sealed exposure")
     };
-    // Preserve a real legacy initial-Returned journal command in this chain.
-    // Production begin above now emits Routed; replay must still accept the
-    // prior closed payload without rewriting its bytes or exposure boundary.
-    let mut harm_usage = harm_usage;
-    harm_usage.stage = ProcedureUsageStage::Returned;
-    let mut legacy_events = harm_begin.events().to_vec();
-    legacy_events[0].payload = JournalPayload::ProcedureUsageRecorded(Box::new(harm_usage.clone()));
-    let harm_begin = JournalCommand::new(harm_begin.command_id(), legacy_events).unwrap();
     let committed_harm_usage = writer
         .commit_if_frontier(&harm_begin, 19, harm_snapshot.frontier)
         .await
@@ -4495,19 +4487,22 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
         replayed_harm_usage.event_ids,
         committed_harm_usage.event_ids
     );
+    let harm_usage = record_returned(&mut writer, &harm_usage, 19).await;
 
-    let (harm_intent_receipt, harm_intent) = physical_source(
+    let (mut harm_intent_receipt, harm_intent) = physical_source(
         "harm-intent",
         ObservationRole::Intent,
         repository_id,
         worktree_id,
     );
-    let (harm_result_receipt, harm_result_observation) = physical_source(
+    harm_intent_receipt.recorded_at_us = 20;
+    let (mut harm_result_receipt, harm_result_observation) = physical_source(
         "harm-result",
         ObservationRole::Result,
         repository_id,
         worktree_id,
     );
+    harm_result_receipt.recorded_at_us = 21;
     writer
         .commit(
             &command(

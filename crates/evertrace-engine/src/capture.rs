@@ -114,7 +114,6 @@ pub(crate) fn verify_capture_frame_presented(
 ) -> Result<VerifiedCapture, IngestError> {
     let (body, observation_id) =
         decode_validated_record_body(&frame.record).map_err(|error| match error {
-            evertrace_capture::SpoolFrameError::LegacyUnsupported => IngestError::LegacyRecord,
             evertrace_capture::SpoolFrameError::Corrupt => IngestError::IdentityMismatch,
             _ => IngestError::InvalidRecord,
         })?;

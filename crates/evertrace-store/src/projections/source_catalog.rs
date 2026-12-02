@@ -12,16 +12,9 @@ impl JournalAdmissionState {
         &self,
         source: &str,
     ) -> Option<(&String, &crate::SessionImportCurrent)> {
-        if let Some(session) = source.strip_prefix("codex-session:") {
-            // Old catalogue rows are keyed by Session, not the legacy source instance.
-            self.session_imports
-                .get_key_value(session)
-                .filter(|(_, current)| current.source_instance_id.is_none())
-        } else {
-            self.session_imports
-                .get_key_value(source)
-                .filter(|(_, current)| current.source_instance_id.as_deref() == Some(source))
-        }
+        self.session_imports
+            .get_key_value(source)
+            .filter(|(_, current)| current.source_instance_id.as_deref() == Some(source))
     }
 
     /// Archive visibility depends on the owning canonical catalogue fact, not a human page or current job.

@@ -599,7 +599,7 @@ pub(crate) fn prepare_backup(
         .as_ref()
         .and_then(|table| table.projection_generation)
         .unwrap_or(0);
-    if (profile == "L0002" && !crate::search::supported_search_input_generation(index_generation))
+    if (profile == "L0002" && index_generation != crate::SEARCH_PROJECTION_GENERATION)
         || (profile == "L0001" && index_generation != 0)
     {
         return Err(BackupError::Corrupt);
@@ -1703,7 +1703,7 @@ fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
         || manifest.frontier == 0
         || !manifest.table_states.validate(manifest.frontier)
         || if manifest.schema_revision == "L0002" {
-            !crate::search::supported_search_input_generation(manifest.index_generation)
+            manifest.index_generation != crate::SEARCH_PROJECTION_GENERATION
                 || manifest
                     .table_states
                     .search

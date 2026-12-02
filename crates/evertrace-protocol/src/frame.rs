@@ -20,8 +20,6 @@ pub enum FrameError {
     InvalidJson,
     #[error("frame contains invalid UTF-8")]
     InvalidUtf8,
-    #[error("frame is not canonical JSON")]
-    NonCanonical,
     #[error("frame exceeds the negotiated limit")]
     Oversize,
     #[error("frame serialization failed")]
@@ -38,7 +36,7 @@ pub fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
 
 pub fn read_frame_sync<T>(reader: &mut impl Read, max_payload: usize) -> Result<T, FrameError>
 where
-    T: DeserializeOwned + Serialize,
+    T: DeserializeOwned,
 {
     let mut prefix = [0_u8; 4];
     reader.read_exact(&mut prefix).map_err(map_sync_read)?;
@@ -89,7 +87,7 @@ pub async fn read_frame<T>(
     frame_timeout: Duration,
 ) -> Result<T, FrameError>
 where
-    T: DeserializeOwned + Serialize,
+    T: DeserializeOwned,
 {
     let mut prefix = [0_u8; 4];
     read_exact_timeout(reader, &mut prefix, frame_timeout).await?;
@@ -103,7 +101,7 @@ pub(crate) async fn read_frame_after_idle<T>(
     frame_timeout: Duration,
 ) -> Result<T, FrameError>
 where
-    T: DeserializeOwned + Serialize,
+    T: DeserializeOwned,
 {
     let mut prefix = [0_u8; 4];
     reader
@@ -122,7 +120,7 @@ async fn read_frame_after_prefix<T>(
     frame_timeout: Duration,
 ) -> Result<T, FrameError>
 where
-    T: DeserializeOwned + Serialize,
+    T: DeserializeOwned,
 {
     let length = u32::from_be_bytes(prefix) as usize;
     if length > max_payload {
@@ -135,14 +133,10 @@ where
 
 fn decode_payload<T>(payload: Vec<u8>) -> Result<T, FrameError>
 where
-    T: DeserializeOwned + Serialize,
+    T: DeserializeOwned,
 {
     std::str::from_utf8(&payload).map_err(|_| FrameError::InvalidUtf8)?;
-    let value: T = serde_json::from_slice(&payload).map_err(|_| FrameError::InvalidJson)?;
-    if canonical_json(&value)? != payload {
-        return Err(FrameError::NonCanonical);
-    }
-    Ok(value)
+    serde_json::from_slice(&payload).map_err(|_| FrameError::InvalidJson)
 }
 
 #[cfg(feature = "runtime")]

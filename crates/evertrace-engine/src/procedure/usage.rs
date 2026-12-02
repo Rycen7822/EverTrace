@@ -79,7 +79,6 @@ pub struct ProcedureUsageCurrentView {
         evertrace_domain::ids::SourceObservationId,
         evertrace_domain::evidence::EvidenceSurface,
     >,
-    legacy_returned_usages: std::collections::BTreeSet<evertrace_domain::ids::ProcedureUsageId>,
     first_returned_times: std::collections::BTreeMap<evertrace_domain::ids::ProcedureUsageId, i64>,
     host_occurrences: std::collections::BTreeMap<
         evertrace_domain::ids::HostOccurrenceId,
@@ -1312,11 +1311,6 @@ impl ProcedureUsageCurrentView {
                     view.scope_effects.insert(value.scope_effect_id, *value);
                 }
                 JournalPayload::ProcedureUsageRecorded(value) => {
-                    if value.revision_generation == 1
-                        && value.stage == evertrace_domain::procedure::ProcedureUsageStage::Returned
-                    {
-                        view.legacy_returned_usages.insert(value.procedure_usage_id);
-                    }
                     if value.stage >= evertrace_domain::procedure::ProcedureUsageStage::Returned {
                         view.first_returned_times
                             .entry(value.procedure_usage_id)
@@ -2783,12 +2777,11 @@ fn advance_procedure_usage_inner(
         .ok_or(SemanticServiceError::InvalidInput)?;
     // An unproven temporal association must not poison the append-only usage
     // references and prevent a later, genuinely post-return action from advancing.
-    if !view.legacy_returned_usages.contains(&request.usage_id)
-        && request
-            .action_operation_refs
-            .iter()
-            .chain(&request.verification_operation_refs)
-            .any(|id| !view.operation_after_return(request.usage_id, id))
+    if request
+        .action_operation_refs
+        .iter()
+        .chain(&request.verification_operation_refs)
+        .any(|id| !view.operation_after_return(request.usage_id, id))
     {
         return Err(SemanticServiceError::InvalidInput);
     }
@@ -2952,10 +2945,7 @@ fn validate_physical_usage(
             .copied();
         if exposure.is_none_or(|watermark| {
             *seq <= watermark
-                || !view
-                    .legacy_returned_usages
-                    .contains(&usage.procedure_usage_id)
-                    && !view.operation_after_return(usage.procedure_usage_id, operation_id)
+                || !view.operation_after_return(usage.procedure_usage_id, operation_id)
         }) {
             return Ok((false, adopted_attempt));
         }

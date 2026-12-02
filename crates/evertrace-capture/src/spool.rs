@@ -1650,9 +1650,7 @@ impl From<SpoolFrameError> for SpoolError {
         match value {
             SpoolFrameError::Oversize => Self::ResourceExhausted,
             SpoolFrameError::Corrupt => Self::Corrupt,
-            SpoolFrameError::Invalid
-            | SpoolFrameError::Serialization
-            | SpoolFrameError::LegacyUnsupported => Self::Frame,
+            SpoolFrameError::Invalid | SpoolFrameError::Serialization => Self::Frame,
         }
     }
 }

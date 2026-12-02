@@ -3129,7 +3129,9 @@ mod tests {
             .load_or_create()
             .unwrap();
         let current = serde_json::from_value(serde_json::json!({
-            "session_id":"019d0000-0000-7000-8000-000000000028", "revision":1,
+            "session_id":"019d0000-0000-7000-8000-000000000028",
+            "source_instance_id":"session-rollout:019d0000-0000-7000-8000-000000000028:019d0000-0000-7000-8000-000000000028",
+            "revision":1,
             "access_decision":null, "body_state":"not_imported", "source_event_seq":1,
             "metadata": {
                 "source_path":"2026/08/30/rollout-2026-08-30T00-00-00-019d0000-0000-7000-8000-000000000028.jsonl",

@@ -95,12 +95,10 @@ pub use inventory::{
 pub use memories::MemoryBrowseContext;
 pub use overview::{MemoryOverviewRun, MemoryOverviewWorkContext};
 pub use procedure::{
-    LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION, PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION,
-    PROCEDURE_HARM_REVIEW_REVISION, PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION,
+    PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION, PROCEDURE_HARM_REVIEW_REVISION,
     PROCEDURE_SUPPORT_HOLD_REVISION, PROCEDURE_SUPPORT_OVERLAP_REVISION,
-    ProcedureRestorationTrigger, STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION,
-    STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION, WEB_PROCEDURE_SUPPORT_HOLD_REVISION,
-    WEB_PROCEDURE_SUSPEND_REVISION,
+    ProcedureRestorationTrigger, STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION,
+    WEB_PROCEDURE_SUPPORT_HOLD_REVISION, WEB_PROCEDURE_SUSPEND_REVISION,
 };
 pub use recovery::{RecoveryCurrentState, RecoveryCurrentView};
 pub use scenario_core::{conflict_support_impacts, core_membership_support_contract};
@@ -4578,15 +4576,11 @@ impl ObjectDeletionCandidateAdmissionView {
             else {
                 continue;
             };
-            let references = [
-                crate::DefaultRetrievalSuppressionGeneration::ObservationSpanV1,
+            let references = BTreeSet::from([crate::default_retrieval_suppression_ref_hash(
+                &surface,
+                receipt,
                 crate::DefaultRetrievalSuppressionGeneration::ContentSpanV2,
-            ]
-            .into_iter()
-            .map(|generation| {
-                crate::default_retrieval_suppression_ref_hash(&surface, receipt, generation)
-            })
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            )?]);
             source_suppression_refs.insert(observation_id, references);
         }
         Ok(Self {
@@ -4723,15 +4717,11 @@ impl CandidateSourceLookup<'_> {
                 let Some(surface) = surfaces.get(&observation_id).map(|(value, _)| value) else {
                     return Ok(None);
                 };
-                let references = [
-                    crate::DefaultRetrievalSuppressionGeneration::ObservationSpanV1,
+                let references = BTreeSet::from([crate::default_retrieval_suppression_ref_hash(
+                    surface,
+                    receipt,
                     crate::DefaultRetrievalSuppressionGeneration::ContentSpanV2,
-                ]
-                .into_iter()
-                .map(|generation| {
-                    crate::default_retrieval_suppression_ref_hash(surface, receipt, generation)
-                })
-                .collect::<Result<_, _>>()?;
+                )?]);
                 Ok(Some(references))
             }
             Self::Compact {
@@ -10002,22 +9992,6 @@ fn derive_repository_scope_purge_preview(
     expected_repository_revision: u32,
     existing_allowed: bool,
 ) -> Result<crate::purge::RepositoryScopePurgePreview, StoreError> {
-    derive_repository_scope_purge_plan(
-        inputs,
-        repository_id,
-        expected_repository_revision,
-        existing_allowed,
-        crate::purge::RepositoryPurgePlan::CURRENT,
-    )
-}
-
-fn derive_repository_scope_purge_plan(
-    inputs: RepositoryScopePreviewInputs<'_>,
-    repository_id: RepositoryId,
-    expected_repository_revision: u32,
-    existing_allowed: bool,
-    plan: crate::purge::RepositoryPurgePlan,
-) -> Result<crate::purge::RepositoryScopePurgePreview, StoreError> {
     let repository = &inputs
         .repositories
         .get(&repository_id)
@@ -10890,7 +10864,6 @@ fn derive_repository_scope_purge_plan(
         dependent_procedure_impacts,
         closure,
         active_target_repository_jobs,
-        plan,
     };
     if preview.pending_command_event_count().is_err() {
         preview
@@ -11534,10 +11507,7 @@ impl RepositoryClosureKeys {
     }
     fn imports_source(&self, instance: &SourceInstanceId) -> bool {
         let source = instance.as_str();
-        crate::session_import::is_session_import_source(source)
-            && self
-                .session_ids
-                .contains(source.strip_prefix("codex-session:").unwrap_or(source))
+        crate::session_import::is_session_import_source(source) && self.session_ids.contains(source)
     }
     pub(crate) fn references_non_journal_row(&self, row: &ObjectRow) -> Result<bool, StoreError> {
         let Some(repository_id) = self.repository_id else {
@@ -12947,8 +12917,6 @@ impl JournalAdmissionState {
         }
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::InvalidInput)?;
-            self.procedure
-                .purge_deferred_support_holds(&closure.revision_ids, undo.as_deref_mut());
             let prev = self.repository_closures.insert(repository_id, closure);
             AdmissionUndo::record_entry(undo, repository_id, prev, |s| &mut s.repository_closures);
         }
@@ -13228,17 +13196,6 @@ impl JournalAdmissionState {
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
         let mut next = self;
-        next.procedure.remember_deferred_support_cohort(
-            &next.scenario_core,
-            rows.iter().zip(&parsed).map(|(row, (payload, _, at))| {
-                (
-                    payload,
-                    *at,
-                    row.effective_config_hash,
-                    row.algorithm_revision.as_str(),
-                )
-            }),
-        );
         for (payload, seq, _) in parsed {
             if let JournalPayload::SourceIngestWatermark(watermark) = &payload {
                 validate_source_ingest_watermark_admission(&next, watermark, rows)?;
@@ -13248,8 +13205,6 @@ impl JournalAdmissionState {
         next.apply_recall_retirements(&retirements, None)?;
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
-            next.procedure
-                .purge_deferred_support_holds(&closure.revision_ids, None);
             next.repository_closures.insert(repository_id, closure);
         }
         next.validate_relations(None)?;
@@ -13515,14 +13470,15 @@ impl JournalAdmissionState {
                 let [job] = jobs.as_slice() else {
                     return Err(error);
                 };
-                let plan = crate::purge::RepositoryPurgePlan::for_revision(&job.algorithm_revision)
-                    .map_err(|_| error)?;
-                let preview = derive_repository_scope_purge_plan(
+                if job.algorithm_revision != crate::purge::REPOSITORY_SCOPE_PURGE_ALGORITHM_REVISION
+                {
+                    return Err(error);
+                }
+                let preview = derive_repository_scope_purge_preview(
                     self.repository_scope_preview_inputs(),
                     progress.target.repository_id(),
                     progress.target.repository_revision(),
                     false,
-                    plan,
                 )
                 .map_err(|_| error)?;
                 let (expected_progress, expected_job, expected_revoked_target_jobs) =
@@ -14650,10 +14606,6 @@ impl JournalAdmissionState {
                 self.synthesis.apply(payload, seq, undo)?;
             }
             JournalPayload::ObjectDeletionLedgerRecorded(value) => {
-                if let ObjectDeletionTarget::Procedure { procedure_id } = value.target {
-                    self.procedure
-                        .forget_deferred_support_hold(procedure_id, undo.as_deref_mut());
-                }
                 if let Some(undo) = undo {
                     let prev = self.deletions.clone();
                     undo.push(move |state| {
@@ -15312,12 +15264,7 @@ pub fn repository_scope_purge_preview(
     repository_id: RepositoryId,
     expected_repository_revision: u32,
 ) -> Result<crate::purge::RepositoryScopePurgePreview, StoreError> {
-    repository_scope_purge_plan(
-        snapshot,
-        repository_id,
-        expected_repository_revision,
-        crate::purge::RepositoryPurgePlan::CURRENT,
-    )
+    repository_scope_purge_plan(snapshot, repository_id, expected_repository_revision)
 }
 
 /// Rebuild the identical physical plan used at confirmation, not today's preview.
@@ -15327,6 +15274,7 @@ pub fn accepted_repository_scope_purge_preview(
     job: &DurableJob,
 ) -> Result<crate::purge::RepositoryScopePurgePreview, StoreError> {
     if job.kind != crate::purge::REPOSITORY_SCOPE_PURGE_JOB_KIND
+        || job.algorithm_revision != crate::purge::REPOSITORY_SCOPE_PURGE_ALGORITHM_REVISION
         || snapshot.frontier != progress.confirmation_frontier
         || job.job_id != progress.purge_job_id
         || job.target_generation != progress.deletion_generation
@@ -15334,12 +15282,10 @@ pub fn accepted_repository_scope_purge_preview(
     {
         return Err(StoreError::InvalidInput);
     }
-    let plan = crate::purge::RepositoryPurgePlan::for_revision(&job.algorithm_revision)?;
     repository_scope_purge_plan(
         snapshot,
         progress.target.repository_id(),
         progress.target.repository_revision(),
-        plan,
     )
 }
 
@@ -15347,18 +15293,16 @@ fn repository_scope_purge_plan(
     snapshot: &ProjectionSnapshot,
     repository_id: RepositoryId,
     expected_repository_revision: u32,
-    plan: crate::purge::RepositoryPurgePlan,
 ) -> Result<crate::purge::RepositoryScopePurgePreview, StoreError> {
     if snapshot.frontier == 0 {
         return Err(StoreError::InvalidInput);
     }
     let state = ReducerState::from_current_rows(&snapshot.rows, snapshot.frontier)?;
-    derive_repository_scope_purge_plan(
+    derive_repository_scope_purge_preview(
         state.repository_scope_preview_inputs(),
         repository_id,
         expected_repository_revision,
         false,
-        plan,
     )
 }
 
@@ -15750,7 +15694,7 @@ fn apply_event(
         }
         JournalPayload::ScopePurgeProgressRecorded(value) => {
             if value.stage == ScopePurgeStage::Pending {
-                let mut plan = None;
+                let mut valid_job = false;
                 for event in command
                     .iter()
                     .filter(|event| event.event_type == "job_state_v1")
@@ -15758,18 +15702,23 @@ fn apply_event(
                     if let JournalPayload::JobState(job) = event.payload()?
                         && job.job_id == value.purge_job_id
                     {
-                        plan = Some(crate::purge::RepositoryPurgePlan::for_revision(
-                            &job.algorithm_revision,
-                        )?);
+                        if job.algorithm_revision
+                            != crate::purge::REPOSITORY_SCOPE_PURGE_ALGORITHM_REVISION
+                        {
+                            return Err(StoreError::StoreCorrupt);
+                        }
+                        valid_job = true;
                         break;
                     }
                 }
-                let preview = derive_repository_scope_purge_plan(
+                if !valid_job {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                let preview = derive_repository_scope_purge_preview(
                     state.repository_scope_preview_inputs(),
                     value.target.repository_id(),
                     value.target.repository_revision(),
                     false,
-                    plan.ok_or(StoreError::StoreCorrupt)?,
                 )?;
                 state
                     .repository_closures
@@ -15913,23 +15862,20 @@ fn validate_job_successor(
 fn session_import_source_instance(
     event: &crate::SessionImportEvent,
 ) -> Result<SourceInstanceId, StoreError> {
-    SourceInstanceId::parse(
-        event
-            .source_instance_id
-            .clone()
-            .unwrap_or_else(|| format!("codex-session:{}", event.session_id)),
-    )
-    .map_err(|_| StoreError::InvalidInput)
+    let source = event
+        .source_instance_id
+        .as_deref()
+        .ok_or(StoreError::InvalidInput)?;
+    SourceInstanceId::parse(source.to_owned()).map_err(|_| StoreError::InvalidInput)
 }
 
 fn session_import_current_for_source<'a>(
     current: &'a BTreeMap<String, crate::session_import::SessionImportCurrent>,
     source: &str,
 ) -> Option<&'a crate::session_import::SessionImportCurrent> {
-    let key = source.strip_prefix("codex-session:").unwrap_or(source);
     current
-        .get(key)
-        .filter(|value| value.source_instance() == source)
+        .get(source)
+        .filter(|value| value.source_instance_id.as_deref() == Some(source))
 }
 
 fn prospective_origin_is_new_for_revision(
@@ -20404,29 +20350,7 @@ impl ProjectionWorker {
                 || progress.stage == ScopePurgeStage::Pending
                 || row.algorithm_revision == crate::restore::LEDGER_REVISION)
         })?;
-        // A legacy repair proves command membership, which object rows intentionally do not retain.
-        // Reuse journal admission for this one-time upgrade, not for ordinary support or projection updates.
-        let mut admission = if delta.iter().any(|row| {
-            matches!(
-                row.algorithm_revision.as_str(),
-                LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
-                    | PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION
-                    | STARTUP_LEGACY_PROCEDURE_SUPPORT_RESTORE_REVISION
-            )
-        }) {
-            let rows = self
-                .sqlite
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .rows_page(0, checkpoint_frontier)?;
-            let admission = JournalAdmissionState::from_journal_rows(&rows)?;
-            if admission.committed_frontier() != checkpoint_frontier {
-                return Err(StoreError::StoreCorrupt);
-            }
-            admission
-        } else {
-            state.admission_state(checkpoint_frontier)?
-        };
+        let mut admission = state.admission_state(checkpoint_frontier)?;
         for batch in ordered_command_batches(&delta)? {
             admission = admission.apply_row_batch_owned(&batch)?;
             for row in &batch {
@@ -20768,10 +20692,7 @@ impl ProjectionWorker {
 }
 
 fn is_global_overlap_review(algorithm: &str) -> bool {
-    matches!(
-        algorithm,
-        PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION | PROCEDURE_LEGACY_OVERLAP_REVIEW_REVISION
-    )
+    algorithm == PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION
 }
 
 fn validate_ordinary_upsert_rows(
@@ -21026,16 +20947,14 @@ mod tests {
     #[test]
     fn import_purge_source_fence_uses_instances_across_revisions() {
         let source = "session-rollout:thread:019d0000-0000-7000-8000-000000000029";
+        let other = "session-rollout:other:019d0000-0000-7000-8000-000000000030";
         let closure = RepositoryClosureKeys {
-            session_ids: ["thread".to_owned(), source.to_owned()]
-                .into_iter()
-                .collect(),
+            session_ids: [source.to_owned()].into_iter().collect(),
             ..RepositoryClosureKeys::default()
         };
-        assert!(closure.imports_source(&SourceInstanceId::parse("codex-session:thread").unwrap()));
         assert!(closure.imports_source(&SourceInstanceId::parse(source).unwrap()));
         assert!(!closure.imports_source(&SourceInstanceId::parse("thread").unwrap()));
-        assert!(!closure.imports_source(&SourceInstanceId::parse("codex-session:other").unwrap()));
+        assert!(!closure.imports_source(&SourceInstanceId::parse(other).unwrap()));
     }
 
     #[test]
@@ -21164,7 +21083,9 @@ mod tests {
         }
         crate::SessionImportCurrent {
             session_id: "session-a".into(),
-            source_instance_id: None,
+            source_instance_id: Some(
+                "session-rollout:session-a:019d0000-0000-7000-8000-000000000001".into(),
+            ),
             revision: 1,
             metadata,
             access_decision: None,
@@ -21173,10 +21094,13 @@ mod tests {
         }
     }
 
+    const SPLIT_TEST_SOURCE: &str =
+        "session-rollout:session-a:019d0000-0000-7000-8000-000000000001";
+
     fn split_test_receipt(start: u64, end: u64) -> SourceReceipt {
         let (repository, worktree) = r105_repository_and_worktree();
         let (mut receipt, _, _) = r105_capture("split-session", end, &repository, &worktree, false);
-        let source = SourceInstanceId::parse("codex-session:session-a").unwrap();
+        let source = SourceInstanceId::parse(SPLIT_TEST_SOURCE).unwrap();
         let revision = SourceRevision::parse("revision-a").unwrap();
         let record = SourceRecordIdentity::parse(format!("split-session-{start}-{end}")).unwrap();
         receipt.source_instance_id = source.clone();
@@ -21247,7 +21171,7 @@ mod tests {
         confirmed_prefix_digest: Option<String>,
     ) -> SourceIngestWatermark {
         SourceIngestWatermark {
-            source_instance_id: SourceInstanceId::parse("codex-session:session-a").unwrap(),
+            source_instance_id: SourceInstanceId::parse(SPLIT_TEST_SOURCE).unwrap(),
             source_revision: SourceRevision::parse("revision-a").unwrap(),
             source_sequence,
             confirmed_prefix_digest,
@@ -21335,12 +21259,13 @@ mod tests {
         baseline
             .worktree_snapshots
             .insert(snapshot.worktree_snapshot_id, (snapshot, 3));
-        baseline
-            .session_imports
-            .insert("session-a".into(), split_test_current(None, false, false));
+        baseline.session_imports.insert(
+            SPLIT_TEST_SOURCE.into(),
+            split_test_current(None, false, false),
+        );
         let event = crate::SessionImportEvent {
             session_id: "session-a".into(),
-            source_instance_id: None,
+            source_instance_id: Some(SPLIT_TEST_SOURCE.into()),
             revision: 2,
             predecessor_revision: Some(1),
             occurred_at_us: 4,
@@ -21355,7 +21280,7 @@ mod tests {
                 4,
             )
             .unwrap();
-        let observed = &race_winner.session_imports["session-a"];
+        let observed = &race_winner.session_imports[SPLIT_TEST_SOURCE];
         assert_eq!(observed.metadata.resolved_repository_instance_id, None);
         assert_eq!(observed.metadata.resolved_worktree_instance_id, None);
         assert!(observed.metadata.prospective_origin.is_some());
@@ -21401,7 +21326,7 @@ mod tests {
                         JournalPayload::SessionImportEventRecorded(Box::new(
                             crate::SessionImportEvent {
                                 session_id: "session-a".into(),
-                                source_instance_id: None,
+                                source_instance_id: Some(SPLIT_TEST_SOURCE.into()),
                                 revision: 3,
                                 predecessor_revision: Some(2),
                                 occurred_at_us: 5,
@@ -21422,7 +21347,7 @@ mod tests {
                     validate_split_receipt_scope(
                         &watermark,
                         Some(&forged),
-                        input.session_imports.get("session-a"),
+                        input.session_imports.get(SPLIT_TEST_SOURCE),
                         &input.worktree_snapshots,
                         &input.worktrees
                     )
@@ -21431,8 +21356,7 @@ mod tests {
             }
             let admitted = input.clone().apply_row_batch(&command_rows).unwrap();
             assert_eq!(
-                admitted.source_watermarks["codex-session:session-a"].revisions
-                    [&watermark.source_revision],
+                admitted.source_watermarks[SPLIT_TEST_SOURCE].revisions[&watermark.source_revision],
                 watermark
             );
 
@@ -21453,7 +21377,7 @@ mod tests {
             );
         }
 
-        let source = SourceInstanceId::parse("codex-session:session-a").unwrap();
+        let source = SourceInstanceId::parse(SPLIT_TEST_SOURCE).unwrap();
         let revision = SourceRevision::parse("revision-a").unwrap();
         let mut watermarked = baseline.clone();
         record_source_watermark(
@@ -21757,13 +21681,14 @@ mod tests {
         state
             .source_watermarks
             .insert(watermark.stable_key(), (watermark.clone(), 1));
-        state
-            .session_imports
-            .insert("session-a".into(), split_test_current(None, false, false));
+        state.session_imports.insert(
+            SPLIT_TEST_SOURCE.into(),
+            split_test_current(None, false, false),
+        );
         let session_event = |revision| {
             JournalPayload::SessionImportEventRecorded(Box::new(crate::SessionImportEvent {
                 session_id: "session-a".into(),
-                source_instance_id: None,
+                source_instance_id: Some(SPLIT_TEST_SOURCE.into()),
                 revision,
                 predecessor_revision: revision.checked_sub(1),
                 occurred_at_us: i64::try_from(revision).unwrap(),
@@ -21814,7 +21739,7 @@ mod tests {
     #[test]
     fn session_prefix_digest_is_required_only_for_codex_sources() {
         let codex = SourceIngestWatermark {
-            source_instance_id: SourceInstanceId::parse("codex-session:session-a").unwrap(),
+            source_instance_id: SourceInstanceId::parse(SPLIT_TEST_SOURCE).unwrap(),
             source_revision: SourceRevision::parse("revision-a").unwrap(),
             source_sequence: 1,
             confirmed_prefix_digest: None,
@@ -21857,9 +21782,9 @@ mod tests {
                 .is_err()
         );
         let missing_prefix_digest = serde_json::json!({
-            "source_instance_id":"codex-session:session-a", "source_revision":"revision-a",
-            "source_sequence":8, "confirmed_prefix_digest":"1".repeat(64),
-            "earlier_prefix":{"fence_byte":5,"through_byte":2}
+            "source_instance_id": SPLIT_TEST_SOURCE, "source_revision": "revision-a",
+            "source_sequence": 8, "confirmed_prefix_digest": "1".repeat(64),
+            "earlier_prefix": {"fence_byte": 5, "through_byte": 2}
         });
         assert!(serde_json::from_value::<SourceIngestWatermark>(missing_prefix_digest).is_err());
         let ordinary = SourceIngestWatermark {
@@ -21878,7 +21803,7 @@ mod tests {
         );
         for (source, indexed) in [
             ("ordinary-source", false),
-            ("codex-session:session-a", true),
+            (SPLIT_TEST_SOURCE, true),
             ("session-rollout:session-a:rollout-a", true),
         ] {
             let receipt: SourceReceipt = serde_json::from_value(serde_json::json!({

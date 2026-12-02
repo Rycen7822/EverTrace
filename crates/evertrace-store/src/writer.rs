@@ -716,11 +716,6 @@ impl JournalWriter {
         Ok(self.admission_state.procedure_restoration(trigger))
     }
 
-    pub fn missed_legacy_procedure_support_restores(&self, at: i64) -> Vec<JournalPayload> {
-        self.admission_state
-            .missed_legacy_procedure_support_restores(at)
-    }
-
     pub fn missed_web_atom_support_impacts(
         &self,
     ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
