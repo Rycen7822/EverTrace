@@ -54,8 +54,7 @@ fn compiled_projection_data(row: &ObjectRow) -> Result<Option<CompiledProjection
     };
     if let Some(value) = &value {
         let metadata = value.metadata()?;
-        if row.row_kind != ObjectRowKind::Data
-            || row.row_class != Some(ObjectRowClass::Projection)
+        if row.row_class != Some(ObjectRowClass::Projection)
             || row.current_revision_id.is_some()
             || row.object_id.is_some()
             || row.projection_generation == 0

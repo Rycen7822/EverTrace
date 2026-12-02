@@ -19,7 +19,7 @@ use evertrace_domain::{
 use crate::{
     DefaultRetrievalSuppressionGeneration, DirtyTarget, DirtyTargetKind, DurableJob, JobBudget,
     JobLease, JobStatus, JobTerminalAudit, JobTerminalOutcome, JobTerminalReason, JournalPayload,
-    ObjectRow, ObjectRowClass, ObjectRowKind, OutboxEntry, ProjectionSnapshot, StoreError,
+    ObjectRow, ObjectRowClass, OutboxEntry, ProjectionSnapshot, StoreError,
     default_retrieval_suppression_ref_hash,
     projections::{EvidenceSurfaceFacts, SourceObservationFacts, SourceReceiptFacts},
 };
@@ -1337,7 +1337,6 @@ fn strictly_sorted<T: Ord>(values: &[T]) -> bool {
 fn ledger_row(event: &ObjectDeletionLedgerEvent, seq: u64) -> Result<ObjectRow, StoreError> {
     let row = ObjectRow {
         row_id: format!("projection:object_deletion:{}", event.target.object_ref()),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Projection),
         object_family: None,
         object_kind: Some(OBJECT_DELETION_LEDGER_KIND.into()),
@@ -1376,7 +1375,6 @@ fn scope_purge_row(event: &ScopePurgeProgress, seq: u64) -> Result<ObjectRow, St
     let repository_id = event.target.repository_id();
     let row = ObjectRow {
         row_id: format!("projection:scope_purge:repository:{repository_id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Projection),
         object_family: None,
         object_kind: Some(SCOPE_PURGE_PROGRESS_KIND.into()),
@@ -1419,7 +1417,6 @@ fn scope_purge_row(event: &ScopePurgeProgress, seq: u64) -> Result<ObjectRow, St
 fn require_scope_purge_row(row: &ObjectRow, event: &ScopePurgeProgress) -> Result<(), StoreError> {
     let repository_id = event.target.repository_id();
     if !event.validate()
-        || row.row_kind != ObjectRowKind::Data
         || row.row_class != Some(ObjectRowClass::Projection)
         || row.object_family.is_some()
         || row.object_kind.as_deref() != Some(SCOPE_PURGE_PROGRESS_KIND)
@@ -1449,7 +1446,6 @@ fn require_ledger_row(
     event: &ObjectDeletionLedgerEvent,
 ) -> Result<(), StoreError> {
     if !event.validate()
-        || row.row_kind != ObjectRowKind::Data
         || row.row_class != Some(ObjectRowClass::Projection)
         || row.object_family.is_some()
         || row.object_kind.as_deref() != Some(OBJECT_DELETION_LEDGER_KIND)

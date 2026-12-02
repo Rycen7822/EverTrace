@@ -644,9 +644,9 @@ impl StoreReadHandle {
         })
     }
 
-    /// Current monotonic search commit epoch when bound to a live writer, or
+    /// Current monotonic commit epoch when bound to a live writer, or
     /// `None` for a standalone read-only handle.
-    pub(crate) fn writer_search_epoch(
+    pub(crate) fn writer_commit_epoch(
         &self,
         lease: &StoreReadLease,
     ) -> Result<Option<u64>, crate::StoreError> {
@@ -661,7 +661,7 @@ impl StoreReadHandle {
         {
             return Err(crate::StoreError::StoreCorrupt);
         }
-        Ok(Some(stamp.search_epoch))
+        Ok(Some(stamp.commit_epoch))
     }
 
     /// Run one short SQL read while already holding a lease. The lease owns

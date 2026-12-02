@@ -350,7 +350,6 @@ async fn resolve_procedure_coverage_core(
     if !sessions.is_empty() {
         for row in rows
             .iter()
-            .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
             .filter(|row| row.object_kind.as_deref() == Some("capability_inventory"))
         {
             if std::time::Instant::now() >= inventory_deadline {

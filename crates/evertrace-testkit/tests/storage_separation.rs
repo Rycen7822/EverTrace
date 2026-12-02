@@ -57,8 +57,8 @@ async fn fresh_store_uses_one_sqlite_database_and_optional_lazy_zvec() {
         assert!(!native.join(format!("{table}.lance")).exists());
     }
     assert_eq!(writer.object_rows().await.unwrap(), snapshot.rows);
-    assert!(!writer.relation_rows().await.unwrap().is_empty());
-    assert!(!writer.search_rows().await.unwrap().is_empty());
+    assert!(writer.relation_rows().await.unwrap().is_empty());
+    assert!(writer.search_rows().await.unwrap().is_empty());
 
     drop(writer);
     let reopened = JournalWriter::open(&root).await.unwrap();
@@ -92,5 +92,5 @@ async fn a_second_writer_is_refused_and_the_first_keeps_the_store() {
         .commit(&command(0xc3, "separation-lock"), 1)
         .await
         .unwrap();
-    assert_eq!(writer.journal_rows().await.unwrap().len(), 4);
+    assert_eq!(writer.journal_rows().await.unwrap().len(), 2);
 }

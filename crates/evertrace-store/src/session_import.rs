@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ProjectionSnapshot;
-use crate::{ObjectRow, ObjectRowClass, ObjectRowKind, StoreError};
+use crate::{ObjectRow, ObjectRowClass, StoreError};
 use evertrace_capture::CasDigest;
 use evertrace_domain::{
     evidence::{SourceInstanceId, SourceRevision},
@@ -284,10 +284,7 @@ impl SessionImportCurrentView {
     /// this does not present the selection as a complete projection snapshot.
     pub fn from_rows(frontier: u64, rows: &[ObjectRow]) -> Result<Self, StoreError> {
         let mut sessions = BTreeMap::new();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
-        {
+        for row in rows {
             let Some(value) = restore_current(row)? else {
                 continue;
             };
@@ -753,7 +750,6 @@ pub fn current_row(value: &SessionImportCurrent, generation: u64) -> Result<Obje
     value.validate()?;
     Ok(ObjectRow {
         row_id: session_import_row_id(&value.source_key()),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Runtime),
         object_family: None,
         object_kind: Some("session_import_current".into()),
@@ -802,7 +798,6 @@ pub fn restore_current(row: &ObjectRow) -> Result<Option<SessionImportCurrent>, 
         || row.current_revision_id.as_deref() != Some(&value.revision.to_string())
         || row.session_id.as_deref() != Some(&value.session_id)
         || row.source_event_seq != value.source_event_seq
-        || row.row_kind != ObjectRowKind::Data
         || row.object_family.is_some()
         || row.repository_id
             != value

@@ -8,7 +8,7 @@
 //! sequence reservation, domain admission and publication order.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -26,12 +26,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use crate::{
     command::{ObjectFamily, RecordClass, SourceKind, StoreError},
     journal::{JournalRow, validate_journal_rows},
-    objects::{OBJECTS_CHECKPOINT_ID, ObjectRow, ObjectRowClass, ObjectRowKind},
-    relations::{RELATIONS_CHECKPOINT_ID, RelationProjectionRow},
-    search::{
-        RelationDirection, RelationNeighbourhood, SEARCH_CHECKPOINT_ID,
-        SEARCH_PROJECTION_GENERATION, SearchProjectionRow,
-    },
+    objects::{ObjectRow, ObjectRowClass},
+    relations::RelationProjectionRow,
+    search::{RelationDirection, RelationNeighbourhood, SearchProjectionRow},
 };
 
 pub(crate) const SQLITE_FILE_NAME: &str = "evertrace.sqlite";
@@ -39,8 +36,8 @@ const WAL_FILE_SUFFIX: &str = "-wal";
 const SHM_FILE_SUFFIX: &str = "-shm";
 /// "EVSJ" identifies this physical format in the SQLite header.
 const APPLICATION_ID: i64 = 0x4556_534A;
-/// Physical header of the current SQLite FTS5 + lazy Zvec store layout.
-pub(crate) const USER_VERSION: i64 = 3;
+/// Physical header of the single-transaction SQLite FTS5 + lazy Zvec store layout.
+pub(crate) const USER_VERSION: i64 = 4;
 /// One writer owns this connection. Unexpected contention must not consume
 /// the product's shared two-second request deadline in a hidden SQLite wait.
 const BUSY_TIMEOUT: Duration = Duration::ZERO;
@@ -53,6 +50,13 @@ pub(crate) type SqliteHandle = Arc<Mutex<SqliteState>>;
 /// Point lookup of (occurred_at_us, ingested_at_us), owned by the physical
 /// journal reader and borrowed only for the validated memory request.
 pub(crate) type JournalTimeReader<'a> = dyn FnMut(u64) -> Result<(i64, i64), StoreError> + 'a;
+
+const CREATE_STORE_META_TABLE: &str = "\
+CREATE TABLE store_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  frontier BLOB NOT NULL CHECK (length(frontier) = 8),
+  schema_version INTEGER NOT NULL
+) WITHOUT ROWID";
 
 /// One real table carrying the existing `JournalRow` fields verbatim. `seq`
 /// is a fixed 8-byte big-endian BLOB so SQL ordering and ranges preserve the
@@ -90,8 +94,7 @@ CREATE TABLE journal_events (
 const CREATE_OBJECTS_TABLE: &str = "\
 CREATE TABLE object_rows (
   row_id TEXT NOT NULL PRIMARY KEY,
-  row_kind TEXT NOT NULL CHECK (row_kind IN ('data', 'checkpoint')),
-  row_class TEXT CHECK (row_class IS NULL OR row_class IN ('object', 'runtime', 'projection')),
+  row_class TEXT NOT NULL CHECK (row_class IN ('object', 'runtime', 'projection')),
   object_family TEXT,
   object_kind TEXT,
   object_id TEXT,
@@ -107,22 +110,19 @@ CREATE TABLE object_rows (
   task_id TEXT,
   workstream_id TEXT,
   session_id TEXT,
-  payload_json TEXT,
+  payload_json TEXT NOT NULL,
   source_event_seq BLOB NOT NULL CHECK (length(source_event_seq) = 8),
   projection_generation BLOB NOT NULL CHECK (length(projection_generation) = 8),
-  CHECK (row_kind <> 'checkpoint' OR (row_class IS NULL AND object_family IS NULL AND object_kind IS NULL AND object_id IS NULL AND current_revision_id IS NULL AND lifecycle IS NULL AND epistemic IS NULL AND authority IS NULL AND publication_state IS NULL AND support_state IS NULL AND project_id IS NULL AND repository_id IS NULL AND worktree_id IS NULL AND task_id IS NULL AND workstream_id IS NULL AND session_id IS NULL AND payload_json IS NULL)),
-  CHECK (row_kind <> 'data' OR row_class IS NOT NULL),
-  CHECK (row_kind <> 'data' OR payload_json IS NOT NULL),
-  CHECK (row_class IS NULL OR row_class <> 'object' OR (object_family IS NOT NULL AND object_id IS NOT NULL)),
-  CHECK (row_class IS NULL OR row_class = 'object' OR (object_family IS NULL AND object_id IS NULL))
+  CHECK (row_class <> 'object' OR (object_family IS NOT NULL AND object_id IS NOT NULL)),
+  CHECK (row_class = 'object' OR (object_family IS NULL AND object_id IS NULL))
 ) WITHOUT ROWID";
 
 const CREATE_RELATIONS_TABLE: &str = "\
 CREATE TABLE relation_rows (
   row_id TEXT NOT NULL PRIMARY KEY,
-  relation_kind TEXT,
-  source_id TEXT,
-  target_id TEXT,
+  relation_kind TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
   source_event_seq BLOB NOT NULL CHECK (length(source_event_seq) = 8),
   projection_generation BLOB NOT NULL CHECK (length(projection_generation) = 8)
 ) WITHOUT ROWID";
@@ -180,12 +180,6 @@ currentness, lifecycle, epistemic, authority, task_id, repository_id, worktree_i
 event_time_us, recorded_at_us, source_sequence, time_domain, retrieval_completeness, \
 suppression_ref_hash, source_event_seq, projection_generation FROM search_rows ORDER BY row_id";
 
-const SELECT_SEARCH_BY_ID: &str = "SELECT row_id, row_variant, candidate_id, source_ref, source_kind, \
-text, source_role, content_trust, capture_completeness, instruction_authority, object_kind, \
-currentness, lifecycle, epistemic, authority, task_id, repository_id, worktree_id, \
-event_time_us, recorded_at_us, source_sequence, time_domain, retrieval_completeness, \
-suppression_ref_hash, source_event_seq, projection_generation FROM search_rows WHERE row_id = ?1";
-
 const SELECT_COMMAND_ROWS: &str = "\
 SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
 record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
@@ -199,12 +193,6 @@ execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, 
 content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision \
 FROM journal_events ORDER BY seq";
 const SELECT_PERSISTED_FRONTIER: &str = "SELECT seq FROM journal_events ORDER BY seq DESC LIMIT 1";
-const SELECT_ROWS_AFTER: &str = "\
-SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
-record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
-execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
-content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision \
-FROM journal_events WHERE seq > ?1 ORDER BY seq";
 const SELECT_ROWS_PAGE: &str = "\
 SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
 record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
@@ -229,32 +217,33 @@ content_hash, causation_id, correlation_id, effective_config_hash, algorithm_rev
 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)";
 
-const SELECT_OBJECT_ROWS: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows ORDER BY row_id";
-const SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows WHERE object_kind IS NULL OR object_kind NOT IN ('source_receipt', 'source_observation', 'evidence_surface') ORDER BY row_id";
+const SELECT_OBJECT_ROWS: &str = "\
+SELECT row_id, row_class, object_family, object_kind, object_id, current_revision_id, \
+lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
+worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, \
+projection_generation FROM object_rows ORDER BY row_id";
 const SELECT_PROJECTION_OBJECTS: &str = "\
-SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, current_revision_id, \
+SELECT row_id, row_class, object_family, object_kind, object_id, current_revision_id, \
  lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
  worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation \
-FROM object_rows WHERE row_kind = 'data' AND row_class = 'projection' AND object_kind = ?1 \
+FROM object_rows WHERE row_class = 'projection' AND object_kind = ?1 \
 AND row_id > ?2 AND row_id < ?3 ORDER BY row_id LIMIT ?4";
-const SELECT_OBJECT_CHECKPOINT: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows WHERE row_id = ?1";
-const SELECT_BATCH_OBJECT_ROWS: &str = "SELECT o.row_id, o.row_kind, o.row_class, o.object_family, o.object_kind, o.object_id, o.current_revision_id, o.lifecycle, o.epistemic, o.authority, o.publication_state, o.support_state, o.project_id, o.repository_id, o.worktree_id, o.task_id, o.workstream_id, o.session_id, o.payload_json, o.source_event_seq, o.projection_generation FROM object_rows o JOIN projection_batch_ids b ON o.row_id = b.row_id";
-const SELECT_BATCH_OBJECT_ROWS_WITHOUT_SOURCE_FACTS: &str = "SELECT o.row_id, o.row_kind, o.row_class, o.object_family, o.object_kind, o.object_id, o.current_revision_id, o.lifecycle, o.epistemic, o.authority, o.publication_state, o.support_state, o.project_id, o.repository_id, o.worktree_id, o.task_id, o.workstream_id, o.session_id, o.payload_json, o.source_event_seq, o.projection_generation FROM object_rows o JOIN projection_batch_ids b ON o.row_id = b.row_id WHERE o.object_kind IS NULL OR o.object_kind NOT IN ('source_receipt', 'source_observation', 'evidence_surface')";
-const DELETE_ALL_REMOVED_OBJECTS: &str =
-    "DELETE FROM object_rows WHERE row_id NOT IN (SELECT row_id FROM projection_batch_ids)";
-const DELETE_FAMILY_REMOVED_OBJECTS: &str = "DELETE FROM object_rows WHERE object_kind = ?1 AND row_id NOT IN (SELECT row_id FROM projection_batch_ids)";
+const SELECT_OBJECT_BY_ID: &str = "\
+SELECT row_id, row_class, object_family, object_kind, object_id, current_revision_id, \
+lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
+worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, \
+projection_generation FROM object_rows WHERE row_id = ?1";
 const SELECT_ROUTE_SCOPE_OBJECTS: &str = concat!(
-    "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, ",
+    "SELECT row_id, row_class, object_family, object_kind, object_id, ",
     "current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, ",
     "project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, ",
-    "source_event_seq, projection_generation FROM object_rows WHERE row_kind = 'data' ",
-    "AND ((object_kind IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ",
+    "source_event_seq, projection_generation FROM object_rows ",
+    "WHERE ((object_kind IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ",
     "AND (task_id = ?10 OR repository_id = ?11 OR worktree_id = ?12)) OR object_kind = ?13) ",
     "ORDER BY row_id"
 );
 
 const SELECT_RELATION_ROWS: &str = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation FROM relation_rows ORDER BY row_id";
-const SELECT_RELATION_CHECKPOINT: &str = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation FROM relation_rows WHERE row_id = ?1";
 
 /// The closed object_kind set ordinary Search needs for its route closure.
 /// These are the same values the previous native predicate used; the query is
@@ -273,43 +262,32 @@ const NORMAL_SEARCH_ROUTE_SCOPE_KINDS: [&str; 9] = [
 ];
 const NORMAL_SEARCH_ROUTE_GLOBAL_KIND: &str = "work_checkpoint";
 
-/// Success proof for the physical SQLite state.  It binds the connection
-/// incarnation, the externally observed `data_version`, every family's
-/// successful commit epoch and the real committed checkpoints/generations.
+/// Success proof for the physical SQLite state. All four tables advance
+/// atomically in one SQLite transaction, so one commit epoch and one frontier
+/// bind the entire store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SqliteStamp {
     pub incarnation: u64,
     pub data_version: i64,
-    pub journal_epoch: u64,
-    pub objects_epoch: u64,
-    pub relations_epoch: u64,
-    pub search_epoch: u64,
+    pub commit_epoch: u64,
     pub frontier: u64,
-    pub object_checkpoint: u64,
-    pub object_generation: u64,
-    pub relation_checkpoint: u64,
-    pub search_checkpoint: u64,
-    pub search_generation: u64,
 }
 
-/// Validated physical rows already read by `SqliteState::open_for_writer` so
-/// the single startup sequence does not rescan the same unchanged tables.
+/// Validated startup summary read once during `SqliteState::open_for_writer`.
 pub(crate) struct StartupSqliteState {
-    pub(crate) stamp: SqliteStamp,
-    pub(crate) journal_rows: Option<Vec<JournalRow>>,
-    pub(crate) relation_rows: Option<Vec<RelationProjectionRow>>,
-    pub(crate) search_rows: Option<Vec<SearchProjectionRow>>,
+    pub(crate) journal_rows: Vec<JournalRow>,
+    pub(crate) meta_frontier: u64,
     pub(crate) object_rows_count: u64,
-    pub(crate) objects_checkpoint_valid: bool,
+    pub(crate) relation_rows_count: u64,
+    pub(crate) search_rows_count: u64,
 }
 
-/// Reconcile semantics preserved from the former native merge path.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ObjectReconcile {
-    pub recall: bool,
-    pub core: bool,
-    pub wiki: bool,
-    pub all: bool,
+/// Complete derived state committed atomically alongside `journal_events`.
+pub(crate) struct AtomicProjectionDelta<'a> {
+    pub(crate) objects: &'a [ObjectRow],
+    pub(crate) relations: &'a [RelationProjectionRow],
+    pub(crate) search: &'a [SearchProjectionRow],
+    pub(crate) frontier: u64,
 }
 
 /// Physical `(path, (device, inode))` identity of a held state file or root.
@@ -327,16 +305,8 @@ pub(crate) struct SqliteState {
     incarnation: u64,
     data_version: i64,
     data_version_known: bool,
-    journal_epoch: u64,
-    objects_epoch: u64,
-    relations_epoch: u64,
-    search_epoch: u64,
+    commit_epoch: u64,
     frontier: u64,
-    object_checkpoint: u64,
-    object_generation: u64,
-    relation_checkpoint: u64,
-    search_checkpoint: u64,
-    search_generation: u64,
     poisoned: bool,
     #[cfg(test)]
     faults: Faults,
@@ -481,7 +451,7 @@ impl SqliteState {
             return Err(StoreError::StoreCorrupt);
         }
         if fresh_file {
-            // Physical format, all four tables, FTS5 and secondary indexes publish in one transaction.
+            // Physical format, store_meta, all four tables, FTS5 and secondary indexes publish in one transaction.
             let transaction = connection
                 .unchecked_transaction()
                 .map_err(|_| StoreError::Io)?;
@@ -490,6 +460,15 @@ impl SqliteState {
                 .map_err(|_| StoreError::Io)?;
             transaction
                 .pragma_update(None, "user_version", USER_VERSION)
+                .map_err(|_| StoreError::Io)?;
+            transaction
+                .execute(CREATE_STORE_META_TABLE, [])
+                .map_err(|_| StoreError::Io)?;
+            transaction
+                .execute(
+                    "INSERT INTO store_meta (id, frontier, schema_version) VALUES (1, ?1, ?2)",
+                    params![0_u64.to_be_bytes().as_slice(), USER_VERSION],
+                )
                 .map_err(|_| StoreError::Io)?;
             transaction
                 .execute(CREATE_JOURNAL_TABLE, [])
@@ -533,31 +512,10 @@ impl SqliteState {
         let rows = read_all_rows(&connection)?;
         validate_journal_rows(&rows)?;
         let frontier = rows.last().map(|row| row.seq).unwrap_or(0);
-        let journal_empty = rows.is_empty();
-        let (object_rows_count, object_checkpoint, object_generation, objects_checkpoint_valid) = {
-            let object_rows = read_object_rows(&connection)?;
-            let count = u64::try_from(object_rows.len()).map_err(|_| StoreError::StoreCorrupt)?;
-            match object_checkpoint_from_rows(&object_rows) {
-                Ok((checkpoint, generation)) => (count, checkpoint, generation, true),
-                Err(_) => (count, 0, 0, false),
-            }
-        };
-        let relation_rows = read_relation_rows(&connection)?;
-        let relation_checkpoint = if relation_rows.is_empty() {
-            0
-        } else {
-            crate::relations::checkpoint_from_rows(&relation_rows)?
-        };
-        let search_rows = read_search_rows_internal(&connection, false)?;
-        let (search_checkpoint, search_generation) = if search_rows.is_empty() {
-            (0, 0)
-        } else {
-            let marker = search_rows
-                .iter()
-                .find(|row| row.row_id == SEARCH_CHECKPOINT_ID)
-                .ok_or(StoreError::StoreCorrupt)?;
-            (marker.source_event_seq, marker.projection_generation)
-        };
+        let meta_frontier = read_store_meta_frontier(&connection)?;
+        let object_rows_count = table_row_count(&connection, "object_rows")?;
+        let relation_rows_count = table_row_count(&connection, "relation_rows")?;
+        let search_rows_count = table_row_count(&connection, "search_rows")?;
         let data_version: i64 = connection
             .pragma_query_value(None, "data_version", |row| row.get(0))
             .map_err(|_| StoreError::StoreCorrupt)?;
@@ -570,36 +528,31 @@ impl SqliteState {
             incarnation: NEXT_INCARNATION.fetch_add(1, Ordering::Relaxed),
             data_version,
             data_version_known: true,
-            journal_epoch: if journal_empty { 0 } else { 1 },
-            objects_epoch: if object_rows_count == 0 { 0 } else { 1 },
-            relations_epoch: if relation_rows.is_empty() { 0 } else { 1 },
-            search_epoch: if search_rows.is_empty() { 0 } else { 1 },
+            commit_epoch: if rows.is_empty() && object_rows_count == 0 {
+                0
+            } else {
+                1
+            },
             frontier,
-            object_checkpoint,
-            object_generation,
-            relation_checkpoint,
-            search_checkpoint,
-            search_generation,
             poisoned: false,
             #[cfg(test)]
             faults: Faults::default(),
         };
         state.observe()?;
         state.revalidate()?;
-        let stamp = state.stamp()?;
+        let _ = state.stamp()?;
         let startup = StartupSqliteState {
-            stamp,
-            journal_rows: Some(rows),
-            relation_rows: Some(relation_rows),
-            search_rows: Some(search_rows),
+            journal_rows: rows,
+            meta_frontier,
             object_rows_count,
-            objects_checkpoint_valid,
+            relation_rows_count,
+            search_rows_count,
         };
         Ok((state, startup))
     }
 
-    /// A cloneable handle for the projection workers that run inside the
-    /// writer turn. Readers on their own connections use `StoreReadHandle`.
+    /// A cloneable handle for the writer turn. Readers on their own
+    /// connections use `StoreReadHandle`.
     pub(crate) fn handle(self) -> SqliteHandle {
         Arc::new(Mutex::new(self))
     }
@@ -620,21 +573,13 @@ impl SqliteState {
         Ok(SqliteStamp {
             incarnation: self.incarnation,
             data_version: self.data_version,
-            journal_epoch: self.journal_epoch,
-            objects_epoch: self.objects_epoch,
-            relations_epoch: self.relations_epoch,
-            search_epoch: self.search_epoch,
+            commit_epoch: self.commit_epoch,
             frontier: self.frontier,
-            object_checkpoint: self.object_checkpoint,
-            object_generation: self.object_generation,
-            relation_checkpoint: self.relation_checkpoint,
-            search_checkpoint: self.search_checkpoint,
-            search_generation: self.search_generation,
         })
     }
 
     /// Compare a previously captured stamp against the live physical state.
-    /// Any identity, external-commit, epoch or checkpoint difference fails
+    /// Any identity, external-commit, epoch or frontier difference fails
     /// closed; callers must not re-stamp their way past it.
     #[cfg(test)]
     pub(crate) fn validate_stamp(&mut self, stamp: &SqliteStamp) -> Result<(), StoreError> {
@@ -645,19 +590,12 @@ impl SqliteState {
         Ok(())
     }
 
-    // Journal family
-
-    pub(crate) fn journal_epoch(&self) -> u64 {
-        self.journal_epoch
+    pub(crate) fn commit_epoch(&self) -> u64 {
+        self.commit_epoch
     }
 
-    pub(crate) fn objects_epoch(&self) -> u64 {
-        self.objects_epoch
-    }
-
-    #[cfg(test)]
-    pub(crate) fn relations_epoch(&self) -> u64 {
-        self.relations_epoch
+    pub(crate) fn meta_frontier(&self) -> Result<u64, StoreError> {
+        self.with_connection(read_store_meta_frontier)
     }
 
     pub(crate) fn rows(&self) -> Result<Vec<JournalRow>, StoreError> {
@@ -888,22 +826,6 @@ impl SqliteState {
         })
     }
 
-    pub(crate) fn rows_after(&self, seq: u64) -> Result<Vec<JournalRow>, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(SELECT_ROWS_AFTER)
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut queried = statement
-                .query(params![seq.to_be_bytes().as_slice()])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut rows = Vec::new();
-            while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-                rows.push(journal_row_from_sql(sql_row)?);
-            }
-            Ok(rows)
-        })
-    }
-
     pub(crate) fn rows_page(
         &self,
         after: u64,
@@ -927,22 +849,47 @@ impl SqliteState {
         })
     }
 
-    /// Append one complete command in a single immediate transaction. This
-    /// call is the caller's physical durability boundary: it returns only
-    /// after COMMIT succeeded or poisons the handle for an uncertain result.
-    pub(crate) fn append_command_rows(&mut self, rows: &[JournalRow]) -> Result<(), StoreError> {
+    /// Commit journal rows and all derived object, relation, and search deltas
+    /// together with `store_meta.frontier` in ONE atomic `BEGIN IMMEDIATE`
+    /// SQLite transaction. Returns only after COMMIT succeeded, or poisons the
+    /// handle on an uncertain commit/rollback result.
+    pub(crate) fn commit_atomic_delta(
+        &mut self,
+        journal_rows: &[JournalRow],
+        delta: &AtomicProjectionDelta<'_>,
+    ) -> Result<(), StoreError> {
         self.ensure_usable()?;
         self.revalidate()?;
         self.observe()?;
-        if rows.is_empty() {
-            return Err(StoreError::InvalidInput);
+        if !journal_rows.is_empty() {
+            let first = journal_rows.first().ok_or(StoreError::StoreCorrupt)?.seq;
+            let last = journal_rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
+            if first.checked_add(journal_rows.len() as u64 - 1) != Some(last)
+                || journal_rows
+                    .windows(2)
+                    .any(|pair| pair[0].seq >= pair[1].seq)
+                || last != delta.frontier
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
         }
-        let last = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
-        let first = rows.first().ok_or(StoreError::StoreCorrupt)?.seq;
-        if first.checked_add(rows.len() as u64 - 1) != Some(last)
-            || rows.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
-        {
-            return Err(StoreError::StoreCorrupt);
+        for row in delta.objects {
+            row.validate()?;
+            if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        for row in delta.relations {
+            row.validate()?;
+            if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        for row in delta.search {
+            row.validate()?;
+            if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
         }
         #[cfg(test)]
         let fail_after_first_insert = self.faults.fail_after_first_insert;
@@ -963,9 +910,6 @@ impl SqliteState {
             .map_err(|_| StoreError::Io)?;
         let mut poison = false;
         let outcome: Result<(), StoreError> = (|| {
-            // The write lock is held now; re-check the real root, database and
-            // sidecar identity plus this connection's external data_version
-            // before the first physical change.
             revalidate_physical(&directory.0, directory.1, &file.0, file.1)?;
             let observed: i64 = connection
                 .pragma_query_value(None, "data_version", |row| row.get(0))
@@ -973,7 +917,7 @@ impl SqliteState {
             if !data_version_known || observed != data_version {
                 return Err(StoreError::StoreCorrupt);
             }
-            for (index, row) in rows.iter().enumerate() {
+            for (index, row) in journal_rows.iter().enumerate() {
                 #[cfg(test)]
                 let injected = index == 0 && fail_after_first_insert;
                 #[cfg(not(test))]
@@ -1017,13 +961,22 @@ impl SqliteState {
                     )
                     .map_err(precommit_error)?;
             }
+            sync_object_rows(connection, delta.objects)?;
+            sync_relation_rows(connection, delta.relations)?;
+            sync_search_rows(connection, delta.search)?;
+            let updated = connection
+                .execute(
+                    "UPDATE store_meta SET frontier = ?1 WHERE id = 1",
+                    params![delta.frontier.to_be_bytes().as_slice()],
+                )
+                .map_err(precommit_error)?;
+            if updated != 1 {
+                return Err(StoreError::StoreCorrupt);
+            }
             Ok(())
         })();
         match outcome {
             Ok(()) if fail_commit => {
-                // Models an uncertain COMMIT outcome: the caller must treat the
-                // ACK as lost, this handle is poisoned, and a reopened handle
-                // decides the actual outcome through persisted replay.
                 let _ = connection.execute_batch("ROLLBACK");
                 poison = true;
             }
@@ -1047,27 +1000,21 @@ impl SqliteState {
         if self.after_commit().is_err() {
             return Err(self.poison());
         }
-        self.journal_epoch = self.journal_epoch.saturating_add(1);
-        self.frontier = last;
+        self.commit_epoch = self.commit_epoch.saturating_add(1);
+        self.frontier = delta.frontier;
         Ok(())
     }
 
-    /// Test-only fault injection: advance the persisted objects checkpoint
-    /// without any projection, so consumers must detect the logical gap.
+    /// Test-only fault injection: advance `store_meta.frontier` without a
+    /// matching journal commit so consumers must detect the logical gap.
     #[cfg(test)]
-    pub(crate) fn advance_object_checkpoint_for_test(&mut self) -> Result<(), StoreError> {
+    pub(crate) fn set_meta_frontier_for_test(&mut self, frontier: u64) -> Result<(), StoreError> {
         self.ensure_usable()?;
         let connection = self.connection.as_mut().ok_or(StoreError::Io)?;
         let changed = connection
             .execute(
-                "UPDATE object_rows SET source_event_seq = ?1 WHERE row_id = ?2",
-                params![
-                    self.object_checkpoint
-                        .saturating_add(1)
-                        .to_be_bytes()
-                        .as_slice(),
-                    crate::objects::OBJECTS_CHECKPOINT_ID
-                ],
+                "UPDATE store_meta SET frontier = ?1 WHERE id = 1",
+                params![frontier.to_be_bytes().as_slice()],
             )
             .map_err(|_| StoreError::Io)?;
         if changed != 1 {
@@ -1075,7 +1022,6 @@ impl SqliteState {
         }
         self.data_version_known = false;
         self.observe()?;
-        self.object_checkpoint = self.object_checkpoint.saturating_add(1);
         Ok(())
     }
 
@@ -1092,8 +1038,6 @@ impl SqliteState {
         transaction.commit().map_err(|_| StoreError::Io)?;
         self.data_version_known = false;
         self.observe()?;
-        self.object_checkpoint = 0;
-        self.object_generation = 0;
         Ok(())
     }
 
@@ -1162,7 +1106,7 @@ impl SqliteState {
         combined.extend_from_slice(rows);
         combined.sort_by_key(|row| row.seq);
         self.overwrite_rows_for_test(&combined)?;
-        self.journal_epoch = self.journal_epoch.saturating_add(1);
+        self.commit_epoch = self.commit_epoch.saturating_add(1);
         Ok(())
     }
 
@@ -1213,24 +1157,15 @@ impl SqliteState {
         self.with_connection(|connection| read_object_row(connection, reference))
     }
 
-    pub(crate) fn object_rows_without_source_facts(&self) -> Result<Vec<ObjectRow>, StoreError> {
-        self.with_connection(read_object_rows_without_source_facts)
-    }
-
     pub(crate) fn search_object_rows(
         &self,
-        source_prefix_proven: bool,
         cancelled: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Vec<ObjectRow>, StoreError> {
         let flag = Arc::clone(cancelled);
         let stop = move || flag.load(Ordering::SeqCst) || Instant::now() >= deadline;
         let check = || if stop() { Err(StoreError::Io) } else { Ok(()) };
-        let query = if source_prefix_proven {
-            SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS
-        } else {
-            SELECT_OBJECT_ROWS
-        };
+        let query = SELECT_OBJECT_ROWS;
         self.with_connection(|connection| {
             check()?;
             connection
@@ -1245,11 +1180,6 @@ impl SqliteState {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn object_checkpoint(&self) -> (u64, u64) {
-        (self.object_checkpoint, self.object_generation)
-    }
-
     /// Test-only raw upsert of one object row without validation, so consumers
     /// must detect a malformed row themselves.
     #[cfg(test)]
@@ -1261,19 +1191,8 @@ impl SqliteState {
         transaction.commit().map_err(|_| StoreError::Io)?;
         self.data_version_known = false;
         self.observe()?;
-        self.objects_epoch = self.objects_epoch.saturating_add(1);
+        self.commit_epoch = self.commit_epoch.saturating_add(1);
         Ok(())
-    }
-
-    pub(crate) fn object_row_count(&self) -> Result<u64, StoreError> {
-        self.with_connection(|connection| {
-            connection
-                .query_row("SELECT COUNT(*) FROM object_rows", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(|_| StoreError::StoreCorrupt)
-                .and_then(|count| u64::try_from(count).map_err(|_| StoreError::StoreCorrupt))
-        })
     }
 
     pub(crate) fn rows_until(&self, frontier: u64) -> Result<Vec<JournalRow>, StoreError> {
@@ -1296,30 +1215,6 @@ impl SqliteState {
                 rows.push(journal_row_from_sql(sql_row)?);
             }
             Ok(rows)
-        })
-    }
-
-    /// Lightweight diagnostics read of the checkpoint row only; it validates
-    /// the row but never repairs the table.
-    pub(crate) fn object_checkpoint_row(&self) -> Result<Option<(u64, u64)>, StoreError> {
-        self.with_connection(read_object_checkpoint)
-    }
-
-    /// Lightweight diagnostics read of the relation checkpoint row only.
-    pub(crate) fn relation_checkpoint_row(&self) -> Result<Option<(u64, u64)>, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(SELECT_RELATION_CHECKPOINT)
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut queried = statement
-                .query(params![RELATIONS_CHECKPOINT_ID])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? else {
-                return Ok(None);
-            };
-            let row = relation_row_from_sql(sql_row)?;
-            row.validate()?;
-            Ok(Some((row.source_event_seq, row.projection_generation)))
         })
     }
 
@@ -1369,313 +1264,16 @@ impl SqliteState {
         })
     }
 
-    /// Commit one objects projection delta. The batch contains every row the
-    /// reconcile predicates protect (the existing reducer already includes the
-    /// full touched family), the checkpoint row is always part of it, and the
-    /// rows, deletions and checkpoint land in one transaction. A commit with
-    /// no real row change does not advance the family epoch.
-    pub(crate) fn commit_object_rows(
-        &mut self,
-        batch: &[ObjectRow],
-        reconcile: ObjectReconcile,
-        checkpoint: &ObjectRow,
-    ) -> Result<(), StoreError> {
-        self.commit_object_rows_inner(batch, reconcile, checkpoint, None)
-    }
-
-    pub(crate) fn commit_object_rows_with_source_prefix(
-        &mut self,
-        batch: &[ObjectRow],
-        reconcile: ObjectReconcile,
-        checkpoint: &ObjectRow,
-        source_prefix_checkpoint: u64,
-    ) -> Result<(), StoreError> {
-        self.commit_object_rows_inner(batch, reconcile, checkpoint, Some(source_prefix_checkpoint))
-    }
-
-    fn commit_object_rows_inner(
-        &mut self,
-        batch: &[ObjectRow],
-        reconcile: ObjectReconcile,
-        checkpoint: &ObjectRow,
-        source_prefix_checkpoint: Option<u64>,
-    ) -> Result<(), StoreError> {
-        self.ensure_usable()?;
-        self.revalidate()?;
-        self.observe()?;
-        if batch.is_empty() || checkpoint.row_id != OBJECTS_CHECKPOINT_ID {
-            return Err(StoreError::StoreCorrupt);
-        }
-        for row in batch {
-            row.validate()?;
-        }
-        checkpoint.validate()?;
-        let (directory, file) = self.held_identity()?;
-        let data_version = self.data_version;
-        let data_version_known = self.data_version_known;
-        let connection = self.connection.as_ref().ok_or(StoreError::Io)?;
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|_| StoreError::Io)?;
-        let mut poison = false;
-        let outcome: Result<bool, StoreError> = (|| {
-            revalidate_physical(&directory.0, directory.1, &file.0, file.1)?;
-            let observed: i64 = connection
-                .pragma_query_value(None, "data_version", |row| row.get(0))
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            if !data_version_known || observed != data_version {
-                return Err(StoreError::StoreCorrupt);
-            }
-            begin_batch_table(connection)?;
-            for row in batch {
-                insert_batch_id(connection, &row.row_id)?;
-            }
-            let existing = {
-                let mut statement = connection
-                    .prepare(if source_prefix_checkpoint.is_some() {
-                        SELECT_BATCH_OBJECT_ROWS_WITHOUT_SOURCE_FACTS
-                    } else {
-                        SELECT_BATCH_OBJECT_ROWS
-                    })
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                let mut queried = statement.query([]).map_err(|_| StoreError::StoreCorrupt)?;
-                let mut rows = Vec::new();
-                while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-                    rows.push(object_row_from_sql(sql_row)?);
-                }
-                rows
-            };
-            let existing_by_id = existing
-                .iter()
-                .map(|row| (row.row_id.as_str(), row))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let mut changed = Vec::new();
-            for row in batch {
-                if source_prefix_checkpoint.is_some_and(|frontier| {
-                    row.source_event_seq <= frontier
-                        && matches!(
-                            row.object_kind.as_deref(),
-                            Some("source_receipt" | "source_observation" | "evidence_surface")
-                        )
-                }) {
-                    continue;
-                }
-                if existing_by_id.get(row.row_id.as_str()).copied() != Some(row) {
-                    changed.push(row);
-                }
-            }
-            let mut removed = 0_usize;
-            if reconcile.all {
-                removed += connection
-                    .execute(DELETE_ALL_REMOVED_OBJECTS, [])
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-            } else {
-                for family in reconcile_families(&reconcile) {
-                    removed += connection
-                        .execute(DELETE_FAMILY_REMOVED_OBJECTS, params![family])
-                        .map_err(|_| StoreError::StoreCorrupt)?;
-                }
-            }
-            for row in &changed {
-                upsert_object_row(connection, row)?;
-            }
-            end_batch_table(connection)?;
-            Ok(changed.is_empty() && removed == 0)
-        })();
-        match outcome {
-            Ok(true) => {
-                // No physical delta: roll the empty bookkeeping transaction
-                // back explicitly and leave the family epoch untouched.
-                let rollback = connection.execute_batch("ROLLBACK");
-                let autocommit = connection.is_autocommit();
-                if rollback.is_err() || !autocommit {
-                    return Err(self.poison());
-                }
-                return Ok(());
-            }
-            Ok(false) => {
-                if connection.execute_batch("COMMIT").is_err() {
-                    poison = true;
-                }
-            }
-            Err(error) => {
-                let rollback = connection.execute_batch("ROLLBACK");
-                if rollback.is_err() || !connection.is_autocommit() {
-                    poison = true;
-                } else {
-                    return Err(error);
-                }
-            }
-        }
-        if poison {
-            return Err(self.poison());
-        }
-        if self.after_commit().is_err() {
-            return Err(self.poison());
-        }
-        self.objects_epoch = self.objects_epoch.saturating_add(1);
-        self.object_checkpoint = checkpoint.source_event_seq;
-        self.object_generation = checkpoint.projection_generation;
-        Ok(())
-    }
-
     // Relations family
 
     pub(crate) fn relation_rows(&self) -> Result<Vec<RelationProjectionRow>, StoreError> {
         self.with_connection(read_relation_rows)
     }
 
-    #[cfg(test)]
-    pub(crate) fn relation_checkpoint(&self) -> u64 {
-        self.relation_checkpoint
-    }
-
-    pub(crate) fn commit_relation_rows(
-        &mut self,
-        changed: &[RelationProjectionRow],
-        removed: &[String],
-        checkpoint: &RelationProjectionRow,
-    ) -> Result<(), StoreError> {
-        self.ensure_usable()?;
-        self.revalidate()?;
-        self.observe()?;
-        if checkpoint.row_id != RELATIONS_CHECKPOINT_ID {
-            return Err(StoreError::StoreCorrupt);
-        }
-        for row in changed {
-            row.validate()?;
-        }
-        checkpoint.validate()?;
-        let (directory, file) = self.held_identity()?;
-        let data_version = self.data_version;
-        let data_version_known = self.data_version_known;
-        let connection = self.connection.as_ref().ok_or(StoreError::Io)?;
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|_| StoreError::Io)?;
-        let mut poison = false;
-        let outcome: Result<bool, StoreError> = (|| {
-            revalidate_physical(&directory.0, directory.1, &file.0, file.1)?;
-            let observed: i64 = connection
-                .pragma_query_value(None, "data_version", |row| row.get(0))
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            if !data_version_known || observed != data_version {
-                return Err(StoreError::StoreCorrupt);
-            }
-            for row in changed {
-                upsert_relation_row(connection, row)?;
-            }
-            for row_id in removed {
-                connection
-                    .execute(
-                        "DELETE FROM relation_rows WHERE row_id = ?1",
-                        params![row_id],
-                    )
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-            }
-            Ok(changed.is_empty() && removed.is_empty())
-        })();
-        match outcome {
-            Ok(true) => {
-                // No physical delta: roll the empty transaction back
-                // explicitly and leave the family epoch untouched.
-                let rollback = connection.execute_batch("ROLLBACK");
-                let autocommit = connection.is_autocommit();
-                if rollback.is_err() || !autocommit {
-                    return Err(self.poison());
-                }
-                return Ok(());
-            }
-            Ok(false) => {
-                if connection.execute_batch("COMMIT").is_err() {
-                    poison = true;
-                }
-            }
-            Err(error) => {
-                let rollback = connection.execute_batch("ROLLBACK");
-                if rollback.is_err() || !connection.is_autocommit() {
-                    poison = true;
-                } else {
-                    return Err(error);
-                }
-            }
-        }
-        if poison {
-            return Err(self.poison());
-        }
-        if self.after_commit().is_err() {
-            return Err(self.poison());
-        }
-        self.relations_epoch = self.relations_epoch.saturating_add(1);
-        self.relation_checkpoint = checkpoint.source_event_seq;
-        Ok(())
-    }
-
-    /// Verify a committed relation delta by checking exact total row count,
-    /// reading back and validating every upserted row, and confirming every
-    /// deleted row_id is absent.
-    pub(crate) fn verify_relation_delta(
-        &mut self,
-        changed: &[RelationProjectionRow],
-        removed: &[String],
-        expected_count: usize,
-    ) -> Result<bool, StoreError> {
-        self.ensure_usable()?;
-        self.revalidate()?;
-        self.observe()?;
-        let connection = self.connection.as_ref().ok_or(StoreError::Io)?;
-        let count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM relation_rows", [], |row| row.get(0))
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        if usize::try_from(count).map_err(|_| StoreError::StoreCorrupt)? != expected_count {
-            return Ok(false);
-        }
-        let mut statement = connection
-            .prepare(SELECT_RELATION_CHECKPOINT)
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        for expected in changed {
-            let mut queried = statement
-                .query(params![&expected.row_id])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? else {
-                return Ok(false);
-            };
-            let row = relation_row_from_sql(sql_row)?;
-            row.validate()?;
-            if row != *expected {
-                return Ok(false);
-            }
-            if queried
-                .next()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .is_some()
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        }
-        for row_id in removed {
-            let mut queried = statement
-                .query(params![row_id])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            if queried
-                .next()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .is_some()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     // Search family
 
     pub(crate) fn search_rows(&self) -> Result<Vec<SearchProjectionRow>, StoreError> {
-        self.with_connection(|connection| read_search_rows_internal(connection, true))
-    }
-
-    pub(crate) fn search_checkpoint_row(&self) -> Result<Option<(u64, u64)>, StoreError> {
-        self.with_connection(read_search_checkpoint_optional)
+        self.with_connection(read_search_rows_internal)
     }
 
     #[cfg(test)]
@@ -1702,13 +1300,22 @@ impl SqliteState {
         transaction.commit().map_err(|_| StoreError::Io)?;
         self.data_version_known = false;
         self.observe()?;
-        self.search_checkpoint = 0;
-        self.search_generation = 0;
         Ok(())
     }
 
     pub(crate) fn search_fts_present(&self) -> Result<bool, StoreError> {
         self.with_connection(search_fts_present_ro)
+    }
+
+    pub(crate) fn search_fts_matches_rows(&self) -> Result<bool, StoreError> {
+        self.with_connection(|connection| {
+            if !search_fts_present_ro(connection)? {
+                return Ok(false);
+            }
+            let search_count = table_row_count(connection, "search_rows")?;
+            let fts_count = table_row_count(connection, "search_fts")?;
+            Ok(search_count == fts_count)
+        })
     }
 
     pub(crate) fn optimize_database(&self) -> Result<(), StoreError> {
@@ -1717,135 +1324,6 @@ impl SqliteState {
                 .execute_batch("PRAGMA optimize")
                 .map_err(|_| StoreError::Io)
         })
-    }
-
-    pub(crate) fn commit_search_rows(
-        &mut self,
-        changed: &[SearchProjectionRow],
-        removed: &[String],
-        checkpoint: &SearchProjectionRow,
-    ) -> Result<(), StoreError> {
-        self.ensure_usable()?;
-        self.revalidate()?;
-        self.observe()?;
-        if checkpoint.row_id != SEARCH_CHECKPOINT_ID {
-            return Err(StoreError::StoreCorrupt);
-        }
-        for row in changed {
-            row.validate()?;
-        }
-        checkpoint.validate()?;
-        let (directory, file) = self.held_identity()?;
-        let data_version = self.data_version;
-        let data_version_known = self.data_version_known;
-        let connection = self.connection.as_ref().ok_or(StoreError::Io)?;
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|_| StoreError::Io)?;
-        let mut poison = false;
-        let outcome: Result<bool, StoreError> = (|| {
-            revalidate_physical(&directory.0, directory.1, &file.0, file.1)?;
-            let observed: i64 = connection
-                .pragma_query_value(None, "data_version", |row| row.get(0))
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            if !data_version_known || observed != data_version {
-                return Err(StoreError::StoreCorrupt);
-            }
-            for row_id in removed {
-                delete_search_row(connection, row_id)?;
-            }
-            for row in changed {
-                upsert_search_row(connection, row)?;
-            }
-            Ok(changed.is_empty() && removed.is_empty())
-        })();
-        match outcome {
-            Ok(true) => {
-                let rollback = connection.execute_batch("ROLLBACK");
-                let autocommit = connection.is_autocommit();
-                if rollback.is_err() || !autocommit {
-                    return Err(self.poison());
-                }
-                return Ok(());
-            }
-            Ok(false) => {
-                if connection.execute_batch("COMMIT").is_err() {
-                    poison = true;
-                }
-            }
-            Err(error) => {
-                let rollback = connection.execute_batch("ROLLBACK");
-                if rollback.is_err() || !connection.is_autocommit() {
-                    poison = true;
-                } else {
-                    return Err(error);
-                }
-            }
-        }
-        if poison {
-            return Err(self.poison());
-        }
-        if self.after_commit().is_err() {
-            return Err(self.poison());
-        }
-        self.search_epoch = self.search_epoch.saturating_add(1);
-        self.search_checkpoint = checkpoint.source_event_seq;
-        self.search_generation = checkpoint.projection_generation;
-        Ok(())
-    }
-
-    pub(crate) fn verify_search_delta(
-        &mut self,
-        changed: &[SearchProjectionRow],
-        removed: &[String],
-        expected_count: usize,
-    ) -> Result<bool, StoreError> {
-        self.ensure_usable()?;
-        self.revalidate()?;
-        self.observe()?;
-        let connection = self.connection.as_ref().ok_or(StoreError::Io)?;
-        let count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM search_rows", [], |row| row.get(0))
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        if usize::try_from(count).map_err(|_| StoreError::StoreCorrupt)? != expected_count {
-            return Ok(false);
-        }
-        let mut statement = connection
-            .prepare(SELECT_SEARCH_BY_ID)
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        for expected in changed {
-            let mut queried = statement
-                .query(params![&expected.row_id])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? else {
-                return Ok(false);
-            };
-            let row = search_row_from_sql(sql_row)?;
-            row.validate()?;
-            if row != *expected {
-                return Ok(false);
-            }
-            if queried
-                .next()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .is_some()
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        }
-        for row_id in removed {
-            let mut queried = statement
-                .query(params![row_id])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            if queried
-                .next()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .is_some()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     // Lifecycle and identity
@@ -1884,7 +1362,7 @@ impl SqliteState {
     /// Terminal actor close: invalidate the state and drop the actual SQLite
     /// connection without requiring a WAL checkpoint, so a third-party reader
     /// that keeps the WAL busy cannot block actor shutdown. The invalidation
-    /// also stops any cloned `ProjectionWorker` handle from writing after the
+    /// also stops any cloned SQLite handle from writing after the
     /// connection is gone.
     pub(crate) fn close_connection(&mut self) -> Result<(), StoreError> {
         self.poisoned = true;
@@ -2019,58 +1497,100 @@ fn revalidate_physical(
     Ok(())
 }
 
-fn reconcile_families(reconcile: &ObjectReconcile) -> Vec<&'static str> {
-    let mut families = Vec::new();
-    if reconcile.recall {
-        families.push(crate::projections::RECALL_TRIGGER_INDEX_KIND);
+fn sync_object_rows(connection: &Connection, expected: &[ObjectRow]) -> Result<(), StoreError> {
+    let existing = read_object_rows(connection)?;
+    let existing_by_id = existing
+        .iter()
+        .map(|row| (row.row_id.as_str(), row))
+        .collect::<BTreeMap<_, _>>();
+    let expected_ids = expected
+        .iter()
+        .map(|row| row.row_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for row in &existing {
+        if !expected_ids.contains(row.row_id.as_str()) {
+            connection
+                .execute(
+                    "DELETE FROM object_rows WHERE row_id = ?1",
+                    params![&row.row_id],
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+        }
     }
-    if reconcile.core {
-        families.push(crate::projections::CORE_INDEX_KIND);
+    for row in expected {
+        if existing_by_id.get(row.row_id.as_str()).copied() != Some(row) {
+            upsert_object_row(connection, row)?;
+        }
     }
-    if reconcile.wiki {
-        families.push(crate::projections::WIKI_INDEX_KIND);
-    }
-    families
-}
-
-fn begin_batch_table(transaction: &Connection) -> Result<(), StoreError> {
-    transaction
-        .execute(
-            "CREATE TEMP TABLE IF NOT EXISTS projection_batch_ids (row_id TEXT PRIMARY KEY) WITHOUT ROWID",
-            [],
-        )
-        .map_err(|_| StoreError::Io)?;
-    transaction
-        .execute("DELETE FROM projection_batch_ids", [])
-        .map_err(|_| StoreError::Io)?;
     Ok(())
 }
 
-fn end_batch_table(transaction: &Connection) -> Result<(), StoreError> {
-    transaction
-        .execute("DELETE FROM projection_batch_ids", [])
-        .map_err(|_| StoreError::Io)?;
+fn sync_relation_rows(
+    connection: &Connection,
+    expected: &[RelationProjectionRow],
+) -> Result<(), StoreError> {
+    let existing = read_relation_rows(connection)?;
+    let existing_by_id = existing
+        .iter()
+        .map(|row| (row.row_id.as_str(), row))
+        .collect::<BTreeMap<_, _>>();
+    let expected_ids = expected
+        .iter()
+        .map(|row| row.row_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for row in &existing {
+        if !expected_ids.contains(row.row_id.as_str()) {
+            connection
+                .execute(
+                    "DELETE FROM relation_rows WHERE row_id = ?1",
+                    params![&row.row_id],
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+        }
+    }
+    for row in expected {
+        if existing_by_id.get(row.row_id.as_str()).copied() != Some(row) {
+            upsert_relation_row(connection, row)?;
+        }
+    }
     Ok(())
 }
 
-fn insert_batch_id(transaction: &Connection, row_id: &str) -> Result<(), StoreError> {
-    transaction
-        .execute(
-            "INSERT OR IGNORE INTO projection_batch_ids (row_id) VALUES (?1)",
-            params![row_id],
-        )
-        .map_err(|_| StoreError::Io)?;
+fn sync_search_rows(
+    connection: &Connection,
+    expected: &[SearchProjectionRow],
+) -> Result<(), StoreError> {
+    let existing = read_search_rows_internal(connection)?;
+    let existing_by_id = existing
+        .iter()
+        .map(|row| (row.row_id.as_str(), row))
+        .collect::<BTreeMap<_, _>>();
+    let expected_ids = expected
+        .iter()
+        .map(|row| row.row_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for row in &existing {
+        if !expected_ids.contains(row.row_id.as_str()) {
+            delete_search_row(connection, &row.row_id)?;
+        }
+    }
+    for row in expected {
+        if existing_by_id.get(row.row_id.as_str()).copied() != Some(row) {
+            upsert_search_row(connection, row)?;
+        }
+    }
     Ok(())
 }
 
 fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), StoreError> {
     transaction
         .execute(
-            "INSERT INTO object_rows (row_id, row_kind, row_class, object_family, object_kind, object_id, \
+            "INSERT INTO object_rows (row_id, row_class, object_family, object_kind, object_id, \
              current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, \
              project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, \
-             source_event_seq, projection_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) \
-             ON CONFLICT(row_id) DO UPDATE SET row_kind = excluded.row_kind, row_class = excluded.row_class, \
+             source_event_seq, projection_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
+            ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) \
+             ON CONFLICT(row_id) DO UPDATE SET row_class = excluded.row_class, \
              object_family = excluded.object_family, object_kind = excluded.object_kind, object_id = excluded.object_id, \
              current_revision_id = excluded.current_revision_id, lifecycle = excluded.lifecycle, epistemic = excluded.epistemic, \
              authority = excluded.authority, publication_state = excluded.publication_state, support_state = excluded.support_state, \
@@ -2080,7 +1600,6 @@ fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), St
              projection_generation = excluded.projection_generation",
             params![
                 row.row_id,
-                row.row_kind.as_str(),
                 row.row_class.map(ObjectRowClass::as_str),
                 row.object_family.map(ObjectFamily::as_str),
                 row.object_kind,
@@ -2227,15 +1746,13 @@ fn upsert_search_row(
             |sql_row| sql_row.get(0),
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
-    if row.row_variant != "checkpoint" {
-        let normalized = crate::fts::normalize_index_text(&row.text);
-        transaction
-            .execute(
-                "INSERT INTO search_fts (rowid, text_fts) VALUES (?1, ?2)",
-                params![rowid, normalized],
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-    }
+    let normalized = crate::fts::normalize_index_text(&row.text);
+    transaction
+        .execute(
+            "INSERT INTO search_fts (rowid, text_fts) VALUES (?1, ?2)",
+            params![rowid, normalized],
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?;
     Ok(())
 }
 
@@ -2258,13 +1775,11 @@ fn precommit_error(error: rusqlite::Error) -> StoreError {
 /// short read-only connection. Used by backup/restore verification so the
 /// copy is never opened as a writer.
 pub(crate) struct VerifiedSqliteState {
+    pub(crate) frontier: u64,
     pub(crate) rows: Vec<JournalRow>,
     pub(crate) objects: Vec<ObjectRow>,
-    pub(crate) object_checkpoint: (u64, u64),
     pub(crate) relations: Vec<RelationProjectionRow>,
-    pub(crate) relation_checkpoint: (u64, u64),
     pub(crate) search: Vec<SearchProjectionRow>,
-    pub(crate) search_checkpoint: (u64, u64),
 }
 
 fn open_immutable_connection(
@@ -2342,47 +1857,35 @@ pub(crate) fn verify_store_database(native_dir: &Path) -> Result<VerifiedSqliteS
     let connection = open_immutable_connection(native_dir, true)?;
     validate_read_header(&connection)?;
     validate_physical_schema(&connection)?;
+    let meta_frontier = read_store_meta_frontier(&connection)?;
     let rows = read_all_rows(&connection)?;
     validate_journal_rows(&rows)?;
+    let frontier = rows.last().map(|row| row.seq).unwrap_or(0);
+    if meta_frontier != frontier {
+        return Err(StoreError::StoreCorrupt);
+    }
     let objects = read_object_rows(&connection)?;
-    let object_checkpoint = object_checkpoint_from_rows(&objects)?;
+    if objects.iter().any(|row| row.source_event_seq > frontier) {
+        return Err(StoreError::StoreCorrupt);
+    }
     let relations = read_relation_rows(&connection)?;
-    let relation_checkpoint = if relations.is_empty() {
-        (0, 0)
-    } else {
-        let row = relations
-            .iter()
-            .find(|row| row.row_id == RELATIONS_CHECKPOINT_ID)
-            .ok_or(StoreError::StoreCorrupt)?;
-        (row.source_event_seq, row.projection_generation)
-    };
-    let search = read_search_rows_internal(&connection, true)?;
-    let search_marker = search
-        .iter()
-        .find(|row| row.row_id == SEARCH_CHECKPOINT_ID)
-        .ok_or(StoreError::StoreCorrupt)?;
-    let search_checkpoint = (
-        search_marker.source_event_seq,
-        search_marker.projection_generation,
-    );
-    let expected_fts_rows = search
-        .iter()
-        .filter(|row| row.row_variant != "checkpoint")
-        .count();
-    let fts_count: i64 = connection
-        .query_row("SELECT COUNT(*) FROM search_fts", [], |row| row.get(0))
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if usize::try_from(fts_count).map_err(|_| StoreError::StoreCorrupt)? != expected_fts_rows {
+    if relations.iter().any(|row| row.source_event_seq > frontier) {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let search = read_search_rows_internal(&connection)?;
+    if search.iter().any(|row| row.source_event_seq > frontier) {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let fts_count = table_row_count(&connection, "search_fts")?;
+    if usize::try_from(fts_count).map_err(|_| StoreError::StoreCorrupt)? != search.len() {
         return Err(StoreError::StoreCorrupt);
     }
     Ok(VerifiedSqliteState {
+        frontier,
         rows,
         objects,
-        object_checkpoint,
         relations,
-        relation_checkpoint,
         search,
-        search_checkpoint,
     })
 }
 
@@ -2401,6 +1904,40 @@ pub(crate) fn validate_read_header(connection: &Connection) -> Result<(), StoreE
     Ok(())
 }
 
+pub(crate) fn read_store_meta_frontier(connection: &Connection) -> Result<u64, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT frontier, schema_version FROM store_meta WHERE id = 1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = statement.query([]).map_err(|_| StoreError::StoreCorrupt)?;
+    let row = rows
+        .next()
+        .map_err(|_| StoreError::StoreCorrupt)?
+        .ok_or(StoreError::StoreCorrupt)?;
+    let blob: Vec<u8> = sql_value(row, 0)?;
+    let schema_version: i64 = sql_value(row, 1)?;
+    if schema_version != USER_VERSION {
+        return Err(StoreError::StoreCorrupt);
+    }
+    if rows.next().map_err(|_| StoreError::StoreCorrupt)?.is_some() {
+        return Err(StoreError::StoreCorrupt);
+    }
+    seq_from_blob(&blob)
+}
+
+fn table_row_count(connection: &Connection, table: &str) -> Result<u64, StoreError> {
+    let sql = match table {
+        "object_rows" => "SELECT COUNT(*) FROM object_rows",
+        "relation_rows" => "SELECT COUNT(*) FROM relation_rows",
+        "search_rows" => "SELECT COUNT(*) FROM search_rows",
+        "search_fts" => "SELECT COUNT(*) FROM search_fts",
+        _ => return Err(StoreError::InvalidInput),
+    };
+    let count: i64 = connection
+        .query_row(sql, [], |row| row.get(0))
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    u64::try_from(count).map_err(|_| StoreError::StoreCorrupt)
+}
+
 pub(crate) fn search_fts_present_ro(connection: &Connection) -> Result<bool, StoreError> {
     let sql: Option<String> = connection
         .query_row(
@@ -2413,54 +1950,23 @@ pub(crate) fn search_fts_present_ro(connection: &Connection) -> Result<bool, Sto
     Ok(sql.as_deref() == Some(CREATE_SEARCH_FTS_TABLE))
 }
 
-fn read_search_checkpoint_optional(
-    connection: &Connection,
-) -> Result<Option<(u64, u64)>, StoreError> {
-    let mut statement = connection
-        .prepare(SELECT_SEARCH_BY_ID)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let mut queried = statement
-        .query(params![SEARCH_CHECKPOINT_ID])
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? else {
-        return Ok(None);
-    };
-    let row = search_row_from_sql(sql_row)?;
-    row.validate()?;
-    if queried
-        .next()
-        .map_err(|_| StoreError::StoreCorrupt)?
-        .is_some()
-    {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(Some((row.source_event_seq, row.projection_generation)))
-}
-
-pub(crate) fn read_search_checkpoint_ro(connection: &Connection) -> Result<(u64, u64), StoreError> {
+pub(crate) fn read_search_frontier_ro(connection: &Connection) -> Result<u64, StoreError> {
     validate_read_header(connection)?;
     if !search_fts_present_ro(connection)? {
         return Err(StoreError::StoreCorrupt);
     }
-    let Some((frontier, generation)) = read_search_checkpoint_optional(connection)? else {
-        return Err(StoreError::StoreCorrupt);
-    };
-    if generation != SEARCH_PROJECTION_GENERATION {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok((frontier, generation))
+    read_persisted_frontier(connection)
 }
 
 pub(crate) fn read_all_search_rows_ro(
     connection: &Connection,
 ) -> Result<Vec<SearchProjectionRow>, StoreError> {
     validate_read_header(connection)?;
-    read_search_rows_internal(connection, true)
+    read_search_rows_internal(connection)
 }
 
 fn read_search_rows_internal(
     connection: &Connection,
-    require_checkpoint: bool,
 ) -> Result<Vec<SearchProjectionRow>, StoreError> {
     let mut statement = connection
         .prepare(SELECT_SEARCH_ROWS)
@@ -2470,20 +1976,11 @@ fn read_search_rows_internal(
     while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
         rows.push(search_row_from_sql(sql_row)?);
     }
-    if rows.is_empty() && !require_checkpoint {
-        return Ok(rows);
-    }
     for row in &rows {
         row.validate()?;
     }
     rows.sort();
-    if rows
-        .iter()
-        .filter(|row| row.row_id == SEARCH_CHECKPOINT_ID)
-        .count()
-        != 1
-        || rows.windows(2).any(|pair| pair[0].row_id == pair[1].row_id)
-    {
+    if rows.windows(2).any(|pair| pair[0].row_id == pair[1].row_id) {
         return Err(StoreError::StoreCorrupt);
     }
     Ok(rows)
@@ -2500,7 +1997,7 @@ pub(crate) fn query_search_scalar_ro(
     let _transaction = connection
         .unchecked_transaction()
         .map_err(|_| StoreError::Io)?;
-    let (checkpoint, _) = read_search_checkpoint_ro(connection)?;
+    let checkpoint = read_search_frontier_ro(connection)?;
     if checkpoint != expected_frontier {
         return Err(if checkpoint > expected_frontier {
             StoreError::SearchEngine
@@ -2549,7 +2046,7 @@ pub(crate) fn query_search_fts_ro(
     let _transaction = connection
         .unchecked_transaction()
         .map_err(|_| StoreError::Io)?;
-    let (checkpoint, _) = read_search_checkpoint_ro(connection)?;
+    let checkpoint = read_search_frontier_ro(connection)?;
     if checkpoint != expected_frontier {
         return Err(if checkpoint > expected_frontier {
             StoreError::SearchEngine
@@ -2699,18 +2196,22 @@ pub(crate) fn read_recall_ledger_page(
 }
 
 /// The persisted committed frontier as seen by one read-only connection.
+/// `store_meta.frontier` and `journal_events` advance in the same atomic
+/// SQLite transaction; any divergence fails closed.
 pub(crate) fn read_persisted_frontier(connection: &Connection) -> Result<u64, StoreError> {
     validate_read_header(connection)?;
+    let meta = read_store_meta_frontier(connection)?;
     let blob = connection
         .query_row(SELECT_PERSISTED_FRONTIER, [], |row| {
             row.get::<_, Vec<u8>>(0)
         })
         .optional()
         .map_err(|_| StoreError::StoreCorrupt)?;
-    blob.as_deref()
-        .map(seq_from_blob)
-        .transpose()
-        .map(|seq| seq.unwrap_or(0))
+    let journal = blob.as_deref().map(seq_from_blob).transpose()?.unwrap_or(0);
+    if meta != journal {
+        return Err(StoreError::StoreCorrupt);
+    }
+    Ok(meta)
 }
 
 /// One bounded LLM budget page from a read-only connection at a fixed upper
@@ -2756,14 +2257,6 @@ fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>, StoreErro
     read_object_rows_query(connection, SELECT_OBJECT_ROWS, || Ok(()))
 }
 
-fn read_object_rows_without_source_facts(
-    connection: &Connection,
-) -> Result<Vec<ObjectRow>, StoreError> {
-    read_object_rows_query(connection, SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS, || {
-        Ok(())
-    })
-}
-
 fn read_object_rows_query(
     connection: &Connection,
     query: &str,
@@ -2786,41 +2279,10 @@ fn read_object_rows_query(
     Ok(rows)
 }
 
-pub(crate) fn object_checkpoint_from_rows(rows: &[ObjectRow]) -> Result<(u64, u64), StoreError> {
-    let frontier = crate::objects::checkpoint_from_rows(rows)?;
-    let checkpoint = rows
-        .iter()
-        .find(|row| row.row_id == OBJECTS_CHECKPOINT_ID)
-        .ok_or(StoreError::StoreCorrupt)?;
-    Ok((frontier, checkpoint.projection_generation))
-}
-
 /// One bounded read transaction, tied to the same frontier as a pinned search.
 /// None is version drift, not an empty neighbourhood or corrupt relation data.
 fn relations_at_frontier(connection: &Connection, frontier: u64) -> Result<bool, StoreError> {
-    if read_persisted_frontier(connection)? != frontier {
-        return Ok(false);
-    }
-    let mut statement = connection
-        .prepare(SELECT_RELATION_CHECKPOINT)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let mut checkpoint = statement
-        .query(params![crate::RELATIONS_CHECKPOINT_ID])
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let row = checkpoint
-        .next()
-        .map_err(|_| StoreError::StoreCorrupt)?
-        .ok_or(StoreError::StoreCorrupt)?;
-    let row = relation_row_from_sql(row)?;
-    row.validate()?;
-    if checkpoint
-        .next()
-        .map_err(|_| StoreError::StoreCorrupt)?
-        .is_some()
-    {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(row.source_event_seq == frontier)
+    Ok(read_persisted_frontier(connection)? == frontier)
 }
 
 pub(crate) type AutomaticAcceptancePage = (
@@ -2840,9 +2302,7 @@ pub(crate) fn read_automatic_acceptance_refs(
     let _transaction = connection
         .unchecked_transaction()
         .map_err(|_| StoreError::Io)?;
-    if read_persisted_frontier(connection)? != frontier
-        || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
-    {
+    if read_persisted_frontier(connection)? != frontier {
         return Ok(None);
     }
     let lower = after.map_or_else(|| PREFIX.to_owned(), |id| format!("{PREFIX}{id}"));
@@ -3055,9 +2515,6 @@ pub(crate) fn read_relation_neighbours(
     drop(statement);
     let incomplete =
         if matches!(direction, RelationDirection::AtomPredecessors) && rows.len() < limit {
-            if read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier) {
-                return Ok(None);
-            }
             predecessor_edges_missing(connection, sources, &endpoints, &rows)?
         } else {
             false // At the lookahead cap, the caller already reports fan-out truncation.
@@ -3085,11 +2542,10 @@ fn read_search_scope_row(
 }
 
 fn has_search_object_frontier(connection: &Connection, frontier: u64) -> Result<bool, StoreError> {
-    Ok(read_persisted_frontier(connection)? == frontier
-        && read_object_checkpoint(connection)?.is_some_and(|(current, _)| current == frontier))
+    Ok(read_persisted_frontier(connection)? == frontier)
 }
 
-const SUPPORT_INPUT_FIELDS: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, \
+const SUPPORT_INPUT_FIELDS: &str = "SELECT row_id, row_class, object_family, object_kind, object_id, \
  current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
  worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows";
 
@@ -3188,8 +2644,7 @@ impl crate::StoreReadHandle {
             let mut aliases = connection
                 .prepare(&format!(
                     "WITH refs(id) AS (SELECT value FROM json_each(?1)) {SUPPORT_INPUT_FIELDS}
-                     WHERE row_kind = 'data' AND
-                       (row_id IN refs OR object_id IN refs OR current_revision_id IN refs)
+                     WHERE row_id IN refs OR object_id IN refs OR current_revision_id IN refs
                      LIMIT ?2"
                 ))
                 .map_err(|_| StoreError::StoreCorrupt)?;
@@ -3416,9 +2871,7 @@ pub(crate) fn read_stronger_rule_peers(
     let _transaction = connection
         .unchecked_transaction()
         .map_err(|_| StoreError::Io)?;
-    if read_persisted_frontier(connection)? != frontier
-        || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
-    {
+    if read_persisted_frontier(connection)? != frontier {
         return Ok(None);
     }
     // Only Atom rows in the resolved hierarchy; the subject is a coarse structural locator, not a text match.
@@ -3542,7 +2995,7 @@ pub(crate) fn read_object_row(
     reference: &str,
 ) -> Result<Option<ObjectRow>, StoreError> {
     let mut statement = connection
-        .prepare(SELECT_OBJECT_CHECKPOINT)
+        .prepare(SELECT_OBJECT_BY_ID)
         .map_err(|_| StoreError::StoreCorrupt)?;
     let mut queried = statement
         .query([reference])
@@ -3552,28 +3005,6 @@ pub(crate) fn read_object_row(
         .map_err(|_| StoreError::StoreCorrupt)?
         .map(object_row_from_sql)
         .transpose()
-}
-
-pub(crate) fn read_object_checkpoint(
-    connection: &Connection,
-) -> Result<Option<(u64, u64)>, StoreError> {
-    let mut statement = connection
-        .prepare(SELECT_OBJECT_CHECKPOINT)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let mut queried = statement
-        .query(params![OBJECTS_CHECKPOINT_ID])
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let mut rows = Vec::new();
-    while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-        let row = object_row_from_sql(sql_row)?;
-        row.validate()?;
-        rows.push(row);
-    }
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    let (frontier, generation) = object_checkpoint_from_rows(&rows)?;
-    Ok(Some((frontier, generation)))
 }
 
 fn journal_row_from_sql(row: &Row<'_>) -> Result<JournalRow, StoreError> {
@@ -3614,20 +3045,11 @@ fn journal_row_from_sql(row: &Row<'_>) -> Result<JournalRow, StoreError> {
 
 fn object_row_from_sql(row: &Row<'_>) -> Result<ObjectRow, StoreError> {
     let row_id: String = sql_value(row, 0)?;
-    let row_kind: String = sql_value(row, 1)?;
-    let row_class: Option<String> = sql_value(row, 2)?;
-    let object_family: Option<String> = sql_value(row, 3)?;
-    let object_kind = optional_text(row, 4)?;
-    #[cfg(test)]
-    if matches!(
-        object_kind.as_deref(),
-        Some("source_receipt" | "source_observation" | "evidence_surface")
-    ) {
-        SOURCE_CURRENT_ROW_DECODES.with(|count| count.set(count.get() + 1));
-    }
+    let row_class: Option<String> = sql_value(row, 1)?;
+    let object_family: Option<String> = sql_value(row, 2)?;
+    let object_kind = optional_text(row, 3)?;
     Ok(ObjectRow {
         row_id,
-        row_kind: ObjectRowKind::parse(&row_kind)?,
         row_class: row_class
             .as_deref()
             .map(ObjectRowClass::parse)
@@ -3637,38 +3059,23 @@ fn object_row_from_sql(row: &Row<'_>) -> Result<ObjectRow, StoreError> {
             .map(ObjectFamily::parse)
             .transpose()?,
         object_kind,
-        object_id: optional_text(row, 5)?,
-        current_revision_id: optional_text(row, 6)?,
-        lifecycle: optional_text(row, 7)?,
-        epistemic: optional_text(row, 8)?,
-        authority: optional_text(row, 9)?,
-        publication_state: optional_text(row, 10)?,
-        support_state: optional_text(row, 11)?,
-        project_id: optional_text(row, 12)?,
-        repository_id: optional_text(row, 13)?,
-        worktree_id: optional_text(row, 14)?,
-        task_id: optional_text(row, 15)?,
-        workstream_id: optional_text(row, 16)?,
-        session_id: optional_text(row, 17)?,
-        payload_json: optional_text(row, 18)?.map(crate::objects::RowPayload::from),
-        source_event_seq: seq_from_blob(&sql_value::<Vec<u8>>(row, 19)?)?,
-        projection_generation: seq_from_blob(&sql_value::<Vec<u8>>(row, 20)?)?,
+        object_id: optional_text(row, 4)?,
+        current_revision_id: optional_text(row, 5)?,
+        lifecycle: optional_text(row, 6)?,
+        epistemic: optional_text(row, 7)?,
+        authority: optional_text(row, 8)?,
+        publication_state: optional_text(row, 9)?,
+        support_state: optional_text(row, 10)?,
+        project_id: optional_text(row, 11)?,
+        repository_id: optional_text(row, 12)?,
+        worktree_id: optional_text(row, 13)?,
+        task_id: optional_text(row, 14)?,
+        workstream_id: optional_text(row, 15)?,
+        session_id: optional_text(row, 16)?,
+        payload_json: optional_text(row, 17)?.map(crate::objects::RowPayload::from),
+        source_event_seq: seq_from_blob(&sql_value::<Vec<u8>>(row, 18)?)?,
+        projection_generation: seq_from_blob(&sql_value::<Vec<u8>>(row, 19)?)?,
     })
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static SOURCE_CURRENT_ROW_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn reset_source_current_row_decodes() {
-    SOURCE_CURRENT_ROW_DECODES.with(|count| count.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn source_current_row_decodes() -> usize {
-    SOURCE_CURRENT_ROW_DECODES.with(std::cell::Cell::get)
 }
 
 fn relation_row_from_sql(row: &Row<'_>) -> Result<RelationProjectionRow, StoreError> {
@@ -3778,6 +3185,7 @@ fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
     // Physical format has one definition. Column-only checks miss removed
     // UNIQUE/CHECK constraints and unexpected triggers that can drop writes.
     for (object_type, name, expected) in [
+        ("table", "store_meta", CREATE_STORE_META_TABLE),
         ("table", "journal_events", CREATE_JOURNAL_TABLE),
         ("table", "object_rows", CREATE_OBJECTS_TABLE),
         ("table", "relation_rows", CREATE_RELATIONS_TABLE),
@@ -3813,7 +3221,7 @@ fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
     let unexpected: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN (\
-             'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
+             'store_meta', 'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
              'search_fts_data', 'search_fts_idx', 'search_fts_content', 'search_fts_docsize', \
              'search_fts_config', 'search_rows_candidate_id_idx', 'search_rows_source_ref_idx', \
              'search_rows_object_scope_idx'))",
@@ -3824,6 +3232,7 @@ fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
     if unexpected {
         return Err(StoreError::StoreCorrupt);
     }
+    let _ = read_store_meta_frontier(connection)?;
     Ok(())
 }
 
@@ -3883,35 +3292,26 @@ mod tests {
         rows_for_append(&prepare_command(command).unwrap(), first_seq, 1).unwrap()
     }
 
+    fn empty_delta(frontier: u64) -> AtomicProjectionDelta<'static> {
+        AtomicProjectionDelta {
+            objects: &[],
+            relations: &[],
+            search: &[],
+            frontier,
+        }
+    }
+
+    fn commit_journal_only(state: &mut SqliteState, rows: &[JournalRow]) -> Result<(), StoreError> {
+        let frontier = rows.last().map(|row| row.seq).unwrap_or(0);
+        state.commit_atomic_delta(rows, &empty_delta(frontier))
+    }
+
     fn initialized_state() -> (tempfile::TempDir, PathBuf, SqliteState, JournalCommand) {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         fs::create_dir(&data_dir).unwrap();
         fs::set_permissions(&data_dir, Permissions::from_mode(0o700)).unwrap();
-        let mut state = SqliteState::open(&data_dir).unwrap();
-        // A fresh physical store has no marker yet; give objects/relations
-        // their initial checkpoints exactly like L0001/L0002 do.
-        state
-            .commit_object_rows(
-                &[ObjectRow::checkpoint(0, 1)],
-                ObjectReconcile::default(),
-                &ObjectRow::checkpoint(0, 1),
-            )
-            .unwrap();
-        state
-            .commit_relation_rows(
-                &[RelationProjectionRow::checkpoint(0)],
-                &[],
-                &RelationProjectionRow::checkpoint(0),
-            )
-            .unwrap();
-        state
-            .commit_search_rows(
-                &[SearchProjectionRow::checkpoint(0)],
-                &[],
-                &SearchProjectionRow::checkpoint(0),
-            )
-            .unwrap();
+        let state = SqliteState::open(&data_dir).unwrap();
         let command = multi_event_command(COMMAND_A);
         (temp, data_dir, state, command)
     }
@@ -4084,23 +3484,25 @@ mod tests {
         let (_temp, data_dir, mut state, command) = initialized_state();
         state.faults.fail_after_first_insert = true;
         let rows = committed_rows_for(&command, 1);
-        assert_eq!(state.append_command_rows(&rows).err(), Some(StoreError::Io));
+        assert_eq!(
+            commit_journal_only(&mut state, &rows).err(),
+            Some(StoreError::Io)
+        );
         state.faults.fail_after_first_insert = false;
         assert_eq!(state.stamp().unwrap().frontier, 0);
+        assert_eq!(state.meta_frontier().unwrap(), 0);
         assert!(
             state
                 .committed_rows(command.command_id())
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(state.journal_epoch(), 0);
+        assert_eq!(state.commit_epoch(), 0);
 
         // The next valid command commits after the abandoned reservation; the
         // gap is not part of the persisted frontier.
         let next = multi_event_command(COMMAND_B);
-        state
-            .append_command_rows(&committed_rows_for(&next, 4))
-            .unwrap();
+        commit_journal_only(&mut state, &committed_rows_for(&next, 4)).unwrap();
         let seqs = state
             .rows()
             .unwrap()
@@ -4111,6 +3513,7 @@ mod tests {
         drop(state);
         let mut reopened = SqliteState::open(&data_dir).unwrap();
         assert_eq!(reopened.stamp().unwrap().frontier, 6);
+        assert_eq!(reopened.meta_frontier().unwrap(), 6);
     }
 
     #[test]
@@ -4118,16 +3521,22 @@ mod tests {
         let (_temp, data_dir, mut state, command) = initialized_state();
         state.faults.fail_commit = true;
         let rows = committed_rows_for(&command, 1);
-        assert_eq!(state.append_command_rows(&rows).err(), Some(StoreError::Io));
+        assert_eq!(
+            commit_journal_only(&mut state, &rows).err(),
+            Some(StoreError::Io)
+        );
         assert!(state.poisoned());
-        assert_eq!(state.append_command_rows(&rows).err(), Some(StoreError::Io));
+        assert_eq!(
+            commit_journal_only(&mut state, &rows).err(),
+            Some(StoreError::Io)
+        );
         // A poisoned handle is unusable until it is reopened.
         assert!(state.stamp().is_err());
         drop(state);
 
         let mut reopened = SqliteState::open(&data_dir).unwrap();
         assert_eq!(reopened.stamp().unwrap().frontier, 0);
-        reopened.append_command_rows(&rows).unwrap();
+        commit_journal_only(&mut reopened, &rows).unwrap();
         assert_eq!(reopened.stamp().unwrap().frontier, 3);
     }
 
@@ -4141,7 +3550,7 @@ mod tests {
         ] {
             let command = single_event_command(command_id, command_id);
             let rows = committed_rows_for(&command, first_seq);
-            state.append_command_rows(&rows).unwrap();
+            commit_journal_only(&mut state, &rows).unwrap();
             assert_eq!(state.stamp().unwrap().frontier, first_seq);
         }
         assert_eq!(state.rows().unwrap().len(), 3);
@@ -4151,9 +3560,7 @@ mod tests {
     #[test]
     fn partial_or_tampered_persisted_rows_fail_closed_on_reopen() {
         let (_temp, data_dir, mut state, command) = initialized_state();
-        state
-            .append_command_rows(&committed_rows_for(&command, 1))
-            .unwrap();
+        commit_journal_only(&mut state, &committed_rows_for(&command, 1)).unwrap();
         drop(state);
 
         let connection = Connection::open(database_path(&data_dir)).unwrap();
@@ -4278,9 +3685,7 @@ mod tests {
         fs::set_permissions(&data_dir, Permissions::from_mode(0o700)).unwrap();
         let mut state = SqliteState::open(&data_dir).unwrap();
         let command = single_event_command(COMMAND_A, "perm");
-        state
-            .append_command_rows(&committed_rows_for(&command, 1))
-            .unwrap();
+        commit_journal_only(&mut state, &committed_rows_for(&command, 1)).unwrap();
         let wal = sidecar_path(&database_path(&data_dir), WAL_FILE_SUFFIX);
         assert_eq!(
             fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
@@ -4289,7 +3694,7 @@ mod tests {
         fs::set_permissions(&wal, Permissions::from_mode(0o644)).unwrap();
         let blocked = committed_rows_for(&single_event_command(COMMAND_B, "perm"), 2);
         assert_eq!(
-            state.append_command_rows(&blocked).err(),
+            commit_journal_only(&mut state, &blocked).err(),
             Some(StoreError::InvalidPermissions)
         );
         assert_eq!(
@@ -4298,16 +3703,15 @@ mod tests {
         );
         fs::set_permissions(&wal, Permissions::from_mode(0o600)).unwrap();
         let retry = committed_rows_for(&single_event_command(COMMAND_B, "perm"), 2);
-        state.append_command_rows(&retry).unwrap();
+        commit_journal_only(&mut state, &retry).unwrap();
         assert_eq!(state.stamp().unwrap().frontier, 2);
     }
 
     #[test]
-    fn object_reconcile_keeps_unchanged_rows_and_deletes_only_removed_family() {
+    fn atomic_delta_syncs_objects_relations_and_store_meta_in_one_transaction() {
         let (_temp, _data_dir, mut state, _) = initialized_state();
         let object = |id: &str, kind: &str, seq: u64| ObjectRow {
             row_id: format!("row:{id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(ObjectFamily::parse("work").unwrap()),
             object_kind: Some(kind.into()),
@@ -4328,107 +3732,60 @@ mod tests {
             source_event_seq: seq,
             projection_generation: 1,
         };
-        let batch = vec![
-            object("a", crate::projections::CORE_INDEX_KIND, 1),
-            object("b", "task", 2),
-            object("c", "atom_revision", 3),
-            ObjectRow::checkpoint(3, 1),
-        ];
+        let edge_a =
+            RelationProjectionRow::edge("task_contains_workstream", 1, "a".into(), "b".into());
+        let edge_b =
+            RelationProjectionRow::edge("task_contains_workstream", 1, "a".into(), "c".into());
+        let batch = vec![object("a", "core_projection", 1), object("b", "task", 1)];
+        let first_cmd = committed_rows_for(&single_event_command(COMMAND_A, "first"), 1);
         state
-            .commit_object_rows(
-                &batch,
-                ObjectReconcile::default(),
-                &ObjectRow::checkpoint(3, 1),
-            )
-            .unwrap();
-        assert_eq!(state.objects_epoch(), 2);
-        assert_eq!(state.object_checkpoint(), (3, 1));
-
-        // A no-change commit does not advance the objects epoch.
-        state
-            .commit_object_rows(
-                &batch,
-                ObjectReconcile::default(),
-                &ObjectRow::checkpoint(3, 1),
-            )
-            .unwrap();
-        assert_eq!(state.objects_epoch(), 2);
-
-        // A core-family reconcile deletes the removed core row but keeps
-        // unrelated object rows and the checkpoint.
-        let next = vec![object("b", "task", 4), ObjectRow::checkpoint(4, 1)];
-        state
-            .commit_object_rows(
-                &next,
-                ObjectReconcile {
-                    core: true,
-                    ..ObjectReconcile::default()
+            .commit_atomic_delta(
+                &first_cmd,
+                &AtomicProjectionDelta {
+                    objects: &batch,
+                    relations: &[edge_a.clone(), edge_b],
+                    search: &[],
+                    frontier: 1,
                 },
-                &ObjectRow::checkpoint(4, 1),
             )
             .unwrap();
-        let rows = state.object_rows().unwrap();
-        assert_eq!(rows.len(), 3);
-        assert!(rows.iter().any(|row| row.row_id == "row:c"));
-        assert_eq!(state.objects_epoch(), 3);
+        assert_eq!(state.commit_epoch(), 1);
+        assert_eq!(state.meta_frontier().unwrap(), 1);
+        assert_eq!(state.object_rows().unwrap().len(), 2);
+        assert_eq!(state.relation_rows().unwrap().len(), 2);
 
-        // A full reconcile drops every row not present in the batch.
-        let final_rows = vec![object("c", "atom_revision", 5), ObjectRow::checkpoint(5, 1)];
+        let next_batch = vec![object("b", "task", 2)];
+        let second_cmd = committed_rows_for(&single_event_command(COMMAND_B, "second"), 2);
         state
-            .commit_object_rows(
-                &final_rows,
-                ObjectReconcile {
-                    all: true,
-                    ..ObjectReconcile::default()
+            .commit_atomic_delta(
+                &second_cmd,
+                &AtomicProjectionDelta {
+                    objects: &next_batch,
+                    relations: std::slice::from_ref(&edge_a),
+                    search: &[],
+                    frontier: 2,
                 },
-                &ObjectRow::checkpoint(5, 1),
             )
             .unwrap();
-        let rows = state.object_rows().unwrap();
+        assert_eq!(state.commit_epoch(), 2);
+        assert_eq!(state.meta_frontier().unwrap(), 2);
         assert_eq!(
-            rows.iter()
+            state
+                .object_rows()
+                .unwrap()
+                .iter()
                 .map(|row| row.row_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["checkpoint:evertrace_objects", "row:c"]
+            vec!["row:b"]
         );
-        assert_eq!(state.objects_epoch(), 4);
-    }
-
-    #[test]
-    fn relation_commit_changes_echo_and_deletes_only_removed() {
-        let (_temp, _data_dir, mut state, _) = initialized_state();
-        let edge =
-            RelationProjectionRow::edge("task_contains_workstream", 1, "a".into(), "b".into());
-        state
-            .commit_relation_rows(
-                std::slice::from_ref(&edge),
-                &[],
-                &RelationProjectionRow::checkpoint(1),
-            )
-            .unwrap();
-        assert_eq!(state.relations_epoch(), 2);
-        assert_eq!(state.relation_checkpoint(), 1);
-        // No-op commit does not advance the epoch.
-        state
-            .commit_relation_rows(&[], &[], &RelationProjectionRow::checkpoint(1))
-            .unwrap();
-        assert_eq!(state.relations_epoch(), 2);
-        state
-            .commit_relation_rows(
-                &[],
-                std::slice::from_ref(&edge.row_id),
-                &RelationProjectionRow::checkpoint(2),
-            )
-            .unwrap();
-        assert_eq!(state.relations_epoch(), 3);
-        assert_eq!(state.relation_rows().unwrap().len(), 1);
+        assert_eq!(state.relation_rows().unwrap(), vec![edge_a]);
     }
 
     #[test]
     fn checkpoint_truncate_then_close_removes_wal_and_refuses_reuse() {
         let (temp, data_dir, mut state, _) = initialized_state();
         let first = committed_rows_for(&single_event_command(COMMAND_A, "backup"), 1);
-        state.append_command_rows(&first).unwrap();
+        commit_journal_only(&mut state, &first).unwrap();
         assert!(state.checkpoint_and_close().unwrap());
         assert!(!state.has_open_connection());
         let wal = sidecar_path(&database_path(&data_dir), WAL_FILE_SUFFIX);
@@ -4439,7 +3796,7 @@ mod tests {
         // The closed state cannot accept more work; reopening is the only path.
         let blocked = committed_rows_for(&single_event_command(COMMAND_B, "after"), 2);
         assert_eq!(
-            state.append_command_rows(&blocked).err(),
+            commit_journal_only(&mut state, &blocked).err(),
             Some(StoreError::Io)
         );
 
@@ -4450,6 +3807,7 @@ mod tests {
         let native_dir = crate::connection::native_root(&data_dir_with_delimiters);
         let verified = verify_store_database(&native_dir).unwrap();
         assert_eq!(verified.rows, first);
+        assert_eq!(verified.frontier, 1);
         for suffix in ["-wal", "-shm"] {
             assert!(
                 !native_dir
@@ -4464,9 +3822,7 @@ mod tests {
     #[test]
     fn external_connection_commit_fails_closed_on_next_write() {
         let (_temp, data_dir, mut state, command) = initialized_state();
-        state
-            .append_command_rows(&committed_rows_for(&command, 1))
-            .unwrap();
+        commit_journal_only(&mut state, &committed_rows_for(&command, 1)).unwrap();
         let stamp = state.stamp().unwrap();
         // A second connection to the same file commits outside the writer.
         let external = Connection::open(database_path(&data_dir)).unwrap();

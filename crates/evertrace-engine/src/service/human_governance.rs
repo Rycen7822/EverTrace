@@ -49,7 +49,7 @@ use evertrace_domain::{
 use evertrace_store::{
     DurableJob, JobBudget, JobStatus, JobTerminalReason, JournalCommand, JournalEventDraft,
     JournalPayload, ObjectDeletionCandidateAdmissionView, ObjectDeletionCurrentView, ObjectRow,
-    ObjectRowClass, ObjectRowKind, ProjectionSnapshot, QUIESCED_BACKUP_ALGORITHM_REVISION,
+    ObjectRowClass, ProjectionSnapshot, QUIESCED_BACKUP_ALGORITHM_REVISION,
     QUIESCED_BACKUP_CREATE_JOB_KIND, QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView,
     SemanticCurrentView, SourceKind,
     projections::{MarkNewAttemptCurrentView, WEB_PROCEDURE_SUSPEND_REVISION},

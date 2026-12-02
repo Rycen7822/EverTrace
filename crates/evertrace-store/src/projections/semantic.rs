@@ -57,10 +57,7 @@ impl SemanticCurrentView {
     pub fn from_rows(frontier: u64, rows: &[crate::ObjectRow]) -> Result<Self, StoreError> {
         let mut atom_revisions = BTreeMap::new();
         let mut proposal_revisions = BTreeMap::new();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == crate::ObjectRowKind::Data)
-        {
+        for row in rows {
             let Some(kind) = row.object_kind.as_deref() else {
                 continue;
             };

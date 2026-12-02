@@ -74,10 +74,7 @@ impl RecoveryCurrentView {
         let mut decoded_source_receipts = SourceReceiptFacts::new();
         let mut attempt_revisions = BTreeMap::new();
         let mut competing_group_revisions = BTreeMap::new();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == crate::objects::ObjectRowKind::Data)
-        {
+        for row in rows {
             row.validate()?;
             // Compiled projections have owner-specific payloads, not journal
             // envelopes. Their owning projection validator checks the content.
@@ -204,7 +201,6 @@ impl RecoveryCurrentView {
             .map(|(id, value)| {
                 let source_event_seq = rows
                     .iter()
-                    .filter(|row| row.row_kind == crate::objects::ObjectRowKind::Data)
                     .find(|row| {
                         row.object_kind.as_deref() == Some("worktree_snapshot")
                             && row.object_id.as_deref() == Some(id.to_string().as_str())

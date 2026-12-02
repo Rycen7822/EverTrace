@@ -14,9 +14,7 @@ use evertrace_domain::evidence::{
 use evertrace_domain::ids::CommandId;
 use evertrace_domain::work::{LaneLifecycleEvidence, LivenessState};
 use evertrace_engine::{EvidenceIngestor, IngestError, open_writer, spawn_writer};
-use evertrace_store::{
-    DirtyTargetKind, JournalPayload, JournalWriter, ObjectRowClass, ObjectRowKind,
-};
+use evertrace_store::{DirtyTargetKind, JournalPayload, JournalWriter, ObjectRowClass};
 use tempfile::TempDir;
 
 fn limits() -> SpoolLimits {
@@ -956,11 +954,8 @@ async fn source_local_capture_keeps_projection_validation_before_commit() {
     rusqlite::Connection::open(store_dir.join("store/evertrace.sqlite"))
         .unwrap()
         .execute(
-            "UPDATE object_rows SET source_event_seq = ?1 WHERE row_id = ?2",
-            rusqlite::params![
-                ahead_seq.to_be_bytes().as_slice(),
-                evertrace_store::OBJECTS_CHECKPOINT_ID
-            ],
+            "UPDATE store_meta SET frontier = ?1 WHERE id = 1",
+            rusqlite::params![ahead_seq.to_be_bytes().as_slice()],
         )
         .unwrap();
     let ingestor = EvidenceIngestor::new(snapshot.clone(), handle, [0; 32], "s08-v1").unwrap();
@@ -1144,13 +1139,12 @@ async fn incremental_projection_and_full_rebuild_match_without_no_delta_write() 
 fn object_kind_count(rows: &[evertrace_store::ObjectRow], kind: &str) -> usize {
     rows.iter()
         .filter(|row| {
-            row.row_kind == ObjectRowKind::Data
-                && row.row_class
-                    == Some(if kind == "evidence_surface" {
-                        ObjectRowClass::Projection
-                    } else {
-                        ObjectRowClass::Object
-                    })
+            row.row_class
+                == Some(if kind == "evidence_surface" {
+                    ObjectRowClass::Projection
+                } else {
+                    ObjectRowClass::Object
+                })
                 && row.object_kind.as_deref() == Some(kind)
         })
         .count()

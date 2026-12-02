@@ -28,7 +28,7 @@ use evertrace_domain::{
 };
 use evertrace_store::{
     JournalCommand, JournalEventDraft, JournalPayload, ObjectDeletionCurrentView, ObjectRow,
-    ObjectRowKind, ProjectionSnapshot, SearchIndex, SemanticCurrentView,
+    ProjectionSnapshot, SearchIndex, SemanticCurrentView,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1131,7 +1131,6 @@ mod tests {
     fn atom_row(atom: &evertrace_domain::semantic::Atom, sequence: u64) -> ObjectRow {
         ObjectRow {
             row_id: format!("atom:{}", atom.revision_id),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(evertrace_store::ObjectRowClass::Object),
             object_family: Some(evertrace_store::ObjectFamily::Atom),
             object_kind: Some("atom_revision".into()),

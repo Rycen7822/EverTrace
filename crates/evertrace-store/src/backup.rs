@@ -376,7 +376,6 @@ pub(crate) fn prepare_backup(
         .map_err(|_| BackupError::InvalidInput)?
         != data_dir
         || expected_runtime.effective_config_hash == [0; 32]
-        || snapshot.frontier == 0
         || !table_states.validate(snapshot.frontier)
     {
         return Err(BackupError::InvalidInput);
@@ -1316,38 +1315,33 @@ pub(crate) async fn read_verified_store_tables(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(BackupError::Io),
     }
-    let journal_checkpoint = verified.rows.last().map(|row| row.seq).unwrap_or(0);
-    let (object_checkpoint, object_generation) = verified.object_checkpoint;
+    let frontier = verified.frontier;
     let actual = BackupTableStates {
         journal: BackupTableState {
-            checkpoint: journal_checkpoint,
+            checkpoint: frontier,
             projection_generation: None,
         },
         objects: BackupTableState {
-            checkpoint: object_checkpoint,
-            projection_generation: Some(object_generation),
+            checkpoint: frontier,
+            projection_generation: Some(crate::projections::PROJECTION_GENERATION),
         },
         relations: Some(BackupTableState {
-            checkpoint: verified.relation_checkpoint.0,
-            projection_generation: Some(verified.relation_checkpoint.1),
+            checkpoint: frontier,
+            projection_generation: Some(1),
         }),
         search: Some(BackupTableState {
-            checkpoint: verified.search_checkpoint.0,
-            projection_generation: Some(verified.search_checkpoint.1),
+            checkpoint: frontier,
+            projection_generation: Some(crate::SEARCH_PROJECTION_GENERATION),
         }),
     };
-    let profile = crate::writer::journal_profile(&verified.rows).map_err(map_store)?;
-    if profile != Some(actual.profile()?) {
-        return Err(BackupError::Corrupt);
-    }
     Ok(VerifiedStoreTables {
         states: actual,
         objects: ProjectionSnapshot {
-            frontier: journal_checkpoint,
+            frontier,
             rows: verified.objects,
         },
         projected: crate::L0002ProjectionSnapshot {
-            frontier: journal_checkpoint,
+            frontier,
             relations: verified.relations,
             search: verified.search,
         },
@@ -1482,7 +1476,6 @@ fn backup_watermarks(
 
 fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
     if manifest.manifest_version != MANIFEST_VERSION
-        || manifest.frontier == 0
         || !manifest.table_states.validate(manifest.frontier)
         || if manifest.schema_revision == "L0002" {
             manifest.index_generation != crate::SEARCH_PROJECTION_GENERATION
@@ -2076,7 +2069,6 @@ mod tests {
         });
         crate::ObjectRow {
             row_id: format!("runtime:watermark:{source}:{revision}"),
-            row_kind: crate::ObjectRowKind::Data,
             row_class: Some(crate::ObjectRowClass::Runtime),
             object_family: None,
             object_kind: None,

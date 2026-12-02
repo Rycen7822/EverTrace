@@ -801,7 +801,6 @@ impl OperationBurstCurrentView {
         let mut revisions = BTreeMap::<OperationBurstId, Vec<OperationBurst>>::new();
         for row in rows
             .iter()
-            .filter(|row| row.row_kind == super::ObjectRowKind::Data)
             .filter(|row| row.object_kind.as_deref() == Some("operation_burst"))
         {
             let payload: JournalPayload = serde_json::from_str(
@@ -882,10 +881,7 @@ impl EpisodeCurrentView {
             ..Self::default()
         };
         let mut revisions = BTreeMap::<WorkEpisodeId, Vec<WorkEpisode>>::new();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == super::ObjectRowKind::Data)
-        {
+        for row in rows {
             match row.object_kind.as_deref() {
                 Some("work_episode") => {
                     let payload: JournalPayload = serde_json::from_str(
@@ -992,10 +988,7 @@ impl SegmentationCurrentView {
         let mut occurrence_revisions = BTreeMap::<HostOccurrenceId, Vec<HostOccurrence>>::new();
         let mut operation_revisions = BTreeMap::<OperationId, Vec<Operation>>::new();
         let mut lane_revisions = BTreeMap::<ExecutionLaneId, Vec<ExecutionLane>>::new();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == super::ObjectRowKind::Data)
-        {
+        for row in rows {
             let Some(kind) = row.object_kind.as_deref() else {
                 continue;
             };

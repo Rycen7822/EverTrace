@@ -885,10 +885,7 @@ pub(crate) async fn readable_revisions_from_rows(
     let mut refs_index = BTreeMap::<&str, Vec<&evertrace_store::ObjectRow>>::new();
     let mut lookup = BTreeMap::new();
     let mut current = BTreeMap::<&str, &evertrace_store::ObjectRow>::new();
-    for row in all_rows
-        .iter()
-        .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
-    {
+    for row in all_rows {
         lookup.insert(row.row_id.as_str(), row);
         for reference in row
             .object_id
@@ -1297,7 +1294,7 @@ mod tests {
     fn source_facts() -> CurrentFacts {
         use evertrace_domain::evidence::*;
         use evertrace_domain::ids::*;
-        use evertrace_store::{ObjectRow, ProjectionSnapshot};
+        use evertrace_store::ProjectionSnapshot;
 
         let instance = SourceInstanceId::parse("session-rollout:test:one").unwrap();
         let revision = SourceRevision::parse("revision-one").unwrap();
@@ -1306,7 +1303,7 @@ mod tests {
             "repo:ffffffff-ffff-7fff-8fff-ffffffffffff".parse().unwrap();
         let worktree = WorktreeId::new_v7();
         let task = TaskId::new_v7();
-        let mut rows = vec![ObjectRow::checkpoint(100, 1)];
+        let mut rows = Vec::new();
         for seq in 1..=33_u64 {
             let source_repository = if seq == 33 {
                 unrelated_repository
@@ -1458,11 +1455,10 @@ mod tests {
         payload: JournalPayload,
         seq: u64,
     ) -> evertrace_store::ObjectRow {
-        use evertrace_store::{ObjectRow, ObjectRowClass, ObjectRowKind};
+        use evertrace_store::{ObjectRow, ObjectRowClass};
 
         ObjectRow {
             row_id: format!("object:evidence:{kind}:{id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(evertrace_store::ObjectFamily::Evidence),
             object_kind: Some(kind.into()),
@@ -1489,12 +1485,11 @@ mod tests {
         surface: evertrace_domain::evidence::EvidenceSurface,
         seq: u64,
     ) -> evertrace_store::ObjectRow {
-        use evertrace_store::{ObjectRow, ObjectRowClass, ObjectRowKind};
+        use evertrace_store::{ObjectRow, ObjectRowClass};
 
         let id = surface.source_observation_revision_ref;
         ObjectRow {
             row_id: format!("projection:evidence_surface:{id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Projection),
             object_family: None,
             object_kind: Some("evidence_surface".into()),

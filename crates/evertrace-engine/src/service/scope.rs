@@ -7,7 +7,7 @@ use evertrace_domain::{
     revision::RevisionId,
     work::{EpisodeLifecycle, LaneStatus, Task, TaskLifecycle, WorkEpisode, WorkstreamStatus},
 };
-use evertrace_store::{JournalPayload, ObjectRowKind, ProjectionSnapshot};
+use evertrace_store::{JournalPayload, ProjectionSnapshot};
 
 use super::{McpResolvedScope, McpScopeMechanism};
 
@@ -385,8 +385,7 @@ fn payloads<'a>(
         );
     };
     Box::new(snapshot.rows.iter().filter_map(|row| {
-        (row.row_kind == ObjectRowKind::Data
-            && row.row_class == Some(evertrace_store::ObjectRowClass::Object)
+        (row.row_class == Some(evertrace_store::ObjectRowClass::Object)
             && row.object_kind.as_deref() == Some(object_kind))
         .then_some(row.payload_json.as_deref()?)
         .and_then(|payload| serde_json::from_str(payload).ok())
@@ -471,7 +470,6 @@ mod tests {
     fn row(id: &str, kind: &str, payload: JournalPayload) -> ObjectRow {
         ObjectRow {
             row_id: id.into(),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(ObjectFamily::Work),
             object_kind: Some(kind.into()),

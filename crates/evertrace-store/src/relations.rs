@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use crate::StoreError;
 
 pub const RELATIONS_TABLE: &str = "evertrace_relations";
-pub const RELATIONS_CHECKPOINT_ID: &str = "checkpoint:evertrace_relations";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RelationProjectionRow {
@@ -23,17 +22,6 @@ pub struct RelationProjectionRow {
 }
 
 impl RelationProjectionRow {
-    pub fn checkpoint(frontier: u64) -> Self {
-        Self {
-            row_id: RELATIONS_CHECKPOINT_ID.into(),
-            relation_kind: None,
-            source_id: None,
-            target_id: None,
-            source_event_seq: frontier,
-            projection_generation: 1,
-        }
-    }
-
     pub fn edge(kind: &str, source_event_seq: u64, source: String, target: String) -> Self {
         let row_id = relation_row_id(kind, &source, &target);
         Self {
@@ -47,36 +35,26 @@ impl RelationProjectionRow {
     }
 
     pub fn validate(&self) -> Result<(), StoreError> {
-        if self.row_id.is_empty() || self.projection_generation != 1 {
+        if self.row_id.is_empty() || self.projection_generation != 1 || self.source_event_seq == 0 {
             return Err(StoreError::StoreCorrupt);
         }
-        if self.row_id == RELATIONS_CHECKPOINT_ID {
-            if self.relation_kind.is_some() || self.source_id.is_some() || self.target_id.is_some()
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        } else {
-            if self.source_event_seq == 0 {
-                return Err(StoreError::StoreCorrupt);
-            }
-            let kind = self
-                .relation_kind
-                .as_deref()
-                .filter(|kind| is_persisted_relation_kind(kind))
-                .ok_or(StoreError::StoreCorrupt)?;
-            let source = self
-                .source_id
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .ok_or(StoreError::StoreCorrupt)?;
-            let target = self
-                .target_id
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .ok_or(StoreError::StoreCorrupt)?;
-            if self.row_id != relation_row_id(kind, source, target) {
-                return Err(StoreError::StoreCorrupt);
-            }
+        let kind = self
+            .relation_kind
+            .as_deref()
+            .filter(|kind| is_persisted_relation_kind(kind))
+            .ok_or(StoreError::StoreCorrupt)?;
+        let source = self
+            .source_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or(StoreError::StoreCorrupt)?;
+        let target = self
+            .target_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or(StoreError::StoreCorrupt)?;
+        if self.row_id != relation_row_id(kind, source, target) {
+            return Err(StoreError::StoreCorrupt);
         }
         Ok(())
     }
@@ -89,20 +67,6 @@ fn relation_row_id(kind: &str, source: &str, target: &str) -> String {
         source.len(),
         target.len()
     )
-}
-
-/// Exactly the single relation checkpoint row, if the table carries one.
-pub(crate) fn checkpoint_from_rows(rows: &[RelationProjectionRow]) -> Result<u64, StoreError> {
-    let mut matches = rows
-        .iter()
-        .filter(|row| row.row_id == RELATIONS_CHECKPOINT_ID);
-    let Some(checkpoint) = matches.next() else {
-        return Err(StoreError::StoreCorrupt);
-    };
-    if matches.next().is_some() {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(checkpoint.source_event_seq)
 }
 
 pub fn is_persisted_relation_kind(kind: &str) -> bool {

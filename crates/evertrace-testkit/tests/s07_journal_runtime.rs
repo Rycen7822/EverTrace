@@ -12,9 +12,8 @@ use evertrace_engine::{
 };
 use evertrace_store::{
     CommitOutcome, ConfigAudit, DirtyTarget, DirtyTargetKind, DurableJob, JobBudget, JobLease,
-    JobStatus, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, MigrationOutcome,
-    ObjectRowKind, OutboxEntry, SiblingWriterLock, StaleGenerationAudit, StoreError,
-    reduce_journal,
+    JobStatus, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, OutboxEntry,
+    SiblingWriterLock, StaleGenerationAudit, StoreError, reduce_journal,
 };
 use tempfile::TempDir;
 
@@ -50,25 +49,13 @@ fn command(suffix: u8, payloads: Vec<JournalPayload>) -> JournalCommand {
 }
 
 #[tokio::test]
-async fn l0001_bootstrap_reopen_is_noop_and_creates_only_authorized_tables() {
+async fn fresh_store_bootstrap_reopen_is_idempotent_and_private() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("store");
     let writer = JournalWriter::open(&root).await.unwrap();
-    assert_eq!(writer.migration_outcome(), MigrationOutcome::Applied);
-    assert_eq!(writer.journal_rows().await.unwrap().len(), 2);
-    let objects = writer.object_rows().await.unwrap();
-    assert_eq!(
-        objects
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Checkpoint)
-            .count(),
-        1
-    );
-    assert!(
-        objects
-            .iter()
-            .any(|row| row.row_id == "projection:migration:L0001")
-    );
+    assert_eq!(writer.frontier(), 0);
+    assert!(writer.journal_rows().await.unwrap().is_empty());
+    assert!(writer.object_rows().await.unwrap().is_empty());
     assert_eq!(
         fs::metadata(&root).unwrap().permissions().mode() & 0o777,
         0o700
@@ -84,25 +71,8 @@ async fn l0001_bootstrap_reopen_is_noop_and_creates_only_authorized_tables() {
     drop(writer);
 
     let reopened = JournalWriter::open(&root).await.unwrap();
-    assert_eq!(reopened.migration_outcome(), MigrationOutcome::Noop);
-    assert_eq!(reopened.journal_rows().await.unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn current_store_applies_its_migration_marker_once() {
-    let temp = TempDir::new().unwrap();
-    let root = temp.path().join("store");
-    let writer = JournalWriter::open(&root).await.unwrap();
-    let marker_count = |rows: &[evertrace_store::JournalRow]| {
-        rows.iter()
-            .filter(|row| matches!(row.payload(), Ok(JournalPayload::MigrationApplied(applied)) if applied.migration_id == "L0002"))
-            .count()
-    };
-    assert_eq!(marker_count(&writer.journal_rows().await.unwrap()), 1);
-    drop(writer);
-    let reopened = JournalWriter::open(&root).await.unwrap();
-    assert_eq!(marker_count(&reopened.journal_rows().await.unwrap()), 1);
-    assert_eq!(reopened.migration_outcome(), MigrationOutcome::Noop);
+    assert_eq!(reopened.frontier(), 0);
+    assert!(reopened.journal_rows().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -181,7 +151,7 @@ async fn command_commit_retry_conflict_and_lost_ack_reopen_are_strict() {
     assert!(!first.replayed);
     let replay = writer.commit(&original, 99).await.unwrap();
     assert_replay(&first, &replay);
-    assert_eq!(writer.journal_rows().await.unwrap().len(), 4);
+    assert_eq!(writer.journal_rows().await.unwrap().len(), 2);
     drop(writer);
 
     let mut reopened = JournalWriter::open(&root).await.unwrap();
@@ -192,7 +162,7 @@ async fn command_commit_retry_conflict_and_lost_ack_reopen_are_strict() {
         reopened.commit(&conflict, 101).await,
         Err(StoreError::IdempotencyConflict)
     );
-    assert_eq!(reopened.journal_rows().await.unwrap().len(), 4);
+    assert_eq!(reopened.journal_rows().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -214,7 +184,7 @@ async fn preflight_failure_has_no_partial_command_and_fixed_retry_sequence_is_st
         writer.commit(&invalid, 1).await,
         Err(StoreError::InvalidInput)
     );
-    assert_eq!(writer.journal_rows().await.unwrap().len(), 2);
+    assert_eq!(writer.journal_rows().await.unwrap().len(), 0);
     let unpaired_outbox = command(
         0x83,
         vec![JournalPayload::OutboxEnqueued(OutboxEntry {
@@ -250,7 +220,7 @@ async fn preflight_failure_has_no_partial_command_and_fixed_retry_sequence_is_st
         }
     }
     let rows = writer.journal_rows().await.unwrap();
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 8);
     let mut seqs = rows.iter().map(|row| row.seq).collect::<Vec<_>>();
     seqs.sort_unstable();
     seqs.dedup();
@@ -262,7 +232,7 @@ async fn preflight_failure_has_no_partial_command_and_fixed_retry_sequence_is_st
     }
     let snapshot = reduce_journal(&gapped).unwrap();
     assert_eq!(snapshot.frontier, gapped.last().unwrap().seq);
-    assert_eq!(snapshot.data_rows().count(), 10);
+    assert_eq!(snapshot.data_rows().count(), 8);
 }
 
 #[tokio::test]
@@ -307,10 +277,6 @@ async fn dirty_outbox_projection_is_incremental_and_full_rebuild_is_identical() 
         .execute("DELETE FROM object_rows", [])
         .unwrap();
     let rebuilt = JournalWriter::open(&root).await.unwrap();
-    assert_eq!(
-        rebuilt.migration_outcome(),
-        MigrationOutcome::RebuiltObjects
-    );
     assert_eq!(rebuilt.object_rows().await.unwrap(), incremental.rows);
 }
 
@@ -415,10 +381,6 @@ async fn job_lease_recovery_config_and_stale_audit_rebuild() {
         .execute("DELETE FROM object_rows", [])
         .unwrap();
     let mut rebuilt = JournalWriter::open(&root).await.unwrap();
-    assert_eq!(
-        rebuilt.migration_outcome(),
-        MigrationOutcome::RebuiltObjects
-    );
     assert_eq!(rebuilt.object_rows().await.unwrap(), after_stale.rows);
     let recovered = expired_leases(&after_stale.rows, 60, after_stale.frontier).unwrap();
     assert_eq!(recovered.len(), 1);

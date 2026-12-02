@@ -222,12 +222,6 @@ pub struct EventScope {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct MigrationApplied {
-    pub migration_id: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct DirtyTarget {
     pub target_kind: DirtyTargetKind,
     pub target_id: String,
@@ -567,7 +561,6 @@ impl SourceCloseReconciliation {
     deny_unknown_fields
 )]
 pub enum JournalPayload {
-    MigrationApplied(MigrationApplied),
     DirtyTarget(DirtyTarget),
     OutboxEnqueued(OutboxEntry),
     JobState(DurableJob),
@@ -658,7 +651,6 @@ impl JournalPayload {
 
     pub const fn event_type(&self) -> &'static str {
         match self {
-            Self::MigrationApplied(_) => "migration_applied_v1",
             Self::DirtyTarget(_) => "dirty_target_v1",
             Self::OutboxEnqueued(_) => "outbox_enqueued_v1",
             Self::JobState(_) => "job_state_v1",
@@ -721,9 +713,7 @@ impl JournalPayload {
 
     pub const fn record_class(&self) -> RecordClass {
         match self {
-            Self::MigrationApplied(_) | Self::EvidenceSurfaceRecorded(_) => {
-                RecordClass::ProjectionControl
-            }
+            Self::EvidenceSurfaceRecorded(_) => RecordClass::ProjectionControl,
             Self::SourceRevisionRecorded(_)
             | Self::SourceReceiptRecorded(_)
             | Self::SourceObservationRecorded(_)
@@ -777,7 +767,6 @@ impl JournalPayload {
 
     pub fn validate(&self) -> Result<(), StoreError> {
         match self {
-            Self::MigrationApplied(value) => validate_identifier(&value.migration_id),
             Self::DirtyTarget(value) => validate_dirty(value),
             Self::OutboxEnqueued(value) => {
                 validate_identifier(&value.outbox_id)?;
@@ -1015,10 +1004,6 @@ impl JournalPayload {
 
     pub fn canonical_value(&self) -> CanonicalValue {
         match self {
-            Self::MigrationApplied(value) => tagged(
-                "migration_applied",
-                vec![("migration_id", text(&value.migration_id))],
-            ),
             Self::DirtyTarget(value) => tagged("dirty_target", dirty_entries(value)),
             Self::OutboxEnqueued(value) => tagged(
                 "outbox_enqueued",

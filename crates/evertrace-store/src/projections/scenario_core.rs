@@ -14,8 +14,7 @@ use evertrace_domain::{
 };
 
 use crate::{
-    DirtyTargetKind, JobStatus, JournalPayload, ObjectFamily, ObjectRow, ObjectRowClass,
-    ObjectRowKind, StoreError,
+    DirtyTargetKind, JobStatus, JournalPayload, ObjectFamily, ObjectRow, ObjectRowClass, StoreError,
 };
 
 pub(super) const CORE_PROJECTION_KIND: &str = "l3_core_projection";
@@ -1514,7 +1513,6 @@ impl ScenarioCoreState {
                     serde_json::to_string(&projection).map_err(|_| StoreError::Serialization)?;
                 Ok(ObjectRow {
                     row_id: format!("projection:core:{}", projection.core_projection_id),
-                    row_kind: ObjectRowKind::Data,
                     row_class: Some(ObjectRowClass::Projection),
                     object_family: None,
                     object_kind: Some(CORE_PROJECTION_KIND.into()),
@@ -1552,8 +1550,7 @@ impl ScenarioCoreState {
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
         value.validate().map_err(|_| StoreError::StoreCorrupt)?;
-        if row.row_kind != ObjectRowKind::Data
-            || row.row_class != Some(ObjectRowClass::Projection)
+        if row.row_class != Some(ObjectRowClass::Projection)
             || row.object_family.is_some()
             || row.row_id != format!("projection:core:{}", value.core_projection_id)
             || row.source_event_seq != value.source_watermark
@@ -1791,7 +1788,6 @@ fn object_row(
 ) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id,
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(family),
         object_kind: Some(kind.into()),

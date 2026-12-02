@@ -47,11 +47,7 @@ impl CurrentRefIndex {
             .collect::<std::collections::BTreeSet<_>>();
         let mut kinds =
             std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-        for row in current
-            .other_rows()
-            .iter()
-            .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
-        {
+        for row in current.other_rows() {
             let Some(kind) = row.object_kind.as_ref() else {
                 continue;
             };
@@ -1191,7 +1187,6 @@ pub(crate) fn current_synthesis_episodes(
     for row in current
         .other_rows()
         .iter()
-        .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
         .filter(|row| row.object_kind.as_deref() == Some("work_episode"))
     {
         let payload: JournalPayload = serde_json::from_str(
@@ -1395,7 +1390,6 @@ fn current_episode(
     let episodes = current
         .other_rows()
         .iter()
-        .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
         .filter(|row| row.object_kind.as_deref() == Some("work_episode"))
         .map(|row| {
             let payload: JournalPayload = serde_json::from_str(
@@ -1613,7 +1607,6 @@ fn prior_runs_rows(
     rows: &[evertrace_store::ObjectRow],
 ) -> Result<Vec<SemanticDerivationRun>, crate::semantic::SemanticServiceError> {
     rows.iter()
-        .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
         .filter(|row| row.object_kind.as_deref() == Some("semantic_derivation_run"))
         .map(|row| {
             let payload: JournalPayload = serde_json::from_str(

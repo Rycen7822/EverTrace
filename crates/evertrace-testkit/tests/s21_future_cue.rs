@@ -31,8 +31,7 @@ use evertrace_engine::{
 };
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter,
-    ObjectFamily, ObjectRow, ObjectRowClass, ObjectRowKind, SemanticCurrentView,
-    SourceIngestWatermark,
+    ObjectFamily, ObjectRow, ObjectRowClass, SemanticCurrentView, SourceIngestWatermark,
 };
 use tempfile::TempDir;
 
@@ -572,7 +571,6 @@ async fn structured_atom_compiles_and_rebuilds_future_cue_contract() {
     let mut noisy = snapshot.clone();
     noisy.rows.push(ObjectRow {
         row_id: format!("object:atom:atom_revision:{}", descriptive.revision_id),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::Atom),
         object_kind: Some("atom_revision".into()),

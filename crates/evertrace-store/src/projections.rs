@@ -50,19 +50,17 @@ use evertrace_domain::{
 
 use crate::{
     command::{
-        ATOM_RECORDED_EVENT_TYPE, DirtyTarget, DirtyTargetKind, DurableJob, JobStatus,
-        JobTerminalReason, JournalCommand, JournalPayload, JournalPayloadRef,
-        NormalizationWatermark, ObjectFamily, OutboxEntry, SourceCloseDecision,
-        SourceCloseReconciliation, SourceIngestWatermark, SourceKind, SourceRevisionRecorded,
-        StoreError, source_revision_ref,
+        DirtyTarget, DirtyTargetKind, DurableJob, JobStatus, JobTerminalReason, JournalCommand,
+        JournalPayload, JournalPayloadRef, NormalizationWatermark, ObjectFamily, OutboxEntry,
+        SourceCloseDecision, SourceCloseReconciliation, SourceIngestWatermark, SourceKind,
+        SourceRevisionRecorded, StoreError, source_revision_ref,
     },
     journal::{JournalRow, validate_journal_rows},
-    objects::{OBJECTS_CHECKPOINT_ID, ObjectRow, ObjectRowClass, ObjectRowKind},
+    objects::{ObjectRow, ObjectRowClass},
     purge::{
         ObjectDeletionCandidateAdmission, ObjectDeletionRevisionFact, ObjectDeletionSourceContext,
         ObjectDeletionState, ScopePurgeState, derive_object_deletion_preview, filter_product_rows,
     },
-    sqlite_state::{ObjectReconcile, SqliteHandle},
 };
 
 mod artifact;
@@ -117,11 +115,6 @@ pub use semantic::{
 };
 
 pub const RECALL_TRIGGER_INDEX_KIND: &str = recall_projection::RECALL_TRIGGER_INDEX_KIND;
-
-/// Physical reconcile family names, one owner for the storage and reducer
-/// sides of the partial objects upsert.
-pub(crate) const CORE_INDEX_KIND: &str = scenario_core::CORE_PROJECTION_KIND;
-pub(crate) const WIKI_INDEX_KIND: &str = synthesis::WIKI_PROJECTION_KIND;
 
 pub fn recall_trigger_contract(
     row: &ObjectRow,
@@ -181,10 +174,7 @@ impl RuntimeSchedulerView {
         let mut dirty = BTreeMap::new();
         let mut outbox = BTreeMap::new();
         let mut jobs = BTreeMap::new();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
-        {
+        for row in rows {
             if row.row_class != Some(ObjectRowClass::Runtime) {
                 continue;
             }
@@ -331,9 +321,7 @@ impl RecoveryEvidenceCurrentView {
 
 impl ProjectionSnapshot {
     pub fn data_rows(&self) -> impl Iterator<Item = &ObjectRow> {
-        self.rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
+        self.rows.iter()
     }
 
     pub fn row(&self, row_id: &str) -> Option<&ObjectRow> {
@@ -457,10 +445,7 @@ impl WorkIdentityCurrentView {
             frontier,
             ..Self::default()
         };
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
-        {
+        for row in rows {
             match row.object_kind.as_deref() {
                 Some("task") => {
                     let payload: JournalPayload = serde_json::from_str(
@@ -587,10 +572,7 @@ impl AttemptCurrentView {
         let mut attempt_revisions = BTreeMap::<AttemptId, Vec<Attempt>>::new();
         let mut group_revisions =
             BTreeMap::<CompetingAttemptGroupId, Vec<CompetingAttemptGroup>>::new();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
-        {
+        for row in rows {
             match row.object_kind.as_deref() {
                 Some("attempt") => {
                     let payload: JournalPayload = serde_json::from_str(
@@ -690,7 +672,6 @@ impl WorkBindingCurrentView {
         let mut revisions = Vec::new();
         for row in rows
             .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
             .filter(|row| row.object_kind.as_deref() == Some("work_binding"))
         {
             let payload: JournalPayload = serde_json::from_str(
@@ -1934,9 +1915,7 @@ impl CurrentFacts {
     }
 
     pub fn other_data_rows(&self) -> impl Iterator<Item = &ObjectRow> {
-        self.other_rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
+        self.other_rows.iter()
     }
 
     pub fn other_row(&self, row_id: &str) -> Option<&ObjectRow> {
@@ -2267,19 +2246,10 @@ impl CurrentFacts {
     }
 
     fn validate_frontier(&self) -> Result<(), StoreError> {
-        let checkpoints = self
+        if self
             .other_rows
             .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Checkpoint)
-            .collect::<Vec<_>>();
-        if checkpoints.len() != 1
-            || checkpoints[0].row_id != OBJECTS_CHECKPOINT_ID
-            || checkpoints[0].source_event_seq != self.frontier
-            || checkpoints[0].projection_generation != PROJECTION_GENERATION
-            || self
-                .other_rows
-                .iter()
-                .any(|row| row.source_event_seq > self.frontier)
+            .any(|row| row.source_event_seq > self.frontier)
             || self
                 .source_receipts
                 .values()
@@ -2297,33 +2267,6 @@ impl CurrentFacts {
         }
         Ok(())
     }
-
-    fn source_rows_after(&self, checkpoint: u64) -> Result<Vec<ObjectRow>, StoreError> {
-        let mut rows = Vec::new();
-        for (value, seq) in self
-            .source_receipts
-            .values()
-            .filter(|(_, seq)| *seq > checkpoint)
-        {
-            rows.push(source_receipt_row(value.as_ref(), *seq)?);
-        }
-        for (value, seq) in self
-            .source_observations
-            .values()
-            .filter(|(_, seq)| *seq > checkpoint)
-        {
-            rows.push(source_observation_row(value.as_ref(), *seq)?);
-        }
-        for (id, (value, seq)) in self
-            .evidence_surfaces
-            .iter()
-            .filter(|(_, (_, seq))| *seq > checkpoint)
-        {
-            rows.push(surface_row(*id, value.as_ref(), *seq)?);
-        }
-        rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-        Ok(rows)
-    }
 }
 
 impl TryFrom<ProjectionSnapshot> for CurrentFacts {
@@ -2335,10 +2278,9 @@ impl TryFrom<ProjectionSnapshot> for CurrentFacts {
 }
 
 #[derive(Clone, Default)]
-struct ReducerState {
+pub(crate) struct ReducerState {
     inventory: inventory::InventoryState,
     session_imports: BTreeMap<String, crate::session_import::SessionImportCurrent>,
-    migrations: BTreeMap<String, (JournalPayload, u64)>,
     dirty: BTreeMap<String, (DirtyTarget, u64)>,
     outbox: BTreeMap<String, (OutboxEntry, u64)>,
     jobs: BTreeMap<JobId, (DurableJob, u64)>,
@@ -3285,13 +3227,6 @@ fn record_import_revision(
             }
         });
     }
-}
-
-fn record_source_watermark(
-    watermarks: &mut BTreeMap<String, SourceWatermarks>,
-    value: SourceIngestWatermark,
-) {
-    record_source_watermark_with_undo(watermarks, value, None);
 }
 
 fn record_source_watermark_with_undo(
@@ -5360,87 +5295,6 @@ impl JournalAdmissionState {
 
     pub(crate) fn committed_frontier(&self) -> u64 {
         self.frontier
-    }
-
-    pub(crate) fn source_prefix_matches_rows(
-        &self,
-        rows: &[ObjectRow],
-        checkpoint: u64,
-    ) -> Result<bool, StoreError> {
-        let expected_receipts = self
-            .source_receipts
-            .values()
-            .filter(|(_, seq)| *seq <= checkpoint)
-            .count();
-        let expected_observations = self
-            .source_observations
-            .values()
-            .filter(|(_, seq)| *seq <= checkpoint)
-            .count();
-        let expected_surfaces = self
-            .evidence_surfaces
-            .values()
-            .filter(|(_, seq)| *seq <= checkpoint)
-            .count();
-        if rows
-            .iter()
-            .filter(|row| row.object_kind.as_deref() == Some("source_receipt"))
-            .count()
-            != expected_receipts
-            || rows
-                .iter()
-                .filter(|row| row.object_kind.as_deref() == Some("source_observation"))
-                .count()
-                != expected_observations
-            || rows
-                .iter()
-                .filter(|row| row.object_kind.as_deref() == Some("evidence_surface"))
-                .count()
-                != expected_surfaces
-        {
-            return Ok(false);
-        }
-        for (value, seq) in self
-            .source_receipts
-            .values()
-            .filter(|(_, seq)| *seq <= checkpoint)
-        {
-            let expected = source_receipt_row(value.as_ref(), *seq)?;
-            let index = rows
-                .binary_search_by(|row| row.row_id.cmp(&expected.row_id))
-                .ok();
-            if index.is_none_or(|index| rows[index] != expected) {
-                return Ok(false);
-            }
-        }
-        for (value, seq) in self
-            .source_observations
-            .values()
-            .filter(|(_, seq)| *seq <= checkpoint)
-        {
-            let expected = source_observation_row(value.as_ref(), *seq)?;
-            let index = rows
-                .binary_search_by(|row| row.row_id.cmp(&expected.row_id))
-                .ok();
-            if index.is_none_or(|index| rows[index] != expected) {
-                return Ok(false);
-            }
-        }
-        for (value, seq) in self
-            .evidence_surfaces
-            .values()
-            .filter(|(_, seq)| *seq <= checkpoint)
-        {
-            let expected =
-                surface_row(value.source_observation_revision_ref, value.as_ref(), *seq)?;
-            let index = rows
-                .binary_search_by(|row| row.row_id.cmp(&expected.row_id))
-                .ok();
-            if index.is_none_or(|index| rows[index] != expected) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     pub(crate) fn passive_source_current_context(
@@ -9658,6 +9512,7 @@ impl JournalAdmissionState {
     }
 }
 
+#[cfg(test)]
 impl JournalAdmissionState {
     pub(crate) fn source_facts(&self) -> SourceFactsRef<'_> {
         SourceFactsRef {
@@ -9666,91 +9521,9 @@ impl JournalAdmissionState {
             evidence_surfaces: &self.evidence_surfaces,
         }
     }
-
-    pub(crate) fn snapshot_with_source_prefix(
-        &self,
-        rows: Vec<ObjectRow>,
-        checkpoint: u64,
-    ) -> Result<ProjectionSnapshot, StoreError> {
-        self.source_facts()
-            .snapshot_with_source_prefix(rows, checkpoint)
-    }
-
-    pub(crate) fn current_facts_with_source_prefix(
-        &self,
-        rows: Vec<ObjectRow>,
-        checkpoint: u64,
-    ) -> Result<CurrentFacts, StoreError> {
-        self.source_facts()
-            .current_facts_with_source_prefix(rows, checkpoint)
-    }
 }
 
 impl SourceFactsRef<'_> {
-    fn matches_current_sources(&self, facts: &CurrentFacts) -> bool {
-        fn matches<K: Ord, T: Eq>(
-            expected: &BTreeMap<K, (Arc<T>, u64)>,
-            admitted: &BTreeMap<K, (Arc<T>, u64)>,
-            frontier: u64,
-        ) -> bool {
-            expected
-                .iter()
-                .eq(admitted.iter().filter(|(_, (_, seq))| *seq <= frontier))
-        }
-
-        matches(&facts.source_receipts, self.source_receipts, facts.frontier)
-            && matches(
-                &facts.source_observations,
-                self.source_observations,
-                facts.frontier,
-            )
-            && matches(
-                &facts.evidence_surfaces,
-                self.evidence_surfaces,
-                facts.frontier,
-            )
-    }
-
-    fn current_facts_with_source_prefix(
-        &self,
-        mut other_rows: Vec<ObjectRow>,
-        checkpoint: u64,
-    ) -> Result<CurrentFacts, StoreError> {
-        if other_rows.iter().any(|row| {
-            matches!(
-                row.object_kind.as_deref(),
-                Some("source_receipt" | "source_observation" | "evidence_surface")
-            )
-        }) {
-            return Err(StoreError::StoreCorrupt);
-        }
-        other_rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-        let facts = CurrentFacts {
-            frontier: checkpoint,
-            other_rows,
-            source_receipts: self
-                .source_receipts
-                .iter()
-                .filter(|(_, (_, seq))| *seq <= checkpoint)
-                .map(|(id, (value, seq))| (*id, (Arc::clone(value), *seq)))
-                .collect(),
-            source_observations: self
-                .source_observations
-                .iter()
-                .filter(|(_, (_, seq))| *seq <= checkpoint)
-                .map(|(id, (value, seq))| (*id, (Arc::clone(value), *seq)))
-                .collect(),
-            evidence_surfaces: self
-                .evidence_surfaces
-                .iter()
-                .filter(|(_, (_, seq))| *seq <= checkpoint)
-                .map(|(id, (value, seq))| (*id, (Arc::clone(value), *seq)))
-                .collect(),
-        };
-        facts.validate_frontier()?;
-        Ok(facts)
-    }
-
     fn snapshot_with_source_prefix(
         &self,
         rows: Vec<ObjectRow>,
@@ -11572,7 +11345,6 @@ impl RepositoryClosureKeys {
         };
         match payload {
             JournalPayload::ScopePurgeProgressRecorded(_)
-            | JournalPayload::MigrationApplied(_)
             | JournalPayload::ConfigAudit(_)
             | JournalPayload::StaleGenerationAudit(_)
             | JournalPayload::CaptureGapMarkerRecorded(_)
@@ -15338,12 +15110,6 @@ fn apply_event(
         return Ok(());
     }
     match payload {
-        JournalPayload::MigrationApplied(value) => {
-            state.migrations.insert(
-                value.migration_id.clone(),
-                (JournalPayload::MigrationApplied(value), row.seq),
-            );
-        }
         JournalPayload::DirtyTarget(value) => {
             state.dirty.insert(value.stable_key(), (value, row.seq));
         }
@@ -17367,23 +17133,8 @@ impl ReducerState {
         checkpoint_frontier: u64,
         source_facts: Option<&SourceFactsRef<'_>>,
     ) -> Result<Self, StoreError> {
-        let checkpoints = rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Checkpoint)
-            .collect::<Vec<_>>();
-        if checkpoints.len() != 1
-            || checkpoints[0].row_id != OBJECTS_CHECKPOINT_ID
-            || checkpoints[0].source_event_seq != checkpoint_frontier
-            || checkpoints[0].projection_generation != PROJECTION_GENERATION
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-
         let mut state = Self::default();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
-        {
+        for row in rows {
             if row.source_event_seq > checkpoint_frontier
                 || row.projection_generation != PROJECTION_GENERATION
             {
@@ -17451,71 +17202,6 @@ impl ReducerState {
         state.scope_purges.validate_restored()?;
         state.rebuild_revision_currents()?;
         Ok(state)
-    }
-
-    /// The output rows this closed capture command can have changed, taken
-    /// from the final reduced state with the complete projection's own row
-    /// constructors. The command payload is never a substitute for the final
-    /// winner (for example a smaller source watermark that does not replace
-    /// the persisted one).
-    fn capture_delta_rows(
-        &self,
-        payloads: &[JournalPayload],
-    ) -> Result<Vec<ObjectRow>, StoreError> {
-        let mut rows = Vec::new();
-        for payload in payloads {
-            let row = match payload {
-                JournalPayload::SourceReceiptRecorded(value) => {
-                    let (value, seq) = self
-                        .source_receipts
-                        .get(&value.source_receipt_id)
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    source_receipt_row(value.as_ref(), *seq)?
-                }
-                JournalPayload::SourceObservationRecorded(value) => {
-                    let (value, seq) = self
-                        .source_observations
-                        .get(&value.source_observation_id)
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    source_observation_row(value.as_ref(), *seq)?
-                }
-                JournalPayload::EvidenceSurfaceRecorded(value) => {
-                    let (value, seq) = self
-                        .evidence_surfaces
-                        .get(&value.source_observation_revision_ref)
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    surface_row(value.source_observation_revision_ref, value.as_ref(), *seq)?
-                }
-                JournalPayload::SourceIngestWatermark(value) => {
-                    let key = value.stable_key();
-                    let (value, seq) = self
-                        .source_watermarks
-                        .get(&key)
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    runtime_row(
-                        format!("runtime:watermark:source:{key}"),
-                        ObjectRowClass::Runtime,
-                        &JournalPayload::SourceIngestWatermark(value.clone()),
-                        *seq,
-                    )?
-                }
-                JournalPayload::DirtyTarget(value) => {
-                    let key = value.stable_key();
-                    let (value, seq) = self.dirty.get(&key).ok_or(StoreError::StoreCorrupt)?;
-                    runtime_row(
-                        format!("runtime:dirty:{key}"),
-                        ObjectRowClass::Runtime,
-                        &JournalPayload::DirtyTarget(value.clone()),
-                        *seq,
-                    )?
-                }
-                _ => return Err(StoreError::StoreCorrupt),
-            };
-            rows.push(row);
-        }
-        rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-        rows.dedup_by(|left, right| left.row_id == right.row_id);
-        Ok(rows)
     }
 
     fn restore_source_prefix(
@@ -17627,22 +17313,6 @@ impl ReducerState {
 
     fn restore_row(&mut self, row: &ObjectRow, payload: JournalPayload) -> Result<(), StoreError> {
         let duplicate = match payload {
-            JournalPayload::MigrationApplied(value) => {
-                require_row(
-                    row,
-                    ObjectRowClass::Projection,
-                    &format!("projection:migration:{}", value.migration_id),
-                )?;
-                self.migrations
-                    .insert(
-                        value.migration_id.clone(),
-                        (
-                            JournalPayload::MigrationApplied(value),
-                            row.source_event_seq,
-                        ),
-                    )
-                    .is_some()
-            }
             JournalPayload::SegmentationCorrectionRecorded(value) => {
                 let value = *value;
                 let id = value.correction_revision_id.to_string();
@@ -18363,64 +18033,55 @@ impl ReducerState {
         Ok(())
     }
 
+    pub(crate) fn from_journal_rows(rows: &[JournalRow]) -> Result<Self, StoreError> {
+        let batches = ordered_command_batches(rows)?;
+        let mut state = Self::default();
+        for batch in batches {
+            for row in &batch {
+                apply_event(&mut state, row, &batch)?;
+            }
+            state.rebuild_revision_currents()?;
+            state.validate_evidence_relations()?;
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn apply_command_rows(&mut self, rows: &[JournalRow]) -> Result<(), StoreError> {
+        let batch = rows.iter().collect::<Vec<_>>();
+        for row in &batch {
+            apply_event(self, row, &batch)?;
+        }
+        self.rebuild_revision_currents()?;
+        self.validate_evidence_relations()?;
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
+        self.validate_evidence_relations()?;
+        let mut rows = self.clone().into_rows()?;
+        rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+        Ok(rows)
+    }
+
+    pub(crate) fn has_failed_job(&self) -> bool {
+        if self.deletions.events().next().is_none() && self.scope_purges.events().next().is_none() {
+            return self
+                .jobs
+                .values()
+                .any(|(job, _)| job.state == JobStatus::Failed);
+        }
+        let mut copy = self.clone();
+        copy.close_deleted_product_state();
+        copy.jobs
+            .values()
+            .any(|(job, _)| job.state == JobStatus::Failed)
+    }
+
     fn into_snapshot(self, frontier: u64) -> Result<ProjectionSnapshot, StoreError> {
         self.validate_evidence_relations()?;
         let mut rows = self.into_rows()?;
-        rows.push(ObjectRow::checkpoint(frontier, PROJECTION_GENERATION));
         rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
         Ok(ProjectionSnapshot { frontier, rows })
-    }
-
-    fn can_emit_current_facts(&self) -> bool {
-        self.deletions.events().next().is_none()
-            && self.scope_purges.events().next().is_none()
-            && self.repository_closures.is_empty()
-    }
-
-    fn preserves_source_prefix(&self, facts: &SourceFactsRef<'_>, checkpoint: u64) -> bool {
-        fn preserves<K: Ord, T>(
-            old: &BTreeMap<K, (Arc<T>, u64)>,
-            current: &BTreeMap<K, (Arc<T>, u64)>,
-            checkpoint: u64,
-        ) -> bool {
-            old.iter()
-                .filter(|(_, (_, seq))| *seq <= checkpoint)
-                .all(|(key, (value, seq))| {
-                    current.get(key).is_some_and(|(current, current_seq)| {
-                        current_seq == seq && Arc::ptr_eq(value, current)
-                    })
-                })
-        }
-
-        preserves(facts.source_receipts, &self.source_receipts, checkpoint)
-            && preserves(
-                facts.source_observations,
-                &self.source_observations,
-                checkpoint,
-            )
-            && preserves(facts.evidence_surfaces, &self.evidence_surfaces, checkpoint)
-    }
-
-    fn into_current_facts(mut self, frontier: u64) -> Result<CurrentFacts, StoreError> {
-        self.validate_evidence_relations()?;
-        if !self.can_emit_current_facts() {
-            return Err(StoreError::Projection);
-        }
-        let source_receipts = std::mem::take(&mut self.source_receipts);
-        let source_observations = std::mem::take(&mut self.source_observations);
-        let evidence_surfaces = std::mem::take(&mut self.evidence_surfaces);
-        let mut other_rows = self.into_rows_with_source_rows(false)?;
-        other_rows.push(ObjectRow::checkpoint(frontier, PROJECTION_GENERATION));
-        other_rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-        let facts = CurrentFacts {
-            frontier,
-            other_rows,
-            source_receipts,
-            source_observations,
-            evidence_surfaces,
-        };
-        facts.validate_frontier()?;
-        Ok(facts)
     }
 
     fn into_rows(self) -> Result<Vec<ObjectRow>, StoreError> {
@@ -18476,14 +18137,6 @@ impl ReducerState {
         rows.extend(self.synthesis.rows()?);
         let mut payload_blocks = crate::objects::RowPayloadBlockBuilder::default();
         let mut payload_scratch = Vec::new();
-        for (migration, (payload, seq)) in self.migrations {
-            rows.push(runtime_row(
-                format!("projection:migration:{migration}"),
-                ObjectRowClass::Projection,
-                &payload,
-                seq,
-            )?);
-        }
         for (key, (value, seq)) in self.dirty {
             rows.push(runtime_row(
                 format!("runtime:dirty:{key}"),
@@ -19183,87 +18836,6 @@ impl ReducerState {
         validate_recall_ledger_relations(self)?;
         Ok(())
     }
-
-    fn admission_state(&self, frontier: u64) -> Result<JournalAdmissionState, StoreError> {
-        let mut import_jobs = BTreeMap::new();
-        for (job, _) in self.jobs.values() {
-            record_import_job(&mut import_jobs, job, None);
-        }
-        let mut source_watermarks = BTreeMap::new();
-        for (revision, seq) in self.source_revisions.values() {
-            record_import_revision(&mut source_watermarks, revision, *seq, None);
-        }
-        for (watermark, _) in self.source_watermarks.values() {
-            record_source_watermark(&mut source_watermarks, watermark.clone());
-        }
-        Ok(JournalAdmissionState {
-            repository_closures: BTreeMap::new(),
-            session_imports: self.session_imports.clone(),
-            import_jobs,
-            source_watermarks,
-            frontier,
-            source_ranges: current_source_ranges(&self.source_receipts)?,
-            source_observations: Arc::new(self.source_observations.clone()),
-            source_receipts: Arc::new(self.source_receipts.clone()),
-            evidence_surfaces: Arc::new(self.evidence_surfaces.clone()),
-            host_occurrences: self.host_occurrences.clone(),
-            host_occurrence_revisions: self.host_occurrence_revisions.clone(),
-            operations: self.operations.clone(),
-            operation_revisions: self.operation_revisions.clone(),
-            scope_effects: self.scope_effects.clone(),
-            execution_lanes: self.execution_lanes.clone(),
-            execution_lane_revisions: self.execution_lane_revisions.clone(),
-            capture_receipts: self.capture_receipts.clone(),
-            capture_receipt_revisions: self.capture_receipt_revisions.clone(),
-            capture_gaps: self.capture_gaps.clone(),
-            capture_outages: self.capture_outages.clone(),
-            source_close_reconciliations: self.source_close_reconciliations.clone(),
-            repositories: self.repositories.clone(),
-            inventory: self.inventory.clone(),
-            worktrees: self.worktrees.clone(),
-            worktree_snapshots: self.worktree_snapshots.clone(),
-            worktree_transitions: self.worktree_transitions.clone(),
-            integration_events: self.integration_events.clone(),
-            tasks: self.tasks.clone(),
-            workstreams: self.workstreams.clone(),
-            work_bindings: self.work_bindings.clone(),
-            attempts: self.attempts.clone(),
-            competing_groups: self.competing_groups.clone(),
-            attempt_revisions: self.attempt_revisions.clone(),
-            competing_group_revisions: self.competing_group_revisions.clone(),
-            operation_bursts: self.operation_bursts.clone(),
-            operation_burst_revisions: self.operation_burst_revisions.clone(),
-            episodes: self.episodes.clone(),
-            episode_revisions: self.episode_revisions.clone(),
-            checkpoints: self.checkpoints.clone(),
-            corrections: self.corrections.clone(),
-            recovery_requests: self.recovery_requests.clone(),
-            recovery_request_revisions: self.recovery_request_revisions.clone(),
-            recovery_bundles: self.recovery_bundles.clone(),
-            recovery_applications: self.recovery_applications.clone(),
-            recovery_application_revisions: self.recovery_application_revisions.clone(),
-            result_evidence: self.result_evidence.clone(),
-            result_evidence_revisions: self.result_evidence_revisions.clone(),
-            work_artifacts: self.work_artifacts.clone(),
-            artifact_revisions: self.artifact_revisions.clone(),
-            atoms: self.atoms.clone(),
-            atom_revisions: self.atom_revisions.clone(),
-            proposals: self.proposals.clone(),
-            proposal_revisions: self.proposal_revisions.clone(),
-            recall_ledger: self.recall_ledger.clone(),
-            recall_conflicts: OnceLock::new(),
-            scenario_core: self.scenario_core.clone(),
-            procedure: self.procedure.clone(),
-            synthesis: self.synthesis.clone(),
-            deletions: self.deletions.clone(),
-            scope_purges: self.scope_purges.clone(),
-            jobs: self
-                .jobs
-                .iter()
-                .map(|(id, (job, _))| (*id, job.clone()))
-                .collect(),
-        })
-    }
 }
 
 fn require_row(
@@ -19433,7 +19005,6 @@ fn runtime_row(
 ) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id,
-        row_kind: ObjectRowKind::Data,
         row_class: Some(row_class),
         object_family: None,
         object_kind: None,
@@ -19530,7 +19101,6 @@ fn evidence_object_row(
 fn evidence_object_row_fields(fields: EvidenceRowFields, source_event_seq: u64) -> ObjectRow {
     ObjectRow {
         row_id: fields.row_id,
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::Evidence),
         object_kind: Some(fields.object_kind),
@@ -19599,7 +19169,6 @@ fn physical_object_row(
 ) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id: format!("object:{}:{kind}:{object_id}", family.as_str()),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(family),
         object_kind: Some(kind.into()),
@@ -19723,7 +19292,6 @@ fn semantic_atom_row(
 ) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id: format!("object:atom:atom_revision:{}", atom.revision_id),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::Atom),
         object_kind: Some("atom_revision".into()),
@@ -19759,7 +19327,6 @@ fn semantic_proposal_row(
             "{PROPOSAL_REVISION_PREFIX}{}",
             proposal.proposal_revision_id
         ),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::RevisionProposal),
         object_kind: Some("revision_proposal_revision".into()),
@@ -19834,7 +19401,6 @@ fn work_identity_row(
 ) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id: format!("object:work:{kind}:{object_id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::Work),
         object_kind: Some(kind.into()),
@@ -19880,7 +19446,6 @@ fn surface_row_parts(
     let payload = JournalPayloadRef::Surface(surface);
     let row = ObjectRow {
         row_id: format!("projection:evidence_surface:{id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Projection),
         object_family: None,
         object_kind: Some("evidence_surface".into()),
@@ -19912,993 +19477,8 @@ pub(crate) fn source_revision_key(
     format!("{}:{instance}{}:{revision}", instance.len(), revision.len())
 }
 
-// Actual journal rows read and validated by one successful objects catch-up.
-// The next mandatory projection worker may borrow the identical range during
-// the same writer call; this is never retained in the writer or a cache.
-#[cfg_attr(test, derive(Clone))]
-pub(crate) struct ProjectionJournalDelta {
-    journal_epoch: u64,
-    checkpoint: u64,
-    rows: Vec<JournalRow>,
-}
-
-impl ProjectionJournalDelta {
-    pub(crate) fn at_epoch(self, journal_epoch: u64) -> Option<Self> {
-        (self.journal_epoch == journal_epoch).then_some(self)
-    }
-
-    pub(crate) fn frontier(&self) -> Option<u64> {
-        self.rows.last().map(|row| row.seq)
-    }
-
-    pub(crate) fn rows_after(&self, checkpoint: u64) -> Option<&[JournalRow]> {
-        (checkpoint == self.checkpoint).then_some(self.rows.as_slice())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(journal_epoch: u64, checkpoint: u64, rows: Vec<JournalRow>) -> Self {
-        Self {
-            journal_epoch,
-            checkpoint,
-            rows,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct ProjectionWorker {
-    sqlite: SqliteHandle,
-}
-
-pub(crate) enum ProjectionOutput {
-    Snapshot(ProjectionSnapshot),
-    CurrentFacts(CurrentFacts),
-}
-
-/// The objects result of one closed capture successor that committed only this
-/// command's changed rows instead of rematerializing every unchanged row. It
-/// is explicitly not a complete `ProjectionSnapshot`.
-pub(crate) struct CaptureObjectsUpdate {
-    pub frontier: u64,
-    pub base_frontier: u64,
-    pub objects_epoch: u64,
-    /// Complete runtime rows, decoded by the writer after L0002 succeeds, at
-    /// the same failure boundary as the ordinary complete path.
-    pub runtime_rows: Vec<ObjectRow>,
-    /// The truly changed data rows (without the checkpoint) for L0002.
-    pub changed_rows: Vec<ObjectRow>,
-    pub delta: ProjectionJournalDelta,
-}
-
-impl ProjectionWorker {
-    pub(crate) fn new(sqlite: SqliteHandle) -> Self {
-        Self { sqlite }
-    }
-
-    pub async fn catch_up(&self) -> Result<ProjectionSnapshot, StoreError> {
-        match self.catch_up_inner(false, None, None, None, false).await?.0 {
-            ProjectionOutput::Snapshot(snapshot) => Ok(snapshot),
-            ProjectionOutput::CurrentFacts(_) => Err(StoreError::StoreCorrupt),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn catch_up_validated(
-        &self,
-        // Old objects epoch/checkpoint and the confirmed committed journal frontier.
-        validated_current: Option<(u64, u64, u64)>,
-        appended_rows: Option<&[JournalRow]>,
-    ) -> Result<(ProjectionSnapshot, u64, Option<ProjectionJournalDelta>), StoreError> {
-        let (output, epoch, delta) = self
-            .catch_up_inner(false, validated_current, appended_rows, None, false)
-            .await?;
-        match output {
-            ProjectionOutput::Snapshot(snapshot) => Ok((snapshot, epoch, delta)),
-            ProjectionOutput::CurrentFacts(_) => Err(StoreError::StoreCorrupt),
-        }
-    }
-
-    pub(crate) async fn catch_up_validated_with_source_facts(
-        &self,
-        validated_current: Option<(u64, u64, u64)>,
-        appended_rows: Option<&[JournalRow]>,
-        source_facts: Option<&SourceFactsRef<'_>>,
-    ) -> Result<(ProjectionSnapshot, u64, Option<ProjectionJournalDelta>), StoreError> {
-        let (output, epoch, delta) = self
-            .catch_up_inner(false, validated_current, appended_rows, source_facts, false)
-            .await?;
-        match output {
-            ProjectionOutput::Snapshot(snapshot) => Ok((snapshot, epoch, delta)),
-            ProjectionOutput::CurrentFacts(_) => Err(StoreError::StoreCorrupt),
-        }
-    }
-
-    pub(crate) async fn catch_up_validated_current_facts(
-        &self,
-        validated_current: Option<(u64, u64, u64)>,
-        appended_rows: Option<&[JournalRow]>,
-        source_facts: Option<&SourceFactsRef<'_>>,
-    ) -> Result<(CurrentFacts, u64, Option<ProjectionJournalDelta>), StoreError> {
-        let (output, epoch, delta) = self
-            .catch_up_inner(false, validated_current, appended_rows, source_facts, true)
-            .await?;
-        match output {
-            ProjectionOutput::CurrentFacts(facts) => Ok((facts, epoch, delta)),
-            ProjectionOutput::Snapshot(_) => Err(StoreError::StoreCorrupt),
-        }
-    }
-
-    /// Try the closed capture successor path. `Ok(None)` means the retained
-    /// single append is not eligible before any mutation; it is not an error
-    /// and the caller must run the ordinary complete algorithm.
-    pub(crate) async fn catch_up_capture_delta(
-        &self,
-        validated_current: (u64, u64, u64),
-        appended_rows: &[JournalRow],
-        source_facts: Option<&SourceFactsRef<'_>>,
-    ) -> Result<Option<CaptureObjectsUpdate>, StoreError> {
-        self.catch_up_capture_delta_inner(false, validated_current, appended_rows, source_facts)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn catch_up_capture_delta_with_fault(
-        &self,
-        validated_current: (u64, u64, u64),
-        appended_rows: &[JournalRow],
-    ) -> Result<Option<CaptureObjectsUpdate>, StoreError> {
-        self.catch_up_capture_delta_inner(true, validated_current, appended_rows, None)
-            .await
-    }
-
-    async fn catch_up_capture_delta_inner(
-        &self,
-        inject_before_commit_failure: bool,
-        validated_current: (u64, u64, u64),
-        appended_rows: &[JournalRow],
-        source_facts: Option<&SourceFactsRef<'_>>,
-    ) -> Result<Option<CaptureObjectsUpdate>, StoreError> {
-        let (current, journal_epoch, current_epoch, checkpoint_frontier, committed_frontier) = {
-            let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            let stamp = state.stamp()?;
-            let rows = if source_facts.is_some() {
-                state.object_rows_without_source_facts()?
-            } else {
-                state.object_rows()?
-            };
-            (
-                rows,
-                stamp.journal_epoch,
-                stamp.objects_epoch,
-                stamp.object_checkpoint,
-                stamp.frontier,
-            )
-        };
-        let checkpoint = current
-            .iter()
-            .find(|row| row.row_id == OBJECTS_CHECKPOINT_ID)
-            .ok_or(StoreError::StoreCorrupt)?;
-        if checkpoint.source_event_seq != checkpoint_frontier {
-            return Err(StoreError::StoreCorrupt);
-        }
-        // The writer's published old input and the actual persisted objects
-        // must agree, and the command must end exactly at the physical
-        // frontier confirmed by that append.
-        let validated_frontier = Some(validated_current)
-            .filter(|(epoch, checkpoint, _)| {
-                *epoch == current_epoch && *checkpoint == checkpoint_frontier
-            })
-            .map(|(_, _, frontier)| frontier);
-        if validated_frontier != Some(committed_frontier) {
-            if source_facts.is_some() {
-                return Err(StoreError::StoreCorrupt);
-            }
-            return Ok(None);
-        }
-        let frontier = committed_frontier;
-        let delta = appended_rows.to_vec();
-        validate_delta(checkpoint_frontier, frontier, &delta)?;
-        let Some(payloads) = capture_delta_shape(&delta)? else {
-            return Ok(None);
-        };
-        if current
-            .iter()
-            .any(|row| row.object_kind.as_deref() == Some(synthesis::WIKI_PROJECTION_KIND))
-        {
-            return Ok(None);
-        }
-        let mut state =
-            ReducerState::decode_current_rows(&current, checkpoint_frontier, source_facts)?;
-        // Restored deletion and scope-purge ledgers can still suppress rows;
-        // only their absence lets this command's own rows be the whole delta.
-        if state.deletions.events().next().is_some() || state.scope_purges.events().next().is_some()
-        {
-            return Ok(None);
-        }
-        let mut admission = state.admission_state(checkpoint_frontier)?;
-        for batch in ordered_command_batches(&delta)? {
-            admission = admission.apply_row_batch_owned(&batch)?;
-            for row in &batch {
-                apply_event(&mut state, row, &batch)?;
-            }
-            state.validate_evidence_relations()?;
-        }
-        state.validate_evidence_relations()?;
-        let candidates = state.capture_delta_rows(&payloads)?;
-        let current_by_id = current
-            .iter()
-            .map(|row| (row.row_id.as_str(), row))
-            .collect::<BTreeMap<_, _>>();
-        let changed_rows = candidates
-            .into_iter()
-            .filter(|row| current_by_id.get(row.row_id.as_str()).copied() != Some(row))
-            .collect::<Vec<_>>();
-        let mut committed_rows = changed_rows.clone();
-        committed_rows.push(ObjectRow::checkpoint(frontier, PROJECTION_GENERATION));
-        committed_rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-        if inject_before_commit_failure {
-            return Err(StoreError::Projection);
-        }
-        self.commit_rows(&committed_rows, ObjectReconcile::default(), None)?;
-        let committed_epoch = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .objects_epoch();
-        validate_ordinary_commit_version(current_epoch, committed_epoch)?;
-        let runtime_rows = runtime_rows_with_upserts(current, &changed_rows);
-        Ok(Some(CaptureObjectsUpdate {
-            frontier,
-            base_frontier: checkpoint_frontier,
-            objects_epoch: committed_epoch,
-            runtime_rows,
-            changed_rows,
-            delta: ProjectionJournalDelta {
-                journal_epoch,
-                checkpoint: checkpoint_frontier,
-                rows: delta,
-            },
-        }))
-    }
-
-    async fn catch_up_inner(
-        &self,
-        inject_before_commit_failure: bool,
-        validated_current: Option<(u64, u64, u64)>,
-        appended_rows: Option<&[JournalRow]>,
-        source_facts: Option<&SourceFactsRef<'_>>,
-        return_current_facts: bool,
-    ) -> Result<(ProjectionOutput, u64, Option<ProjectionJournalDelta>), StoreError> {
-        let (
-            mut current,
-            journal_epoch,
-            mut current_epoch,
-            checkpoint_frontier,
-            committed_frontier,
-        ) = {
-            let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            let stamp = state.stamp()?;
-            let rows = if source_facts.is_some() {
-                state.object_rows_without_source_facts()?
-            } else {
-                state.object_rows()?
-            };
-            (
-                rows,
-                stamp.journal_epoch,
-                stamp.objects_epoch,
-                stamp.object_checkpoint,
-                stamp.frontier,
-            )
-        };
-        let checkpoint = current
-            .iter()
-            .find(|row| row.row_id == OBJECTS_CHECKPOINT_ID)
-            .ok_or(StoreError::StoreCorrupt)?;
-        if checkpoint.source_event_seq != checkpoint_frontier {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let validated_frontier = validated_current
-            .filter(|(epoch, checkpoint, _)| {
-                *epoch == current_epoch && *checkpoint == checkpoint_frontier
-            })
-            .map(|(_, _, frontier)| frontier);
-        if source_facts.is_some() && validated_frontier.is_none() {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let journal_frontier = if let Some(frontier) = validated_frontier {
-            // The writer bound its published admission state to this physical
-            // stamp. The complete delta below must end at this exact frontier;
-            // reserved sequence numbers are not used as evidence.
-            frontier
-        } else {
-            committed_frontier
-        };
-        if checkpoint_frontier > journal_frontier {
-            return Err(StoreError::StoreCorrupt);
-        }
-        if checkpoint_frontier == 0 && current.len() == 1 && journal_frontier > 0 {
-            let expected = self.full_snapshot().await?;
-            if expected.frontier != journal_frontier {
-                return Err(StoreError::StoreCorrupt);
-            }
-            if inject_before_commit_failure {
-                return Err(StoreError::Projection);
-            }
-            self.commit_rows(
-                &expected.rows,
-                ObjectReconcile {
-                    recall: true,
-                    core: true,
-                    wiki: true,
-                    all: true,
-                },
-                None,
-            )?;
-            let persisted = self
-                .sqlite
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .object_rows()?;
-            if persisted != expected.rows {
-                return Err(StoreError::Projection);
-            }
-            let committed_epoch = self
-                .sqlite
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .objects_epoch();
-            let output = if return_current_facts {
-                ProjectionOutput::CurrentFacts(CurrentFacts::from_full_snapshot(expected)?)
-            } else {
-                ProjectionOutput::Snapshot(expected)
-            };
-            return Ok((output, committed_epoch, None));
-        }
-        let mut state = if validated_frontier.is_some() {
-            // The writer already validated this exact old input before its
-            // append. Decode it fully, but do not regenerate the same old rows.
-            // Delta admission and the resulting snapshot are still validated.
-            ReducerState::decode_current_rows(&current, checkpoint_frontier, source_facts)?
-        } else {
-            match ReducerState::from_current_rows(&current, checkpoint_frontier) {
-                Ok(state) => state,
-                Err(StoreError::Projection) if !inject_before_commit_failure => {
-                    // Recompile only the known derived changes at an otherwise exact old checkpoint.
-                    current = self
-                        .reconcile_derived_conflict_rows(&current, checkpoint_frontier)
-                        .await?;
-                    let epoch = self
-                        .sqlite
-                        .lock()
-                        .map_err(|_| StoreError::StoreCorrupt)?
-                        .objects_epoch();
-                    validate_ordinary_commit_version(current_epoch, epoch)?;
-                    current_epoch = epoch;
-                    ReducerState::from_current_rows(&current, checkpoint_frontier)?
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        let delta = if let Some(rows) = appended_rows.filter(|_| validated_frontier.is_some()) {
-            // The exact typed delta acknowledged by the physical journal
-            // commit, decoded through the same domain path as a persisted read.
-            rows.to_vec()
-        } else {
-            self.sqlite
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .rows_after(checkpoint_frontier)?
-        };
-        validate_delta(checkpoint_frontier, journal_frontier, &delta)?;
-        if delta.is_empty() {
-            let output = match (return_current_facts, source_facts) {
-                (true, Some(facts)) => ProjectionOutput::CurrentFacts(
-                    facts.current_facts_with_source_prefix(current, checkpoint_frontier)?,
-                ),
-                (true, None) => ProjectionOutput::CurrentFacts(CurrentFacts::from_full_snapshot(
-                    ProjectionSnapshot {
-                        frontier: checkpoint_frontier,
-                        rows: current,
-                    },
-                )?),
-                (false, Some(facts)) => ProjectionOutput::Snapshot(
-                    facts.snapshot_with_source_prefix(current, checkpoint_frontier)?,
-                ),
-                (false, None) => ProjectionOutput::Snapshot(ProjectionSnapshot {
-                    frontier: checkpoint_frontier,
-                    rows: current,
-                }),
-            };
-            return Ok((output, current_epoch, None));
-        }
-        let reconcile_core = delta.iter().try_fold(false, |found, row| {
-            if found
-                || matches!(
-                    row.event_type.as_str(),
-                    ATOM_RECORDED_EVENT_TYPE
-                        | "core_membership_recorded_v1"
-                        | "global_support_contract_recorded_v1"
-                        | "global_support_validation_recorded_v1"
-                )
-            {
-                return Ok(true);
-            }
-            if row.event_type == "revision_proposal_recorded_v1"
-                && let JournalPayload::RevisionProposalRecorded(value) = row.payload()?
-            {
-                return Ok(value.status == ProposalStatus::Accepted
-                    && value.core_conflict_declaration().is_some());
-            }
-            Ok::<_, StoreError>(false)
-        })?;
-        let reconcile_recall = reconcile_core;
-        let reconcile_wiki = reconcile_core;
-        let reconcile_all = delta.iter().try_fold(false, |reconcile, row| {
-            if row.event_type == "object_deletion_ledger_recorded_v1" {
-                return Ok::<_, StoreError>(true);
-            }
-            if row.event_type != "scope_purge_progress_recorded_v1" {
-                return Ok(reconcile);
-            }
-            let payload: JournalPayload =
-                serde_json::from_str(&row.payload_json).map_err(|_| StoreError::StoreCorrupt)?;
-            let JournalPayload::ScopePurgeProgressRecorded(progress) = payload else {
-                return Err(StoreError::StoreCorrupt);
-            };
-            Ok(reconcile
-                || progress.stage == ScopePurgeStage::Pending
-                || row.algorithm_revision == crate::restore::LEDGER_REVISION)
-        })?;
-        let mut admission = state.admission_state(checkpoint_frontier)?;
-        for batch in ordered_command_batches(&delta)? {
-            admission = admission.apply_row_batch_owned(&batch)?;
-            for row in &batch {
-                apply_event(&mut state, row, &batch)?;
-            }
-            state.validate_evidence_relations()?;
-        }
-        let ordinary_upsert =
-            !reconcile_all && !reconcile_recall && !reconcile_core && !reconcile_wiki;
-        let direct_facts = return_current_facts
-            && !reconcile_all
-            && source_facts.is_some_and(|facts| {
-                state.can_emit_current_facts()
-                    && state.preserves_source_prefix(facts, checkpoint_frontier)
-            });
-        if direct_facts {
-            let mut facts = state.into_current_facts(journal_frontier)?;
-            if ordinary_upsert {
-                validate_ordinary_upsert_rows(&current, facts.other_rows())?;
-            }
-            let current_by_id = current
-                .iter()
-                .map(|row| (row.row_id.as_str(), row))
-                .collect::<BTreeMap<_, _>>();
-            let mut changed = incremental_changed_rows(
-                facts.other_rows(),
-                &current_by_id,
-                reconcile_recall,
-                reconcile_core,
-                reconcile_wiki,
-                None,
-            );
-            changed.extend(facts.source_rows_after(checkpoint_frontier)?);
-            changed.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-            if inject_before_commit_failure {
-                return Err(StoreError::Projection);
-            }
-            self.commit_rows(
-                &changed,
-                ObjectReconcile {
-                    recall: reconcile_recall,
-                    core: reconcile_core,
-                    wiki: reconcile_wiki,
-                    all: false,
-                },
-                Some(checkpoint_frontier),
-            )?;
-            let committed_epoch = self
-                .sqlite
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .objects_epoch();
-            if ordinary_upsert {
-                validate_ordinary_commit_version(current_epoch, committed_epoch)?;
-            } else {
-                let persisted = self
-                    .sqlite
-                    .lock()
-                    .map_err(|_| StoreError::StoreCorrupt)?
-                    .object_rows_without_source_facts()?;
-                // Reconcile touches only non-source families. The old source
-                // prefix is physically bound; compare all typed source members,
-                // including new independently admitted values, without JSON.
-                if persisted.as_slice() != facts.other_rows()
-                    || !source_facts.is_some_and(|source| source.matches_current_sources(&facts))
-                {
-                    return Err(StoreError::Projection);
-                }
-                facts.other_rows = persisted;
-            }
-            return Ok((
-                ProjectionOutput::CurrentFacts(facts),
-                committed_epoch,
-                Some(ProjectionJournalDelta {
-                    journal_epoch,
-                    checkpoint: checkpoint_frontier,
-                    rows: delta,
-                }),
-            ));
-        }
-
-        let expected = state.into_snapshot(journal_frontier)?;
-        if ordinary_upsert {
-            validate_ordinary_upsert_rows(&current, &expected.rows)?;
-        }
-        let current_by_id = current
-            .iter()
-            .map(|row| (row.row_id.as_str(), row))
-            .collect::<BTreeMap<_, _>>();
-        let changed = (!reconcile_all).then(|| {
-            incremental_changed_rows(
-                &expected.rows,
-                &current_by_id,
-                reconcile_recall,
-                reconcile_core,
-                reconcile_wiki,
-                source_facts
-                    .filter(|_| ordinary_upsert)
-                    .map(|_| checkpoint_frontier),
-            )
-        });
-        if inject_before_commit_failure {
-            return Err(StoreError::Projection);
-        }
-        // The rows, deletions and checkpoint land in one physical transaction;
-        // a no-change commit leaves the family epoch untouched.
-        self.commit_rows(
-            changed.as_deref().unwrap_or(&expected.rows),
-            ObjectReconcile {
-                recall: reconcile_recall,
-                core: reconcile_core,
-                wiki: reconcile_wiki,
-                all: reconcile_all,
-            },
-            source_facts.map(|_| checkpoint_frontier),
-        )?;
-        let committed_epoch = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .objects_epoch();
-        if ordinary_upsert {
-            validate_ordinary_commit_version(current_epoch, committed_epoch)?;
-            // The validated current rows are retained or replaced by changed
-            // rows; the same transaction wrote those rows and the checkpoint.
-            let output = if return_current_facts {
-                ProjectionOutput::CurrentFacts(CurrentFacts::from_full_snapshot(expected)?)
-            } else {
-                ProjectionOutput::Snapshot(expected)
-            };
-            return Ok((
-                output,
-                committed_epoch,
-                Some(ProjectionJournalDelta {
-                    journal_epoch,
-                    checkpoint: checkpoint_frontier,
-                    rows: delta,
-                }),
-            ));
-        }
-        let persisted_rows = {
-            let state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            match source_facts {
-                Some(_) => state.object_rows_without_source_facts()?,
-                None => state.object_rows()?,
-            }
-        };
-        let persisted_snapshot = match source_facts {
-            Some(facts) => facts.snapshot_with_source_prefix(persisted_rows, expected.frontier)?,
-            None => ProjectionSnapshot {
-                frontier: expected.frontier,
-                rows: persisted_rows,
-            },
-        };
-        if persisted_snapshot.rows != expected.rows {
-            return Err(StoreError::Projection);
-        }
-        let output = if return_current_facts {
-            ProjectionOutput::CurrentFacts(CurrentFacts::from_full_snapshot(persisted_snapshot)?)
-        } else {
-            ProjectionOutput::Snapshot(persisted_snapshot)
-        };
-        Ok((
-            output,
-            committed_epoch,
-            Some(ProjectionJournalDelta {
-                journal_epoch,
-                checkpoint: checkpoint_frontier,
-                rows: delta,
-            }),
-        ))
-    }
-
-    #[cfg(test)]
-    async fn catch_up_with_commit_fault(&self) -> Result<ProjectionSnapshot, StoreError> {
-        match self.catch_up_inner(true, None, None, None, false).await?.0 {
-            ProjectionOutput::Snapshot(snapshot) => Ok(snapshot),
-            ProjectionOutput::CurrentFacts(_) => Err(StoreError::StoreCorrupt),
-        }
-    }
-
-    async fn reconcile_derived_conflict_rows(
-        &self,
-        current: &[ObjectRow],
-        frontier: u64,
-    ) -> Result<Vec<ObjectRow>, StoreError> {
-        let expected = self.project_at_frontier(frontier).await?;
-        let core = |row: &ObjectRow| row.object_kind.as_deref() == Some(CORE_INDEX_KIND);
-        let trigger =
-            |row: &ObjectRow| row.object_kind.as_deref() == Some(RECALL_TRIGGER_INDEX_KIND);
-        let wiki = |row: &ObjectRow| row.object_kind.as_deref() == Some(WIKI_INDEX_KIND);
-        // Old Purge dropped an entire mixed Wiki page. Repair only missing derived rows from exact replay;
-        // never keep or overwrite a divergent persisted page, or relax comparison of any stored facts.
-        let mut replay_wiki = expected.rows.iter().filter(|row| wiki(row));
-        let repair_wiki =
-            expected.rows.iter().any(|row| {
-                row.object_kind.as_deref() == Some(crate::purge::SCOPE_PURGE_PROGRESS_KIND)
-            }) && current.iter().filter(|row| wiki(row)).all(|row| {
-                replay_wiki.by_ref().find(|next| next.row_id >= row.row_id) == Some(row)
-            });
-        let derived = |row: &ObjectRow| trigger(row) || core(row) || repair_wiki && wiki(row);
-        if current == expected.rows
-            || !current
-                .iter()
-                .filter(|row| !derived(row))
-                .eq(expected.rows.iter().filter(|row| !derived(row)))
-        {
-            return Err(StoreError::Projection);
-        }
-        let core_changed = !current
-            .iter()
-            .filter(|row| core(row))
-            .eq(expected.rows.iter().filter(|row| core(row)));
-        if core_changed {
-            // Do not repair arbitrary Core changes: only accept the exact pre-propagation projection.
-            let state = ReducerState::decode_current_rows(&expected.rows, frontier, None)?;
-            let direct = scenario_core::conflicted_revisions(
-                &state.atom_revisions,
-                state.proposals.values().map(|(proposal, _)| proposal),
-                |_| true,
-            );
-            let mut previous = state.scenario_core.core_rows(
-                &state.atom_revisions,
-                &direct,
-                PROJECTION_GENERATION,
-            )?;
-            previous.sort_by(|a, b| a.row_id.cmp(&b.row_id));
-            if !current.iter().filter(|row| core(row)).eq(&previous) {
-                return Err(StoreError::Projection);
-            }
-        }
-        let wiki_changed = repair_wiki
-            && !current
-                .iter()
-                .filter(|row| wiki(row))
-                .eq(expected.rows.iter().filter(|row| wiki(row)));
-        let rows = expected
-            .rows
-            .iter()
-            .filter(|row| {
-                trigger(row)
-                    || core_changed && core(row)
-                    || wiki_changed && wiki(row)
-                    || row.row_id == OBJECTS_CHECKPOINT_ID
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        self.commit_rows(
-            &rows,
-            ObjectReconcile {
-                recall: true,
-                core: core_changed,
-                wiki: wiki_changed,
-                ..ObjectReconcile::default()
-            },
-            None,
-        )?;
-        let persisted = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .object_rows()?;
-        if persisted != expected.rows {
-            return Err(StoreError::Projection);
-        }
-        Ok(persisted)
-    }
-
-    pub async fn full_snapshot(&self) -> Result<ProjectionSnapshot, StoreError> {
-        let rows = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .rows()?;
-        reduce_journal(&rows)
-    }
-
-    pub(crate) async fn rebuild_for_restore(&self) -> Result<ProjectionSnapshot, StoreError> {
-        let expected = self.full_snapshot().await?;
-        self.commit_rows(
-            &expected.rows,
-            ObjectReconcile {
-                recall: true,
-                core: true,
-                wiki: true,
-                all: true,
-            },
-            None,
-        )?;
-        if self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .object_rows()?
-            != expected.rows
-        {
-            return Err(StoreError::Projection);
-        }
-        Ok(expected)
-    }
-
-    pub async fn project_at_frontier(
-        &self,
-        frontier: u64,
-    ) -> Result<ProjectionSnapshot, StoreError> {
-        let rows = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .rows_until(frontier)?;
-        if frontier > rows.last().map_or(0, |row| row.seq) {
-            return Err(StoreError::InvalidInput);
-        }
-        let end = rows.partition_point(|row| row.seq <= frontier);
-        if frontier > 0 && rows.get(end.saturating_sub(1)).map(|row| row.seq) != Some(frontier) {
-            return Err(StoreError::StoreCorrupt);
-        }
-        reduce_journal(&rows[..end])
-    }
-
-    fn commit_rows(
-        &self,
-        rows: &[ObjectRow],
-        reconcile: ObjectReconcile,
-        source_prefix_checkpoint: Option<u64>,
-    ) -> Result<(), StoreError> {
-        let checkpoint = rows
-            .iter()
-            .find(|row| row.row_id == OBJECTS_CHECKPOINT_ID)
-            .ok_or(StoreError::StoreCorrupt)?;
-        let mut sqlite = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-        match source_prefix_checkpoint {
-            Some(frontier) => {
-                sqlite.commit_object_rows_with_source_prefix(rows, reconcile, checkpoint, frontier)
-            }
-            None => sqlite.commit_object_rows(rows, reconcile, checkpoint),
-        }
-    }
-}
-
 fn is_global_overlap_review(algorithm: &str) -> bool {
     algorithm == PROCEDURE_GLOBAL_OVERLAP_REVIEW_REVISION
-}
-
-fn validate_ordinary_upsert_rows(
-    current: &[ObjectRow],
-    expected: &[ObjectRow],
-) -> Result<(), StoreError> {
-    if expected
-        .windows(2)
-        .any(|pair| pair[0].row_id >= pair[1].row_id)
-    {
-        return Err(StoreError::Projection);
-    }
-    // Both inputs are sorted. An upsert cannot remove an old row, so reject
-    // any reducer result requiring deletion before touching the native table.
-    let mut expected_rows = expected.iter().peekable();
-    for row in current {
-        while expected_rows
-            .peek()
-            .is_some_and(|next| next.row_id < row.row_id)
-        {
-            expected_rows.next();
-        }
-        if expected_rows.next().map(|next| &next.row_id) != Some(&row.row_id) {
-            return Err(StoreError::Projection);
-        }
-    }
-    Ok(())
-}
-
-fn validate_ordinary_commit_version(current: u64, committed: u64) -> Result<(), StoreError> {
-    if current.checked_add(1) != Some(committed) {
-        return Err(StoreError::Projection);
-    }
-    Ok(())
-}
-
-/// Recognize exactly the closed normal capture command: one explicit append
-/// receipt, its matching observation, the same source/revision/sequence
-/// watermark, at most one matching surface and only that observation's
-/// capture dirty targets. Anything else is not eligible and must use the
-/// ordinary complete algorithm before selection.
-fn capture_delta_shape(rows: &[JournalRow]) -> Result<Option<Vec<JournalPayload>>, StoreError> {
-    let Some(first) = rows.first() else {
-        return Ok(None);
-    };
-    if rows.iter().any(|row| row.command_id != first.command_id) {
-        return Ok(None);
-    }
-    let mut receipt: Option<SourceReceipt> = None;
-    let mut observation: Option<SourceObservation> = None;
-    let mut watermark: Option<SourceIngestWatermark> = None;
-    let mut surface: Option<EvidenceSurface> = None;
-    let mut dirty_kinds = Vec::new();
-    let mut payloads = Vec::with_capacity(rows.len());
-    for row in rows {
-        if row.algorithm_revision == crate::restore::LEDGER_REVISION {
-            return Ok(None);
-        }
-        let payload = row.payload()?;
-        match &payload {
-            JournalPayload::SourceReceiptRecorded(value) => {
-                if value.source_revision_mode != SourceRevisionMode::Append || receipt.is_some() {
-                    return Ok(None);
-                }
-                receipt = Some(*value.clone());
-            }
-            JournalPayload::SourceObservationRecorded(value) => {
-                if observation.is_some() {
-                    return Ok(None);
-                }
-                observation = Some(*value.clone());
-            }
-            JournalPayload::SourceIngestWatermark(value) => {
-                if watermark.is_some() {
-                    return Ok(None);
-                }
-                watermark = Some(value.clone());
-            }
-            JournalPayload::EvidenceSurfaceRecorded(value) => {
-                if surface.is_some() {
-                    return Ok(None);
-                }
-                surface = Some(*value.clone());
-            }
-            JournalPayload::DirtyTarget(value) => {
-                if !matches!(
-                    value.target_kind,
-                    DirtyTargetKind::EvidenceSurface
-                        | DirtyTargetKind::PhysicalNormalization
-                        | DirtyTargetKind::CaptureReconciliation
-                ) || dirty_kinds.contains(&value.target_kind)
-                {
-                    return Ok(None);
-                }
-                dirty_kinds.push(value.target_kind);
-            }
-            _ => return Ok(None),
-        }
-        payloads.push(payload);
-    }
-    let (Some(receipt), Some(observation), Some(watermark)) = (receipt, observation, watermark)
-    else {
-        return Ok(None);
-    };
-    let observation_id = observation.source_observation_id.to_string();
-    if receipt.source_observation_id != observation.source_observation_id
-        || observation.source_receipt_ref != receipt.source_receipt_id
-        || receipt.source_instance_id != observation.source_instance_id
-        || receipt.source_revision != observation.source_revision
-        || watermark.source_instance_id != receipt.source_instance_id
-        || watermark.source_revision != receipt.source_revision
-        || watermark.source_sequence != receipt.source_sequence
-    {
-        return Ok(None);
-    }
-    if surface.is_some_and(|surface| {
-        surface.source_observation_revision_ref != observation.source_observation_id
-    }) {
-        return Ok(None);
-    }
-    for payload in &payloads {
-        if let JournalPayload::DirtyTarget(value) = payload
-            && value.target_id != observation_id
-        {
-            return Ok(None);
-        }
-    }
-    Ok(Some(payloads))
-}
-
-/// Retain the complete runtime set without copying unrelated captured bytes.
-/// Its fallible decode stays after L0002 in the writer, not in this merge.
-fn runtime_rows_with_upserts(
-    current: Vec<ObjectRow>,
-    changed_rows: &[ObjectRow],
-) -> Vec<ObjectRow> {
-    let mut rows = current
-        .into_iter()
-        .filter(|row| row.row_class == Some(ObjectRowClass::Runtime))
-        .map(|row| (row.row_id.clone(), row))
-        .collect::<BTreeMap<_, _>>();
-    for row in changed_rows
-        .iter()
-        .filter(|row| row.row_class == Some(ObjectRowClass::Runtime))
-    {
-        rows.insert(row.row_id.clone(), row.clone());
-    }
-    rows.into_values().collect()
-}
-
-fn incremental_changed_rows(
-    expected: &[ObjectRow],
-    current_by_id: &BTreeMap<&str, &ObjectRow>,
-    reconcile_recall: bool,
-    reconcile_core: bool,
-    reconcile_wiki: bool,
-    source_prefix_checkpoint: Option<u64>,
-) -> Vec<ObjectRow> {
-    expected
-        .iter()
-        .filter(|row| {
-            !source_prefix_checkpoint.is_some_and(|frontier| {
-                row.source_event_seq <= frontier
-                    && matches!(
-                        row.object_kind.as_deref(),
-                        Some("source_receipt" | "source_observation" | "evidence_surface")
-                    )
-            })
-        })
-        .filter(|row| {
-            row.row_id == OBJECTS_CHECKPOINT_ID
-                || reconcile_recall
-                    && row.object_kind.as_deref()
-                        == Some(recall_projection::RECALL_TRIGGER_INDEX_KIND)
-                || reconcile_core
-                    && row.object_kind.as_deref() == Some(scenario_core::CORE_PROJECTION_KIND)
-                || reconcile_wiki
-                    && row.object_kind.as_deref() == Some(synthesis::WIKI_PROJECTION_KIND)
-                || current_by_id.get(row.row_id.as_str()).copied() != Some(*row)
-        })
-        .cloned()
-        .collect()
-}
-
-pub(crate) fn validate_delta(
-    checkpoint_frontier: u64,
-    journal_frontier: u64,
-    rows: &[JournalRow],
-) -> Result<(), StoreError> {
-    if rows.is_empty() {
-        return if checkpoint_frontier == journal_frontier {
-            Ok(())
-        } else {
-            Err(StoreError::StoreCorrupt)
-        };
-    }
-    if checkpoint_frontier >= journal_frontier
-        || rows
-            .first()
-            .is_none_or(|row| row.seq <= checkpoint_frontier)
-        || rows.last().is_none_or(|row| row.seq != journal_frontier)
-        || rows.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
-    {
-        return Err(StoreError::StoreCorrupt);
-    }
-    validate_journal_rows(rows)
 }
 
 #[cfg(test)]
@@ -20937,8 +19517,8 @@ mod tests {
     use crate::{
         command::{
             DirtyTargetKind, JobBudget, JobLease, JobTerminalAudit, JobTerminalOutcome,
-            JobTerminalReason, JournalCommand, JournalEventDraft, MigrationApplied,
-            PreparedCommand, SourceCloseRange, prepare_command,
+            JobTerminalReason, JournalCommand, JournalEventDraft, PreparedCommand,
+            SourceCloseRange, prepare_command,
         },
         journal::rows_for_append,
         writer::JournalWriter,
@@ -21380,7 +19960,7 @@ mod tests {
         let source = SourceInstanceId::parse(SPLIT_TEST_SOURCE).unwrap();
         let revision = SourceRevision::parse("revision-a").unwrap();
         let mut watermarked = baseline.clone();
-        record_source_watermark(
+        record_source_watermark_with_undo(
             &mut watermarked.source_watermarks,
             SourceIngestWatermark {
                 source_instance_id: source.clone(),
@@ -21389,6 +19969,7 @@ mod tests {
                 confirmed_prefix_digest: Some("1".repeat(64)),
                 earlier_prefix: None,
             },
+            None,
         );
         assert!(
             watermarked
@@ -21857,72 +20438,57 @@ mod tests {
             incremental
                 .apply_payload(JournalPayload::SourceIngestWatermark(watermark.clone()), 2)
                 .unwrap();
-            let mut reduced = ReducerState::default();
-            reduced
-                .source_receipts
-                .insert(receipt.source_receipt_id, (Arc::new(receipt.clone()), 1));
-            reduced
-                .source_watermarks
-                .insert(watermark.stable_key(), (watermark.clone(), 2));
-            let rebuilt = reduced.admission_state(2).unwrap();
-            // Only the auxiliary import locators are omitted; true receipt and
-            // watermark current, and the original source-range facts, remain.
-            assert_eq!(
-                reduced.source_watermarks[&watermark.stable_key()].0,
-                watermark
-            );
             let source_ref =
                 source_revision_ref(&receipt.source_instance_id, &receipt.source_revision);
-            for admission in [&incremental, &rebuilt] {
-                assert_eq!(admission.source_receipts.len(), 1);
-                let selected = admission
+            let admission = &incremental;
+            assert_eq!(admission.source_receipts.len(), 1);
+            let selected = admission
+                .passive_source_current_context(&PassiveSourceSelection::References(vec![
+                    receipt.source_receipt_id.to_string(),
+                ]))
+                .unwrap();
+            assert_eq!(selected.items.len(), 1);
+            assert_eq!(
+                selected.items[0].selected,
+                source_receipt_row(&receipt, 1).unwrap()
+            );
+            assert!(
+                admission
                     .passive_source_current_context(&PassiveSourceSelection::References(vec![
-                        receipt.source_receipt_id.to_string(),
+                        selected.items[0].selected.row_id.clone()
                     ]))
-                    .unwrap();
-                assert_eq!(selected.items.len(), 1);
-                assert_eq!(
-                    selected.items[0].selected,
-                    source_receipt_row(&receipt, 1).unwrap()
-                );
-                assert!(
-                    admission
-                        .passive_source_current_context(&PassiveSourceSelection::References(vec![
-                            selected.items[0].selected.row_id.clone()
-                        ]))
-                        .unwrap()
-                        .items
-                        .is_empty()
-                );
-                assert!(
-                    admission
-                        .passive_source_current_context(&PassiveSourceSelection::Session(
-                            "other-session".into()
-                        ))
-                        .unwrap()
-                        .items
-                        .is_empty()
-                );
-                assert_eq!(admission.source_watermarks.contains_key(source), indexed);
-                let range = &admission.source_ranges[&source_ref];
-                assert_eq!(
-                    range
-                        .receipt_ids
-                        .get(&1)
-                        .is_some_and(|ids| ids.contains(&receipt.source_receipt_id)),
-                    indexed
-                );
-                assert_eq!(range.receipt_ids.is_empty(), !indexed);
-                assert_eq!(range.sequences, [1].into_iter().collect());
-                assert_eq!(
-                    (range.sequence_origin, range.close_watermark),
-                    (Some(1), Some(1))
-                );
-                assert_eq!(
-                    range.eligible_event_manifest_refs,
-                    ["eligible-test".into()].into_iter().collect()
-                );
-            }
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+            assert!(
+                admission
+                    .passive_source_current_context(&PassiveSourceSelection::Session(
+                        "other-session".into()
+                    ))
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+            assert_eq!(admission.source_watermarks.contains_key(source), indexed);
+            let range = &admission.source_ranges[&source_ref];
+            assert_eq!(
+                range
+                    .receipt_ids
+                    .get(&1)
+                    .is_some_and(|ids| ids.contains(&receipt.source_receipt_id)),
+                indexed
+            );
+            assert_eq!(range.receipt_ids.is_empty(), !indexed);
+            assert_eq!(range.sequences, [1].into_iter().collect());
+            assert_eq!(
+                (range.sequence_origin, range.close_watermark),
+                (Some(1), Some(1))
+            );
+            assert_eq!(
+                range.eligible_event_manifest_refs,
+                ["eligible-test".into()].into_iter().collect()
+            );
         }
     }
 
@@ -22168,76 +20734,6 @@ mod tests {
                 false,
             ),
             Err(StoreError::StoreCorrupt)
-        );
-    }
-
-    #[test]
-    fn ordinary_upsert_rejects_missing_duplicate_and_unsorted_row_ids() {
-        let first = ObjectRow::checkpoint(1, PROJECTION_GENERATION);
-        let mut second = first.clone();
-        second.row_id = format!("{}:second", first.row_id);
-        let current = [first.clone(), second.clone()];
-        assert!(validate_ordinary_upsert_rows(&current, &current).is_ok());
-        assert_eq!(
-            validate_ordinary_upsert_rows(&current, std::slice::from_ref(&first)),
-            Err(StoreError::Projection)
-        );
-        assert_eq!(
-            validate_ordinary_upsert_rows(
-                &current,
-                &[first.clone(), first.clone(), second.clone()],
-            ),
-            Err(StoreError::Projection)
-        );
-        assert_eq!(
-            validate_ordinary_upsert_rows(&current, &[second, first]),
-            Err(StoreError::Projection)
-        );
-    }
-
-    #[test]
-    fn ordinary_commit_requires_actual_direct_successor_version() {
-        assert!(validate_ordinary_commit_version(7, 8).is_ok());
-        for (current, committed) in [(7, 7), (7, 9), (u64::MAX, 0)] {
-            assert_eq!(
-                validate_ordinary_commit_version(current, committed),
-                Err(StoreError::Projection)
-            );
-        }
-    }
-
-    #[test]
-    fn unrelated_delta_does_not_reconcile_unchanged_recall_rows() {
-        let payload = JournalPayload::MigrationApplied(MigrationApplied {
-            migration_id: "test-recall-boundary".into(),
-        });
-        let mut recall = runtime_row(
-            "projection:recall:test".into(),
-            ObjectRowClass::Projection,
-            &payload,
-            1,
-        )
-        .unwrap();
-        recall.object_kind = Some(recall_projection::RECALL_TRIGGER_INDEX_KIND.into());
-        let current_checkpoint = ObjectRow::checkpoint(1, PROJECTION_GENERATION);
-        let expected_checkpoint = ObjectRow::checkpoint(2, PROJECTION_GENERATION);
-        let current_rows = [current_checkpoint, recall.clone()];
-        let current_by_id = current_rows
-            .iter()
-            .map(|row| (row.row_id.as_str(), row))
-            .collect::<BTreeMap<_, _>>();
-        let expected = ProjectionSnapshot {
-            frontier: 2,
-            rows: vec![expected_checkpoint, recall.clone()],
-        };
-
-        assert_eq!(
-            incremental_changed_rows(&expected.rows, &current_by_id, false, false, false, None,),
-            vec![expected.rows[0].clone()]
-        );
-        assert_eq!(
-            incremental_changed_rows(&expected.rows, &current_by_id, true, false, false, None,),
-            expected.rows
         );
     }
 
@@ -22499,7 +20995,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let orphan_rows = vec![ObjectRow::checkpoint(1, PROJECTION_GENERATION), row.clone()];
+        let orphan_rows = vec![row.clone()];
         assert!(matches!(
             ReducerState::from_current_rows(&orphan_rows, 1),
             Err(StoreError::StoreCorrupt | StoreError::Projection)
@@ -22510,7 +21006,7 @@ mod tests {
             serde_json::from_str(invalid.payload_json.as_deref().unwrap()).unwrap();
         encoded["value"]["decision"] = serde_json::Value::String("failed".into());
         invalid.payload_json = Some(serde_json::to_string(&encoded).unwrap().into());
-        let invalid_rows = vec![ObjectRow::checkpoint(1, PROJECTION_GENERATION), invalid];
+        let invalid_rows = vec![invalid];
         assert!(matches!(
             ReducerState::from_current_rows(&invalid_rows, 1),
             Err(StoreError::StoreCorrupt)
@@ -22586,7 +21082,7 @@ mod tests {
     fn empty_reconciliation_frontier_is_bounded_and_validates_limit() {
         let snapshot = ProjectionSnapshot {
             frontier: 7,
-            rows: vec![ObjectRow::checkpoint(7, PROJECTION_GENERATION)],
+            rows: Vec::new(),
         };
         assert_eq!(
             snapshot.reconciliation_frontier(2).unwrap(),
@@ -22668,7 +21164,7 @@ mod tests {
         .unwrap();
         let snapshot = ProjectionSnapshot {
             frontier: 5,
-            rows: vec![ObjectRow::checkpoint(5, PROJECTION_GENERATION), row],
+            rows: vec![row],
         };
         let descriptor = ReconciliationArtifactDescriptor {
             kind: ReconciliationArtifactKind::Quarantine,
@@ -22738,7 +21234,7 @@ mod tests {
         .unwrap();
         let snapshot = ProjectionSnapshot {
             frontier: 8,
-            rows: vec![ObjectRow::checkpoint(8, PROJECTION_GENERATION), row],
+            rows: vec![row],
         };
         let descriptor = ReconciliationArtifactDescriptor {
             kind: ReconciliationArtifactKind::Outage,
@@ -22986,14 +21482,6 @@ mod tests {
                         0,
                         [0; 32],
                         "v1",
-                        JournalPayload::MigrationApplied(MigrationApplied {
-                            migration_id: "L0001".into(),
-                        }),
-                    ),
-                    JournalEventDraft::runtime(
-                        0,
-                        [0; 32],
-                        "v1",
                         JournalPayload::DirtyTarget(dirty.clone()),
                     ),
                     JournalEventDraft::runtime(
@@ -23058,7 +21546,6 @@ mod tests {
         let first = reduce_journal(&rows[..first_len]).unwrap();
         let mut restored = ReducerState::from_current_rows(&first.rows, first.frontier).unwrap();
         let delta = &rows[first_len..];
-        validate_delta(first.frontier, snapshot.frontier, delta).unwrap();
         for batch in ordered_command_batches(delta).unwrap() {
             for row in &batch {
                 apply_event(&mut restored, row, &batch).unwrap();
@@ -23091,214 +21578,6 @@ mod tests {
         assert_eq!(projected.state, JobStatus::Leased);
         assert_eq!(projected.attempt, 2);
         assert_eq!(projected.lease_until_us, Some(100));
-    }
-
-    fn all_objects() -> ObjectReconcile {
-        ObjectReconcile {
-            recall: true,
-            core: true,
-            wiki: true,
-            all: true,
-        }
-    }
-
-    #[tokio::test]
-    async fn projection_commit_fault_does_not_advance_checkpoint() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let mut writer = JournalWriter::open(&root).await.unwrap();
-        let command = JournalCommand::new(
-            command_id("01890f47-6a4a-7cc1-98b9-01890f476a4d"),
-            vec![JournalEventDraft::runtime(
-                1,
-                [0; 32],
-                "v1",
-                JournalPayload::DirtyTarget(DirtyTarget {
-                    target_kind: DirtyTargetKind::ObjectsProjection,
-                    target_id: "fault".into(),
-                    algorithm_revision: "v1".into(),
-                    source_watermark: 1,
-                }),
-            )],
-        )
-        .unwrap();
-        writer.commit(&command, 1).await.unwrap();
-        let sqlite = writer.projection_handle();
-        let before = sqlite.lock().unwrap().object_rows().unwrap();
-        let worker = ProjectionWorker::new(sqlite.clone());
-        assert_eq!(
-            worker.catch_up_with_commit_fault().await,
-            Err(StoreError::Projection)
-        );
-        assert_eq!(sqlite.lock().unwrap().object_rows().unwrap(), before);
-        assert_eq!(
-            worker.catch_up().await.unwrap(),
-            writer.full_projection().await.unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn checkpoint_ahead_of_journal_fails_closed() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let writer = JournalWriter::open(&root).await.unwrap();
-        let worker = ProjectionWorker::new(writer.projection_handle());
-        worker
-            .commit_rows(
-                &[ObjectRow::checkpoint(10_000, PROJECTION_GENERATION)],
-                all_objects(),
-                None,
-            )
-            .unwrap();
-        assert_eq!(worker.catch_up().await, Err(StoreError::StoreCorrupt));
-        drop(writer);
-    }
-
-    #[tokio::test]
-    async fn no_delta_is_version_stable_and_corrupt_current_row_fails_closed() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let writer = JournalWriter::open(&root).await.unwrap();
-        let sqlite = writer.projection_handle();
-        let worker = ProjectionWorker::new(sqlite.clone());
-        let before_epoch = sqlite.lock().unwrap().stamp().unwrap().objects_epoch;
-        let frontier = worker.catch_up().await.unwrap().frontier;
-        assert_eq!(writer.sync_objects_frontier().await.unwrap(), frontier);
-        assert_eq!(writer.sync_objects_frontier().await.unwrap(), frontier);
-        assert_eq!(writer.project_objects().await.unwrap().frontier, frontier);
-        assert_eq!(
-            sqlite.lock().unwrap().stamp().unwrap().objects_epoch,
-            before_epoch
-        );
-        let empty_delta: &[crate::JournalRow] = &[];
-        assert!(matches!(
-            worker
-                .catch_up_validated(
-                    Some((before_epoch, frontier, frontier + 1)),
-                    Some(empty_delta)
-                )
-                .await,
-            Err(StoreError::StoreCorrupt)
-        ));
-        assert_eq!(
-            sqlite.lock().unwrap().stamp().unwrap().objects_epoch,
-            before_epoch
-        );
-        // A mismatched old checkpoint cannot supply a frontier or batch shortcut.
-        assert_eq!(
-            worker
-                .catch_up_validated(Some((before_epoch, frontier + 1, frontier + 1)), Some(&[]))
-                .await
-                .unwrap()
-                .0
-                .frontier,
-            frontier
-        );
-
-        let mut migration = sqlite
-            .lock()
-            .unwrap()
-            .object_rows()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.row_id == "projection:migration:L0001")
-            .unwrap();
-        migration.payload_json = Some(
-            JournalPayload::ConfigAudit(crate::ConfigAudit {
-                config_version: 1,
-                effective_config_hash: [0; 32],
-                reload: None,
-            })
-            .canonical_json()
-            .unwrap()
-            .into(),
-        );
-        // Production projection commits reject malformed rows before writing.
-        // Inject physical corruption through the existing raw test seam.
-        sqlite
-            .lock()
-            .unwrap()
-            .insert_object_row_for_test(&migration)
-            .unwrap();
-        assert!(matches!(
-            worker
-                .catch_up_validated(Some((before_epoch, frontier, frontier)), None)
-                .await,
-            Err(StoreError::StoreCorrupt | StoreError::Projection)
-        ));
-        assert!(matches!(
-            worker.catch_up().await,
-            Err(StoreError::StoreCorrupt | StoreError::Projection)
-        ));
-        assert!(matches!(
-            writer.sync_objects_frontier().await,
-            Err(StoreError::StoreCorrupt | StoreError::Projection)
-        ));
-        assert!(matches!(
-            writer.project_objects().await,
-            Err(StoreError::StoreCorrupt | StoreError::Projection)
-        ));
-        assert!(matches!(
-            writer.project_current(true).await,
-            Err(StoreError::StoreCorrupt | StoreError::Projection)
-        ));
-        drop(writer);
-    }
-
-    #[tokio::test]
-    async fn checkpoint_inside_command_makes_delta_partial_and_fails_closed() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let mut writer = JournalWriter::open(&root).await.unwrap();
-        let dirty = DirtyTarget {
-            target_kind: DirtyTargetKind::ObjectsProjection,
-            target_id: "partial".into(),
-            algorithm_revision: "v1".into(),
-            source_watermark: 1,
-        };
-        writer
-            .commit(
-                &JournalCommand::new(
-                    command_id("01890f47-6a4a-7cc1-98b9-01890f476a4e"),
-                    vec![
-                        JournalEventDraft::runtime(
-                            1,
-                            [0; 32],
-                            "v1",
-                            JournalPayload::DirtyTarget(dirty.clone()),
-                        ),
-                        JournalEventDraft::runtime(
-                            1,
-                            [0; 32],
-                            "v1",
-                            JournalPayload::OutboxEnqueued(OutboxEntry {
-                                outbox_id: "partial".into(),
-                                dirty,
-                            }),
-                        ),
-                    ],
-                )
-                .unwrap(),
-                1,
-            )
-            .await
-            .unwrap();
-        let sqlite = writer.projection_handle();
-        let rows = sqlite.lock().unwrap().rows_after(0).unwrap();
-        let first_seq = rows
-            .iter()
-            .find(|row| row.command_event_count == 2)
-            .map(|row| row.seq)
-            .unwrap();
-        let worker = ProjectionWorker::new(sqlite);
-        worker
-            .commit_rows(
-                &[ObjectRow::checkpoint(first_seq, PROJECTION_GENERATION)],
-                all_objects(),
-                None,
-            )
-            .unwrap();
-        assert_eq!(worker.catch_up().await, Err(StoreError::StoreCorrupt));
     }
 
     fn r105_repository_and_worktree() -> (RepositoryInstance, WorktreeInstance) {
@@ -23540,7 +21819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn current_facts_share_source_payloads_and_l0002_matches_full_replay() {
+    async fn current_facts_and_l0002_match_full_replay() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("store");
         let mut writer = JournalWriter::open(&root).await.unwrap();
@@ -23558,9 +21837,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let seeded = writer.project().await.unwrap();
-        assert!(writer.source_prefix_proven_for_test());
-
         let (receipt, observation, surface) =
             r105_capture("current-facts", 1, &repository, &worktree, true);
         writer
@@ -23575,707 +21851,12 @@ mod tests {
             .unwrap();
 
         let facts = writer.project_current(true).await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 0);
-        assert!(writer.source_prefix_proven_for_test());
         assert_eq!(facts.source_receipts().count(), 1);
         assert_eq!(facts.source_observations().count(), 1);
         assert_eq!(facts.evidence_surfaces().count(), 1);
-        assert!(facts.other_rows().iter().all(|row| {
-            !matches!(
-                row.object_kind.as_deref(),
-                Some("source_receipt" | "source_observation" | "evidence_surface")
-            )
-        }));
-
-        let sqlite = writer.projection_handle();
-        let admitted =
-            JournalAdmissionState::from_journal_rows(&sqlite.lock().unwrap().rows().unwrap())
-                .unwrap();
-        let admitted_source_facts = admitted.source_facts();
-        assert!(admitted_source_facts.matches_current_sources(&facts));
-
-        let independently_allocated = CurrentFacts {
-            frontier: facts.frontier,
-            other_rows: facts.other_rows.clone(),
-            source_receipts: facts
-                .source_receipts
-                .iter()
-                .map(|(id, (value, seq))| (*id, (Arc::new(value.as_ref().clone()), *seq)))
-                .collect(),
-            source_observations: facts
-                .source_observations
-                .iter()
-                .map(|(id, (value, seq))| (*id, (Arc::new(value.as_ref().clone()), *seq)))
-                .collect(),
-            evidence_surfaces: facts
-                .evidence_surfaces
-                .iter()
-                .map(|(id, (value, seq))| (*id, (Arc::new(value.as_ref().clone()), *seq)))
-                .collect(),
-        };
-        assert!(admitted_source_facts.matches_current_sources(&independently_allocated));
-        let receipt_id = *facts.source_receipts.keys().next().unwrap();
-        assert!(!Arc::ptr_eq(
-            &facts.source_receipts[&receipt_id].0,
-            &independently_allocated.source_receipts[&receipt_id].0,
-        ));
-
-        let copy_facts = || CurrentFacts {
-            frontier: facts.frontier,
-            other_rows: facts.other_rows.clone(),
-            source_receipts: facts.source_receipts.clone(),
-            source_observations: facts.source_observations.clone(),
-            evidence_surfaces: facts.evidence_surfaces.clone(),
-        };
-        let mut changed_payload = copy_facts();
-        Arc::make_mut(
-            &mut changed_payload
-                .source_receipts
-                .get_mut(&receipt_id)
-                .unwrap()
-                .0,
-        )
-        .source_ref
-        .push_str("-changed");
-        assert!(!admitted_source_facts.matches_current_sources(&changed_payload));
-
-        let observation_id = *facts.source_observations.keys().next().unwrap();
-        let mut changed_seq = copy_facts();
-        changed_seq
-            .source_observations
-            .get_mut(&observation_id)
-            .unwrap()
-            .1 += 1;
-        assert!(!admitted_source_facts.matches_current_sources(&changed_seq));
-
-        let mut missing_member = copy_facts();
-        missing_member.source_receipts.remove(&receipt_id);
-        assert!(!admitted_source_facts.matches_current_sources(&missing_member));
-
-        let (extra_receipt, _, _) =
-            r105_capture("current-facts-extra", 1, &repository, &worktree, false);
-        let mut extra_member = copy_facts();
-        extra_member.source_receipts.insert(
-            extra_receipt.source_receipt_id,
-            (Arc::new(extra_receipt), facts.frontier),
-        );
-        assert!(!admitted_source_facts.matches_current_sources(&extra_member));
-
-        let baseline_facts = copy_facts();
-        let recovery_from_current = RecoveryCurrentView::from_current(&facts).unwrap();
-
-        let replayed = writer.full_projection().await.unwrap();
-        assert_eq!(
-            recovery_from_current,
-            RecoveryCurrentView::from_snapshot(&replayed).unwrap()
-        );
-
-        let mut damaged = replayed.clone();
-        let repository_row = damaged
-            .rows
-            .iter_mut()
-            .find(|row| {
-                row.row_id == crate::repository::repository_row_id(&repository.repository_id)
-            })
-            .unwrap();
-        repository_row.payload_json = Some("{".into());
-        let damaged_facts = CurrentFacts::try_from(damaged.clone()).unwrap();
-        assert_eq!(
-            RecoveryCurrentView::from_current(&damaged_facts),
-            Err(StoreError::StoreCorrupt)
-        );
-        assert_eq!(
-            RecoveryCurrentView::from_snapshot(&damaged),
-            Err(StoreError::StoreCorrupt)
-        );
-
+        let replayed = r105_assert_projection_eq(&writer, &root, writer.frontier()).await;
         assert_eq!(facts.frontier(), replayed.frontier);
         assert_eq!(facts.into_full_snapshot().unwrap(), replayed);
-        let bound_prefix = writer.project_current(true).await.unwrap();
-        let bound_receipt = Arc::clone(&bound_prefix.source_receipts[&receipt_id].0);
-        assert_eq!(bound_prefix.into_full_snapshot().unwrap(), replayed);
-        let expected = crate::query::derive_l0002_projections(&replayed).unwrap();
-        let persisted = writer.l0002_projection_worker().current().await.unwrap();
-        assert_eq!(persisted, expected);
-        let surface_seq = replayed
-            .rows
-            .iter()
-            .find(|row| row.object_kind.as_deref() == Some("evidence_surface"))
-            .unwrap()
-            .source_event_seq;
-        assert!(surface_seq > seeded.frontier);
-        assert!(
-            persisted
-                .search
-                .iter()
-                .any(|row| row.source_event_seq == surface_seq)
-        );
-
-        let make_snapshot = |captured_at_us| WorktreeSnapshot {
-            worktree_snapshot_id: WorktreeSnapshotId::new_v7(),
-            worktree_instance_id: worktree.worktree_instance_id,
-            head_oid: None,
-            tree_oid: None,
-            branch_ref: None,
-            detached_head: false,
-            tracked_diff_digest: None,
-            index_digest: None,
-            untracked_manifest_digest: None,
-            relevant_anchor_digests: vec![],
-            dependency_fingerprints: vec![],
-            toolchain_fingerprint: None,
-            git_operation: evertrace_domain::repository::GitOperation::None,
-            captured_at_us,
-            evidence_refs: vec!["snapshot:r660".into()],
-            capture_status: evertrace_domain::repository::SnapshotCaptureStatus::Complete,
-            omission_reasons: vec![],
-        };
-        writer
-            .commit(
-                &r105_command(
-                    3,
-                    vec![JournalPayload::WorktreeSnapshotRecorded(Box::new(
-                        make_snapshot(3),
-                    ))],
-                ),
-                3,
-            )
-            .await
-            .unwrap();
-        assert!(writer.source_prefix_proven_for_test());
-        let reconciled_without_new_source = writer.project_current(true).await.unwrap();
-        assert!(Arc::ptr_eq(
-            &bound_receipt,
-            &reconciled_without_new_source.source_receipts[&receipt_id].0,
-        ));
-        assert_eq!(reconciled_without_new_source.source_receipts().count(), 1);
-        assert_eq!(
-            reconciled_without_new_source.source_observations().count(),
-            1
-        );
-        assert_eq!(reconciled_without_new_source.evidence_surfaces().count(), 1);
-        assert!(writer.source_prefix_proven_for_test());
-        let replayed_without_new_source = writer.full_projection().await.unwrap();
-        assert_eq!(
-            reconciled_without_new_source.into_full_snapshot().unwrap(),
-            replayed_without_new_source
-        );
-        assert_eq!(
-            sqlite.lock().unwrap().object_rows().unwrap(),
-            replayed_without_new_source.rows
-        );
-        let expected =
-            crate::query::derive_l0002_projections(&replayed_without_new_source).unwrap();
-        assert_eq!(
-            writer.l0002_projection_worker().current().await.unwrap(),
-            expected
-        );
-
-        let (next_receipt, next_observation, next_surface) =
-            r105_capture("current-facts-mixed", 1, &repository, &worktree, true);
-        let mut mixed_payloads =
-            r105_capture_payloads(&next_receipt, &next_observation, next_surface.as_ref());
-        mixed_payloads.push(JournalPayload::WorktreeSnapshotRecorded(Box::new(
-            make_snapshot(4),
-        )));
-        writer
-            .commit(&r105_command(4, mixed_payloads), 4)
-            .await
-            .unwrap();
-        assert!(writer.source_prefix_proven_for_test());
-
-        let (stamp, journal_rows, appended_rows, before_fault_rows) = {
-            let mut state = sqlite.lock().unwrap();
-            let stamp = state.stamp().unwrap();
-            let journal_rows = state.rows().unwrap();
-            let appended_rows = state.rows_after(stamp.object_checkpoint).unwrap();
-            let object_rows = state.object_rows().unwrap();
-            (stamp, journal_rows, appended_rows, object_rows)
-        };
-        let fault_admission = JournalAdmissionState::from_journal_rows(&journal_rows).unwrap();
-        let fault_source_facts = fault_admission.source_facts();
-        let worker = ProjectionWorker::new(sqlite.clone());
-        assert!(matches!(
-            worker
-                .catch_up_inner(
-                    true,
-                    Some((stamp.objects_epoch, stamp.object_checkpoint, stamp.frontier)),
-                    Some(&appended_rows),
-                    Some(&fault_source_facts),
-                    true,
-                )
-                .await,
-            Err(StoreError::Projection)
-        ));
-        {
-            let mut state = sqlite.lock().unwrap();
-            assert_eq!(state.object_rows().unwrap(), before_fault_rows);
-            assert_eq!(
-                state.stamp().unwrap().object_checkpoint,
-                stamp.object_checkpoint
-            );
-        }
-
-        let mixed_facts = writer.project_current(true).await.unwrap();
-        assert!(writer.source_prefix_proven_for_test());
-        assert!(Arc::ptr_eq(
-            &bound_receipt,
-            &mixed_facts.source_receipts[&receipt_id].0,
-        ));
-        assert_eq!(mixed_facts.source_receipts().count(), 2);
-        assert_eq!(mixed_facts.source_observations().count(), 2);
-        assert_eq!(mixed_facts.evidence_surfaces().count(), 2);
-        let replayed_mixed = writer.full_projection().await.unwrap();
-        assert_eq!(mixed_facts.into_full_snapshot().unwrap(), replayed_mixed);
-        assert_eq!(
-            sqlite.lock().unwrap().object_rows().unwrap(),
-            replayed_mixed.rows
-        );
-        let expected = crate::query::derive_l0002_projections(&replayed_mixed).unwrap();
-        assert_eq!(
-            writer.l0002_projection_worker().current().await.unwrap(),
-            expected
-        );
-
-        let post_append_admission =
-            JournalAdmissionState::from_journal_rows(&sqlite.lock().unwrap().rows().unwrap())
-                .unwrap();
-        assert!(
-            post_append_admission
-                .source_facts()
-                .matches_current_sources(&baseline_facts)
-        );
-    }
-
-    #[tokio::test]
-    async fn capture_successor_uses_proven_delta_and_matches_full_replay() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let mut writer = JournalWriter::open(&root).await.unwrap();
-        let (repository, worktree) = r105_repository_and_worktree();
-        writer
-            .commit(
-                &r105_command(
-                    1,
-                    vec![
-                        JournalPayload::RepositoryInstanceRecorded(Box::new(repository.clone())),
-                        JournalPayload::WorktreeInstanceRecorded(Box::new(worktree.clone())),
-                    ],
-                ),
-                1,
-            )
-            .await
-            .unwrap();
-        // The complete path derives every family and reads them back; only
-        // that establishes the private content grade used by the next sync.
-        let seeded = writer.project().await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 0);
-
-        let (receipt, observation, surface) =
-            r105_capture("first", 1, &repository, &worktree, true);
-        writer
-            .commit(
-                &r105_command(
-                    2,
-                    r105_capture_payloads(&receipt, &observation, surface.as_ref()),
-                ),
-                2,
-            )
-            .await
-            .unwrap();
-        let frontier = writer.sync_frontier().await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 1);
-        let replayed = r105_assert_projection_eq(&writer, &root, frontier).await;
-        let surface_row = replayed
-            .rows
-            .iter()
-            .find(|row| row.object_kind.as_deref() == Some("evidence_surface"))
-            .unwrap();
-        assert!(surface_row.source_event_seq > seeded.frontier);
-        assert!(surface_row.source_event_seq < frontier);
-        let runtime =
-            crate::projections::RuntimeSchedulerView::from_rows(replayed.frontier, &replayed.rows)
-                .unwrap();
-        assert!(
-            runtime
-                .dirty
-                .iter()
-                .any(|target| target.target_kind == DirtyTargetKind::EvidenceSurface)
-        );
-        assert!(runtime.jobs.is_empty());
-        assert!(runtime.outbox.is_empty());
-
-        // A later legal lower source sequence for the same non-importer source
-        // must keep the persisted watermark winner instead of the payload.
-        let (wm_receipt, wm_observation, _) = r105_capture("wm", 5, &repository, &worktree, false);
-        writer
-            .commit(
-                &r105_command(3, r105_capture_payloads(&wm_receipt, &wm_observation, None)),
-                3,
-            )
-            .await
-            .unwrap();
-        assert!(writer.source_prefix_proven_for_test());
-        crate::sqlite_state::reset_source_current_row_decodes();
-        writer.sync_frontier().await.unwrap();
-        assert_eq!(crate::sqlite_state::source_current_row_decodes(), 0);
-        assert_eq!(writer.capture_delta_selections(), 2);
-        let sqlite = writer.projection_handle();
-        let watermark_before = sqlite
-            .lock()
-            .unwrap()
-            .object_rows()
-            .unwrap()
-            .into_iter()
-            .find(|row| {
-                row.row_id.starts_with("runtime:watermark:source:")
-                    && row
-                        .payload_json
-                        .as_deref()
-                        .is_some_and(|json| json.contains("r105-wm"))
-            })
-            .unwrap();
-        let (lower_receipt, lower_observation, _) =
-            r105_capture("wm", 3, &repository, &worktree, false);
-        writer
-            .commit(
-                &r105_command(
-                    4,
-                    r105_capture_payloads(&lower_receipt, &lower_observation, None),
-                ),
-                4,
-            )
-            .await
-            .unwrap();
-        let frontier = writer.sync_frontier().await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 3);
-        let replayed = r105_assert_projection_eq(&writer, &root, frontier).await;
-        let watermark_after = replayed
-            .rows
-            .iter()
-            .find(|row| row.row_id == watermark_before.row_id)
-            .unwrap();
-        assert_eq!(watermark_after, &watermark_before);
-    }
-
-    #[tokio::test]
-    async fn capture_successor_objects_fault_keeps_checkpoint_and_recovers_fully() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let mut writer = JournalWriter::open(&root).await.unwrap();
-        let (repository, worktree) = r105_repository_and_worktree();
-        writer
-            .commit(
-                &r105_command(
-                    1,
-                    vec![
-                        JournalPayload::RepositoryInstanceRecorded(Box::new(repository.clone())),
-                        JournalPayload::WorktreeInstanceRecorded(Box::new(worktree.clone())),
-                    ],
-                ),
-                1,
-            )
-            .await
-            .unwrap();
-        let seeded = writer.project().await.unwrap();
-        let (receipt, observation, surface) =
-            r105_capture("fault", 1, &repository, &worktree, true);
-        writer
-            .commit(
-                &r105_command(
-                    2,
-                    r105_capture_payloads(&receipt, &observation, surface.as_ref()),
-                ),
-                2,
-            )
-            .await
-            .unwrap();
-        let sqlite = writer.projection_handle();
-        let (epoch, frontier, checkpoint) = {
-            let mut state = sqlite.lock().unwrap();
-            let stamp = state.stamp().unwrap();
-            (stamp.objects_epoch, stamp.frontier, stamp.object_checkpoint)
-        };
-        assert_eq!(checkpoint, seeded.frontier);
-        let before = sqlite.lock().unwrap().object_rows().unwrap();
-        let appended = sqlite.lock().unwrap().rows_after(checkpoint).unwrap();
-        let worker = ProjectionWorker::new(sqlite.clone());
-        assert!(matches!(
-            worker
-                .catch_up_capture_delta_with_fault((epoch, checkpoint, frontier), &appended)
-                .await,
-            Err(StoreError::Projection)
-        ));
-        assert_eq!(sqlite.lock().unwrap().object_rows().unwrap(), before);
-        // The next independent request recovers through the complete algorithm.
-        assert_eq!(
-            worker.catch_up().await.unwrap(),
-            writer.full_projection().await.unwrap()
-        );
-    }
-
-    #[test]
-    fn capture_delta_shape_rejects_closed_command_violations() {
-        let (repository, worktree) = r105_repository_and_worktree();
-        let (receipt, observation, surface) =
-            r105_capture("shape", 1, &repository, &worktree, true);
-        let eligible = prepare_command(&r105_command(
-            1,
-            r105_capture_payloads(&receipt, &observation, surface.as_ref()),
-        ))
-        .unwrap();
-        let rows = rows_for_append(&eligible, 1, 1).unwrap();
-        assert!(capture_delta_shape(&rows).unwrap().is_some());
-
-        // The same field shape in Replacement mode is excluded.
-        let mut replacement = receipt.clone();
-        replacement.source_revision_mode = SourceRevisionMode::Replacement;
-        replacement.previous_source_revision = Some(SourceRevision::parse("revision-0").unwrap());
-        let mut payloads = r105_capture_payloads(&replacement, &observation, None);
-        payloads.push(JournalPayload::SourceRevisionRecorded(
-            SourceRevisionRecorded {
-                source_instance_id: replacement.source_instance_id.clone(),
-                source_revision: replacement.source_revision.clone(),
-                previous_source_revision: replacement.previous_source_revision.clone(),
-                mode: SourceRevisionMode::Replacement,
-                recorded_at_us: 1,
-            },
-        ));
-        let replacement_command = prepare_command(&r105_command(2, payloads)).unwrap();
-        assert!(
-            capture_delta_shape(&rows_for_append(&replacement_command, 10, 2).unwrap())
-                .unwrap()
-                .is_none()
-        );
-
-        // Any other family uses the complete algorithm.
-        let other = prepare_command(&r105_command(
-            3,
-            vec![JournalPayload::MigrationApplied(MigrationApplied {
-                migration_id: "not-a-capture".into(),
-            })],
-        ))
-        .unwrap();
-        assert!(
-            capture_delta_shape(&rows_for_append(&other, 20, 3).unwrap())
-                .unwrap()
-                .is_none()
-        );
-
-        // A capture command missing its watermark is not eligible.
-        let incomplete = rows
-            .iter()
-            .filter(|row| row.event_type != "source_ingest_watermark_v1")
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(capture_delta_shape(&incomplete).unwrap().is_none());
-
-        // A dirty target pointing at another observation is not eligible.
-        let mut foreign = rows.clone();
-        for row in &mut foreign {
-            if row.event_type != "dirty_target_v1" {
-                continue;
-            }
-            let JournalPayload::DirtyTarget(mut target) = row.payload().unwrap() else {
-                panic!("a dirty target row must decode as a dirty target");
-            };
-            target.target_id = SourceObservationId::from_digest([9; 32]).to_string();
-            row.payload_json = JournalPayload::DirtyTarget(target)
-                .canonical_json()
-                .unwrap();
-        }
-        assert!(capture_delta_shape(&foreign).unwrap().is_none());
-
-        // Rows spanning two commands are not one confirmed successor.
-        let mut mixed = rows.clone();
-        mixed.extend(rows_for_append(&other, 50, 6).unwrap());
-        assert!(capture_delta_shape(&mixed).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn capture_successor_requires_proof_and_one_confirmed_append() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let mut writer = JournalWriter::open(&root).await.unwrap();
-        let (repository, worktree) = r105_repository_and_worktree();
-        writer
-            .commit(
-                &r105_command(
-                    1,
-                    vec![
-                        JournalPayload::RepositoryInstanceRecorded(Box::new(repository.clone())),
-                        JournalPayload::WorktreeInstanceRecorded(Box::new(worktree.clone())),
-                    ],
-                ),
-                1,
-            )
-            .await
-            .unwrap();
-        // Cold: no completed full derivation exists yet.
-        let (receipt, observation, surface) = r105_capture("cold", 1, &repository, &worktree, true);
-        writer
-            .commit(
-                &r105_command(
-                    2,
-                    r105_capture_payloads(&receipt, &observation, surface.as_ref()),
-                ),
-                2,
-            )
-            .await
-            .unwrap();
-        let frontier = writer.sync_frontier().await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 0);
-        r105_assert_projection_eq(&writer, &root, frontier).await;
-
-        // Two appends before one sync are not a single confirmed successor.
-        let (a_receipt, a_observation, _) =
-            r105_capture("multi-a", 1, &repository, &worktree, false);
-        writer
-            .commit(
-                &r105_command(3, r105_capture_payloads(&a_receipt, &a_observation, None)),
-                3,
-            )
-            .await
-            .unwrap();
-        let (b_receipt, b_observation, _) =
-            r105_capture("multi-b", 1, &repository, &worktree, false);
-        writer
-            .commit(
-                &r105_command(4, r105_capture_payloads(&b_receipt, &b_observation, None)),
-                4,
-            )
-            .await
-            .unwrap();
-        let frontier = writer.sync_frontier().await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 0);
-        r105_assert_projection_eq(&writer, &root, frontier).await;
-
-        // A single append with an ordinary family is not the capture shape.
-        writer
-            .commit(
-                &r105_command(
-                    5,
-                    vec![JournalPayload::MigrationApplied(MigrationApplied {
-                        migration_id: "ordinary".into(),
-                    })],
-                ),
-                5,
-            )
-            .await
-            .unwrap();
-        let frontier = writer.sync_frontier().await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 0);
-        r105_assert_projection_eq(&writer, &root, frontier).await;
-
-        // Once the complete path has re-established the grade, one closed
-        // append is selected again.
-        let (after_receipt, after_observation, after_surface) =
-            r105_capture("after", 1, &repository, &worktree, true);
-        writer
-            .commit(
-                &r105_command(
-                    6,
-                    r105_capture_payloads(
-                        &after_receipt,
-                        &after_observation,
-                        after_surface.as_ref(),
-                    ),
-                ),
-                6,
-            )
-            .await
-            .unwrap();
-        let frontier = writer.sync_frontier().await.unwrap();
-        assert_eq!(writer.capture_delta_selections(), 1);
-        r105_assert_projection_eq(&writer, &root, frontier).await;
-        // The same frontier alone is not a proof after an external SQL write.
-        // Keep a real single capture successor pending, then corrupt one old
-        // row through a second connection without advancing any checkpoint.
-        let (external_receipt, external_observation, _) =
-            r105_capture("external", 1, &repository, &worktree, false);
-        writer
-            .commit(
-                &r105_command(
-                    7,
-                    r105_capture_payloads(&external_receipt, &external_observation, None),
-                ),
-                7,
-            )
-            .await
-            .unwrap();
-        let external = rusqlite::Connection::open(crate::connection::sqlite_path(&root)).unwrap();
-        assert_eq!(
-            external
-                .execute(
-                    "UPDATE object_rows SET payload_json = '{}' WHERE row_id = ?1",
-                    [format!(
-                        "object:evidence:source_receipt:{}",
-                        receipt.source_receipt_id
-                    )],
-                )
-                .unwrap(),
-            1,
-        );
-        assert_eq!(writer.sync_frontier().await, Err(StoreError::StoreCorrupt));
-        assert_eq!(writer.capture_delta_selections(), 1);
-        let checkpoint: Vec<u8> = external
-            .query_row(
-                "SELECT source_event_seq FROM object_rows WHERE row_id = ?1",
-                [OBJECTS_CHECKPOINT_ID],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(checkpoint, frontier.to_be_bytes());
-    }
-
-    #[tokio::test]
-    async fn current_source_mismatch_keeps_original_full_current_behavior() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let mut writer = JournalWriter::open(&root).await.unwrap();
-        let (repository, worktree) = r105_repository_and_worktree();
-        let (receipt, observation, surface) =
-            r105_capture("prefix-mismatch", 1, &repository, &worktree, true);
-        writer
-            .commit(
-                &r105_command(
-                    1,
-                    r105_capture_payloads(&receipt, &observation, surface.as_ref()),
-                ),
-                1,
-            )
-            .await
-            .unwrap();
-        let base = writer.project_objects().await.unwrap();
-        assert!(writer.source_prefix_proven_for_test());
-        drop(writer);
-        let writer = JournalWriter::open(&root).await.unwrap();
-        assert!(!writer.source_prefix_proven_for_test());
-
-        let mut altered = base
-            .rows
-            .iter()
-            .find(|row| row.object_kind.as_deref() == Some("source_receipt"))
-            .unwrap()
-            .clone();
-        let mut altered_payload: JournalPayload =
-            serde_json::from_str(altered.payload_json.as_ref().unwrap().as_str()).unwrap();
-        let JournalPayload::SourceReceiptRecorded(altered_receipt) = &mut altered_payload else {
-            panic!("source receipt current row must contain its receipt payload");
-        };
-        altered_receipt.source_ref = "source-ref-from-valid-current".into();
-        altered.payload_json = Some(serde_json::to_string(&altered_payload).unwrap().into());
-        writer
-            .projection_handle()
-            .lock()
-            .unwrap()
-            .insert_object_row_for_test(&altered)
-            .unwrap();
-
-        let current = writer.project_objects().await.unwrap();
-        assert!(!writer.source_prefix_proven_for_test());
-        assert!(current.rows.iter().any(|row| row == &altered));
-        assert_ne!(current.rows, writer.full_projection().await.unwrap().rows);
     }
 
     #[test]
@@ -24391,56 +21972,6 @@ mod tests {
             &base_observation_fact,
             &original.source_observations[&base_observation.source_observation_id].0
         ));
-    }
-
-    #[tokio::test]
-    async fn proven_source_prefix_skips_sql_rows_across_multiple_appends() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("store");
-        let mut writer = JournalWriter::open(&root).await.unwrap();
-        let (repository, worktree) = r105_repository_and_worktree();
-        let (receipt, observation, surface) =
-            r105_capture("prefix-base", 1, &repository, &worktree, true);
-        writer
-            .commit(
-                &r105_command(
-                    1,
-                    r105_capture_payloads(&receipt, &observation, surface.as_ref()),
-                ),
-                1,
-            )
-            .await
-            .unwrap();
-        let base = writer.project_objects().await.unwrap();
-        assert_eq!(base.frontier, writer.frontier());
-        assert!(writer.source_prefix_proven_for_test());
-
-        for (index, label) in [(2, "prefix-next"), (3, "prefix-last")] {
-            let (receipt, observation, surface) =
-                r105_capture(label, 1, &repository, &worktree, true);
-            writer
-                .commit(
-                    &r105_command(
-                        index,
-                        r105_capture_payloads(&receipt, &observation, surface.as_ref()),
-                    ),
-                    index,
-                )
-                .await
-                .unwrap();
-        }
-        assert!(writer.source_prefix_proven_for_test());
-        assert!(writer.source_prefix_successor_bound_for_test());
-
-        crate::sqlite_state::reset_source_current_row_decodes();
-        let projected = writer.project_objects().await.unwrap();
-        assert_eq!(
-            crate::sqlite_state::source_current_row_decodes(),
-            0,
-            "a qualified multi-append catch-up must not materialize current source rows from SQLite"
-        );
-        assert_eq!(projected.frontier, writer.frontier());
-        assert_eq!(projected, writer.full_projection().await.unwrap());
     }
 
     #[test]

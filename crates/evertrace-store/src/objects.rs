@@ -3,30 +3,6 @@ use std::{fmt, ops::Deref, sync::Arc};
 use crate::command::{ObjectFamily, StoreError};
 
 pub const OBJECTS_TABLE: &str = "evertrace_objects";
-pub const OBJECTS_CHECKPOINT_ID: &str = "checkpoint:evertrace_objects";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ObjectRowKind {
-    Data,
-    Checkpoint,
-}
-
-impl ObjectRowKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Data => "data",
-            Self::Checkpoint => "checkpoint",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Result<Self, StoreError> {
-        match value {
-            "data" => Ok(Self::Data),
-            "checkpoint" => Ok(Self::Checkpoint),
-            _ => Err(StoreError::StoreCorrupt),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectRowClass {
@@ -250,10 +226,9 @@ impl RowPayloadBlockBuilder {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ObjectRow {
     pub row_id: String,
-    pub row_kind: ObjectRowKind,
     pub row_class: Option<ObjectRowClass>,
     pub object_family: Option<ObjectFamily>,
     pub object_kind: Option<String>,
@@ -276,94 +251,28 @@ pub struct ObjectRow {
 }
 
 impl ObjectRow {
-    pub fn checkpoint(frontier: u64, generation: u64) -> Self {
-        Self {
-            row_id: OBJECTS_CHECKPOINT_ID.into(),
-            row_kind: ObjectRowKind::Checkpoint,
-            row_class: None,
-            object_family: None,
-            object_kind: None,
-            object_id: None,
-            current_revision_id: None,
-            lifecycle: None,
-            epistemic: None,
-            authority: None,
-            publication_state: None,
-            support_state: None,
-            project_id: None,
-            repository_id: None,
-            worktree_id: None,
-            task_id: None,
-            workstream_id: None,
-            session_id: None,
-            payload_json: None,
-            source_event_seq: frontier,
-            projection_generation: generation,
-        }
-    }
-
     pub fn validate(&self) -> Result<(), StoreError> {
         if self.row_id.is_empty() || self.projection_generation == 0 {
             return Err(StoreError::StoreCorrupt);
         }
-        match self.row_kind {
-            ObjectRowKind::Checkpoint => {
-                if self.row_id != OBJECTS_CHECKPOINT_ID
-                    || self.row_class.is_some()
-                    || self.object_family.is_some()
-                    || self.object_kind.is_some()
-                    || self.object_id.is_some()
-                    || self.current_revision_id.is_some()
-                    || self.lifecycle.is_some()
-                    || self.epistemic.is_some()
-                    || self.authority.is_some()
-                    || self.publication_state.is_some()
-                    || self.support_state.is_some()
-                    || self.project_id.is_some()
-                    || self.repository_id.is_some()
-                    || self.worktree_id.is_some()
-                    || self.task_id.is_some()
-                    || self.workstream_id.is_some()
-                    || self.session_id.is_some()
-                    || self.payload_json.is_some()
-                {
+        let class = self.row_class.ok_or(StoreError::StoreCorrupt)?;
+        if self.payload_json.is_none() {
+            return Err(StoreError::StoreCorrupt);
+        }
+        match class {
+            ObjectRowClass::Object => {
+                if self.object_family.is_none() || self.object_id.is_none() {
                     return Err(StoreError::StoreCorrupt);
                 }
             }
-            ObjectRowKind::Data => {
-                let class = self.row_class.ok_or(StoreError::StoreCorrupt)?;
-                if self.payload_json.is_none() {
+            ObjectRowClass::Runtime | ObjectRowClass::Projection => {
+                if self.object_family.is_some() || self.object_id.is_some() {
                     return Err(StoreError::StoreCorrupt);
-                }
-                match class {
-                    ObjectRowClass::Object => {
-                        if self.object_family.is_none() || self.object_id.is_none() {
-                            return Err(StoreError::StoreCorrupt);
-                        }
-                    }
-                    ObjectRowClass::Runtime | ObjectRowClass::Projection => {
-                        if self.object_family.is_some() || self.object_id.is_some() {
-                            return Err(StoreError::StoreCorrupt);
-                        }
-                    }
                 }
             }
         }
         Ok(())
     }
-}
-
-pub(crate) fn checkpoint_from_rows(rows: &[ObjectRow]) -> Result<u64, StoreError> {
-    let mut matches = rows
-        .iter()
-        .filter(|row| row.row_id == OBJECTS_CHECKPOINT_ID);
-    let Some(checkpoint) = matches.next() else {
-        return Err(StoreError::StoreCorrupt);
-    };
-    if matches.next().is_some() || checkpoint.row_kind != ObjectRowKind::Checkpoint {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(checkpoint.source_event_seq)
 }
 
 #[cfg(test)]
@@ -373,7 +282,6 @@ mod tests {
     fn data_row(row_id: &str, payload_json: Option<RowPayload>) -> ObjectRow {
         ObjectRow {
             row_id: row_id.into(),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(ObjectFamily::Evidence),
             object_kind: Some("test".into()),
@@ -397,23 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_identity_is_closed() {
-        let row = ObjectRow::checkpoint(0, 1);
-        assert_eq!(row.validate(), Ok(()));
-        let mut occupied = row.clone();
-        occupied.row_kind = ObjectRowKind::Data;
-        occupied.row_class = Some(ObjectRowClass::Runtime);
-        occupied.payload_json = Some("{}".into());
-        assert_eq!(occupied.validate(), Ok(()));
-        assert_eq!(
-            checkpoint_from_rows(&[row, occupied]),
-            Err(StoreError::StoreCorrupt)
-        );
-        assert_eq!(checkpoint_from_rows(&[]), Err(StoreError::StoreCorrupt));
-    }
-
-    #[test]
-    fn row_payload_blocks_preserve_bytes_empty_none_and_full_row_equality() {
+    fn row_payload_blocks_preserve_bytes_empty_and_full_row_equality() {
         let expected = r#"{"escaped":"line\n\"雪"}"#;
         let mut rows = Vec::new();
         let mut blocks = RowPayloadBlockBuilder::default();
@@ -421,23 +313,18 @@ mod tests {
             .push_text(&mut rows, data_row("escaped", None), expected)
             .unwrap();
         blocks
-            .push_row(&mut rows, ObjectRow::checkpoint(9, 1))
-            .unwrap();
-        blocks
             .push_text(&mut rows, data_row("empty", None), "")
             .unwrap();
         blocks.finish(&mut rows).unwrap();
 
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].payload_json.as_deref(), Some(expected));
         assert_eq!(
             rows[0].payload_json.as_ref().unwrap().as_bytes(),
             expected.as_bytes()
         );
-        assert!(rows[1].payload_json.is_none());
-        assert_eq!(rows[1].validate(), Ok(()));
-        assert_eq!(rows[2].payload_json.as_deref(), Some(""));
-        assert!(rows[2].payload_json.as_ref().unwrap().is_empty());
+        assert_eq!(rows[1].payload_json.as_deref(), Some(""));
+        assert!(rows[1].payload_json.as_ref().unwrap().is_empty());
         assert!(rows.iter().all(|row| row.validate().is_ok()));
 
         let independent_left = RowPayload::from(expected);

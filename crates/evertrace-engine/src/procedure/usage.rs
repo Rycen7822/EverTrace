@@ -1027,10 +1027,7 @@ impl ProcedureUsageCurrentView {
             .collect::<std::collections::BTreeSet<_>>();
         let mut selected = Vec::new();
         let mut bytes = 0;
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
-        {
+        for row in rows {
             if std::time::Instant::now() >= deadline {
                 return Ok(None);
             }
@@ -1080,10 +1077,7 @@ impl ProcedureUsageCurrentView {
             frontier,
             ..Self::default()
         };
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
-        {
+        for row in rows {
             let promotion_input = matches!(
                 row.object_kind.as_deref(),
                 Some(
@@ -3045,7 +3039,6 @@ pub(crate) const PROCEDURE_USAGE_JOB_KIND: &str = "procedure_usage_evaluation_v1
 /// and checkpoints; completing its own job cannot wake it again.
 pub(crate) fn procedure_input_watermark_rows(rows: &[evertrace_store::ObjectRow]) -> u64 {
     rows.iter()
-        .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
         .filter(|row| {
             matches!(
                 row.object_kind.as_deref(),
@@ -4175,12 +4168,12 @@ mod negative_review_selection_tests {
         let make_row =
             |id: String, kind: &str, payload: JournalPayload, seq| evertrace_store::ObjectRow {
                 row_id: format!("usage-input:{seq}"),
-                row_kind: evertrace_store::ObjectRowKind::Data,
                 object_id: Some(id),
                 object_kind: Some(kind.into()),
                 payload_json: Some(serde_json::to_string(&payload).unwrap().into()),
                 source_event_seq: seq,
-                ..evertrace_store::ObjectRow::checkpoint(seq, 1)
+                projection_generation: 1,
+                ..evertrace_store::ObjectRow::default()
             };
         let first = make_row(
             usage.procedure_usage_id.to_string(),
@@ -4202,7 +4195,7 @@ mod negative_review_selection_tests {
             + second.payload_json.as_ref().unwrap().len();
         let mut snapshot = ProjectionSnapshot {
             frontier: 99,
-            rows: vec![evertrace_store::ObjectRow::checkpoint(99, 1), first, second],
+            rows: vec![first, second],
         };
         // These controls are intentionally undecodable: no unrelated body is
         // copied or consumed while collecting this target's historical closure.
@@ -4216,10 +4209,10 @@ mod negative_review_selection_tests {
                 row_id: format!("unrelated:{kind}"),
                 object_id: Some(RevisionId::new_v7().to_string()),
                 object_kind: Some(kind.into()),
-                row_kind: evertrace_store::ObjectRowKind::Data,
                 payload_json: Some("invalid unrelated control".into()),
                 source_event_seq: 99,
-                ..evertrace_store::ObjectRow::checkpoint(99, 1)
+                projection_generation: 1,
+                ..evertrace_store::ObjectRow::default()
             });
         }
         let mut budget = evertrace_store::JobBudget {
@@ -4562,10 +4555,11 @@ mod negative_review_selection_tests {
             ]
             .into_iter()
             .map(|(kind, payload)| evertrace_store::ObjectRow {
-                row_kind: evertrace_store::ObjectRowKind::Data,
                 object_kind: Some(kind.into()),
                 payload_json: Some(serde_json::to_string(&payload).unwrap().into()),
-                ..evertrace_store::ObjectRow::checkpoint(20, 1)
+                source_event_seq: 20,
+                projection_generation: 1,
+                ..evertrace_store::ObjectRow::default()
             })
             .collect(),
         };
@@ -4573,10 +4567,11 @@ mod negative_review_selection_tests {
         // A deliberately undecodable sentinel proves this unrelated body does
         // not reach serde. It is not offered as valid durable receipt evidence.
         snapshot.rows.push(evertrace_store::ObjectRow {
-            row_kind: evertrace_store::ObjectRowKind::Data,
             object_kind: Some("source_receipt".into()),
             payload_json: Some("x".repeat(64 * 1024).into()),
-            ..evertrace_store::ObjectRow::checkpoint(20, 1)
+            source_event_seq: 20,
+            projection_generation: 1,
+            ..evertrace_store::ObjectRow::default()
         });
         assert!(ProcedureUsageCurrentView::from_snapshot(&snapshot).is_err());
         let narrow = ProcedureUsageCurrentView::from_promotion_snapshot(&snapshot).unwrap();

@@ -8,7 +8,6 @@ pub mod command;
 pub mod connection;
 pub mod fts;
 pub mod journal;
-pub mod migrations;
 pub mod objects;
 pub mod optimize;
 pub mod projections;
@@ -32,15 +31,14 @@ pub use backup::{
 pub use command::*;
 pub use connection::StoreReadHandle;
 pub use journal::{JOURNAL_TABLE, JournalRow};
-pub use migrations::MigrationOutcome;
-pub use objects::{OBJECTS_CHECKPOINT_ID, OBJECTS_TABLE, ObjectRow, ObjectRowClass, ObjectRowKind};
+pub use objects::{OBJECTS_TABLE, ObjectRow, ObjectRowClass};
 pub use projections::{
     ArtifactCurrentView, AttemptCurrentView, CaptureCurrentContext, CaptureCurrentItem,
     CurrentFacts, EpisodeCurrentView, InventoryCurrentContext, MemoriesCurrentContext,
     MemoryBrowseContext, NamedCurrentDependency, ObjectDeletionCandidateAdmissionView,
     OperationBurstCurrentView, PassiveSourceCurrentContext, PassiveSourceCurrentItem,
-    PassiveSourceSelection, ProjectionSnapshot, ProjectionWorker, RecallCurrentContext,
-    RecallCurrentCue, ReconciliationArtifactContext, ReconciliationArtifactDescriptor,
+    PassiveSourceSelection, ProjectionSnapshot, RecallCurrentContext, RecallCurrentCue,
+    ReconciliationArtifactContext, ReconciliationArtifactDescriptor,
     ReconciliationArtifactFrontier, ReconciliationArtifactKind, ReconciliationArtifactOwnership,
     ReconciliationFrontier, ReconciliationWorkItem, RecoveryEvidenceCurrentView,
     RepositoryReadContext, RuntimeSchedulerView, ScopeCurrentContext, ScopeCurrentRequest,
@@ -62,10 +60,10 @@ pub use query::{
     DefaultRetrievalSuppressionGeneration, L0002ProjectionSnapshot,
     default_retrieval_suppression_ref_hash, derive_l0002_projections, object_projection_hash,
 };
-pub use relations::{RELATIONS_CHECKPOINT_ID, RELATIONS_TABLE, RelationProjectionRow};
+pub use relations::{RELATIONS_TABLE, RelationProjectionRow};
 pub use search::{
-    SEARCH_CHECKPOINT_ID, SEARCH_PROJECTION_GENERATION, SEARCH_TABLE, SearchHardFilter,
-    SearchIndex, SearchProjectionRow, SearchSnapshot,
+    SEARCH_PROJECTION_GENERATION, SEARCH_TABLE, SearchHardFilter, SearchIndex, SearchProjectionRow,
+    SearchSnapshot,
 };
 pub use session_import::*;
 pub use writer::{

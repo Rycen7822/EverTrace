@@ -492,7 +492,6 @@ pub(crate) async fn read_procedure_historical_inventory(
     let fact_id = fact.job_id.to_string();
     let Some(row) = rows
         .iter()
-        .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
         .take_while(|_| Instant::now() < deadline)
         .find(|row| {
             row.object_kind.as_deref() == Some("capability_inventory")

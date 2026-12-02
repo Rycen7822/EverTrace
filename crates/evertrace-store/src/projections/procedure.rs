@@ -11,7 +11,7 @@ use evertrace_domain::{
     semantic::{GlobalSupportState, GlobalSupportValidationEvent},
 };
 
-use crate::{JournalPayload, ObjectFamily, ObjectRow, ObjectRowClass, ObjectRowKind, StoreError};
+use crate::{JournalPayload, ObjectFamily, ObjectRow, ObjectRowClass, StoreError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NegativeReviewActionReason {
@@ -79,7 +79,6 @@ impl ProcedureState {
         let (repository_id, worktree_id) = scope_columns(revision.0.draft.scope);
         Ok(ObjectRow {
             row_id: format!("object:procedure_state:{event_id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(ObjectFamily::Procedure),
             object_kind: Some("procedure_state_event".into()),
@@ -117,7 +116,6 @@ impl ProcedureState {
         let payload = JournalPayload::ProcedureNegativeReviewRecorded(Box::new(review.clone()));
         Ok(Some(ObjectRow {
             row_id: format!("object:procedure_negative_review:{review_id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(ObjectFamily::Procedure),
             object_kind: Some("procedure_negative_review".into()),
@@ -2013,7 +2011,6 @@ impl ProcedureState {
         let (repository_id, worktree_id) = scope_columns(value.draft.scope);
         Ok(ObjectRow {
             row_id: format!("object:procedure:{}:{revision_id}", value.procedure_id),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(ObjectFamily::Procedure),
             object_kind: Some("procedure_revision".into()),
@@ -2091,7 +2088,6 @@ fn procedure_usage_row(
     let payload = JournalPayload::ProcedureUsageRecorded(Box::new(usage.clone()));
     Ok(ObjectRow {
         row_id: format!("object:procedure_usage:{revision_id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::Procedure),
         object_kind: Some("procedure_usage_revision".into()),
@@ -2124,7 +2120,6 @@ fn procedure_negative_row(
     let payload = JournalPayload::ProcedureNegativeEvidenceRecorded(Box::new(negative.clone()));
     Ok(ObjectRow {
         row_id: format!("object:procedure_negative:{negative_id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::Procedure),
         object_kind: Some("procedure_negative_evidence".into()),

@@ -5443,7 +5443,7 @@ mod idle_tests {
     fn empty_current(frontier: u64) -> CurrentFacts {
         CurrentFacts::try_from(evertrace_store::ProjectionSnapshot {
             frontier,
-            rows: vec![evertrace_store::ObjectRow::checkpoint(frontier, 1)],
+            rows: Vec::new(),
         })
         .unwrap()
     }
@@ -5454,21 +5454,17 @@ mod idle_tests {
         receipt_seq: u64,
         frontier: u64,
     ) -> Result<CurrentFacts, evertrace_store::StoreError> {
-        use evertrace_store::{ObjectFamily, ObjectRow, ObjectRowClass, ObjectRowKind};
+        use evertrace_store::{ObjectFamily, ObjectRow, ObjectRowClass};
 
         let mut rows = snapshot
             .rows
             .iter()
-            .filter(|row| {
-                row.row_kind != ObjectRowKind::Checkpoint
-                    && row.object_kind.as_deref() != Some("source_receipt")
-            })
+            .filter(|row| row.object_kind.as_deref() != Some("source_receipt"))
             .cloned()
             .collect::<Vec<_>>();
         let id = receipt.source_receipt_id.to_string();
         rows.push(ObjectRow {
             row_id: format!("object:evidence:source_receipt:{id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(ObjectFamily::Evidence),
             object_kind: Some("source_receipt".into()),
@@ -5495,7 +5491,6 @@ mod idle_tests {
             source_event_seq: receipt_seq,
             projection_generation: 1,
         });
-        rows.push(ObjectRow::checkpoint(frontier, 1));
         CurrentFacts::try_from(evertrace_store::ProjectionSnapshot { frontier, rows })
     }
 
@@ -5802,7 +5797,9 @@ mod idle_tests {
         let rows = (0..PER_LANE_LIMIT + 2)
             .map(|index| evertrace_store::ObjectRow {
                 object_id: Some(format!("usage:{index:02}")),
-                ..evertrace_store::ObjectRow::checkpoint(1, 1)
+                source_event_seq: 1,
+                projection_generation: 1,
+                ..evertrace_store::ObjectRow::default()
             })
             .collect::<Vec<_>>();
         let mut runtime = RuntimeSchedulerView {
@@ -5889,12 +5886,14 @@ mod idle_tests {
     }
 
     fn row(kind: &str, id: String, payload: JournalPayload) -> evertrace_store::ObjectRow {
-        let mut row = evertrace_store::ObjectRow::checkpoint(9, 1);
-        row.row_id = id;
-        row.row_kind = evertrace_store::ObjectRowKind::Data;
-        row.object_kind = Some(kind.into());
-        row.payload_json = Some(payload.canonical_json().unwrap().into());
-        row
+        evertrace_store::ObjectRow {
+            row_id: id,
+            object_kind: Some(kind.into()),
+            payload_json: Some(payload.canonical_json().unwrap().into()),
+            source_event_seq: 9,
+            projection_generation: 1,
+            ..evertrace_store::ObjectRow::default()
+        }
     }
 
     #[test]

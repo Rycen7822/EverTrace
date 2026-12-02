@@ -158,8 +158,7 @@ impl McpActionService {
             .map_err(|_| McpServiceError::Store)?;
         let task_ref = task_id.to_string();
         let mut task_rows = snapshot.rows.iter().filter(|row| {
-            row.row_kind == ObjectRowKind::Data
-                && row.object_kind.as_deref() == Some("task")
+            row.object_kind.as_deref() == Some("task")
                 && row.object_id.as_deref() == Some(task_ref.as_str())
                 && row.lifecycle.as_deref() == Some("active")
         });

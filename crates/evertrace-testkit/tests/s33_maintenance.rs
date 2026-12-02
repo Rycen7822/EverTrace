@@ -3028,8 +3028,14 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     assert!(manifest.spool_cas_refs.contains(&second_pre_digest));
     assert_eq!(manifest.table_states.journal.checkpoint, manifest.frontier);
     assert_eq!(manifest.table_states.objects.checkpoint, manifest.frontier);
-    assert!(manifest.table_states.relations.as_ref().unwrap().checkpoint < manifest.frontier);
-    assert!(manifest.table_states.search.as_ref().unwrap().checkpoint < manifest.frontier);
+    assert_eq!(
+        manifest.table_states.relations.as_ref().unwrap().checkpoint,
+        manifest.frontier
+    );
+    assert_eq!(
+        manifest.table_states.search.as_ref().unwrap().checkpoint,
+        manifest.frontier
+    );
     assert_eq!(
         manifest.index_generation,
         evertrace_store::SEARCH_PROJECTION_GENERATION

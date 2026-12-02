@@ -39,9 +39,8 @@ use evertrace_engine::{
 };
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, EpisodeCurrentView, JournalCommand, JournalEventDraft,
-    JournalPayload, JournalWriter, ObjectRow, ObjectRowKind, OperationBurstCurrentView,
-    ProjectionSnapshot, SegmentationCurrentState, SegmentationCurrentView, SourceIngestWatermark,
-    reduce_journal,
+    JournalPayload, JournalWriter, ObjectRow, OperationBurstCurrentView, ProjectionSnapshot,
+    SegmentationCurrentState, SegmentationCurrentView, SourceIngestWatermark, reduce_journal,
 };
 use tempfile::TempDir;
 
@@ -618,7 +617,6 @@ fn current_row(kind: &str, payload: &JournalPayload) -> ObjectRow {
     };
     ObjectRow {
         row_id,
-        row_kind: ObjectRowKind::Data,
         row_class: None,
         object_family: None,
         object_kind: Some(kind.into()),

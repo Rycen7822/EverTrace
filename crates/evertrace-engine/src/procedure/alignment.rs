@@ -66,7 +66,6 @@ impl StageTrace {
         // A target revision, not the live frontier, freezes generation input.
         let boundary = rows
             .iter()
-            .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
             .find_map(|row| {
                 (row.current_revision_id.as_deref() == Some(&target.revision_id.to_string()))
                     .then_some(row.source_event_seq)
@@ -80,7 +79,6 @@ impl StageTrace {
         let mut capture_corrections = None;
         for row in rows
             .iter()
-            .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
             .filter(|row| row.source_event_seq <= boundary)
             .filter(|row| row.object_kind.as_deref() == Some("attempt"))
         {
@@ -112,9 +110,7 @@ impl StageTrace {
                     if capture_corrections.is_none() {
                         let mut index = std::collections::BTreeMap::new();
                         for correction in rows.iter().filter(|correction| {
-                            correction.row_kind == evertrace_store::ObjectRowKind::Data
-                                && correction.object_kind.as_deref()
-                                    == Some("segmentation_correction")
+                            correction.object_kind.as_deref() == Some("segmentation_correction")
                                 && correction.source_event_seq <= boundary
                         }) {
                             let Some(raw) = correction.payload_json.as_deref() else {
@@ -166,7 +162,6 @@ impl StageTrace {
         let mut checkpoints = Vec::<(WorkCheckpoint, u64, WorkEpisode)>::new();
         for row in rows
             .iter()
-            .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
             .filter(|row| row.object_kind.as_deref() == Some("work_checkpoint"))
         {
             let Some(json) = row.payload_json.as_deref() else {
@@ -1094,7 +1089,6 @@ mod tests {
             WorkCheckpoint::derive(&episode, &[], None, CheckpointReason::Manual).unwrap();
         let episode_row = |episode: &WorkEpisode, seq| evertrace_store::ObjectRow {
             row_id: episode.revision_id.to_string(),
-            row_kind: evertrace_store::ObjectRowKind::Data,
             object_kind: Some("work_episode".into()),
             current_revision_id: Some(episode.revision_id.to_string()),
             payload_json: Some(
@@ -1105,13 +1099,13 @@ mod tests {
                 .into(),
             ),
             source_event_seq: seq,
-            ..evertrace_store::ObjectRow::checkpoint(0, 1)
+            projection_generation: 1,
+            ..evertrace_store::ObjectRow::default()
         };
         let mut rows = vec![
             episode_row(&episode, 1),
             evertrace_store::ObjectRow {
                 row_id: checkpoint.stable_key(),
-                row_kind: evertrace_store::ObjectRowKind::Data,
                 object_kind: Some("work_checkpoint".into()),
                 payload_json: Some(
                     serde_json::to_string(&JournalPayload::WorkCheckpointRecorded(Box::new(
@@ -1121,7 +1115,8 @@ mod tests {
                     .into(),
                 ),
                 source_event_seq: 2,
-                ..evertrace_store::ObjectRow::checkpoint(0, 1)
+                projection_generation: 1,
+                ..evertrace_store::ObjectRow::default()
             },
         ];
         for seq in 3..=300 {

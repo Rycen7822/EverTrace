@@ -22,7 +22,7 @@ pub(crate) async fn historical_cas_refs(
     let epoch = sqlite
         .lock()
         .map_err(|_| StoreError::StoreCorrupt)?
-        .journal_epoch();
+        .commit_epoch();
     let mut pending = Vec::<crate::JournalRow>::new();
     let mut pending_bytes = 0_u64;
     let mut seen_commands = BTreeSet::new();
@@ -108,7 +108,7 @@ pub(crate) async fn historical_cas_refs(
         || sqlite
             .lock()
             .map_err(|_| StoreError::StoreCorrupt)?
-            .journal_epoch()
+            .commit_epoch()
             != epoch
     {
         return Err(StoreError::StoreCorrupt);

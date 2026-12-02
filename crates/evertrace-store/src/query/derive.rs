@@ -779,7 +779,6 @@ mod tests {
         let revision_id = artifact.revision.revision_id.to_string();
         let object = crate::ObjectRow {
             row_id: format!("object:work:work_artifact:{revision_id}"),
-            row_kind: crate::ObjectRowKind::Data,
             row_class: Some(crate::ObjectRowClass::Object),
             object_family: Some(crate::ObjectFamily::Work),
             object_kind: Some("work_artifact".into()),

@@ -13,7 +13,6 @@ use crate::{StoreError, connection::StoreReadHandle};
 use serde::{Deserialize, Serialize};
 
 pub const SEARCH_TABLE: &str = "evertrace_search";
-pub const SEARCH_CHECKPOINT_ID: &str = "checkpoint:evertrace_search";
 pub const SEARCH_PROJECTION_GENERATION: u64 = 4;
 
 #[derive(Clone)]
@@ -134,18 +133,13 @@ impl SearchIndex {
             .lease_read(&lease, move |connection, cancel| {
                 cancel.check()?;
                 if standalone {
-                    let rows = crate::sqlite_state::read_all_search_rows_ro(connection)?;
+                    let _ = crate::sqlite_state::read_all_search_rows_ro(connection)?;
                     if !crate::sqlite_state::search_fts_present_ro(connection)? {
                         return Err(StoreError::StoreCorrupt);
                     }
-                    let marker = rows
-                        .iter()
-                        .find(|row| row.row_variant == "checkpoint")
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    Ok(marker.source_event_seq)
+                    crate::sqlite_state::read_store_meta_frontier(connection)
                 } else {
-                    let (frontier, _) = crate::sqlite_state::read_search_checkpoint_ro(connection)?;
-                    Ok(frontier)
+                    crate::sqlite_state::read_search_frontier_ro(connection)
                 }
             })
             .await?;
@@ -254,13 +248,12 @@ impl SearchIndex {
             .readers
             .lease_read(lease, |connection, cancel| {
                 cancel.check()?;
-                let (frontier, _) = crate::sqlite_state::read_search_checkpoint_ro(connection)?;
-                Ok(frontier)
+                crate::sqlite_state::read_search_frontier_ro(connection)
             })
             .await?;
         let version = self
             .readers
-            .writer_search_epoch(lease)?
+            .writer_commit_epoch(lease)?
             .unwrap_or(frontier.max(1));
         Ok((version, frontier))
     }
@@ -373,16 +366,11 @@ impl SearchSnapshot {
         let frontier = self.frontier;
         self.readers
             .lease_read(&self._lease, move |connection, cancel| {
-                use crate::sqlite_state::{
-                    read_object_checkpoint, read_object_row, read_persisted_frontier,
-                };
+                use crate::sqlite_state::{read_object_row, read_persisted_frontier};
                 let _transaction = connection
                     .unchecked_transaction()
                     .map_err(|_| StoreError::Io)?;
-                if read_persisted_frontier(connection)? != frontier
-                    || read_object_checkpoint(connection)?
-                        .is_none_or(|(current, _)| current != frontier)
-                {
+                if read_persisted_frontier(connection)? != frontier {
                     return Ok(None);
                 }
                 let mut projections = Vec::new();
@@ -518,16 +506,11 @@ impl SearchSnapshot {
         let frontier = self.frontier;
         self.readers
             .lease_read(&self._lease, move |connection, cancel| {
-                use crate::sqlite_state::{
-                    read_object_checkpoint, read_object_row, read_persisted_frontier,
-                };
+                use crate::sqlite_state::{read_object_row, read_persisted_frontier};
                 let _transaction = connection
                     .unchecked_transaction()
                     .map_err(|_| StoreError::Io)?;
-                if read_persisted_frontier(connection)? != frontier
-                    || read_object_checkpoint(connection)?
-                        .is_none_or(|(current, _)| current != frontier)
-                {
+                if read_persisted_frontier(connection)? != frontier {
                     return Ok(None);
                 }
                 let mut rows = Vec::new();
@@ -822,7 +805,7 @@ fn filter_sql(filter: &SearchHardFilter) -> Option<String> {
         let literal = sql_literal(value);
         format!("(instr(text, {literal}) > 0)")
     };
-    let mut clauses = vec!["row_variant != 'checkpoint'".to_owned()];
+    let mut clauses = Vec::new();
     if let Some(refs) = &filter.readable_refs {
         if refs.is_empty() {
             clauses.push("FALSE".into());
@@ -1025,7 +1008,7 @@ fn filter_sql(filter: &SearchHardFilter) -> Option<String> {
             "time_domain = 'event_time' AND event_time_us >= {start_us} AND event_time_us < {end_us}"
         ));
     }
-    Some(clauses.join(" AND "))
+    (!clauses.is_empty()).then(|| clauses.join(" AND "))
 }
 
 // The hard filter is already a conjunction of complete predicates. Wrapping it
@@ -1080,37 +1063,6 @@ impl SearchProjectionRow {
                     || self.currentness.as_deref() == Some("current")))
     }
 
-    pub fn checkpoint(frontier: u64) -> Self {
-        Self {
-            row_id: SEARCH_CHECKPOINT_ID.into(),
-            row_variant: "checkpoint".into(),
-            candidate_id: None,
-            source_ref: None,
-            source_kind: None,
-            text: String::new(),
-            source_role: None,
-            content_trust: None,
-            capture_completeness: None,
-            instruction_authority: "none".into(),
-            object_kind: None,
-            currentness: None,
-            lifecycle: None,
-            epistemic: None,
-            authority: None,
-            task_id: None,
-            repository_id: None,
-            worktree_id: None,
-            event_time_us: 0,
-            recorded_at_us: 0,
-            source_sequence: 0,
-            time_domain: "none".into(),
-            retrieval_completeness: "complete".into(),
-            suppression_ref_hash: None,
-            source_event_seq: frontier,
-            projection_generation: SEARCH_PROJECTION_GENERATION,
-        }
-    }
-
     pub fn validate(&self) -> Result<(), StoreError> {
         self.validate_kind(false)
     }
@@ -1158,33 +1110,7 @@ impl SearchProjectionRow {
         {
             return Err(StoreError::StoreCorrupt);
         }
-        if self.row_id == SEARCH_CHECKPOINT_ID {
-            if self.candidate_id.is_some()
-                || self.source_ref.is_some()
-                || self.source_kind.is_some()
-                || !self.text.is_empty()
-                || self.source_role.is_some()
-                || self.content_trust.is_some()
-                || self.capture_completeness.is_some()
-                || self.object_kind.is_some()
-                || self.currentness.is_some()
-                || self.lifecycle.is_some()
-                || self.epistemic.is_some()
-                || self.authority.is_some()
-                || self.task_id.is_some()
-                || self.repository_id.is_some()
-                || self.worktree_id.is_some()
-                || self.suppression_ref_hash.is_some()
-                || self.row_variant != "checkpoint"
-                || self.event_time_us != 0
-                || self.recorded_at_us != 0
-                || self.source_sequence != 0
-                || self.time_domain != "none"
-                || self.retrieval_completeness != "complete"
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        } else if self.candidate_id.as_deref().is_none_or(str::is_empty)
+        if self.candidate_id.as_deref().is_none_or(str::is_empty)
             || self.source_ref.as_deref().is_none_or(str::is_empty)
             || self.source_kind.as_deref().is_none_or(str::is_empty)
             || self.text.is_empty()
@@ -1537,13 +1463,19 @@ mod tests {
         decoy_row.text = "exact literal 100XYZab match".into();
         rows.push(decoy_row);
 
-        let checkpoint = SearchProjectionRow::checkpoint(frontier);
-        rows.push(checkpoint.clone());
         writer
             .projection_handle()
             .lock()
             .unwrap()
-            .commit_search_rows(&rows, &[], &checkpoint)
+            .commit_atomic_delta(
+                &[],
+                &crate::sqlite_state::AtomicProjectionDelta {
+                    objects: &[],
+                    relations: &[],
+                    search: &rows,
+                    frontier,
+                },
+            )
             .unwrap();
 
         let index = SearchIndex::open_with_read_handle(&data, writer.read_handle())
@@ -1626,7 +1558,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stale.authoritative_frontier(), appended.last_seq);
-        assert_eq!(stale.frontier(), projection.frontier);
+        assert_eq!(stale.frontier(), appended.last_seq);
 
         let refreshed_projection = writer.project().await.unwrap();
         let refreshed = index
@@ -1711,7 +1643,7 @@ mod tests {
             .await
             .expect("the actual task must release the fence");
         drop(guard);
-        assert!(!readers.journal_rows().await.unwrap().is_empty());
+        assert!(readers.journal_rows().await.unwrap().is_empty());
         writer.sync_frontier().await.unwrap();
     }
 }

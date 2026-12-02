@@ -3886,18 +3886,14 @@ pub(crate) fn active_import_job(
     session_id: &str,
 ) -> Result<Option<DurableJob>, SessionImportServiceError> {
     let key = format!("session_import:{session_id}");
-    let mut jobs = rows
-        .iter()
-        .filter(|row| row.row_kind == evertrace_store::ObjectRowKind::Data)
-        .filter_map(|row| {
-            let json = row.payload_json.as_deref()?;
-            let Ok(JournalPayload::JobState(job)) = serde_json::from_str(json) else {
-                return None;
-            };
-            (job.idempotency_key == key
-                && matches!(job.state, JobStatus::Queued | JobStatus::Leased))
+    let mut jobs = rows.iter().filter_map(|row| {
+        let json = row.payload_json.as_deref()?;
+        let Ok(JournalPayload::JobState(job)) = serde_json::from_str(json) else {
+            return None;
+        };
+        (job.idempotency_key == key && matches!(job.state, JobStatus::Queued | JobStatus::Leased))
             .then_some(job)
-        });
+    });
     let job = jobs.next();
     if jobs.next().is_some() {
         return Err(SessionImportServiceError::Corrupt);

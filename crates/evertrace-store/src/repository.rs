@@ -15,7 +15,7 @@ use evertrace_domain::{
 
 use crate::{
     command::{JournalEventDraft, JournalPayload, StoreError},
-    objects::{ObjectRow, ObjectRowClass, ObjectRowKind},
+    objects::{ObjectRow, ObjectRowClass},
     projections::ProjectionSnapshot,
 };
 
@@ -50,10 +50,7 @@ impl RepositoryCurrentView {
             frontier,
             ..Self::default()
         };
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
-        {
+        for row in rows {
             row.validate()?;
             // A mixed current view also contains compiler materializations,
             // whose payloads are not JournalPayload envelopes.

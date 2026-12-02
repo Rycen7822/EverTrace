@@ -13,7 +13,7 @@ use evertrace_domain::{
     work::{EpisodeLifecycle, WorkEpisode},
 };
 
-use crate::{JournalPayload, ObjectFamily, ObjectRow, ObjectRowClass, ObjectRowKind, StoreError};
+use crate::{JournalPayload, ObjectFamily, ObjectRow, ObjectRowClass, StoreError};
 
 use super::{
     MemoriesCandidate, PROJECTION_GENERATION, RepositoryClosureKeys, SourceObservationFacts,
@@ -268,7 +268,6 @@ pub(super) fn restore_wiki_projection(
 fn wiki_row(value: &WikiProjection) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id: format!("projection:wiki:{}", value.page_id),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Projection),
         object_family: None,
         object_kind: Some(WIKI_PROJECTION_KIND.into()),
@@ -1022,7 +1021,6 @@ fn row(
     let (task_id, repository_id, worktree_id) = scope.unwrap_or((None, None, None));
     Ok(ObjectRow {
         row_id,
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: Some(ObjectFamily::Work),
         object_kind: Some(kind.into()),

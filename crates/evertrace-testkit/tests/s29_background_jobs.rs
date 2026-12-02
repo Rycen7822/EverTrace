@@ -44,8 +44,7 @@ use evertrace_engine::{
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, DurableJob, JobBudget, JobLease, JobStatus, JobTerminalAudit,
     JobTerminalOutcome, JobTerminalReason, JournalCommand, JournalEventDraft, JournalPayload,
-    JournalWriter, ObjectRow, ObjectRowClass, ObjectRowKind, ProjectionSnapshot,
-    RuntimeSchedulerView,
+    JournalWriter, ObjectRow, ObjectRowClass, ProjectionSnapshot, RuntimeSchedulerView,
 };
 use tempfile::TempDir;
 use tokio::sync::RwLock;
@@ -92,12 +91,7 @@ fn job(kind: &str, key: &str, generation: u64, priority: i16) -> DurableJob {
     }
 }
 
-fn current_facts(mut snapshot: ProjectionSnapshot) -> evertrace_store::projections::CurrentFacts {
-    let frontier = snapshot.frontier;
-    snapshot
-        .rows
-        .retain(|row| row.row_kind != ObjectRowKind::Checkpoint);
-    snapshot.rows.push(ObjectRow::checkpoint(frontier, 1));
+fn current_facts(snapshot: ProjectionSnapshot) -> evertrace_store::projections::CurrentFacts {
     snapshot.try_into().unwrap()
 }
 
@@ -265,7 +259,6 @@ fn runtime_row(payload: JournalPayload, seq: u64) -> ObjectRow {
     };
     ObjectRow {
         row_id: key,
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Runtime),
         object_family: None,
         object_kind: None,
@@ -331,7 +324,6 @@ fn synthesis_episode_row_for_task(watermark: u64, task_id: TaskId) -> ObjectRow 
     let payload = JournalPayload::WorkEpisodeRecorded(Box::new(episode));
     ObjectRow {
         row_id: format!("object:work:work_episode:{revision_id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: None,
         object_kind: Some("work_episode".into()),
@@ -405,7 +397,6 @@ fn bound_operation_rows(episode_row: &ObjectRow, surface_row: &ObjectRow) -> [Ob
     [
         ObjectRow {
             row_id: format!("object:evidence:operation:{operation_id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: None,
             object_kind: Some("operation".into()),
@@ -431,7 +422,6 @@ fn bound_operation_rows(episode_row: &ObjectRow, surface_row: &ObjectRow) -> [Ob
                 "object:work:work_binding:{}",
                 binding.work_binding_revision_id
             ),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: None,
             object_kind: Some("work_binding".into()),
@@ -482,7 +472,6 @@ fn evidence_surface_row(episode_row: &ObjectRow, protected_text: &str, seq: u64)
     surface.validate().unwrap();
     ObjectRow {
         row_id: format!("projection:evidence_surface:{observation_id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Projection),
         object_family: None,
         object_kind: Some("evidence_surface".into()),
@@ -2257,7 +2246,6 @@ async fn synthesis_job_budget_stays_current_after_prior_wall_usage() {
     used.frontier = 10;
     used.rows.push(ObjectRow {
         row_id: format!("object:semantic:semantic_derivation_run:{prior_id}"),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Object),
         object_family: None,
         object_kind: Some("semantic_derivation_run".into()),

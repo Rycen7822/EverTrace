@@ -17,7 +17,7 @@ use crate::{
         RECALL_SUPPRESSED_BEFORE_DELIVERY, StoreError,
     },
     journal::JournalRow,
-    objects::{ObjectRow, ObjectRowClass, ObjectRowKind},
+    objects::{ObjectRow, ObjectRowClass},
 };
 
 pub const RECALL_NEED_KIND: &str = "recall_need";
@@ -232,8 +232,7 @@ impl RecallLedgerState {
     }
 
     pub fn restore(&mut self, row: &ObjectRow, need: RecallNeed) -> Result<(), StoreError> {
-        if row.row_kind != ObjectRowKind::Data
-            || row.row_class != Some(ObjectRowClass::Runtime)
+        if row.row_class != Some(ObjectRowClass::Runtime)
             || row.object_family.is_some()
             || row.object_kind.as_deref() != Some(RECALL_NEED_KIND)
             || row.object_id.is_some()
@@ -502,7 +501,6 @@ fn need_row(
 ) -> Result<ObjectRow, StoreError> {
     Ok(ObjectRow {
         row_id: format!("runtime:recall_need:{}", need.recall_need_id),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Runtime),
         object_family: None,
         object_kind: Some(RECALL_NEED_KIND.into()),

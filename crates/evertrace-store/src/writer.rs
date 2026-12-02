@@ -5,7 +5,7 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, MutexGuard},
     time::Instant,
 };
 
@@ -18,15 +18,12 @@ use crate::{
     },
     connection::StoreReadHandle,
     journal::{replay_outcome, rows_for_append, validate_complete_command},
-    migrations::{L0002, MigrationOutcome},
-    objects::{ObjectRow, checkpoint_from_rows},
+    objects::ObjectRow,
     projections::{
-        CurrentFacts, JournalAdmissionState, ProjectionOutput, ProjectionSnapshot,
-        ProjectionWorker, ReconciliationArtifactDescriptor, ReconciliationArtifactFrontier,
-        ReconciliationFrontier,
+        CurrentFacts, JournalAdmissionState, ProjectionSnapshot, ReconciliationArtifactDescriptor,
+        ReconciliationArtifactFrontier, ReconciliationFrontier, ReducerState,
     },
-    query::L0002ProjectionWorker,
-    sqlite_state::{SqliteHandle, SqliteStamp, SqliteState},
+    sqlite_state::{AtomicProjectionDelta, SqliteHandle, SqliteStamp, SqliteState},
 };
 
 /// Existing native handles only: no replay, projection repair, or content verification.
@@ -225,10 +222,7 @@ fn normal_search_linked_references(
     // not historical Operation/ScopeEffect/HostOccurrence chains; those
     // families are neither materialized by this exact-reference reader nor
     // inputs to route_search_rows or begin_procedure_usage.
-    for row in rows
-        .iter()
-        .filter(|row| row.row_kind == crate::ObjectRowKind::Data)
-    {
+    for row in rows {
         if candidate_identifiers.is_some_and(|identifiers| {
             identifiers.contains(&row.row_id)
                 || row
@@ -462,82 +456,6 @@ pub struct ClosedJournalWriter {
     pub(crate) lock: SiblingWriterLock,
 }
 
-const MAX_PROJECTION_HANDOFF_BYTES: usize = 1024 * 1024;
-
-#[derive(Clone)]
-struct ProjectionValidation {
-    // The physical stamp already binds the connection incarnation, observed
-    // external data_version, every family's successful commit epoch (including
-    // search_epoch) and the real committed checkpoints/generations.
-    stamp: SqliteStamp,
-    frontier: u64,
-    has_failed_job: bool,
-    // Private level: this exact physical stamp and the derived-family
-    // checkpoints were established by a completed full L0002 derive whose
-    // persisted relations and search rows were read back equal. It is not a
-    // persisted certificate and is never upgraded by a checkpoint-only read.
-    content_proven: bool,
-    // Exact current/live equality for the immutable source prefix at this
-    // physical objects checkpoint. It is only preserved across a confirmed
-    // append that cannot change the old prefix.
-    source_prefix_proven: bool,
-    // Last confirmed append, not a claim that the old objects or indexes have
-    // advanced. Each retained successor is bound to the input stamp plus the
-    // committed frontier it appended.
-    appended_through: Option<(SqliteStamp, u64)>,
-    // At most one small typed delta. Multiple appends use the ordinary
-    // journal delta read without retaining or concatenating their rows.
-    appended_rows: Option<Vec<crate::JournalRow>>,
-}
-
-impl ProjectionValidation {
-    fn objects_bound(&self, other: &SqliteStamp) -> bool {
-        self.stamp.incarnation == other.incarnation
-            && self.stamp.data_version == other.data_version
-            && self.stamp.journal_epoch == other.journal_epoch
-            && self.stamp.frontier == other.frontier
-            && self.stamp.objects_epoch == other.objects_epoch
-            && self.stamp.object_checkpoint == other.object_checkpoint
-            && self.stamp.object_generation == other.object_generation
-    }
-
-    fn appended_successor_bound(&self, other: &SqliteStamp) -> bool {
-        self.appended_through
-            .as_ref()
-            .is_some_and(|(input, frontier)| {
-                input.incarnation == other.incarnation
-                    && input.data_version == other.data_version
-                    && input.objects_epoch == other.objects_epoch
-                    && input.object_checkpoint == other.object_checkpoint
-                    && input.object_generation == other.object_generation
-                    && *frontier == other.frontier
-            })
-    }
-
-    /// A confirmed closed single append descending from a proven complete
-    /// content frontier whose derived families still sit on that same base.
-    /// One append is bound by the retained rows, the journal epoch and the
-    /// unchanged objects/relations/search state.
-    fn capture_successor_bound(&self, other: &SqliteStamp) -> bool {
-        self.content_proven
-            && self.appended_rows.is_some()
-            && self.stamp.frontier == self.stamp.object_checkpoint
-            && self.stamp.relations_epoch == other.relations_epoch
-            && self.stamp.relation_checkpoint == other.relation_checkpoint
-            && self.stamp.search_epoch == other.search_epoch
-            && self.stamp.search_checkpoint == other.search_checkpoint
-            && other.journal_epoch == self.stamp.journal_epoch.saturating_add(1)
-            && self.appended_successor_bound(other)
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ProjectionReturn {
-    None,
-    Snapshot,
-    CurrentFacts,
-}
-
 enum CommitCondition {
     Frontier(u64),
     SourceObservation(Box<crate::session_import::SourceObservationGuard>),
@@ -647,13 +565,7 @@ pub struct JournalWriter {
     readers: StoreReadHandle,
     next_seq: u64,
     admission_state: JournalAdmissionState,
-    migration_outcome: MigrationOutcome,
-    // Objects and all mandatory projections have separate successful stamps.
-    projection_validation: Mutex<[Option<ProjectionValidation>; 2]>,
-    // Test-only observation of real selections. No production consumer reads
-    // it and it carries no projection content or state.
-    #[cfg(test)]
-    capture_delta_selections: std::sync::atomic::AtomicU64,
+    reducer_state: ReducerState,
     // Declared last: the sibling lock must be released only after the SQLite
     // and optional vector index handles of this writer have been dropped.
     _lock: SiblingWriterLock,
@@ -666,32 +578,8 @@ impl JournalWriter {
         self.admission_state.committed_frontier()
     }
 
-    pub fn projection_worker(&self) -> ProjectionWorker {
-        ProjectionWorker::new(Arc::clone(&self.sqlite))
-    }
-
-    pub(crate) fn l0002_projection_worker(&self) -> L0002ProjectionWorker {
-        L0002ProjectionWorker::new(Arc::clone(&self.sqlite))
-    }
-
     pub fn read_handle(&self) -> StoreReadHandle {
         self.readers.clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn source_prefix_proven_for_test(&self) -> bool {
-        self.projection_validation.lock().unwrap()[0]
-            .as_ref()
-            .is_some_and(|stamp| stamp.source_prefix_proven)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn source_prefix_successor_bound_for_test(&self) -> bool {
-        let stamp = self.projection_validation.lock().unwrap()[0].clone();
-        stamp.is_some_and(|stamp| {
-            self.physical_stamp()
-                .is_ok_and(|live| stamp.appended_successor_bound(&live))
-        })
     }
 
     /// Select GC candidates from already validated journal admission state.
@@ -973,21 +861,48 @@ impl JournalWriter {
         readers: StoreReadHandle,
     ) -> Result<Self, StoreError> {
         lock.validate_held()?;
-        let (sqlite_state, mut startup) = SqliteState::open_for_writer(data_dir)?;
-        let sqlite = sqlite_state.handle();
-        let (migration_outcome, validated_search_epoch) =
-            L0002::apply_for_writer(&sqlite, &mut startup).await?;
-        let search_already_validated = {
-            let mut state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            validated_search_epoch == Some(state.stamp()?.search_epoch)
-                && state.search_fts_present()?
-        };
-        if !search_already_validated {
-            sqlite
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .search_rows()?;
+        let (mut sqlite_state, startup) = SqliteState::open_for_writer(data_dir)?;
+        let journal_frontier = startup.journal_rows.last().map(|row| row.seq).unwrap_or(0);
+        // Validate authoritative journal admission BEFORE touching any derived table.
+        let admission_state = JournalAdmissionState::from_journal_rows(&startup.journal_rows)?;
+        let reducer_state = ReducerState::from_journal_rows(&startup.journal_rows)?;
+        if startup.meta_frontier > journal_frontier {
+            return Err(StoreError::StoreCorrupt);
         }
+        if journal_frontier == 0
+            && (startup.object_rows_count > 0
+                || startup.relation_rows_count > 0
+                || startup.search_rows_count > 0)
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        let needs_rebuild = startup.meta_frontier < journal_frontier
+            || (journal_frontier > 0 && startup.object_rows_count == 0);
+        if needs_rebuild {
+            let objects = reducer_state.snapshot_rows()?;
+            let l0002 = crate::query::derive_l0002_projections(&ProjectionSnapshot {
+                frontier: journal_frontier,
+                rows: objects.clone(),
+            })?;
+            sqlite_state.commit_atomic_delta(
+                &[],
+                &AtomicProjectionDelta {
+                    objects: &objects,
+                    relations: &l0002.relations,
+                    search: &l0002.search,
+                    frontier: journal_frontier,
+                },
+            )?;
+        } else {
+            if !sqlite_state.search_fts_matches_rows()? {
+                return Err(StoreError::StoreCorrupt);
+            }
+            let _ = sqlite_state.search_rows()?;
+        }
+        let next_seq = journal_frontier
+            .checked_add(1)
+            .ok_or(StoreError::StoreCorrupt)?;
+        let sqlite = sqlite_state.handle();
         let native_dir = crate::connection::native_root(data_dir);
         let zvec_path = native_dir.join(crate::vector_index::VECTOR_INDEX_DIR);
         let vector_index = match fs::symlink_metadata(&zvec_path) {
@@ -1001,29 +916,6 @@ impl JournalWriter {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(_) => return Err(StoreError::Io),
         };
-        let (admission_state, next_seq) = {
-            let mut state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            let stamp = state.stamp()?;
-            let reused_rows = (startup.stamp.incarnation == stamp.incarnation
-                && startup.stamp.data_version == stamp.data_version
-                && startup.stamp.journal_epoch == stamp.journal_epoch)
-                .then(|| startup.journal_rows.take())
-                .flatten();
-            let rows = match reused_rows {
-                Some(rows) => rows,
-                None => state.rows()?,
-            };
-            drop(state);
-            let admission_state = JournalAdmissionState::from_journal_rows(&rows)?;
-            let next_seq = rows
-                .last()
-                .map(|row| row.seq)
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or(StoreError::StoreCorrupt)?;
-            (admission_state, next_seq)
-        };
-        drop(startup);
         readers.publish_writer_binding(&sqlite)?;
         Ok(Self {
             _lock: lock,
@@ -1032,10 +924,7 @@ impl JournalWriter {
             readers,
             next_seq,
             admission_state,
-            migration_outcome,
-            projection_validation: Mutex::new([None, None]),
-            #[cfg(test)]
-            capture_delta_selections: std::sync::atomic::AtomicU64::new(0),
+            reducer_state,
         })
     }
 
@@ -1052,97 +941,93 @@ impl JournalWriter {
         self.lock_sqlite()?.stamp()
     }
 
+    fn validate_live_state(&self, check_indexes: bool) -> Result<SqliteStamp, StoreError> {
+        self._lock.validate_held()?;
+        let live = self.physical_stamp()?;
+        let sqlite = self.lock_sqlite()?;
+        let meta_frontier = sqlite.meta_frontier()?;
+        if live.frontier != self.admission_state.committed_frontier()
+            || meta_frontier != live.frontier
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        if check_indexes && !sqlite.search_fts_matches_rows()? {
+            return Err(StoreError::StoreCorrupt);
+        }
+        Ok(live)
+    }
+
     pub async fn read_diagnostics(&self) -> NativeDiagnostics {
-        let journal_checkpoint = self.physical_stamp().map(|stamp| stamp.frontier);
+        let journal_checkpoint = self.physical_stamp().map(|stamp| stamp.frontier).ok();
+        let meta_frontier = self
+            .lock_sqlite()
+            .and_then(|state| state.meta_frontier())
+            .ok();
         let validated_objects = self.lock_sqlite().and_then(|state| state.object_rows());
-        let object_checkpoint = match &validated_objects {
-            Ok(rows) => checkpoint_from_rows(rows),
-            Err(_) => self
-                .lock_sqlite()
-                .and_then(|state| state.object_checkpoint_row())
-                .map(|checkpoint| checkpoint.map(|(frontier, _)| frontier).unwrap_or(0)),
-        };
-        let relation_checkpoint = self
-            .lock_sqlite()
-            .and_then(|state| state.relation_checkpoint_row())
-            .map(|checkpoint| checkpoint.map(|(frontier, _)| frontier).unwrap_or(0));
-        let search_checkpoint = self
-            .lock_sqlite()
-            .and_then(|state| state.search_checkpoint_row())
-            .and_then(|checkpoint| {
-                checkpoint
-                    .map(|(frontier, _)| frontier)
-                    .ok_or(StoreError::StoreCorrupt)
-            });
         let fts_index_present = self
             .lock_sqlite()
             .and_then(|state| state.search_fts_present())
             .ok();
-        let tables = vec![
+        let search_fts_ok = self
+            .lock_sqlite()
+            .and_then(|state| state.search_fts_matches_rows())
+            .ok();
+        let search_checkpoint = match search_fts_ok {
+            Some(true) => meta_frontier,
+            _ => None,
+        };
+        let tables = [
             NativeDiagnosticTable {
                 schema_matches: Some(true),
                 version: None,
-                checkpoint: journal_checkpoint.ok(),
+                checkpoint: journal_checkpoint,
             },
             NativeDiagnosticTable {
                 schema_matches: Some(true),
                 version: None,
-                checkpoint: object_checkpoint.ok(),
+                checkpoint: meta_frontier,
             },
             NativeDiagnosticTable {
                 schema_matches: Some(true),
                 version: None,
-                checkpoint: relation_checkpoint.ok(),
+                checkpoint: meta_frontier,
             },
             NativeDiagnosticTable {
                 schema_matches: fts_index_present,
                 version: None,
-                checkpoint: search_checkpoint.ok(),
+                checkpoint: search_checkpoint,
             },
         ];
-        let objects = tables[1].checkpoint.and_then(|frontier| {
+        let objects = meta_frontier.and_then(|frontier| {
             validated_objects
                 .ok()
                 .map(|rows| ProjectionSnapshot { frontier, rows })
         });
         NativeDiagnostics {
-            tables: tables
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("four fixed native tables")),
+            tables,
             fts_index_present,
             objects,
         }
     }
 
     pub async fn backup_table_states(&self) -> Result<crate::BackupTableStates, StoreError> {
-        let stamp = self.physical_stamp()?;
-        let (relation_generation, search_checkpoint, search_generation) = {
-            let state = self.lock_sqlite()?;
-            let relation_generation = state
-                .relation_checkpoint_row()?
-                .map(|(_, generation)| generation)
-                .unwrap_or(1);
-            let (search_checkpoint, search_generation) = state
-                .search_checkpoint_row()?
-                .ok_or(StoreError::StoreCorrupt)?;
-            (relation_generation, search_checkpoint, search_generation)
-        };
+        let stamp = self.validate_live_state(true)?;
         Ok(crate::BackupTableStates {
             journal: crate::BackupTableState {
                 checkpoint: stamp.frontier,
                 projection_generation: None,
             },
             objects: crate::BackupTableState {
-                checkpoint: stamp.object_checkpoint,
-                projection_generation: Some(stamp.object_generation),
+                checkpoint: stamp.frontier,
+                projection_generation: Some(crate::projections::PROJECTION_GENERATION),
             },
             relations: Some(crate::BackupTableState {
-                checkpoint: stamp.relation_checkpoint,
-                projection_generation: Some(relation_generation),
+                checkpoint: stamp.frontier,
+                projection_generation: Some(1),
             }),
             search: Some(crate::BackupTableState {
-                checkpoint: search_checkpoint,
-                projection_generation: Some(search_generation),
+                checkpoint: stamp.frontier,
+                projection_generation: Some(crate::SEARCH_PROJECTION_GENERATION),
             }),
         })
     }
@@ -1204,10 +1089,7 @@ impl JournalWriter {
             readers,
             next_seq,
             admission_state,
-            migration_outcome,
-            projection_validation,
-            #[cfg(test)]
-                capture_delta_selections: _,
+            reducer_state,
             _lock,
         } = self;
         readers.revoke();
@@ -1219,12 +1101,7 @@ impl JournalWriter {
             Ok(mut state) => state.close_connection(),
             Err(_) => Err(StoreError::StoreCorrupt),
         };
-        drop((
-            next_seq,
-            admission_state,
-            migration_outcome,
-            projection_validation,
-        ));
+        drop((next_seq, admission_state, reducer_state));
         drop(sqlite);
         drop(readers);
         drop(guard);
@@ -1244,21 +1121,13 @@ impl JournalWriter {
             readers,
             next_seq,
             admission_state,
-            migration_outcome,
-            projection_validation,
-            #[cfg(test)]
-                capture_delta_selections: _,
+            reducer_state,
         } = self;
         readers.revoke();
         if let Some(index) = vector_index {
             index.try_close()?;
         }
-        drop((
-            next_seq,
-            admission_state,
-            migration_outcome,
-            projection_validation,
-        ));
+        drop((next_seq, admission_state, reducer_state));
         let state = Arc::try_unwrap(sqlite)
             .map_err(|_| StoreError::Io)?
             .into_inner()
@@ -1274,10 +1143,6 @@ impl JournalWriter {
         })
     }
 
-    pub const fn migration_outcome(&self) -> MigrationOutcome {
-        self.migration_outcome
-    }
-
     pub fn lock_path(&self) -> &Path {
         self._lock.lock_path()
     }
@@ -1291,15 +1156,18 @@ impl JournalWriter {
     }
 
     pub(crate) async fn rebuild_restore_projections(&self) -> Result<(), StoreError> {
-        *self
-            .projection_validation
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)? = [None, None];
         self.validate_restore_lock()?;
-        let objects = self.projection_worker().rebuild_for_restore().await?;
-        self.l0002_projection_worker()
-            .rebuild_for_restore(&objects)
-            .await?;
+        let expected = self.full_projection().await?;
+        let l0002 = crate::query::derive_l0002_projections(&expected)?;
+        self.lock_sqlite()?.commit_atomic_delta(
+            &[],
+            &AtomicProjectionDelta {
+                objects: &expected.rows,
+                relations: &l0002.relations,
+                search: &l0002.search,
+                frontier: expected.frontier,
+            },
+        )?;
         self.validate_restore_lock()
     }
 
@@ -1314,22 +1182,35 @@ impl JournalWriter {
             occurred_at_us,
             config_hash,
         )?;
-        *self
-            .projection_validation
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)? = [None, None];
         for command in current.commands(self, occurred_at_us, config_hash)? {
             let command = command?;
             let prepared = prepare_command(&command)?;
             let rows = rows_for_append(&prepared, self.next_seq, occurred_at_us)?;
+            let last_seq = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
             let admission = self
                 .admission_state
                 .apply_row_batch(&rows.iter().collect::<Vec<_>>())?;
+            let mut next_reducer = self.reducer_state.clone();
+            next_reducer.apply_command_rows(&rows)?;
+            let objects = next_reducer.snapshot_rows()?;
+            let l0002 = crate::query::derive_l0002_projections(&ProjectionSnapshot {
+                frontier: last_seq,
+                rows: objects.clone(),
+            })?;
             self.validate_restore_lock()?;
             reserve_range(&mut self.next_seq, prepared.event_count)?;
-            self.lock_sqlite()?.append_command_rows(&rows)?;
+            self.lock_sqlite()?.commit_atomic_delta(
+                &rows,
+                &AtomicProjectionDelta {
+                    objects: &objects,
+                    relations: &l0002.relations,
+                    search: &l0002.search,
+                    frontier: last_seq,
+                },
+            )?;
             self._lock.validate_held()?;
             self.admission_state = admission;
+            self.reducer_state = next_reducer;
         }
         Ok(support)
     }
@@ -1481,47 +1362,28 @@ impl JournalWriter {
         let first_seq = reserve_range(&mut self.next_seq, prepared.event_count)?;
         let rows = rows_for_append(&prepared, first_seq, ingested_at_us)?;
         let last_seq = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
-        let validated_input = {
-            let mut stamps = self
-                .projection_validation
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            // Clear before the commit, including uncertain failures. Only a
-            // confirmed direct successor may retain proof of the unchanged OLD
-            // objects input, never of the new frontier or synchronized indexes.
-            let input = stamps[0].take();
-            stamps[1] = None;
-            input
-        };
-        let handoff = validated_input
-            .as_ref()
-            .filter(|stamp| {
-                stamp.appended_through.is_none()
-                    && rows.iter().map(|row| row.payload_json.len()).sum::<usize>()
-                        <= MAX_PROJECTION_HANDOFF_BYTES
-            })
-            .map(|_| rows.clone());
+        let mut next_reducer = self.reducer_state.clone();
+        next_reducer.apply_command_rows(&rows)?;
+        let objects = next_reducer.snapshot_rows()?;
+        let l0002 = crate::query::derive_l0002_projections(&ProjectionSnapshot {
+            frontier: last_seq,
+            rows: objects.clone(),
+        })?;
         {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            state.append_command_rows(&rows)?;
+            state.commit_atomic_delta(
+                &rows,
+                &AtomicProjectionDelta {
+                    objects: &objects,
+                    relations: &l0002.relations,
+                    search: &l0002.search,
+                    frontier: last_seq,
+                },
+            )?;
         }
         self._lock.validate_held()?;
         admission_txn.commit();
-        if let Some(mut input) = validated_input {
-            if rows.iter().any(|row| {
-                matches!(
-                    row.event_type.as_str(),
-                    "object_deletion_ledger_recorded_v1" | "scope_purge_progress_recorded_v1"
-                )
-            }) {
-                input.source_prefix_proven = false;
-            }
-            input.appended_through = Some((input.stamp, last_seq));
-            input.appended_rows = handoff;
-            self.projection_validation
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?[0] = Some(input);
-        }
+        self.reducer_state = next_reducer;
         Ok(CommitOutcome {
             command_id: prepared.command_id,
             first_seq,
@@ -1533,14 +1395,7 @@ impl JournalWriter {
 
     /// Restore and validate current objects without driving unrelated indexes.
     pub async fn project_objects(&self) -> Result<ProjectionSnapshot, StoreError> {
-        match self
-            .project_validated(false, ProjectionReturn::Snapshot)
-            .await?
-            .1
-        {
-            Some(ProjectionOutput::Snapshot(snapshot)) => Ok(snapshot),
-            _ => Err(StoreError::StoreCorrupt),
-        }
+        self.load_live_snapshot(false)
     }
 
     /// Read the already-validated current objects, without advancing a lagging projection.
@@ -1556,45 +1411,24 @@ impl JournalWriter {
             Ok(())
         };
         check()?;
-        self.validate_projection_directories(false)?;
-        let live = self.physical_stamp()?;
-        let source_prefix_proven = self
-            .projection_validation
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?[0]
-            .as_ref()
-            .filter(|stamp| stamp.frontier == live.frontier && stamp.objects_bound(&live))
-            .map(|stamp| stamp.source_prefix_proven);
-        let Some(source_prefix_proven) = source_prefix_proven else {
-            return Ok(None);
-        };
-        let rows =
-            self.lock_sqlite()?
-                .search_object_rows(source_prefix_proven, cancelled, deadline)?;
-        let snapshot = if source_prefix_proven {
-            self.admission_state
-                .source_facts()
-                .snapshot_with_checked_source_prefix(rows, live.frontier, check)?
-        } else {
-            ProjectionSnapshot {
-                frontier: live.frontier,
-                rows,
-            }
-        };
+        let live = self.validate_live_state(false)?;
+        let rows = self
+            .lock_sqlite()?
+            .search_object_rows(cancelled, deadline)?;
         check()?;
-        self.validate_projection_directories(false)?;
+        self._lock.validate_held()?;
         if self.physical_stamp()? != live {
             return Err(StoreError::StoreCorrupt);
         }
-        Ok(Some(snapshot))
+        Ok(Some(ProjectionSnapshot {
+            frontier: live.frontier,
+            rows,
+        }))
     }
 
     /// Synchronize objects without returning their rows to the caller.
     pub async fn sync_objects_frontier(&self) -> Result<u64, StoreError> {
-        Ok(self
-            .project_validated(false, ProjectionReturn::None)
-            .await?
-            .0)
+        Ok(self.validate_live_state(false)?.frontier)
     }
 
     /// A zero proof limit reads listing facts only. Review selection keeps the original detail proofs.
@@ -1604,8 +1438,8 @@ impl JournalWriter {
         limit: usize,
         proof_limit: usize,
     ) -> Result<crate::projections::InboxCurrentContext, StoreError> {
-        self.validated_current_read(|state, stamp| {
-            state.inbox_current_context(after, limit, proof_limit, stamp.has_failed_job)
+        self.validated_current_read(|state, has_failed_job| {
+            state.inbox_current_context(after, limit, proof_limit, has_failed_job)
         })
         .await
     }
@@ -2420,20 +2254,20 @@ impl JournalWriter {
         after: Option<&evertrace_domain::query::MemoryBrowseCursor>,
         limit: usize,
     ) -> Result<crate::projections::MemoryBrowseContext, StoreError> {
-        self.validated_current_read(|state, stamp| {
+        self.validated_current_read(|state, has_failed_job| {
             if query.time_range.is_some() || query.order.uses_event_time() {
                 self.lock_sqlite()?.with_memory_journal_times(|times| {
                     state.memory_browse_context(
                         query,
                         after,
                         limit,
-                        stamp.has_failed_job,
+                        has_failed_job,
                         Some(times),
                         None,
                     )
                 })
             } else {
-                state.memory_browse_context(query, after, limit, stamp.has_failed_job, None, None)
+                state.memory_browse_context(query, after, limit, has_failed_job, None, None)
             }
         })
         .await
@@ -2445,8 +2279,8 @@ impl JournalWriter {
         exact: Option<&str>,
         limit: usize,
     ) -> Result<crate::projections::CaptureCurrentContext, StoreError> {
-        self.validated_current_read(|state, stamp| {
-            state.capture_current_context(after, exact, limit, stamp.has_failed_job)
+        self.validated_current_read(|state, has_failed_job| {
+            state.capture_current_context(after, exact, limit, has_failed_job)
         })
         .await
     }
@@ -2508,35 +2342,8 @@ impl JournalWriter {
         request: &crate::projections::ScopeCurrentRequest,
         candidate: Option<&NormalSearchCandidateRequest>,
     ) -> Result<NormalSearchReadContext, StoreError> {
-        // This bounded read does not open every objects row, but it still has
-        // to bind its in-memory stamp to the writer's held physical identity.
-        // Otherwise an external replacement could reuse the old epochs while
-        // Search pins new native text.
-        self.validate_projection_directories(false)?;
-        // Startup (and an uncertain append) has no reusable proof yet. Recover
-        // it through the ordinary validated path before using admission facts;
-        // steady requests avoid that full projection round trip.
-        if self
-            .projection_validation
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?[0]
-            .is_none()
-        {
-            self.project_validated(false, ProjectionReturn::None)
-                .await?;
-        }
-        // Route facts are the one bounded Search closure read directly from
-        // the persisted objects table. A Procedure candidate can arrive after
-        // an intervening committed command: admission is already current then,
-        // while those rows may only carry the old confirmed input. Bring them
-        // to the held frontier before selecting route rows. On an unchanged
-        // stamp this is the existing no-row validation hit; ordinary evidence
-        // Search never takes this branch.
-        if candidate.is_some_and(|candidate| candidate.include_procedure_route) {
-            self.project_validated(false, ProjectionReturn::None)
-                .await?;
-        }
-        let frontier = self.confirmed_admission_frontier()?;
+        let before = self.validate_live_state(false)?;
+        let frontier = before.frontier;
         let scope = self.admission_state.scope_current_context(request)?;
         let mut rows = self.admission_state.normal_search_control_rows()?;
         if let Some(candidate) = candidate {
@@ -2562,13 +2369,9 @@ impl JournalWriter {
                 .normal_search_reference_rows(&scope_references, false)?,
         );
         normal_search_dedup_rows(&mut rows)?;
-        if self.confirmed_admission_frontier()? != frontier {
+        if self.validate_live_state(false)? != before {
             return Err(StoreError::StoreCorrupt);
         }
-        // Match `project_validated`'s post-read identity boundary without a
-        // full read. A replacement during the selected route read must fail
-        // closed instead of mixing its text with the admission facts above.
-        self.validate_projection_directories(false)?;
         Ok(NormalSearchReadContext {
             frontier,
             scope,
@@ -2576,23 +2379,9 @@ impl JournalWriter {
         })
     }
 
-    /// Read current admission facts without advancing a projection. A validated stamp or
-    /// confirmed append proves the admission frontier, not the freshness of other indexes.
+    /// Verify live physical identity and return the committed frontier.
     fn confirmed_admission_frontier(&self) -> Result<u64, StoreError> {
-        let stamp = self
-            .projection_validation
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?[0]
-            .clone()
-            .ok_or(StoreError::StoreCorrupt)?;
-        let live = self.physical_stamp()?;
-        let frontier = self.admission_state.committed_frontier();
-        if (stamp.objects_bound(&live) && stamp.frontier == frontier)
-            || (stamp.appended_successor_bound(&live) && live.frontier == frontier)
-        {
-            return Ok(frontier);
-        }
-        Err(StoreError::StoreCorrupt)
+        Ok(self.validate_live_state(false)?.frontier)
     }
 
     /// Resolve metadata locators only, under the already confirmed Search boundary.
@@ -2631,441 +2420,43 @@ impl JournalWriter {
 
     async fn validated_current_read<T>(
         &self,
-        read: impl FnOnce(
-            &crate::projections::JournalAdmissionState,
-            &ProjectionValidation,
-        ) -> Result<T, StoreError>,
+        read: impl FnOnce(&crate::projections::JournalAdmissionState, bool) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.project_validated(false, ProjectionReturn::None)
-            .await?;
-        let result = async {
-            let stamp = self
-                .projection_validation
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?[0]
-                .clone()
-                .ok_or(StoreError::StoreCorrupt)?;
-            let live = self.physical_stamp()?;
-            if !(stamp.objects_bound(&live) || stamp.appended_successor_bound(&live))
-                || live.frontier != self.admission_state.committed_frontier()
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            let context = read(&self.admission_state, &stamp)?;
-            if self.physical_stamp()? != live {
-                return Err(StoreError::StoreCorrupt);
-            }
-            Ok(context)
+        let live = self.validate_live_state(false)?;
+        let context = read(&self.admission_state, self.reducer_state.has_failed_job())?;
+        if self.physical_stamp()? != live {
+            return Err(StoreError::StoreCorrupt);
         }
-        .await;
-        if result.is_err() {
-            *self
-                .projection_validation
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)? = [None, None];
-        }
-        result
+        Ok(context)
     }
 
-    /// Synchronize all mandatory projections to the actual committed journal.
-    /// Reserved sequence numbers are not a committed frontier. All projection
-    /// validation and per-family commits must succeed before this returns.
+    /// Verify all projections and indexes match the committed journal frontier.
     pub async fn sync_frontier(&self) -> Result<u64, StoreError> {
-        Ok(self
-            .project_validated(true, ProjectionReturn::None)
-            .await?
-            .0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn capture_delta_selections(&self) -> u64 {
-        self.capture_delta_selections
-            .load(std::sync::atomic::Ordering::Relaxed)
+        Ok(self.validate_live_state(true)?.frontier)
     }
 
     pub async fn project(&self) -> Result<ProjectionSnapshot, StoreError> {
-        match self
-            .project_validated(true, ProjectionReturn::Snapshot)
-            .await?
-            .1
-        {
-            Some(ProjectionOutput::Snapshot(snapshot)) => Ok(snapshot),
-            _ => Err(StoreError::StoreCorrupt),
-        }
+        self.load_live_snapshot(true)
     }
 
     pub async fn project_current(&self, indexes: bool) -> Result<CurrentFacts, StoreError> {
-        match self
-            .project_validated(indexes, ProjectionReturn::CurrentFacts)
-            .await?
-            .1
-        {
-            Some(ProjectionOutput::CurrentFacts(facts)) => Ok(facts),
-            _ => Err(StoreError::StoreCorrupt),
-        }
+        CurrentFacts::from_full_snapshot(self.load_live_snapshot(indexes)?)
     }
 
-    fn validate_projection_directories(&self, _indexes: bool) -> Result<(), StoreError> {
+    fn load_live_snapshot(&self, check_indexes: bool) -> Result<ProjectionSnapshot, StoreError> {
+        let live = self.validate_live_state(check_indexes)?;
+        let rows = self.lock_sqlite()?.object_rows()?;
+        if live.frontier > 0 && rows.is_empty() && !self.reducer_state.snapshot_rows()?.is_empty() {
+            return Err(StoreError::StoreCorrupt);
+        }
         self._lock.validate_held()?;
-        self.lock_sqlite()?.revalidate()?;
-        Ok(())
-    }
-
-    fn load_validated_objects(
-        &self,
-        frontier: u64,
-        source_prefix_proven: bool,
-    ) -> Result<ProjectionSnapshot, StoreError> {
-        let rows = {
-            let state = self.lock_sqlite()?;
-            if source_prefix_proven {
-                state.object_rows_without_source_facts()?
-            } else {
-                state.object_rows()?
-            }
-        };
-        if source_prefix_proven {
-            self.admission_state
-                .snapshot_with_source_prefix(rows, frontier)
-        } else {
-            Ok(ProjectionSnapshot { frontier, rows })
+        if self.physical_stamp()? != live {
+            return Err(StoreError::StoreCorrupt);
         }
-    }
-
-    async fn project_validated(
-        &self,
-        indexes: bool,
-        output_kind: ProjectionReturn,
-    ) -> Result<(u64, Option<ProjectionOutput>), StoreError> {
-        let result = async {
-            self.validate_projection_directories(indexes)?;
-            let before = self.physical_stamp()?;
-            let stamps = self
-                .projection_validation
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)?
-                .clone();
-            let objects = stamps[0]
-                .as_ref()
-                .filter(|stamp| stamp.objects_bound(&before));
-            let validated_input = stamps[0]
-                .as_ref()
-                .filter(|stamp| stamp.appended_successor_bound(&before));
-            let validated_current = validated_input.map(|stamp| {
-                (
-                    stamp.stamp.objects_epoch,
-                    stamp.stamp.object_checkpoint,
-                    before.frontier,
-                )
-            });
-            let capture_input = validated_input.filter(|stamp| {
-                indexes
-                    && output_kind == ProjectionReturn::None
-                    && stamp.capture_successor_bound(&before)
-            });
-            let source_facts = validated_input
-                .filter(|stamp| stamp.source_prefix_proven)
-                .map(|_| self.admission_state.source_facts());
-            let all = indexes
-                .then_some(stamps[1].as_ref())
-                .flatten()
-                .filter(|stamp| stamp.stamp == before);
-            let hit = if indexes { all } else { objects };
-            let (frontier, projection, has_failed_job, content_proven, source_prefix_proven) =
-                if let Some(stamp) = hit {
-                    let projection = if output_kind == ProjectionReturn::None {
-                        None
-                    } else if output_kind == ProjectionReturn::Snapshot {
-                        Some(ProjectionOutput::Snapshot(self.load_validated_objects(
-                            stamp.frontier,
-                            stamp.source_prefix_proven,
-                        )?))
-                    } else {
-                        let rows = {
-                            let state = self.lock_sqlite()?;
-                            if stamp.source_prefix_proven {
-                                state.object_rows_without_source_facts()?
-                            } else {
-                                state.object_rows()?
-                            }
-                        };
-                        let facts = if stamp.source_prefix_proven {
-                            self.admission_state
-                                .current_facts_with_source_prefix(rows, stamp.frontier)?
-                        } else {
-                            CurrentFacts::from_full_snapshot(ProjectionSnapshot {
-                                frontier: stamp.frontier,
-                                rows,
-                            })?
-                        };
-                        Some(ProjectionOutput::CurrentFacts(facts))
-                    };
-                    (
-                        stamp.frontier,
-                        projection,
-                        stamp.has_failed_job,
-                        stamp.content_proven && (indexes || stamp.stamp == before),
-                        stamp.source_prefix_proven,
-                    )
-                } else {
-                    let capture_update = match capture_input {
-                        Some(stamp) => {
-                            self.projection_worker()
-                                .catch_up_capture_delta(
-                                    (
-                                        stamp.stamp.objects_epoch,
-                                        stamp.stamp.object_checkpoint,
-                                        before.frontier,
-                                    ),
-                                    stamp
-                                        .appended_rows
-                                        .as_deref()
-                                        .ok_or(StoreError::StoreCorrupt)?,
-                                    source_facts.as_ref(),
-                                )
-                                .await?
-                        }
-                        None => None,
-                    };
-                    if let Some(update) = capture_update {
-                        let objects_stamp = self.physical_stamp()?;
-                        if objects_stamp.objects_epoch != update.objects_epoch
-                            || objects_stamp.incarnation != before.incarnation
-                            || objects_stamp.journal_epoch != before.journal_epoch
-                            || objects_stamp.frontier != before.frontier
-                        {
-                            return Err(StoreError::StoreCorrupt);
-                        }
-                        let versions = self
-                            .l0002_projection_worker()
-                            .catch_up_capture_delta(
-                                update.frontier,
-                                update.base_frontier,
-                                &update.changed_rows,
-                                update.delta,
-                            )
-                            .await?;
-                        let l0002_stamp = self.physical_stamp()?;
-                        if l0002_stamp.relations_epoch != versions[0]
-                            || l0002_stamp.search_epoch != versions[1]
-                        {
-                            return Err(StoreError::StoreCorrupt);
-                        }
-                        let has_failed_job = crate::projections::RuntimeSchedulerView::from_rows(
-                            update.frontier,
-                            &update.runtime_rows,
-                        )?
-                        .jobs
-                        .iter()
-                        .any(|job| job.state == crate::JobStatus::Failed);
-                        let source_prefix_proven =
-                            capture_input.is_some_and(|stamp| stamp.source_prefix_proven);
-                        #[cfg(test)]
-                        self.capture_delta_selections
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        (
-                            update.frontier,
-                            None,
-                            has_failed_job,
-                            true,
-                            source_prefix_proven,
-                        )
-                    } else {
-                        let (projection, objects_epoch, delta, source_prefix_proven) =
-                            if let Some(stamp) = objects {
-                                let rows = {
-                                    let state = self.lock_sqlite()?;
-                                    if stamp.source_prefix_proven {
-                                        state.object_rows_without_source_facts()?
-                                    } else {
-                                        state.object_rows()?
-                                    }
-                                };
-                                let projection = if stamp.source_prefix_proven {
-                                    if output_kind == ProjectionReturn::Snapshot {
-                                        ProjectionOutput::Snapshot(
-                                            self.admission_state.snapshot_with_source_prefix(
-                                                rows,
-                                                stamp.frontier,
-                                            )?,
-                                        )
-                                    } else {
-                                        ProjectionOutput::CurrentFacts(
-                                            self.admission_state.current_facts_with_source_prefix(
-                                                rows,
-                                                stamp.frontier,
-                                            )?,
-                                        )
-                                    }
-                                } else {
-                                    let snapshot = ProjectionSnapshot {
-                                        frontier: stamp.frontier,
-                                        rows,
-                                    };
-                                    if output_kind == ProjectionReturn::Snapshot {
-                                        ProjectionOutput::Snapshot(snapshot)
-                                    } else {
-                                        ProjectionOutput::CurrentFacts(
-                                            CurrentFacts::from_full_snapshot(snapshot)?,
-                                        )
-                                    }
-                                };
-                                (
-                                    Some(projection),
-                                    stamp.stamp.objects_epoch,
-                                    None,
-                                    stamp.source_prefix_proven,
-                                )
-                            } else {
-                                let appended = validated_input
-                                    .and_then(|stamp| stamp.appended_rows.as_deref());
-                                let worker = self.projection_worker();
-                                if source_facts.is_some()
-                                    && output_kind != ProjectionReturn::Snapshot
-                                {
-                                    let (facts, epoch, delta) = worker
-                                        .catch_up_validated_current_facts(
-                                            validated_current,
-                                            appended,
-                                            source_facts.as_ref(),
-                                        )
-                                        .await?;
-                                    (
-                                        Some(ProjectionOutput::CurrentFacts(facts)),
-                                        epoch,
-                                        delta,
-                                        true,
-                                    )
-                                } else {
-                                    let (snapshot, epoch, delta) = worker
-                                        .catch_up_validated_with_source_facts(
-                                            validated_current,
-                                            appended,
-                                            source_facts.as_ref(),
-                                        )
-                                        .await?;
-                                    let source_prefix_proven = if source_facts.is_some() {
-                                        true
-                                    } else {
-                                        self.admission_state.source_prefix_matches_rows(
-                                            &snapshot.rows,
-                                            snapshot.frontier,
-                                        )?
-                                    };
-                                    let projection = if output_kind == ProjectionReturn::Snapshot {
-                                        ProjectionOutput::Snapshot(snapshot)
-                                    } else {
-                                        ProjectionOutput::CurrentFacts(
-                                            CurrentFacts::from_full_snapshot(snapshot)?,
-                                        )
-                                    };
-                                    (Some(projection), epoch, delta, source_prefix_proven)
-                                }
-                            };
-                        let objects_stamp = self.physical_stamp()?;
-                        if objects_stamp.objects_epoch != objects_epoch
-                            || objects_stamp.incarnation != before.incarnation
-                            || objects_stamp.journal_epoch != before.journal_epoch
-                            || objects_stamp.frontier != before.frontier
-                        {
-                            return Err(StoreError::StoreCorrupt);
-                        }
-                        let content_proven = if indexes {
-                            let worker = self.l0002_projection_worker();
-                            let (_, versions, derived) =
-                                match projection.as_ref().ok_or(StoreError::StoreCorrupt)? {
-                                    ProjectionOutput::Snapshot(snapshot) => {
-                                        worker.catch_up_validated_proof(snapshot, delta).await?
-                                    }
-                                    ProjectionOutput::CurrentFacts(facts) => {
-                                        worker
-                                            .catch_up_validated_current_facts_proof(facts, delta)
-                                            .await?
-                                    }
-                                };
-                            let l0002_stamp = self.physical_stamp()?;
-                            if l0002_stamp.relations_epoch != versions[0]
-                                || l0002_stamp.search_epoch != versions[1]
-                            {
-                                return Err(StoreError::StoreCorrupt);
-                            }
-                            derived
-                        } else {
-                            false
-                        };
-                        let has_failed_job = match projection
-                            .as_ref()
-                            .ok_or(StoreError::StoreCorrupt)?
-                        {
-                            ProjectionOutput::Snapshot(snapshot) => {
-                                crate::projections::RuntimeSchedulerView::from_snapshot(snapshot)?
-                            }
-                            ProjectionOutput::CurrentFacts(facts) => {
-                                crate::projections::RuntimeSchedulerView::from_rows(
-                                    facts.frontier(),
-                                    facts.other_rows(),
-                                )?
-                            }
-                        }
-                        .jobs
-                        .iter()
-                        .any(|job| job.state == crate::JobStatus::Failed);
-                        (
-                            match projection.as_ref().ok_or(StoreError::StoreCorrupt)? {
-                                ProjectionOutput::Snapshot(snapshot) => snapshot.frontier,
-                                ProjectionOutput::CurrentFacts(facts) => facts.frontier(),
-                            },
-                            (output_kind != ProjectionReturn::None)
-                                .then_some(projection.ok_or(StoreError::StoreCorrupt)?),
-                            has_failed_job,
-                            content_proven,
-                            source_prefix_proven,
-                        )
-                    }
-                };
-            self.validate_projection_directories(indexes)?;
-            let after = self.physical_stamp()?;
-            if after.incarnation != before.incarnation
-                || after.data_version != before.data_version
-                || after.frontier != before.frontier
-                || after.journal_epoch != before.journal_epoch
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            {
-                let stamp = Some(ProjectionValidation {
-                    stamp: after,
-                    frontier,
-                    has_failed_job,
-                    content_proven,
-                    source_prefix_proven,
-                    appended_through: None,
-                    appended_rows: None,
-                });
-                let mut stamps = self
-                    .projection_validation
-                    .lock()
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                stamps[0] = stamp.clone();
-                if indexes {
-                    stamps[1] = stamp;
-                } else if stamps[1]
-                    .as_ref()
-                    .is_some_and(|stamp| !stamp.objects_bound(&after))
-                {
-                    stamps[1] = None;
-                }
-            }
-            Ok((frontier, projection))
-        }
-        .await;
-        if result.is_err() {
-            *self
-                .projection_validation
-                .lock()
-                .map_err(|_| StoreError::StoreCorrupt)? = [None, None];
-        }
-        result
+        Ok(ProjectionSnapshot {
+            frontier: live.frontier,
+            rows,
+        })
     }
 
     pub async fn reconciliation_frontier(
@@ -3088,9 +2479,8 @@ impl JournalWriter {
     }
 
     pub async fn full_projection(&self) -> Result<ProjectionSnapshot, StoreError> {
-        ProjectionWorker::new(Arc::clone(&self.sqlite))
-            .full_snapshot()
-            .await
+        let rows = self.lock_sqlite()?.rows()?;
+        crate::projections::reduce_journal(&rows)
     }
 
     pub async fn journal_rows(&self) -> Result<Vec<crate::JournalRow>, StoreError> {
@@ -3101,7 +2491,15 @@ impl JournalWriter {
         &self,
         frontier: u64,
     ) -> Result<ProjectionSnapshot, StoreError> {
-        self.projection_worker().project_at_frontier(frontier).await
+        let rows = self.lock_sqlite()?.rows_until(frontier)?;
+        if frontier > rows.last().map_or(0, |row| row.seq) {
+            return Err(StoreError::InvalidInput);
+        }
+        let end = rows.partition_point(|row| row.seq <= frontier);
+        if frontier > 0 && rows.get(end.saturating_sub(1)).map(|row| row.seq) != Some(frontier) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        crate::projections::reduce_journal(&rows[..end])
     }
 
     pub async fn mark_gc(
@@ -3401,26 +2799,6 @@ impl ClosedJournalWriter {
     }
 }
 
-pub(crate) fn journal_profile(
-    rows: &[crate::JournalRow],
-) -> Result<Option<&'static str>, StoreError> {
-    let populated = !rows.is_empty();
-    let mut profile = None;
-    for row in rows {
-        if let JournalPayload::MigrationApplied(migration) = row.payload()? {
-            match migration.migration_id.as_str() {
-                "L0001" if profile.is_none() => profile = Some("L0001"),
-                "L0002" if profile == Some("L0001") => profile = Some("L0002"),
-                _ => return Err(StoreError::StoreCorrupt),
-            }
-        }
-    }
-    if populated && profile.is_none() {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(profile)
-}
-
 fn reserve_range(next_seq: &mut u64, count: u16) -> Result<u64, StoreError> {
     if count == 0 {
         return Err(StoreError::InvalidInput);
@@ -3542,61 +2920,6 @@ mod tests {
         SourceCloseReconciliation, reduce_journal,
     };
 
-    /// Test helper mirroring the startup journal view over SQLite: it binds
-    /// validated rows to the observed physical journal epoch and revalidates
-    /// identity, structural completeness and (when required) admission on
-    /// refresh.
-    struct StartupJournal {
-        sqlite: SqliteHandle,
-        rows: Vec<crate::JournalRow>,
-        version: u64,
-        requires_admission_validation: bool,
-    }
-
-    impl StartupJournal {
-        fn read(sqlite: SqliteHandle) -> Result<Self, StoreError> {
-            let (rows, version) = {
-                let mut state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-                let rows = state.rows()?;
-                let version = state.stamp()?.journal_epoch;
-                (rows, version)
-            };
-            crate::journal::validate_journal_rows(&rows)?;
-            Ok(Self {
-                sqlite,
-                rows,
-                version,
-                requires_admission_validation: false,
-            })
-        }
-
-        async fn refresh(&mut self) -> Result<(), StoreError> {
-            let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            state.revalidate()?;
-            let version = state.stamp()?.journal_epoch;
-            if version != self.version {
-                let rows = state.rows()?;
-                crate::journal::validate_journal_rows(&rows)?;
-                if self.requires_admission_validation {
-                    drop(JournalAdmissionState::from_journal_rows(&rows)?);
-                }
-                self.rows = rows;
-                self.version = version;
-            }
-            Ok(())
-        }
-    }
-
-    impl JournalWriter {
-        fn journal_profile(
-            startup: &mut StartupJournal,
-        ) -> Result<Option<&'static str>, StoreError> {
-            drop(JournalAdmissionState::from_journal_rows(&startup.rows)?);
-            startup.requires_admission_validation = true;
-            super::journal_profile(&startup.rows)
-        }
-    }
-
     async fn read_journal_frontier(sqlite: &SqliteHandle) -> Result<u64, StoreError> {
         Ok(sqlite
             .lock()
@@ -3651,39 +2974,36 @@ mod tests {
             .insert_object_row_for_test(row)
     }
 
-    fn validation_versions(validation: &ProjectionValidation) -> [u64; 4] {
-        [
-            validation.stamp.journal_epoch,
-            validation.stamp.objects_epoch,
-            validation.stamp.relations_epoch,
-            validation.stamp.search_epoch,
-        ]
-    }
-
-    async fn projection_versions(writer: &JournalWriter) -> Result<[u64; 4], StoreError> {
-        let stamp = {
-            let handle = writer.projection_handle();
-            let mut state = handle.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            state.stamp()?
-        };
-        Ok([
-            stamp.journal_epoch,
-            stamp.objects_epoch,
-            stamp.relations_epoch,
-            stamp.search_epoch,
-        ])
+    fn commit_epoch(writer: &JournalWriter) -> Result<u64, StoreError> {
+        Ok(writer
+            .projection_handle()
+            .lock()
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .stamp()?
+            .commit_epoch)
     }
 
     #[tokio::test]
     async fn startup_admission_failure_precedes_missing_objects_repair() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
-        let writer = JournalWriter::open(&root).await.unwrap();
-        let mut startup = StartupJournal::read(writer.projection_handle()).unwrap();
-        assert_eq!(
-            JournalWriter::journal_profile(&mut startup),
-            Ok(Some("L0002"))
-        );
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let seed = JournalCommand::new(
+            CommandId::from_str("01890f47-6a4a-7cc1-98b9-01890f476a81").unwrap(),
+            vec![JournalEventDraft::runtime(
+                1,
+                [1; 32],
+                "objects-v1",
+                JournalPayload::DirtyTarget(DirtyTarget {
+                    target_kind: DirtyTargetKind::ObjectsProjection,
+                    target_id: "seed-before-corrupt".into(),
+                    algorithm_revision: "objects-v1".into(),
+                    source_watermark: 0,
+                }),
+            )],
+        )
+        .unwrap();
+        writer.commit(&seed, 1).await.unwrap();
         let (lane, _) = capture_pair(
             ExecutionLaneId::new_v7(),
             CaptureReceiptId::new_v7(),
@@ -3699,14 +3019,7 @@ mod tests {
         append_rows(&writer.projection_handle(), &rows)
             .await
             .unwrap();
-        // Revalidation must still reject semantic corruption after the
-        // precheck's temporary admission state has been released.
-        assert_eq!(startup.refresh().await, Err(StoreError::StoreCorrupt));
-        drop(startup);
         let journal_before = writer.journal_rows().await.unwrap();
-        // The former test renamed the objects table away so a repair would
-        // have to rebuild it. Objects now live in the same SQLite file, so the
-        // analogue is clearing the persisted objects family.
         clear_object_rows(&writer.projection_handle())
             .await
             .unwrap();
@@ -3715,12 +3028,10 @@ mod tests {
             JournalWriter::open(&root).await,
             Err(StoreError::StoreCorrupt)
         ));
-        // Nothing was repaired: the journal did not gain a migration row and
-        // the objects family was not projected to the corrupt frontier.
+        // Nothing was repaired: the journal was untouched and objects were not rebuilt.
         let state = SqliteState::open(&root).unwrap();
         assert_eq!(state.rows().unwrap(), journal_before);
-        assert_eq!(state.object_checkpoint_row().unwrap(), Some((0, 1)));
-        assert_eq!(state.object_rows().unwrap().len(), 1);
+        assert!(state.object_rows().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3728,19 +3039,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
         let writer = JournalWriter::open(&root).await.unwrap();
-        let mut startup = StartupJournal::read(writer.projection_handle()).unwrap();
         writer.sync_frontier().await.unwrap();
-        assert!(writer.projection_validation.lock().unwrap()[1].is_some());
         assert_eq!(
             writer.read_diagnostics().await.tables[0].checkpoint,
             Some(writer.frontier())
         );
-        let _ = projection_versions(&writer).await.unwrap();
+        let _ = commit_epoch(&writer).unwrap();
         let native = crate::connection::native_root(&root);
         let moved = root.join("previous-store");
         fs::rename(&native, &moved).unwrap();
         DirBuilder::new().mode(0o700).create(&native).unwrap();
-        // Reuse the very same derived search directory under a new root and
         // Copy the SQLite database byte-for-byte into the replacement store root:
         // inode identity must still reject it.
         let database = native.join(crate::sqlite_state::SQLITE_FILE_NAME);
@@ -3755,9 +3063,6 @@ mod tests {
             writer.projection_handle().lock().unwrap().revalidate(),
             Err(StoreError::StoreCorrupt)
         );
-        assert_eq!(startup.refresh().await, Err(StoreError::StoreCorrupt));
-        // A valid in-memory stamp alone must not authorize normal Search after
-        // the held native root has been replaced with same-content state.
         assert!(matches!(
             writer
                 .normal_search_current_context(&Default::default())
@@ -3791,32 +3096,35 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(
-            writer
-                .projection_validation
-                .lock()
-                .unwrap()
-                .iter()
-                .all(Option::is_none)
-        );
         assert_eq!(
             writer.project_objects().await,
             Err(StoreError::StoreCorrupt)
         );
-        // Even the stamp entry point must reject the replaced root, rather
-        // than exposing the old connection's epochs as reusable proof.
-        assert_eq!(
-            projection_versions(&writer).await,
-            Err(StoreError::StoreCorrupt)
-        );
+        assert_eq!(commit_epoch(&writer), Err(StoreError::StoreCorrupt));
     }
 
     #[tokio::test]
     async fn diagnostics_read_existing_tables_without_repair() {
         let temp = tempfile::tempdir().unwrap();
-        let writer = JournalWriter::open(&temp.path().join("data"))
+        let mut writer = JournalWriter::open(&temp.path().join("data"))
             .await
             .unwrap();
+        let seed = JournalCommand::new(
+            CommandId::from_str("01890f47-6a4a-7cc1-98b9-01890f476a89").unwrap(),
+            vec![JournalEventDraft::runtime(
+                1,
+                [1; 32],
+                "objects-v1",
+                JournalPayload::DirtyTarget(DirtyTarget {
+                    target_kind: DirtyTargetKind::ObjectsProjection,
+                    target_id: "diagnostics-seed".into(),
+                    algorithm_revision: "objects-v1".into(),
+                    source_watermark: 0,
+                }),
+            )],
+        )
+        .unwrap();
+        writer.commit(&seed, 1).await.unwrap();
         let before = writer.backup_table_states().await.unwrap();
         let read = writer.read_diagnostics().await;
         assert!(
@@ -3828,7 +3136,6 @@ mod tests {
         assert!(read.objects.is_some());
         assert_eq!(writer.backup_table_states().await.unwrap(), before);
         writer.sync_frontier().await.unwrap();
-        assert!(writer.projection_validation.lock().unwrap()[1].is_some());
         writer
             .projection_handle()
             .lock()
@@ -3839,7 +3146,6 @@ mod tests {
             writer.read_diagnostics().await.fts_index_present,
             Some(false)
         );
-        // Corrupt only this disposable derived checkpoint; diagnostics must not rebuild it.
         writer
             .projection_handle()
             .lock()
@@ -3847,71 +3153,20 @@ mod tests {
             .clear_search_rows_for_test()
             .unwrap();
         assert!(writer.sync_frontier().await.is_err());
-        assert!(
-            writer
-                .projection_validation
-                .lock()
-                .unwrap()
-                .iter()
-                .all(Option::is_none)
-        );
-        let search_epoch = writer
-            .projection_handle()
-            .lock()
-            .unwrap()
-            .stamp()
-            .unwrap()
-            .search_epoch;
+        let epoch = commit_epoch(&writer).unwrap();
         let read = writer.read_diagnostics().await;
         assert_eq!(read.tables[3].checkpoint, None);
-        assert_eq!(
-            writer
-                .projection_handle()
-                .lock()
-                .unwrap()
-                .stamp()
-                .unwrap()
-                .search_epoch,
-            search_epoch
-        );
-        assert!(
-            writer
-                .projection_handle()
-                .lock()
-                .unwrap()
-                .search_checkpoint_row()
-                .unwrap()
-                .is_none()
-        );
-        // Human object reads still validate objects, without repairing indexes.
+        assert_eq!(commit_epoch(&writer).unwrap(), epoch);
+        // Human object reads still validate objects without repairing FTS.
         let objects = writer.project_objects().await.unwrap();
         assert_eq!(objects.frontier, writer.frontier());
-        assert_eq!(
-            writer
-                .projection_handle()
-                .lock()
-                .unwrap()
-                .stamp()
-                .unwrap()
-                .search_epoch,
-            search_epoch
-        );
-        // A checkpoint advanced without a matching projection is the objects
-        // analogue of the disposable search checkpoint above: diagnostics must
-        // report it from the existing family without rebuilding it, while
-        // every validated read fails closed on the logical gap.
-        let checkpoint = writer
-            .object_rows()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|row| row.row_id == crate::objects::OBJECTS_CHECKPOINT_ID)
-            .unwrap();
+        assert_eq!(commit_epoch(&writer).unwrap(), epoch);
+        // Advancing store_meta frontier past journal must be reported without repair.
         writer
             .projection_handle()
             .lock()
             .unwrap()
-            .advance_object_checkpoint_for_test()
+            .set_meta_frontier_for_test(objects.frontier + 1)
             .unwrap();
         let read = writer.read_diagnostics().await;
         assert_eq!(read.tables[1].checkpoint, Some(objects.frontier + 1));
@@ -3925,24 +3180,22 @@ mod tests {
                 .projection_handle()
                 .lock()
                 .unwrap()
-                .object_checkpoint()
-                .0,
+                .meta_frontier()
+                .unwrap(),
             objects.frontier + 1
         );
-        // Put the checkpoint back so the malformed-row case starts from a
-        // consistent family.
-        insert_object_row(&writer.projection_handle(), &checkpoint)
-            .await
+        writer
+            .projection_handle()
+            .lock()
+            .unwrap()
+            .set_meta_frontier_for_test(objects.frontier)
             .unwrap();
-        // The former test appended an unvalidated Arrow row that normalized to
-        // generation 0. The SQLite table accepts the same unvalidated shape
-        // through a raw upsert, and validation must reject it on read.
-        let mut malformed = ObjectRow::checkpoint(0, 1);
-        malformed.row_id = "diagnostic:malformed".into();
-        malformed.row_kind = crate::objects::ObjectRowKind::Data;
-        malformed.row_class = Some(crate::objects::ObjectRowClass::Runtime);
-        malformed.payload_json = Some("{}".into());
-        malformed.projection_generation = 0;
+        let malformed = ObjectRow {
+            row_id: "diagnostic:malformed".into(),
+            row_class: Some(crate::objects::ObjectRowClass::Runtime),
+            payload_json: Some("{}".into()),
+            ..ObjectRow::default()
+        };
         insert_object_row(&writer.projection_handle(), &malformed)
             .await
             .unwrap();
@@ -4131,52 +3384,6 @@ mod tests {
             writer.read_diagnostics().await.tables[0].checkpoint,
             Some(first_seq)
         );
-        // A direct native successor is not proof of an append by this writer.
-        let old_version = writer.projection_validation.lock().unwrap()[0]
-            .as_ref()
-            .unwrap()
-            .stamp
-            .journal_epoch;
-        assert_eq!(
-            writer.projection_handle().lock().unwrap().journal_epoch(),
-            old_version + 1
-        );
-        assert_eq!(
-            writer.projection_validation.lock().unwrap()[0]
-                .as_ref()
-                .unwrap()
-                .stamp
-                .journal_epoch,
-            old_version
-        );
-        assert_eq!(writer.sync_objects_frontier().await.unwrap(), first_seq);
-        // The first catch-up validates its own committed version immediately.
-        assert_eq!(
-            writer.projection_validation.lock().unwrap()[0]
-                .as_ref()
-                .unwrap()
-                .frontier,
-            first_seq
-        );
-        assert!(writer.projection_validation.lock().unwrap()[1].is_none());
-        assert_eq!(writer.sync_objects_frontier().await.unwrap(), first_seq);
-        assert!(writer.projection_validation.lock().unwrap()[0].is_some());
-        assert!(writer.projection_validation.lock().unwrap()[1].is_none());
-        let stale_indexes = L0002ProjectionWorker::new(writer.sqlite.clone())
-            .current()
-            .await
-            .unwrap();
-        assert!(stale_indexes.frontier < first_seq);
-        assert_eq!(writer.sync_frontier().await.unwrap(), first_seq);
-        let indexes = L0002ProjectionWorker::new(writer.sqlite.clone())
-            .current()
-            .await
-            .unwrap();
-        assert_eq!(indexes.frontier, first_seq);
-        assert_eq!(
-            writer.project_objects().await.unwrap(),
-            writer.full_projection().await.unwrap()
-        );
         // The command was absent from the startup set. A read of the actual
         // persisted rows must see the commit, not a stale negative hint.
         assert!(
@@ -4186,9 +3393,20 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        // A direct native journal append without matching store_meta/projections
+        // fails live validation until startup rebuild repairs derived tables.
+        assert_eq!(
+            writer.sync_objects_frontier().await,
+            Err(StoreError::StoreCorrupt)
+        );
         drop(writer);
 
         let mut reopened = JournalWriter::open(&root).await.unwrap();
+        assert_eq!(reopened.sync_frontier().await.unwrap(), first_seq);
+        assert_eq!(
+            reopened.project_objects().await.unwrap(),
+            reopened.full_projection().await.unwrap()
+        );
         let replay = reopened.commit(&command, 3).await.unwrap();
         assert!(replay.replayed);
         assert_eq!(replay.first_seq, first_seq);
@@ -4201,7 +3419,7 @@ mod tests {
         assert_eq!(inspected.command_id, command.command_id());
         assert_eq!(inspected.event_ids, replay.event_ids);
         assert_eq!(inspected.payloads.len(), 1);
-        assert_eq!(reopened.journal_rows().await.unwrap().len(), 3);
+        assert_eq!(reopened.journal_rows().await.unwrap().len(), 1);
         let absent = CommandId::new_v7();
         let batch = reopened
             .committed_commands(&[absent, command.command_id(), command.command_id()])
@@ -4239,9 +3457,7 @@ mod tests {
         let root = temp.path().join("store");
         let mut writer = JournalWriter::open(&root).await.unwrap();
         let initial_frontier = writer.project().await.unwrap().frontier;
-        let initial = writer.projection_validation.lock().unwrap()[0]
-            .clone()
-            .unwrap();
+        let initial_epoch = commit_epoch(&writer).unwrap();
         let first = JournalCommand::new(
             CommandId::from_str("01890f47-6a4a-7cc1-98b9-01890f476a7b").unwrap(),
             vec![JournalEventDraft::runtime(
@@ -4278,10 +3494,8 @@ mod tests {
             .await
             .unwrap();
         assert!(!committed.replayed);
-        assert_eq!(
-            writer.projection_handle().lock().unwrap().journal_epoch(),
-            initial.stamp.journal_epoch + 1
-        );
+        let after_first_epoch = commit_epoch(&writer).unwrap();
+        assert_eq!(after_first_epoch, initial_epoch + 1);
         assert_eq!(
             read_command_rows(&writer.projection_handle(), first.command_id())
                 .await
@@ -4289,37 +3503,9 @@ mod tests {
                 .len(),
             1
         );
-        let stamps = writer.projection_validation.lock().unwrap().clone();
-        let old_input = stamps[0].as_ref().unwrap();
-        assert_eq!(old_input.stamp, initial.stamp);
-        assert_eq!(old_input.frontier, initial_frontier);
-        assert_ne!(old_input.frontier, committed.last_seq);
-        assert!(stamps[1].is_none());
-        let handoff = old_input.appended_rows.as_ref().unwrap();
-        assert!(
-            handoff
-                .iter()
-                .map(|row| row.payload_json.len())
-                .sum::<usize>()
-                <= MAX_PROJECTION_HANDOFF_BYTES
-        );
-        assert_eq!(
-            handoff,
-            &read_command_rows(&writer.projection_handle(), first.command_id())
-                .await
-                .unwrap()
-        );
         assert!(writer.commit(&first, 1).await.unwrap().replayed);
         assert_eq!(writer.sync_frontier().await.unwrap(), committed.last_seq);
-        let validated = writer.projection_validation.lock().unwrap()[1]
-            .clone()
-            .unwrap();
-        assert!(validated.appended_rows.is_none());
-        assert_eq!(
-            validation_versions(&validated),
-            projection_versions(&writer).await.unwrap()
-        );
-        assert_eq!(validated.frontier, committed.last_seq);
+        assert_eq!(commit_epoch(&writer).unwrap(), after_first_epoch);
         assert_eq!(
             writer.project_objects().await.unwrap(),
             writer.full_projection().await.unwrap()
@@ -4328,48 +3514,23 @@ mod tests {
             writer.commit(&second, -1).await,
             Err(StoreError::InvalidInput)
         );
-        assert_eq!(
-            validation_versions(
-                writer.projection_validation.lock().unwrap()[1]
-                    .as_ref()
-                    .unwrap()
-            ),
-            validation_versions(&validated)
-        );
+        assert_eq!(commit_epoch(&writer).unwrap(), after_first_epoch);
         let replayed = writer
             .commit_if_frontier(&first, 2, initial_frontier)
             .await
             .unwrap();
         assert!(replayed.replayed);
         assert_eq!(replayed.first_seq, committed.first_seq);
-        assert_eq!(
-            validation_versions(
-                writer.projection_validation.lock().unwrap()[1]
-                    .as_ref()
-                    .unwrap()
-            ),
-            validation_versions(&validated)
-        );
+        assert_eq!(commit_epoch(&writer).unwrap(), after_first_epoch);
         assert_eq!(
             writer
                 .commit_if_frontier(&second, 2, initial_frontier)
                 .await,
             Err(StoreError::StaleFrontier)
         );
-        assert_eq!(
-            validation_versions(
-                writer.projection_validation.lock().unwrap()[1]
-                    .as_ref()
-                    .unwrap()
-            ),
-            validation_versions(&validated)
-        );
+        assert_eq!(commit_epoch(&writer).unwrap(), after_first_epoch);
         assert_eq!(writer.sync_frontier().await.unwrap(), committed.last_seq);
-        assert_eq!(
-            projection_versions(&writer).await.unwrap(),
-            validation_versions(&validated)
-        );
-        assert_eq!(writer.journal_rows().await.unwrap().len(), 3);
+        assert_eq!(writer.journal_rows().await.unwrap().len(), 1);
         reserve_range(&mut writer.next_seq, 2).unwrap();
         assert_eq!(writer.frontier(), committed.last_seq);
         assert!(writer.next_seq > writer.frontier());
@@ -4397,10 +3558,7 @@ mod tests {
                 .items
                 .is_empty()
         );
-        assert_eq!(
-            projection_versions(&writer).await.unwrap(),
-            validation_versions(&validated)
-        );
+        assert_eq!(commit_epoch(&writer).unwrap(), after_first_epoch);
         let appended = writer.commit(&second, 3).await.unwrap();
         reserve_range(&mut writer.next_seq, 2).unwrap();
         assert_eq!(writer.frontier(), appended.last_seq);
@@ -4413,8 +3571,8 @@ mod tests {
             writer.project_objects().await.unwrap(),
             writer.full_projection().await.unwrap()
         );
-        // The in-memory admission proof must agree with the physical journal
-        // version; a version this writer never admitted fails closed.
+        // The in-memory admission state must agree with the physical journal
+        // frontier; a frontier this writer never admitted fails closed.
         let journal_before = writer.journal_rows().await.unwrap();
         let lagging = journal_before[..journal_before.len() - 1].to_vec();
         overwrite_rows(&writer.projection_handle(), &lagging)
@@ -4748,13 +3906,6 @@ mod tests {
         )
         .unwrap();
         let appended = writer.commit(&command, 2).await.unwrap();
-        assert!(
-            writer.projection_validation.lock().unwrap()[0]
-                .as_ref()
-                .unwrap()
-                .appended_through
-                .is_some()
-        );
 
         let fresh = writer
             .normal_search_candidate_context(
@@ -4771,12 +3922,7 @@ mod tests {
             .await
             .unwrap();
 
-        let stamp = writer.projection_validation.lock().unwrap()[0]
-            .clone()
-            .unwrap();
         assert_eq!(fresh.frontier, appended.last_seq);
-        assert_eq!(stamp.frontier, appended.last_seq);
-        assert!(stamp.appended_through.is_none());
     }
 
     #[tokio::test]
@@ -4881,14 +4027,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consecutive_commits_reuse_only_the_validated_old_projection_input() {
+    async fn consecutive_commits_keep_projections_atomic() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("store");
         let mut writer = JournalWriter::open(&root).await.unwrap();
         let mut last_seq = writer.sync_frontier().await.unwrap();
-        let initial = writer.projection_validation.lock().unwrap()[0]
-            .clone()
-            .unwrap();
+        let initial_epoch = commit_epoch(&writer).unwrap();
         for ordinal in 1..=3 {
             let command = JournalCommand::new(
                 CommandId::new_v7(),
@@ -4907,19 +4051,7 @@ mod tests {
             .unwrap();
             let committed = writer.commit(&command, 2).await.unwrap();
             last_seq = committed.last_seq;
-            let version = writer.projection_handle().lock().unwrap().journal_epoch();
-            assert_eq!(version, initial.stamp.journal_epoch + ordinal);
-            assert_eq!(
-                writer.projection_handle().lock().unwrap().objects_epoch(),
-                initial.stamp.objects_epoch
-            );
-            let stamps = writer.projection_validation.lock().unwrap().clone();
-            let input = stamps[0].as_ref().unwrap();
-            assert_eq!(input.stamp, initial.stamp);
-            assert_eq!(input.frontier, initial.frontier);
-            assert_eq!(input.appended_through, Some((initial.stamp, last_seq)));
-            assert_eq!(input.appended_rows.is_some(), ordinal == 1);
-            assert!(stamps[1].is_none());
+            assert_eq!(commit_epoch(&writer).unwrap(), initial_epoch + ordinal);
             assert!(writer.commit(&command, 3).await.unwrap().replayed);
             if ordinal == 1 {
                 // Reserved gaps are not a committed frontier.
@@ -4929,18 +4061,10 @@ mod tests {
         let projected = writer.project().await.unwrap();
         assert_eq!(projected.frontier, last_seq);
         assert_eq!(projected, writer.full_projection().await.unwrap());
-        let versions = projection_versions(&writer).await.unwrap();
-        for stamp in writer.projection_validation.lock().unwrap().iter() {
-            let stamp = stamp.as_ref().unwrap();
-            assert_eq!(validation_versions(stamp), versions);
-            assert_eq!(stamp.frontier, last_seq);
-            assert!(stamp.appended_through.is_none());
-            assert!(stamp.appended_rows.is_none());
-        }
     }
 
     #[tokio::test]
-    async fn large_committed_batch_is_not_retained_for_projection() {
+    async fn large_committed_batch_is_atomic() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("store");
         let mut writer = JournalWriter::open(&root).await.unwrap();
@@ -4966,13 +4090,6 @@ mod tests {
         .unwrap();
         let committed = writer.commit(&command, 2).await.unwrap();
         assert_eq!(committed.event_ids.len(), 4096);
-        assert!(
-            writer.projection_validation.lock().unwrap()[0]
-                .as_ref()
-                .unwrap()
-                .appended_rows
-                .is_none()
-        );
         assert_eq!(
             writer.sync_objects_frontier().await.unwrap(),
             committed.last_seq
@@ -5001,7 +4118,7 @@ mod tests {
             writer.commit(&orphan, 1).await,
             Err(StoreError::InvalidInput)
         );
-        assert_eq!(writer.journal_rows().await.unwrap().len(), 2);
+        assert_eq!(writer.journal_rows().await.unwrap().len(), 0);
 
         let initial = capture_command(
             "01890f47-6a4a-7cc1-98b9-01890f476a7e",

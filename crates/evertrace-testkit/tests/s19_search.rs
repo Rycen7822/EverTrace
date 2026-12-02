@@ -35,8 +35,8 @@ use evertrace_engine::{
     spawn_writer,
 };
 use evertrace_store::{
-    JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, MigrationOutcome,
-    SearchHardFilter, SearchIndex, derive_l0002_projections, object_projection_hash,
+    JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, SearchHardFilter,
+    SearchIndex, derive_l0002_projections, object_projection_hash,
 };
 use tempfile::TempDir;
 
@@ -318,7 +318,6 @@ async fn l0002_stable_id_priority_precedes_candidate_budget() {
 
     let store = temp.path().join("store");
     let writer = open_writer(&store).await.unwrap();
-    assert_eq!(writer.migration_outcome(), MigrationOutcome::Applied);
     let (handle, task) = spawn_writer(writer, 8).unwrap();
     let ingestor = EvidenceIngestor::new(
         runtime_snapshot,
@@ -477,7 +476,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
 
     let store = temp.path().join("store");
     let writer = open_writer(&store).await.unwrap();
-    assert_eq!(writer.migration_outcome(), MigrationOutcome::Applied);
     let (handle, task) = spawn_writer(writer, 8).unwrap();
     let ingestor =
         EvidenceIngestor::new(runtime_snapshot, handle.clone(), [0x19; 32], "s19-v1").unwrap();
@@ -1000,7 +998,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
         .is_err()
     );
 
-    assert_eq!(reopened.migration_outcome(), MigrationOutcome::Noop);
     let incremental = reopened.project().await.unwrap();
     let full = reopened.full_projection().await.unwrap();
     assert_eq!(incremental, full);

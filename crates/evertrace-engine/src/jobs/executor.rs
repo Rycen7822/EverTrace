@@ -2172,7 +2172,6 @@ async fn run_writer(
                     let result = writer
                         .as_ref()
                         .ok_or(WriterActorError::Stopped)?
-                        .projection_worker()
                         .project_at_frontier(frontier)
                         .await
                         .map_err(map_store_error);
@@ -2558,11 +2557,7 @@ pub(crate) async fn create_quiesced_backup(
     }
 
     let current = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-    let snapshot = current
-        .projection_worker()
-        .catch_up()
-        .await
-        .map_err(map_store_error)?;
+    let snapshot = current.project().await.map_err(map_store_error)?;
     let table_states = current
         .backup_table_states()
         .await

@@ -631,9 +631,10 @@ fn select(
         return Err(Failure::Limit);
     }
     let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
-    for row in snapshot.data_rows().filter(|row| {
-        row.row_kind == ObjectRowKind::Data && row.row_class != Some(ObjectRowClass::Runtime)
-    }) {
+    for row in snapshot
+        .data_rows()
+        .filter(|row| row.row_class != Some(ObjectRowClass::Runtime))
+    {
         check_deadline(deadline)?;
         for key in [
             Some(row.row_id.as_str()),
@@ -1421,7 +1422,6 @@ mod tests {
         };
         let row = ObjectRow {
             row_id: format!("object:work:task:{id}"),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Object),
             object_family: Some(evertrace_store::ObjectFamily::Work),
             object_kind: Some("task".into()),

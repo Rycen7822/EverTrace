@@ -934,7 +934,6 @@ async fn candidate_scope_refs(
             && previous.stage != evertrace_domain::purge::ScopePurgeStage::Purged
         {
             writer
-                .projection_worker()
                 .project_at_frontier(previous.confirmation_frontier)
                 .await?
         } else {

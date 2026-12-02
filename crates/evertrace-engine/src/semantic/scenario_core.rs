@@ -24,8 +24,8 @@ use evertrace_domain::{
 };
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, DurableJob, JobBudget, JobStatus, JournalCommand,
-    JournalEventDraft, JournalPayload, JournalWriter, ObjectRowKind, OutboxEntry,
-    ProjectionSnapshot, SemanticCurrentView, StoreError,
+    JournalEventDraft, JournalPayload, JournalWriter, OutboxEntry, ProjectionSnapshot,
+    SemanticCurrentView, StoreError,
 };
 
 use crate::procedure::ProcedureUsageCurrentView;
@@ -1639,10 +1639,7 @@ struct ScenarioView {
 impl ScenarioView {
     fn from_rows(rows: &[evertrace_store::ObjectRow]) -> Result<Self, StoreError> {
         let mut view = Self::default();
-        for row in rows
-            .iter()
-            .filter(|row| row.row_kind == ObjectRowKind::Data)
-        {
+        for row in rows {
             let Some(kind) = row.object_kind.as_deref() else {
                 continue;
             };

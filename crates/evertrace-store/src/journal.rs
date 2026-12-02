@@ -218,7 +218,7 @@ fn row_from_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{JournalPayload, MigrationApplied};
+    use crate::command::{DirtyTarget, DirtyTargetKind, JournalPayload};
 
     const COMMAND: &str = "01890f47-6a4a-7cc1-98b9-01890f476a4a";
 
@@ -228,9 +228,12 @@ mod tests {
             vec![JournalEventDraft::runtime(
                 0,
                 [0; 32],
-                "l0001",
-                JournalPayload::MigrationApplied(MigrationApplied {
-                    migration_id: "L0001".into(),
+                "objects-v1",
+                JournalPayload::DirtyTarget(DirtyTarget {
+                    target_kind: DirtyTargetKind::ObjectsProjection,
+                    target_id: "test-1".into(),
+                    algorithm_revision: "objects-v1".into(),
+                    source_watermark: 1,
                 }),
             )],
         )

@@ -3,8 +3,8 @@ use evertrace_domain::{
     semantic::{GlobalSuccessorSupportContract, GlobalSupportState, GlobalSupportValidationEvent},
 };
 use evertrace_store::{
-    DurableJob, JobStatus, JournalPayload, ObjectRow, ObjectRowClass, ObjectRowKind,
-    StaleGenerationAudit, StoreError,
+    DurableJob, JobStatus, JournalPayload, ObjectRow, ObjectRowClass, StaleGenerationAudit,
+    StoreError,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,11 +153,10 @@ pub fn classify_job_result(job: &DurableJob, observed_generation: u64) -> JobRes
 }
 
 fn validate_checkpoint(rows: &[ObjectRow], journal_frontier: u64) -> Result<(), StoreError> {
-    let checkpoints = rows
+    if rows
         .iter()
-        .filter(|row| row.row_kind == ObjectRowKind::Checkpoint)
-        .collect::<Vec<_>>();
-    if checkpoints.len() != 1 || checkpoints[0].source_event_seq > journal_frontier {
+        .any(|row| row.source_event_seq > journal_frontier)
+    {
         return Err(StoreError::StoreCorrupt);
     }
     Ok(())
@@ -167,9 +166,8 @@ fn data_rows_at_frontier(
     rows: &[ObjectRow],
     journal_frontier: u64,
 ) -> impl Iterator<Item = &ObjectRow> {
-    rows.iter().filter(move |row| {
-        row.row_kind == ObjectRowKind::Data && row.source_event_seq <= journal_frontier
-    })
+    rows.iter()
+        .filter(move |row| row.source_event_seq <= journal_frontier)
 }
 
 #[cfg(test)]
@@ -187,7 +185,6 @@ mod tests {
     fn runtime_row(id: &str, payload: JournalPayload, seq: u64) -> ObjectRow {
         ObjectRow {
             row_id: id.into(),
-            row_kind: ObjectRowKind::Data,
             row_class: Some(ObjectRowClass::Runtime),
             object_family: None,
             object_kind: None,
@@ -247,7 +244,6 @@ mod tests {
         derived.row_id = "projection:derived:test".into();
         derived.payload_json = Some(r#"{"derived":true}"#.into());
         let rows = vec![
-            ObjectRow::checkpoint(10, 1),
             non_runtime_job,
             derived,
             runtime_row(

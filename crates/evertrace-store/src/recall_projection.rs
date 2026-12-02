@@ -8,7 +8,7 @@ use evertrace_domain::{
 
 use crate::{
     StoreError,
-    objects::{ObjectRow, ObjectRowClass, ObjectRowKind},
+    objects::{ObjectRow, ObjectRowClass},
 };
 
 pub(crate) const RECALL_TRIGGER_INDEX_KIND: &str = "recall_trigger_index";
@@ -30,8 +30,7 @@ pub(crate) fn contract(row: &ObjectRow) -> Result<Option<FutureCueContract>, Sto
     if row.object_kind.as_deref() != Some(RECALL_TRIGGER_INDEX_KIND) {
         return Ok(None);
     }
-    if row.row_kind != ObjectRowKind::Data
-        || row.row_class != Some(ObjectRowClass::Projection)
+    if row.row_class != Some(ObjectRowClass::Projection)
         || row.object_family.is_some()
         || row.object_id.is_some()
         || row.lifecycle.as_deref() != Some("active")
@@ -104,7 +103,6 @@ fn row(
     };
     let row = ObjectRow {
         row_id: row_id(&cue.future_cue_contract_id),
-        row_kind: ObjectRowKind::Data,
         row_class: Some(ObjectRowClass::Projection),
         object_family: None,
         object_kind: Some(RECALL_TRIGGER_INDEX_KIND.into()),

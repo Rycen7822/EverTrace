@@ -6,9 +6,7 @@ pub fn select_object_row_rows<'a>(
     rows: &'a [ObjectRow],
     identifier: &str,
 ) -> Result<Option<(&'a ObjectRow, bool)>, StoreError> {
-    let eligible = |row: &&ObjectRow| {
-        row.row_kind == ObjectRowKind::Data && row.row_class == Some(ObjectRowClass::Object)
-    };
+    let eligible = |row: &&ObjectRow| row.row_class == Some(ObjectRowClass::Object);
     let mut exact = rows
         .iter()
         .filter(eligible)
@@ -31,9 +29,7 @@ fn current_object_row_rows<'a>(
     object_id: &str,
 ) -> Result<Option<&'a ObjectRow>, StoreError> {
     let mut rows = rows.iter().filter(|row| {
-        row.row_kind == ObjectRowKind::Data
-            && row.row_class == Some(ObjectRowClass::Object)
-            && row.object_id.as_deref() == Some(object_id)
+        row.row_class == Some(ObjectRowClass::Object) && row.object_id.as_deref() == Some(object_id)
     });
     let Some(mut current) = rows.next() else {
         return Ok(None);
