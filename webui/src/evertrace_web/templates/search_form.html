@@ -33,20 +33,20 @@
       <label class="search-wide">精确目标（每行一个 ID；比较时依次输入两个）
         <textarea name="targets" maxlength="4096" rows="2" spellcheck="false"></textarea>
       </label>
-      <label>必须包含（每行一段原文）
+      <label class="search-wide">必须包含（每行一段原文）
         <textarea name="literals" maxlength="4096" rows="2" spellcheck="false"></textarea>
       </label>
-      <label>精确字面标识（每行一项）
+      <label class="search-wide">精确字面标识（每行一项）
         <textarea name="exact_identifiers" maxlength="4096" rows="2" spellcheck="false"></textarea>
       </label>
       {{ choice('time_domain', '按证据决定') }}
-      <label>截至（本地时间）
+      <label class="search-wide">截至（本地时间）
         <input id="search-as-of" type="datetime-local" name="as_of_us" />
       </label>
-      <label>晚于（本地时间）
+      <label class="search-wide">晚于（本地时间）
         <input id="search-from" type="datetime-local" name="from_us" />
       </label>
-      <label>早于（本地时间）
+      <label class="search-wide">早于（本地时间）
         <input id="search-until" type="datetime-local" name="until_us" />
       </label>
       <label>来源观察 ID

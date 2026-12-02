@@ -34,7 +34,7 @@
   </section>
   {% endif %}
   {% endif %}
-  <form id="archive-range" class="time-filter">
+  <form id="archive-range" class="archive-range-form">
     <label>序号起点（含）<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
       value="{{ page.query.from_sequence if page.query.from_sequence is not none else '' }}"></label>
     <label>序号终点（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
@@ -72,6 +72,8 @@
 <p class="reading-note">归档读取状态：{{ page.state }}。</p>
 {% endif %}
 {% if page.state == 'ready' %}
-<button class="button" type="button" data-archive-next {% if page.next_cursor is none %}disabled{% endif %}>下一页</button>
+<div class="archive-footer">
+  <button class="button button-sm" type="button" data-archive-next {% if page.next_cursor is none %}disabled{% endif %}>下一页</button>
+</div>
 {% endif %}
 </div>

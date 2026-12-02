@@ -11,7 +11,7 @@
     <dd>{% if coverage.incremental_base_revision %}{{ exact_work_link('procedure_revision', coverage.incremental_base_revision) }}
       {% else %}未确定{% endif %}</dd>
   </dl>
-  {{ text_list('未覆盖的证据', coverage.omissions) }}
+  {{ text_list('未覆盖的证据', coverage.omissions|map('zh_enum')|list) }}
   {% set levels = coverage.equivalent_levels if edited else coverage.equivalent_assets|map(attribute='level')|list %}
   <h5>本次返回的等价资产：按记录的证据等级计数</h5>
   {% if levels %}

@@ -299,6 +299,18 @@ kbd {
   color: #991b1b;
 }
 
+.button-danger-solid {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+}
+
+.button-danger-solid:hover {
+  background: #b91c1c;
+  border-color: #b91c1c;
+  color: #ffffff;
+}
+
 input[type="text"],
 input[type="datetime-local"],
 input:not([type]),
@@ -1132,6 +1144,22 @@ select {
   color: var(--muted);
 }
 
+.time-filter label.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.time-filter input[type="checkbox"] {
+  width: auto;
+  min-height: auto;
+  padding: 0;
+  margin: 0;
+}
+
 .source-metadata {
   display: grid;
   grid-template-columns: minmax(100px, 1fr) minmax(0, 3fr);
@@ -1663,8 +1691,11 @@ dialog::backdrop {
 }
 
 .linked-record {
-  border-top: 1px solid var(--line);
-  padding: 16px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  background: var(--panel);
   overflow-wrap: anywhere;
 }
 
@@ -1681,23 +1712,39 @@ dialog::backdrop {
 
 .detail-body .chunk-text {
   max-width: 100%;
+  margin: 12px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--subtle);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-x: auto;
   overflow-wrap: anywhere;
+}
+
+.modal-dialog {
+  width: min(600px, calc(100% - 32px));
+  max-height: calc(100vh - 64px);
+  padding: 20px 22px;
+  overflow-y: auto;
 }
 
 .scope-dialog {
   width: min(720px, calc(100% - 32px));
-  max-height: calc(100vh - 64px);
-  padding: 20px;
+  overflow-y: hidden;
 }
 
-.scope-dialog[open] {
+.modal-dialog[open],
+.modal-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-.scope-dialog header,
-.scope-dialog footer,
+.modal-dialog header,
+.modal-dialog footer,
 .scope-entry-actions,
 .scope-search {
   display: flex;
@@ -1706,12 +1753,12 @@ dialog::backdrop {
   flex-wrap: wrap;
 }
 
-.scope-dialog header {
+.modal-dialog header {
   justify-content: space-between;
 }
 
-.scope-dialog h2,
-.scope-dialog p {
+.modal-dialog h2,
+.modal-dialog p {
   margin: 0;
 }
 
@@ -1993,7 +2040,13 @@ dialog::backdrop {
 .chat-turn.chat-role-tool,
 .chat-bubble.chat-role-tool {
   border-left: 3px solid #64748b;
-  background: #f9fafb;
+  background: #f8fafc;
+}
+
+.chat-bubble.chat-role-tool {
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 13px;
+  line-height: 1.6;
 }
 
 .chat-turn-head {
@@ -2054,7 +2107,8 @@ dialog::backdrop {
 .recall-trace-bar,
 .review-decision-bar,
 .disposition-row,
-.catalog-session-actions {
+.catalog-session-actions,
+.danger-confirm-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2082,18 +2136,91 @@ dialog::backdrop {
   margin: 14px 0 16px;
 }
 
-.archive-topbar {
+.archive-topbar,
+.subview-topbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
   margin-bottom: 14px;
 }
 
+.archive-topbar {
+  justify-content: space-between;
+}
+
+.subview-topbar .badge {
+  margin-left: auto;
+}
+
+.subview-section h2,
 .source-archive h2 {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
   font-size: 20px;
+}
+
+.subview-section > .muted {
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.revision-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.revision-row > .button {
+  align-self: flex-start;
+}
+
+.archive-range-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.archive-range-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 160px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.archive-footer {
+  margin-top: 14px;
+}
+
+.danger-confirm-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid #e5c6c6;
+  border-radius: 8px;
+  background: #fffafa;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.danger-confirm-row {
+  margin-top: 10px;
+}
+
+.danger-confirm-input {
+  flex: 1 1 320px;
+  min-width: 260px;
+}
+
+.export-queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 0;
 }
 
 .inline-code {

@@ -1,15 +1,18 @@
 {% if job %}
 <div class="detail-title">
-  <span class="badge">只读观察</span>
-  <h2>{{ job.kind }}</h2>
-  <p>{{ job.job_id }}</p>
+  <div class="badges">
+    <span class="badge">后台任务</span>
+    <span class="badge">{{ job.kind }}</span>
+  </div>
+  <h2>{{ job.kind|zh_enum }}</h2>
+  <p class="muted" title="{{ job.job_id }}">{{ job.job_id|short_ref }}</p>
 </div>
 {% set states = {'queued': '排队中', 'leased': '已租用', 'succeeded': '已结束', 'failed': '失败'} %}
 <section>
   <h3>任务状态</h3>
   <dl class="observation-facts">
-    <dt>原生状态</dt><dd>{{ states.get(job.state, job.state) }}（{{ job.state }}）</dd>
-    <dt>终态原因</dt><dd>{{ job.terminal.reason if job.terminal else '尚无终态原因' }}</dd>
+    <dt>原生状态</dt><dd>{{ states.get(job.state, job.state) }}</dd>
+    <dt>终态原因</dt><dd>{{ (job.terminal.reason|zh_enum) if job.terminal else '尚无终态原因' }}</dd>
     <dt>提交审计引用</dt><dd>此读面尚未提供；请保留 CLI 返回的 audit_event_ref。</dd>
     <dt>结果引用</dt><dd>{{ job.terminal.result_ref if job.terminal and job.terminal.result_ref else '未记录结果引用' }}</dd>
     <dt>目标修订</dt><dd>{{ job.target_revision }}</dd>

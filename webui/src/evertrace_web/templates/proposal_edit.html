@@ -18,7 +18,9 @@
     {% with content={'kind': 'procedure_draft', 'value': candidate} %}{% include 'semantic_content.html' %}{% endwith %}
     {{ procedure_coverage(candidate.coverage, edited=true) }}
   {% endif %}
-  <button class="button button-primary" type="button" data-proposal-accept="edit" data-proposal-id="{{ proposal }}"
-    data-request-id="{{ request_id }}" data-revision="{{ revision }}" data-frontier="{{ frontier }}"
-    data-review-digest="{{ digest }}" data-{{ target }}-edit-value='{{ edit|tojson }}'>确认编辑并接受</button>
+  <div class="review-decision-bar">
+    <button class="button button-primary" type="button" data-proposal-accept="edit" data-proposal-id="{{ proposal }}"
+      data-request-id="{{ request_id }}" data-revision="{{ revision }}" data-frontier="{{ frontier }}"
+      data-review-digest="{{ digest }}" data-{{ target }}-edit-value='{{ edit|tojson }}'>确认编辑并接受</button>
+  </div>
 </section>

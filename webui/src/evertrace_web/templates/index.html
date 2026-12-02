@@ -336,18 +336,18 @@
         </section>
       </main>
     </div>
-    <dialog id="scope-dialog" class="action-dialog scope-dialog" aria-labelledby="scope-title">
+    <dialog id="scope-dialog" class="action-dialog modal-dialog scope-dialog" aria-labelledby="scope-title">
       <header>
         <h2 id="scope-title">选择工作范围</h2>
-        <button id="scope-close" class="text-button" type="button">关闭</button>
+        <button id="scope-close" class="button button-sm" type="button">关闭</button>
       </header>
       <p class="muted">
         从后端记录的仓库、工作树和任务中选择。这里只切换浏览范围，不授予正文读取权限。
       </p>
       <div class="scope-entry-actions">
-        <button class="button" type="button" data-scope-fixed="all">全部元数据</button
-        ><button class="button" type="button" data-scope-fixed="global">仅 global 资产</button
-        ><button class="button" type="button" data-scope-fixed="unassigned">未归属元数据</button>
+        <button class="button button-sm" type="button" data-scope-fixed="all">全部元数据</button
+        ><button class="button button-sm" type="button" data-scope-fixed="global">仅 global 资产</button
+        ><button class="button button-sm" type="button" data-scope-fixed="unassigned">未归属元数据</button>
       </div>
       <form id="scope-search" class="scope-search">
         <input
@@ -359,20 +359,20 @@
         /><button class="button" type="submit">查找</button>
       </form>
       <div class="scope-entry-actions">
-        <button id="scope-root" class="text-button" type="button">全部目录</button
-        ><span id="scope-parent" class="muted"></span>
+        <button id="scope-root" class="button button-sm" type="button">全部目录</button
+        ><span class="muted">›</span><span id="scope-parent" class="muted"></span>
       </div>
       <p id="scope-notice" class="notice" role="status"></p>
       <div id="scope-items" class="scope-items"></div>
       <footer>
-        <button id="scope-first" class="text-button" type="button">目录首页</button
-        ><button id="scope-next" class="text-button" type="button" disabled>目录下一页</button>
+        <button id="scope-first" class="button button-sm" type="button">目录首页</button
+        ><button id="scope-next" class="button button-sm" type="button" disabled>目录下一页</button>
       </footer>
     </dialog>
-    <dialog id="atom-create-dialog" class="action-dialog" aria-labelledby="atom-create-title">
+    <dialog id="atom-create-dialog" class="action-dialog modal-dialog" aria-labelledby="atom-create-title">
       <header>
         <h2 id="atom-create-title">新建记忆提案</h2>
-        <button id="atom-create-close" class="text-button" type="button">关闭</button>
+        <button id="atom-create-close" class="button button-sm" type="button">关闭</button>
       </header>
       <div id="atom-create-body"></div>
     </dialog>

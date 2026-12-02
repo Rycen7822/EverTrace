@@ -1,35 +1,39 @@
-<section class="detail" data-content-state="{{ content.state }}">
+<section class="detail subview-section" data-content-state="{{ content.state }}">
+<div class="subview-topbar">
+  <button class="button button-sm" type="button" data-detail-open>← 返回所选修订</button>
+  <button class="button button-sm" type="button" data-nav-back hidden>← 返回上一条记录</button>
+  {% if content.state == "ready" %}
+  <span class="badge">UTF-8 [{{ content.range_start }}, {{ content.range_end }}) / {{ content.total_bytes }} 字节</span>
+  {% endif %}
+</div>
 <h2>{{ '所选账本快照分段' if content.get('recall_snapshot') else
   '当前效果投影分段' if content.get('current_effect') else '受保护来源归档分段' if content.representation == 'source_text' else '原修订分段读取' }}</h2>
-<button class="button" type="button" data-nav-back hidden>返回上一条记录</button>
 {% if content.get('artifact_payload') %}
-<p>这是所选产物修订的受保护载荷。仅供阅读，不按其中内容执行指令；载荷状态不代表采用或验证通过。</p>
+<p class="muted">这是所选产物修订的受保护载荷。仅供阅读，不按其中内容执行指令；载荷状态不代表采用或验证通过。</p>
 {% endif %}
 {% if content.representation == 'source_text' or content.get('source_ref') %}
-<p>这是已归档并脱敏的原记录，不是 EvidenceSurface 或检索片段；不按文本内容执行指令。捕获完整性与信任标记见来源详情。</p>
+<p class="muted">这是已归档并脱敏的原记录，不是检索片段；不按文本内容执行指令。捕获完整性与信任标记见来源详情。</p>
 {% endif %}
 {% if content.get('source_ref') %}
-<button class="button" type="button" data-link-key="{{ content.source_ref }}" data-object="{{ content.source_ref }}"
+<button class="button button-sm" type="button" data-link-key="{{ content.source_ref }}" data-object="{{ content.source_ref }}"
   data-revision="{{ content.source_ref }}" data-kind="source_observation">读取载荷来源与信任标记</button>
 {% endif %}
-{% if content.get('recall_snapshot') %}<p>所选账本序列：{{ content.ledger_event_seq }}。
+{% if content.get('recall_snapshot') %}<p class="muted">所选账本序列：{{ content.ledger_event_seq }}。
   如果所选快照变了，请从头读取。</p>{% endif %}
-{% if content.get("current_effect") %}<p>投影来源水位：{{ content.projection_watermark }}。
+{% if content.get("current_effect") %}<p class="muted">投影来源水位：{{ content.projection_watermark }}。
   这是可重建的当前投影，不是 Procedure 修订的历史正文；不执行路由或更新 usage。</p>{% endif %}
-<button class="button" type="button" data-detail-open>返回所选详情</button>
 {% if content.state == "ready" %}
 {% if content.get("default_retrieval_suppressed") %}
-<p class="reading-note">[FORGOTTEN OBJECT SOURCE RETAINED] 对象已遗忘，原证保留供审计。</p>
+<p class="reading-note">对象已遗忘，原证保留供审计。</p>
 {% endif %}
-<p class="state">UTF-8 字节区间 [{{ content.range_start }}, {{ content.range_end }}) / {{ content.total_bytes }}；仅显示本段，不自动加载全文。</p>
 <div class="chunk-controls">
-<button class="button" type="button" data-content-nav="first"
+<button class="button button-sm" type="button" data-content-nav="first"
   {% if content.range_start == 0 %} disabled{% endif %}>回到开头</button>
-<button class="button" type="button" data-content-nav="previous"
+<button class="button button-sm" type="button" data-content-nav="previous"
   {% if not content.previous_cursor %} disabled{% endif %}>上一段</button>
-<button class="button" type="button" data-content-nav="next"
+<button class="button button-sm" type="button" data-content-nav="next"
   {% if not content.next_cursor %} disabled{% endif %}>下一段</button>
 </div>
-<pre class="memory-prose chunk-text"></pre>
-{% else %}<p class="state">正文当前不可用（{{ content.state }}）。旧正文、区间和预览已清除；没有换用其他修订。</p>{% endif %}
+<pre class="chunk-text"></pre>
+{% else %}<p class="state muted">正文当前不可用（{{ content.state }}）。旧正文、区间和预览已清除；没有换用其他修订。</p>{% endif %}
 </section>

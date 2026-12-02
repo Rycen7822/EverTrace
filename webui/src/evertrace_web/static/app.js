@@ -49,13 +49,15 @@ function resetRendered(el) {
   el._lastHtml = null;
   el._lastDetailSig = null;
 }
+function clearRendered(el) {
+  resetRendered(el);
+  el.replaceChildren();
+}
 function clear() {
   $("source-picked").textContent = "";
   $("time-applied").textContent = "";
-  resetRendered($("memory-items"));
-  $("memory-items").replaceChildren();
-  resetRendered($("detail-body"));
-  $("detail-body").replaceChildren();
+  clearRendered($("memory-items"));
+  clearRendered($("detail-body"));
   resetRendered($("system-overview"));
   $("detail-ref").textContent = "";
   $("system-status").replaceChildren();
@@ -481,7 +483,12 @@ async function confirmProposal(button) {
   const controller = new AbortController();
   state.controller = controller;
   button.disabled = true;
-  const feedback = button.parentElement.querySelector("[data-proposal-confirmation-result]");
+  const feedback = button.closest("[data-proposal-review]")?.querySelector("[data-proposal-confirmation-result]");
+  if (!feedback) {
+    button.disabled = false;
+    state.controller = null;
+    return;
+  }
   feedback.textContent = "正在复核…";
   let message = "暂时无法复核，已清除旧正文。";
   try {
@@ -1379,22 +1386,35 @@ async function apiStatus(path, body, signal) {
   const data = await response.json().catch(() => ({}));
   return { ok: response.ok, status: response.status, data };
 }
+function shortRefText(ref) {
+  const s = String(ref || "");
+  if (s.includes(":")) {
+    const [p, rest] = s.split(":", 2);
+    if (rest.length > 14) return `${p}:${rest.slice(0, 8)}`;
+  }
+  return s.length > 20 ? s.slice(0, 12) + "…" : s;
+}
 function renderExportQueue() {
   const list = $("export-selection-list");
   if (!list) return;
   list.replaceChildren();
   for (const [idx, item] of state.exportSelections.entries()) {
     const li = document.createElement("li");
-    li.textContent = `${item.object_ref}${item.expected_revision_ref ? " @ " + item.expected_revision_ref : ""} `;
+    li.className = "export-queue-item";
+    const span = document.createElement("span");
+    const full = `${item.object_ref}${item.expected_revision_ref ? " @ " + item.expected_revision_ref : ""}`;
+    span.title = full;
+    span.textContent = shortRefText(item.object_ref)
+      + (item.expected_revision_ref ? " @ " + shortRefText(item.expected_revision_ref) : "");
     const rm = document.createElement("button");
     rm.type = "button";
-    rm.className = "text-button";
+    rm.className = "button button-sm";
     rm.textContent = "移除";
     rm.onclick = () => {
       state.exportSelections.splice(idx, 1);
       renderExportQueue();
     };
-    li.appendChild(rm);
+    li.append(span, rm);
     list.appendChild(li);
   }
 }
@@ -1626,7 +1646,7 @@ async function readSearch(controller, restore) {
   list.scrollTop = scroll;
   $("next-page").disabled = !page.next_cursor;
   $("page-count").textContent = page.count ? `本页 ${page.count} 条 · ${page.status}` : page.status;
-  notice("");
+  notice("搜索结果来自实时后端查询；修改条件后按回车或点击“搜索”更新。");
   const anchor = restore?.anchor || selected?.path?.[0]?.anchor;
   const previous = anchor && [...list.querySelectorAll("[data-search-citation]")].find(node => node.dataset.searchCitation === anchor);
   if (restore) previous?.focus({ preventScroll: true });
@@ -1646,7 +1666,6 @@ async function readSearch(controller, restore) {
 function showSearchPage(after = null) {
   if (!search || !state.active || state.route !== "search") return;
   cancel();
-  clear();
   state.selected = null;
   state.content = null;
   state.links = null;
@@ -1695,6 +1714,10 @@ $("search-form").onsubmit = (event) => {
     notice("请输入查询或精确目标。");
     return;
   }
+  if (filters.answer_shape === "count" && !filters.count_unit) {
+    notice("选择“计数”形式时，请先在下方“筛选与证据条件”中选择计数单位。");
+    return;
+  }
   if (state.query.selection.kind === "unassigned") {
     notice("请选择一个可搜索的范围；未归属目录不能用作搜索范围。");
     return;
@@ -1712,18 +1735,14 @@ $("search-form").onsubmit = (event) => {
 };
 $("search-form").oninput = () => {
   if (!search) return;
-  search = null;
-  state.selected = null;
-  state.next = null;
-  cancel();
-  clear();
-  notice("条件已变化，提交后搜索。");
+  search = { ...search, stale: true };
+  notice("条件已变化，按回车或点击“搜索”刷新结果。");
 };
 
 async function refresh(restore = null) {
   if (!state.active || document.hidden || $("atom-create-dialog").open) return;
   if ($("scope-dialog").open) {
-    await loadDirectory();
+    await loadDirectory(true);
     return;
   }
   if (state.controller) return;
@@ -2058,8 +2077,11 @@ $("detail-body").onclick = (event) => {
     if (objRef && state.exportSelections.length < 64 && !state.exportSelections.some((x) => x.object_ref === objRef)) {
       state.exportSelections.push({ object_ref: objRef, expected_revision_ref: revRef });
       renderExportQueue();
-      notice(`已加入导出列表（共 ${state.exportSelections.length} 项），可在系统页生成导出。`);
     }
+    const label = `✓ 已加入导出（共 ${state.exportSelections.length} 项）`;
+    button.textContent = label;
+    notice(`已加入导出列表（共 ${state.exportSelections.length} 项），可在系统页生成导出。`);
+    setTimeout(() => { if (button.isConnected && button.textContent === label) button.textContent = "加入导出"; }, 1800);
     return;
   }
   if (button.hasAttribute("data-forget-preview")) {
@@ -2071,30 +2093,34 @@ $("detail-body").onclick = (event) => {
       atom: "atom_id", procedure: "procedure_id", core_membership: "core_membership_id",
     }[kind];
     const target = { kind, [keyField]: id };
+    panel.className = "danger-confirm-box";
     panel.textContent = "正在计算遗忘影响预览…";
     void apiStatus("read", { kind: "forget_preview", target }).then(({ ok, data }) => {
       if (!ok) { panel.textContent = `预览不可用 (${data.error || "error"})`; return; }
       if (data.status !== "available" || !data.preview) {
-        panel.textContent = `不可提交遗忘：status=${data.status} (${data.current_revision_ref || "无"})`;
+        panel.textContent = `不可提交遗忘：状态 ${data.status}（${data.current_revision_ref || "无"}）`;
         return;
       }
       const p = data.preview;
       panel.replaceChildren();
       const note = document.createElement("p");
-      note.textContent = `影响预览：status=${data.status} · generation=${p.deletion_generation}`
-        + ` · 精确修订=${p.exact_revision_ids.length} · 共享来源=${p.shared_source_count}`
-        + ` · 下游支持重校验=${p.downstream_support_revalidation_count}`
+      note.textContent = `影响预览：可执行 · 代次 ${p.deletion_generation}`
+        + ` · 精确修订 ${p.exact_revision_ids.length} · 共享来源 ${p.shared_source_count}`
+        + ` · 下游支持重校验 ${p.downstream_support_revalidation_count}`
         + (data.core_membership_atom_retained ? " · Core 成员遗忘不会删除底层 Atom" : "");
+      const row = document.createElement("div");
+      row.className = "danger-confirm-row";
       const confirmBtn = document.createElement("button");
       confirmBtn.type = "button";
-      confirmBtn.className = "button";
+      confirmBtn.className = "button button-danger-solid";
       confirmBtn.dataset.forgetConfirm = "1";
       confirmBtn.dataset.frontier = data.frontier;
       confirmBtn.dataset.target = JSON.stringify(target);
       confirmBtn.dataset.revisions = JSON.stringify(p.exact_revision_ids);
       confirmBtn.dataset.generation = String(p.deletion_generation);
       confirmBtn.textContent = "确认提交遗忘";
-      panel.append(note, confirmBtn);
+      row.appendChild(confirmBtn);
+      panel.append(note, row);
     });
     return;
   }
@@ -2197,12 +2223,13 @@ function clearDirectory() {
   directory.after = null;
   directory.frontier = null;
   directory.next = null;
-  $("scope-items").replaceChildren();
+  clearRendered($("scope-items"));
   $("scope-notice").textContent = "";
   $("scope-parent").textContent = "";
   $("scope-name").value = "";
   $("scope-next").disabled = true;
 }
+const scopeNames = new Map();
 function scopeLabel(selection) {
   const labels = {
     all: "全部元数据",
@@ -2213,15 +2240,19 @@ function scopeLabel(selection) {
     worktree: "工作树",
   };
   const id = selection.task_id || selection.repository_id || selection.worktree_id;
-  return labels[selection.kind] + (id ? " " + id.split(":").at(-1).slice(0, 8) : "");
+  const friendly = id ? scopeNames.get(id) || id.split(":").at(-1).slice(0, 8) : "";
+  return labels[selection.kind] + (friendly ? " " + friendly : "");
 }
-async function loadDirectory() {
+async function loadDirectory(silent = false) {
   if (!state.active || document.hidden || !$("scope-dialog").open || directory.controller) return;
   const controller = new AbortController();
   directory.controller = controller;
-  $("scope-items").replaceChildren();
-  $("scope-notice").textContent = "正在从后端复核目录…";
-  $("scope-next").disabled = true;
+  const scroll = $("scope-items").scrollTop;
+  if (!silent) {
+    clearRendered($("scope-items"));
+    $("scope-notice").textContent = "正在从后端复核目录…";
+    $("scope-next").disabled = true;
+  }
   try {
     const page = await api(
       "read",
@@ -2235,6 +2266,7 @@ async function loadDirectory() {
     );
     if (directory.controller !== controller || document.hidden || !$("scope-dialog").open) return;
     if (page.conflict) {
+      clearRendered($("scope-items"));
       directory.after = null;
       directory.frontier = null;
       directory.next = null;
@@ -2243,7 +2275,7 @@ async function loadDirectory() {
     }
     directory.frontier = page.frontier;
     directory.next = page.next_cursor;
-    fragmentInto($("scope-items"), page.html);
+    if (patchHtml($("scope-items"), page.html)) $("scope-items").scrollTop = scroll;
     $("scope-next").disabled = !page.next_cursor;
     $("scope-parent").textContent = directory.query.parent
       ? scopeLabel(directory.query.parent)
@@ -2257,7 +2289,7 @@ async function loadDirectory() {
           : `共 ${page.matching_count} 个匹配身份，按稳定身份排列；目录可见不代表正文可读。`;
   } catch {
     if (directory.controller === controller && !controller.signal.aborted) {
-      $("scope-items").replaceChildren();
+      clearRendered($("scope-items"));
       $("scope-notice").textContent = "目录读取不可用，旧名称和路径已清除。";
     }
   } finally {
@@ -2280,6 +2312,9 @@ function updateScopeControls() {
   $("scope-open").textContent = "范围：" + (state.route === "search" && selection.kind === "all"
     ? "已授权范围" : scopeLabel(selection));
   document.querySelector('[data-scope-fixed="unassigned"]').hidden = state.route === "search";
+  for (const btn of document.querySelectorAll("[data-scope-fixed]")) {
+    btn.classList.toggle("button-primary", btn.dataset.scopeFixed === selection.kind);
+  }
 }
 function chooseScope(selection) {
   search = null;
@@ -2298,15 +2333,18 @@ function chooseScope(selection) {
   state.revisions = null;
   sourceQuery = { ...sourceQuery, source_instance_id: null };
   updateScopeControls();
+  if (state.route === "search") {
+    renderEmpty($("detail-body"), "搜索记忆、工作与来源", "在左侧输入关键词、符号、路径或精确 ID，点击搜索即可查看命中与原记录。");
+    notice("已切换搜索范围，提交后搜索。");
+  }
   $("scope-dialog").close();
   refresh();
 }
 $("scope-open").onclick = () => {
   cancel();
-  clear();
   clearDirectory();
   $("scope-dialog").showModal();
-  loadDirectory();
+  loadDirectory(false);
 };
 $("scope-close").onclick = () => $("scope-dialog").close();
 $("scope-dialog").onclose = () => {
@@ -2331,7 +2369,10 @@ $("scope-next").onclick = () => {
 $("scope-items").onclick = (event) => {
   const button = event.target.closest("[data-scope-choose], [data-scope-children]");
   if (!button) return;
-  const selection = JSON.parse(button.closest(".scope-entry").dataset.selection);
+  const entry = button.closest(".scope-entry");
+  const selection = JSON.parse(entry.dataset.selection);
+  const id = selection.task_id || selection.repository_id || selection.worktree_id;
+  if (id && entry.dataset.scopeLabel) scopeNames.set(id, entry.dataset.scopeLabel);
   if (button.hasAttribute("data-scope-choose")) chooseScope(selection);
   else {
     $("scope-name").value = "";
@@ -2347,7 +2388,10 @@ function isCompiledKind(kind) {
 }
 function readingControls() {
   const compiled = state.route === "memories" && isCompiledKind(state.query.kind);
+  $("browse-order").hidden = compiled;
   $("browse-order").disabled = compiled;
+  const attrDetails = document.querySelector(".browse-filters > details");
+  if (attrDetails) attrDetails.hidden = compiled;
   $("time-filter").hidden = !["overview", "memories"].includes(state.route) || compiled;
 }
 async function readCompiledDirectory(controller) {
@@ -2385,6 +2429,8 @@ async function readCompiledDirectory(controller) {
     }
   }
   state.selected = null;
+  const label = state.query.kind === "compiled_wiki" ? "Wiki 编译视图" : "Core 编译视图";
+  renderEmpty($("detail-body"), `选择一份 ${label}`, "点击左侧已发布的编译目录条目即可阅读对应内容与来源引用。");
 }
 async function readCompiledEntries(item, controller, scroll = 0) {
   const view = item.compiled;
@@ -2521,7 +2567,10 @@ for (const id of [
   "lifecycle-filter",
 ])
   $(id).onchange = changeQuery;
-$("refresh").onclick = () => state.route === "search" && search ? showSearchPage() : refresh();
+$("refresh").onclick = () => {
+  if (state.route === "search" && search) search = { ...search, stale: false };
+  refresh();
+};
 $("first-page").onclick = () => {
   if (state.route === "search") {
     showSearchPage();
@@ -2637,6 +2686,7 @@ $("system-overview").onclick = (event) => {
     const box = row.querySelector("[data-purge-box]");
     const repoId = purgeBtn.dataset.purgePreview;
     const rev = Number(purgeBtn.dataset.purgeRev);
+    box.className = "danger-confirm-box";
     box.textContent = "正在加载仓库清空预览…";
     void apiStatus("read", { kind: "purge_preview", repository_id: repoId, repository_revision: rev }).then(({ ok, data }) => {
       if (!ok || data.status !== "available" || !data.preview) {
@@ -2646,17 +2696,20 @@ $("system-overview").onclick = (event) => {
       const p = data.preview;
       box.replaceChildren();
       const summary = document.createElement("p");
-      summary.textContent = `generation=${p.deletion_generation} · 独占 CAS=${p.planned_exclusive_cas_count}`
-        + ` · 保留共享 CAS=${p.shared_cas_retained_count} · 跨范围全局依赖=${p.repository_derived_global_dependency_count}`
-        + ` · blocker=${(p.blockers || []).join(",") || "无"}`;
+      summary.textContent = `代次 ${p.deletion_generation} · 独占 CAS ${p.planned_exclusive_cas_count}`
+        + ` · 保留共享 CAS ${p.shared_cas_retained_count} · 跨范围全局依赖 ${p.repository_derived_global_dependency_count}`
+        + ` · 阻塞项：${(p.blockers || []).join("、") || "无"}`;
+      const confirmRow = document.createElement("div");
+      confirmRow.className = "danger-confirm-row";
       const input = document.createElement("input");
       input.type = "text";
+      input.className = "danger-confirm-input";
       input.placeholder = `输入 ${repoId} 确认清空`;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "button";
+      btn.className = "button button-danger-solid";
       btn.disabled = !data.permits_pending;
-      btn.textContent = data.permits_pending ? "确认清空仓库 (C09)" : "存在阻塞，禁止清空";
+      btn.textContent = data.permits_pending ? "确认清空仓库" : "存在阻塞，禁止清空";
       btn.onclick = () => {
         const reqId = genUuidV7();
         void apiStatus("purge-repository", {
@@ -2673,7 +2726,8 @@ $("system-overview").onclick = (event) => {
           void loadSystemOverview(true);
         });
       };
-      box.append(summary, input, btn);
+      confirmRow.append(input, btn);
+      box.append(summary, confirmRow);
     });
     return;
   }

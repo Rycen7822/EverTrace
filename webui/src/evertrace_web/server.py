@@ -1302,7 +1302,10 @@ _ENUM_LABELS = {
     "revision_proposal_revision": "待审提案修订", "semantic_digest": "会话摘要",
     "procedure_revision": "正式方法", "atom_revision": "记忆条目",
     "source_observation": "来源观察", "source_receipt": "来源回执",
-    "proposal": "方法提案", "none": "无",
+    "proposal": "方法提案", "none": "无", "available": "可执行",
+    "repository": "仓库", "worktree": "工作树", "task": "任务",
+    "session_import_v1": "导入会话", "message_normalize_v1": "消息归一化",
+    "semantic_synthesis_v1": "语义摘要生成", "procedure_review_v1": "方法提案生成",
 }
 
 _RE_BOLD = re.compile(r"\*\*([^\n*]+?)\*\*")
