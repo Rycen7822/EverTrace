@@ -7,7 +7,7 @@ use evertrace_domain::{
     },
 };
 
-impl JournalAdmissionState {
+impl StoreState {
     fn source_catalog_entry(
         &self,
         source: &str,
@@ -210,7 +210,12 @@ impl JournalAdmissionState {
             Some(ids) if ids.len() > 1 => return Err(StoreError::StoreCorrupt),
             Some(ids) => ids
                 .first()
-                .map(|id| self.jobs.get(id).ok_or(StoreError::StoreCorrupt))
+                .map(|id| {
+                    self.jobs
+                        .get(id)
+                        .map(|(job, _)| job)
+                        .ok_or(StoreError::StoreCorrupt)
+                })
                 .transpose()?,
             None => None,
         };

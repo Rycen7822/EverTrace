@@ -755,23 +755,14 @@ impl SynthesisState {
         Ok(())
     }
 
-    pub(super) fn apply(
-        &mut self,
-        payload: JournalPayload,
-        seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
-    ) -> Result<bool, StoreError> {
+    pub(super) fn apply(&mut self, payload: JournalPayload, seq: u64) -> Result<bool, StoreError> {
         match payload {
             JournalPayload::SemanticDigestRecorded(value) => {
                 let value = *value;
-                let id = value.semantic_digest_id;
-                super::AdmissionUndo::insert_unique(
-                    undo,
-                    &mut self.digests,
-                    id,
-                    (value, seq),
-                    |s| &mut s.synthesis.digests,
-                )?;
+                if self.digests.contains_key(&value.semantic_digest_id) {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                self.digests.insert(value.semantic_digest_id, (value, seq));
                 Ok(true)
             }
             JournalPayload::SemanticDerivationRunRecorded(value) => {
@@ -788,14 +779,6 @@ impl SynthesisState {
                     self.successful_fingerprints.insert(fingerprint, id);
                 }
                 self.runs.insert(id, (value, seq));
-                if let Some(undo) = undo {
-                    undo.push(move |state| {
-                        state.synthesis.runs.remove(&id);
-                        if succeeded {
-                            state.synthesis.successful_fingerprints.remove(&fingerprint);
-                        }
-                    });
-                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -803,7 +786,7 @@ impl SynthesisState {
     }
 
     pub(super) fn restore(&mut self, payload: JournalPayload, seq: u64) -> Result<(), StoreError> {
-        if !self.apply(payload, seq, None)? {
+        if !self.apply(payload, seq)? {
             return Err(StoreError::StoreCorrupt);
         }
         Ok(())

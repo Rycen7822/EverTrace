@@ -485,7 +485,7 @@ pub fn web_atom_support_predecessor(atom: &Atom, base: Option<&Atom>) -> Option<
     })
 }
 
-impl super::JournalAdmissionState {
+impl super::StoreState {
     pub(crate) fn missed_procedure_support_holds(
         &self,
     ) -> Vec<crate::purge::ObjectDeletionProcedureImpact> {
@@ -547,7 +547,7 @@ fn validate_core_automatic_command(
     all_atoms: &BTreeMap<RevisionId, (Atom, u64)>,
     proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
     support: &super::scenario_core::ScenarioCoreState,
-    jobs: &BTreeMap<evertrace_domain::ids::JobId, crate::DurableJob>,
+    jobs: &BTreeMap<evertrace_domain::ids::JobId, (crate::DurableJob, u64)>,
     frontier: u64,
     events: &[(&JournalPayload, i64, [u8; 32], &str)],
     error: StoreError,
@@ -635,7 +635,7 @@ fn validate_core_automatic_command(
         let [terminal] = terminal.as_slice() else {
             return Err(error);
         };
-        let leased = jobs.get(validator_job_id).ok_or(error)?;
+        let (leased, _) = jobs.get(validator_job_id).ok_or(error)?;
         if *algorithm != CORE_AUTOMATIC_JOB
             || leased.config_hash != *config
             || leased.state != JobStatus::Leased
@@ -685,7 +685,7 @@ fn validate_core_automatic_command(
 pub(crate) fn validate_command_boundary<'a>(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
     all_atoms: &BTreeMap<RevisionId, (Atom, u64)>,
-    jobs: &BTreeMap<evertrace_domain::ids::JobId, crate::DurableJob>,
+    jobs: &BTreeMap<evertrace_domain::ids::JobId, (crate::DurableJob, u64)>,
     current_proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
     current_procedures: &super::procedure::ProcedureState,
     current_support: &super::scenario_core::ScenarioCoreState,

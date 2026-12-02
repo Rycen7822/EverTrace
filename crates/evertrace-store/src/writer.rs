@@ -20,8 +20,8 @@ use crate::{
     journal::{replay_outcome, rows_for_append, validate_complete_command},
     objects::ObjectRow,
     projections::{
-        CurrentFacts, JournalAdmissionState, ProjectionSnapshot, ReconciliationArtifactDescriptor,
-        ReconciliationArtifactFrontier, ReconciliationFrontier, ReducerState,
+        CurrentFacts, ProjectionSnapshot, ReconciliationArtifactDescriptor,
+        ReconciliationArtifactFrontier, ReconciliationFrontier, StoreState,
     },
     sqlite_state::{AtomicProjectionDelta, SqliteHandle, SqliteStamp, SqliteState},
 };
@@ -272,7 +272,7 @@ fn normal_search_linked_references(
 }
 
 fn normal_search_expand_dependencies(
-    state: &crate::projections::JournalAdmissionState,
+    state: &crate::projections::StoreState,
     rows: &mut Vec<ObjectRow>,
     candidate: Option<&NormalSearchCandidateRequest>,
 ) -> Result<(), StoreError> {
@@ -564,8 +564,7 @@ pub struct JournalWriter {
     vector_index: Option<crate::vector_index::ZvecVectorIndex>,
     readers: StoreReadHandle,
     next_seq: u64,
-    admission_state: JournalAdmissionState,
-    reducer_state: ReducerState,
+    state: StoreState,
     // Declared last: the sibling lock must be released only after the SQLite
     // and optional vector index handles of this writer have been dropped.
     _lock: SiblingWriterLock,
@@ -575,7 +574,7 @@ impl JournalWriter {
     /// The persisted committed frontier. Reserved sequence numbers are not a
     /// frontier and may leave legal gaps.
     pub fn frontier(&self) -> u64 {
-        self.admission_state.committed_frontier()
+        self.state.committed_frontier()
     }
 
     pub fn read_handle(&self) -> StoreReadHandle {
@@ -585,12 +584,12 @@ impl JournalWriter {
     /// Select GC candidates from already validated journal admission state.
     /// Actual GC claims and authority checks still use their normal write path.
     pub fn queued_gc_jobs(&self) -> Vec<crate::DurableJob> {
-        self.admission_state.queued_gc_jobs()
+        self.state.queued_gc_jobs()
     }
 
     /// Select compatibility repairs from already validated writer state.
     pub fn missed_procedure_support_holds(&self) -> Vec<crate::ObjectDeletionProcedureImpact> {
-        self.admission_state.missed_procedure_support_holds()
+        self.state.missed_procedure_support_holds()
     }
 
     pub fn procedure_restoration(
@@ -601,13 +600,13 @@ impl JournalWriter {
         if self.frontier() != expected_frontier {
             return Err(StoreError::StaleFrontier);
         }
-        Ok(self.admission_state.procedure_restoration(trigger))
+        Ok(self.state.procedure_restoration(trigger))
     }
 
     pub fn missed_web_atom_support_impacts(
         &self,
     ) -> Result<Vec<crate::purge::ObjectDeletionSupportImpact>, StoreError> {
-        self.admission_state.missed_web_atom_support_impacts()
+        self.state.missed_web_atom_support_impacts()
     }
 
     pub async fn recover_interrupted_recall_retrievals(
@@ -633,7 +632,7 @@ impl JournalWriter {
         let mut after = None;
         loop {
             let outcomes = self
-                .admission_state
+                .state
                 .interrupted_recall_retrievals(after, occurred_at_us)?;
             let Some(last) = outcomes.last() else {
                 return Ok(());
@@ -661,16 +660,14 @@ impl JournalWriter {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::projections::RecallCurrentContext>, StoreError> {
-        self.admission_state
-            .recall_current_contexts(self.frontier(), limit)
+        self.state.recall_current_contexts(self.frontier(), limit)
     }
 
     pub fn session_import_context(
         &self,
         source: &str,
     ) -> Result<Option<crate::SessionImportContext>, StoreError> {
-        self.admission_state
-            .session_import_context(self.frontier(), source)
+        self.state.session_import_context(self.frontier(), source)
     }
 
     /// Read the catalog resolver's complete typed closure without formatting
@@ -688,7 +685,7 @@ impl JournalWriter {
         episode: evertrace_domain::revision::RevisionId,
         limit: usize,
     ) -> Result<Vec<crate::projections::RecallCurrentContext>, StoreError> {
-        self.admission_state
+        self.state
             .recall_source_contexts(self.frontier(), episode, limit)
     }
 
@@ -698,15 +695,14 @@ impl JournalWriter {
         sources: &std::collections::BTreeSet<evertrace_domain::ids::SourceObservationId>,
         deadline: std::time::Instant,
     ) -> Result<Option<crate::projections::ObservationRepositoryScopes>, StoreError> {
-        self.admission_state
-            .observation_repository_scopes(sources, deadline)
+        self.state.observation_repository_scopes(sources, deadline)
     }
 
     pub fn repository_read_context(
         &self,
         ids: &std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
     ) -> Result<crate::projections::RepositoryReadContext, StoreError> {
-        self.admission_state.repository_read_context(ids)
+        self.state.repository_read_context(ids)
     }
 
     pub fn source_repository_read_context(
@@ -714,12 +710,12 @@ impl JournalWriter {
         identity: evertrace_domain::repository::FilesystemIdentity,
         retained_ids: &std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
     ) -> Result<crate::projections::RepositoryReadContext, StoreError> {
-        self.admission_state
+        self.state
             .source_repository_read_context(identity, retained_ids)
     }
 
     pub fn recorded_repository_contains_path(&self, path: &str) -> Result<bool, StoreError> {
-        self.admission_state.recorded_repository_contains_path(path)
+        self.state.recorded_repository_contains_path(path)
     }
 
     pub fn repository_resolution_context(
@@ -732,7 +728,7 @@ impl JournalWriter {
         ),
         StoreError,
     > {
-        self.admission_state.repository_resolution_context(identity)
+        self.state.repository_resolution_context(identity)
     }
 
     pub async fn source_observation_authority_context(
@@ -761,7 +757,7 @@ impl JournalWriter {
         context: &evertrace_domain::inventory::InventoryContext,
         job_id: Option<evertrace_domain::ids::JobId>,
     ) -> Result<crate::projections::InventoryCurrentContext, StoreError> {
-        self.admission_state.inventory_context(context, job_id)
+        self.state.inventory_context(context, job_id)
     }
 
     pub fn session_import_contexts(
@@ -769,7 +765,7 @@ impl JournalWriter {
         after: Option<&str>,
         limit: usize,
     ) -> Result<crate::SessionImportSelection, StoreError> {
-        self.admission_state
+        self.state
             .session_import_contexts(self.frontier(), after, limit)
     }
 
@@ -787,7 +783,7 @@ impl JournalWriter {
         if frontier != self.frontier() {
             return Ok(None);
         }
-        self.admission_state
+        self.state
             .search_source_prefix_roots(anchor, through, limit)
     }
 
@@ -795,7 +791,7 @@ impl JournalWriter {
         &self,
         request: &crate::SessionImportPrefixRequest,
     ) -> Result<crate::SessionImportPrefixPage, StoreError> {
-        self.admission_state
+        self.state
             .session_import_prefix_page(self.frontier(), request)
     }
 
@@ -808,7 +804,7 @@ impl JournalWriter {
         if common_dir.len() > 4096 || !std::path::Path::new(common_dir).is_absolute() {
             return Err(StoreError::InvalidInput);
         }
-        self.admission_state.session_import_context_with_repository(
+        self.state.session_import_context_with_repository(
             self.frontier(),
             source,
             Some((identity, common_dir)),
@@ -863,9 +859,8 @@ impl JournalWriter {
         lock.validate_held()?;
         let (mut sqlite_state, startup) = SqliteState::open_for_writer(data_dir)?;
         let journal_frontier = startup.journal_rows.last().map(|row| row.seq).unwrap_or(0);
-        // Validate authoritative journal admission BEFORE touching any derived table.
-        let admission_state = JournalAdmissionState::from_journal_rows(&startup.journal_rows)?;
-        let reducer_state = ReducerState::from_journal_rows(&startup.journal_rows)?;
+        // Validate authoritative journal admission ONCE BEFORE touching any derived table.
+        let state = StoreState::from_journal_rows(&startup.journal_rows)?;
         if startup.meta_frontier > journal_frontier {
             return Err(StoreError::StoreCorrupt);
         }
@@ -879,11 +874,7 @@ impl JournalWriter {
         let needs_rebuild = startup.meta_frontier < journal_frontier
             || (journal_frontier > 0 && startup.object_rows_count == 0);
         if needs_rebuild {
-            let objects = reducer_state.snapshot_rows()?;
-            let l0002 = crate::query::derive_l0002_projections(&ProjectionSnapshot {
-                frontier: journal_frontier,
-                rows: objects.clone(),
-            })?;
+            let (objects, l0002) = state.materialize_commit_projections(journal_frontier)?;
             sqlite_state.commit_atomic_delta(
                 &[],
                 &AtomicProjectionDelta {
@@ -923,8 +914,7 @@ impl JournalWriter {
             vector_index,
             readers,
             next_seq,
-            admission_state,
-            reducer_state,
+            state,
         })
     }
 
@@ -946,9 +936,7 @@ impl JournalWriter {
         let live = self.physical_stamp()?;
         let sqlite = self.lock_sqlite()?;
         let meta_frontier = sqlite.meta_frontier()?;
-        if live.frontier != self.admission_state.committed_frontier()
-            || meta_frontier != live.frontier
-        {
+        if live.frontier != self.state.committed_frontier() || meta_frontier != live.frontier {
             return Err(StoreError::StoreCorrupt);
         }
         if check_indexes && !sqlite.search_fts_matches_rows()? {
@@ -1088,8 +1076,7 @@ impl JournalWriter {
             vector_index,
             readers,
             next_seq,
-            admission_state,
-            reducer_state,
+            state,
             _lock,
         } = self;
         readers.revoke();
@@ -1101,7 +1088,7 @@ impl JournalWriter {
             Ok(mut state) => state.close_connection(),
             Err(_) => Err(StoreError::StoreCorrupt),
         };
-        drop((next_seq, admission_state, reducer_state));
+        drop((next_seq, state));
         drop(sqlite);
         drop(readers);
         drop(guard);
@@ -1120,14 +1107,13 @@ impl JournalWriter {
             vector_index,
             readers,
             next_seq,
-            admission_state,
-            reducer_state,
+            state: store_state,
         } = self;
         readers.revoke();
         if let Some(index) = vector_index {
             index.try_close()?;
         }
-        drop((next_seq, admission_state, reducer_state));
+        drop((next_seq, store_state));
         let state = Arc::try_unwrap(sqlite)
             .map_err(|_| StoreError::Io)?
             .into_inner()
@@ -1159,15 +1145,20 @@ impl JournalWriter {
         self.validate_restore_lock()?;
         let expected = self.full_projection().await?;
         let l0002 = crate::query::derive_l0002_projections(&expected)?;
-        self.lock_sqlite()?.commit_atomic_delta(
-            &[],
-            &AtomicProjectionDelta {
-                objects: &expected.rows,
-                relations: &l0002.relations,
-                search: &l0002.search,
-                frontier: expected.frontier,
-            },
-        )?;
+        let commit_epoch = {
+            let mut sqlite = self.lock_sqlite()?;
+            sqlite.commit_atomic_delta(
+                &[],
+                &AtomicProjectionDelta {
+                    objects: &expected.rows,
+                    relations: &l0002.relations,
+                    search: &l0002.search,
+                    frontier: expected.frontier,
+                },
+            )?;
+            sqlite.commit_epoch()
+        };
+        self.readers.note_commit_epoch(commit_epoch);
         self.validate_restore_lock()
     }
 
@@ -1177,7 +1168,7 @@ impl JournalWriter {
         occurred_at_us: i64,
         config_hash: [u8; 32],
     ) -> Result<Vec<JournalPayload>, StoreError> {
-        let support = self.admission_state.restored_deletion_support(
+        let support = self.state.restored_deletion_support(
             current.object_deletions(),
             occurred_at_us,
             config_hash,
@@ -1187,30 +1178,29 @@ impl JournalWriter {
             let prepared = prepare_command(&command)?;
             let rows = rows_for_append(&prepared, self.next_seq, occurred_at_us)?;
             let last_seq = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
-            let admission = self
-                .admission_state
+            let next_state = self
+                .state
+                .clone()
                 .apply_row_batch(&rows.iter().collect::<Vec<_>>())?;
-            let mut next_reducer = self.reducer_state.clone();
-            next_reducer.apply_command_rows(&rows)?;
-            let objects = next_reducer.snapshot_rows()?;
-            let l0002 = crate::query::derive_l0002_projections(&ProjectionSnapshot {
-                frontier: last_seq,
-                rows: objects.clone(),
-            })?;
+            let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
             self.validate_restore_lock()?;
             reserve_range(&mut self.next_seq, prepared.event_count)?;
-            self.lock_sqlite()?.commit_atomic_delta(
-                &rows,
-                &AtomicProjectionDelta {
-                    objects: &objects,
-                    relations: &l0002.relations,
-                    search: &l0002.search,
-                    frontier: last_seq,
-                },
-            )?;
+            let commit_epoch = {
+                let mut sqlite = self.lock_sqlite()?;
+                sqlite.commit_atomic_delta(
+                    &rows,
+                    &AtomicProjectionDelta {
+                        objects: &objects,
+                        relations: &l0002.relations,
+                        search: &l0002.search,
+                        frontier: last_seq,
+                    },
+                )?;
+                sqlite.commit_epoch()
+            };
             self._lock.validate_held()?;
-            self.admission_state = admission;
-            self.reducer_state = next_reducer;
+            self.readers.note_commit_epoch(commit_epoch);
+            self.state = next_state;
         }
         Ok(support)
     }
@@ -1329,16 +1319,14 @@ impl JournalWriter {
                 return Err(StoreError::StaleFrontier);
             }
             Some(CommitCondition::SourceObservation(guard)) => {
-                let matches = self
-                    .admission_state
-                    .source_observation_guard_matches(&guard)?;
+                let matches = self.state.source_observation_guard_matches(&guard)?;
                 if !matches {
                     return Err(StoreError::StaleFrontier);
                 }
             }
             _ => {}
         }
-        let retirements = self.admission_state.compile_recall_retirements(
+        let retirements = self.state.compile_recall_retirements(
             command.events().iter().map(|event| {
                 (
                     &event.payload,
@@ -1348,28 +1336,19 @@ impl JournalWriter {
             }),
             None,
         )?;
-        let mut admission_txn = self.admission_state.begin_command(command, self.next_seq)?;
         let prepared = if retirements.is_empty() {
             prepared
         } else {
-            admission_txn
-                .apply_recall_retirements(&retirements)
-                .map_err(|_| StoreError::InvalidInput)?;
             let mut events = command.events().to_vec();
-            events.extend(retirements);
+            events.extend(retirements.iter().cloned());
             prepare_command(&JournalCommand::new(command.command_id(), events)?)?
         };
-        let first_seq = reserve_range(&mut self.next_seq, prepared.event_count)?;
-        let rows = rows_for_append(&prepared, first_seq, ingested_at_us)?;
+        let rows = rows_for_append(&prepared, self.next_seq, ingested_at_us)?;
         let last_seq = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
-        let mut next_reducer = self.reducer_state.clone();
-        next_reducer.apply_command_rows(&rows)?;
-        let objects = next_reducer.snapshot_rows()?;
-        let l0002 = crate::query::derive_l0002_projections(&ProjectionSnapshot {
-            frontier: last_seq,
-            rows: objects.clone(),
-        })?;
-        {
+        let next_state = self.state.prepare_command(command, &retirements, &rows)?;
+        let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
+        let first_seq = reserve_range(&mut self.next_seq, prepared.event_count)?;
+        let commit_epoch = {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             state.commit_atomic_delta(
                 &rows,
@@ -1380,10 +1359,11 @@ impl JournalWriter {
                     frontier: last_seq,
                 },
             )?;
-        }
+            state.commit_epoch()
+        };
         self._lock.validate_held()?;
-        admission_txn.commit();
-        self.reducer_state = next_reducer;
+        self.readers.note_commit_epoch(commit_epoch);
+        self.state = next_state;
         Ok(CommitOutcome {
             command_id: prepared.command_id,
             first_seq,
@@ -1472,7 +1452,7 @@ impl JournalWriter {
         revision: evertrace_domain::revision::RevisionId,
     ) -> Result<Option<crate::projections::MarkNewAttemptCurrentView>, StoreError> {
         let frontier = self.confirmed_admission_frontier()?;
-        let view = self.admission_state.mark_new_attempt_current(revision)?;
+        let view = self.state.mark_new_attempt_current(revision)?;
         if self.confirmed_admission_frontier()? != frontier {
             return Ok(None);
         }
@@ -1497,7 +1477,7 @@ impl JournalWriter {
         use evertrace_domain::query::MetadataReadOutcome as O;
         let (before, state) = self.metadata_read_boundary(config_hash)?;
         let context = self
-            .admission_state
+            .state
             .scope_directory_context(query, after, 64, deadline, cancelled)?;
         self.finish_metadata_read(before, cancelled)?;
         if !context.complete && context.parent_available || std::time::Instant::now() >= deadline {
@@ -1535,7 +1515,7 @@ impl JournalWriter {
             // Raw reference selectors also admit physical revisions outside the Record/Fields wire contracts.
             // Record preserves a checkpoint's own key rather than its borrowed Episode revision.
             let cached = if self
-                .admission_state
+                .state
                 .checkpoint_by_reference(&reference.stable_key)
                 .is_some()
                 || evertrace_domain::query::parse_operation_revision(query.lookup_ref()).is_some()
@@ -1548,7 +1528,7 @@ impl JournalWriter {
                     &mut budget,
                 )?
             } else {
-                self.admission_state.stored_fields_context_with_budget(
+                self.state.stored_fields_context_with_budget(
                     query.lookup_ref(),
                     state.clone(),
                     cancelled,
@@ -1643,7 +1623,7 @@ impl JournalWriter {
             } else {
                 None
             };
-            self.admission_state.reference_metadata_context(
+            self.state.reference_metadata_context(
                 reference,
                 after,
                 limit,
@@ -1679,7 +1659,7 @@ impl JournalWriter {
         use evertrace_domain::query::MetadataReadOutcome as O;
         let (before, state) = self.metadata_read_boundary(config_hash)?;
         let context = self
-            .admission_state
+            .state
             .source_archive_metadata(query, after, limit, cancelled, deadline)?;
         self.finish_metadata_read(before, cancelled)?;
         Ok(match context {
@@ -1739,7 +1719,7 @@ impl JournalWriter {
             return Err(StoreError::Io);
         }
         let (before, state) = self.metadata_read_boundary(effective_config_hash)?;
-        let result = self.admission_state.read_jobs(query, state, cancelled)?;
+        let result = self.state.read_jobs(query, state, cancelled)?;
         self.finish_metadata_read(before, cancelled)?;
         Ok(result)
     }
@@ -1777,32 +1757,24 @@ impl JournalWriter {
             return Err(StoreError::InvalidInput);
         }
         if let ExactReadQuery::Record(record) = query
-            && let Some(row) = self
-                .admission_state
-                .historical_operation_row(&record.reference)?
+            && let Some(row) = self.state.historical_operation_row(&record.reference)?
         {
             let fence = self
                 .lock_sqlite()?
                 .admission_command_end(row.source_event_seq)?;
-            return self
-                .admission_state
-                .stored_fields_context_with_operation_fence(
-                    Some(row),
-                    state,
-                    cancelled,
-                    deadline,
-                    budget,
-                    crate::projections::SupportRead::Frozen,
-                    Some(fence),
-                );
+            return self.state.stored_fields_context_with_operation_fence(
+                Some(row),
+                state,
+                cancelled,
+                deadline,
+                budget,
+                crate::projections::SupportRead::Frozen,
+                Some(fence),
+            );
         }
-        let current = self.admission_state.stored_fields_context(
-            query,
-            state.clone(),
-            cancelled,
-            deadline,
-            budget,
-        )?;
+        let current =
+            self.state
+                .stored_fields_context(query, state.clone(), cancelled, deadline, budget)?;
         let recall_need = match (&current, query) {
             (O::Conflict(_), ExactReadQuery::Record(record))
                 if record.reference.revision_ref.is_some() =>
@@ -1821,7 +1793,7 @@ impl JournalWriter {
             return Ok(current);
         }
         match self.historical_revision_row(query.lookup_ref(), recall_need, cancelled, deadline)? {
-            O::Page(row) if row.is_some() => self.admission_state.stored_fields_context_for_row(
+            O::Page(row) if row.is_some() => self.state.stored_fields_context_for_row(
                 *row,
                 state,
                 cancelled,
@@ -1917,7 +1889,7 @@ impl JournalWriter {
                     return Err(StoreError::StoreCorrupt);
                 }
                 Ok(O::Page(Box::new(
-                    self.admission_state.scope_fact_row(&payload, row.seq)?,
+                    self.state.scope_fact_row(&payload, row.seq)?,
                 )))
             }
             O::TooLarge => Ok(O::TooLarge),
@@ -1937,7 +1909,7 @@ impl JournalWriter {
     > {
         let (before, state) = self.metadata_read_boundary(effective_config_hash)?;
         let result = self
-            .admission_state
+            .state
             .stored_fields_pair_context(query, state, cancelled, deadline)?;
         self.finish_metadata_read(before, cancelled)?;
         Ok(result)
@@ -2038,7 +2010,7 @@ impl JournalWriter {
                         after,
                         limit,
                     } => {
-                        match self.admission_state.source_metadata(
+                        match self.state.source_metadata(
                             query,
                             after.as_deref(),
                             *limit,
@@ -2055,7 +2027,7 @@ impl JournalWriter {
                         after,
                         limit,
                     } => {
-                        match self.admission_state.revision_metadata(
+                        match self.state.revision_metadata(
                             reference,
                             after.as_ref(),
                             *limit,
@@ -2069,7 +2041,7 @@ impl JournalWriter {
                         }
                     }
                     MetadataReadQuery::Work { query } => {
-                        let context = self.admission_state.memory_overview_work_context(
+                        let context = self.state.memory_overview_work_context(
                             query,
                             times.as_deref_mut(),
                             Some(cancelled),
@@ -2104,7 +2076,7 @@ impl JournalWriter {
                         }
                     }
                     MetadataReadQuery::Review { query } => {
-                        let context = self.admission_state.memory_overview_review_context(
+                        let context = self.state.memory_overview_review_context(
                             query,
                             64,
                             false,
@@ -2148,10 +2120,7 @@ impl JournalWriter {
                             job_id: *job_id,
                             limit: *limit,
                         };
-                        match self
-                            .admission_state
-                            .read_jobs(&jobs, state.clone(), cancelled)?
-                        {
+                        match self.state.read_jobs(&jobs, state.clone(), cancelled)? {
                             Outcome::Page(page) => MetadataReadPage::Jobs { page },
                             Outcome::Conflict(frontier) => return Ok(Outcome::Conflict(frontier)),
                             Outcome::TooLarge => return Ok(Outcome::TooLarge),
@@ -2168,7 +2137,7 @@ impl JournalWriter {
                             .transpose()
                             .map_err(|_| StoreError::InvalidInput)?;
                         // Page-only diagnostics are not part of this data SDK.
-                        let context = self.admission_state.memory_browse_context(
+                        let context = self.state.memory_browse_context(
                             query,
                             cursor.as_ref(),
                             usize::from(*limit),
@@ -2344,12 +2313,12 @@ impl JournalWriter {
     ) -> Result<NormalSearchReadContext, StoreError> {
         let before = self.validate_live_state(false)?;
         let frontier = before.frontier;
-        let scope = self.admission_state.scope_current_context(request)?;
-        let mut rows = self.admission_state.normal_search_control_rows()?;
+        let scope = self.state.scope_current_context(request)?;
+        let mut rows = self.state.normal_search_control_rows()?;
         if let Some(candidate) = candidate {
             normal_search_validate_candidate_request(candidate)?;
             let references = candidate.identifiers.iter().cloned().collect();
-            rows.extend(self.admission_state.normal_search_reference_rows(
+            rows.extend(self.state.normal_search_reference_rows(
                 &references,
                 candidate.include_derived_candidate_rows,
             )?);
@@ -2362,10 +2331,10 @@ impl JournalWriter {
             }
         }
         normal_search_dedup_rows(&mut rows)?;
-        normal_search_expand_dependencies(&self.admission_state, &mut rows, candidate)?;
+        normal_search_expand_dependencies(&self.state, &mut rows, candidate)?;
         let scope_references = normal_search_permission_scope_references(&rows, candidate);
         rows.extend(
-            self.admission_state
+            self.state
                 .normal_search_reference_rows(&scope_references, false)?,
         );
         normal_search_dedup_rows(&mut rows)?;
@@ -2399,7 +2368,7 @@ impl JournalWriter {
             return Err(StoreError::InvalidInput);
         }
         let refs = if crate::session_import::is_session_import_source(source.as_str()) {
-            self.admission_state
+            self.state
                 .archived_revision_witness_refs(source, revision)?
         } else {
             self.lock_sqlite()?
@@ -2420,10 +2389,10 @@ impl JournalWriter {
 
     async fn validated_current_read<T>(
         &self,
-        read: impl FnOnce(&crate::projections::JournalAdmissionState, bool) -> Result<T, StoreError>,
+        read: impl FnOnce(&crate::projections::StoreState, bool) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let live = self.validate_live_state(false)?;
-        let context = read(&self.admission_state, self.reducer_state.has_failed_job())?;
+        let context = read(&self.state, self.state.has_failed_job())?;
         if self.physical_stamp()? != live {
             return Err(StoreError::StoreCorrupt);
         }
@@ -2446,7 +2415,7 @@ impl JournalWriter {
     fn load_live_snapshot(&self, check_indexes: bool) -> Result<ProjectionSnapshot, StoreError> {
         let live = self.validate_live_state(check_indexes)?;
         let rows = self.lock_sqlite()?.object_rows()?;
-        if live.frontier > 0 && rows.is_empty() && !self.reducer_state.snapshot_rows()?.is_empty() {
+        if live.frontier > 0 && rows.is_empty() && !self.state.snapshot_rows()?.is_empty() {
             return Err(StoreError::StoreCorrupt);
         }
         self._lock.validate_held()?;
@@ -2651,9 +2620,6 @@ impl JournalWriter {
                 let verification =
                     crate::backup::prepare_backup_verification(self._lock.data_dir(), id)
                         .map_err(|_| StoreError::StoreCorrupt)?;
-                crate::backup::complete_backup_verification_ref(&verification)
-                    .await
-                    .map_err(|_| StoreError::StoreCorrupt)?;
                 authority
                     .references
                     .extend(verification.cas_refs_intersect(candidates));
@@ -4189,7 +4155,7 @@ mod tests {
         let mut split_rows = rows_for_append(&prepare_command(&lane_only).unwrap(), 1, 0).unwrap();
         split_rows.extend(rows_for_append(&prepare_command(&receipt_only).unwrap(), 2, 0).unwrap());
         assert!(matches!(
-            JournalAdmissionState::from_journal_rows(&split_rows),
+            StoreState::from_journal_rows(&split_rows),
             Err(StoreError::StoreCorrupt)
         ));
         assert_eq!(reduce_journal(&split_rows), Err(StoreError::StoreCorrupt));
@@ -4226,7 +4192,7 @@ mod tests {
         proof_rows
             .extend(rows_for_append(&prepare_command(&proof_command).unwrap(), 3, 0).unwrap());
         assert!(matches!(
-            JournalAdmissionState::from_journal_rows(&proof_rows),
+            StoreState::from_journal_rows(&proof_rows),
             Err(StoreError::StoreCorrupt)
         ));
         assert_eq!(reduce_journal(&proof_rows), Err(StoreError::StoreCorrupt));

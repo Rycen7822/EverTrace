@@ -13,7 +13,7 @@ pub struct SourceArchiveMetadataContext {
     pub references: Vec<ObjectRow>,
 }
 
-impl JournalAdmissionState {
+impl StoreState {
     fn source_archive_progress(
         &self,
         current: &crate::SessionImportCurrent,

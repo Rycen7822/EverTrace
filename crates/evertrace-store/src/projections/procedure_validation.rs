@@ -16,8 +16,8 @@ struct ProcedureRelationInputs<'a> {
     tasks: &'a BTreeMap<TaskId, (Task, u64)>,
 }
 
-impl<'a> From<&'a JournalAdmissionState> for ProcedureRelationInputs<'a> {
-    fn from(state: &'a JournalAdmissionState) -> Self {
+impl<'a> From<&'a StoreState> for ProcedureRelationInputs<'a> {
+    fn from(state: &'a StoreState) -> Self {
         Self {
             procedure: &state.procedure,
             work_bindings: &state.work_bindings,
@@ -31,30 +31,6 @@ impl<'a> From<&'a JournalAdmissionState> for ProcedureRelationInputs<'a> {
             source_receipts: &state.source_receipts,
             tasks: &state.tasks,
         }
-    }
-}
-
-impl<'a> From<&'a ReducerState> for ProcedureRelationInputs<'a> {
-    fn from(state: &'a ReducerState) -> Self {
-        Self {
-            procedure: &state.procedure,
-            work_bindings: &state.work_bindings,
-            attempt_revisions: &state.attempt_revisions,
-            operation_revisions: &state.operation_revisions,
-            host_occurrence_revisions: &state.host_occurrence_revisions,
-            episode_revisions: &state.episode_revisions,
-            result_evidence_revisions: &state.result_evidence_revisions,
-            scope_effects: &state.scope_effects,
-            source_observations: &state.source_observations,
-            source_receipts: &state.source_receipts,
-            tasks: &state.tasks,
-        }
-    }
-}
-
-impl ReducerState {
-    pub(super) fn validate_procedure_relations(&self) -> Result<(), StoreError> {
-        ProcedureRelationInputs::from(self).validate_procedure_relations()
     }
 }
 
@@ -298,7 +274,7 @@ impl<'a> ProcedureHistoryIndex<'a> {
     }
 }
 
-impl JournalAdmissionState {
+impl StoreState {
     pub(super) fn validate_procedure_relations(&self) -> Result<(), StoreError> {
         ProcedureRelationInputs::from(self).validate_procedure_relations()
     }

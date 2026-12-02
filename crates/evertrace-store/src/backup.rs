@@ -409,8 +409,6 @@ pub(crate) fn prepare_backup(
     let cas = CasStore::open(expected_runtime.cas_dir.clone()).map_err(|_| BackupError::Corrupt)?;
     for value in &backup_cas {
         let digest = CasStore::parse_digest(value).map_err(|_| BackupError::Corrupt)?;
-        cas.verify_envelope(&digest)
-            .map_err(|_| BackupError::Corrupt)?;
         let source = cas.blob_path(&digest);
         let relative = source
             .strip_prefix(data_dir)
@@ -734,13 +732,38 @@ pub(crate) fn stage_backup(mut plan: BackupPlan) -> Result<BackupStaging, Backup
         File::open(&plan.staging_dir)
             .and_then(|directory| directory.sync_all())
             .map_err(|_| BackupError::Io)?;
-        let verification =
-            prepare_verification_directory(&plan.staging_dir, Some(plan.manifest.backup_job_id))?;
-        let staging_identity = verification.root_identity;
+        verify_backup_cas_and_spool(&plan.staging_dir, &plan.manifest)?;
+        let staging_identity = private_directory_identity(&plan.staging_dir)?;
+        let manifest_identity = private_file_identity(&plan.staging_dir.join(MANIFEST_NAME))?;
+        let mut total_bytes = 0_u64;
+        let mut input_identities = vec![(PathBuf::from(MANIFEST_NAME), false, manifest_identity)];
+        for item in &plan.manifest.files {
+            let relative = strict_relative(&item.relative_path)?;
+            let path = plan.staging_dir.join(&relative);
+            match item.kind {
+                BackupFileKind::Directory => {
+                    input_identities.push((relative, true, private_directory_identity(&path)?));
+                }
+                BackupFileKind::Regular => {
+                    total_bytes = total_bytes
+                        .checked_add(item.size)
+                        .ok_or(BackupError::ResourceExhausted)?;
+                    input_identities.push((relative, false, private_file_identity(&path)?));
+                }
+            }
+        }
+        let summary = summary_from_manifest(&plan.manifest, total_bytes)?;
+        let verification = BackupVerification {
+            directory: plan.staging_dir.clone(),
+            manifest: plan.manifest,
+            summary,
+            root_identity: staging_identity,
+            input_identities,
+        };
         Ok(BackupStaging {
             backup_dir: plan.backup_dir,
             staging_dir: plan.staging_dir.clone(),
-            backup_job_id: plan.manifest.backup_job_id,
+            backup_job_id: verification.manifest.backup_job_id,
             staging_identity,
             verification,
         })

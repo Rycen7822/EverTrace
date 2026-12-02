@@ -104,7 +104,7 @@ pub(super) struct InventoryAdmission<'a> {
     pub inventory: &'a InventoryState,
     pub repositories: &'a BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
     pub worktrees: &'a BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
-    pub jobs: &'a BTreeMap<JobId, DurableJob>,
+    pub jobs: &'a BTreeMap<JobId, (DurableJob, u64)>,
     pub purges: &'a ScopePurgeState,
     pub source_receipts: &'a SourceReceiptFacts,
     pub source_observations: &'a SourceObservationFacts,
@@ -268,7 +268,7 @@ impl InventoryAdmission<'_> {
                 .get(&fact.context.worktree_id)
                 .ok_or(error)?
                 .0;
-            let job = self.jobs.get(&fact.job_id).ok_or(error)?;
+            let job = &self.jobs.get(&fact.job_id).ok_or(error)?.0;
             let terminal = payloads
                 .iter()
                 .find_map(|(payload, _, _)| match payload {
@@ -601,33 +601,20 @@ impl InventoryState {
         &mut self,
         value: CapabilityInventoryRecorded,
         seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
     ) -> Result<(), StoreError> {
         value.validate().map_err(|_| StoreError::StoreCorrupt)?;
         if self.completed.contains_key(&value.job_id) {
             return Err(StoreError::StoreCorrupt);
         }
         let job_id = value.job_id;
-        let updated_current = if self.current.get(&value.context).is_none_or(|id| {
+        if self.current.get(&value.context).is_none_or(|id| {
             self.completed
                 .get(id)
                 .is_some_and(|(_, previous)| *previous < seq)
         }) {
-            let context = value.context.clone();
-            let prev = self.current.insert(context.clone(), job_id);
-            Some((context, prev))
-        } else {
-            None
-        };
-        self.completed.insert(job_id, (value, seq));
-        if let Some(undo) = undo {
-            undo.push(move |state| {
-                state.inventory.completed.remove(&job_id);
-                if let Some((context, prev)) = updated_current {
-                    super::restore_map_entry(&mut state.inventory.current, context, prev);
-                }
-            });
+            self.current.insert(value.context.clone(), job_id);
         }
+        self.completed.insert(job_id, (value, seq));
         Ok(())
     }
 
@@ -643,7 +630,7 @@ impl InventoryState {
             &value.job_id.to_string(),
             &value.job_id.to_string(),
         )?;
-        self.record(value, row.source_event_seq, None)
+        self.record(value, row.source_event_seq)
     }
 
     pub(super) fn rows(self) -> Result<Vec<ObjectRow>, StoreError> {
@@ -679,7 +666,7 @@ fn procedure_inventory_refs(proposal: &evertrace_domain::semantic::RevisionPropo
 
 #[cfg(test)]
 mod tests {
-    use super::super::{JournalAdmissionState, ReducerState, reduce_journal};
+    use super::super::{StoreState, reduce_journal};
     use super::*;
     use crate::{
         JobBudget, JobLease, JobTerminalAudit, JobTerminalOutcome, JobTerminalReason,
@@ -808,9 +795,7 @@ mod tests {
             ],
             1,
         );
-        let mut state = JournalAdmissionState::default()
-            .apply_command(&initial, 1)
-            .unwrap();
+        let mut state = StoreState::default().apply_command(&initial, 1).unwrap();
         let lease = command(
             vec![JournalPayload::JobLease(JobLease {
                 job_id: job.job_id,
@@ -901,7 +886,7 @@ mod tests {
             full.live_cas_refs().unwrap(),
             ["a".repeat(64), "b".repeat(64)].into_iter().collect()
         );
-        let restored = ReducerState::from_current_rows(&full.rows, full.frontier).unwrap();
+        let restored = StoreState::from_current_rows(&full.rows, full.frontier).unwrap();
         assert_eq!(restored.inventory.completed[&fact.job_id].0, fact);
         let directory = tempfile::tempdir().unwrap();
         let data_root = directory.path().join("data");
@@ -928,13 +913,13 @@ mod tests {
         assert_eq!(writer.frontier(), before_retry);
         assert_eq!(writer.project().await.unwrap(), actual);
         assert_eq!(writer.full_projection().await.unwrap(), actual);
-        let replayed = JournalAdmissionState::from_journal_rows(&rows).unwrap();
+        let replayed = StoreState::from_journal_rows(&rows).unwrap();
         assert_eq!(
             replayed.inventory.completed[&fact.job_id],
             committed.inventory.completed[&fact.job_id]
         );
         assert!(committed.apply_command(&completion, 8).is_err());
-        let mut job_b = committed.jobs[&fact.job_id].clone();
+        let mut job_b = committed.jobs[&fact.job_id].0.clone();
         job_b.job_id = JobId::new_v7();
         job_b.idempotency_key = format!(
             "capability_inventory:scan:context-b|{}|new",
@@ -994,7 +979,7 @@ mod tests {
         assert_eq!(context_b.post_restoration_completion(), Some(&fact_b));
         // Reuse the admitted completion chain for a newer snapshot of A.
         // History remains readable only alongside this actual current ref.
-        let mut job_c = with_b.jobs[&fact_b.job_id].clone();
+        let mut job_c = with_b.jobs[&fact_b.job_id].0.clone();
         job_c.job_id = JobId::new_v7();
         job_c.idempotency_key = format!(
             "capability_inventory:scan:history|{}|new",
@@ -1082,7 +1067,7 @@ mod tests {
         };
         let source_refs = vec![receipt_id.to_string()];
         let inventory_refs = vec![fact.job_id, fact_c.job_id];
-        let validate = |state: &JournalAdmissionState, refs: &[JobId]| {
+        let validate = |state: &StoreState, refs: &[JobId]| {
             state
                 .inventory_admission()
                 .validate_procedure_inventory_refs(

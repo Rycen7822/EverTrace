@@ -937,12 +937,7 @@ impl ScenarioCoreState {
             })
             .collect()
     }
-    pub(super) fn apply(
-        &mut self,
-        payload: JournalPayload,
-        seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
-    ) -> Result<bool, StoreError> {
+    pub(super) fn apply(&mut self, payload: JournalPayload, seq: u64) -> Result<bool, StoreError> {
         match payload {
             JournalPayload::ScenarioRecorded(value) => {
                 let value = *value;
@@ -954,19 +949,12 @@ impl ScenarioCoreState {
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                let (revision_id, scenario_id) = (value.revision_id, value.scenario_id);
-                super::AdmissionUndo::insert_revision_and_current(
-                    undo,
-                    (&mut self.scenario_revisions, revision_id),
-                    (&mut self.scenarios, scenario_id),
-                    (value, seq),
-                    |s| {
-                        (
-                            &mut s.scenario_core.scenario_revisions,
-                            &mut s.scenario_core.scenarios,
-                        )
-                    },
-                )?;
+                if self.scenario_revisions.contains_key(&value.revision_id) {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                self.scenario_revisions
+                    .insert(value.revision_id, (value.clone(), seq));
+                self.scenarios.insert(value.scenario_id, (value, seq));
                 Ok(true)
             }
             JournalPayload::CoreMembershipRecorded(value) => {
@@ -978,32 +966,28 @@ impl ScenarioCoreState {
                 } else if value.supersedes_membership_revision_id.is_some() {
                     return Err(StoreError::StoreCorrupt);
                 }
-                let (revision_id, membership_id) =
-                    (value.membership_revision_id, value.core_membership_id);
-                super::AdmissionUndo::insert_revision_and_current(
-                    undo,
-                    (&mut self.membership_revisions, revision_id),
-                    (&mut self.memberships, membership_id),
-                    (value, seq),
-                    |s| {
-                        (
-                            &mut s.scenario_core.membership_revisions,
-                            &mut s.scenario_core.memberships,
-                        )
-                    },
-                )?;
+                if self
+                    .membership_revisions
+                    .contains_key(&value.membership_revision_id)
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                self.membership_revisions
+                    .insert(value.membership_revision_id, (value.clone(), seq));
+                self.memberships
+                    .insert(value.core_membership_id, (value, seq));
                 Ok(true)
             }
             JournalPayload::GlobalSupportContractRecorded(value) => {
                 let value = *value;
-                let revision_id = value.support_contract_revision_id;
-                super::AdmissionUndo::insert_unique(
-                    undo,
-                    &mut self.contracts,
-                    revision_id,
-                    (value, seq),
-                    |s| &mut s.scenario_core.contracts,
-                )?;
+                if self
+                    .contracts
+                    .contains_key(&value.support_contract_revision_id)
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                self.contracts
+                    .insert(value.support_contract_revision_id, (value, seq));
                 Ok(true)
             }
             JournalPayload::GlobalSupportValidationRecorded(value) => {
@@ -1020,20 +1004,13 @@ impl ScenarioCoreState {
                 } else if value.dependency_generation != 1 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                let (revision_id, contract_ref) =
-                    (value.validation_revision_id, value.support_contract_ref);
-                super::AdmissionUndo::insert_revision_and_current(
-                    undo,
-                    (&mut self.validations, revision_id),
-                    (&mut self.current_validations, contract_ref),
-                    (value, seq),
-                    |s| {
-                        (
-                            &mut s.scenario_core.validations,
-                            &mut s.scenario_core.current_validations,
-                        )
-                    },
-                )?;
+                if self.validations.contains_key(&value.validation_revision_id) {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                self.validations
+                    .insert(value.validation_revision_id, (value.clone(), seq));
+                self.current_validations
+                    .insert(value.support_contract_ref, (value, seq));
                 Ok(true)
             }
             _ => Ok(false),
@@ -1897,14 +1874,12 @@ mod tests {
             .apply(
                 JournalPayload::GlobalSupportContractRecorded(Box::new(contract)),
                 1,
-                None,
             )
             .unwrap();
         state
             .apply(
                 JournalPayload::GlobalSupportValidationRecorded(Box::new(current.clone())),
                 2,
-                None,
             )
             .unwrap();
 
@@ -2015,7 +1990,6 @@ mod tests {
             .apply(
                 JournalPayload::GlobalSupportContractRecorded(Box::new(contract)),
                 1,
-                None,
             )
             .unwrap();
         let validation = |surviving_support_refs, invalid_or_missing_refs, state| {
@@ -2043,7 +2017,6 @@ mod tests {
                     GlobalSupportState::Valid
                 ),
                 2,
-                None,
             ),
             Err(StoreError::StoreCorrupt)
         ));
@@ -2051,7 +2024,6 @@ mod tests {
             state.apply(
                 validation(Vec::new(), Vec::new(), GlobalSupportState::Insufficient),
                 2,
-                None,
             ),
             Err(StoreError::StoreCorrupt)
         ));
@@ -2065,7 +2037,6 @@ mod tests {
             state.apply(
                 JournalPayload::GlobalSupportValidationRecorded(below_threshold),
                 2,
-                None,
             ),
             Err(StoreError::StoreCorrupt)
         ));

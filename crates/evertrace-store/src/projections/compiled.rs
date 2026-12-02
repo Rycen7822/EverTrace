@@ -95,7 +95,7 @@ pub struct CompiledEntriesContext {
     pub next_offset: Option<u64>,
 }
 
-impl JournalAdmissionState {
+impl StoreState {
     pub(crate) fn compiled_entries_context(
         &self,
         query: &evertrace_domain::query::CompiledProjectionQuery,

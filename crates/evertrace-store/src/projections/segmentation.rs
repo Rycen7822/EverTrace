@@ -241,7 +241,7 @@ impl ActivityTarget<'_> {
     }
 }
 
-impl JournalAdmissionState {
+impl StoreState {
     pub(crate) fn segmentation_current_context(
         &self,
         after: u64,

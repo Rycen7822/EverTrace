@@ -1,9 +1,13 @@
 //! Relation and search projection derivation over a validated object snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
+    ids::{SourceObservationId, SourceReceiptId},
     revision::RevisionId,
     semantic::Atom,
 };
@@ -11,8 +15,8 @@ use evertrace_domain::{
 use crate::{
     JournalPayload, ObjectRow, ProjectionSnapshot, StoreError,
     projections::{
-        l3_core_projection, recall_need, recall_trigger_contract, synthesis::wiki_render_identity,
-        wiki_projection,
+        StoreState, l3_core_projection, recall_need, recall_trigger_contract,
+        synthesis::wiki_render_identity, wiki_projection,
     },
     relations::{
         RelationProjectionRow, build_artifact_relation_rows, build_attempt_relation_rows,
@@ -24,7 +28,7 @@ use crate::{
     search::SearchProjectionRow,
 };
 
-use super::derive::{exact_identifier_row, surface_row, wiki_search_row};
+use super::derive::{exact_identifier_row_with_payload, surface_row, wiki_search_row};
 use super::relation_assembly::{
     add_artifact, add_attempt, add_episode, add_physical, add_semantic, add_work_binding,
     add_work_identity, index_typed_ids,
@@ -93,10 +97,26 @@ impl L0002ProjectionSnapshot {
 pub fn derive_l0002_projections(
     objects: &ProjectionSnapshot,
 ) -> Result<L0002ProjectionSnapshot, StoreError> {
-    derive_l0002_projection_rows(objects.frontier, &objects.rows)
+    derive_l0002_projection_rows_inner(None, objects.frontier, &objects.rows)
 }
 
-pub(crate) fn derive_l0002_projection_rows(
+pub(crate) fn derive_l0002_from_store_state(
+    state: &StoreState,
+    frontier: u64,
+    rows: &[ObjectRow],
+) -> Result<L0002ProjectionSnapshot, StoreError> {
+    derive_l0002_projection_rows_inner(Some(state), frontier, rows)
+}
+
+fn note_endpoint(endpoint_seqs: &mut BTreeMap<String, u64>, key: String, seq: u64) {
+    endpoint_seqs
+        .entry(key)
+        .and_modify(|current| *current = (*current).max(seq))
+        .or_insert(seq);
+}
+
+fn derive_l0002_projection_rows_inner(
+    state: Option<&StoreState>,
     frontier: u64,
     rows: &[ObjectRow],
 ) -> Result<L0002ProjectionSnapshot, StoreError> {
@@ -125,28 +145,9 @@ pub(crate) fn derive_l0002_projection_rows(
     let mut endpoint_seqs = BTreeMap::<String, u64>::new();
     let mut current_revisions = BTreeMap::<String, (u64, String)>::new();
     let mut wiki_atoms_by_revision = BTreeMap::<RevisionId, Atom>::new();
-    for row in rows
-        .iter()
-        .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))
-    {
-        let payload: JournalPayload = serde_json::from_str(
-            row.payload_json
-                .as_deref()
-                .ok_or(StoreError::StoreCorrupt)?,
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        let JournalPayload::AtomRecorded(atom) = payload else {
-            return Err(StoreError::StoreCorrupt);
-        };
-        if row.object_id.as_deref() != Some(&atom.atom_id.to_string())
-            || row.current_revision_id.as_deref() != Some(&atom.revision_id.to_string())
-            || wiki_atoms_by_revision
-                .insert(atom.revision_id, *atom)
-                .is_some()
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-    }
+    let mut wiki_rows = Vec::new();
+    let mut closed_episodes = Vec::new();
+
     for row in rows {
         if recall_trigger_contract(row)?.is_some()
             || recall_need(row)?.is_some()
@@ -178,63 +179,92 @@ pub(crate) fn derive_l0002_projection_rows(
             continue;
         }
         if let Some(wiki) = wiki_projection(row)? {
-            let source_atoms = wiki
-                .source_atom_ids
-                .iter()
-                .map(|atom_id| {
-                    let (_, revision_id) = current_revisions
-                        .get(&atom_id.to_string())
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    let revision_id = revision_id
-                        .parse::<RevisionId>()
-                        .map_err(|_| StoreError::StoreCorrupt)?;
-                    let atom = wiki_atoms_by_revision
-                        .get(&revision_id)
-                        .ok_or(StoreError::StoreCorrupt)?;
-                    if atom.atom_id != *atom_id || atom.revision_id != revision_id {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    Ok(atom)
-                })
-                .collect::<Result<Vec<_>, StoreError>>()?;
-            let (rendered_blob_ref, contradictions) =
-                wiki_render_identity(&wiki.topic, &source_atoms, &wiki.source_episode_ids)?;
-            if rendered_blob_ref != wiki.rendered_blob_ref {
-                return Err(StoreError::StoreCorrupt);
-            }
-            let source_text =
-                source_atoms
-                    .iter()
-                    .flat_map(|atom| {
-                        let mut text = vec![
-                            atom.value.subject.clone(),
-                            atom.value.predicate.clone(),
-                            atom.value.text.clone(),
-                        ];
-                        text.extend(atom.value.object.clone());
-                        text.extend(atom.value.qualifiers.iter().flat_map(|qualifier| {
-                            [qualifier.name.clone(), qualifier.value.clone()]
-                        }));
-                        text
-                    })
-                    .collect::<Vec<_>>();
-            if source_text.is_empty() {
-                return Err(StoreError::StoreCorrupt);
-            }
-            let candidate =
-                wiki_search_row(&wiki, &source_text, &contradictions, row.source_event_seq);
-            exact_rows.insert(candidate.row_id.clone(), candidate);
-            endpoint_seqs.insert(wiki.page_id.to_string(), row.source_event_seq);
+            wiki_rows.push((row, wiki));
             continue;
         }
         for endpoint in [row.object_id.as_ref(), row.current_revision_id.as_ref()]
             .into_iter()
             .flatten()
         {
-            endpoint_seqs
-                .entry(endpoint.clone())
-                .and_modify(|seq| *seq = (*seq).max(row.source_event_seq))
-                .or_insert(row.source_event_seq);
+            note_endpoint(&mut endpoint_seqs, endpoint.clone(), row.source_event_seq);
+        }
+        if let Some(store_state) = state {
+            match row.object_kind.as_deref() {
+                Some("source_receipt") => {
+                    if let Some(id) = row
+                        .object_id
+                        .as_deref()
+                        .and_then(|value| value.parse::<SourceReceiptId>().ok())
+                        && let Some(value) = store_state.cached_source_receipt(id)
+                    {
+                        let seq = row.source_event_seq;
+                        note_endpoint(
+                            &mut endpoint_seqs,
+                            value.source_observation_id.to_string(),
+                            seq,
+                        );
+                        if let Some(task_id) = value.task_id {
+                            note_endpoint(&mut endpoint_seqs, task_id.to_string(), seq);
+                        }
+                        if let Some(repo_id) = value.repository_instance_id {
+                            note_endpoint(&mut endpoint_seqs, repo_id.to_string(), seq);
+                        }
+                        if let Some(wt_id) = value.worktree_instance_id {
+                            note_endpoint(&mut endpoint_seqs, wt_id.to_string(), seq);
+                        }
+                        latest(
+                            &mut receipts,
+                            value.source_receipt_id,
+                            Arc::clone(value),
+                            seq,
+                        );
+                        continue;
+                    }
+                }
+                Some("evidence_surface") => {
+                    if let Some(id) = row
+                        .object_id
+                        .as_deref()
+                        .and_then(|value| value.parse::<SourceObservationId>().ok())
+                        && let Some(value) = store_state.cached_evidence_surface(id)
+                    {
+                        let seq = row.source_event_seq;
+                        if let Some(task_id) = value.task_id {
+                            note_endpoint(&mut endpoint_seqs, task_id.to_string(), seq);
+                        }
+                        if let Some(repo_id) = value.repository_instance_id {
+                            note_endpoint(&mut endpoint_seqs, repo_id.to_string(), seq);
+                        }
+                        if let Some(wt_id) = value.worktree_instance_id {
+                            note_endpoint(&mut endpoint_seqs, wt_id.to_string(), seq);
+                        }
+                        latest(
+                            &mut surfaces,
+                            value.source_observation_revision_ref,
+                            Arc::clone(value),
+                            seq,
+                        );
+                        continue;
+                    }
+                }
+                Some("source_observation") => {
+                    if let Some(id) = row
+                        .object_id
+                        .as_deref()
+                        .and_then(|value| value.parse::<SourceObservationId>().ok())
+                        && let Some(value) = store_state.cached_source_observation(id)
+                    {
+                        let seq = row.source_event_seq;
+                        note_endpoint(
+                            &mut endpoint_seqs,
+                            value.source_receipt_ref.to_string(),
+                            seq,
+                        );
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
         let payload: JournalPayload = serde_json::from_str(
             row.payload_json
@@ -242,18 +272,35 @@ pub(crate) fn derive_l0002_projection_rows(
                 .ok_or(StoreError::StoreCorrupt)?,
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
+        if (row.object_kind.as_deref() == Some("atom_revision")
+            && !matches!(payload, JournalPayload::AtomRecorded(_)))
+            || (row.object_kind.as_deref() == Some("work_episode")
+                && !matches!(payload, JournalPayload::WorkEpisodeRecorded(_)))
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
         index_typed_ids(&payload, row.source_event_seq, &mut endpoint_seqs)?;
+        let is_current = row.object_id.as_ref().is_some_and(|object_id| {
+            current_revisions
+                .get(object_id)
+                .is_some_and(|(_, revision)| row.current_revision_id.as_ref() == Some(revision))
+        });
+        if let Some(candidate) =
+            exact_identifier_row_with_payload(row, &payload, row.source_event_seq, is_current)?
+        {
+            exact_rows.insert(candidate.row_id.clone(), candidate);
+        }
         match payload {
             JournalPayload::SourceReceiptRecorded(value) => latest(
                 &mut receipts,
                 value.source_receipt_id,
-                std::sync::Arc::new(*value),
+                Arc::new(*value),
                 row.source_event_seq,
             ),
             JournalPayload::EvidenceSurfaceRecorded(value) => latest(
                 &mut surfaces,
                 value.source_observation_revision_ref,
-                std::sync::Arc::new(*value),
+                Arc::new(*value),
                 row.source_event_seq,
             ),
             JournalPayload::OperationDerived(value) => latest(
@@ -289,12 +336,20 @@ pub(crate) fn derive_l0002_projection_rows(
                 *value,
                 row.source_event_seq,
             ),
-            JournalPayload::WorkEpisodeRecorded(value) => latest(
-                &mut episodes,
-                value.episode_id,
-                *value,
-                row.source_event_seq,
-            ),
+            JournalPayload::WorkEpisodeRecorded(value) => {
+                let episode = *value;
+                if row.object_kind.as_deref() == Some("work_episode")
+                    && episode.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Closed
+                {
+                    closed_episodes.push((row, episode.clone(), is_current));
+                }
+                latest(
+                    &mut episodes,
+                    episode.episode_id,
+                    episode,
+                    row.source_event_seq,
+                );
+            }
             JournalPayload::ResultEvidenceRecorded(value) => latest(
                 &mut results,
                 value.result_evidence_id,
@@ -308,7 +363,18 @@ pub(crate) fn derive_l0002_projection_rows(
                 row.source_event_seq,
             ),
             JournalPayload::AtomRecorded(value) => {
-                atoms.insert(value.revision_id, (*value, row.source_event_seq));
+                let atom = *value;
+                if row.object_kind.as_deref() == Some("atom_revision")
+                    && (row.object_id.as_deref() != Some(&atom.atom_id.to_string())
+                        || row.current_revision_id.as_deref()
+                            != Some(&atom.revision_id.to_string())
+                        || wiki_atoms_by_revision
+                            .insert(atom.revision_id, atom.clone())
+                            .is_some())
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                atoms.insert(atom.revision_id, (atom, row.source_event_seq));
             }
             JournalPayload::RevisionProposalRecorded(value) => {
                 proposals.insert(value.proposal_revision_id, (*value, row.source_event_seq));
@@ -334,36 +400,64 @@ pub(crate) fn derive_l0002_projection_rows(
             }
             _ => {}
         }
-        let is_current = row.object_id.as_ref().is_some_and(|object_id| {
-            current_revisions
-                .get(object_id)
-                .is_some_and(|(_, revision)| row.current_revision_id.as_ref() == Some(revision))
-        });
-        if let Some(candidate) = exact_identifier_row(row, row.source_event_seq, is_current)? {
-            exact_rows.insert(candidate.row_id.clone(), candidate);
+    }
+
+    for (row, wiki) in wiki_rows {
+        let source_atoms = wiki
+            .source_atom_ids
+            .iter()
+            .map(|atom_id| {
+                let (_, revision_id) = current_revisions
+                    .get(&atom_id.to_string())
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let revision_id = revision_id
+                    .parse::<RevisionId>()
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let atom = wiki_atoms_by_revision
+                    .get(&revision_id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if atom.atom_id != *atom_id || atom.revision_id != revision_id {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                Ok(atom)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let (rendered_blob_ref, contradictions) =
+            wiki_render_identity(&wiki.topic, &source_atoms, &wiki.source_episode_ids)?;
+        if rendered_blob_ref != wiki.rendered_blob_ref {
+            return Err(StoreError::StoreCorrupt);
         }
+        let source_text = source_atoms
+            .iter()
+            .flat_map(|atom| {
+                let mut text = vec![
+                    atom.value.subject.clone(),
+                    atom.value.predicate.clone(),
+                    atom.value.text.clone(),
+                ];
+                text.extend(atom.value.object.clone());
+                text.extend(
+                    atom.value
+                        .qualifiers
+                        .iter()
+                        .flat_map(|qualifier| [qualifier.name.clone(), qualifier.value.clone()]),
+                );
+                text
+            })
+            .collect::<Vec<_>>();
+        if source_text.is_empty() {
+            return Err(StoreError::StoreCorrupt);
+        }
+        let candidate = wiki_search_row(&wiki, &source_text, &contradictions, row.source_event_seq);
+        exact_rows.insert(candidate.row_id.clone(), candidate);
+        endpoint_seqs.insert(wiki.page_id.to_string(), row.source_event_seq);
     }
 
     let digests_by_id = semantic_digests
         .iter()
         .map(|digest| (digest.semantic_digest_id, digest))
         .collect::<BTreeMap<_, _>>();
-    for row in rows
-        .iter()
-        .filter(|row| row.object_kind.as_deref() == Some("work_episode"))
-    {
-        let payload: JournalPayload = serde_json::from_str(
-            row.payload_json
-                .as_deref()
-                .ok_or(StoreError::StoreCorrupt)?,
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        let JournalPayload::WorkEpisodeRecorded(episode) = payload else {
-            return Err(StoreError::StoreCorrupt);
-        };
-        if episode.lifecycle_status != evertrace_domain::work::EpisodeLifecycle::Closed {
-            continue;
-        }
+    for (row, episode, is_current) in closed_episodes {
         let digests = episode
             .semantic_digest_refs
             .iter()
@@ -375,11 +469,6 @@ pub(crate) fn derive_l0002_projection_rows(
                     .ok_or(StoreError::StoreCorrupt)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let is_current = row
-            .object_id
-            .as_ref()
-            .and_then(|id| current_revisions.get(id))
-            .is_some_and(|(_, revision)| row.current_revision_id.as_ref() == Some(revision));
         let candidate =
             super::derive::closed_episode_search_row(row, &episode, &digests, is_current)?;
         exact_rows.insert(candidate.row_id.clone(), candidate);

@@ -265,8 +265,7 @@ fn insert_unique<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V) -> Resul
 }
 
 /// Current-state relation closure, checked identically by live admission and
-/// by journal replay (`JournalAdmissionState`) and by the reducer's
-/// `validate_evidence_relations`.
+/// by journal replay via `StoreState::validate_relations`.
 pub(crate) fn validate_repository_relations<M: Copy>(
     repositories: &BTreeMap<RepositoryId, (RepositoryInstance, M)>,
     worktrees: &BTreeMap<WorktreeId, (WorktreeInstance, M)>,

@@ -32,20 +32,11 @@ pub struct RecallLedgerState {
 
 impl RecallLedgerState {
     pub fn apply(&mut self, event: RecallLedgerEvent, seq: u64) -> Result<(), StoreError> {
-        self.apply_with_undo(event, seq, None)
-    }
-
-    pub(super) fn apply_with_undo(
-        &mut self,
-        event: RecallLedgerEvent,
-        seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
-    ) -> Result<(), StoreError> {
         if !event.validate() {
             return Err(StoreError::StoreCorrupt);
         }
         match event {
-            RecallLedgerEvent::NeedRecorded { need } => self.record_need(*need, seq, undo),
+            RecallLedgerEvent::NeedRecorded { need } => self.record_need(*need, seq),
             RecallLedgerEvent::PresentationAttempt { attempt } => {
                 let need_id = attempt.recall_need_id;
                 let (need, source_seq) = self
@@ -58,10 +49,7 @@ impl RecallLedgerState {
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                let prev_attempt = need.active_presentation_attempt_id;
-                let prev_delivery = need.delivery_state;
-                let prev_seq = *source_seq;
-                let claimed_undo = match attempt.state {
+                match attempt.state {
                     PresentationAttemptState::ClaimedForBoundary => {
                         if self
                             .presentation_attempts
@@ -77,10 +65,9 @@ impl RecallLedgerState {
                         }
                         let attempt_id = attempt.presentation_attempt_id;
                         self.presentation_attempts.insert(attempt_id);
-                        let prev_last = self.last_presentation_attempts.insert(need_id, attempt_id);
+                        self.last_presentation_attempts.insert(need_id, attempt_id);
                         need.active_presentation_attempt_id = Some(attempt_id);
                         need.delivery_state = RecallDeliveryState::ClaimedForBoundary;
-                        Some((attempt_id, prev_last))
                     }
                     state => {
                         let unconfirmed_emission = need.delivery_state
@@ -112,32 +99,9 @@ impl RecallLedgerState {
                         if state == PresentationAttemptState::FailedPreEmit {
                             need.active_presentation_attempt_id = None;
                         }
-                        None
                     }
-                };
-                *source_seq = seq;
-                if let Some(undo) = undo {
-                    undo.push(move |state| {
-                        if let Some((need, source_seq)) =
-                            state.recall_ledger.needs.get_mut(&need_id)
-                        {
-                            need.active_presentation_attempt_id = prev_attempt;
-                            need.delivery_state = prev_delivery;
-                            *source_seq = prev_seq;
-                        }
-                        if let Some((attempt_id, prev_last)) = claimed_undo {
-                            state
-                                .recall_ledger
-                                .presentation_attempts
-                                .remove(&attempt_id);
-                            super::restore_map_entry(
-                                &mut state.recall_ledger.last_presentation_attempts,
-                                need_id,
-                                prev_last,
-                            );
-                        }
-                    });
                 }
+                *source_seq = seq;
                 Ok(())
             }
             RecallLedgerEvent::RetrievalOutcome { outcome } => {
@@ -151,9 +115,7 @@ impl RecallLedgerState {
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                let prev_response = need.agent_response;
-                let prev_seq = *source_seq;
-                let clear_request_on_undo = match outcome.state {
+                match outcome.state {
                     RetrievalOutcomeState::Claimed => {
                         if need.agent_response != RecallAgentResponse::NotRetrieved
                             || need.active_retrieval_request_id.is_some()
@@ -162,7 +124,6 @@ impl RecallLedgerState {
                         }
                         need.active_retrieval_request_id = Some(outcome.request_id);
                         need.agent_response = RecallAgentResponse::RetrievalClaimed;
-                        true
                     }
                     RetrievalOutcomeState::Returned | RetrievalOutcomeState::Unknown => {
                         if need.agent_response != RecallAgentResponse::RetrievalClaimed
@@ -176,34 +137,15 @@ impl RecallLedgerState {
                         } else {
                             RecallAgentResponse::RetrievalUnknown
                         };
-                        false
                     }
-                };
-                *source_seq = seq;
-                if let Some(undo) = undo {
-                    undo.push(move |state| {
-                        if let Some((need, source_seq)) =
-                            state.recall_ledger.needs.get_mut(&need_id)
-                        {
-                            if clear_request_on_undo {
-                                need.active_retrieval_request_id = None;
-                            }
-                            need.agent_response = prev_response;
-                            *source_seq = prev_seq;
-                        }
-                    });
                 }
+                *source_seq = seq;
                 Ok(())
             }
         }
     }
 
-    fn record_need(
-        &mut self,
-        need: RecallNeed,
-        seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
-    ) -> Result<(), StoreError> {
+    fn record_need(&mut self, need: RecallNeed, seq: u64) -> Result<(), StoreError> {
         if let Some((current, _)) = self.needs.get(&need.recall_need_id) {
             if need.parent_revision_id != Some(current.revision_id)
                 || !same_need_identity(current, &need)
@@ -221,13 +163,7 @@ impl RecallLedgerState {
         {
             return Err(StoreError::StoreCorrupt);
         }
-        let need_id = need.recall_need_id;
-        let prev = self.needs.insert(need_id, (need, seq));
-        if let Some(undo) = undo {
-            undo.push(move |state| {
-                super::restore_map_entry(&mut state.recall_ledger.needs, need_id, prev);
-            });
-        }
+        self.needs.insert(need.recall_need_id, (need, seq));
         Ok(())
     }
 
@@ -319,7 +255,7 @@ impl RecallLedgerState {
     }
 }
 
-impl super::JournalAdmissionState {
+impl super::StoreState {
     pub(crate) fn compile_recall_retirements<'a>(
         &self,
         body: impl Iterator<Item = (&'a JournalPayload, i64, [u8; 32])>,
@@ -469,14 +405,13 @@ impl super::JournalAdmissionState {
     pub(super) fn apply_recall_retirements(
         &mut self,
         events: &[JournalEventDraft],
-        mut undo: Option<&mut super::AdmissionUndo>,
     ) -> Result<(), StoreError> {
         for event in events {
             let seq = self
                 .frontier
                 .checked_add(1)
                 .ok_or(StoreError::StoreCorrupt)?;
-            self.apply_payload_with_undo(event.payload.clone(), seq, undo.as_deref_mut())?;
+            self.apply_payload(event.payload.clone(), seq, "", event.occurred_at_us)?;
         }
         Ok(())
     }

@@ -1616,12 +1616,7 @@ impl ProcedureState {
         refs
     }
 
-    pub(super) fn apply(
-        &mut self,
-        payload: JournalPayload,
-        seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
-    ) -> Result<bool, StoreError> {
+    pub(super) fn apply(&mut self, payload: JournalPayload, seq: u64) -> Result<bool, StoreError> {
         match payload {
             JournalPayload::ProcedureRevisionRecorded(value) => {
                 let value = *value;
@@ -1632,14 +1627,12 @@ impl ProcedureState {
                 } else if value.parent_revision_id.is_some() || value.revision_generation != 1 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                let (revision_id, procedure_id) = (value.revision_id, value.procedure_id);
-                super::AdmissionUndo::insert_revision_and_current(
-                    undo,
-                    (&mut self.revisions, revision_id),
-                    (&mut self.procedures, procedure_id),
-                    (value, seq),
-                    |s| (&mut s.procedure.revisions, &mut s.procedure.procedures),
-                )?;
+                if self.revisions.contains_key(&value.revision_id) {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                self.revisions
+                    .insert(value.revision_id, (value.clone(), seq));
+                self.procedures.insert(value.procedure_id, (value, seq));
                 Ok(true)
             }
             JournalPayload::ProcedureStateRecorded(value) => {
@@ -1656,25 +1649,11 @@ impl ProcedureState {
                     return Err(StoreError::StoreCorrupt);
                 }
                 self.events.insert(event_id, (value.clone(), seq));
-                let prev = self
-                    .current_publication
+                self.current_publication
                     .insert(procedure_revision_id, (value, seq));
-                if let Some(undo) = undo {
-                    undo.push(move |state| {
-                        state.procedure.events.remove(&event_id);
-                        super::restore_map_entry(
-                            &mut state.procedure.current_publication,
-                            procedure_revision_id,
-                            prev,
-                        );
-                    });
-                }
                 Ok(true)
             }
-            JournalPayload::ProcedureUsageRecorded(value) => {
-                let value = *value;
-                self.apply_usage(value, seq, undo)
-            }
+            JournalPayload::ProcedureUsageRecorded(value) => self.apply_usage(*value, seq),
             JournalPayload::ProcedureNegativeEvidenceRecorded(value) => {
                 let value = *value;
                 if !value.validate()
@@ -1700,40 +1679,16 @@ impl ProcedureState {
                 }
                 let procedure_revision_id = value.procedure_revision_id;
                 let negative_evidence_id = value.negative_evidence_id;
-                let inserted_index = self
-                    .negative_evidence_by_revision
+                self.negative_evidence_by_revision
                     .entry(procedure_revision_id)
                     .or_default()
                     .insert(negative_evidence_id);
                 self.negative_evidence
                     .insert(negative_evidence_id, (value, seq));
-                if let Some(undo) = undo {
-                    undo.push(move |state| {
-                        state
-                            .procedure
-                            .negative_evidence
-                            .remove(&negative_evidence_id);
-                        if inserted_index
-                            && let Some(ids) = state
-                                .procedure
-                                .negative_evidence_by_revision
-                                .get_mut(&procedure_revision_id)
-                        {
-                            ids.remove(&negative_evidence_id);
-                            if ids.is_empty() {
-                                state
-                                    .procedure
-                                    .negative_evidence_by_revision
-                                    .remove(&procedure_revision_id);
-                            }
-                        }
-                    });
-                }
                 Ok(true)
             }
             JournalPayload::ProcedureNegativeReviewRecorded(value) => {
-                let value = *value;
-                self.apply_negative_review(value, seq, undo)
+                self.apply_negative_review(*value, seq)
             }
             _ => Ok(false),
         }
@@ -1855,7 +1810,7 @@ impl ProcedureState {
         usage_revisions.sort_by_key(|(_, seq)| *seq);
         let stored_usage_revisions = std::mem::take(&mut self.usage_revisions);
         for (usage, seq) in usage_revisions {
-            self.apply_usage(usage, seq, None)?;
+            self.apply_usage(usage, seq)?;
         }
         if self.usage_revisions.len() != stored_usage_revisions.len() {
             return Err(StoreError::StoreCorrupt);
@@ -1865,7 +1820,7 @@ impl ProcedureState {
         reviews.sort_by_key(|(_, seq)| *seq);
         let stored_reviews = std::mem::take(&mut self.negative_reviews);
         for (review, seq) in reviews {
-            self.apply_negative_review(review, seq, None)?;
+            self.apply_negative_review(review, seq)?;
         }
         if self.negative_reviews.len() != stored_reviews.len()
             || self.negative_evidence.values().any(|(negative, _)| {
@@ -1893,12 +1848,7 @@ impl ProcedureState {
         Ok(())
     }
 
-    fn apply_usage(
-        &mut self,
-        value: ProcedureUsageRevision,
-        seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
-    ) -> Result<bool, StoreError> {
+    fn apply_usage(&mut self, value: ProcedureUsageRevision, seq: u64) -> Result<bool, StoreError> {
         if !value.validate() || !self.revisions.contains_key(&value.procedure_revision_id) {
             return Err(StoreError::StoreCorrupt);
         }
@@ -1909,14 +1859,12 @@ impl ProcedureState {
         } else if value.revision_generation != 1 || value.predecessor_revision_id.is_some() {
             return Err(StoreError::StoreCorrupt);
         }
-        let (usage_revision_id, usage_id) = (value.usage_revision_id, value.procedure_usage_id);
-        super::AdmissionUndo::insert_revision_and_current(
-            undo,
-            (&mut self.usage_revisions, usage_revision_id),
-            (&mut self.usages, usage_id),
-            (value, seq),
-            |s| (&mut s.procedure.usage_revisions, &mut s.procedure.usages),
-        )?;
+        if self.usage_revisions.contains_key(&value.usage_revision_id) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        self.usage_revisions
+            .insert(value.usage_revision_id, (value.clone(), seq));
+        self.usages.insert(value.procedure_usage_id, (value, seq));
         Ok(true)
     }
 
@@ -1924,7 +1872,6 @@ impl ProcedureState {
         &mut self,
         value: ProcedureNegativeReviewEvent,
         seq: u64,
-        undo: Option<&mut super::AdmissionUndo>,
     ) -> Result<bool, StoreError> {
         if !value.validate()
             || !self
@@ -1980,20 +1927,13 @@ impl ProcedureState {
                 return Err(StoreError::StoreCorrupt);
             }
         }
-        let (review_event_id, negative_evidence_id) =
-            (value.review_event_id, value.negative_evidence_id);
-        super::AdmissionUndo::insert_revision_and_current(
-            undo,
-            (&mut self.negative_reviews, review_event_id),
-            (&mut self.current_negative_reviews, negative_evidence_id),
-            (value, seq),
-            |s| {
-                (
-                    &mut s.procedure.negative_reviews,
-                    &mut s.procedure.current_negative_reviews,
-                )
-            },
-        )?;
+        if self.negative_reviews.contains_key(&value.review_event_id) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        self.negative_reviews
+            .insert(value.review_event_id, (value.clone(), seq));
+        self.current_negative_reviews
+            .insert(value.negative_evidence_id, (value, seq));
         Ok(true)
     }
 
@@ -2392,7 +2332,6 @@ mod tests {
             .apply(
                 JournalPayload::ProcedureRevisionRecorded(Box::new(root.clone())),
                 1,
-                None,
             )
             .unwrap();
         state
@@ -2405,7 +2344,6 @@ mod tests {
                     1,
                 ))),
                 2,
-                None,
             )
             .unwrap();
         (state, root)
@@ -2561,7 +2499,6 @@ mod tests {
                     2,
                 ))),
                 3,
-                None,
             )
             .unwrap();
         rollback
@@ -2574,7 +2511,6 @@ mod tests {
                     3,
                 ))),
                 4,
-                None,
             )
             .unwrap();
 
@@ -2589,7 +2525,6 @@ mod tests {
                     2,
                 ))),
                 3,
-                None,
             )
             .unwrap();
         restored
@@ -2602,7 +2537,6 @@ mod tests {
                     3,
                 ))),
                 4,
-                None,
             )
             .unwrap();
 
@@ -2617,7 +2551,6 @@ mod tests {
                     2,
                 ))),
                 3,
-                None,
             )
             .unwrap();
         assert!(
@@ -2631,7 +2564,6 @@ mod tests {
                         3,
                     ))),
                     4,
-                    None,
                 )
                 .is_err()
         );
@@ -2645,7 +2577,6 @@ mod tests {
                     4,
                 ))),
                 5,
-                None,
             )
             .unwrap();
         assert!(
@@ -2659,7 +2590,6 @@ mod tests {
                         5,
                     ))),
                     6,
-                    None,
                 )
                 .is_err()
         );

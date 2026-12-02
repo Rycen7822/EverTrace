@@ -16,7 +16,7 @@ pub struct MemoryBrowseContext {
     pub unresolved_scope_count: u64,
 }
 
-impl JournalAdmissionState {
+impl StoreState {
     /// Directory identities only. Semantic memories are never serialized here.
     pub(crate) fn scope_directory_context(
         &self,

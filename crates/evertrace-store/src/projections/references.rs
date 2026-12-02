@@ -202,7 +202,7 @@ pub struct ReferenceReadContext {
     pub targets: Vec<Option<StoredFieldsContext>>,
 }
 
-impl JournalAdmissionState {
+impl StoreState {
     fn capture_correction_endpoints(
         &self,
         correction: &evertrace_domain::work::SegmentationCorrection,
@@ -729,7 +729,7 @@ impl JournalAdmissionState {
         if let Some(JournalPayload::WorkEpisodeRecorded(episode)) = payload.as_ref() {
             use evertrace_domain::work::{ArtifactActor, ArtifactScope, WorkArtifactKind};
             let revision = episode.revision_id.to_string();
-            for job in self.jobs.values() {
+            for (job, _) in self.jobs.values() {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(StoreError::Io);
                 }
@@ -1040,7 +1040,7 @@ mod tests {
 
     #[test]
     fn procedure_revision_reference_metadata_includes_linked_negative_evidence() {
-        let mut admission = JournalAdmissionState::default();
+        let mut admission = StoreState::default();
         let procedure_id = ProcedureId::new_v7();
         let revision_id = RevisionId::new_v7();
         let usage_id = ProcedureUsageId::new_v7();

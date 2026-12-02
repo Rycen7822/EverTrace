@@ -96,35 +96,47 @@ pub(super) fn wiki_search_row(
     }
 }
 
-pub(super) fn exact_identifier_row(
+pub(super) fn exact_identifier_row_with_payload(
     row: &crate::ObjectRow,
+    payload: &JournalPayload,
     source_event_seq: u64,
     is_current: bool,
 ) -> Result<Option<SearchProjectionRow>, StoreError> {
     let Some(id) = row.object_id.as_ref() else {
         return Ok(None);
     };
-    let payload: JournalPayload = serde_json::from_str(
-        row.payload_json
-            .as_deref()
-            .ok_or(StoreError::StoreCorrupt)?,
-    )
-    .map_err(|_| StoreError::StoreCorrupt)?;
     let Some((semantic, event_time_us)) = allowlisted_object_text(
-        &payload,
+        payload,
         (8_usize * 1024).saturating_sub(id.len().saturating_add(1)),
     ) else {
         return Ok(None);
     };
     object_identifier_row(
         row,
-        &payload,
+        payload,
         is_current,
         semantic,
         event_time_us,
         source_event_seq,
     )
     .map(Some)
+}
+
+pub(super) fn exact_identifier_row(
+    row: &crate::ObjectRow,
+    source_event_seq: u64,
+    is_current: bool,
+) -> Result<Option<SearchProjectionRow>, StoreError> {
+    if row.object_id.is_none() {
+        return Ok(None);
+    }
+    let payload: JournalPayload = serde_json::from_str(
+        row.payload_json
+            .as_deref()
+            .ok_or(StoreError::StoreCorrupt)?,
+    )
+    .map_err(|_| StoreError::StoreCorrupt)?;
+    exact_identifier_row_with_payload(row, &payload, source_event_seq, is_current)
 }
 
 /// An assignment endpoint is visible only through a proven current typed relation, not FTS.
@@ -328,6 +340,16 @@ pub fn canonical_work_episode_source(
     let JournalPayload::WorkEpisodeRecorded(episode) = &payload else {
         return Err(StoreError::InvalidInput);
     };
+    canonical_work_episode_source_with_payload(row, &payload, episode, is_current)
+}
+
+fn canonical_work_episode_source_with_payload(
+    row: &crate::ObjectRow,
+    payload: &JournalPayload,
+    episode: &evertrace_domain::work::WorkEpisode,
+    is_current: bool,
+) -> Result<SearchProjectionRow, StoreError> {
+    row.validate()?;
     episode.validate().map_err(|_| StoreError::StoreCorrupt)?;
     if row.object_kind.as_deref() != Some("work_episode")
         || row.object_id.as_deref() != Some(episode.episode_id.to_string().as_str())
@@ -345,7 +367,7 @@ pub fn canonical_work_episode_source(
     fields.extend(episode.phase_contract.primary_targets.iter().cloned());
     fields.extend(episode.open_loops.iter().cloned());
     fields.extend(episode.completed_outcome_refs.iter().cloned());
-    object_identifier_row(row, &payload, is_current, fields, 0, row.source_event_seq)
+    object_identifier_row(row, payload, is_current, fields, 0, row.source_event_seq)
 }
 
 pub(super) fn closed_episode_search_row(
@@ -357,7 +379,9 @@ pub(super) fn closed_episode_search_row(
     if episode.lifecycle_status != evertrace_domain::work::EpisodeLifecycle::Closed {
         return Err(StoreError::InvalidInput);
     }
-    let mut source = canonical_work_episode_source(row, is_current)?;
+    let payload = JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone()));
+    let mut source =
+        canonical_work_episode_source_with_payload(row, &payload, episode, is_current)?;
     let mut fields = vec![
         episode.phase_contract.local_goal.clone(),
         episode.phase_contract.phase_label.clone(),

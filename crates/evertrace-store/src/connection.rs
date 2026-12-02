@@ -2,7 +2,7 @@ use std::{
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -10,6 +10,9 @@ use std::{
 
 use evertrace_domain::revision::RevisionId;
 use rusqlite::{Connection as SqliteConnection, OpenFlags};
+
+const READ_POOL_CAP: usize = 4;
+const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(2000);
 
 pub struct ProcedureUsageRefs {
     pub references: Vec<RevisionId>,
@@ -59,8 +62,8 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
     Ok(())
 }
 
-/// Open one short-lived read-only connection to the single physical store
-/// database. The caller must hold a read lease on `StoreReadHandle`.
+/// Open one read-only WAL connection to the single physical store database.
+/// `ConfinedRoot` and file-mode checks run at open time (not per pooled query).
 fn open_read_connection(
     data_dir: &Path,
     path: &Path,
@@ -69,40 +72,28 @@ fn open_read_connection(
     evertrace_capture::ConfinedRoot::open_owned_private(&native)
         .map_err(|_| crate::StoreError::StoreCorrupt)?;
     let metadata = std::fs::symlink_metadata(path).map_err(|_| crate::StoreError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(crate::StoreError::InvalidType);
-    }
-    if metadata.permissions().mode() & 0o777 != 0o600 {
-        return Err(crate::StoreError::InvalidPermissions);
-    }
+    validate_read_file(&metadata)?;
     let connection = SqliteConnection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| crate::StoreError::Io)?;
     connection
-        .busy_timeout(Duration::ZERO)
+        .busy_timeout(READ_BUSY_TIMEOUT)
+        .map_err(|_| crate::StoreError::Io)?;
+    connection
+        .execute_batch("PRAGMA query_only = ON;")
         .map_err(|_| crate::StoreError::Io)?;
     Ok(connection)
 }
 
-/// One published read binding. Only a writer that completed its full startup
-/// validation (or the standalone read-only opener that validated the actual
-/// on-disk identity) may publish it; nothing grants read access from a path
-/// alone. Revocation on close/poison makes every later read fail closed.
+/// One published read binding. Only a writer that completed startup validation
+/// (or the standalone read-only opener) may publish it; revocation on close or
+/// incarnation bump drains pooled connections and makes later reads fail closed.
+#[derive(Clone, Copy)]
 struct ReadBinding {
-    sqlite: Option<Weak<Mutex<crate::sqlite_state::SqliteState>>>,
+    writer_bound: bool,
     incarnation: u64,
-    data_version: i64,
-    file_identity: (u64, u64),
-}
-
-/// The identity a read re-checks before and after its blocking closure.
-#[derive(Clone)]
-struct BoundIdentity {
-    sqlite: Option<Weak<Mutex<crate::sqlite_state::SqliteState>>>,
-    incarnation: u64,
-    data_version: i64,
     file_identity: (u64, u64),
 }
 
@@ -143,10 +134,8 @@ fn install_cancel(
         .map_err(|_| crate::StoreError::Io)
 }
 
-fn validate_read_root(data_dir: &Path) -> Result<(), crate::StoreError> {
-    evertrace_capture::ConfinedRoot::open_owned_private(&native_root(data_dir))
-        .map_err(|_| crate::StoreError::StoreCorrupt)?;
-    Ok(())
+fn clear_cancel(connection: &SqliteConnection) {
+    let _ = connection.progress_handler(0, None::<fn() -> bool>);
 }
 
 fn validate_read_file(metadata: &std::fs::Metadata) -> Result<(), crate::StoreError> {
@@ -168,21 +157,10 @@ fn current_uid() -> Result<u32, crate::StoreError> {
         .map_err(|_| crate::StoreError::Io)
 }
 
-fn validate_read_path(data_dir: &Path, identity: &BoundIdentity) -> Result<(), crate::StoreError> {
-    validate_read_root(data_dir)?;
-    let path = sqlite_path(data_dir);
-    let metadata = std::fs::symlink_metadata(&path).map_err(|_| crate::StoreError::Io)?;
-    validate_read_file(&metadata)?;
-    if (metadata.dev(), metadata.ino()) != identity.file_identity {
-        return Err(crate::StoreError::StoreCorrupt);
-    }
-    Ok(())
-}
-
-/// Shared read side of one store. It owns the permit budget (at most two
-/// short read-only connections), the maintenance fence real readers drain
-/// through and the shared SQLite + lazy Zvec read handles published by the
-/// writer. There is deliberately no reader actor, registry or per-session pool.
+/// Shared read side of one store. Owns a bounded WAL read-connection pool
+/// (`cap = 4`), the maintenance fence readers drain through, and the published
+/// writer binding. Pooled connections are drained on incarnation bump or
+/// backup quiesce; queries pay zero writer-mutex locks and zero open/close.
 #[derive(Clone)]
 pub struct StoreReadHandle {
     inner: Arc<ReadHandleInner>,
@@ -193,7 +171,44 @@ struct ReadHandleInner {
     permits: Arc<tokio::sync::Semaphore>,
     fence: Arc<tokio::sync::RwLock<()>>,
     binding: Mutex<Option<ReadBinding>>,
+    pool: Mutex<Vec<SqliteConnection>>,
     incarnation: AtomicU64,
+    commit_epoch: AtomicU64,
+}
+
+impl ReadHandleInner {
+    fn drain_pool(&self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.clear();
+        }
+    }
+
+    fn checkout_connection(&self, path: &Path) -> Result<SqliteConnection, crate::StoreError> {
+        let pooled = self
+            .pool
+            .lock()
+            .map_err(|_| crate::StoreError::StoreCorrupt)?
+            .pop();
+        match pooled {
+            Some(connection) => Ok(connection),
+            None => open_read_connection(&self.data_dir, path),
+        }
+    }
+
+    fn return_connection(&self, connection: SqliteConnection, incarnation: u64, clean: bool) {
+        clear_cancel(&connection);
+        if !clean || !connection.is_autocommit() {
+            return;
+        }
+        if self.incarnation.load(Ordering::SeqCst) != incarnation {
+            return;
+        }
+        if let Ok(mut pool) = self.pool.lock()
+            && pool.len() < READ_POOL_CAP
+        {
+            pool.push(connection);
+        }
+    }
 }
 
 impl StoreReadHandle {
@@ -204,17 +219,18 @@ impl StoreReadHandle {
         Self {
             inner: Arc::new(ReadHandleInner {
                 data_dir: data_dir.to_owned(),
-                permits: Arc::new(tokio::sync::Semaphore::new(2)),
+                permits: Arc::new(tokio::sync::Semaphore::new(READ_POOL_CAP)),
                 fence: Arc::new(tokio::sync::RwLock::new(())),
                 binding: Mutex::new(None),
+                pool: Mutex::new(Vec::with_capacity(READ_POOL_CAP)),
                 incarnation: AtomicU64::new(0),
+                commit_epoch: AtomicU64::new(0),
             }),
         }
     }
 
-    /// Bind a read-only handle to the real store on disk. The physical file
-    /// must already be a complete current-format database; this never creates
-    /// or repairs one, and the recorded identity is re-checked on every read.
+    /// Bind a read-only handle to the real store on disk. Validates `ConfinedRoot`,
+    /// permissions, and SQLite header/schema without scanning full journal history.
     pub async fn open_read_only(data_dir: &Path) -> Result<Self, crate::StoreError> {
         let handle = Self::open(data_dir);
         let path = sqlite_path(data_dir);
@@ -222,15 +238,15 @@ impl StoreReadHandle {
         validate_read_file(&metadata)?;
         let connection = open_read_connection(data_dir, &path)?;
         crate::sqlite_state::validate_read_header(&connection)?;
-        let rows = crate::sqlite_state::read_all_rows(&connection)?;
-        crate::journal::validate_journal_rows(&rows)?;
-        drop(connection);
-        handle.bind(ReadBinding {
-            sqlite: None,
-            incarnation: 0,
-            data_version: 0,
-            file_identity: (metadata.dev(), metadata.ino()),
-        });
+        handle.bind(
+            ReadBinding {
+                writer_bound: false,
+                incarnation: 0,
+                file_identity: (metadata.dev(), metadata.ino()),
+            },
+            0,
+        );
+        handle.inner.return_connection(connection, 0, true);
         Ok(handle)
     }
 
@@ -238,86 +254,68 @@ impl StoreReadHandle {
         &self.inner.data_dir
     }
 
-    /// The actual published physical incarnation, or 0 while unbound. This
-    /// mirrors the writer's validated state and is never a private counter.
+    /// The actual published physical incarnation, or 0 while unbound.
     pub fn incarnation(&self) -> u64 {
         self.inner.incarnation.load(Ordering::SeqCst)
     }
 
-    /// Publish the writer's validated binding. Called only after the writer
-    /// opened, migrated, validated and indexed this exact physical state.
+    /// Publish the writer's validated binding and drain any prior incarnation's pool.
     pub(crate) fn publish_writer_binding(
         &self,
         sqlite: &crate::sqlite_state::SqliteHandle,
     ) -> Result<(), crate::StoreError> {
-        let (incarnation, data_version, file_identity) = {
+        let (incarnation, commit_epoch, file_identity) = {
             let mut state = sqlite.lock().map_err(|_| crate::StoreError::StoreCorrupt)?;
             let stamp = state.stamp()?;
-            (stamp.incarnation, stamp.data_version, state.file_identity())
+            (stamp.incarnation, stamp.commit_epoch, state.file_identity())
         };
-        self.bind(ReadBinding {
-            sqlite: Some(Arc::downgrade(sqlite)),
-            incarnation,
-            data_version,
-            file_identity,
-        });
+        self.bind(
+            ReadBinding {
+                writer_bound: true,
+                incarnation,
+                file_identity,
+            },
+            commit_epoch,
+        );
         Ok(())
     }
 
-    /// Revoke every published binding. Called when the physical store closes
-    /// or its identity can no longer be trusted; later reads fail closed.
+    /// Record a monotonic writer commit epoch after an atomic SQLite commit.
+    pub(crate) fn note_commit_epoch(&self, commit_epoch: u64) {
+        self.inner
+            .commit_epoch
+            .store(commit_epoch, Ordering::SeqCst);
+    }
+
+    /// Revoke the published binding and drop all pooled connections.
     pub(crate) fn revoke(&self) {
         if let Ok(mut binding) = self.inner.binding.lock() {
             *binding = None;
         }
         self.inner.incarnation.store(0, Ordering::SeqCst);
+        self.inner.drain_pool();
     }
 
-    fn bind(&self, binding: ReadBinding) {
+    fn bind(&self, binding: ReadBinding, commit_epoch: u64) {
+        self.inner.drain_pool();
         self.inner
             .incarnation
             .store(binding.incarnation, Ordering::SeqCst);
+        self.inner
+            .commit_epoch
+            .store(commit_epoch, Ordering::SeqCst);
         if let Ok(mut current) = self.inner.binding.lock() {
             *current = Some(binding);
         }
     }
 
-    fn bound_identity(&self) -> Result<BoundIdentity, crate::StoreError> {
+    fn bound_identity(&self) -> Result<ReadBinding, crate::StoreError> {
         let binding = self
             .inner
             .binding
             .lock()
             .map_err(|_| crate::StoreError::StoreCorrupt)?;
-        let Some(binding) = binding.as_ref() else {
-            return Err(crate::StoreError::Io);
-        };
-        Ok(BoundIdentity {
-            sqlite: binding.sqlite.clone(),
-            incarnation: binding.incarnation,
-            data_version: binding.data_version,
-            file_identity: binding.file_identity,
-        })
-    }
-
-    /// Re-check the actual published identity. A live writer state is asked
-    /// for its own stamp (its connection's external `data_version` and file
-    /// identity); a standalone binding re-checks the recorded physical
-    /// identity. Values from different connections are never compared.
-    fn check_identity(&self, identity: &BoundIdentity) -> Result<(), crate::StoreError> {
-        match identity.sqlite.as_ref() {
-            Some(weak) => {
-                let state = weak.upgrade().ok_or(crate::StoreError::Io)?;
-                let mut state = state.lock().map_err(|_| crate::StoreError::StoreCorrupt)?;
-                let stamp = state.stamp()?;
-                if stamp.incarnation != identity.incarnation
-                    || stamp.data_version != identity.data_version
-                {
-                    return Err(crate::StoreError::StoreCorrupt);
-                }
-            }
-            None => validate_read_path(&self.inner.data_dir, identity)?,
-        }
-        Ok(())
+        binding.ok_or(crate::StoreError::Io)
     }
 
     /// One request-local flag; dropping its owner cancels queued or running reads.
@@ -327,11 +325,7 @@ impl StoreReadHandle {
         (Arc::clone(&flag), CancelOnDrop(flag))
     }
 
-    /// Run one short synchronous read on its own read-only connection. The
-    /// blocking closure owns the connection, the permit and the fence lease;
-    /// they are released only after the connection actually closed. Dropping
-    /// the outer future marks the read cancelled so the closure stops at its
-    /// next SQLite step instead of running to completion.
+    /// Run one synchronous read on a pooled WAL read-only connection.
     pub async fn read<T, F>(&self, read: F) -> Result<T, crate::StoreError>
     where
         T: Send + 'static,
@@ -341,21 +335,21 @@ impl StoreReadHandle {
             .await
     }
 
-    // Identity comes from the binding held by this real closure, never a second read.
     async fn read_bound<T, F>(&self, read: F) -> Result<T, crate::StoreError>
     where
         T: Send + 'static,
-        F: FnOnce(&SqliteConnection, &ReadCancel, &BoundIdentity) -> Result<T, crate::StoreError>
+        F: FnOnce(&SqliteConnection, &ReadCancel, ReadBinding) -> Result<T, crate::StoreError>
             + Send
             + 'static,
     {
-        let data_dir = self.inner.data_dir.clone();
-        let path = sqlite_path(&data_dir);
+        let inner = Arc::clone(&self.inner);
+        let path = sqlite_path(&inner.data_dir);
         self.read_blocking_bound(move |cancel, identity| {
-            let connection = open_read_connection(&data_dir, &path)?;
+            let connection = inner.checkout_connection(&path)?;
             install_cancel(&connection, &cancel.0)?;
             let result = read(&connection, cancel, identity);
-            drop(connection);
+            let clean = result.is_ok() && !cancel.is_cancelled();
+            inner.return_connection(connection, identity.incarnation, clean);
             result
         })
         .await
@@ -375,36 +369,27 @@ impl StoreReadHandle {
     async fn read_blocking_bound<T, F>(&self, read: F) -> Result<T, crate::StoreError>
     where
         T: Send + 'static,
-        F: FnOnce(&ReadCancel, &BoundIdentity) -> Result<T, crate::StoreError> + Send + 'static,
+        F: FnOnce(&ReadCancel, ReadBinding) -> Result<T, crate::StoreError> + Send + 'static,
     {
-        // Fixed lock order: the fair maintenance fence first, then the short
-        // SQL permit, then a brief writer-state check. Permit-first could
-        // deadlock a fair maintenance write against a reader that still waits
-        // for the fence.
+        // Fixed lock order: the fair maintenance fence first, then the pool permit.
         let fence = Arc::clone(&self.inner.fence).read_owned().await;
         let permit = Arc::clone(&self.inner.permits)
             .acquire_owned()
             .await
             .map_err(|_| crate::StoreError::Io)?;
         let identity = self.bound_identity()?;
-        self.check_identity(&identity)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let guard = CancelOnDrop(Arc::clone(&cancel));
-        let inner = Arc::clone(&self.inner);
-        let task_identity = identity.clone();
         let joined = tokio::task::spawn_blocking(move || {
             let _fence = fence;
             let _permit = permit;
             let token = ReadCancel(cancel);
             token.check()?;
-            validate_read_path(&inner.data_dir, &task_identity)?;
-            read(&token, &task_identity)
+            read(&token, identity)
         });
         let result = joined.await.map_err(|_| crate::StoreError::Io)?;
         drop(guard);
-        let value = result?;
-        self.check_identity(&identity)?;
-        Ok(value)
+        result
     }
 
     /// Only committed frontier and the binding; no projection or diagnostics work.
@@ -585,11 +570,12 @@ impl StoreReadHandle {
         .await
     }
 
-    /// Drain every reader lease and block new ones. The returned guard is
-    /// held across the closed backup window; readers that arrive while the
-    /// store is closed queue behind it and run against the reopened handle.
+    /// Drain every reader lease, drop all pooled read connections, and block
+    /// new readers. The returned guard is held across the closed backup window.
     pub async fn quiesce(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        Arc::clone(&self.inner.fence).write_owned().await
+        let guard = Arc::clone(&self.inner.fence).write_owned().await;
+        self.inner.drain_pool();
+        guard
     }
 
     /// Read the persisted journal through a short-lived read-only connection.
@@ -630,12 +616,11 @@ impl StoreReadHandle {
 
     /// A search lease: a read fence plus bound identity so maintenance cannot
     /// close the store while a pinned snapshot is alive. It deliberately holds
-    /// no SQL permit: the permit belongs to each short SQL read, so several
+    /// no pool permit: the permit belongs to each short SQL read, so several
     /// pinned snapshots cannot starve each other.
     pub(crate) async fn search_lease(&self) -> Result<StoreReadLease, crate::StoreError> {
         let fence = Arc::clone(&self.inner.fence).read_owned().await;
         let identity = self.bound_identity()?;
-        self.check_identity(&identity)?;
         Ok(StoreReadLease {
             inner: Arc::new(LeaseInner {
                 identity,
@@ -645,29 +630,21 @@ impl StoreReadHandle {
     }
 
     /// Current monotonic commit epoch when bound to a live writer, or
-    /// `None` for a standalone read-only handle.
+    /// `None` for a standalone read-only handle. Zero writer-mutex lock.
     pub(crate) fn writer_commit_epoch(
         &self,
         lease: &StoreReadLease,
     ) -> Result<Option<u64>, crate::StoreError> {
-        let Some(weak) = lease.inner.identity.sqlite.as_ref() else {
+        if !lease.inner.identity.writer_bound {
             return Ok(None);
-        };
-        let state = weak.upgrade().ok_or(crate::StoreError::Io)?;
-        let mut state = state.lock().map_err(|_| crate::StoreError::StoreCorrupt)?;
-        let stamp = state.stamp()?;
-        if stamp.incarnation != lease.inner.identity.incarnation
-            || stamp.data_version != lease.inner.identity.data_version
-        {
+        }
+        if self.inner.incarnation.load(Ordering::SeqCst) != lease.inner.identity.incarnation {
             return Err(crate::StoreError::StoreCorrupt);
         }
-        Ok(Some(stamp.commit_epoch))
+        Ok(Some(self.inner.commit_epoch.load(Ordering::SeqCst)))
     }
 
-    /// Run one short SQL read while already holding a lease. The lease owns
-    /// the fence and the pinned native connection; this takes one SQL permit
-    /// for the duration of the closure only, re-checks the bound identity and
-    /// never nests the fair fence.
+    /// Run one short SQL read on a pooled connection while holding a lease.
     pub(crate) async fn lease_read<T>(
         &self,
         lease: &StoreReadLease,
@@ -682,32 +659,31 @@ impl StoreReadHandle {
             .acquire_owned()
             .await
             .map_err(|_| crate::StoreError::Io)?;
-        let identity = lease.inner.identity.clone();
-        self.check_identity(&identity)?;
-        // The caller may drop its future and last lease while this blocking
-        // task is still running. Keep the actual maintenance fence here.
+        let identity = lease.inner.identity;
+        if identity.writer_bound
+            && self.inner.incarnation.load(Ordering::SeqCst) != identity.incarnation
+        {
+            return Err(crate::StoreError::StoreCorrupt);
+        }
         let task_lease = lease.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let guard = CancelOnDrop(Arc::clone(&cancel));
         let inner = Arc::clone(&self.inner);
-        let path = sqlite_path(&self.inner.data_dir);
-        let task_identity = identity.clone();
+        let path = sqlite_path(&inner.data_dir);
         let joined = tokio::task::spawn_blocking(move || {
             let _lease = task_lease;
             let _permit = permit;
-            validate_read_path(&inner.data_dir, &task_identity)?;
-            let connection = open_read_connection(&inner.data_dir, &path)?;
+            let connection = inner.checkout_connection(&path)?;
             install_cancel(&connection, &cancel)?;
             let token = ReadCancel(Arc::clone(&cancel));
             let result = read(&connection, &token);
-            drop(connection);
+            let clean = result.is_ok() && !token.is_cancelled();
+            inner.return_connection(connection, identity.incarnation, clean);
             result
         });
         let result = joined.await.map_err(|_| crate::StoreError::Io)?;
         drop(guard);
-        let value = result?;
-        self.check_identity(&identity)?;
-        Ok(value)
+        result
     }
 }
 
@@ -719,7 +695,7 @@ pub(crate) struct StoreReadLease {
 }
 
 struct LeaseInner {
-    identity: BoundIdentity,
+    identity: ReadBinding,
     _fence: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
@@ -794,17 +770,17 @@ mod tests {
         drop(writer);
     }
     #[tokio::test]
-    async fn at_most_two_short_sql_connections_are_checked_out_at_once() {
+    async fn read_pool_caps_concurrent_connections_reuses_and_drains_on_quiesce() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("store");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let writer = crate::JournalWriter::open(&root).await.unwrap();
         let readers = writer.read_handle();
-        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(4);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(READ_POOL_CAP);
         let mut releases = Vec::new();
         let mut tasks = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..READ_POOL_CAP {
             let readers = readers.clone();
             let started_tx = started_tx.clone();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -819,38 +795,44 @@ mod tests {
                     .await
             }));
         }
-        for _ in 0..2 {
+        for _ in 0..READ_POOL_CAP {
             started_rx.recv().await.unwrap();
         }
-        // Both store-wide read connections are checked out: a third read waits
-        // for a permit instead of opening an unbounded connection.
-        let (third_tx, mut third_rx) = tokio::sync::oneshot::channel();
-        let third = tokio::spawn({
+        // All 4 pooled read connections are checked out: a 5th read waits for a permit.
+        let (extra_tx, mut extra_rx) = tokio::sync::oneshot::channel();
+        let extra = tokio::spawn({
             let readers = readers.clone();
             async move {
                 readers
                     .read(move |connection, _| {
-                        third_tx.send(()).ok();
+                        extra_tx.send(()).ok();
                         crate::sqlite_state::read_persisted_frontier(connection)
                     })
                     .await
             }
         });
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut third_rx)
+            tokio::time::timeout(Duration::from_millis(200), &mut extra_rx)
                 .await
                 .is_err()
         );
         releases.pop().unwrap().send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), &mut third_rx)
+        tokio::time::timeout(Duration::from_secs(5), &mut extra_rx)
             .await
             .expect("a freed permit must serve the queued read")
             .unwrap();
-        releases.pop().unwrap().send(()).unwrap();
+        for release in releases {
+            release.send(()).unwrap();
+        }
         for task in tasks {
             task.await.unwrap().unwrap();
         }
-        third.await.unwrap().unwrap();
+        extra.await.unwrap().unwrap();
+        assert!(!readers.inner.pool.lock().unwrap().is_empty());
+        // Quiesce drains pooled connections so backup checkpoint has zero idle readers.
+        let guard = readers.quiesce().await;
+        assert!(readers.inner.pool.lock().unwrap().is_empty());
+        drop(guard);
         drop(writer);
     }
 }

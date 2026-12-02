@@ -52,7 +52,7 @@ pub(super) fn work_scopes(
     scopes
 }
 
-impl JournalAdmissionState {
+impl StoreState {
     pub(crate) fn memory_overview_review_context(
         &self,
         query: &MemoryOverviewQuery,
