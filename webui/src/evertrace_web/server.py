@@ -13,7 +13,7 @@ import time
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 from markupsafe import Markup, escape
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 import uvicorn
 import orjson
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -36,7 +36,7 @@ from .maintenance import (
     read_forget_preview, read_purge_preview, submit_forget_object,
     submit_maintenance_job, submit_purge_repository,
 )
-from .exports import download_export_file, submit_export
+from .exports import open_export_download, submit_export
 
 ROOT = Path(__file__).resolve().parent
 CSP = (
@@ -469,15 +469,23 @@ class App:
             elif path == "/api/export":
                 data = await submit_export(self.backend, payload)
             elif path == "/api/export-download":
-                downloaded = await download_export_file(self.backend, payload)
+                stream = await open_export_download(
+                    self.backend,
+                    payload,
+                    session_active=lambda: self.session is current and self.authenticated(request),
+                )
                 if self.session is not current or not self.authenticated(request):
+                    await stream["chunks"].aclose()
                     return JSONResponse({"error": "session_expired"}, status_code=401)
-                return Response(
-                    content=downloaded["content"],
-                    media_type=downloaded["media_type"],
-                    headers={
-                        "Content-Disposition": f'attachment; filename="{downloaded["file_name"]}"',
-                    },
+                headers = {
+                    "Content-Disposition": f'attachment; filename="{stream["file_name"]}"',
+                }
+                if stream["total_bytes"] is not None:
+                    headers["Content-Length"] = str(stream["total_bytes"])
+                return StreamingResponse(
+                    stream["chunks"],
+                    media_type=stream["media_type"],
+                    headers=headers,
                 )
             elif path == "/api/host-check":
                 data = await submit_host_check(self.backend, payload)

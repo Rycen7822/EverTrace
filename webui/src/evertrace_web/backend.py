@@ -999,7 +999,7 @@ class Backend:
             raise BackendError("invalid_action_response")
         return reply["result"]
 
-    async def export_download(self, export_id, file_name=None, offset=0, length=131_072):
+    async def export_download(self, export_id, file_name=None, offset=0, length=65_536):
         if (
             not isinstance(export_id, str)
             or not export_id.startswith("export-")

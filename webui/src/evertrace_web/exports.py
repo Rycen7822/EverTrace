@@ -1,9 +1,11 @@
-"""Protected export submission and bounded live-permission-rechecked download controller."""
+"""Protected export submission and streaming 64 KiB chunked download controller."""
 
 import base64
+import binascii
 
 from .backend import BackendError, _valid_uuid7, _valid_wire_ref
 
+EXPORT_CHUNK_BYTES = 64 * 1024
 _MAX_DOWNLOAD_BYTES = 160 * 1024 * 1024
 
 
@@ -16,6 +18,19 @@ def valid_export_file_name(value):
         return False
     index = int(value[:2])
     return 1 <= index <= 64 and value[2:] in ("-object.md", "-protected.bin")
+
+
+def _decode_chunk(reply):
+    if (
+        not isinstance(reply, dict)
+        or not isinstance(reply.get("data_base64"), str)
+        or type(reply.get("has_more")) is not bool
+    ):
+        raise BackendError("invalid_read_response")
+    try:
+        return base64.b64decode(reply["data_base64"], validate=True), reply["has_more"]
+    except (binascii.Error, ValueError) as error:
+        raise BackendError("invalid_read_response") from error
 
 
 async def submit_export(backend, payload):
@@ -53,7 +68,7 @@ async def submit_export(backend, payload):
     }
 
 
-async def download_export_file(backend, payload):
+async def open_export_download(backend, payload, *, session_active=None):
     if (
         set(payload) != {"export_id", "file_name"}
         or not valid_export_id(payload["export_id"])
@@ -61,22 +76,47 @@ async def download_export_file(backend, payload):
     ):
         raise BackendError("invalid_input")
     export_id, file_name = payload["export_id"], payload["file_name"]
-    offset = 0
-    chunks = []
-    total_read = 0
-    while True:
-        reply = await backend.export_download(export_id, file_name, offset=offset, length=131_072)
-        chunk = base64.b64decode(reply["data_base64"], validate=True)
-        total_read += len(chunk)
-        if total_read > _MAX_DOWNLOAD_BYTES:
+    # Prefetch chunk 0 before HTTP 200 headers so auth/not_found/conflict errors stay clean JSON responses.
+    first_reply = await backend.export_download(export_id, file_name, offset=0, length=EXPORT_CHUNK_BYTES)
+    first_chunk, initial_more = _decode_chunk(first_reply)
+    total_bytes = first_reply.get("total_bytes")
+    if total_bytes is not None:
+        if type(total_bytes) is not int or total_bytes < 0:
+            raise BackendError("invalid_read_response")
+        if total_bytes > _MAX_DOWNLOAD_BYTES:
             raise BackendError("resource_exhausted")
-        chunks.append(chunk)
-        offset += len(chunk)
-        if not reply["has_more"] or not chunk:
-            break
+        if len(first_chunk) > total_bytes or (not initial_more and len(first_chunk) != total_bytes):
+            raise BackendError("invalid_read_response")
+    if len(first_chunk) > _MAX_DOWNLOAD_BYTES or (initial_more and not first_chunk):
+        raise BackendError("resource_exhausted" if len(first_chunk) > _MAX_DOWNLOAD_BYTES else "invalid_read_response")
+
+    async def chunks():
+        offset = len(first_chunk)
+        has_more = initial_more
+        if first_chunk:
+            yield first_chunk
+        while has_more:
+            if session_active is not None and not session_active():
+                raise BackendError("session_expired")
+            reply = await backend.export_download(
+                export_id, file_name, offset=offset, length=EXPORT_CHUNK_BYTES
+            )
+            if total_bytes is not None and reply.get("total_bytes") not in (None, total_bytes):
+                raise BackendError("conflict")
+            chunk, has_more = _decode_chunk(reply)
+            if not chunk:
+                raise BackendError("invalid_read_response")
+            offset += len(chunk)
+            if offset > _MAX_DOWNLOAD_BYTES:
+                raise BackendError("resource_exhausted")
+            if total_bytes is not None and (offset > total_bytes or (not has_more and offset != total_bytes)):
+                raise BackendError("invalid_read_response")
+            yield chunk
+
     media_type = "text/markdown; charset=utf-8" if file_name.endswith(".md") else "application/octet-stream"
     return {
         "file_name": file_name,
         "media_type": media_type,
-        "content": b"".join(chunks),
+        "total_bytes": total_bytes,
+        "chunks": chunks(),
     }
