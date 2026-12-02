@@ -1924,25 +1924,8 @@ pub enum RetrievalLayer {
     E,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GateStatus {
-    Passed,
-    NotCharacterized,
-    Failed,
-}
-
 pub const fn production_retrieval_layer() -> RetrievalLayer {
     RetrievalLayer::A
-}
-
-pub const fn retrieval_gate(layer: RetrievalLayer) -> GateStatus {
-    match layer {
-        RetrievalLayer::A => GateStatus::Passed,
-        RetrievalLayer::B | RetrievalLayer::C | RetrievalLayer::D | RetrievalLayer::E => {
-            GateStatus::NotCharacterized
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

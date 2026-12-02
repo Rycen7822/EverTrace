@@ -767,7 +767,6 @@ fn source_kind(kind: EvidenceSourceKind) -> &'static str {
         EvidenceSourceKind::CodexHook => "codex_hook",
         EvidenceSourceKind::CodexExecJsonl => "codex_exec_jsonl",
         EvidenceSourceKind::CodexSessionJsonl => "codex_session_jsonl",
-        EvidenceSourceKind::HermesSession => "hermes_session",
         EvidenceSourceKind::Other => "other",
     }
 }

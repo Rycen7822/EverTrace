@@ -37,8 +37,8 @@ pub use git_probe::{
     ProbeField, ProbeLimits, ProbeOmission, RecoveryGitCaptureEvidence, RecoveryGitCaptureItem,
     RecoveryGitCaptureOmission, RepositoryProbeError, WorktreeAdminEntry,
     probe_affected_path_git_proof_pinned, probe_is_ancestor, probe_patch_equivalence,
-    probe_recovery_capture, probe_recovery_capture_scoped, probe_recovery_capture_scoped_pinned,
-    probe_repository, probe_repository_pinned, remote_fingerprint,
+    probe_recovery_capture_scoped_pinned, probe_repository, probe_repository_pinned,
+    remote_fingerprint,
 };
 pub(crate) use git_probe::{
     WorkspaceGitLocation, probe_repository_identity, workspace_git_location,
@@ -46,10 +46,9 @@ pub(crate) use git_probe::{
 pub use integration::{IntegrationEvidence, resolve_integration};
 pub use resolver::{
     PathHint, RepositoryResolution, RepositoryResolveError, RepositoryResolveInput, ResolutionKind,
-    correct_transition, resolve_repository, resolve_repository_source_start,
+    resolve_repository, resolve_repository_source_start,
 };
 pub use session_catalog::{
-    SessionCatalogObservationError, observe_native_session_catalog_root,
-    observe_session_catalog_report, observe_session_catalog_root, observe_session_source_report,
-    read_native_repository_trust, read_report_repository_trust,
+    SessionCatalogObservationError, observe_session_catalog_report, observe_session_source_report,
+    read_report_repository_trust,
 };

@@ -92,10 +92,6 @@ const SYSTEM_PROMPT: &str = concat!(
     r##"constraint_value={"kind":"text","value":string}|{"kind":"boolean","value":boolean}"##,
 );
 
-pub fn canonical_system_prompt() -> &'static str {
-    SYSTEM_PROMPT
-}
-
 pub(crate) fn source_method_prompt() -> String {
     let shapes = SYSTEM_PROMPT
         .lines()

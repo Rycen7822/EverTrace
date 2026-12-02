@@ -277,15 +277,6 @@ impl ConfigReloadService {
         Ok((source, hash))
     }
 
-    pub async fn write_optimistic(
-        &self,
-        source: &str,
-        expected_hash: &str,
-    ) -> Result<ConfigReloadResult, ConfigReloadError> {
-        self.write_optimistic_with_source(source, expected_hash, ConfigReloadSource::Cli, None)
-            .await
-    }
-
     pub async fn write_optimistic_with_source(
         &self,
         source: &str,
@@ -463,10 +454,7 @@ impl ConfigReloadService {
         };
         let bytes = input?;
         let candidate = Arc::new(candidate);
-        if candidate.config().runtime.data_dir != old.config().runtime.data_dir
-            || candidate.config().runtime.background_workers
-                != old.config().runtime.background_workers
-        {
+        if candidate.config().runtime.data_dir != old.config().runtime.data_dir {
             self.audit(
                 &candidate,
                 old.hash(),

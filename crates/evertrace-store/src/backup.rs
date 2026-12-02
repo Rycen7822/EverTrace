@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     JournalPayload, ObjectDeletionCurrentView, ProjectionSnapshot, RuntimeSchedulerView,
-    ScopePurgeCurrentView, StoreError, command::WatermarkKind,
+    ScopePurgeCurrentView, StoreError,
 };
 
 pub const QUIESCED_BACKUP_CREATE_JOB_KIND: &str = "quiesced_backup_create_v1";
@@ -52,10 +52,6 @@ pub struct BackupFileManifest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupTableState {
-    /// Reserved native table version (`None` for the SQLite journal, objects,
-    /// relations and search families, which report their committed checkpoint
-    /// and actual projection generation).
-    pub version: Option<u64>,
     pub checkpoint: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_generation: Option<u64>,
@@ -81,22 +77,22 @@ impl BackupTableStates {
 
     pub(crate) fn validate(&self, frontier: u64) -> bool {
         self.profile().is_ok()
-            && self.journal.version.is_none()
             && self.journal.checkpoint == frontier
             && self.journal.projection_generation.is_none()
-            && self.objects.version.is_none()
             && self.objects.checkpoint == frontier
             && self.objects.projection_generation.is_some()
             && [&self.relations, &self.search]
                 .into_iter()
                 .flatten()
                 .all(|table| table.checkpoint <= frontier)
-            && self.relations.as_ref().is_none_or(|table| {
-                table.version.is_none() && table.projection_generation.is_some()
-            })
-            && self.search.as_ref().is_none_or(|table| {
-                table.version.is_none() && table.projection_generation.is_some()
-            })
+            && self
+                .relations
+                .as_ref()
+                .is_none_or(|table| table.projection_generation.is_some())
+            && self
+                .search
+                .as_ref()
+                .is_none_or(|table| table.projection_generation.is_some())
     }
 
     /// The physical store sources of the current v4 format below `store/`:
@@ -1156,7 +1152,7 @@ pub(crate) fn copy_restore_candidate(
     destination: &Path,
     destination_root: &evertrace_capture::ConfinedRoot,
 ) -> Result<(), BackupError> {
-    copy_verified_candidate(verification, destination, destination_root, false)
+    copy_verified_candidate(verification, destination, destination_root)
 }
 
 /// Ephemeral use of the same file manifest and streaming checksum algorithm:
@@ -1206,7 +1202,6 @@ fn copy_verified_candidate(
     verification: &BackupVerification,
     destination: &Path,
     destination_root: &evertrace_capture::ConfinedRoot,
-    native_only: bool,
 ) -> Result<(), BackupError> {
     destination_root
         .revalidate_stable()
@@ -1215,15 +1210,7 @@ fn copy_verified_candidate(
         .map_err(|_| BackupError::IdentityChanged)?;
     for entry in &verification.manifest.files {
         let relative = strict_relative(&entry.relative_path)?;
-        let output_relative = if native_only {
-            let Ok(native) = relative.strip_prefix("store") else {
-                continue;
-            };
-            native
-        } else {
-            relative.as_path()
-        };
-        let output_path = destination.join(output_relative);
+        let output_path = destination.join(&relative);
         if entry.kind == BackupFileKind::Directory {
             ensure_staging_parents(destination, &output_path)?;
             continue;
@@ -1258,18 +1245,15 @@ fn copy_verified_candidate(
         }
         output.sync_all().map_err(|_| BackupError::Io)?;
     }
-    if !native_only {
-        let manifest =
-            serde_json::to_vec(&verification.manifest).map_err(|_| BackupError::Corrupt)?;
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(destination.join(MANIFEST_NAME))
-            .map_err(|_| BackupError::Io)?;
-        output.write_all(&manifest).map_err(|_| BackupError::Io)?;
-        output.sync_all().map_err(|_| BackupError::Io)?;
-    }
+    let manifest = serde_json::to_vec(&verification.manifest).map_err(|_| BackupError::Corrupt)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination.join(MANIFEST_NAME))
+        .map_err(|_| BackupError::Io)?;
+    output.write_all(&manifest).map_err(|_| BackupError::Io)?;
+    output.sync_all().map_err(|_| BackupError::Io)?;
     source_root
         .revalidate_stable()
         .map_err(|_| BackupError::IdentityChanged)?;
@@ -1441,22 +1425,18 @@ pub(crate) async fn read_verified_store_tables(
     let (object_checkpoint, object_generation) = verified.object_checkpoint;
     let actual = BackupTableStates {
         journal: BackupTableState {
-            version: None,
             checkpoint: journal_checkpoint,
             projection_generation: None,
         },
         objects: BackupTableState {
-            version: None,
             checkpoint: object_checkpoint,
             projection_generation: Some(object_generation),
         },
         relations: Some(BackupTableState {
-            version: None,
             checkpoint: verified.relation_checkpoint.0,
             projection_generation: Some(verified.relation_checkpoint.1),
         }),
         search: Some(BackupTableState {
-            version: None,
             checkpoint: verified.search_checkpoint.0,
             projection_generation: Some(verified.search_checkpoint.1),
         }),
@@ -1585,7 +1565,6 @@ fn backup_watermarks(
     snapshot: &ProjectionSnapshot,
 ) -> Result<(Vec<BackupSourceWatermark>, u64), BackupError> {
     let mut source = Vec::new();
-    let mut outbox = 0_u64;
     for row in snapshot.data_rows() {
         if row.row_class != Some(crate::ObjectRowClass::Runtime)
             || crate::session_import::restore_current(row)
@@ -1600,21 +1579,13 @@ fn backup_watermarks(
         let payload: JournalPayload =
             serde_json::from_str(json).map_err(|_| BackupError::Corrupt)?;
         payload.validate().map_err(map_store)?;
-        match payload {
-            JournalPayload::SourceIngestWatermark(value) => {
-                source.push(BackupSourceWatermark {
-                    source_instance_id: value.source_instance_id,
-                    source_revision: value.source_revision,
-                    source_sequence: value.source_sequence,
-                    confirmed_prefix_digest: value.confirmed_prefix_digest,
-                });
-            }
-            JournalPayload::WatermarkAdvanced(value)
-                if value.kind == WatermarkKind::RuntimeOutbox =>
-            {
-                outbox = outbox.max(value.value);
-            }
-            _ => {}
+        if let JournalPayload::SourceIngestWatermark(value) = payload {
+            source.push(BackupSourceWatermark {
+                source_instance_id: value.source_instance_id,
+                source_revision: value.source_revision,
+                source_sequence: value.source_sequence,
+                confirmed_prefix_digest: value.confirmed_prefix_digest,
+            });
         }
     }
     source.sort();
@@ -1624,7 +1595,7 @@ fn backup_watermarks(
     }) {
         return Err(BackupError::Corrupt);
     }
-    Ok((source, outbox))
+    Ok((source, 0))
 }
 
 fn validate_hook_boundary(boundary: &BackupHookBoundary) -> Result<(), BackupError> {

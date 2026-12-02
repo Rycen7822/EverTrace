@@ -219,7 +219,6 @@ pub struct ConfigFile {
 pub struct RuntimeConfig {
     pub data_dir: String,
     pub log_level: LogLevel,
-    pub background_workers: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -235,7 +234,6 @@ pub struct DreamingConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProcedureConfig {
-    pub auto_publish_full: bool,
     pub include_probationary: bool,
     pub stable_min_outcome_supported: u32,
 }
@@ -259,7 +257,6 @@ pub struct SearchConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct SessionImportConfig {
     pub historical_metadata_backfill: bool,
-    pub max_concurrent_body_imports: u8,
     pub max_body_import_mib_per_run: u32,
 }
 
@@ -303,7 +300,6 @@ impl Default for RuntimeConfig {
         Self {
             data_dir: "~/.local/share/evertrace".to_owned(),
             log_level: LogLevel::Info,
-            background_workers: 2,
         }
     }
 }
@@ -323,7 +319,6 @@ impl Default for DreamingConfig {
 impl Default for ProcedureConfig {
     fn default() -> Self {
         Self {
-            auto_publish_full: true,
             include_probationary: true,
             stable_min_outcome_supported: 3,
         }
@@ -353,7 +348,6 @@ impl Default for SessionImportConfig {
     fn default() -> Self {
         Self {
             historical_metadata_backfill: true,
-            max_concurrent_body_imports: 1,
             max_body_import_mib_per_run: 256,
         }
     }
@@ -459,71 +453,11 @@ impl Default for EffectiveConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChangeClass {
-    HotReload,
-    RestartRequired,
-}
-
-pub const RESTART_REQUIRED_FIELDS: [&str; 2] = ["runtime.data_dir", "runtime.background_workers"];
-
-pub fn classify_change(field: &str) -> Option<ChangeClass> {
-    if RESTART_REQUIRED_FIELDS.contains(&field) {
-        return Some(ChangeClass::RestartRequired);
-    }
-    match field {
-        "runtime.log_level"
-        | "dreaming.idle_enabled"
-        | "dreaming.idle_after"
-        | "dreaming.integrity_sweep_interval"
-        | "dreaming.max_llm_tasks_per_run"
-        | "dreaming.max_wall_time"
-        | "procedure.auto_publish_full"
-        | "procedure.include_probationary"
-        | "procedure.stable_min_outcome_supported"
-        | "global_promotion.atom"
-        | "global_promotion.procedure"
-        | "global_promotion.core_membership"
-        | "search.search_token_budget"
-        | "search.get_token_budget"
-        | "session_import.historical_metadata_backfill"
-        | "session_import.max_concurrent_body_imports"
-        | "session_import.max_body_import_mib_per_run"
-        | "capture.preview_bytes"
-        | "capture.inline_payload_bytes"
-        | "recovery.capture_timeout"
-        | "recovery.max_bundle_mib"
-        | "recovery.max_untracked_file_mib"
-        | "recovery.max_untracked_total_mib"
-        | "llm.enabled"
-        | "llm.provider"
-        | "llm.base_url"
-        | "llm.model"
-        | "llm.api_key_env"
-        | "llm.timeout"
-        | "llm.max_concurrency"
-        | "llm.episode_enrichment"
-        | "llm.max_episode_enrichments"
-        | "llm.daily_input_token_budget"
-        | "llm.daily_output_token_budget"
-        | "llm.daily_call_budget"
-        | "llm.daily_wall_time_budget"
-        | "llm.unlimited_token_budget" => Some(ChangeClass::HotReload),
-        _ => None,
-    }
-}
-
 fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
     if config.config_version != 1 {
         return Err(ConfigError::InvalidField("config_version"));
     }
     validate_data_dir(&config.runtime.data_dir)?;
-    range_u64(
-        u64::from(config.runtime.background_workers),
-        1,
-        8,
-        "runtime.background_workers",
-    )?;
     range_duration(
         config.dreaming.idle_after,
         300,
@@ -564,12 +498,6 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
         0,
         2_400,
         "search.get_token_budget",
-    )?;
-    range_u64(
-        u64::from(config.session_import.max_concurrent_body_imports),
-        1,
-        4,
-        "session_import.max_concurrent_body_imports",
     )?;
     range_u64(
         u64::from(config.session_import.max_body_import_mib_per_run),

@@ -208,24 +208,6 @@ pub struct JobTerminalAudit {
     pub result_ref: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WatermarkKind {
-    ObjectsProjection,
-    RuntimeJobs,
-    RuntimeOutbox,
-}
-
-impl WatermarkKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ObjectsProjection => "objects_projection",
-            Self::RuntimeJobs => "runtime_jobs",
-            Self::RuntimeOutbox => "runtime_outbox",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventScope {
@@ -301,13 +283,6 @@ pub struct JobLease {
     pub target_generation: u64,
     pub attempt: u32,
     pub lease_until_us: i64,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct WatermarkAdvanced {
-    pub kind: WatermarkKind,
-    pub value: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -598,7 +573,6 @@ pub enum JournalPayload {
     OutboxEnqueued(OutboxEntry),
     JobState(DurableJob),
     JobLease(JobLease),
-    WatermarkAdvanced(WatermarkAdvanced),
     ConfigAudit(ConfigAudit),
     StaleGenerationAudit(StaleGenerationAudit),
     SourceRevisionRecorded(SourceRevisionRecorded),
@@ -691,7 +665,6 @@ impl JournalPayload {
             Self::OutboxEnqueued(_) => "outbox_enqueued_v1",
             Self::JobState(_) => "job_state_v1",
             Self::JobLease(_) => "job_lease_v1",
-            Self::WatermarkAdvanced(_) => "watermark_advanced_v1",
             Self::ConfigAudit(_) => "config_audit_v1",
             Self::StaleGenerationAudit(_) => "stale_generation_audit_v1",
             Self::SourceRevisionRecorded(_) => "source_revision_recorded_v1",
@@ -751,9 +724,9 @@ impl JournalPayload {
 
     pub const fn record_class(&self) -> RecordClass {
         match self {
-            Self::MigrationApplied(_)
-            | Self::WatermarkAdvanced(_)
-            | Self::EvidenceSurfaceRecorded(_) => RecordClass::ProjectionControl,
+            Self::MigrationApplied(_) | Self::EvidenceSurfaceRecorded(_) => {
+                RecordClass::ProjectionControl
+            }
             Self::SourceRevisionRecorded(_)
             | Self::SourceReceiptRecorded(_)
             | Self::SourceObservationRecorded(_)
@@ -821,7 +794,6 @@ impl JournalPayload {
                 }
                 Ok(())
             }
-            Self::WatermarkAdvanced(_) => Ok(()),
             Self::ConfigAudit(value) => {
                 if value.config_version == 0 {
                     return Err(StoreError::InvalidInput);
@@ -1107,13 +1079,6 @@ impl JournalPayload {
                         "lease_until_us",
                         CanonicalValue::Integer(i128::from(value.lease_until_us)),
                     ),
-                ],
-            ),
-            Self::WatermarkAdvanced(value) => tagged(
-                "watermark_advanced",
-                vec![
-                    ("kind", text(value.kind.as_str())),
-                    ("value", integer(value.value)),
                 ],
             ),
             Self::ConfigAudit(value) => {

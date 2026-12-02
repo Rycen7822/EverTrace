@@ -22,10 +22,6 @@ pub mod session_import;
 pub(crate) mod sqlite_state;
 pub mod vector_index;
 
-/// Existing qualification fixtures and fault injection; not a product API.
-#[cfg(feature = "test-utils")]
-pub mod test_support;
-
 pub mod writer;
 
 pub use backup::{

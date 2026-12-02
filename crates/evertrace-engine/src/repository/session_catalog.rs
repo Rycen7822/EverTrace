@@ -7,7 +7,6 @@ use std::{
 use evertrace_capture::{ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
 use evertrace_codex::{
     adapter_manifest::{AdapterKind, SessionCatalogRootKind},
-    binding::NativeToolUse,
     capability::CanaryStatus,
     policy::{RepositoryTrustResult, RepositoryTrustState, parse_repository_trust},
     probe::{
@@ -17,9 +16,8 @@ use evertrace_codex::{
     source_catalog::CODEX_ELIGIBLE_EVENT_MANIFEST,
     source_catalog::qualify_requested_session_root,
 };
-use evertrace_domain::{ids::WorktreeId, repository::WorktreeLifecycle};
+use evertrace_domain::ids::WorktreeId;
 use evertrace_store::repository::RepositoryCurrentView;
-use serde_json::Value;
 use thiserror::Error;
 
 pub(crate) const SESSION_ROOT_PROBE_BUDGET: Duration = Duration::from_millis(50);
@@ -69,39 +67,10 @@ pub enum SessionCatalogObservationError {
     UnsafeIdentity,
 }
 
-/// Derives transient session-root evidence from the host-authored native hook
-/// envelope. The transcript is opened through the capture crate's confined,
-/// no-follow reader. Only its bounded first metadata record is decoded;
-/// session body records do not become root authority.
-pub fn observe_native_session_catalog_root(
-    native_input: &[u8],
-) -> Result<SessionCatalogRootEvidence, SessionCatalogObservationError> {
-    observe_native_session_catalog_root_at(native_input, Instant::now() + SESSION_ROOT_PROBE_BUDGET)
-        .map(|(evidence, _)| evidence)
-}
-
-fn observe_native_session_catalog_root_at(
-    native_input: &[u8],
-    deadline: Instant,
-) -> Result<(SessionCatalogRootEvidence, PathBuf), SessionCatalogObservationError> {
-    let input = NativeToolUse::<Value>::from_json(native_input)
-        .map_err(|_| SessionCatalogObservationError::InvalidNativeInput)?;
-    input
-        .validate_host_fields()
-        .map_err(|_| SessionCatalogObservationError::InvalidNativeInput)?;
-    observe_session_catalog_root_at(
-        input.transcript_path.as_deref(),
-        &input.session_id,
-        &input.tool_use_id,
-        input.agent_id.as_deref(),
-        deadline,
-    )
-}
-
 /// Validates the host-authored fields carried by the existing MCP binding
 /// request. The daemon, rather than the Hook, derives the transient root
 /// evidence and authority verdict.
-pub fn observe_session_catalog_root(
+fn observe_session_catalog_root(
     transcript_path: Option<&str>,
     session_id: &str,
     tool_use_id: &str,
@@ -278,82 +247,6 @@ fn observe_session_source_root_at(
         evidence_refs: vec![source_reference.to_owned()],
     };
     Ok((evidence, root))
-}
-
-/// Reads the current Codex trust entry for one worktree already resolved from
-/// the authoritative current projection. Every call revalidates the native
-/// transcript root and config file under one monotonic deadline; failures are
-/// deliberately collapsed to an authority-free `Unknown` result.
-pub fn read_native_repository_trust(
-    native_input: &[u8],
-    current: &RepositoryCurrentView,
-    worktree_id: WorktreeId,
-) -> RepositoryTrustResult {
-    let unknown = || RepositoryTrustResult {
-        state: RepositoryTrustState::Unknown,
-        canonical_repository_path: None,
-        evidence_refs: Vec::new(),
-    };
-    let deadline = Instant::now() + SESSION_ROOT_PROBE_BUDGET;
-    let Ok((root_evidence, sessions_root)) =
-        observe_native_session_catalog_root_at(native_input, deadline)
-    else {
-        return unknown();
-    };
-    let Some(worktree) = current.worktrees.get(&worktree_id) else {
-        return unknown();
-    };
-    if worktree.lifecycle != WorktreeLifecycle::Active || worktree.validate().is_err() {
-        return unknown();
-    }
-    let Some(path) = worktree.current_path.as_deref() else {
-        return unknown();
-    };
-    let Some(adapter_root) = sessions_root.parent() else {
-        return unknown();
-    };
-    let Ok(confined) = ConfinedRoot::open_external_source(adapter_root) else {
-        return unknown();
-    };
-    let Ok(config) = confined.read(
-        Path::new("config.toml"),
-        ConfinedReadLimits {
-            single_file_remaining: 256 * 1024,
-            untracked_total_remaining: 256 * 1024,
-            bundle_remaining: 256 * 1024,
-            deadline,
-        },
-    ) else {
-        return unknown();
-    };
-    let Ok(metadata) = std::fs::symlink_metadata(adapter_root.join("config.toml")) else {
-        return unknown();
-    };
-    let Ok(process) = std::fs::metadata("/proc/self") else {
-        return unknown();
-    };
-    if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != process.uid()
-        || metadata.permissions().mode() & 0o022 != 0
-        || metadata.dev() != config.identity.device
-        || metadata.ino() != config.identity.inode
-        || metadata.size() != config.identity.size
-        || confined.revalidate().is_err()
-    {
-        return unknown();
-    }
-    let Ok(state) = parse_repository_trust(&config.bytes, path) else {
-        return unknown();
-    };
-    if state == RepositoryTrustState::Unknown {
-        return unknown();
-    }
-    RepositoryTrustResult {
-        state,
-        canonical_repository_path: Some(path.to_owned()),
-        evidence_refs: root_evidence.evidence_refs,
-    }
 }
 
 /// Revalidates repository trust from the daemon's current observed-host

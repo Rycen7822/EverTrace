@@ -26,7 +26,6 @@ use crate::{
         ReconciliationFrontier,
     },
     query::L0002ProjectionWorker,
-    search::SEARCH_TABLE,
     sqlite_state::{SqliteHandle, SqliteStamp, SqliteState},
 };
 
@@ -1139,22 +1138,18 @@ impl JournalWriter {
         };
         Ok(crate::BackupTableStates {
             journal: crate::BackupTableState {
-                version: None,
                 checkpoint: stamp.frontier,
                 projection_generation: None,
             },
             objects: crate::BackupTableState {
-                version: None,
                 checkpoint: stamp.object_checkpoint,
                 projection_generation: Some(stamp.object_generation),
             },
             relations: Some(crate::BackupTableState {
-                version: None,
                 checkpoint: stamp.relation_checkpoint,
                 projection_generation: Some(relation_generation),
             }),
             search: Some(crate::BackupTableState {
-                version: None,
                 checkpoint: search_checkpoint,
                 projection_generation: Some(search_generation),
             }),
@@ -1657,17 +1652,6 @@ impl JournalWriter {
             return Ok(None);
         }
         Ok(view)
-    }
-
-    pub async fn memories_current_context(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<crate::projections::MemoriesCurrentContext, StoreError> {
-        self.validated_current_read(|state, stamp| {
-            state.memories_current_context(after, limit, stamp.has_failed_job)
-        })
-        .await
     }
 
     /// One bounded scope candidate cohort at the canonical writer binding; no presentation or diagnostics.
@@ -3300,7 +3284,7 @@ impl JournalWriter {
         })
     }
 
-    pub async fn historical_cas_refs_intersect(
+    pub(crate) async fn historical_cas_refs_intersect(
         &self,
         candidates: &std::collections::BTreeSet<String>,
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
@@ -3434,14 +3418,6 @@ impl JournalWriter {
 
     pub async fn search_rows(&self) -> Result<Vec<crate::SearchProjectionRow>, StoreError> {
         self.lock_sqlite()?.search_rows()
-    }
-
-    /// Logical derived search family name after verifying SQLite `search_fts` exists.
-    pub async fn table_names(&self) -> Result<Vec<String>, StoreError> {
-        if !self.lock_sqlite()?.search_fts_present()? {
-            return Err(StoreError::StoreCorrupt);
-        }
-        Ok(vec![SEARCH_TABLE.to_owned()])
     }
 }
 
@@ -4519,9 +4495,6 @@ mod tests {
         let capture = writer.capture_current_context(None, None, 8).await.unwrap();
         assert_eq!(capture.frontier, committed.last_seq);
         assert!(capture.items.is_empty());
-        let memories = writer.memories_current_context(None, 8).await.unwrap();
-        assert_eq!(memories.frontier, committed.last_seq);
-        assert!(memories.items.is_empty());
         let inbox = writer.inbox_current_context(None, 8, 64).await.unwrap();
         assert_eq!(inbox.frontier, committed.last_seq);
         assert!(inbox.items.is_empty());
@@ -4568,10 +4541,6 @@ mod tests {
             .unwrap();
         assert!(matches!(
             writer.inbox_current_context(None, 8, 64).await,
-            Err(StoreError::StoreCorrupt)
-        ));
-        assert!(matches!(
-            writer.memories_current_context(None, 8).await,
             Err(StoreError::StoreCorrupt)
         ));
         assert!(

@@ -338,7 +338,9 @@ async fn resolved_successor_replay_projection_restart_and_four_tables_are_closed
 
     let projected = writer.project().await.unwrap();
     let binding_view = WorkBindingCurrentView::from_snapshot(&projected).unwrap();
-    let first_context = binding_view.active_context(operation_id).unwrap();
+    let first_context = evertrace_domain::work::ActiveWorkContext::from_current(
+        &binding_view.bindings[&operation_id],
+    );
     assert!(first_context.is_resolved());
     assert_eq!(first_context.operation_id, operation_id);
     assert_eq!(first_context.task_id, Some(task.task_id));
@@ -389,17 +391,13 @@ async fn resolved_successor_replay_projection_restart_and_four_tables_are_closed
         WorkBindingCurrentView::from_snapshot(&forked),
         Err(StoreError::StoreCorrupt)
     );
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
     drop(writer);
     let writer = JournalWriter::open(&root).await.unwrap();
     let restart_snapshot = writer.project().await.unwrap();
     let restarted = WorkBindingCurrentView::from_snapshot(&restart_snapshot).unwrap();
     assert_eq!(
-        restarted.active_context(operation_id),
-        view.active_context(operation_id)
+        evertrace_domain::work::ActiveWorkContext::from_current(&restarted.bindings[&operation_id]),
+        evertrace_domain::work::ActiveWorkContext::from_current(&view.bindings[&operation_id])
     );
 }
 

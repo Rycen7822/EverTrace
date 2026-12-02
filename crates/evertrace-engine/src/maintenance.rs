@@ -184,14 +184,6 @@ pub(crate) fn freeze_hook_backup(
     })
 }
 
-/// Uses no daemon, worker, provider or host-installation side effect.
-pub async fn upgrade_offline(
-    data_dir: &Path,
-) -> Result<evertrace_store::restore::NativeUpgradeOutcome, evertrace_store::restore::RestoreError>
-{
-    evertrace_store::restore::upgrade_native(data_dir).await
-}
-
 pub struct PackageUpgradeCheck {
     pub backup: std::path::PathBuf,
     pub migrated: bool,
@@ -473,10 +465,6 @@ where
     let preflight_original_ok = preflight.revalidate_original().is_ok();
     let result: Result<PackageUpgradeCheck, RestoreError> = async {
         let generation = preflight.generation();
-        if let Err(error) = evertrace_store::restore::upgrade_native(data_dir).await {
-            may_resume = preflight.revalidate_original().is_ok();
-            return Err(error);
-        }
         let mut scratch = match PackageCheckScratch::create(data_dir) {
             Ok(scratch) => scratch,
             Err(error) => {

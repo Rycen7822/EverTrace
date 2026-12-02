@@ -416,10 +416,6 @@ async fn current_projection_rebuild_no_delta_relations_and_table_boundary_hold()
             .iter()
             .any(|row| { row.kind == CaptureRelationKind::ExecutionLaneToCaptureReceipt })
     );
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
 }
 
 fn limits() -> SpoolLimits {

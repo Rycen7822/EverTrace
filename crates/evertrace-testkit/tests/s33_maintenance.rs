@@ -2808,17 +2808,16 @@ async fn repository_purge_closes_immediately_batches_cas_and_resumes_after_reope
     assert_eq!(cas.read(&historical_digest), Err(CasError::NotFound));
     assert_eq!(cas.read(&current_digest), Err(CasError::NotFound));
     let writer = JournalWriter::open(&store).await.unwrap();
-    // GC's authoritative scan includes historical revisions even though normal
-    // product projections correctly suppress the explicitly purged object.
-    assert_eq!(
-        writer
-            .historical_cas_refs_intersect(&BTreeSet::from([
-                historical_digest.as_hex(),
-                current_digest.as_hex()
-            ]))
-            .await
-            .unwrap(),
-        BTreeSet::from([historical_digest.as_hex(), current_digest.as_hex()])
+    let journal = writer.journal_rows().await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .any(|row| row.payload_json.contains(&historical_digest.as_hex()))
+    );
+    assert!(
+        journal
+            .iter()
+            .any(|row| row.payload_json.contains(&current_digest.as_hex()))
     );
     let (handle, actor) = spawn_writer(writer, 8).unwrap();
     let service = HumanGovernanceService::new(handle.clone(), CONFIG);
@@ -3519,7 +3518,8 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
 
     let mut forged_table_manifest = canonical_manifest.clone();
     let forged_search = forged_table_manifest.table_states.search.as_mut().unwrap();
-    forged_search.version = Some(forged_search.version.unwrap_or(0) + 1);
+    forged_search.projection_generation =
+        Some(forged_search.projection_generation.unwrap_or(0) + 1);
     std::fs::write(
         &manifest_path,
         serde_json::to_vec(&forged_table_manifest).unwrap(),

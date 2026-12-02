@@ -61,26 +61,3 @@ impl fmt::Display for ErrorCode {
         formatter.write_str(self.as_str())
     }
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PublicError {
-    code: ErrorCode,
-}
-
-impl PublicError {
-    pub const fn new(code: ErrorCode) -> Self {
-        Self { code }
-    }
-
-    pub const fn code(self) -> ErrorCode {
-        self.code
-    }
-}
-
-impl fmt::Display for PublicError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.code.fmt(formatter)
-    }
-}
-
-impl std::error::Error for PublicError {}

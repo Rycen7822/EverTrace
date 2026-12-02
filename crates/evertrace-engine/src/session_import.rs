@@ -1699,7 +1699,8 @@ impl SessionImportAdminService {
     }
 }
 
-pub fn catalog_codex_sessions(
+#[cfg(test)]
+fn catalog_codex_sessions(
     report: &HostProbeReport,
     requested_root: &Path,
     repositories: &RepositoryCurrentView,

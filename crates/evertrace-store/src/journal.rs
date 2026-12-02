@@ -3,9 +3,8 @@ use std::collections::BTreeMap;
 use evertrace_domain::ids::CommandId;
 
 use crate::command::{
-    EventScope, JournalCommand, JournalEventDraft, JournalPayload, ObjectFamily, PreparedCommand,
-    PreparedEvent, RecordClass, SourceKind, StoreError, prepare_command,
-    recall_retirement_body_len,
+    EventScope, JournalCommand, JournalEventDraft, JournalPayload, PreparedCommand, PreparedEvent,
+    RecordClass, SourceKind, StoreError, prepare_command, recall_retirement_body_len,
 };
 
 pub const JOURNAL_TABLE: &str = "evertrace_journal";
@@ -20,14 +19,10 @@ pub struct JournalRow {
     pub seq: u64,
     pub event_type: String,
     pub record_class: RecordClass,
-    pub object_family: Option<ObjectFamily>,
-    pub object_id: Option<String>,
-    pub revision_id: Option<String>,
     pub scope: EventScope,
     pub occurred_at_us: i64,
     pub ingested_at_us: i64,
     pub source_kind: SourceKind,
-    pub source_ref_json: Option<String>,
     pub payload_schema: u16,
     pub payload_json: String,
     pub content_hash: [u8; 32],
@@ -48,13 +43,6 @@ impl JournalRow {
     }
 
     pub(crate) fn draft(&self) -> Result<JournalEventDraft, StoreError> {
-        if self.object_family.is_some()
-            || self.object_id.is_some()
-            || self.revision_id.is_some()
-            || self.source_ref_json.is_some()
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
         Ok(JournalEventDraft {
             occurred_at_us: self.occurred_at_us,
             source_kind: self.source_kind,
@@ -213,14 +201,10 @@ fn row_from_prepared(
         seq,
         event_type: event.event_type.into(),
         record_class: event.record_class,
-        object_family: None,
-        object_id: None,
-        revision_id: None,
         scope: event.draft.scope.clone(),
         occurred_at_us: event.draft.occurred_at_us,
         ingested_at_us,
         source_kind: event.draft.source_kind,
-        source_ref_json: None,
         payload_schema: event.payload_schema,
         payload_json: event.payload_json.clone(),
         content_hash: event.content_hash,

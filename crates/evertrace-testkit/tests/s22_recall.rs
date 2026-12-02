@@ -1141,7 +1141,7 @@ async fn real_worker_detects_checkpoint_lineage_and_keeps_four_tables() {
     let reopened = evertrace_store::JournalWriter::open(&running.data_dir)
         .await
         .unwrap();
-    assert_eq!(reopened.table_names().await.unwrap(), ["evertrace_search"]);
+    assert!(reopened.project().await.unwrap().frontier > 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

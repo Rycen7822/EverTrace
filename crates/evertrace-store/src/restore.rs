@@ -5,46 +5,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug)]
-pub enum NativeUpgradeOutcome {
-    Empty,
-    Noop,
-}
-
-/// Offline store verification under the continuously held sibling writer lock.
-/// A current v4 store is opened so normal startup can catch up any derived
-/// projection lag, then closed and verified; an empty state root returns `Empty`.
-pub async fn upgrade_native(data_dir: &Path) -> Result<NativeUpgradeOutcome, RestoreError> {
-    let lock = crate::SiblingWriterLock::acquire(data_dir)?;
-    let parent = evertrace_capture::ConfinedRoot::open_owned_private(data_dir)
-        .map_err(|_| RestoreError::Io)?;
-    let canonical = crate::connection::native_root(data_dir);
-    let canonical_exists = match std::fs::symlink_metadata(&canonical) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return Err(RestoreError::Io),
-    };
-    if !canonical_exists {
-        return Ok(NativeUpgradeOutcome::Empty);
-    }
-    let canonical_custody = evertrace_capture::ConfinedRoot::open_owned_private(&canonical)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let user_version = crate::sqlite_state::inspect_sqlite_user_version(&canonical)?;
-    if user_version != Some(crate::sqlite_state::USER_VERSION) {
-        return Err(StoreError::StoreCorrupt.into());
-    }
-    let closed = close_live_native_for_verification(data_dir, lock).await?;
-    verify_package_native(&canonical, &data_dir.join("cas")).await?;
-    parent
-        .revalidate_stable()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    canonical_custody
-        .revalidate_stable()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    drop(closed);
-    Ok(NativeUpgradeOutcome::Noop)
-}
-
 /// Recover the live source through normal startup, then keep its lock while
 /// the closed store undergoes the same strict checks as a candidate.
 async fn close_live_native_for_verification(
@@ -71,10 +31,9 @@ pub(crate) async fn verify_native_store_tables(
             .states
             .relations
             .as_ref()
-            .is_none_or(|relations| relations.checkpoint != frontier || relations.version.is_some())
+            .is_none_or(|relations| relations.checkpoint != frontier)
         || verified.states.search.as_ref().is_none_or(|search| {
             search.checkpoint != frontier
-                || search.version.is_some()
                 || !search
                     .projection_generation
                     .is_some_and(crate::search::supported_search_input_generation)
@@ -1325,61 +1284,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn current_store_upgrade_is_unchanged() {
+    async fn live_resume_recovers_valid_projection_lag() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         current_store(&data).await;
-        let outcome = upgrade_native(&data).await.unwrap();
-        assert!(matches!(outcome, NativeUpgradeOutcome::Noop));
-    }
-
-    #[tokio::test]
-    async fn live_upgrade_and_resume_recover_valid_projection_lag() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().join("data");
-        current_store(&data).await;
-        for resume in [false, true] {
-            let mut writer = crate::JournalWriter::open(&data).await.unwrap();
-            let command = crate::JournalCommand::new(
-                CommandId::new_v7(),
-                vec![JournalEventDraft::runtime(
-                    1,
-                    [1; 32],
-                    "projection-lag-test",
-                    JournalPayload::DirtyTarget(crate::DirtyTarget {
-                        target_kind: crate::DirtyTargetKind::ObjectsProjection,
-                        target_id: "objects".into(),
-                        algorithm_revision: "projection-lag-test".into(),
-                        source_watermark: 1,
-                    }),
-                )],
-            )
-            .unwrap();
-            writer.commit(&command, 1).await.unwrap();
-            writer.shutdown().await.unwrap();
-            let native = crate::connection::native_root(&data);
-            assert!(verify_native_store_tables(&native).await.is_err());
-            if resume {
-                let original = evertrace_capture::ConfinedRoot::open_owned_private(&data).unwrap();
-                verify_package_resume(&data, &original).await.unwrap();
-            } else {
-                let outcome = upgrade_native(&data).await.unwrap();
-                assert!(matches!(outcome, NativeUpgradeOutcome::Noop));
-            }
-            verify_native_store_tables(&native).await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn empty_store_upgrade_is_empty() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().join("data");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&data)
-            .unwrap();
-        let outcome = upgrade_native(&data).await.unwrap();
-        assert!(matches!(outcome, NativeUpgradeOutcome::Empty));
+        let mut writer = crate::JournalWriter::open(&data).await.unwrap();
+        let command = crate::JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                1,
+                [1; 32],
+                "projection-lag-test",
+                JournalPayload::DirtyTarget(crate::DirtyTarget {
+                    target_kind: crate::DirtyTargetKind::ObjectsProjection,
+                    target_id: "objects".into(),
+                    algorithm_revision: "projection-lag-test".into(),
+                    source_watermark: 1,
+                }),
+            )],
+        )
+        .unwrap();
+        writer.commit(&command, 1).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let native = crate::connection::native_root(&data);
+        assert!(verify_native_store_tables(&native).await.is_err());
+        let original = evertrace_capture::ConfinedRoot::open_owned_private(&data).unwrap();
+        verify_package_resume(&data, &original).await.unwrap();
+        verify_native_store_tables(&native).await.unwrap();
     }
 
     #[tokio::test]

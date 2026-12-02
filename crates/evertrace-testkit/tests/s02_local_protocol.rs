@@ -134,7 +134,9 @@ fn health(mode: HealthMode) -> HealthResponse {
 }
 
 fn options() -> ServerOptions {
-    ServerOptions::new("server").with_frame_timeout(Duration::from_millis(60))
+    let mut options = ServerOptions::new("server");
+    options.frame_timeout = Duration::from_millis(60);
+    options
 }
 
 fn data_dir(temp: &TempDir) -> PathBuf {
@@ -171,19 +173,30 @@ async fn start_server_with(
     let socket = server.socket_path().to_path_buf();
     let engine = Arc::new(EngineService::new(EffectiveConfig::default(), mode));
     let (tx, rx) = watch::channel(false);
-    let task = tokio::spawn(server.run(rx, move || {
-        let snapshot = engine.health().map_err(|error| match error {
-            HealthDispatchError::MaintenanceMode => ErrorCode::MaintenanceMode,
-        })?;
-        Ok(HealthResponse {
-            protocol_version: PROTOCOL_VERSION,
-            mode: HealthMode::Normal,
-            config_version: snapshot.config_version,
-            effective_config_hash: hex(&snapshot.effective_config_hash),
-            algorithm_revision: snapshot.algorithm_revision,
-            host_canary: None,
-        })
-    }));
+    let task = tokio::spawn(server.run_dispatch_with_context(
+        rx,
+        move |_context, _request_id, command| {
+            let engine = Arc::clone(&engine);
+            async move {
+                match command {
+                    Command::Health => {
+                        let snapshot = engine.health().map_err(|error| match error {
+                            HealthDispatchError::MaintenanceMode => ErrorCode::MaintenanceMode,
+                        })?;
+                        Ok(Response::Health(HealthResponse {
+                            protocol_version: PROTOCOL_VERSION,
+                            mode: HealthMode::Normal,
+                            config_version: snapshot.config_version,
+                            effective_config_hash: hex(&snapshot.effective_config_hash),
+                            algorithm_revision: snapshot.algorithm_revision,
+                            host_canary: None,
+                        }))
+                    }
+                    _ => Err(ErrorCode::InvalidInput),
+                }
+            }
+        },
+    ));
     (temp, socket, tx, task)
 }
 
@@ -772,22 +785,32 @@ async fn split_receiver_stays_idle_then_receives_server_stopping() {
     )
     .await
     .unwrap();
-    let (mut sender, mut receiver) = client.into_split();
-    sender
-        .send(CommandEnvelope {
+    let std_stream = client.into_web_launcher_stream().unwrap();
+    std_stream.set_nonblocking(true).unwrap();
+    let mut stream = UnixStream::from_std(std_stream).unwrap();
+    write_frame(
+        &mut stream,
+        &ClientEnvelope::Command(CommandEnvelope {
             request_id: request_id(),
             command: Command::Health,
-        })
-        .await
-        .unwrap();
+        }),
+        MAX_FRAME_SIZE,
+        Duration::from_millis(20),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
-        receiver.recv().await.unwrap(),
-        evertrace_protocol::LocalIncoming::Response(_)
+        read_frame::<ServerEnvelope>(&mut stream, MAX_FRAME_SIZE, WAIT)
+            .await
+            .unwrap(),
+        ServerEnvelope::Response(_)
     ));
-    assert_eq!(
-        receiver.recv().await.unwrap(),
-        evertrace_protocol::LocalIncoming::Notification(Notification::ServerStopping)
-    );
+    assert!(matches!(
+        read_frame::<ServerEnvelope>(&mut stream, MAX_FRAME_SIZE, WAIT)
+            .await
+            .unwrap(),
+        ServerEnvelope::Notification(value) if value.notification == Notification::ServerStopping
+    ));
     peer.await.unwrap();
 }
 

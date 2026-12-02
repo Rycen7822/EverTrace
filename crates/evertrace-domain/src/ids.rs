@@ -386,24 +386,6 @@ pub enum AnyPublicId {
     Cas(CasId),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{RecoveryApplicationId, RecoveryBundleId, RecoveryCaptureRequestId};
-    use uuid::Variant;
-
-    #[test]
-    fn public_uuid_macro_constructs_rfc_uuid_v7() {
-        for value in [
-            RecoveryCaptureRequestId::new_v7().as_uuid(),
-            RecoveryBundleId::new_v7().as_uuid(),
-            RecoveryApplicationId::new_v7().as_uuid(),
-        ] {
-            assert_eq!(value.get_version_num(), 7);
-            assert_eq!(value.get_variant(), Variant::RFC4122);
-        }
-    }
-}
-
 impl AnyPublicId {
     pub const fn family(self) -> &'static str {
         match self {
@@ -498,33 +480,20 @@ impl FromStr for AnyPublicId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OrganizeTarget {
-    Atom(AtomId),
-    Procedure(ProcedureId),
-    CoreMembership(CoreMembershipId),
-}
+#[cfg(test)]
+mod tests {
+    use super::{RecoveryApplicationId, RecoveryBundleId, RecoveryCaptureRequestId};
+    use uuid::Variant;
 
-impl TryFrom<AnyPublicId> for OrganizeTarget {
-    type Error = IdParseError;
-
-    fn try_from(value: AnyPublicId) -> Result<Self, Self::Error> {
-        match value {
-            AnyPublicId::Atom(id) => Ok(Self::Atom(id)),
-            AnyPublicId::Procedure(id) => Ok(Self::Procedure(id)),
-            AnyPublicId::CoreMembership(id) => Ok(Self::CoreMembership(id)),
-            AnyPublicId::WikiProjection(_) | AnyPublicId::CoreProjection(_) => {
-                Err(IdParseError::ProjectionNotOrganizable)
-            }
-            _ => Err(IdParseError::WrongFamily),
+    #[test]
+    fn public_uuid_macro_constructs_rfc_uuid_v7() {
+        for value in [
+            RecoveryCaptureRequestId::new_v7().as_uuid(),
+            RecoveryBundleId::new_v7().as_uuid(),
+            RecoveryApplicationId::new_v7().as_uuid(),
+        ] {
+            assert_eq!(value.get_version_num(), 7);
+            assert_eq!(value.get_variant(), Variant::RFC4122);
         }
-    }
-}
-
-impl FromStr for OrganizeTarget {
-    type Err = IdParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.parse::<AnyPublicId>()?)
     }
 }

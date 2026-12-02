@@ -808,10 +808,6 @@ async fn missing_inventory_blocks_auto_full_but_manual_acceptance_is_atomic_and_
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
     drop(writer);
     let reopened = JournalWriter::open(&root).await.unwrap();
     assert_eq!(snapshot, reopened.project().await.unwrap());

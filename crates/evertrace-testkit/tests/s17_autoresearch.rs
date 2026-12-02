@@ -57,7 +57,7 @@ use evertrace_engine::{
     spawn_writer,
     work::attempt::new_attempt,
 };
-use evertrace_protocol::{LocalServer, ServerOptions, request_recovery};
+use evertrace_protocol::{LocalClient, LocalServer, ServerOptions};
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter,
     NormalizationWatermark, SourceIngestWatermark,
@@ -1038,10 +1038,6 @@ async fn real_four_table_batch_rebuild_restart_and_fail_closed_relations() {
     writer.commit(&command(50, payloads), 50).await.unwrap();
     let incremental = writer.project().await.unwrap();
     assert_eq!(incremental, writer.full_projection().await.unwrap());
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
     let view = AutoresearchCurrentView::from_snapshot(&incremental).unwrap();
     assert_eq!(view.runs[&run.run_id], run_with_artifact);
     assert!(
@@ -1610,7 +1606,9 @@ async fn supervised_patch_is_real_at_most_once_and_unsupported_is_zero_delta() {
     let socket = server.socket_path().to_path_buf();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let uds_service = service.clone();
-    let server_task = tokio::spawn(server.run_dispatch(shutdown_rx, move |request_id, command| {
+    let server_task = tokio::spawn(server.run_dispatch_with_context(
+        shutdown_rx,
+        move |_context, request_id, command| {
         let service = uds_service.clone();
         async move {
             let evertrace_protocol::command::Command::RequestRecovery(request) = command else {
@@ -1652,19 +1650,30 @@ async fn supervised_patch_is_real_at_most_once_and_unsupported_is_zero_delta() {
     }));
 
     let unsupported_request_id = RequestId::new_v7();
-    let unsupported = request_recovery(
+    let unsupported = match LocalClient::connect(
         &socket,
         "s17-client",
-        unsupported_request_id,
-        evertrace_protocol::command::RequestRecoveryCommand {
-            recovery_bundle_id: bundle_id,
-            target_worktree_instance_id: worktree_id,
-            application_kind: RecoveryApplicationKind::FileRestore,
-        },
+        evertrace_protocol::dto::ClientKind::Cli,
         Duration::from_secs(2),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .request(
+        unsupported_request_id,
+        evertrace_protocol::command::Command::RequestRecovery(
+            evertrace_protocol::command::RequestRecoveryCommand {
+                recovery_bundle_id: bundle_id,
+                target_worktree_instance_id: worktree_id,
+                application_kind: RecoveryApplicationKind::FileRestore,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        evertrace_protocol::response::Response::RecoveryAction(value) => value,
+        other => panic!("expected recovery action response, got {other:?}"),
+    };
     assert_eq!(
         unsupported.unsupported_reason,
         Some(evertrace_protocol::response::RecoveryUnsupportedReason::UnsupportedApplicationKind)
@@ -1688,15 +1697,24 @@ async fn supervised_patch_is_real_at_most_once_and_unsupported_is_zero_delta() {
         target_worktree_instance_id: worktree_id,
         application_kind: RecoveryApplicationKind::Patch,
     };
-    let applied = request_recovery(
+    let applied = match LocalClient::connect(
         &socket,
         "s17-client",
-        request_id,
-        action_request.clone(),
+        evertrace_protocol::dto::ClientKind::Cli,
         Duration::from_secs(5),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .request(
+        request_id,
+        evertrace_protocol::command::Command::RequestRecovery(action_request.clone()),
+    )
+    .await
+    .unwrap()
+    {
+        evertrace_protocol::response::Response::RecoveryAction(value) => value,
+        other => panic!("expected recovery action response, got {other:?}"),
+    };
     let recovery_application_id = applied.recovery_application_id.unwrap();
     let application_status = applied.application_status.unwrap();
     let replayed = applied.replayed;
@@ -1864,15 +1882,24 @@ async fn supervised_patch_is_real_at_most_once_and_unsupported_is_zero_delta() {
         ]
     );
 
-    let replay = request_recovery(
+    let replay = match LocalClient::connect(
         &socket,
         "s17-client",
-        request_id,
-        action_request,
+        evertrace_protocol::dto::ClientKind::Cli,
         Duration::from_secs(2),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .request(
+        request_id,
+        evertrace_protocol::command::Command::RequestRecovery(action_request),
+    )
+    .await
+    .unwrap()
+    {
+        evertrace_protocol::response::Response::RecoveryAction(value) => value,
+        other => panic!("expected recovery action response, got {other:?}"),
+    };
     assert!(replay.replayed);
     assert_eq!(
         handle.project().await.unwrap().frontier,

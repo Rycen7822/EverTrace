@@ -1667,38 +1667,3 @@ fn finalize_kind(resolution: &mut RepositoryResolution) {
         resolution.kind = Some(ResolutionKind::Successor);
     }
 }
-
-/// original assessment stays in the journal untouched.
-pub fn correct_transition(
-    view: &RepositoryCurrentView,
-    transition_id: evertrace_domain::ids::WorktreeTransitionId,
-    new_assessment: LineageAssessment,
-    correction_reason: &str,
-    new_evidence_refs: &[String],
-    occurred_at_us: i64,
-) -> Result<RepositoryResolution, RepositoryResolveError> {
-    let current = view
-        .transitions
-        .get(&transition_id)
-        .ok_or(RepositoryResolveError::InvalidInput)?;
-    if correction_reason.is_empty() || new_evidence_refs.is_empty() || occurred_at_us < 0 {
-        return Err(RepositoryResolveError::InvalidInput);
-    }
-    let evidence_refs = union_refs(&current.evidence_refs, new_evidence_refs);
-    let successor = WorktreeTransition {
-        worktree_transition_id: current.worktree_transition_id,
-        transition_revision: current.transition_revision + 1,
-        predecessor_revision: Some(current.transition_revision),
-        lineage_assessment: new_assessment,
-        correction_reason: Some(correction_reason.to_owned()),
-        source_watermark: view.frontier,
-        evidence_refs,
-        ..current.clone()
-    };
-    successor
-        .validate()
-        .map_err(RepositoryResolveError::Domain)?;
-    let mut resolution = RepositoryResolution::empty(ResolutionKind::Correction, None);
-    resolution.transitions.push(successor);
-    Ok(resolution)
-}

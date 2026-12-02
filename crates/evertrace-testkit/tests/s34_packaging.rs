@@ -607,13 +607,18 @@ async fn strict_reload_keeps_last_good_and_withdraws_whole_pending_config() {
     let (_, file_hash) = reload.read_editable().unwrap();
     let external = format!("{source}\n# concurrent owner edit\n");
     fs::write(&paths.config, &external).unwrap();
-    assert!(reload.write_optimistic(&hot, &file_hash).await.is_err());
+    assert!(
+        reload
+            .write_optimistic_with_source(&hot, &file_hash, ConfigReloadSource::Cli, None)
+            .await
+            .is_err()
+    );
     assert_eq!(fs::read_to_string(&paths.config).unwrap(), external);
     let (_, fresh_hash) = reload.read_editable().unwrap();
     let edited = format!("{hot}\n# concurrent owner edit\n");
     assert_eq!(
         reload
-            .write_optimistic(&edited, &fresh_hash)
+            .write_optimistic_with_source(&edited, &fresh_hash, ConfigReloadSource::Cli, None)
             .await
             .unwrap()
             .outcome,
@@ -2396,7 +2401,7 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
 
 #[tokio::test]
 async fn package_check_prepares_native_and_materials_without_publication() {
-    use evertrace_engine::maintenance::{check_package_upgrade, upgrade_offline};
+    use evertrace_engine::maintenance::check_package_upgrade;
     use std::os::unix::fs::MetadataExt;
     let (root, mut paths, _) = fixture();
     let original_data = paths.data_root.clone();
@@ -2631,7 +2636,7 @@ async fn package_check_prepares_native_and_materials_without_publication() {
     // The backed-up store is current: relations are typed rows without a native
     // Lance version, tracked by the projection generation instead.
     let relations = verified.table_states.relations.as_ref().unwrap();
-    assert!(relations.version.is_none() && relations.projection_generation.is_some());
+    assert!(relations.projection_generation.is_some());
     assert!(!fs::read_dir(&paths.data_root).unwrap().any(|entry| {
         entry
             .unwrap()
@@ -2639,7 +2644,6 @@ async fn package_check_prepares_native_and_materials_without_publication() {
             .to_string_lossy()
             .starts_with(".upgrade-")
     }));
-    upgrade_offline(&paths.data_root).await.unwrap();
     let canonical = paths.data_root.join("store");
     let metadata = fs::metadata(&canonical).unwrap();
     let backups_before = fs::read_dir(paths.data_root.join("backups"))

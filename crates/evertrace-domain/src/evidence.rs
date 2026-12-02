@@ -283,7 +283,6 @@ pub enum EvidenceSourceKind {
     CodexHook,
     CodexExecJsonl,
     CodexSessionJsonl,
-    HermesSession,
     Other,
 }
 

@@ -496,23 +496,6 @@ impl std::fmt::Debug for RecoveryGitCaptureEvidence {
     }
 }
 
-pub fn probe_recovery_capture(
-    cwd: &Path,
-    limits: &ProbeLimits,
-) -> Result<RecoveryGitCaptureEvidence, RepositoryProbeError> {
-    probe_recovery_capture_scoped(cwd, limits, UntrackedCaptureScope::Standard)
-}
-
-pub fn probe_recovery_capture_scoped(
-    cwd: &Path,
-    limits: &ProbeLimits,
-    scope: UntrackedCaptureScope,
-) -> Result<RecoveryGitCaptureEvidence, RepositoryProbeError> {
-    limits.validate()?;
-    let canonical = std::fs::canonicalize(cwd).map_err(|_| RepositoryProbeError::InvalidInput)?;
-    probe_recovery_capture_at(&canonical, limits, scope)
-}
-
 pub fn probe_recovery_capture_scoped_pinned(
     cwd: &Path,
     expected_identity: FilesystemIdentity,

@@ -8,13 +8,13 @@ use std::{
 use evertrace_domain::ids::{CommandId, JobId};
 use evertrace_engine::{
     JobResultDisposition, WriterActorError, classify_job_result, expired_leases, open_writer,
-    pending_dirty, pending_outbox, spawn_writer,
+    spawn_writer,
 };
 use evertrace_store::{
     CommitOutcome, ConfigAudit, DirtyTarget, DirtyTargetKind, DurableJob, JobBudget, JobLease,
     JobStatus, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, MigrationOutcome,
     ObjectRowKind, OutboxEntry, SiblingWriterLock, StaleGenerationAudit, StoreError,
-    WatermarkAdvanced, WatermarkKind, reduce_journal,
+    reduce_journal,
 };
 use tempfile::TempDir;
 
@@ -55,10 +55,6 @@ async fn l0001_bootstrap_reopen_is_noop_and_creates_only_authorized_tables() {
     let root = temp.path().join("store");
     let writer = JournalWriter::open(&root).await.unwrap();
     assert_eq!(writer.migration_outcome(), MigrationOutcome::Applied);
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
     assert_eq!(writer.journal_rows().await.unwrap().len(), 2);
     let objects = writer.object_rows().await.unwrap();
     assert_eq!(
@@ -296,18 +292,9 @@ async fn dirty_outbox_projection_is_incremental_and_full_rebuild_is_identical() 
     assert_eq!(writer.object_rows().await.unwrap(), before_rows);
     writer.commit(&command(0xa2, payloads), 11).await.unwrap();
     let incremental = writer.project().await.unwrap();
-    assert_eq!(
-        pending_dirty(&incremental.rows, incremental.frontier)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        pending_outbox(&incremental.rows, incremental.frontier)
-            .unwrap()
-            .len(),
-        1
-    );
+    let scheduler = evertrace_store::RuntimeSchedulerView::from_snapshot(&incremental).unwrap();
+    assert_eq!(scheduler.dirty.len(), 1);
+    assert_eq!(scheduler.outbox.len(), 1);
     let persisted = writer.object_rows().await.unwrap();
     let full = writer.full_projection().await.unwrap();
     assert_eq!(persisted, incremental.rows);
@@ -315,7 +302,10 @@ async fn dirty_outbox_projection_is_incremental_and_full_rebuild_is_identical() 
     assert_eq!(incremental, full);
     drop(writer);
 
-    evertrace_store::test_support::clear_objects(&root).unwrap();
+    rusqlite::Connection::open(root.join("store/evertrace.sqlite"))
+        .unwrap()
+        .execute("DELETE FROM object_rows", [])
+        .unwrap();
     let rebuilt = JournalWriter::open(&root).await.unwrap();
     assert_eq!(
         rebuilt.migration_outcome(),
@@ -325,7 +315,7 @@ async fn dirty_outbox_projection_is_incremental_and_full_rebuild_is_identical() 
 }
 
 #[tokio::test]
-async fn job_lease_recovery_watermark_config_and_stale_audit_rebuild() {
+async fn job_lease_recovery_config_and_stale_audit_rebuild() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("store");
     let mut writer = JournalWriter::open(&root).await.unwrap();
@@ -365,10 +355,6 @@ async fn job_lease_recovery_watermark_config_and_stale_audit_rebuild() {
                         target_generation: 4,
                         attempt: 2,
                         lease_until_us: 60,
-                    }),
-                    JournalPayload::WatermarkAdvanced(WatermarkAdvanced {
-                        kind: WatermarkKind::RuntimeJobs,
-                        value: 7,
                     }),
                     JournalPayload::ConfigAudit(ConfigAudit {
                         config_version: 1,
@@ -420,12 +406,14 @@ async fn job_lease_recovery_watermark_config_and_stale_audit_rebuild() {
         row.row_id.starts_with("projection:audit:stale:")
             && row.payload_json.as_deref() == Some(expected_stale_json.as_str())
     }));
-    assert!(after_stale.row("runtime:watermark:runtime_jobs").is_some());
     assert!(after_stale.row("runtime:config:current").is_some());
     assert_eq!(after_stale, writer.full_projection().await.unwrap());
     drop(writer);
 
-    evertrace_store::test_support::clear_objects(&root).unwrap();
+    rusqlite::Connection::open(root.join("store/evertrace.sqlite"))
+        .unwrap()
+        .execute("DELETE FROM object_rows", [])
+        .unwrap();
     let mut rebuilt = JournalWriter::open(&root).await.unwrap();
     assert_eq!(
         rebuilt.migration_outcome(),

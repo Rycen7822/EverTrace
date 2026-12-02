@@ -43,8 +43,6 @@ pub enum McpStatus {
     Ok,
     NoMatch,
     NoRecallNeeded,
-    NoApplicableProcedure,
-    PendingImport,
     Partial,
     DegradedIndex,
     ScopeUnresolved,

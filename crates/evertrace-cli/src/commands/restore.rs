@@ -165,10 +165,14 @@ pub async fn upgrade(
         .into());
     }
     println!("scope=native_store");
-    use evertrace_store::restore::NativeUpgradeOutcome;
-    match evertrace_engine::maintenance::upgrade_offline(&data_dir).await? {
-        NativeUpgradeOutcome::Empty => println!("upgrade=noop reason=empty_store"),
-        NativeUpgradeOutcome::Noop => println!("upgrade=noop profile=L0002"),
+    let canonical = evertrace_store::connection::native_root(&data_dir);
+    if !canonical.exists() {
+        println!("upgrade=noop reason=empty_store");
+    } else {
+        let writer = evertrace_store::JournalWriter::open(&data_dir).await?;
+        drop(writer);
+        evertrace_store::restore::verify_package_native(&canonical, &data_dir.join("cas")).await?;
+        println!("upgrade=noop profile=L0002");
     }
     Ok(())
 }

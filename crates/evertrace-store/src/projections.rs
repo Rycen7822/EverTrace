@@ -39,7 +39,7 @@ use evertrace_domain::{
         TUI_ACCEPTANCE_EVENT_MANIFEST_REF, UserAuthorizationMode, VerifierStatus,
     },
     work::{
-        ActiveWorkContext, AssignmentStatus, Attempt, AttemptAdoptionStatus, AttemptBindingStatus,
+        AssignmentStatus, Attempt, AttemptAdoptionStatus, AttemptBindingStatus,
         AttemptExecutionStatus, AttemptLifecycleStatus, AttemptOutcomeState, AttemptVerification,
         CaptureReceipt, CompetingAttemptGroup, CompetingResolutionStatus, ExecutionLane,
         ExperimentRun, LaneStatus, OperationBurst, ResumeStateAssessment, RunContractValidity,
@@ -55,7 +55,7 @@ use crate::{
         JobTerminalReason, JournalCommand, JournalPayload, JournalPayloadRef,
         NormalizationWatermark, ObjectFamily, OutboxEntry, SourceCloseDecision,
         SourceCloseReconciliation, SourceIngestWatermark, SourceKind, SourceRevisionRecorded,
-        StoreError, WatermarkAdvanced, source_revision_ref,
+        StoreError, source_revision_ref,
     },
     journal::{JournalRow, validate_journal_rows},
     objects::{OBJECTS_CHECKPOINT_ID, ObjectRow, ObjectRowClass, ObjectRowKind},
@@ -245,24 +245,6 @@ pub struct SessionCatalogCurrentContext {
     pub sessions: crate::session_import::SessionImportCurrentView,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ProcedureEffectCurrentFacts {
-    pub frontier: u64,
-    pub procedures: BTreeMap<evertrace_domain::revision::RevisionId, (ProcedureRevision, u64)>,
-    pub current_procedures: BTreeMap<ProcedureId, evertrace_domain::revision::RevisionId>,
-    pub usages: BTreeMap<ProcedureUsageId, (ProcedureUsageRevision, u64)>,
-    pub tasks: BTreeMap<TaskId, (Task, u64)>,
-    pub attempts: BTreeMap<AttemptId, (Attempt, u64)>,
-    pub runs: BTreeMap<ExperimentRunId, (ExperimentRun, u64)>,
-    pub results: BTreeMap<evertrace_domain::revision::RevisionId, (ResultEvidence, u64)>,
-    pub current_results: BTreeMap<ResultEvidenceId, evertrace_domain::revision::RevisionId>,
-    pub episodes: BTreeMap<evertrace_domain::revision::RevisionId, (WorkEpisode, u64)>,
-    pub worktrees: BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
-    pub snapshots: BTreeMap<WorktreeSnapshotId, (WorktreeSnapshot, u64)>,
-    pub artifacts: BTreeMap<evertrace_domain::revision::RevisionId, (WorkArtifact, u64)>,
-    pub current_artifacts: BTreeMap<WorkArtifactId, evertrace_domain::revision::RevisionId>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecallCurrentContext {
     pub frontier: u64,
@@ -443,136 +425,6 @@ impl ProjectionSnapshot {
             }
         }
         Ok(refs)
-    }
-
-    pub fn procedure_effect_current_facts(
-        &self,
-    ) -> Result<ProcedureEffectCurrentFacts, StoreError> {
-        let mut facts = ProcedureEffectCurrentFacts {
-            frontier: self.frontier,
-            ..ProcedureEffectCurrentFacts::default()
-        };
-        let mut current_procedures = BTreeMap::<ProcedureId, (RevisionId, u64)>::new();
-        let mut current_results = BTreeMap::<ResultEvidenceId, (RevisionId, u64)>::new();
-        let mut current_artifacts = BTreeMap::<WorkArtifactId, (RevisionId, u64)>::new();
-        for row in self.data_rows() {
-            if !matches!(
-                row.object_kind.as_deref(),
-                Some(
-                    "procedure_revision"
-                        | "procedure_usage_revision"
-                        | "task"
-                        | "attempt"
-                        | "experiment_run"
-                        | "result_evidence"
-                        | "work_episode"
-                        | "worktree"
-                        | "worktree_snapshot"
-                        | "work_artifact"
-                )
-            ) {
-                continue;
-            }
-            let payload: JournalPayload = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(StoreError::StoreCorrupt)?,
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-            macro_rules! latest {
-                ($map:expr, $key:expr, $value:expr) => {{
-                    let key = $key;
-                    if $map
-                        .get(&key)
-                        .is_none_or(|(_, seq)| *seq < row.source_event_seq)
-                    {
-                        $map.insert(key, ($value, row.source_event_seq));
-                    }
-                }};
-            }
-            match payload {
-                JournalPayload::ProcedureRevisionRecorded(value) => {
-                    let value = *value;
-                    facts
-                        .procedures
-                        .insert(value.revision_id, (value.clone(), row.source_event_seq));
-                    latest!(current_procedures, value.procedure_id, value.revision_id);
-                }
-                JournalPayload::ProcedureUsageRecorded(value) => {
-                    let value = *value;
-                    latest!(facts.usages, value.procedure_usage_id, value);
-                }
-                JournalPayload::TaskRecorded(value) => {
-                    let value = *value;
-                    latest!(facts.tasks, value.task_id, value);
-                }
-                JournalPayload::AttemptRecorded(value) => {
-                    let value = *value;
-                    latest!(facts.attempts, value.attempt_id, value);
-                }
-                JournalPayload::ExperimentRunRecorded(value) => {
-                    let value = *value;
-                    latest!(facts.runs, value.run_id, value);
-                }
-                JournalPayload::ResultEvidenceRecorded(value) => {
-                    let value = *value;
-                    facts
-                        .results
-                        .insert(value.revision_id, (value.clone(), row.source_event_seq));
-                    latest!(current_results, value.result_evidence_id, value.revision_id);
-                }
-                JournalPayload::WorkEpisodeRecorded(value) => {
-                    let value = *value;
-                    facts
-                        .episodes
-                        .insert(value.revision_id, (value, row.source_event_seq));
-                }
-                JournalPayload::WorktreeInstanceRecorded(value) => {
-                    let value = *value;
-                    latest!(facts.worktrees, value.worktree_instance_id, value);
-                }
-                JournalPayload::WorktreeSnapshotRecorded(value) => {
-                    let value = *value;
-                    facts
-                        .snapshots
-                        .insert(value.worktree_snapshot_id, (value, row.source_event_seq));
-                }
-                JournalPayload::WorkArtifactRecorded(value) => {
-                    let value = *value;
-                    facts.artifacts.insert(
-                        value.revision.revision_id,
-                        (value.clone(), row.source_event_seq),
-                    );
-                    latest!(
-                        current_artifacts,
-                        value.work_artifact_id,
-                        value.revision.revision_id
-                    );
-                }
-                _ => return Err(StoreError::StoreCorrupt),
-            }
-        }
-        facts.current_procedures = current_procedures
-            .into_iter()
-            .map(|(id, (revision, _))| (id, revision))
-            .collect();
-        facts.current_results = current_results
-            .into_iter()
-            .map(|(id, (revision, _))| (id, revision))
-            .collect();
-        facts.current_artifacts = current_artifacts
-            .into_iter()
-            .map(|(id, (revision, _))| (id, revision))
-            .collect();
-        Ok(facts)
-    }
-
-    pub fn compile_controlled_procedure_effect(
-        &self,
-        procedure_revision_id: RevisionId,
-    ) -> Result<Vec<evertrace_domain::procedure::ProcedureContextEffectProjection>, StoreError>
-    {
-        procedure_effect::compile_controlled(self, procedure_revision_id)
     }
 
     pub fn reconciliation_frontier(
@@ -878,12 +730,6 @@ impl WorkBindingCurrentView {
             .map(|(operation_id, binding)| (operation_id, binding.clone()))
             .collect();
         Ok(Self { frontier, bindings })
-    }
-
-    pub fn active_context(&self, operation_id: OperationId) -> Option<ActiveWorkContext> {
-        self.bindings
-            .get(&operation_id)
-            .map(ActiveWorkContext::from_current)
     }
 }
 
@@ -2507,7 +2353,6 @@ struct ReducerState {
     dirty: BTreeMap<String, (DirtyTarget, u64)>,
     outbox: BTreeMap<String, (OutboxEntry, u64)>,
     jobs: BTreeMap<JobId, (DurableJob, u64)>,
-    watermarks: BTreeMap<String, (WatermarkAdvanced, u64)>,
     config: Option<(JournalPayload, u64)>,
     config_attempt: Option<(JournalPayload, u64)>,
     stale_audits: BTreeMap<String, (JournalPayload, u64)>,
@@ -3072,7 +2917,7 @@ pub fn negative_review_current_result_heads<'a>(
     Ok(heads.into_values().collect())
 }
 
-pub fn inbox_current_replaces(
+fn inbox_current_replaces(
     current: Option<(u64, &str)>,
     rank: u64,
     row_id: &str,
@@ -3188,7 +3033,7 @@ pub fn inbox_review_reason(
     })
 }
 
-pub fn inbox_boundary_actionable(status: evertrace_domain::work::BoundaryStatus) -> bool {
+fn inbox_boundary_actionable(status: evertrace_domain::work::BoundaryStatus) -> bool {
     status == evertrace_domain::work::BoundaryStatus::Candidate
 }
 
@@ -9099,105 +8944,6 @@ impl JournalAdmissionState {
         })
     }
 
-    pub(crate) fn memories_current_context(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-        has_failed_job: bool,
-    ) -> Result<MemoriesCurrentContext, StoreError> {
-        if limit == 0 || limit > 64 {
-            return Err(StoreError::InvalidInput);
-        }
-        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
-        let removed_contracts = self
-            .scenario_core
-            .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids);
-        let mut items = Vec::with_capacity(limit + 1);
-        let mut cursor = after.map(str::to_owned);
-        while items.len() <= limit {
-            let capacity = limit + 1 - items.len();
-            let mut candidates = BTreeMap::new();
-            let mut offer = |candidate| {
-                let key = MemoriesCandidate::row_id(candidate);
-                if cursor.as_deref().is_some_and(|after| key.as_str() <= after) {
-                    return;
-                }
-                candidates.insert(key, candidate);
-                if candidates.len() > capacity {
-                    candidates.pop_last();
-                }
-            };
-            for (value, seq) in self.atom_revisions.values() {
-                offer(MemoriesCandidate::Atom(value, *seq));
-            }
-            for value in self.scenario_core.all_membership_revisions() {
-                let (_, seq) = self
-                    .scenario_core
-                    .membership_revision_entry(value.membership_revision_id)
-                    .ok_or(StoreError::StoreCorrupt)?;
-                offer(MemoriesCandidate::Membership(value, seq));
-            }
-            for value in self.procedure.all_revisions() {
-                let (_, seq) = self
-                    .procedure
-                    .revision_entry(value.revision_id)
-                    .ok_or(StoreError::StoreCorrupt)?;
-                offer(MemoriesCandidate::Procedure(value, seq));
-            }
-            for (value, seq) in self.proposal_revisions.values() {
-                offer(MemoriesCandidate::Proposal(value, *seq));
-            }
-            for (value, seq) in self.synthesis.digests.values() {
-                offer(MemoriesCandidate::Digest(value, *seq));
-            }
-            if candidates.is_empty() {
-                break;
-            }
-            for (key, candidate) in candidates {
-                cursor = Some(key);
-                // Deletion closes over the whole logical proposal, including
-                // accepted creates whose earlier revisions had no target.
-                if let MemoriesCandidate::Proposal(value, _) = candidate
-                    && !deleted.revision_ids.is_empty()
-                    && self.proposal_revisions.values().any(|(previous, _)| {
-                        previous.proposal_id == value.proposal_id
-                            && proposal_targets_deleted(
-                                previous,
-                                &deleted.revision_ids,
-                                &deleted.atom_ids,
-                                &deleted.procedure_ids,
-                                &deleted.membership_ids,
-                            )
-                    })
-                {
-                    continue;
-                }
-                let row = self.memory_candidate_row(candidate, &removed_contracts)?;
-                items.extend(filter_product_rows(
-                    vec![row],
-                    &deleted,
-                    &self.scope_purges,
-                    self.repository_closures.values(),
-                )?);
-            }
-        }
-        let next_cursor = (items.len() > limit).then(|| items[limit - 1].row_id.clone());
-        items.truncate(limit);
-        let current_proposal_revisions = items
-            .iter()
-            .filter(|row| row.object_kind.as_deref() == Some("revision_proposal_revision"))
-            .filter_map(|row| row.object_id.as_deref()?.parse::<RevisionProposalId>().ok())
-            .filter_map(|id| self.proposals.get(&id).map(|(v, _)| v.proposal_revision_id))
-            .collect();
-        Ok(MemoriesCurrentContext {
-            frontier: self.frontier,
-            has_failed_job,
-            items,
-            current_proposal_revisions,
-            next_cursor,
-        })
-    }
-
     pub(crate) fn capture_current_context(
         &self,
         after: Option<&str>,
@@ -12118,7 +11864,6 @@ impl RepositoryClosureKeys {
         match payload {
             JournalPayload::ScopePurgeProgressRecorded(_)
             | JournalPayload::MigrationApplied(_)
-            | JournalPayload::WatermarkAdvanced(_)
             | JournalPayload::ConfigAudit(_)
             | JournalPayload::StaleGenerationAudit(_)
             | JournalPayload::CaptureGapMarkerRecorded(_)
@@ -16109,17 +15854,6 @@ fn apply_event(
             job.lease_until_us = Some(value.lease_until_us);
             *source_seq = row.seq;
         }
-        JournalPayload::WatermarkAdvanced(value) => {
-            let key = value.kind.as_str().to_owned();
-            if state
-                .watermarks
-                .get(&key)
-                .is_some_and(|(current, _)| value.value < current.value)
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            state.watermarks.insert(key, (value, row.seq));
-        }
         JournalPayload::ConfigAudit(value) => {
             if value.is_applied() {
                 state.config = Some((JournalPayload::ConfigAudit(value.clone()), row.seq));
@@ -18679,17 +18413,6 @@ impl ReducerState {
                     .is_some()
             }
             JournalPayload::JobLease(_) => return Err(StoreError::StoreCorrupt),
-            JournalPayload::WatermarkAdvanced(value) => {
-                let key = value.kind.as_str().to_owned();
-                require_row(
-                    row,
-                    ObjectRowClass::Runtime,
-                    &format!("runtime:watermark:{key}"),
-                )?;
-                self.watermarks
-                    .insert(key, (value, row.source_event_seq))
-                    .is_some()
-            }
             JournalPayload::ConfigAudit(value) => {
                 if row.row_id == "runtime:config:attempt" && value.reload.is_some() {
                     require_row(row, ObjectRowClass::Runtime, "runtime:config:attempt")?;
@@ -19345,14 +19068,6 @@ impl ReducerState {
                 format!("runtime:job:{id}"),
                 ObjectRowClass::Runtime,
                 &JournalPayload::JobState(value),
-                seq,
-            )?);
-        }
-        for (kind, (value, seq)) in self.watermarks {
-            rows.push(runtime_row(
-                format!("runtime:watermark:{kind}"),
-                ObjectRowClass::Runtime,
-                &JournalPayload::WatermarkAdvanced(value),
                 seq,
             )?);
         }

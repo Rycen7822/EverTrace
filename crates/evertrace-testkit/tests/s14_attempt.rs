@@ -609,10 +609,6 @@ async fn create_successor_no_delta_replay_rebuild_and_restart_are_equivalent() {
             .count(),
         3
     );
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
     let mut gap = incremental.clone();
     gap.rows.retain(|row| {
         row.current_revision_id.as_deref() != Some(candidate.revision_id.to_string().as_str())

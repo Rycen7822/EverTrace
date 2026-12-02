@@ -148,34 +148,7 @@ impl ConfinedRoot {
         source: &ConfinedRoot,
         destination: &str,
     ) -> Result<(), ConfinedReadError> {
-        self.rename_directory(source, destination, None)
-    }
-
-    /// Atomically exchange two known sibling directories, including for rollback.
-    /// As with publication, a post-rename identity error does not undo the syscall.
-    pub fn exchange_directories(
-        &self,
-        source: &ConfinedRoot,
-        destination: &ConfinedRoot,
-    ) -> Result<(), ConfinedReadError> {
-        let name = destination
-            .locator
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or(ConfinedReadError::InvalidPath)?;
-        self.rename_directory(source, name, Some(destination))
-    }
-
-    fn rename_directory(
-        &self,
-        source: &ConfinedRoot,
-        destination: &str,
-        exchange: Option<&ConfinedRoot>,
-    ) -> Result<(), ConfinedReadError> {
-        if self.external_source
-            || source.external_source
-            || exchange.is_some_and(|root| root.external_source)
-        {
+        if self.external_source || source.external_source {
             return Err(ConfinedReadError::UnsupportedType);
         }
         if source.locator.parent() != Some(self.locator.as_path())
@@ -189,12 +162,6 @@ impl ConfinedRoot {
         }
         self.revalidate_stable()?;
         source.revalidate_stable()?;
-        if let Some(target) = exchange {
-            if target.locator != self.locator.join(destination) {
-                return Err(ConfinedReadError::InvalidPath);
-            }
-            target.revalidate_stable()?;
-        }
         let name = source
             .locator
             .file_name()
@@ -204,11 +171,7 @@ impl ConfinedRoot {
             name,
             &self.fd,
             destination,
-            if exchange.is_some() {
-                rustix::fs::RenameFlags::EXCHANGE
-            } else {
-                rustix::fs::RenameFlags::NOREPLACE
-            },
+            rustix::fs::RenameFlags::NOREPLACE,
         )
         .map_err(|_| ConfinedReadError::Io)?;
         self.revalidate_stable()?;
@@ -216,13 +179,6 @@ impl ConfinedRoot {
             .map_err(|_| ConfinedReadError::Io)?;
         if !source.matches_root(&published)? {
             return Err(ConfinedReadError::Changed);
-        }
-        if let Some(target) = exchange {
-            let previous = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|_| ConfinedReadError::Io)?;
-            if !target.matches_root(&previous)? {
-                return Err(ConfinedReadError::Changed);
-            }
         }
         Ok(())
     }

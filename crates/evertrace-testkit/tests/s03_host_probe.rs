@@ -30,10 +30,7 @@ use evertrace_domain::{
         GitRegistrationState, PathObservation, WorktreeInstance, WorktreeKind, WorktreeLifecycle,
     },
 };
-use evertrace_engine::{
-    RecoveryRuntimeSettings,
-    repository::{observe_native_session_catalog_root, read_native_repository_trust},
-};
+use evertrace_engine::RecoveryRuntimeSettings;
 use evertrace_store::repository::RepositoryCurrentView;
 use serde_json::Value;
 
@@ -182,24 +179,27 @@ fn session_root_requires_current_observed_canary_and_pinned_filesystem_identity(
     )
     .unwrap();
     fs::set_permissions(&transcript, fs::Permissions::from_mode(0o644)).unwrap();
-    let native = serde_json::json!({
-        "cwd": temp.path().to_string_lossy(),
-        "hook_event_name": "PreToolUse",
-        "model": "gpt-5",
-        "permission_mode": "default",
-        "session_id": session_id,
-        "tool_input": {"irrelevant": true},
-        "tool_name": "mcp__evertrace__evertrace",
-        "tool_use_id": "tool-session-root",
-        "transcript_path": transcript,
-        "turn_id": "turn-session-root"
-    });
-    let root_evidence =
-        observe_native_session_catalog_root(&serde_json::to_vec(&native).unwrap()).unwrap();
+    let observed = evertrace_engine::repository::observe_session_catalog_report(
+        transcript.to_str(),
+        session_id,
+        "tool-session-root",
+        None,
+    )
+    .unwrap();
+    let observed_root = &observed.session_catalog_roots()[0];
     assert_eq!(
-        root_evidence.canonical_absolute_path,
-        root.to_string_lossy()
+        observed_root.canonical_absolute_path.as_deref(),
+        Some(root.to_string_lossy().as_ref())
     );
+    let root_evidence = evertrace_codex::probe::SessionCatalogRootEvidence {
+        root_kind: observed_root.root_kind,
+        canonical_absolute_path: root.to_string_lossy().into_owned(),
+        layout_revision: observed_root.layout_revision.clone(),
+        filesystem_device: observed_root.filesystem_device.unwrap(),
+        filesystem_inode: observed_root.filesystem_inode.unwrap(),
+        canary: evertrace_codex::capability::CanaryStatus::Passed,
+        evidence_refs: vec!["session-root:s03".into()],
+    };
     let repository_path = temp.path().join("repo");
     let worktree_id = WorktreeId::new_v7();
     let mut current = RepositoryCurrentView::default();
@@ -252,19 +252,6 @@ fn session_root_requires_current_observed_canary_and_pinned_filesystem_identity(
         .unwrap(),
         evertrace_codex::policy::RepositoryTrustState::Trusted
     );
-    let trust =
-        read_native_repository_trust(&serde_json::to_vec(&native).unwrap(), &current, worktree_id);
-    assert_eq!(
-        trust.state,
-        evertrace_codex::policy::RepositoryTrustState::Trusted
-    );
-    let observed = evertrace_engine::repository::observe_session_catalog_report(
-        transcript.to_str(),
-        session_id,
-        "tool-session-root",
-        None,
-    )
-    .unwrap();
     assert_eq!(
         evertrace_engine::repository::read_report_repository_trust(
             &observed,
@@ -283,14 +270,22 @@ fn session_root_requires_current_observed_canary_and_pinned_filesystem_identity(
     )
     .unwrap();
     assert_eq!(
-        read_native_repository_trust(&serde_json::to_vec(&native).unwrap(), &current, worktree_id,)
-            .state,
+        evertrace_engine::repository::read_report_repository_trust(
+            &observed,
+            &current,
+            worktree_id
+        )
+        .state,
         evertrace_codex::policy::RepositoryTrustState::Untrusted
     );
     fs::write(&config, b"not valid toml = [").unwrap();
     assert_eq!(
-        read_native_repository_trust(&serde_json::to_vec(&native).unwrap(), &current, worktree_id,)
-            .state,
+        evertrace_engine::repository::read_report_repository_trust(
+            &observed,
+            &current,
+            worktree_id
+        )
+        .state,
         evertrace_codex::policy::RepositoryTrustState::Unknown
     );
     fs::remove_file(&config).unwrap();
@@ -298,8 +293,12 @@ fn session_root_requires_current_observed_canary_and_pinned_filesystem_identity(
     fs::write(&unsafe_config, b"[projects]\n").unwrap();
     symlink(&unsafe_config, &config).unwrap();
     assert_eq!(
-        read_native_repository_trust(&serde_json::to_vec(&native).unwrap(), &current, worktree_id,)
-            .state,
+        evertrace_engine::repository::read_report_repository_trust(
+            &observed,
+            &current,
+            worktree_id
+        )
+        .state,
         evertrace_codex::policy::RepositoryTrustState::Unknown
     );
     let mut evidence = probe_fixture::fixture("complete");
@@ -338,8 +337,12 @@ fn session_root_requires_current_observed_canary_and_pinned_filesystem_identity(
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
-        read_native_repository_trust(&serde_json::to_vec(&native).unwrap(), &current, worktree_id,)
-            .state,
+        evertrace_engine::repository::read_report_repository_trust(
+            &observed,
+            &current,
+            worktree_id
+        )
+        .state,
         evertrace_codex::policy::RepositoryTrustState::Unknown
     );
     assert_eq!(

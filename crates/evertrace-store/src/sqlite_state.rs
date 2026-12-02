@@ -67,9 +67,6 @@ CREATE TABLE journal_events (
   command_event_count INTEGER NOT NULL,
   event_type TEXT NOT NULL,
   record_class TEXT NOT NULL,
-  object_family TEXT,
-  object_id TEXT,
-  revision_id TEXT,
   project_id TEXT,
   repository_id TEXT,
   worktree_id TEXT,
@@ -80,7 +77,6 @@ CREATE TABLE journal_events (
   occurred_at_us INTEGER NOT NULL,
   ingested_at_us INTEGER NOT NULL,
   source_kind TEXT NOT NULL,
-  source_ref_json TEXT,
   payload_schema INTEGER NOT NULL,
   payload_json TEXT NOT NULL,
   content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
@@ -190,22 +186,48 @@ currentness, lifecycle, epistemic, authority, task_id, repository_id, worktree_i
 event_time_us, recorded_at_us, source_sequence, time_domain, retrieval_completeness, \
 suppression_ref_hash, source_event_seq, projection_generation FROM search_rows WHERE row_id = ?1";
 
-const SELECT_COMMAND_ROWS: &str = "SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, record_class, object_family, object_id, revision_id, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, source_kind, source_ref_json, payload_schema, payload_json, content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision FROM journal_events WHERE command_id = ?1 ORDER BY seq";
-const SELECT_ALL_ROWS: &str = "SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, record_class, object_family, object_id, revision_id, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, source_kind, source_ref_json, payload_schema, payload_json, content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision FROM journal_events ORDER BY seq";
+const SELECT_COMMAND_ROWS: &str = "\
+SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
+record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
+execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
+content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision \
+FROM journal_events WHERE command_id = ?1 ORDER BY seq";
+const SELECT_ALL_ROWS: &str = "\
+SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
+record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
+execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
+content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision \
+FROM journal_events ORDER BY seq";
 const SELECT_PERSISTED_FRONTIER: &str = "SELECT seq FROM journal_events ORDER BY seq DESC LIMIT 1";
-const SELECT_ROWS_AFTER: &str = "SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, record_class, object_family, object_id, revision_id, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, source_kind, source_ref_json, payload_schema, payload_json, content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision FROM journal_events WHERE seq > ?1 ORDER BY seq";
-const SELECT_ROWS_PAGE: &str = "SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, record_class, object_family, object_id, revision_id, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, source_kind, source_ref_json, payload_schema, payload_json, content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision FROM journal_events WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT 256";
-const SELECT_BUDGET_PAGE: &str = "SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, record_class, object_family, object_id, revision_id, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, source_kind, source_ref_json, payload_schema, payload_json, content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision FROM journal_events WHERE seq > ?1 AND seq <= ?2 AND occurred_at_us >= ?3 AND occurred_at_us < ?4 AND event_type IN ('job_state_v1', 'job_lease_v1', 'semantic_derivation_run_recorded_v1') ORDER BY seq LIMIT 256";
+const SELECT_ROWS_AFTER: &str = "\
+SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
+record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
+execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
+content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision \
+FROM journal_events WHERE seq > ?1 ORDER BY seq";
+const SELECT_ROWS_PAGE: &str = "\
+SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
+record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
+execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
+content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision \
+FROM journal_events WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT 256";
+const SELECT_BUDGET_PAGE: &str = "\
+SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
+record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
+execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
+content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision \
+FROM journal_events WHERE seq > ?1 AND seq <= ?2 AND occurred_at_us >= ?3 AND occurred_at_us < ?4 \
+AND event_type IN ('job_state_v1', 'job_lease_v1', 'semantic_derivation_run_recorded_v1') \
+ORDER BY seq LIMIT 256";
 
 const INSERT_EVENT: &str = "\
 INSERT INTO journal_events (\
 seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, \
-record_class, object_family, object_id, revision_id, project_id, repository_id, \
-worktree_id, task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, \
-ingested_at_us, source_kind, source_ref_json, payload_schema, payload_json, \
+record_class, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, \
+execution_lane_id, occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
 content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision\
 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)";
+?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)";
 
 const SELECT_OBJECT_ROWS: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows ORDER BY row_id";
 const SELECT_OBJECT_ROWS_WITHOUT_SOURCE_FACTS: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows WHERE object_kind IS NULL OR object_kind NOT IN ('source_receipt', 'source_observation', 'evidence_surface') ORDER BY row_id";
@@ -324,7 +346,7 @@ struct Faults {
 impl SqliteState {
     /// Open (or create) the single physical database below `data_dir/store`.
     /// The caller must already own the store directory and writer lock.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn open(data_dir: &Path) -> Result<Self, StoreError> {
         Self::open_for_writer(data_dir).map(|(state, _)| state)
     }
@@ -984,9 +1006,6 @@ impl SqliteState {
                             row.command_event_count,
                             row.event_type,
                             row.record_class.as_str(),
-                            row.object_family.map(|family| family.as_str()),
-                            row.object_id,
-                            row.revision_id,
                             row.scope.project_id,
                             row.scope.repository_id,
                             row.scope.worktree_id,
@@ -997,7 +1016,6 @@ impl SqliteState {
                             row.occurred_at_us,
                             row.ingested_at_us,
                             row.source_kind.as_str(),
-                            row.source_ref_json,
                             row.payload_schema,
                             row.payload_json,
                             row.content_hash.as_slice(),
@@ -1045,9 +1063,8 @@ impl SqliteState {
     }
 
     /// Test-only fault injection: advance the persisted objects checkpoint
-    /// Test-only fault injection: advance the persisted objects checkpoint
     /// without any projection, so consumers must detect the logical gap.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn advance_object_checkpoint_for_test(&mut self) -> Result<(), StoreError> {
         self.ensure_usable()?;
         let connection = self.connection.as_mut().ok_or(StoreError::Io)?;
@@ -1074,7 +1091,7 @@ impl SqliteState {
 
     /// Test-only fault injection: clear the objects family so the next open
     /// must rebuild it from the authoritative journal.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn clear_object_rows_for_test(&mut self) -> Result<(), StoreError> {
         self.ensure_usable()?;
         let connection = self.connection.as_mut().ok_or(StoreError::Io)?;
@@ -1116,9 +1133,6 @@ impl SqliteState {
                         row.command_event_count,
                         row.event_type,
                         row.record_class.as_str(),
-                        row.object_family.map(|family| family.as_str()),
-                        row.object_id,
-                        row.revision_id,
                         row.scope.project_id,
                         row.scope.repository_id,
                         row.scope.worktree_id,
@@ -1129,7 +1143,6 @@ impl SqliteState {
                         row.occurred_at_us,
                         row.ingested_at_us,
                         row.source_kind.as_str(),
-                        row.source_ref_json,
                         row.payload_schema,
                         row.payload_json,
                         row.content_hash.as_slice(),
@@ -1288,7 +1301,14 @@ impl SqliteState {
     pub(crate) fn rows_until(&self, frontier: u64) -> Result<Vec<JournalRow>, StoreError> {
         self.with_connection(|connection| {
             let mut statement = connection
-                .prepare("SELECT seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, record_class, object_family, object_id, revision_id, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, source_kind, source_ref_json, payload_schema, payload_json, content_hash, causation_id, correlation_id, effective_config_hash, algorithm_revision FROM journal_events WHERE seq <= ?1 ORDER BY seq")
+                .prepare(
+                    "SELECT seq, event_id, command_id, command_hash, ordinal, \
+                     command_event_count, event_type, record_class, project_id, repository_id, \
+                     worktree_id, task_id, workstream_id, session_id, execution_lane_id, \
+                     occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
+                     content_hash, causation_id, correlation_id, effective_config_hash, \
+                     algorithm_revision FROM journal_events WHERE seq <= ?1 ORDER BY seq",
+                )
                 .map_err(|_| StoreError::StoreCorrupt)?;
             let mut queried = statement
                 .query(params![frontier.to_be_bytes().as_slice()])
@@ -3735,8 +3755,7 @@ fn journal_row_from_sql(row: &Row<'_>) -> Result<JournalRow, StoreError> {
     let seq: Vec<u8> = sql_value(row, 0)?;
     let command_id: String = sql_value(row, 2)?;
     let record_class: String = sql_value(row, 7)?;
-    let source_kind: String = sql_value(row, 20)?;
-    let object_family: Option<String> = sql_value(row, 8)?;
+    let source_kind: String = sql_value(row, 17)?;
     Ok(JournalRow {
         seq: seq_from_blob(&seq)?,
         event_id: sql_value(row, 1)?,
@@ -3746,32 +3765,25 @@ fn journal_row_from_sql(row: &Row<'_>) -> Result<JournalRow, StoreError> {
         command_event_count: smallint(row, 5)?,
         event_type: sql_value(row, 6)?,
         record_class: RecordClass::parse(&record_class)?,
-        object_family: object_family
-            .as_deref()
-            .map(ObjectFamily::parse)
-            .transpose()?,
-        object_id: optional_text(row, 9)?,
-        revision_id: optional_text(row, 10)?,
         scope: crate::command::EventScope {
-            project_id: optional_text(row, 11)?,
-            repository_id: optional_text(row, 12)?,
-            worktree_id: optional_text(row, 13)?,
-            task_id: optional_text(row, 14)?,
-            workstream_id: optional_text(row, 15)?,
-            session_id: optional_text(row, 16)?,
-            execution_lane_id: optional_text(row, 17)?,
+            project_id: optional_text(row, 8)?,
+            repository_id: optional_text(row, 9)?,
+            worktree_id: optional_text(row, 10)?,
+            task_id: optional_text(row, 11)?,
+            workstream_id: optional_text(row, 12)?,
+            session_id: optional_text(row, 13)?,
+            execution_lane_id: optional_text(row, 14)?,
         },
-        occurred_at_us: sql_value(row, 18)?,
-        ingested_at_us: sql_value(row, 19)?,
+        occurred_at_us: sql_value(row, 15)?,
+        ingested_at_us: sql_value(row, 16)?,
         source_kind: SourceKind::parse(&source_kind)?,
-        source_ref_json: optional_text(row, 21)?,
-        payload_schema: smallint(row, 22)?,
-        payload_json: sql_value(row, 23)?,
-        content_hash: fixed_hash(row, 24)?,
-        causation_id: optional_text(row, 25)?,
-        correlation_id: optional_text(row, 26)?,
-        effective_config_hash: fixed_hash(row, 27)?,
-        algorithm_revision: sql_value(row, 28)?,
+        payload_schema: smallint(row, 18)?,
+        payload_json: sql_value(row, 19)?,
+        content_hash: fixed_hash(row, 20)?,
+        causation_id: optional_text(row, 21)?,
+        correlation_id: optional_text(row, 22)?,
+        effective_config_hash: fixed_hash(row, 23)?,
+        algorithm_revision: sql_value(row, 24)?,
     })
 }
 
@@ -3998,7 +4010,7 @@ mod tests {
     use crate::{
         command::{
             DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft, JournalPayload,
-            WatermarkAdvanced, WatermarkKind, prepare_command,
+            prepare_command,
         },
         journal::rows_for_append,
         relations::RelationProjectionRow,
@@ -4035,15 +4047,7 @@ mod tests {
             command_id.parse().unwrap(),
             vec![
                 dirty_target_event(1, "multi-a"),
-                JournalEventDraft::runtime(
-                    2,
-                    [2; 32],
-                    "watermark-v1",
-                    JournalPayload::WatermarkAdvanced(WatermarkAdvanced {
-                        kind: WatermarkKind::ObjectsProjection,
-                        value: 7,
-                    }),
-                ),
+                dirty_target_event(2, "multi-mid"),
                 dirty_target_event(3, "multi-b"),
             ],
         )

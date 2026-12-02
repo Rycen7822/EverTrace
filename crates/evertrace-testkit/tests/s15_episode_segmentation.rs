@@ -2081,7 +2081,6 @@ async fn atomic_activation_checkpoint_replay_and_four_table_restart_are_stable()
     let incremental = writer.project().await.unwrap();
     let full = reduce_journal(&writer.journal_rows().await.unwrap()).unwrap();
     assert_eq!(incremental, full);
-    assert_eq!(writer.table_names().await.unwrap().len(), 1);
     drop(writer);
     let writer = JournalWriter::open(&store).await.unwrap();
     assert_eq!(writer.project().await.unwrap(), full);

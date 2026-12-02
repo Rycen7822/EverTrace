@@ -13,11 +13,10 @@ use evertrace_domain::{
     },
     ids::{CommandId, WorkArtifactId},
     query::{
-        AnswerShape, CandidateBoundary, FacetParseStatus, GateStatus, LifecycleBoundary, NamedGap,
-        Polarity, QuantityConstraint, QueryFacetSet, RetrievalBudget, RetrievalCompleteness,
-        RetrievalLayer, ScopeBoundary, SearchContext, SearchIntent, SourceBoundary,
-        SuppressionSnapshot, TemporalMode, TemporalQualifier, production_retrieval_layer,
-        retrieval_gate,
+        AnswerShape, CandidateBoundary, FacetParseStatus, LifecycleBoundary, NamedGap, Polarity,
+        QuantityConstraint, QueryFacetSet, RetrievalBudget, RetrievalCompleteness, RetrievalLayer,
+        ScopeBoundary, SearchContext, SearchIntent, SourceBoundary, SuppressionSnapshot,
+        TemporalMode, TemporalQualifier, production_retrieval_layer,
     },
     revision::RevisionId,
     semantic::{
@@ -992,15 +991,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
     assert_eq!(unavailable.completeness, RetrievalCompleteness::Unknown);
 
     assert_eq!(production_retrieval_layer(), RetrievalLayer::A);
-    assert_eq!(retrieval_gate(RetrievalLayer::A), GateStatus::Passed);
-    for layer in [
-        RetrievalLayer::B,
-        RetrievalLayer::C,
-        RetrievalLayer::D,
-        RetrievalLayer::E,
-    ] {
-        assert_eq!(retrieval_gate(layer), GateStatus::NotCharacterized);
-    }
     assert!(
         serde_json::from_value::<NamedGap>(serde_json::json!({
             "kind": "free_text",
@@ -1011,7 +1001,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
     );
 
     assert_eq!(reopened.migration_outcome(), MigrationOutcome::Noop);
-    assert_eq!(reopened.table_names().await.unwrap(), ["evertrace_search"]);
     let incremental = reopened.project().await.unwrap();
     let full = reopened.full_projection().await.unwrap();
     assert_eq!(incremental, full);

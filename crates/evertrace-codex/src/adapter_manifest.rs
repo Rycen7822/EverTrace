@@ -12,7 +12,6 @@ pub enum AdapterKind {
     CodexHook,
     CodexExecJsonl,
     CodexSessionJsonl,
-    HermesSession,
     Other,
 }
 

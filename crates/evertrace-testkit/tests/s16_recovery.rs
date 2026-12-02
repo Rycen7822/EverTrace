@@ -14,7 +14,7 @@ use evertrace_capture::{
 };
 use evertrace_codex::recovery::{
     DestructiveCommandInput, ProtectedPath, ProtectedPathKind, classify_codex_pretool_candidate,
-    classify_codex_pretool_payload, classify_destructive_command,
+    classify_destructive_command,
 };
 use evertrace_domain::{
     evidence::{
@@ -49,7 +49,7 @@ use evertrace_engine::{
     RecoveryBarrierService, RecoveryBudget, RecoveryCaptureFacts, RecoveryCaptureItem,
     RecoveryItemKind, RecoveryTicketIssueRequest, RecoveryTicketService,
     capture_recovery_bundle_until, pending_request_command, publish_recovery_runtime,
-    repository::{ProbeLimits, probe_recovery_capture, probe_recovery_capture_scoped},
+    repository::{ProbeLimits, probe_recovery_capture_scoped_pinned},
     spawn_writer, terminal_capture_command,
     work::attempt::new_attempt,
 };
@@ -996,10 +996,6 @@ async fn clean_scopes_flow_through_barrier_into_exact_protected_cas_payloads() {
             handle.shutdown().await.unwrap();
             task.await.unwrap().unwrap();
             let restarted = JournalWriter::open(&data).await.unwrap();
-            assert_eq!(
-                restarted.table_names().await.unwrap(),
-                vec!["evertrace_search"]
-            );
             let (restart_handle, restart_task) = spawn_writer(restarted, 8).unwrap();
             let restarted_tickets = RecoveryTicketService::new(
                 restart_handle.clone(),
@@ -1931,14 +1927,36 @@ fn recovery_probe_enumerates_the_closed_git_clean_scopes() {
     std::fs::write(worktree.join("ordinary.txt"), b"ordinary").unwrap();
     std::fs::write(worktree.join("ignored.txt"), b"ignored").unwrap();
     let limits = ProbeLimits::default();
-    let standard =
-        probe_recovery_capture_scoped(worktree, &limits, UntrackedCaptureScope::Standard).unwrap();
-    let all =
-        probe_recovery_capture_scoped(worktree, &limits, UntrackedCaptureScope::StandardAndIgnored)
-            .unwrap();
-    let ignored =
-        probe_recovery_capture_scoped(worktree, &limits, UntrackedCaptureScope::IgnoredOnly)
-            .unwrap();
+    let canonical = std::fs::canonicalize(worktree).unwrap();
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&canonical).unwrap();
+        FilesystemIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+        }
+    };
+    let standard = probe_recovery_capture_scoped_pinned(
+        &canonical,
+        identity,
+        &limits,
+        UntrackedCaptureScope::Standard,
+    )
+    .unwrap();
+    let all = probe_recovery_capture_scoped_pinned(
+        &canonical,
+        identity,
+        &limits,
+        UntrackedCaptureScope::StandardAndIgnored,
+    )
+    .unwrap();
+    let ignored = probe_recovery_capture_scoped_pinned(
+        &canonical,
+        identity,
+        &limits,
+        UntrackedCaptureScope::IgnoredOnly,
+    )
+    .unwrap();
     assert!(
         standard
             .untracked_paths
@@ -2004,20 +2022,43 @@ fn mutation_fingerprint_covers_diff_bytes_and_is_unavailable_on_probe_omission()
             .success()
     );
     let limits = ProbeLimits::default();
+    let canonical = std::fs::canonicalize(worktree).unwrap();
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&canonical).unwrap();
+        FilesystemIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+        }
+    };
     std::fs::write(worktree.join("tracked.txt"), b"aaaa\n").unwrap();
-    let first = probe_recovery_capture(worktree, &limits).unwrap();
+    let first = probe_recovery_capture_scoped_pinned(
+        &canonical,
+        identity,
+        &limits,
+        UntrackedCaptureScope::Standard,
+    )
+    .unwrap();
     std::fs::write(worktree.join("tracked.txt"), b"bbbb\n").unwrap();
-    let second = probe_recovery_capture(worktree, &limits).unwrap();
+    let second = probe_recovery_capture_scoped_pinned(
+        &canonical,
+        identity,
+        &limits,
+        UntrackedCaptureScope::Standard,
+    )
+    .unwrap();
     assert_eq!(first.index_entries, second.index_entries);
     assert_ne!(first.tracked_diff, second.tracked_diff);
     assert_ne!(first.fingerprint, second.fingerprint);
 
-    let omitted = probe_recovery_capture(
-        worktree,
+    let omitted = probe_recovery_capture_scoped_pinned(
+        &canonical,
+        identity,
         &ProbeLimits {
             max_diff_bytes: 1,
             ..limits
         },
+        UntrackedCaptureScope::Standard,
     )
     .unwrap();
     assert!(omitted.tracked_diff.is_none());
@@ -2214,7 +2255,7 @@ fn unsupported_recovery_classification_does_not_drop_the_ordinary_capture() {
     DeviceKeyStore::new(root.path().join("keys"))
         .load_or_create()
         .unwrap();
-    let classification = classify_codex_pretool_payload(
+    let classification = classify_codex_pretool_candidate(
         r#"{"program":"bash","args":["-c","rm tracked.txt"],"cwd":"/tmp/worktree"}"#,
         Path::new("/tmp/worktree"),
     );
@@ -2298,7 +2339,7 @@ async fn untracked_capture_is_confined_secret_safe_and_clean_is_skipped() {
         )
         .unwrap();
         let input = capture_input_at(&pending, &command_cwd);
-        pending.command_fingerprint = classify_codex_pretool_payload(
+        pending.command_fingerprint = classify_codex_pretool_candidate(
             std::str::from_utf8(&input.raw_payload).unwrap(),
             &command_cwd,
         )
@@ -2480,9 +2521,11 @@ async fn expired_preflight_is_not_admitted_and_creates_no_logical_request() {
     .unwrap()
     .saturating_sub(1_000_000);
     let input = capture_input_at(&pending, &worktree);
-    pending.command_fingerprint =
-        classify_codex_pretool_payload(std::str::from_utf8(&input.raw_payload).unwrap(), &worktree)
-            .command_fingerprint;
+    pending.command_fingerprint = classify_codex_pretool_candidate(
+        std::str::from_utf8(&input.raw_payload).unwrap(),
+        &worktree,
+    )
+    .command_fingerprint;
     let mut runtime = CaptureRuntime::open(runtime_snapshot.clone()).unwrap();
     let outcome = runtime
         .capture_with_recovery_preflight(
@@ -3194,9 +3237,9 @@ async fn typed_async_dispatcher_serves_the_bounded_sync_hook_client_over_uds() {
     let terminal_revision_id = RevisionId::new_v7();
     let expected = locator.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let server_task = tokio::spawn(server.run_dispatch(
+    let server_task = tokio::spawn(server.run_dispatch_with_context(
         shutdown_rx,
-        move |_request_id, command| {
+        move |_context, _request_id, command| {
             let expected = expected.clone();
             async move {
                 match command {

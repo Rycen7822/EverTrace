@@ -3,8 +3,8 @@ use evertrace_domain::{
     semantic::{GlobalSuccessorSupportContract, GlobalSupportState, GlobalSupportValidationEvent},
 };
 use evertrace_store::{
-    DirtyTarget, DurableJob, JobStatus, JournalPayload, ObjectRow, ObjectRowClass, ObjectRowKind,
-    OutboxEntry, StaleGenerationAudit, StoreError,
+    DurableJob, JobStatus, JournalPayload, ObjectRow, ObjectRowClass, ObjectRowKind,
+    StaleGenerationAudit, StoreError,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -138,54 +138,6 @@ pub fn expired_leases(
     }
     actions.sort_by_key(|action| action.job.job_id);
     Ok(actions)
-}
-
-pub fn pending_outbox(
-    rows: &[ObjectRow],
-    journal_frontier: u64,
-) -> Result<Vec<OutboxEntry>, StoreError> {
-    validate_checkpoint(rows, journal_frontier)?;
-    let mut entries = Vec::new();
-    for row in data_rows_at_frontier(rows, journal_frontier) {
-        if evertrace_store::session_import::restore_current(row)?.is_some() {
-            continue;
-        }
-        let event: JournalPayload = serde_json::from_str(
-            row.payload_json
-                .as_deref()
-                .ok_or(StoreError::StoreCorrupt)?,
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        if let JournalPayload::OutboxEnqueued(value) = event {
-            entries.push(value);
-        }
-    }
-    entries.sort_by(|left, right| left.outbox_id.cmp(&right.outbox_id));
-    Ok(entries)
-}
-
-pub fn pending_dirty(
-    rows: &[ObjectRow],
-    journal_frontier: u64,
-) -> Result<Vec<DirtyTarget>, StoreError> {
-    validate_checkpoint(rows, journal_frontier)?;
-    let mut entries = Vec::new();
-    for row in data_rows_at_frontier(rows, journal_frontier) {
-        if evertrace_store::session_import::restore_current(row)?.is_some() {
-            continue;
-        }
-        let event: JournalPayload = serde_json::from_str(
-            row.payload_json
-                .as_deref()
-                .ok_or(StoreError::StoreCorrupt)?,
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        if let JournalPayload::DirtyTarget(value) = event {
-            entries.push(value);
-        }
-    }
-    entries.sort_by_key(DirtyTarget::stable_key);
-    Ok(entries)
 }
 
 pub fn classify_job_result(job: &DurableJob, observed_generation: u64) -> JobResultDisposition {

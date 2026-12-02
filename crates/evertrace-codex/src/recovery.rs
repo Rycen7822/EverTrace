@@ -86,30 +86,6 @@ pub fn parse_codex_pretool_payload(payload: &str) -> Option<CodexLocalCommandPay
     serde_json::from_str(payload).ok()
 }
 
-pub fn classify_codex_pretool_payload(
-    payload: &str,
-    observed_cwd: &Path,
-) -> DestructiveClassification {
-    let Some(command) = parse_codex_pretool_payload(payload) else {
-        return unknown(
-            payload_fingerprint(payload),
-            "untyped_or_complex_host_payload",
-        );
-    };
-    let cwd = PathBuf::from(command.cwd);
-    if cwd != observed_cwd {
-        return unknown(payload_fingerprint(payload), "host_cwd_mismatch");
-    }
-    classify_destructive_command(&DestructiveCommandInput {
-        program: command.program,
-        args: command.args,
-        cwd: cwd.clone(),
-        worktree_root: cwd,
-        known_worktree_roots: vec![observed_cwd.to_path_buf()],
-        protected_paths: Vec::new(),
-    })
-}
-
 /// Produces a lexical Hook-side candidate only. The daemon must rerun
 /// [`classify_destructive_command`] with store-owned worktree and protected
 /// path evidence before this candidate can become a logical request.

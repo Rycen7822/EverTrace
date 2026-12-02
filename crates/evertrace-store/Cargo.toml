@@ -5,10 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-# Test-only qualification fixtures and fault injection.
-test-utils = []
-
 [dependencies]
 evertrace-capture = { path = "../evertrace-capture" }
 evertrace-domain = { path = "../evertrace-domain" }
@@ -24,8 +20,6 @@ zvec-rust.workspace = true
 zvec-rust-build.workspace = true
 
 [dev-dependencies]
-# Enable fixtures for this crate's integration tests, never for product builds.
-evertrace-store = { path = ".", features = ["test-utils"] }
 tempfile.workspace = true
 tokio.workspace = true
 

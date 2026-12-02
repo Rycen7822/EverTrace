@@ -3070,14 +3070,6 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
             evertrace_engine::expired_leases(&snapshot.rows, 10, snapshot.frontier).is_ok(),
             valid
         );
-        assert_eq!(
-            evertrace_engine::pending_outbox(&snapshot.rows, snapshot.frontier).is_ok(),
-            valid
-        );
-        assert_eq!(
-            evertrace_engine::pending_dirty(&snapshot.rows, snapshot.frontier).is_ok(),
-            valid
-        );
     }
     let debug_projection = handle.project().await;
     assert!(
@@ -3707,7 +3699,6 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
     assert_eq!(reopened.project().await.unwrap(), projected);
     reopened.full_projection().await.unwrap();
     assert_eq!(reopened.project().await.unwrap(), projected);
-    assert_eq!(reopened.table_names().await.unwrap(), ["evertrace_search"]);
 }
 
 /// The source-start boundary factory is exactly the input the catalog

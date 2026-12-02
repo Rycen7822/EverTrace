@@ -120,14 +120,12 @@ pub const GC_ALGORITHM_REVISION: &str = "two_pass_gc_v1";
 pub const GC_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const GC_MAX_FILES: usize = 256;
 pub const GC_MAX_BYTES: u64 = 64 * 1024 * 1024;
-pub const PRUNE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConservativePruneResult {
     pub table: String,
-    pub bytes_removed: Option<u64>,
-    pub old_versions: Option<u64>,
+    pub completed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -228,22 +226,6 @@ impl GcReport {
                     .iter()
                     .map(|entry| entry.table.as_str())
                     .ne([crate::SEARCH_TABLE])
-                // Historical reports describe the old physical four-table
-                // store. Reading them does not cause retired tables to open.
-                && self
-                    .conservative_prune
-                    .iter()
-                    .map(|entry| entry.table.as_str())
-                    .ne([
-                        crate::JOURNAL_TABLE,
-                        crate::OBJECTS_TABLE,
-                        crate::RELATIONS_TABLE,
-                        crate::SEARCH_TABLE,
-                    ])
-            || self
-                .conservative_prune
-                .iter()
-                .any(|entry| entry.bytes_removed.is_some() != entry.old_versions.is_some())
             || self.checksum != self.entries_checksum()?
         {
             return Err(StoreError::StoreCorrupt);
@@ -418,8 +400,7 @@ pub(crate) async fn conservative_prune(
         .into_iter()
         .map(|table| ConservativePruneResult {
             table: table.into(),
-            bytes_removed: None,
-            old_versions: None,
+            completed: false,
         })
         .collect();
     report.checksum = report.entries_checksum()?;
@@ -432,8 +413,7 @@ pub(crate) async fn conservative_prune(
     if let Some(index) = vector_index {
         index.optimize()?;
     }
-    report.conservative_prune[0].bytes_removed = Some(0);
-    report.conservative_prune[0].old_versions = Some(0);
+    report.conservative_prune[0].completed = true;
     report.checksum = report.entries_checksum()?;
     publish_report(&root, &report, true)?;
     Ok(report)
@@ -614,7 +594,7 @@ mod tests {
             report
                 .conservative_prune
                 .iter()
-                .all(|result| result.old_versions == Some(0))
+                .all(|result| result.completed)
         );
         assert_eq!(
             read_gc_report(runtime.data_dir().unwrap(), job).unwrap(),

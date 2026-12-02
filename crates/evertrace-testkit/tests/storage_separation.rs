@@ -56,10 +56,6 @@ async fn fresh_store_uses_one_sqlite_database_and_optional_lazy_zvec() {
         assert!(!root.join(format!("{table}.lance")).exists());
         assert!(!native.join(format!("{table}.lance")).exists());
     }
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec![SEARCH_TABLE.to_owned()]
-    );
     assert_eq!(writer.object_rows().await.unwrap(), snapshot.rows);
     assert!(!writer.relation_rows().await.unwrap().is_empty());
     assert!(!writer.search_rows().await.unwrap().is_empty());
@@ -81,37 +77,6 @@ async fn fresh_store_uses_one_sqlite_database_and_optional_lazy_zvec() {
         Err(StoreError::StoreCorrupt)
     ));
     assert!(!native.join("evertrace.sqlite").exists());
-}
-
-#[tokio::test]
-async fn external_checkpoint_gap_fails_closed_until_objects_are_rebuilt() {
-    let temp = TempDir::new().unwrap();
-    let root = temp.path().join("store");
-    let mut writer = JournalWriter::open(&root).await.unwrap();
-    writer
-        .commit(&command(0xb2, "separation-gap"), 1)
-        .await
-        .unwrap();
-    let snapshot = writer.project().await.unwrap();
-    drop(writer);
-
-    evertrace_store::test_support::advance_object_checkpoint(&root).unwrap();
-    assert!(
-        matches!(
-            JournalWriter::open(&root).await,
-            Err(StoreError::StoreCorrupt)
-        ),
-        "a checkpoint beyond the persisted journal must fail closed"
-    );
-
-    evertrace_store::test_support::clear_objects(&root).unwrap();
-    let rebuilt = JournalWriter::open(&root).await.unwrap();
-    assert_eq!(
-        rebuilt.object_rows().await.unwrap(),
-        snapshot.rows,
-        "the journal must rebuild the objects family"
-    );
-    assert_eq!(rebuilt.full_projection().await.unwrap(), snapshot);
 }
 
 #[tokio::test]

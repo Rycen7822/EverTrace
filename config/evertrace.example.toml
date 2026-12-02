@@ -3,7 +3,6 @@ config_version = 1
 [runtime]
 data_dir = "~/.local/share/evertrace"
 log_level = "info"
-background_workers = 2
 
 [dreaming]
 idle_enabled = true
@@ -13,7 +12,6 @@ max_llm_tasks_per_run = 4
 max_wall_time = "10m"
 
 [procedure]
-auto_publish_full = true
 include_probationary = true
 stable_min_outcome_supported = 3
 
@@ -28,7 +26,6 @@ get_token_budget = 1200
 
 [session_import]
 historical_metadata_backfill = true
-max_concurrent_body_imports = 1
 max_body_import_mib_per_run = 256
 
 [capture]

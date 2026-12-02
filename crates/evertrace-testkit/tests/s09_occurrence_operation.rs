@@ -1197,10 +1197,6 @@ async fn journal_projection_replay_relations_and_no_delta_are_closed() {
         normalized.operations[0].operation_id
     );
 
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
     let before = writer.object_rows().await.unwrap();
     writer.project().await.unwrap();
     assert_eq!(writer.object_rows().await.unwrap(), before);

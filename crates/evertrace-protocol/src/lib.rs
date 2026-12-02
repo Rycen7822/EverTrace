@@ -42,14 +42,11 @@ use handshake::{HandshakeAck, valid_build_id};
 #[cfg(feature = "runtime")]
 use notification::{Notification, NotificationEnvelope};
 #[cfg(feature = "runtime")]
-use response::{HealthResponse, RecoveryActionResponse, Response};
+use response::{HealthResponse, Response};
 #[cfg(feature = "runtime")]
 use tokio::{
     io::AsyncReadExt,
-    net::{
-        UnixListener, UnixStream,
-        unix::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    net::{UnixListener, UnixStream},
     sync::{Semaphore, watch},
     task::JoinSet,
     time::timeout,
@@ -82,11 +79,6 @@ impl ServerOptions {
 
     pub fn with_web_launcher(mut self, verify: fn(dto::PeerCredentials) -> bool) -> Self {
         self.web_launcher = Some(verify);
-        self
-    }
-
-    pub fn with_frame_timeout(mut self, value: Duration) -> Self {
-        self.frame_timeout = value.max(Duration::from_millis(10));
         self
     }
 }
@@ -132,51 +124,6 @@ impl LocalServer {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
-    }
-
-    pub async fn run<F>(
-        self,
-        shutdown: watch::Receiver<bool>,
-        health_handler: F,
-    ) -> Result<(), ProtocolError>
-    where
-        F: Fn() -> Result<HealthResponse, ErrorCode> + Send + Sync + 'static,
-    {
-        self.run_dispatch(shutdown, move |_request_id, command| {
-            std::future::ready(match command {
-                Command::Health => health_handler().map(Response::Health),
-                Command::RecoveryBarrier(_) => Err(ErrorCode::InvalidInput),
-                Command::RequestRecovery(_) => Err(ErrorCode::InvalidInput),
-                Command::IssueMcpBinding(_)
-                | Command::ObserveSessionSource(_)
-                | Command::RunHostCanary(_)
-                | Command::RunRegisteredHostCanary(_)
-                | Command::ConfigReload
-                | Command::ConfigRead
-                | Command::ConfigWrite(_)
-                | Command::McpCall(_)
-                | Command::McpReturned { .. }
-                | Command::RecallCue(_)
-                | Command::SessionImportAdmin(_)
-                | Command::HumanGovernance(_) => Err(ErrorCode::InvalidInput),
-            })
-        })
-        .await
-    }
-
-    pub async fn run_dispatch<F, Fut>(
-        self,
-        shutdown: watch::Receiver<bool>,
-        command_handler: F,
-    ) -> Result<(), ProtocolError>
-    where
-        F: Fn(evertrace_domain::ids::RequestId, Command) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Response, ErrorCode>> + Send + 'static,
-    {
-        self.run_dispatch_with_context(shutdown, move |_context, request_id, command| {
-            command_handler(request_id, command)
-        })
-        .await
     }
 
     pub async fn run_dispatch_with_context<F, Fut>(
@@ -637,62 +584,6 @@ pub struct LocalClient {
 }
 
 #[cfg(feature = "runtime")]
-pub struct LocalCommandSender {
-    writer: OwnedWriteHalf,
-    negotiated_max: usize,
-    frame_timeout: Duration,
-}
-
-#[cfg(feature = "runtime")]
-pub struct LocalIncomingReceiver {
-    reader: OwnedReadHalf,
-    negotiated_max: usize,
-    frame_timeout: Duration,
-}
-
-#[cfg(feature = "runtime")]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LocalIncoming {
-    Response(response::ResponseEnvelope),
-    Error(WireError),
-    Notification(Notification),
-}
-
-#[cfg(feature = "runtime")]
-impl LocalCommandSender {
-    pub async fn send(&mut self, command: command::CommandEnvelope) -> Result<(), ProtocolError> {
-        write_frame(
-            &mut self.writer,
-            &ClientEnvelope::Command(command),
-            self.negotiated_max,
-            self.frame_timeout,
-        )
-        .await?;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "runtime")]
-impl LocalIncomingReceiver {
-    pub async fn recv(&mut self) -> Result<LocalIncoming, ProtocolError> {
-        match read_frame_after_idle::<ServerEnvelope>(
-            &mut self.reader,
-            self.negotiated_max,
-            self.frame_timeout,
-        )
-        .await?
-        {
-            ServerEnvelope::Response(value) => Ok(LocalIncoming::Response(value)),
-            ServerEnvelope::Error(value) => Ok(LocalIncoming::Error(value)),
-            ServerEnvelope::Notification(value) => {
-                Ok(LocalIncoming::Notification(value.notification))
-            }
-            ServerEnvelope::HandshakeAck(_) => Err(ProtocolError::UnexpectedMessage),
-        }
-    }
-}
-
-#[cfg(feature = "runtime")]
 impl LocalClient {
     pub async fn connect(
         socket_path: &Path,
@@ -801,22 +692,6 @@ impl LocalClient {
         }
         self.stream.into_std().map_err(ProtocolError::Connect)
     }
-
-    pub fn into_split(self) -> (LocalCommandSender, LocalIncomingReceiver) {
-        let (reader, writer) = self.stream.into_split();
-        (
-            LocalCommandSender {
-                writer,
-                negotiated_max: self.negotiated_max,
-                frame_timeout: self.frame_timeout,
-            },
-            LocalIncomingReceiver {
-                reader,
-                negotiated_max: self.negotiated_max,
-                frame_timeout: self.frame_timeout,
-            },
-        )
-    }
 }
 
 #[cfg(feature = "runtime")]
@@ -837,37 +712,6 @@ pub async fn request_health(
         | Response::ConfigReload(_)
         | Response::ConfigDocument(_)
         | Response::RecoveryAction(_)
-        | Response::McpBindingIssued(_)
-        | Response::SessionSourceObserved(_)
-        | Response::McpResult(_)
-        | Response::McpReturned
-        | Response::RecallCue(_)
-        | Response::SessionImportAdmin(_)
-        | Response::HumanGovernance(_) => Err(ProtocolError::UnexpectedMessage),
-    }
-}
-
-#[cfg(feature = "runtime")]
-pub async fn request_recovery(
-    socket_path: &Path,
-    build_id: impl Into<String>,
-    request_id: evertrace_domain::ids::RequestId,
-    request: command::RequestRecoveryCommand,
-    frame_timeout: Duration,
-) -> Result<RecoveryActionResponse, ProtocolError> {
-    let mut client =
-        LocalClient::connect(socket_path, build_id, dto::ClientKind::Cli, frame_timeout).await?;
-    match client
-        .request(request_id, Command::RequestRecovery(request))
-        .await?
-    {
-        Response::RecoveryAction(response) if response.validate() => Ok(response),
-        Response::RecoveryAction(_) => Err(ProtocolError::InvalidRecoveryAction),
-        Response::Health(_)
-        | Response::HostCanary(_)
-        | Response::ConfigReload(_)
-        | Response::ConfigDocument(_)
-        | Response::RecoveryTerminal(_)
         | Response::McpBindingIssued(_)
         | Response::SessionSourceObserved(_)
         | Response::McpResult(_)

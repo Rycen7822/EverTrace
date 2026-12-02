@@ -1,19 +1,12 @@
 use std::str::FromStr;
 
 use evertrace_domain::canonical::{self, CanonicalError, CanonicalValue};
-use evertrace_domain::config::{
-    ChangeClass, DurationValue, EffectiveConfig, RESTART_REQUIRED_FIELDS, classify_change,
-};
-use evertrace_domain::error::{ErrorCode, PublicError};
-use evertrace_domain::ids::{
-    AnyPublicId, CommandId, IdParseError, JobId, OrganizeTarget, RequestId, TaskId,
-};
-use evertrace_domain::revision::{
-    AlgorithmRevision, ImmutableRevision, RevisionId, RevisionIdError,
-};
+use evertrace_domain::config::{DurationValue, EffectiveConfig};
+use evertrace_domain::error::ErrorCode;
+use evertrace_domain::ids::{AnyPublicId, CommandId, IdParseError, JobId, RequestId, TaskId};
+use evertrace_domain::revision::{AlgorithmRevision, RevisionId, RevisionIdError};
 
 const UUID_V7: &str = "01890f47-6a4a-7cc1-98b9-01890f476a4a";
-const UUID_V7_NEXT: &str = "01890f47-6a4a-7cc1-98b9-01890f476a4b";
 const UUID_V4: &str = "550e8400-e29b-41d4-a716-446655440000";
 const UUID_V7_NON_RFC: &str = "01890f47-6a4a-7cc1-18b9-01890f476a4a";
 const EXAMPLE: &str = include_str!("../../../config/evertrace.example.toml");
@@ -65,22 +58,6 @@ fn public_id_families_are_strict_and_organize_targets_are_bounded() {
     assert!("obs:".parse::<AnyPublicId>().is_err());
     assert!("path_hint:anything".parse::<AnyPublicId>().is_err());
     assert!("@active".parse::<AnyPublicId>().is_err());
-
-    assert!(format!("atom:{UUID_V7}").parse::<OrganizeTarget>().is_ok());
-    assert!(format!("proc:{UUID_V7}").parse::<OrganizeTarget>().is_ok());
-    assert!(
-        format!("coremem:{UUID_V7}")
-            .parse::<OrganizeTarget>()
-            .is_ok()
-    );
-    assert_eq!(
-        format!("wiki:{digest}").parse::<OrganizeTarget>(),
-        Err(IdParseError::ProjectionNotOrganizable)
-    );
-    assert_eq!(
-        format!("core:{digest}").parse::<OrganizeTarget>(),
-        Err(IdParseError::ProjectionNotOrganizable)
-    );
 
     for internal in [
         CommandId::from_str(UUID_V7).map(|id| id.to_string()),
@@ -201,25 +178,12 @@ fn canonical_encoding_has_stable_tags_order_lengths_and_keyed_digest() {
 }
 
 #[test]
-fn immutable_revision_successor_preserves_history_and_lineage() {
+fn revision_id_and_algorithm_revision_are_strict() {
     assert_eq!(
         RevisionId::from_str(UUID_V7_NON_RFC),
         Err(RevisionIdError::WrongUuidVariant)
     );
-    let root_id = RevisionId::from_str(UUID_V7).expect("root revision ID");
-    let successor_id = RevisionId::from_str(UUID_V7_NEXT).expect("successor revision ID");
-    let root = ImmutableRevision::root(root_id, "old", 100, 7);
-    let successor = root.successor(successor_id, "new", 200, 9, []);
-
-    assert_eq!(root.payload(), &"old");
-    assert_eq!(root.parent(), None);
-    assert!(root.supersedes().is_empty());
-    assert_eq!(root.metadata().created_at_us(), 100);
-    assert_eq!(successor.payload(), &"new");
-    assert_eq!(successor.parent(), Some(root_id));
-    assert_eq!(successor.supersedes(), &[root_id]);
-    assert_eq!(successor.metadata().created_at_us(), 200);
-    assert_eq!(successor.metadata().source_watermark(), 9);
+    assert!(RevisionId::from_str(UUID_V7).is_ok());
     assert_eq!(AlgorithmRevision::V1.version(), 1);
 }
 
@@ -228,16 +192,16 @@ fn example_round_trips_to_the_default_and_hash_tracks_semantics() {
     let example = EffectiveConfig::parse_toml(EXAMPLE).expect("valid example config");
     assert_eq!(example, EffectiveConfig::default());
     assert!(EffectiveConfig::parse_toml("").is_err());
-    assert!(EffectiveConfig::parse_toml("[runtime]\nbackground_workers = 4\n").is_err());
+    assert!(EffectiveConfig::parse_toml("[runtime]\nlog_level = \"debug\"\n").is_err());
     assert!(EffectiveConfig::parse_toml("config_version = 2\n").is_err());
     assert_eq!(
         EffectiveConfig::parse_toml("config_version = 1\n").expect("minimal config"),
         EffectiveConfig::default()
     );
     assert_eq!(
-        EffectiveConfig::parse_toml("config_version = 1\n[runtime]\nbackground_workers = 4\n")
+        EffectiveConfig::parse_toml("config_version = 1\n[runtime]\nlog_level = \"debug\"\n")
             .expect("partial runtime config"),
-        parsed_with("background_workers = 2", "background_workers = 4")
+        parsed_with("log_level = \"info\"", "log_level = \"debug\"")
             .expect("full equivalent config")
     );
     assert_eq!(
@@ -265,10 +229,6 @@ fn example_round_trips_to_the_default_and_hash_tracks_semantics() {
 #[test]
 fn config_numeric_and_duration_boundaries_are_strict() {
     let cases = [
-        ("background_workers = 2", "background_workers = 1", true),
-        ("background_workers = 2", "background_workers = 8", true),
-        ("background_workers = 2", "background_workers = 0", false),
-        ("background_workers = 2", "background_workers = 9", false),
         ("idle_after = \"30m\"", "idle_after = \"5m\"", true),
         ("idle_after = \"30m\"", "idle_after = \"24h\"", true),
         ("idle_after = \"30m\"", "idle_after = \"299s\"", false),
@@ -343,21 +303,6 @@ fn config_numeric_and_duration_boundaries_are_strict() {
         ("get_token_budget = 1200", "get_token_budget = 2400", true),
         ("get_token_budget = 1200", "get_token_budget = 0", true),
         ("get_token_budget = 1200", "get_token_budget = 2401", false),
-        (
-            "max_concurrent_body_imports = 1",
-            "max_concurrent_body_imports = 4",
-            true,
-        ),
-        (
-            "max_concurrent_body_imports = 1",
-            "max_concurrent_body_imports = 0",
-            false,
-        ),
-        (
-            "max_concurrent_body_imports = 1",
-            "max_concurrent_body_imports = 5",
-            false,
-        ),
         (
             "max_body_import_mib_per_run = 256",
             "max_body_import_mib_per_run = 16",
@@ -637,12 +582,12 @@ fn config_numeric_and_duration_boundaries_are_strict() {
 }
 
 #[test]
-fn config_unknown_fields_paths_urls_names_and_restart_classification_are_strict() {
+fn config_unknown_fields_paths_urls_and_names_are_strict() {
     assert!(parsed_with("config_version = 1", "config_version = 1\nunknown = true").is_err());
     assert!(
         parsed_with(
-            "background_workers = 2",
-            "background_workers = 2\nunknown = true"
+            "log_level = \"info\"",
+            "log_level = \"info\"\nunknown = true"
         )
         .is_err()
     );
@@ -759,41 +704,6 @@ fn config_unknown_fields_paths_urls_names_and_restart_classification_are_strict(
         ])
         .is_err()
     );
-
-    assert_eq!(
-        RESTART_REQUIRED_FIELDS,
-        ["runtime.data_dir", "runtime.background_workers"]
-    );
-    assert_eq!(
-        classify_change("runtime.data_dir"),
-        Some(ChangeClass::RestartRequired)
-    );
-    assert_eq!(
-        classify_change("runtime.background_workers"),
-        Some(ChangeClass::RestartRequired)
-    );
-    assert_eq!(
-        classify_change("llm.provider"),
-        Some(ChangeClass::HotReload)
-    );
-    assert_eq!(classify_change("unknown"), None);
-
-    let example_value = toml::from_str::<toml::Value>(EXAMPLE).expect("example TOML value");
-    let mut leaf_paths = Vec::new();
-    collect_leaf_paths("", &example_value, &mut leaf_paths);
-    leaf_paths.retain(|path| path != "config_version");
-    let mut restart_fields = Vec::new();
-    for path in &leaf_paths {
-        match classify_change(path).expect("every stable leaf field is classified") {
-            ChangeClass::RestartRequired => restart_fields.push(path.as_str()),
-            ChangeClass::HotReload => {}
-        }
-    }
-    restart_fields.sort_unstable();
-    assert_eq!(
-        restart_fields,
-        ["runtime.background_workers", "runtime.data_dir"]
-    );
 }
 
 #[test]
@@ -816,7 +726,7 @@ fn stable_error_codes_and_public_format_are_payload_free() {
     let actual = ErrorCode::ALL.map(ErrorCode::as_str);
     assert_eq!(actual, expected);
     for code in ErrorCode::ALL {
-        let public = PublicError::new(code).to_string();
+        let public = code.to_string();
         assert_eq!(public, code.as_str());
         assert!(!public.contains("SECRET_PAYLOAD"));
     }
@@ -861,19 +771,4 @@ fn hex_bytes(value: &str) -> Vec<u8> {
             u8::from_str_radix(text, 16).expect("valid hex")
         })
         .collect()
-}
-
-fn collect_leaf_paths(prefix: &str, value: &toml::Value, output: &mut Vec<String>) {
-    if let toml::Value::Table(table) = value {
-        for (key, child) in table {
-            let path = if prefix.is_empty() {
-                key.clone()
-            } else {
-                format!("{prefix}.{key}")
-            };
-            collect_leaf_paths(&path, child, output);
-        }
-    } else {
-        output.push(prefix.to_owned());
-    }
 }

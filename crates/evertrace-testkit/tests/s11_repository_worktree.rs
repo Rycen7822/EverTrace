@@ -31,8 +31,7 @@ use evertrace_engine::{
     repository::{
         GitOid, GitProbeEvidence, HostTrustDecision, IntegrationEvidence, ProbeField, ProbeLimits,
         ProbeOmission, RepositoryProbeError, RepositoryResolution, RepositoryResolveError,
-        RepositoryResolveInput, ResolutionKind, correct_transition,
-        probe_is_ancestor as engine_probe_is_ancestor,
+        RepositoryResolveInput, ResolutionKind, probe_is_ancestor as engine_probe_is_ancestor,
         probe_patch_equivalence as engine_probe_patch_equivalence,
         probe_repository as engine_probe_repository, remote_fingerprint, resolve_integration,
         resolve_repository, resolve_repository_source_start,
@@ -2308,19 +2307,28 @@ async fn corrections_create_successor_revisions_and_conflicts_fail_closed() {
     // Late evidence corrects the assessment through a successor revision.
     let occurred = harness.tick();
     let view = harness.view().await;
-    let correction = correct_transition(
-        &view,
-        transition_id,
-        LineageAssessment::Contradicted,
-        "late-conflict-evidence",
-        &["late-evidence-1".into()],
-        occurred,
+    let current = &view.transitions[&transition_id];
+    let mut evidence_refs = current.evidence_refs.clone();
+    evidence_refs.push("late-evidence-1".into());
+    evidence_refs.sort();
+    evidence_refs.dedup();
+    let mut successor = current.clone();
+    successor.transition_revision += 1;
+    successor.predecessor_revision = Some(current.transition_revision);
+    successor.lineage_assessment = LineageAssessment::Contradicted;
+    successor.correction_reason = Some("late-conflict-evidence".into());
+    successor.source_watermark = view.frontier;
+    successor.evidence_refs = evidence_refs;
+    let command = JournalCommand::new(
+        CommandId::new_v7(),
+        vec![JournalEventDraft::runtime(
+            occurred,
+            CONFIG_HASH,
+            ALGO,
+            JournalPayload::WorktreeTransitionRecorded(Box::new(successor)),
+        )],
     )
     .unwrap();
-    let command = correction
-        .journal_command(occurred, CONFIG_HASH, ALGO)
-        .unwrap()
-        .unwrap();
     harness
         .writer
         .commit_if_frontier(&command, occurred, view.frontier)
@@ -3135,10 +3143,6 @@ async fn production_tables_stay_at_the_four_l0002_tables() {
     let repo = harness.path("repo");
     init_repo(&repo);
     harness.refresh(&canonical(&repo)).await;
-    assert_eq!(
-        harness.writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
 
     // A corrupt/foreign store database makes opening the store fail closed.
     let temp = TempDir::new().unwrap();

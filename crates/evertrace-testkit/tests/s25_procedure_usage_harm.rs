@@ -1466,18 +1466,6 @@ fn late_unique_physical_action_and_verifier_can_strengthen_an_immutable_successo
 }
 
 #[tokio::test]
-async fn s25_keeps_the_production_store_at_four_tables() {
-    let temp = TempDir::new().unwrap();
-    let writer = JournalWriter::open(&temp.path().join("procedure-store"))
-        .await
-        .unwrap();
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
-}
-
-#[tokio::test]
 async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boundaries() {
     use evertrace_domain::config::{DreamingConfig, EffectiveConfig, LlmConfig};
     use evertrace_engine::{

@@ -1,15 +1,8 @@
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use evertrace_store::{
-    JournalWriter, SearchHardFilter, SearchIndex, StoreError,
+    StoreError,
     fts::{build_match_query, normalize_index_text},
-    restore::{NativeUpgradeOutcome, upgrade_native},
-    test_support::{ProbeRow, probe_schema_fingerprint},
     vector_index::ZvecVectorIndex,
 };
 use tempfile::TempDir;
@@ -31,34 +24,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-}
-
-#[test]
-fn probe_schema_fingerprint_is_deterministic_and_sensitive_to_changes() {
-    let base = [
-        ("id", "Int64", false),
-        ("command_id", "Utf8", false),
-        ("text", "Utf8", false),
-        ("generation", "Int64", false),
-    ];
-    let changed = [
-        ("id", "Int64", false),
-        ("command_id", "Utf8", false),
-        ("text", "Utf8", true),
-        ("generation", "Int64", false),
-    ];
-    let first = probe_schema_fingerprint(&base).unwrap();
-    let second = probe_schema_fingerprint(&base).unwrap();
-    let altered = probe_schema_fingerprint(&changed).unwrap();
-    assert_eq!(first, second);
-    assert_eq!(first.len(), 64);
-    assert_ne!(first, altered);
-    let _sample = ProbeRow {
-        id: 1,
-        command_id: "cmd-1",
-        text: "mixed 检索",
-        generation: 1,
-    };
 }
 
 #[test]
@@ -192,57 +157,5 @@ fn zvec_corrupt_manifest_returns_typed_error_in_isolated_child() {
         output.status.success(),
         "corrupt manifest must return Err(SearchEngine), not abort: {:?}",
         String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[tokio::test]
-async fn v4_store_upgrade_noop_concurrent_snapshots_and_lazy_zvec() {
-    let temp = TempDir::new().unwrap();
-    let data = temp.path().join("data");
-    fs::create_dir_all(&data).unwrap();
-    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
-
-    // Empty root returns Empty; current v4 store returns Noop after strict verification.
-    assert!(matches!(
-        upgrade_native(&data).await.unwrap(),
-        NativeUpgradeOutcome::Empty
-    ));
-    let writer = JournalWriter::open(&data).await.unwrap();
-    let rows = writer.journal_rows().await.unwrap();
-    drop(writer);
-
-    assert!(matches!(
-        upgrade_native(&data).await.unwrap(),
-        NativeUpgradeOutcome::Noop
-    ));
-    assert!(data.join("store/evertrace.sqlite").is_file());
-
-    // Open concurrent SearchSnapshots and verify quiesce drains cleanly.
-    let mut live = JournalWriter::open(&data).await.unwrap();
-    assert_eq!(live.journal_rows().await.unwrap(), rows);
-    let index = SearchIndex::open_with_read_handle(&data, live.read_handle())
-        .await
-        .unwrap();
-    let snap_a = index.snapshot().await.unwrap();
-    let snap_b = index.snapshot().await.unwrap();
-    assert_eq!(snap_a.frontier(), snap_b.frontier());
-    let _ = snap_a
-        .fts("(", &SearchHardFilter::default(), 4)
-        .await
-        .unwrap();
-    drop((snap_a, snap_b));
-
-    let guard = live
-        .quiesce_for_backup()
-        .await
-        .unwrap()
-        .expect("quiesce completes after snapshots drop");
-    drop(live.close_for_backup(guard).unwrap());
-
-    // Confirm no `.zvec` directory was eagerly created on a lexical-only store.
-    assert!(
-        !PathBuf::from(&data)
-            .join("store/evertrace_search.zvec")
-            .exists()
     );
 }

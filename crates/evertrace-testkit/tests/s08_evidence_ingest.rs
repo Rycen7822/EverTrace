@@ -525,7 +525,13 @@ async fn native_first_ingest_freezes_probe_without_rewriting_old_observations() 
             raw["tool_response"] = "one".into();
         }
         let bytes = serde_json::to_vec(&raw).unwrap();
-        evertrace_engine::repository::observe_native_session_catalog_root(&bytes).unwrap();
+        evertrace_engine::repository::observe_session_catalog_report(
+            transcript.to_str(),
+            session,
+            "call-one",
+            None,
+        )
+        .unwrap();
         let native = NativeToolUse::from_json(&bytes).unwrap();
         let normalized = CaptureHookInput::from_native(native, 1).unwrap();
         let mut unqualified = raw.clone();
@@ -945,7 +951,17 @@ async fn source_local_capture_keeps_projection_validation_before_commit() {
     // Finish actor startup before injecting damage so the ingest barrier,
     // not startup reconciliation, is the operation being checked.
     handle.sync_frontier().await.unwrap();
-    evertrace_store::test_support::advance_object_checkpoint(&store_dir).unwrap();
+    let ahead_seq = before.last().map_or(1, |row| row.seq + 1);
+    rusqlite::Connection::open(store_dir.join("store/evertrace.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE object_rows SET source_event_seq = ?1 WHERE row_id = ?2",
+            rusqlite::params![
+                ahead_seq.to_be_bytes().as_slice(),
+                evertrace_store::OBJECTS_CHECKPOINT_ID
+            ],
+        )
+        .unwrap();
     let ingestor = EvidenceIngestor::new(snapshot.clone(), handle, [0; 32], "s08-v1").unwrap();
     assert_eq!(ingestor.drain_once().await, Err(IngestError::StoreCorrupt));
     assert_eq!(
@@ -1098,10 +1114,6 @@ async fn surfaces_are_bounded_authority_free_and_secret_reasoning_binary_are_exc
         };
         assert_eq!(surface.instruction_authority, InstructionAuthority::None);
     }
-    assert_eq!(
-        writer.table_names().await.unwrap(),
-        vec!["evertrace_search"]
-    );
     assert_no_bytes_outside_cas(temp.path(), secret);
 }
 
