@@ -264,10 +264,6 @@ impl JournalAdmissionState {
                         T::Episode(id) => task(self.episodes.get(&id)?.0.task_id),
                         T::Attempt(id) => task(self.attempts.get(&id)?.0.task_id),
                         T::CompetingGroup(id) => task(self.competing_groups.get(&id)?.0.task_id),
-                        T::ExperimentRun(id) => {
-                            let stream = self.experiment_runs.get(&id)?.0.workstream_id;
-                            task(self.workstreams.get(&stream)?.0.task_id)
-                        }
                         T::Artifact(id) => match self.work_artifacts.get(&id)?.0.revision.scope {
                             ArtifactScope::Task { task_id } => task(task_id),
                             ArtifactScope::Global => A::Global,

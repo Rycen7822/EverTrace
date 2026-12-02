@@ -194,16 +194,10 @@ pub fn is_persisted_relation_kind(kind: &str) -> bool {
             | "application_to_input_observation"
             | "application_to_result_observation"
             | "application_to_attempt_anchor"
-            | "run_to_workstream"
-            | "run_to_attempt"
-            | "run_to_artifact"
-            | "result_produced_by_run"
             | "result_to_raw_artifact"
             | "artifact_produced_by_operation"
-            | "artifact_produced_by_run"
             | "artifact_produced_by_episode"
             | "artifact_consumed_by_operation"
-            | "artifact_consumed_by_run"
             | "artifact_consumed_by_episode"
             | "artifact_revision_successor"
             | "atom_revision_successor"
@@ -246,8 +240,8 @@ mod segmentation;
 pub use segmentation::*;
 mod recovery;
 pub use recovery::*;
-mod autoresearch;
-pub use autoresearch::*;
+mod artifact;
+pub use artifact::*;
 mod semantic;
 pub use semantic::*;
 
@@ -711,7 +705,6 @@ pub fn build_work_binding_relation_rows(
                 SecondaryBindingTarget::Workstream(id) => id.to_string(),
                 SecondaryBindingTarget::Episode(id) => id.to_string(),
                 SecondaryBindingTarget::Attempt(id) => id.to_string(),
-                SecondaryBindingTarget::ExperimentRun(id) => id.to_string(),
                 SecondaryBindingTarget::CompetingGroup(id) => id.to_string(),
                 SecondaryBindingTarget::Artifact(id) => id.to_string(),
             };

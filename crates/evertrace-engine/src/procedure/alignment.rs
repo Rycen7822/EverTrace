@@ -444,9 +444,6 @@ impl StageTrace {
         match field {
             ConstraintField::PhaseKind => canonical::<evertrace_domain::work::PhaseKind>(value),
             ConstraintField::VerifierState => canonical::<AttemptVerification>(value),
-            ConstraintField::ExperimentState => {
-                canonical::<evertrace_domain::work::RunExecutionStatus>(value)
-            }
             ConstraintField::RevisionActive => matches!(value, ConstraintValue::Boolean(_)),
             ConstraintField::Phase | ConstraintField::FailureSignature => {
                 self.frames.iter().any(|frame| {

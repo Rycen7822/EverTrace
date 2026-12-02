@@ -886,7 +886,6 @@ fn action_capture_input(
             post_snapshot_id: (frame.role == ObservationRole::Result)
                 .then_some(post_snapshot_id)
                 .flatten(),
-            experiment_run_ids: vec![],
             artifact_refs: vec![],
             evidence_refs: vec![observation_id],
         }],

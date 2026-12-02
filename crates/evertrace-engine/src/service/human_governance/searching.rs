@@ -5,20 +5,18 @@ use evertrace_domain::{
     query::*,
     semantic::{ConstraintTruth, NormativeResolutionState, SemanticResolution},
 };
-use evertrace_store::search::RelationDirection;
 
 use crate::search::read_context::{
-    ATTEMPT_RUN_RELATION, LINEAGE_RELATIONS, LineageQuery, OperationRead, RUN_RESULT_RELATION,
-    RelationArchiveBudget, RelationRead, ScopedWorkRead, SearchAssignments, SearchReadAccess,
-    check_relation_archive, check_research_archive, current_operation_binding,
-    current_search_revision, current_workstream_episode, global_support_path,
-    operation_binding_read, recorded_native_partial_result, recorded_operation_correlation,
-    repository_operation_read, search_observation_access, support_observation_roots,
-    support_snapshot_dependencies,
+    LINEAGE_RELATIONS, LineageQuery, OperationRead, RelationArchiveBudget, RelationRead,
+    ScopedWorkRead, SearchAssignments, SearchReadAccess, check_relation_archive,
+    current_operation_binding, current_search_revision, current_workstream_episode,
+    global_support_path, operation_binding_read, recorded_native_partial_result,
+    recorded_operation_correlation, repository_operation_read, search_observation_access,
+    support_observation_roots, support_snapshot_dependencies,
 };
 
 use crate::search::{
-    BINDING_EFFECT_RELATION, EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION, ResearchRelation,
+    BINDING_EFFECT_RELATION, EPISODE_ATTEMPT_RELATION, OPERATION_EFFECT_RELATION,
     SearchStateSelection, TASK_WORKSTREAM_RELATION, WORKSTREAM_EPISODE_RELATION, WorkRelation,
     closed_exact_anchors, source_target_observation,
 };
@@ -96,11 +94,6 @@ fn lineage_anchor(
         revision: revision.to_owned(),
         current,
         requested,
-        verification: facets
-            .relation_requirements
-            .iter()
-            .any(|kind| kind == SNAPSHOT_VERIFICATION_RESULT),
-        current_only: facets.temporal_mode == TemporalMode::Current,
     })
 }
 
@@ -212,7 +205,6 @@ enum ClosedWorkRelation {
         id: evertrace_domain::ids::WorktreeTransitionId,
         version: Option<u32>,
         requested: [bool; 2],
-        verification: bool,
         current_only: bool,
     },
 }
@@ -241,9 +233,9 @@ impl ClosedWorkRelation {
             facets.temporal_mode,
             TemporalMode::Current | TemporalMode::Any
         ) && requested.into_iter().any(|included| included)
-            && kinds.iter().all(|kind| {
-                LINEAGE_RELATIONS.contains(&kind.as_str()) || kind == SNAPSHOT_VERIFICATION_RESULT
-            })
+            && kinds
+                .iter()
+                .all(|kind| LINEAGE_RELATIONS.contains(&kind.as_str()))
         {
             let anchor = closed_exact_anchor(text, facets)?;
             let (id, version) = parse_transition_revision(anchor)
@@ -253,9 +245,6 @@ impl ClosedWorkRelation {
                 id,
                 version,
                 requested,
-                verification: kinds
-                    .iter()
-                    .any(|kind| kind == SNAPSHOT_VERIFICATION_RESULT),
                 current_only: facets.temporal_mode == TemporalMode::Current,
             });
         }
@@ -265,10 +254,8 @@ impl ClosedWorkRelation {
     fn bounded(relation: WorkRelation) -> Option<Self> {
         matches!(
             relation,
-            WorkRelation::Research(_)
-                | WorkRelation::OperationEffects(..)
+            WorkRelation::OperationEffects(..)
                 | WorkRelation::OperationBinding(_)
-                | WorkRelation::SnapshotVerification { .. }
                 | WorkRelation::WorkstreamEpisode(_)
                 | WorkRelation::EpisodeAttempt(_)
                 | WorkRelation::WorkstreamAttempt(_)
@@ -292,7 +279,6 @@ enum ScopedSearchPlan<'a> {
     Task(TaskRelation),
     ScopeEffectBinding(evertrace_domain::ids::ScopeEffectId),
     NamedResearch {
-        runs: Vec<(RevisionId, bool)>,
         results: Vec<(RevisionId, bool)>,
         ordinary: Vec<&'a ObjectRow>,
         require_source_archive: bool,
@@ -338,10 +324,7 @@ fn named_research_plan<'a>(
     facets: &QueryFacetSet,
     index: &export::SearchReadIndex<'a>,
 ) -> Option<ScopedSearchPlan<'a>> {
-    use evertrace_domain::{
-        semantic::{EvidenceCompleteness, ResultScope},
-        work::AttemptBindingStatus,
-    };
+    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope};
     let requested_kind = facets.object_kind.as_deref();
     let allow_excerpts = matches!(
         facets.answer_shape,
@@ -355,7 +338,6 @@ fn named_research_plan<'a>(
             Some(AnswerShape::Timeline | AnswerShape::Latest)
         ) && facets.temporal_mode.has_temporal_predicate()
             && matches!(facets.temporal_qualifiers.as_slice(), [q] if q.is_event_time()));
-    let mut runs = Vec::new();
     let mut results = Vec::new();
     let mut recorded_partial = false;
     let mut ordinary = Vec::new();
@@ -389,13 +371,7 @@ fn named_research_plan<'a>(
         if requested_kind.is_some() && requested_kind != kind {
             continue;
         }
-        if kind == Some("experiment_run")
-            && let Ok(JournalPayload::ExperimentRunRecorded(run)) = decode_search_state(row)
-            && run.attempt_binding_status == AttemptBindingStatus::Resolved
-            && !run.source_receipt_refs.is_empty()
-        {
-            runs.push((run.revision_id, current_only));
-        } else if kind == Some("result_evidence") {
+        if kind == Some("result_evidence") {
             if let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_state(row)
                 && row.current_revision_id.as_deref()
                     == Some(result.revision_id.to_string().as_str())
@@ -426,21 +402,17 @@ fn named_research_plan<'a>(
     {
         return None; // Keep mixed default time queries on the general operand path.
     }
-    if runs.is_empty()
-        && results.is_empty()
+    if results.is_empty()
         && !recorded_partial
         && (requested_kind.is_none() || anchors.iter().any(|id| index.contains_key(id.as_str())))
     {
         return None;
     }
-    for operands in [&mut runs, &mut results] {
-        operands.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
-        operands.dedup_by_key(|(revision, _)| *revision);
-    }
+    results.sort_unstable_by_key(|(revision, current_only)| (*revision, !current_only));
+    results.dedup_by_key(|(revision, _)| *revision);
     ordinary.sort_unstable_by(|a, b| a.row_id.cmp(&b.row_id));
     ordinary.dedup_by(|a, b| a.row_id == b.row_id);
     Some(ScopedSearchPlan::NamedResearch {
-        runs,
         results,
         ordinary,
         require_source_archive: matches!(facets.temporal_qualifiers.as_slice(), [q] if q.is_event_time()),
@@ -520,7 +492,7 @@ fn named_research_targets<'a>(
     if !uses_research_endpoints
         || facets.polarity != Polarity::Positive
         || !facets.relation_requirements.is_empty()
-        || object_kind.is_some_and(|kind| !matches!(kind, "result_evidence" | "experiment_run"))
+        || object_kind.is_some_and(|kind| kind != "result_evidence")
     {
         return None;
     }
@@ -530,7 +502,7 @@ fn named_research_targets<'a>(
         return Some(std::borrow::Cow::Borrowed(anchors));
     }
     let text = text.trim();
-    // A bare Result or Run ID can nominate an exact lookup without parsed facets.
+    // A bare Result ID can nominate an exact lookup without parsed facets.
     (matches!(facets.answer_shape, None | Some(AnswerShape::SourceSnippet))
         && facets.temporal_qualifiers.is_empty()
         && facets.parse_status != FacetParseStatus::Partial
@@ -540,11 +512,7 @@ fn named_research_targets<'a>(
         && facets.explicit_exclusions.is_empty()
         && facets.source_boundary.is_none()
         && facets.statement_role == StatementRole::Unknown
-        && (text.parse::<ResultEvidenceId>().is_ok()
-            || text
-                .parse::<evertrace_domain::ids::ExperimentRunId>()
-                .is_ok()
-            || text.parse::<RevisionId>().is_ok()))
+        && (text.parse::<ResultEvidenceId>().is_ok() || text.parse::<RevisionId>().is_ok()))
     .then(|| std::borrow::Cow::Owned(vec![text.to_owned()]))
 }
 
@@ -625,20 +593,8 @@ fn scoped_work_anchor(
         selection,
         MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
     );
-    let research_scope = physical_scope || matches!(selection, MemoryScopeSelection::Task { .. });
-    let usage = kinds.first().map(String::as_str) == Some(PROCEDURE_USAGE_RELATION);
-    let attempt_run = kinds == [ATTEMPT_RUN_RELATION];
-    let attempt_result = kinds == [ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
-        || kinds == [RUN_RESULT_RELATION, ATTEMPT_RUN_RELATION];
-    let recorded_run_result =
-        kinds == [RUN_RESULT_RELATION] && facets.temporal_mode == TemporalMode::Any;
-    if usage || attempt_run || attempt_result || recorded_run_result {
-        let scoped = if usage {
-            physical_scope
-        } else {
-            research_scope
-        };
-        if !scoped
+    if kinds.first().map(String::as_str) == Some(PROCEDURE_USAGE_RELATION) {
+        if !physical_scope
             || crate::search::exact_anchor_text(text, facets).is_none()
             || !facets.temporal_qualifiers.is_empty()
             || facets.statement_role != StatementRole::Unknown
@@ -650,71 +606,13 @@ fn scoped_work_anchor(
         {
             return None;
         }
-        if usage {
-            return (facets.temporal_mode == TemporalMode::Any
-                && facets.lifecycle_boundary == LifecycleBoundary::Any)
-                .then(|| WorkRelation::procedure_usage(&facets.target_anchors).ok())
-                .flatten()
-                .filter(|relation| kinds == relation.kinds());
-        }
-        use LifecycleBoundary::Any;
-        let relation = match (
-            facets.target_anchors.as_slice(),
-            facets.temporal_mode,
-            facets.lifecycle_boundary,
-        ) {
-            ([attempt, run], TemporalMode::Current, Any) if attempt_run => {
-                ResearchRelation::AttemptRun(attempt.parse().ok()?, run.parse().ok()?)
-            }
-            ([attempt, run], TemporalMode::Current, _) if attempt_result => {
-                ResearchRelation::AttemptRunResult(attempt.parse().ok()?, run.parse().ok()?)
-            }
-            ([attempt, run], TemporalMode::Any, Any) if attempt_run => {
-                ResearchRelation::RecordedAttemptRun(attempt.parse().ok()?, run.parse().ok()?)
-            }
-            ([run, result], TemporalMode::Any, Any) if recorded_run_result => {
-                ResearchRelation::RecordedRunResult(run.parse().ok()?, result.parse().ok()?)
-            }
-            ([attempt, run, result], TemporalMode::Any, Any) if attempt_result => {
-                ResearchRelation::RecordedAttemptRunResult(
-                    attempt.parse().ok()?,
-                    run.parse().ok()?,
-                    result.parse().ok()?,
-                )
-            }
-            // A single Attempt still uses the existing bounded multi-run research path.
-            _ => return None,
-        };
-        return Some(WorkRelation::Research(relation));
+        return (facets.temporal_mode == TemporalMode::Any
+            && facets.lifecycle_boundary == LifecycleBoundary::Any)
+            .then(|| WorkRelation::procedure_usage(&facets.target_anchors).ok())
+            .flatten()
+            .filter(|relation| kinds == relation.kinds());
     }
     let anchor = closed_exact_anchor(text, facets)?;
-    if kinds == [SNAPSHOT_VERIFICATION_RESULT]
-        && facets.polarity == Polarity::Positive
-        && matches!(
-            facets.temporal_mode,
-            TemporalMode::Current | TemporalMode::Any
-        )
-        && facets.lifecycle_boundary == LifecycleBoundary::Any
-        && matches!(
-            selection,
-            MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
-        )
-    {
-        return Some(WorkRelation::SnapshotVerification {
-            id: anchor.parse().ok()?,
-            current_only: facets.temporal_mode == TemporalMode::Current,
-        });
-    }
-    if kinds == [RUN_RESULT_RELATION]
-        && facets.temporal_mode == TemporalMode::Current
-        && facets.lifecycle_boundary == LifecycleBoundary::Any
-        && facets.polarity == Polarity::Positive
-        && research_scope
-    {
-        return Some(WorkRelation::Research(ResearchRelation::RunResult(
-            anchor.parse().ok()?,
-        )));
-    }
     if kinds == [OPERATION_EFFECT_RELATION]
         && facets.polarity == Polarity::Positive
         && matches!(
@@ -777,161 +675,6 @@ fn assignment_row_in_scope(row: &ObjectRow, selection: MemoryScopeSelection) -> 
         }
         MemoryScopeSelection::Worktree { worktree_id } => matches(&row.worktree_id, &worktree_id),
         MemoryScopeSelection::Global | MemoryScopeSelection::Unassigned => false,
-    }
-}
-
-fn research_anchor(
-    selection: MemoryScopeSelection,
-    text: &str,
-    facets: &QueryFacetSet,
-) -> Option<evertrace_domain::ids::AttemptId> {
-    let anchor = closed_exact_anchor(text, facets)?;
-    (matches!(
-        selection,
-        MemoryScopeSelection::Repository { .. } | MemoryScopeSelection::Worktree { .. }
-    ) && facets.temporal_mode == TemporalMode::Current
-        && (facets.relation_requirements.is_empty()
-            || facets
-                .relation_requirements
-                .iter()
-                .any(|kind| kind == ATTEMPT_RUN_RELATION))
-        && facets
-            .relation_requirements
-            .iter()
-            .all(|kind| matches!(kind.as_str(), ATTEMPT_RUN_RELATION | RUN_RESULT_RELATION)))
-    .then(|| anchor.parse().ok())
-    .flatten()
-}
-
-/// The index nominates access checks, not relations that are already authorized.
-async fn research_neighbours(
-    search: &evertrace_store::SearchIndex,
-    frontier: u64,
-    attempt: evertrace_domain::ids::AttemptId,
-    worktree: Option<(
-        evertrace_domain::ids::WorkstreamId,
-        evertrace_domain::ids::WorktreeId,
-    )>,
-    results: bool,
-) -> Result<(BTreeSet<String>, bool), HumanGovernanceError> {
-    let unavailable = |_| HumanGovernanceError::Store;
-    let snapshot = search
-        .snapshot_after_validated_frontier(frontier)
-        .await
-        .map_err(unavailable)?;
-    let anchor = attempt.to_string();
-    let mut keys = BTreeSet::from([anchor.clone()]);
-    if snapshot.frontier() != frontier || snapshot.authoritative_frontier() != frontier {
-        return Ok((keys, true));
-    }
-    let capacity = NATIVE_SEARCH_CANDIDATES as usize;
-    let mut runs = if let Some((stream, tree)) = worktree {
-        snapshot
-            .worktree_attempt_runs((attempt, stream, tree), capacity)
-            .await
-            .map_err(unavailable)?
-    } else {
-        snapshot
-            .adjacent_relations(
-                std::slice::from_ref(&anchor),
-                &[ATTEMPT_RUN_RELATION.into()],
-                RelationDirection::Incoming,
-                capacity,
-            )
-            .await
-            .map_err(unavailable)?
-            .map(|value| {
-                value
-                    .edges
-                    .into_iter()
-                    .filter_map(|edge| edge.source_id)
-                    .collect()
-            })
-    }
-    .ok_or(HumanGovernanceError::Store)?;
-    let truncated = runs.len() == capacity;
-    runs.truncate(capacity - 1);
-    keys.extend(runs.iter().cloned());
-    if !results || keys.len() == capacity {
-        return Ok((keys, truncated || results));
-    }
-    let limit = capacity - keys.len();
-    let outcomes = snapshot
-        .adjacent_relations(
-            &runs,
-            &[RUN_RESULT_RELATION.into()],
-            RelationDirection::Incoming,
-            limit + 1,
-        )
-        .await
-        .map_err(unavailable)?
-        .ok_or(HumanGovernanceError::Store)?
-        .edges;
-    let truncated = truncated || outcomes.len() > limit;
-    keys.extend(
-        outcomes
-            .into_iter()
-            .take(limit)
-            .filter_map(|edge| edge.source_id),
-    );
-    Ok((keys, truncated))
-}
-
-fn research_head<'a>(index: &export::SearchReadIndex<'a>, key: &str) -> Option<&'a ObjectRow> {
-    index
-        .get(key)?
-        .iter()
-        .copied()
-        .filter(|row| row.object_id.as_deref() == Some(key))
-        .max_by_key(|row| row.source_event_seq)
-}
-
-fn research_endpoint_tree(
-    row: &ObjectRow,
-    root: &ObjectRow,
-    index: &export::SearchReadIndex<'_>,
-    worktree: Option<evertrace_domain::ids::WorktreeId>,
-    readable: Option<&BTreeSet<String>>,
-) -> Option<evertrace_domain::ids::WorktreeId> {
-    fn decode(row: &ObjectRow) -> Option<evertrace_store::JournalPayload> {
-        serde_json::from_str(row.payload_json.as_deref()?).ok()
-    }
-    use evertrace_store::JournalPayload::{
-        AttemptRecorded, ExperimentRunRecorded, ResultEvidenceRecorded, WorktreeSnapshotRecorded,
-    };
-    let AttemptRecorded(attempt) = decode(root)? else {
-        return None;
-    };
-    use crate::search::read_context::{research_result_binds, research_run_binds};
-    let bound_tree = |run: &evertrace_domain::work::ExperimentRun| {
-        let WorktreeSnapshotRecorded(snapshot) =
-            decode(research_head(index, &run.code_snapshot_id.to_string())?)?
-        else {
-            return None;
-        };
-        let tree = snapshot.worktree_instance_id;
-        (worktree.is_none_or(|selected| selected == tree)
-            && research_run_binds(&attempt, run, &snapshot))
-        .then_some(tree)
-    };
-    match decode(row)? {
-        ExperimentRunRecorded(run) => bound_tree(&run),
-        ResultEvidenceRecorded(result) => {
-            let parent = research_head(index, &result.experiment_run_id.to_string())?;
-            let revision = parent.current_revision_id.as_ref()?;
-            if *revision != result.experiment_run_revision_id.to_string()
-                || readable.is_some_and(|refs| !refs.contains(revision))
-            {
-                return None;
-            }
-            match decode(parent)? {
-                ExperimentRunRecorded(run) if research_result_binds(&result, &run) => {
-                    bound_tree(&run)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
     }
 }
 
@@ -2598,7 +2341,6 @@ impl HumanGovernanceService {
         index: &export::SearchReadIndex<'_>,
         checks: &BTreeSet<String>,
         archive_budget: &mut RelationArchiveBudget,
-        research: bool,
         physical: Option<&OperationRead<'_>>,
         deadline: std::time::Instant,
     ) -> bool {
@@ -2638,28 +2380,6 @@ impl HumanGovernanceService {
                     .is_err()
                 {
                     return false;
-                }
-                if research
-                    && matches!(
-                        row.object_kind.as_deref(),
-                        Some("experiment_run" | "result_evidence")
-                    )
-                {
-                    let Some(runtime) = &self.runtime_snapshot else {
-                        return false;
-                    };
-                    if !check_research_archive(
-                        row,
-                        &self.writer,
-                        &runtime.cas_dir,
-                        index,
-                        archive_budget,
-                        deadline,
-                    )
-                    .await
-                    {
-                        return false;
-                    }
                 }
                 if row.object_kind.as_deref() == Some("work_binding") {
                     let Some(proof) = operation_binding_read(row, index) else {
@@ -2785,7 +2505,6 @@ impl HumanGovernanceService {
         query: &LineageQuery,
         frontier: u64,
         report: Option<&evertrace_codex::HostProbeReport>,
-        budget: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<RelationRead> {
         let access = crate::search::read_context::SearchReadAccess {
@@ -2796,19 +2515,7 @@ impl HumanGovernanceService {
             config_hash: self.effective_config_hash,
             deadline,
         };
-        let mut lineage = Box::pin(access.lineage(query)).await?;
-        if query.verification {
-            let runtime = self.runtime_snapshot.as_ref()?;
-            Box::pin(access.verify_lineage(
-                (query.repository, query.current_only),
-                &mut lineage,
-                NATIVE_SEARCH_CANDIDATES as usize,
-                &runtime.cas_dir,
-                budget,
-            ))
-            .await;
-        }
-        Some(lineage)
+        Box::pin(access.lineage(query)).await
     }
 
     async fn read_closed_work(
@@ -2854,15 +2561,6 @@ impl HumanGovernanceService {
                 ))
                 .await
             }
-            ClosedWorkRelation::Relation(WorkRelation::Research(relation)) => {
-                Box::pin(access.research_relation(
-                    search,
-                    (selection, relation),
-                    &runtime.cas_dir,
-                    archive,
-                ))
-                .await
-            }
             ClosedWorkRelation::Relation(WorkRelation::OperationEffects(
                 operation,
                 revision,
@@ -2876,25 +2574,6 @@ impl HumanGovernanceService {
                     archive,
                 ))
                 .await
-            }
-            ClosedWorkRelation::Relation(WorkRelation::SnapshotVerification {
-                id,
-                current_only,
-            }) => {
-                let (rows, path) = Box::pin(access.snapshot_verification(
-                    selection,
-                    id,
-                    current_only,
-                    NATIVE_SEARCH_CANDIDATES as usize,
-                    &runtime.cas_dir,
-                    archive,
-                ))
-                .await?;
-                Some(ScopedWorkRead {
-                    rows,
-                    path,
-                    ..Default::default()
-                })
             }
             ClosedWorkRelation::ScopeEffectBinding(_)
             | ClosedWorkRelation::Relation(WorkRelation::OperationBinding(_)) => {
@@ -2972,7 +2651,6 @@ impl HumanGovernanceService {
                 id,
                 version,
                 requested,
-                verification,
                 current_only,
             } => {
                 let repository = repository?;
@@ -2980,7 +2658,7 @@ impl HumanGovernanceService {
                     MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
                     _ => None,
                 };
-                let Some((mut rows, mut path)) = Box::pin(access.selected_lineage(
+                let Some((rows, path)) = Box::pin(access.selected_lineage(
                     (id, version),
                     (repository, worktree),
                     requested,
@@ -2990,18 +2668,6 @@ impl HumanGovernanceService {
                 else {
                     return Some(ScopedWorkRead::default());
                 };
-                if verification {
-                    rows.extend(
-                        Box::pin(access.verify_lineage(
-                            (repository, current_only),
-                            &mut path,
-                            NATIVE_SEARCH_CANDIDATES as usize,
-                            &runtime.cas_dir,
-                            archive,
-                        ))
-                        .await,
-                    );
-                }
                 Some(ScopedWorkRead {
                     rows,
                     path,
@@ -3192,7 +2858,6 @@ impl HumanGovernanceService {
             .await;
         }
         let ScopedSearchPlan::NamedResearch {
-            runs,
             results,
             ordinary,
             require_source_archive,
@@ -3242,21 +2907,6 @@ impl HumanGovernanceService {
                 }
                 Err(export::Failure::Denied) => {}
                 Err(_) => admitted.access_gap = true,
-            }
-        }
-        for &(revision, current_only) in runs {
-            if let Some(proof) = Box::pin(access.named_run_lookup(
-                selection,
-                revision,
-                current_only,
-                &runtime.cas_dir,
-                archive,
-            ))
-            .await
-            {
-                admitted.rows.extend(proof.rows);
-                admitted.path.rows.extend(proof.path.rows);
-                admitted.archive_gap |= proof.archive_gap;
             }
         }
         for &(revision, current_only) in results {
@@ -3430,15 +3080,12 @@ impl HumanGovernanceService {
         } else if let Some(sources) = sources {
             (sources.into_iter().collect::<Vec<_>>(), true)
         } else {
-            use evertrace_domain::ids::ExperimentRunId;
             if selection == MemoryScopeSelection::Global {
                 return None;
             }
             let anchors = named_research_targets(text, facets)?;
             if anchors.iter().any(|id| {
-                id.parse::<RevisionId>().is_err()
-                    && id.parse::<ResultEvidenceId>().is_err()
-                    && id.parse::<ExperimentRunId>().is_err()
+                id.parse::<RevisionId>().is_err() && id.parse::<ResultEvidenceId>().is_err()
             }) {
                 return None;
             }
@@ -3490,7 +3137,7 @@ impl HumanGovernanceService {
                         .into_iter()
                         .map(|row| (row.row_id.clone(), row)),
                 );
-            } else if !source_only && matches!(kind, Some("experiment_run" | "result_evidence")) {
+            } else if !source_only && kind == Some("result_evidence") {
                 rows.insert(row.row_id.clone(), row);
             } else {
                 return None;
@@ -3607,19 +3254,10 @@ impl HumanGovernanceService {
         let mut lineage_checks = BTreeSet::new();
         let mut wiki_hits = BTreeSet::new();
         for hit in &cursor.window {
-            if !matches!(
-                work_plan.as_ref(),
-                Some(ScopedSearchPlan::Relation(
-                    WorkRelation::SnapshotVerification { .. }
-                ))
-            ) && (matches!(
+            if matches!(
                 hit.object_kind.as_deref(),
                 Some("worktree_transition" | "worktree_snapshot")
-            ) || (hit.object_kind.as_deref() == Some("result_evidence")
-                && lineage_query
-                    .as_ref()
-                    .is_some_and(|query| query.verification)))
-            {
+            ) {
                 lineage_checks.insert(hit.access_reference());
                 continue;
             }
@@ -3684,7 +3322,6 @@ impl HumanGovernanceService {
                     &index,
                     &checks,
                     &mut cursor.relation_archive_budget,
-                    research_anchor(query.selection, &query.text, &query.facets).is_some(),
                     physical.as_ref(),
                     deadline,
                 )
@@ -3734,7 +3371,6 @@ impl HumanGovernanceService {
                 query,
                 cursor.frontier,
                 current_report.as_ref(),
-                &mut cursor.relation_archive_budget,
                 deadline,
             ))
             .await
@@ -4221,60 +3857,6 @@ impl HumanGovernanceService {
             export::SearchReadIndex::new(&snapshot, &protected.facets, query.selection, deadline)
                 .map_err(|_| HumanGovernanceError::Store)?;
         let shard_repository = selected_repository.ok().flatten();
-        let research_worktree = match query.selection {
-            MemoryScopeSelection::Worktree { worktree_id } => Some(worktree_id),
-            _ => None,
-        };
-        let research = if let Some(attempt) =
-            research_anchor(query.selection, &protected.text, &protected.facets)
-        {
-            let anchor = attempt.to_string();
-            let results = protected
-                .facets
-                .relation_requirements
-                .iter()
-                .any(|kind| kind == RUN_RESULT_RELATION);
-            let root = research_head(&index, &anchor).filter(|row| {
-                    shard_repository.is_some_and(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
-                        && research_worktree.is_none_or(|tree| {
-                            matches!(row.payload_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok()),
-                                Some(evertrace_store::JournalPayload::AttemptRecorded(attempt))
-                                    if attempt.worktree_instance_ids.contains(&tree))
-                        })
-                });
-            let (mut keys, truncated) = if let Some(root) = root {
-                if protected.facets.relation_requirements.is_empty() {
-                    (BTreeSet::from([anchor.clone()]), false)
-                } else {
-                    let worktree = if let Some(tree) = research_worktree {
-                        let stream = root
-                            .workstream_id
-                            .as_deref()
-                            .and_then(|id| id.parse().ok())
-                            .ok_or(HumanGovernanceError::Store)?;
-                        Some((stream, tree))
-                    } else {
-                        None
-                    };
-                    research_neighbours(search, snapshot.frontier, attempt, worktree, results)
-                        .await?
-                }
-            } else {
-                (BTreeSet::new(), false)
-            };
-            if let (Some(tree), Some(root)) = (research_worktree, root) {
-                // A same-repository Run is not necessarily in the selected Worktree.
-                keys.retain(|key| {
-                    key == &anchor
-                        || research_head(&index, key).is_some_and(|row| {
-                            research_endpoint_tree(row, root, &index, Some(tree), None).is_some()
-                        })
-                });
-            }
-            Some((anchor, root, keys, truncated))
-        } else {
-            None
-        };
         let pinned_lineage =
             lineage_anchor(query.selection, shard_repository, &protected.facets, &index);
         let exact_lineage = shard_repository.is_some()
@@ -4288,10 +3870,11 @@ impl HumanGovernanceService {
                         .relation_requirements
                         .iter()
                         .any(|kind| LINEAGE_RELATIONS.contains(&kind.as_str()))
-                    && protected.facets.relation_requirements.iter().all(|kind| {
-                        LINEAGE_RELATIONS.contains(&kind.as_str())
-                            || kind == SNAPSHOT_VERIFICATION_RESULT
-                    })
+                    && protected
+                        .facets
+                        .relation_requirements
+                        .iter()
+                        .all(|kind| LINEAGE_RELATIONS.contains(&kind.as_str()))
             });
         let atom_history =
             closed_exact_anchor(&protected.text, &protected.facets).filter(|anchor| {
@@ -4307,9 +3890,7 @@ impl HumanGovernanceService {
         let exact_atom_history = atom_history.is_some();
         let mut refs = BTreeSet::new();
         let mut proposals = BTreeSet::new();
-        let mut unavailable = research
-            .as_ref()
-            .is_some_and(|(_, _, _, truncated)| *truncated);
+        let mut unavailable = false;
         let mut relation_archive_budget = RelationArchiveBudget::default();
         let mut relation_archive_gap = false;
         let mut relation_archive_sources = BTreeSet::new();
@@ -4584,24 +4165,20 @@ impl HumanGovernanceService {
                 }
         };
         let candidates = || Box::new(snapshot.data_rows().filter(|row| offered_source(row)));
-        let observation_access = if research.is_none()
-            && work_path.is_none()
-            && !exact_lineage
-            && !exact_atom_history
-            && !closed_sources
-        {
-            Box::pin(search_observation_access(
-                &self.writer,
-                &RepositoryReadAuthority::retained(report.as_ref()),
-                &snapshot,
-                &index,
-                candidates(),
-                deadline,
-            ))
-            .await
-        } else {
-            Default::default()
-        };
+        let observation_access =
+            if work_path.is_none() && !exact_lineage && !exact_atom_history && !closed_sources {
+                Box::pin(search_observation_access(
+                    &self.writer,
+                    &RepositoryReadAuthority::retained(report.as_ref()),
+                    &snapshot,
+                    &index,
+                    candidates(),
+                    deadline,
+                ))
+                .await
+            } else {
+                Default::default()
+            };
         let rows: Box<dyn Iterator<Item = &ObjectRow> + Send> =
             if let Some(sources) = &exact_sources {
                 // Admit only the nominated observation roots; readable_search_row still checks each full dependency closure.
@@ -4629,8 +4206,6 @@ impl HumanGovernanceService {
                                 && row.current_revision_id.as_deref() == Some(root)
                         }),
                 )
-            } else if let Some((_, _, keys, _)) = &research {
-                Box::new(keys.iter().filter_map(|key| research_head(&index, key)))
             } else if exact_lineage || work_path.is_some() {
                 Box::new(std::iter::empty())
             } else {
@@ -4638,9 +4213,9 @@ impl HumanGovernanceService {
             };
         for row in rows {
             let kind = row.object_kind.as_deref().unwrap_or_default();
-            // Named or related Results require their pinned Run and archive, not just a projection ID.
+            // Named or related Results require their exact archive check, not just a projection ID.
             if kind == "wiki_projection"
-                || (kind == "result_evidence" && research.is_none())
+                || kind == "result_evidence"
                 || !matches!(kind, "source_observation" | "work_episode")
                     && !evertrace_domain::query::is_searchable_object_kind(kind)
             {
@@ -4666,21 +4241,6 @@ impl HumanGovernanceService {
                 .await
             {
                 Ok(()) => {
-                    if research.is_some()
-                        && matches!(kind, "experiment_run" | "result_evidence")
-                        && !check_research_archive(
-                            row,
-                            &self.writer,
-                            &runtime.cas_dir,
-                            &index,
-                            &mut relation_archive_budget,
-                            deadline,
-                        )
-                        .await
-                    {
-                        relation_archive_gap = true;
-                        continue;
-                    }
                     let id = if kind == "source_observation" {
                         row.object_id.as_ref()
                     } else {
@@ -4906,15 +4466,9 @@ impl HumanGovernanceService {
             }
         }
         let lineage = if let Some(query) = &pinned_lineage {
-            Box::pin(self.read_lineage(
-                query,
-                snapshot.frontier,
-                report.as_ref(),
-                &mut relation_archive_budget,
-                deadline,
-            ))
-            .await
-            .map(std::sync::Arc::new)
+            Box::pin(self.read_lineage(query, snapshot.frontier, report.as_ref(), deadline))
+                .await
+                .map(std::sync::Arc::new)
         } else {
             None
         };
@@ -5131,40 +4685,6 @@ impl HumanGovernanceService {
             .filter(|row| row.object_kind.as_deref() == Some("operation"))
             .and_then(|row| row.candidate_id.clone());
         canonical_sources.extend(physical_operands);
-        if let Some((anchor, Some(root), keys, _)) = &research
-            && root
-                .current_revision_id
-                .as_ref()
-                .is_some_and(|id| refs.contains(id))
-        {
-            if let Some(tree) = research_worktree {
-                canonical_sources.push(
-                    evertrace_store::query::scoped_research_source(root, root, tree, true)
-                        .map_err(|_| HumanGovernanceError::Store)?,
-                );
-            }
-            for key in keys.iter().filter(|key| *key != anchor) {
-                let Some(row) = research_head(&index, key) else {
-                    continue;
-                };
-                if !row
-                    .current_revision_id
-                    .as_ref()
-                    .is_some_and(|id| refs.contains(id))
-                {
-                    continue;
-                }
-                let Some(tree) =
-                    research_endpoint_tree(row, root, &index, research_worktree, Some(&refs))
-                else {
-                    continue;
-                };
-                canonical_sources.push(
-                    evertrace_store::query::scoped_research_source(row, root, tree, true)
-                        .map_err(|_| HumanGovernanceError::Store)?,
-                );
-            }
-        }
         if let Some(read) = lineage.as_ref().or(support.as_ref()).or(work_path.as_ref()) {
             canonical_sources.extend(read.rows.iter().cloned());
         }
@@ -5493,7 +5013,6 @@ impl HumanGovernanceService {
                     &index,
                     &checks,
                     &mut relation_archive_budget,
-                    research.is_some(),
                     physical.as_ref(),
                     deadline,
                 )
@@ -5518,7 +5037,6 @@ impl HumanGovernanceService {
                 query,
                 snapshot.frontier,
                 current_report.as_ref(),
-                &mut relation_archive_budget,
                 deadline,
             ))
             .await

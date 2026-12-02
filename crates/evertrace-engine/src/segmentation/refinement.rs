@@ -561,7 +561,7 @@ pub(crate) async fn execute(
                         },
                         _ => return Err(SemanticServiceError::InvalidInput),
                     };
-                    let artifact = crate::autoresearch::ArtifactService::new(cas)
+                    let artifact = crate::work::ArtifactService::new(cas)
                         .create(ArtifactRevision {
                             revision_id: RevisionId::new_v7(),
                             parent_revision_id: None,

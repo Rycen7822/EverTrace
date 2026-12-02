@@ -485,7 +485,6 @@ async fn repository_worktree_scope_outside_work_membership_fails_before_append()
         worktree_instance_id: Some(WorktreeId::new_v7()),
         pre_snapshot_id: None,
         post_snapshot_id: None,
-        experiment_run_ids: vec![],
         artifact_refs: vec![],
         evidence_refs: vec![],
     }];
@@ -554,7 +553,6 @@ fn multi_scope_relation_dto_keeps_one_operation_and_typed_competing_target() {
         worktree_instance_id: None,
         pre_snapshot_id: None,
         post_snapshot_id: None,
-        experiment_run_ids: vec![],
         artifact_refs: vec![],
         evidence_refs: vec![],
     };

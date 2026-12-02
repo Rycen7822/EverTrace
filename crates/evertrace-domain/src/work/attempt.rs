@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     canonical::{CanonicalValue, sha256},
     ids::{
-        AttemptId, CompetingAttemptGroupId, ExecutionLaneId, ExperimentRunId, IntegrationEventId,
+        AttemptId, CompetingAttemptGroupId, ExecutionLaneId, IntegrationEventId,
         RecoveryApplicationId, RecoveryBundleId, RepositoryId, TaskId, WorkBindingRevisionId,
         WorkEpisodeId, WorkstreamId, WorktreeId, WorktreeSnapshotId, WorktreeTransitionId,
     },
@@ -216,7 +216,6 @@ pub struct Attempt {
     pub worktree_instance_ids: Vec<WorktreeId>,
     pub execution_lane_ids: Vec<ExecutionLaneId>,
     pub competing_group_ids: Vec<CompetingAttemptGroupId>,
-    pub experiment_run_ids: Vec<ExperimentRunId>,
     pub execution_status: AttemptExecutionStatus,
     pub adoption_status: AttemptAdoptionStatus,
     pub verification: AttemptVerification,
@@ -307,7 +306,6 @@ impl Attempt {
             || self.source_watermark == 0
             || (self.revision_generation == 1) != self.predecessor_revision_id.is_none()
             || (self.revision_generation == 1 && self.episode_id.is_some())
-            || !self.experiment_run_ids.is_empty()
             || !self.recovery_bundle_refs.is_empty()
             || !self.recovery_application_refs.is_empty()
             || self.strategy_contract_fingerprint != self.strategy_contract.fingerprint()?

@@ -988,7 +988,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if let HumanGovernanceRequest::Read { request: HumanReadRequest::ReadRevisionPair { query } } = &command {
                             let page = EngineService::read_revision_pair(
                                 writer.clone(), query.clone(), config_snapshot.hash(), Arc::clone(&retained_read_report),
-                                runtime_snapshot.cas_dir.clone(),
                             ).await?;
                             return Ok(Response::HumanGovernance(HumanGovernanceResponse::RevisionPair { page: Box::new(page) }));
                         }
@@ -2360,7 +2359,6 @@ fn map_repository_purge_preview(
         affected_work_count: preview.affected_work_count,
         affected_atom_count: preview.affected_atom_count,
         affected_procedure_count: preview.affected_procedure_count,
-        affected_experiment_run_count: preview.affected_experiment_run_count,
         affected_result_evidence_count: preview.affected_result_evidence_count,
         affected_artifact_count: preview.affected_artifact_count,
         affected_recovery_count: preview.affected_recovery_count,

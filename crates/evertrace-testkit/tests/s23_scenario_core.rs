@@ -64,7 +64,6 @@ fn scenario(
             phase_kind: PhaseKind::Verify,
             open_episode_id: None,
         }],
-        running_experiment_refs: Vec::new(),
         constraints: Vec::new(),
         decisions: Vec::new(),
         open_loops: vec!["verify:release".into()],

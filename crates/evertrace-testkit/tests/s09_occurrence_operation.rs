@@ -170,7 +170,6 @@ fn scope_claim(repository: RepositoryId, worktree: WorktreeId) -> ScopeEffectCla
         post_snapshot_id: Some(
             WorktreeSnapshotId::from_str("wts:01890f47-6a4a-7cc1-98b9-01890f476a32").unwrap(),
         ),
-        experiment_run_ids: Vec::new(),
         artifact_refs: Vec::new(),
         evidence_refs: Vec::new(),
     }

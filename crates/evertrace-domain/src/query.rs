@@ -436,7 +436,6 @@ pub fn is_searchable_object_kind(kind: &str) -> bool {
             | "attempt"
             | "operation"
             | "scope_effect"
-            | "experiment_run"
             | "result_evidence"
             | "work_artifact"
             | "scenario"
@@ -816,7 +815,6 @@ pub enum EvidenceRole {
 
 pub const TRANSITION_FROM_SNAPSHOT: &str = "worktree_transition_from_snapshot";
 pub const TRANSITION_TO_SNAPSHOT: &str = "worktree_transition_to_snapshot";
-pub const SNAPSHOT_VERIFICATION_RESULT: &str = "snapshot_to_verification_result";
 pub const PROCEDURE_USAGE_RELATION: &str = "procedure_to_usage";
 pub const USAGE_NEGATIVE_EVIDENCE_RELATION: &str = "usage_to_negative_evidence";
 pub const USAGE_OUTCOME_RELATION: &str = "usage_to_verified_result";
@@ -837,17 +835,11 @@ impl EvidenceRole {
             | "episode_to_task"
             | "episode_to_workstream"
             | "episode_to_attempt"
-            | "run_to_workstream"
-            | "run_to_attempt"
-            | "run_to_artifact"
-            | "result_produced_by_run"
             | "result_to_raw_artifact"
-            | "artifact_produced_by_run"
             | "artifact_produced_by_operation"
             | "operation_to_scope_effect"
             | TRANSITION_FROM_SNAPSHOT
             | TRANSITION_TO_SNAPSHOT
-            | SNAPSHOT_VERIFICATION_RESULT
             | PROCEDURE_USAGE_RELATION
             | USAGE_NEGATIVE_EVIDENCE_RELATION
             | USAGE_OUTCOME_RELATION
@@ -1870,12 +1862,6 @@ impl GroundedEvidenceView {
                             .target_ref
                             .parse::<crate::ids::WorktreeSnapshotId>()
                             .is_err()))
-                    || (kind == SNAPSHOT_VERIFICATION_RESULT
-                        && (clause
-                            .source_ref
-                            .parse::<crate::ids::WorktreeSnapshotId>()
-                            .is_err()
-                            || clause.target_ref.parse::<RevisionId>().is_err()))
                     || statement.support_refs
                         != BTreeSet::from([clause.source_ref, clause.target_ref])
                     || frontier.is_some_and(|expected| clause.frontier != expected)
@@ -2172,25 +2158,6 @@ pub enum QueryStateConfidence {
     Confirmed,
 }
 
-/// One canonical Run and the current binding that selected it, not APPLY authority.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueryExperimentState {
-    pub run: crate::work::ExperimentRun,
-    pub source: QueryExperimentSource,
-    pub confidence: QueryStateConfidence,
-}
-
-/// Native observation links, without copying protected source bodies into a query.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueryExperimentSource {
-    pub work_binding_revision_id: crate::ids::WorkBindingRevisionId,
-    pub operation_revision: Option<u32>,
-    /// Only complete, visible receipts from an exact-physical paired Operation.
-    pub receipt_refs: Vec<crate::ids::SourceReceiptId>,
-}
-
 /// Native provenance from the current lane or its explicitly linked parent.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -2200,7 +2167,6 @@ pub struct QueryVerificationSource {
     pub verification_lane_id: crate::ids::ExecutionLaneId,
     pub result_id: crate::ids::ResultEvidenceId,
     pub result_revision_id: RevisionId,
-    pub run_revision_id: RevisionId,
     pub work_binding_revision_id: crate::ids::WorkBindingRevisionId,
     pub operation_id: crate::ids::OperationId,
     pub operation_revision: u32,
@@ -2248,7 +2214,6 @@ pub struct QueryExecution {
     pub episode: crate::work::WorkEpisode,
     /// A canonical candidate; execution operands require `resolved_attempt`.
     pub attempt: Option<crate::work::Attempt>,
-    pub experiment: Option<Box<QueryExperimentState>>,
     pub verification: Option<QueryVerificationState>,
     pub work_binding: Option<crate::work::WorkBindingRevision>,
     pub checkpoint: Option<crate::work::WorkCheckpoint>,
@@ -2266,37 +2231,6 @@ impl QueryExecution {
             && primary.episode_id == Some(self.episode.episode_id)
             && primary.attempt_id.is_none_or(|id| id == attempt.attempt_id))
         .then_some(attempt)
-    }
-
-    pub fn experiment_confidence(
-        &self,
-        run: &crate::work::ExperimentRun,
-        source: &QueryExperimentSource,
-    ) -> QueryStateConfidence {
-        use crate::work::{
-            AttemptBindingStatus, RunContractValidity, RunExecutionStatus, RunObservability,
-        };
-        // This terminal is compiled by the independent deterministic resolver
-        // and admitted with its exact physical/Result cohort, not inferred from
-        // the caller lane's capture summary. Ordinary declarations remain candidates.
-        if run.comparison_execution_binding.is_some()
-            && run.execution_status == RunExecutionStatus::Completed
-            && source
-                .operation_revision
-                .is_some_and(|revision| revision > 0)
-            && !source.receipt_refs.is_empty()
-            && self.resolved_attempt().is_some_and(|attempt| {
-                run.attempt_binding_status == AttemptBindingStatus::Resolved
-                    && run.attempt_id == Some(attempt.attempt_id)
-                    && run.strategy_contract_fingerprint == attempt.strategy_contract_fingerprint
-            })
-            && run.observability == RunObservability::Full
-            && run.contract_validity == RunContractValidity::Valid
-        {
-            QueryStateConfidence::Confirmed
-        } else {
-            QueryStateConfidence::Candidate
-        }
     }
 
     pub fn validate(
@@ -2417,38 +2351,6 @@ impl QueryExecution {
                 QueryStateConfidence::Candidate
             };
             if verification.value != attempt.verification || verification.confidence != confirmed {
-                return Err(QueryError::Invalid);
-            }
-        }
-        if let Some(experiment) = &self.experiment {
-            experiment.run.validate().map_err(|_| QueryError::Invalid)?;
-            let binding = self.work_binding.as_ref().ok_or(QueryError::Invalid)?;
-            if experiment.source.work_binding_revision_id != binding.work_binding_revision_id
-                || experiment.source.operation_revision == Some(0)
-                || experiment.source.operation_revision.is_none()
-                    && !experiment.source.receipt_refs.is_empty()
-                || !experiment
-                    .source
-                    .receipt_refs
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1])
-                || experiment.source.receipt_refs.iter().any(|id| {
-                    let receipts = if experiment.run.ended_at_us.is_some() {
-                        &experiment.run.terminal_evidence_refs
-                    } else {
-                        &experiment.run.source_receipt_refs
-                    };
-                    !receipts.contains(id)
-                })
-                || Some(experiment.run.run_id) != binding.primary_binding.experiment_run_id
-                || experiment.run.workstream_id != self.workstream.workstream_id
-                || experiment
-                    .run
-                    .attempt_id
-                    .is_some_and(|id| binding.primary_binding.attempt_id != Some(id))
-                || experiment.confidence
-                    != self.experiment_confidence(&experiment.run, &experiment.source)
-            {
                 return Err(QueryError::Invalid);
             }
         }
@@ -3463,21 +3365,6 @@ pub struct ExactRecordRef {
     pub revision_ref: Option<String>,
 }
 
-/// Existing observational projection key, not a new public object or immutable revision.
-pub fn procedure_effect_revision(reference: &str) -> Option<RevisionId> {
-    let (revision, fingerprint) = reference
-        .strip_prefix("projection:procedure_effect:")?
-        .strip_suffix(":observational")?
-        .split_once(':')?;
-    let id = revision.parse::<RevisionId>().ok()?;
-    (id.to_string() == revision
-        && fingerprint.len() == 64
-        && fingerprint
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-    .then_some(id)
-}
-
 impl ExactRecordQuery {
     pub fn validate(&self) -> bool {
         let reference = &self.reference;
@@ -3529,10 +3416,8 @@ impl ExactRecordQuery {
                     || key.parse::<crate::ids::WorktreeTransitionId>().is_ok()
                     || key.parse::<crate::ids::IntegrationEventId>().is_ok()
                     || key.parse::<crate::ids::WorkArtifactId>().is_ok()
-                    || key.parse::<crate::ids::ExperimentRunId>().is_ok()
                     || key.parse::<crate::ids::ResultEvidenceId>().is_ok()
                     || key.parse::<crate::ids::RecallNeedId>().is_ok()
-                    || procedure_effect_revision(key).is_some()
                     || key.parse::<crate::ids::ProcedureUsageId>().is_ok()
                     || key
                         .parse::<crate::ids::ProcedureNegativeEvidenceId>()
@@ -3598,14 +3483,9 @@ pub enum ExactRecordInfo {
     CurrentRecall {
         active_retrieval_request_id: Option<String>,
     },
-    /// Current mandatory projection; source_event_seq pins its source watermark, not Procedure history.
-    CurrentProcedureEffect,
     Work {
         goal_bytes: u64,
         open_loop_bytes: Vec<u64>,
-        /// The Result revision accepted with this Analyze Phase, not its current head.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        analysis_entry: Option<ExactRecordRef>,
     },
 }
 
@@ -3718,11 +3598,6 @@ impl ExactRecordWindow {
                                         && id.len() <= 512
                                         && !id.chars().any(char::is_control)
                                 })
-                        }
-                        ExactRecordInfo::CurrentProcedureEffect => {
-                            self.selection.as_ref().is_some_and(|selected| {
-                                selected.object_kind == "procedure_context_effect"
-                            })
                         }
                         ExactRecordInfo::Artifact { source } => {
                             self.selection
@@ -3877,8 +3752,6 @@ pub struct RevisionPairFields {
     pub object_kind: Option<HumanRevisionKind>,
     pub left: ExactStoredFields,
     pub right: ExactStoredFields,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_assessment: Option<crate::work::ResultCohortAssessment>,
 }
 
 impl RevisionPairFields {
@@ -3887,18 +3760,6 @@ impl RevisionPairFields {
             && self.left.validate()
             && self.right.validate()
             && self.left.state == self.right.state
-            && match &self.result_assessment {
-                Some(value) => {
-                    self.object_kind == Some(HumanRevisionKind::Result)
-                        && value.compatible == value.issues.is_empty()
-                        && value.issues.len() <= 64
-                        && value
-                            .issues
-                            .iter()
-                            .all(|issue| issue.member < 2 && issue.dimensions.len() <= 16)
-                }
-                None => self.object_kind != Some(HumanRevisionKind::Result),
-            }
             && ((self.left.content_state == HumanContentState::Ready
                 && self.right.content_state == HumanContentState::Ready)
                 == self.object_kind.is_some())

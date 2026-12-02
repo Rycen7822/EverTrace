@@ -8,16 +8,16 @@ use crate::{
     ids::{CaptureOutageIntervalId, CaptureReceiptId, ExecutionLaneId, OperationId},
 };
 
+pub mod artifact;
 pub mod attempt;
-pub mod autoresearch;
 pub mod binding;
 pub mod burst;
 pub mod episode;
 pub mod task;
 pub mod workstream;
 
+pub use artifact::*;
 pub use attempt::*;
-pub use autoresearch::*;
 pub use binding::{
     ActiveWorkContext, AssignmentStatus, PrimaryWorkBinding, SecondaryBindingRole,
     SecondaryBindingTarget, SecondaryWorkBinding, WorkBindingRevision,
@@ -756,10 +756,10 @@ pub enum WorkError {
     InvalidReceipt,
     #[error("a finalized execution lane cannot be reopened")]
     FinalizedLaneCannotReopen,
-    #[error("autoresearch work contract is invalid")]
-    InvalidAutoresearch,
-    #[error("autoresearch successor does not add compatible evidence")]
-    InvalidAutoresearchSuccessor,
+    #[error("work artifact is invalid")]
+    InvalidArtifact,
+    #[error("work artifact successor does not add compatible evidence")]
+    InvalidArtifactSuccessor,
 }
 
 #[cfg(test)]

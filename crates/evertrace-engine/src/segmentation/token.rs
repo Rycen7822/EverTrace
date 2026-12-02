@@ -1,9 +1,9 @@
 use evertrace_domain::{
     evidence::{CorrelationStrength, EffectRole, NormalizationState, OperationKind},
     ids::{
-        AttemptId, CompetingAttemptGroupId, ExecutionLaneId, ExperimentRunId, HostOccurrenceId,
-        IntegrationEventId, OperationId, ScopeEffectId, SourceObservationId, TaskId,
-        WorkArtifactId, WorkBindingRevisionId, WorkEpisodeId, WorkstreamId, WorktreeTransitionId,
+        AttemptId, CompetingAttemptGroupId, ExecutionLaneId, HostOccurrenceId, IntegrationEventId,
+        OperationId, ScopeEffectId, SourceObservationId, TaskId, WorkArtifactId,
+        WorkBindingRevisionId, WorkEpisodeId, WorkstreamId, WorktreeTransitionId,
     },
     work::{
         AssignmentStatus, CaptureReceipt, OperationStateDelta, OperationVerifierDelta, PhaseKind,
@@ -70,7 +70,6 @@ pub(crate) struct ActivityToken {
     episode_id: WorkEpisodeId,
     attempt_id: Option<AttemptId>,
     attempt_revision_id: Option<evertrace_domain::revision::RevisionId>,
-    experiment_run_id: Option<ExperimentRunId>,
     competing_group_id: Option<CompetingAttemptGroupId>,
     execution_lane_id: ExecutionLaneId,
     parent_lane_id: Option<ExecutionLaneId>,
@@ -136,7 +135,6 @@ impl ActivityToken {
             .map(|id| view.attempt(id).ok_or(DetectorError::Ineligible))
             .transpose()?;
         let competing_group_id = binding.primary_binding.competing_group_id;
-        let experiment_run_id = binding.primary_binding.experiment_run_id;
         let group = competing_group_id
             .map(|id| view.group(id).ok_or(DetectorError::Ineligible))
             .transpose()?;
@@ -192,19 +190,11 @@ impl ActivityToken {
                     || !episode.attempt_ids.contains(&value.attempt_id)
                     || !value.execution_lane_ids.contains(&lane_id)
                     || competing_group_id.is_some_and(|id| !value.competing_group_ids.contains(&id))
-                    || experiment_run_id.is_some_and(|id| !value.experiment_run_ids.contains(&id))
                     || (!value.competing_group_ids.is_empty() && competing_group_id.is_none())
-                    || (!value.experiment_run_ids.is_empty() && experiment_run_id.is_none())
             })
             || group.is_some_and(|value| {
                 attempt
                     .is_none_or(|attempt| !value.member_attempt_ids.contains(&attempt.attempt_id))
-            })
-            || effects.iter().any(|effect| {
-                effect
-                    .experiment_run_ids
-                    .iter()
-                    .any(|id| Some(*id) != experiment_run_id)
             })
         {
             return Err(DetectorError::Ineligible);
@@ -245,7 +235,6 @@ impl ActivityToken {
             episode_id,
             attempt_id: attempt.map(|value| value.attempt_id),
             attempt_revision_id: attempt.map(|value| value.revision_id),
-            experiment_run_id,
             competing_group_id,
             execution_lane_id: lane_id,
             parent_lane_id: lane.parent_lane_id,
@@ -343,9 +332,6 @@ impl ActivityToken {
         &self,
     ) -> Option<evertrace_domain::revision::RevisionId> {
         self.attempt_revision_id
-    }
-    pub const fn experiment_run_id(&self) -> Option<ExperimentRunId> {
-        self.experiment_run_id
     }
     pub const fn competing_group_id(&self) -> Option<CompetingAttemptGroupId> {
         self.competing_group_id

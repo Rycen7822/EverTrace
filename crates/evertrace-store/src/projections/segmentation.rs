@@ -1333,16 +1333,12 @@ pub(super) fn validate_episode_relations(
                     .attempt_id
                     .is_some_and(|id| !episode.attempt_ids.contains(&id))
                 || burst.primary_binding.attempt_id != burst.attempt_id
-                || burst.primary_binding.experiment_run_id != burst.experiment_run_id
                 || burst.primary_binding.competing_group_id != burst.competing_group_id
                 || burst.attempt_id.is_some_and(|id| {
                     attempts.get(&id).is_none_or(|(attempt, _)| {
                         burst
-                            .experiment_run_id
-                            .is_some_and(|run| !attempt.experiment_run_ids.contains(&run))
-                            || burst
-                                .competing_group_id
-                                .is_some_and(|group| !attempt.competing_group_ids.contains(&group))
+                            .competing_group_id
+                            .is_some_and(|group| !attempt.competing_group_ids.contains(&group))
                     })
                 })
                 || burst.competing_group_id.is_some_and(|id| {
@@ -1946,7 +1942,6 @@ mod tests {
             subagent_id: None,
             primary_binding: PrimaryWorkBinding::default(),
             attempt_id: None,
-            experiment_run_id: None,
             competing_group_id: None,
             worktree_lineage_refs: vec![],
             strategy_contract_fingerprint: None,

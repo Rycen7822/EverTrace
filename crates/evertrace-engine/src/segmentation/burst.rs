@@ -231,7 +231,6 @@ fn new_burst(token: &ActivityToken) -> Result<OperationBurst, DetectorError> {
         subagent_id: token.subagent_id().map(str::to_owned),
         primary_binding: token.primary_binding().clone(),
         attempt_id: token.attempt_id(),
-        experiment_run_id: token.experiment_run_id(),
         competing_group_id: token.competing_group_id(),
         worktree_lineage_refs: token.worktree_lineage_refs().to_vec(),
         strategy_contract_fingerprint: token.strategy_contract_fingerprint(),
@@ -275,7 +274,6 @@ fn can_extend(current: &OperationBurst, token: &ActivityToken) -> bool {
         && current.parent_lane_id == token.parent_lane_id()
         && current.primary_binding == *token.primary_binding()
         && current.attempt_id == token.attempt_id()
-        && current.experiment_run_id == token.experiment_run_id()
         && current.competing_group_id == token.competing_group_id()
         && current.worktree_lineage_refs == token.worktree_lineage_refs()
         && current.strategy_contract_fingerprint == token.strategy_contract_fingerprint()

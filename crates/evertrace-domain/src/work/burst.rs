@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     evidence::{EffectRole, OperationKind},
     ids::{
-        AttemptId, CompetingAttemptGroupId, ExecutionLaneId, ExperimentRunId, HostOccurrenceId,
-        IntegrationEventId, OperationBurstId, OperationId, ScopeEffectId, SourceObservationId,
-        WorkArtifactId, WorkBindingRevisionId, WorktreeTransitionId,
+        AttemptId, CompetingAttemptGroupId, ExecutionLaneId, HostOccurrenceId, IntegrationEventId,
+        OperationBurstId, OperationId, ScopeEffectId, SourceObservationId, WorkArtifactId,
+        WorkBindingRevisionId, WorktreeTransitionId,
     },
     revision::RevisionId,
     work::{PhaseKind, PrimaryWorkBinding, WorkError, task::strictly_ordered_unique},
@@ -120,7 +120,6 @@ pub struct OperationBurst {
     pub subagent_id: Option<String>,
     pub primary_binding: PrimaryWorkBinding,
     pub attempt_id: Option<AttemptId>,
-    pub experiment_run_id: Option<ExperimentRunId>,
     pub competing_group_id: Option<CompetingAttemptGroupId>,
     pub worktree_lineage_refs: Vec<String>,
     pub strategy_contract_fingerprint: Option<[u8; 32]>,
@@ -178,11 +177,9 @@ impl OperationBurst {
             || self.primary_binding.workstream_id.is_none()
             || self.primary_binding.episode_id.is_none()
             || self.primary_binding.attempt_id != self.attempt_id
-            || self.primary_binding.experiment_run_id != self.experiment_run_id
             || self.primary_binding.competing_group_id != self.competing_group_id
             || (self.attempt_id.is_none()
-                && (self.experiment_run_id.is_some()
-                    || self.competing_group_id.is_some()
+                && (self.competing_group_id.is_some()
                     || self.strategy_contract_fingerprint.is_some()))
             || self.members.iter().any(|member| {
                 member.attempt_revision_id.is_some() != self.attempt_id.is_some()
@@ -222,7 +219,6 @@ impl OperationBurst {
             || next.subagent_id != self.subagent_id
             || next.primary_binding != self.primary_binding
             || next.attempt_id != self.attempt_id
-            || next.experiment_run_id != self.experiment_run_id
             || next.competing_group_id != self.competing_group_id
             || next.worktree_lineage_refs != self.worktree_lineage_refs
             || next.strategy_contract_fingerprint != self.strategy_contract_fingerprint

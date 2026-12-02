@@ -9,7 +9,6 @@ struct ProcedureRelationInputs<'a> {
     operation_revisions: &'a BTreeMap<(OperationId, u32), (Operation, u64)>,
     host_occurrence_revisions: &'a BTreeMap<(HostOccurrenceId, u32), (HostOccurrence, u64)>,
     episode_revisions: &'a BTreeMap<RevisionId, (WorkEpisode, u64)>,
-    experiment_run_revisions: &'a BTreeMap<RevisionId, (ExperimentRun, u64)>,
     result_evidence_revisions: &'a BTreeMap<RevisionId, (ResultEvidence, u64)>,
     scope_effects: &'a BTreeMap<ScopeEffectId, (ScopeEffect, u64)>,
     source_observations: &'a SourceObservationFacts,
@@ -26,7 +25,6 @@ impl<'a> From<&'a JournalAdmissionState> for ProcedureRelationInputs<'a> {
             operation_revisions: &state.operation_revisions,
             host_occurrence_revisions: &state.host_occurrence_revisions,
             episode_revisions: &state.episode_revisions,
-            experiment_run_revisions: &state.experiment_run_revisions,
             result_evidence_revisions: &state.result_evidence_revisions,
             scope_effects: &state.scope_effects,
             source_observations: &state.source_observations,
@@ -45,7 +43,6 @@ impl<'a> From<&'a ReducerState> for ProcedureRelationInputs<'a> {
             operation_revisions: &state.operation_revisions,
             host_occurrence_revisions: &state.host_occurrence_revisions,
             episode_revisions: &state.episode_revisions,
-            experiment_run_revisions: &state.experiment_run_revisions,
             result_evidence_revisions: &state.result_evidence_revisions,
             scope_effects: &state.scope_effects,
             source_observations: &state.source_observations,
@@ -544,9 +541,6 @@ impl ProcedureRelationInputs<'_> {
                         != current_binding.primary_binding.workstream_id
                     || link.primary_binding.attempt_id != current_binding.primary_binding.attempt_id
                     || link.primary_binding.episode_id != current_binding.primary_binding.episode_id
-                    || link.primary_binding.experiment_run_id.is_some_and(|id| {
-                        Some(id) != current_binding.primary_binding.experiment_run_id
-                    })
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
@@ -683,14 +677,7 @@ impl ProcedureRelationInputs<'_> {
                 .filter(|(_, result, seq)| {
                     *seq > exposure_watermark
                         && *seq < as_of_seq
-                        && self
-                            .experiment_run_revisions
-                            .get(&result.experiment_run_revision_id)
-                            .is_some_and(|(run, run_seq)| {
-                                *run_seq < as_of_seq
-                                    && run.run_id == result.experiment_run_id
-                                    && run.attempt_id == adopted_attempt
-                            })
+                        && Some(result.attempt_id) == adopted_attempt
                         && result.verifier_receipt.as_ref().is_some_and(|receipt| {
                             receipt.status == evertrace_domain::semantic::VerifierStatus::Passed
                         })
@@ -750,16 +737,7 @@ impl ProcedureRelationInputs<'_> {
             let (result, seq) = self
                 .result_evidence_revisions
                 .get(&revision_id)
-                .filter(|(_, seq)| *seq < as_of_seq)
-                .ok_or(StoreError::StoreCorrupt)?;
-            let run = self
-                .experiment_run_revisions
-                .get(&result.experiment_run_revision_id)
-                .filter(|(_, seq)| *seq < as_of_seq)
-                .map(|(run, _)| run)
-                .filter(|run| {
-                    run.run_id == result.experiment_run_id && run.attempt_id == Some(*attempt_id)
-                })
+                .filter(|(result, seq)| *seq < as_of_seq && result.attempt_id == *attempt_id)
                 .ok_or(StoreError::StoreCorrupt)?;
             if *seq <= exposure_watermark {
                 return Err(StoreError::StoreCorrupt);
@@ -772,12 +750,6 @@ impl ProcedureRelationInputs<'_> {
                 // For a complete measurement of a failed target, recheck the
                 // same physical verifier at both live admission and replay.
                 self.validate_procedure_physical_usage(usage, as_of_seq, history)?;
-                if run.observability != RunObservability::Full
-                    || run.execution_status != RunExecutionStatus::Completed
-                    || run.contract_validity != RunContractValidity::Valid
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
                 let terminal_receipt = |id: &SourceObservationId| {
                     let Some((observation, observation_seq)) = self.source_observations.get(id)
                     else {
@@ -785,7 +757,6 @@ impl ProcedureRelationInputs<'_> {
                     };
                     let receipt_id = &observation.source_receipt_ref;
                     *observation_seq < as_of_seq
-                        && run.terminal_evidence_refs.contains(receipt_id)
                         && self.source_receipts.get(receipt_id).is_some_and(
                             |(receipt, receipt_seq)| {
                                 *receipt_seq < as_of_seq
@@ -805,7 +776,7 @@ impl ProcedureRelationInputs<'_> {
                         history
                             .binding_before(*id, as_of_seq)
                             .is_some_and(|(binding, _)| {
-                                binding.primary_binding.experiment_run_id == Some(run.run_id)
+                                binding.primary_binding.attempt_id == Some(*attempt_id)
                             })
                     })
                     .filter_map(|id| history.operation_before(id, as_of_seq))
@@ -945,17 +916,7 @@ impl ProcedureRelationInputs<'_> {
                 .filter(|(_, seq)| *seq > proof_after && *seq < as_of_seq)
                 .map(|(result, _)| result)
                 .ok_or(StoreError::StoreCorrupt)?;
-            let run = self
-                .experiment_run_revisions
-                .get(&result.experiment_run_revision_id)
-                .filter(|(_, seq)| *seq < as_of_seq)
-                .map(|(run, _)| run)
-                .ok_or(StoreError::StoreCorrupt)?;
-            if run.run_id != result.experiment_run_id
-                || run
-                    .attempt_id
-                    .is_none_or(|attempt| !proof_usage.attempt_ids.contains(&attempt))
-            {
+            if !proof_usage.attempt_ids.contains(&result.attempt_id) {
                 return Err(StoreError::StoreCorrupt);
             }
             results.push(result);

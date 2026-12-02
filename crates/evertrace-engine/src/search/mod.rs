@@ -387,11 +387,6 @@ pub(crate) enum WorkRelation {
     Transition {
         id: evertrace_domain::ids::WorktreeTransitionId,
         version: Option<u32>,
-        verification: bool,
-    },
-    SnapshotVerification {
-        id: evertrace_domain::ids::WorktreeSnapshotId,
-        current_only: bool,
     },
     OperationEffects(evertrace_domain::ids::OperationId, Option<u32>, bool),
     OperationBinding(evertrace_domain::ids::OperationId),
@@ -400,66 +395,6 @@ pub(crate) enum WorkRelation {
         ProcedureUsageRef,
         Option<ProcedureUsageEvidence>,
     ),
-    Research(ResearchRelation),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ResearchRelation {
-    AttemptRun(
-        evertrace_domain::ids::AttemptId,
-        evertrace_domain::ids::ExperimentRunId,
-    ),
-    RecordedAttemptRun(RevisionId, RevisionId),
-    RunResult(evertrace_domain::ids::ExperimentRunId),
-    RecordedRunResult(RevisionId, RevisionId),
-    RecordedAttemptRunResult(RevisionId, RevisionId, RevisionId),
-    AttemptRunResult(
-        evertrace_domain::ids::AttemptId,
-        evertrace_domain::ids::ExperimentRunId,
-    ),
-}
-
-impl ResearchRelation {
-    fn current_operands(
-        self,
-    ) -> Option<(
-        Option<evertrace_domain::ids::AttemptId>,
-        evertrace_domain::ids::ExperimentRunId,
-    )> {
-        match self {
-            Self::AttemptRun(attempt, run) | Self::AttemptRunResult(attempt, run) => {
-                Some((Some(attempt), run))
-            }
-            Self::RunResult(run) => Some((None, run)),
-            _ => None,
-        }
-    }
-
-    fn recorded_operands(self) -> Option<(Option<RevisionId>, RevisionId, Option<RevisionId>)> {
-        match self {
-            Self::RecordedAttemptRun(attempt, run) => Some((Some(attempt), run, None)),
-            Self::RecordedRunResult(run, result) => Some((None, run, Some(result))),
-            Self::RecordedAttemptRunResult(attempt, run, result) => {
-                Some((Some(attempt), run, Some(result)))
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn is_recorded(self) -> bool {
-        self.recorded_operands().is_some()
-    }
-
-    fn kinds(self) -> &'static [&'static str] {
-        use read_context::{ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION};
-        match self {
-            Self::AttemptRun(..) | Self::RecordedAttemptRun(..) => &[ATTEMPT_RUN_RELATION],
-            Self::RunResult(_) | Self::RecordedRunResult(..) => &[RUN_RESULT_RELATION],
-            Self::AttemptRunResult(..) | Self::RecordedAttemptRunResult(..) => {
-                &[ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION]
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -537,25 +472,13 @@ impl WorkRelation {
 
     pub(crate) fn parse(input: &str, targets: &[String]) -> Result<Option<Self>, ()> {
         let phrase = input.trim().trim_end_matches('?').trim_end();
-        let verification = phrase.eq_ignore_ascii_case("trace worktree transition verification");
-        if verification || phrase.eq_ignore_ascii_case("trace worktree transition snapshots") {
+        if phrase.eq_ignore_ascii_case("trace worktree transition snapshots") {
             let [operand] = targets else { return Err(()) };
             let (id, version) = evertrace_domain::query::parse_transition_revision(operand)
                 .map(|(id, revision)| (id, Some(revision)))
                 .or_else(|| operand.parse().ok().map(|id| (id, None)))
                 .ok_or(())?;
-            return Ok(Some(Self::Transition {
-                id,
-                version,
-                verification,
-            }));
-        }
-        if phrase.eq_ignore_ascii_case("trace worktree snapshot verification") {
-            let [operand] = targets else { return Err(()) };
-            return Ok(Some(Self::SnapshotVerification {
-                id: operand.parse().map_err(|_| ())?,
-                current_only: true,
-            }));
+            return Ok(Some(Self::Transition { id, version }));
         }
         if phrase.eq_ignore_ascii_case("trace operation effects") {
             let [operand] = targets else { return Err(()) };
@@ -572,45 +495,6 @@ impl WorkRelation {
         }
         if phrase.eq_ignore_ascii_case("trace procedure usage") {
             return Self::procedure_usage(targets).map(Some);
-        }
-        let attempt_run = phrase.eq_ignore_ascii_case("trace attempt run");
-        if attempt_run || phrase.eq_ignore_ascii_case("trace attempt result") {
-            let relation = match targets {
-                [attempt, run] if attempt_run => {
-                    if let Ok(id) = run.parse() {
-                        ResearchRelation::AttemptRun(attempt.parse().map_err(|_| ())?, id)
-                    } else {
-                        ResearchRelation::RecordedAttemptRun(
-                            attempt.parse().map_err(|_| ())?,
-                            run.parse().map_err(|_| ())?,
-                        )
-                    }
-                }
-                [attempt, run] => ResearchRelation::AttemptRunResult(
-                    attempt.parse().map_err(|_| ())?,
-                    run.parse().map_err(|_| ())?,
-                ),
-                [attempt, run, result] if !attempt_run => {
-                    ResearchRelation::RecordedAttemptRunResult(
-                        attempt.parse().map_err(|_| ())?,
-                        run.parse().map_err(|_| ())?,
-                        result.parse().map_err(|_| ())?,
-                    )
-                }
-                _ => return Err(()),
-            };
-            return Ok(Some(Self::Research(relation)));
-        }
-        if phrase.eq_ignore_ascii_case("trace run result") {
-            let relation = match targets {
-                [run] => ResearchRelation::RunResult(run.parse().map_err(|_| ())?),
-                [run, result] => ResearchRelation::RecordedRunResult(
-                    run.parse().map_err(|_| ())?,
-                    result.parse().map_err(|_| ())?,
-                ),
-                _ => return Err(()),
-            };
-            return Ok(Some(Self::Research(relation)));
         }
         let relation = if phrase.eq_ignore_ascii_case("trace task workstreams") {
             Self::single_operand(targets, Self::TaskWorkstream)?
@@ -634,16 +518,7 @@ impl WorkRelation {
             Self::WorkstreamEpisode(_) => &[WORKSTREAM_EPISODE_RELATION],
             Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
             Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
-            Self::Transition {
-                verification: true, ..
-            } => &[
-                evertrace_domain::query::TRANSITION_TO_SNAPSHOT,
-                evertrace_domain::query::SNAPSHOT_VERIFICATION_RESULT,
-            ],
             Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
-            Self::SnapshotVerification { .. } => {
-                &[evertrace_domain::query::SNAPSHOT_VERIFICATION_RESULT]
-            }
             Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
             Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
             Self::ProcedureUsage(_, _, Some(ProcedureUsageEvidence::Negative(_))) => &[
@@ -655,19 +530,14 @@ impl WorkRelation {
                 evertrace_domain::query::USAGE_OUTCOME_RELATION,
             ],
             Self::ProcedureUsage(..) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
-            Self::Research(relation) => relation.kinds(),
         }
     }
 
     pub(crate) fn hops(self) -> u8 {
         match self {
-            Self::Research(relation) => relation.kinds().len() as u8,
             Self::WorkstreamAttempt(_)
             | Self::OperationBinding(_)
-            | Self::ProcedureUsage(_, _, Some(_))
-            | Self::Transition {
-                verification: true, ..
-            } => 2,
+            | Self::ProcedureUsage(_, _, Some(_)) => 2,
             _ => 1,
         }
     }

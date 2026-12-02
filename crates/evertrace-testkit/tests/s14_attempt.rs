@@ -1140,7 +1140,6 @@ fn strategy_fingerprint_excludes_run_variables_and_axes_are_independent() {
             .find("seed")
             .is_none()
     );
-    assert!(attempt.experiment_run_ids.is_empty());
 }
 
 #[tokio::test]
@@ -1609,7 +1608,6 @@ async fn atomic_s13_binding_cross_links_are_symmetric_and_fail_before_append() {
             workstream_id: Some(stream_record.workstream_id),
             episode_id: None,
             attempt_id: Some(a.attempt_id),
-            experiment_run_id: None,
             competing_group_id: Some(group_id),
         },
         secondary_bindings: vec![],
@@ -1654,7 +1652,6 @@ async fn atomic_s13_binding_cross_links_are_symmetric_and_fail_before_append() {
             workstream_id: Some(stream_record.workstream_id),
             episode_id: None,
             attempt_id: Some(evertrace_domain::ids::AttemptId::new_v7()),
-            experiment_run_id: None,
             competing_group_id: None,
         },
         "binding:dangling",
@@ -1677,7 +1674,6 @@ async fn atomic_s13_binding_cross_links_are_symmetric_and_fail_before_append() {
             workstream_id: Some(stream_record.workstream_id),
             episode_id: None,
             attempt_id: None,
-            experiment_run_id: None,
             competing_group_id: Some(CompetingAttemptGroupId::new_v7()),
         },
         "binding:dangling-group",
@@ -1702,7 +1698,6 @@ async fn atomic_s13_binding_cross_links_are_symmetric_and_fail_before_append() {
             workstream_id: Some(stream_record.workstream_id),
             episode_id: None,
             attempt_id: Some(a.attempt_id),
-            experiment_run_id: None,
             competing_group_id: None,
         },
         "binding:asymmetric",
@@ -1727,7 +1722,6 @@ async fn atomic_s13_binding_cross_links_are_symmetric_and_fail_before_append() {
                 workstream_id: Some(stream_record.workstream_id),
                 episode_id: None,
                 attempt_id: Some(a.attempt_id),
-                experiment_run_id: None,
                 competing_group_id: None,
             },
             "binding:provisional",
@@ -1753,7 +1747,6 @@ async fn atomic_s13_binding_cross_links_are_symmetric_and_fail_before_append() {
             workstream_id: Some(stream_two.workstream_id),
             episode_id: None,
             attempt_id: Some(a.attempt_id),
-            experiment_run_id: None,
             competing_group_id: None,
         },
         "binding:cross-task",

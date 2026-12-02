@@ -4,8 +4,8 @@ use crate::{
     canonical::{CanonicalValue, sha256},
     ids::{
         AtomId, AttemptId, CompetingAttemptGroupId, CoreMembershipId, CoreProjectionId,
-        ExperimentRunId, RepositoryId, ScenarioId, TaskId, WorkArtifactId, WorkEpisodeId,
-        WorkstreamId, WorktreeId, WorktreeSnapshotId,
+        RepositoryId, ScenarioId, TaskId, WorkArtifactId, WorkEpisodeId, WorkstreamId, WorktreeId,
+        WorktreeSnapshotId,
     },
     revision::RevisionId,
     work::PhaseKind,
@@ -97,7 +97,6 @@ pub struct Scenario {
     pub current_state: Vec<String>,
     pub active_lineage: ActiveScenarioLineage,
     pub active_workstreams: Vec<ScenarioWorkstream>,
-    pub running_experiment_refs: Vec<ExperimentRunId>,
     pub constraints: Vec<RevisionId>,
     pub decisions: Vec<RevisionId>,
     pub open_loops: Vec<String>,
@@ -126,7 +125,6 @@ impl Scenario {
                 .active_workstreams
                 .windows(2)
                 .all(|pair| pair[0].workstream_id < pair[1].workstream_id)
-            || !bounded_sorted(&self.running_experiment_refs)
             || !bounded_sorted(&self.constraints)
             || !bounded_sorted(&self.decisions)
             || !bounded_sorted(&self.relevant_artifacts)
@@ -586,7 +584,6 @@ mod tests {
                 unresolved_competing_group_ids: Vec::new(),
             },
             active_workstreams: Vec::new(),
-            running_experiment_refs: Vec::new(),
             constraints: Vec::new(),
             decisions: Vec::new(),
             open_loops: Vec::new(),

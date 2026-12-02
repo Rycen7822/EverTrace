@@ -18,8 +18,8 @@ use evertrace_domain::{
     },
     work::{
         Attempt, AttemptAdoptionStatus, AttemptExecutionStatus, AttemptLifecycleStatus,
-        AttemptVerification, EpisodeLifecycle, ExperimentRun, Task, TaskLifecycle, WorkArtifact,
-        WorkEpisode, Workstream, WorkstreamStatus,
+        AttemptVerification, EpisodeLifecycle, Task, TaskLifecycle, WorkArtifact, WorkEpisode,
+        Workstream, WorkstreamStatus,
     },
 };
 use evertrace_store::{
@@ -824,18 +824,6 @@ impl ScenarioCompiler {
             })
             .collect::<Vec<_>>();
         active_workstreams.sort_by_key(|value| value.workstream_id);
-        let mut running_experiment_refs = view
-            .experiments
-            .values()
-            .map(|value| &value.0)
-            .filter(|value| {
-                workstream_ids.contains(&value.workstream_id)
-                    && value.execution_status == evertrace_domain::work::RunExecutionStatus::Running
-            })
-            .map(|value| value.run_id)
-            .collect::<Vec<_>>();
-        running_experiment_refs.sort();
-        running_experiment_refs.dedup();
         let mut relevant_artifacts = view
             .artifacts
             .values()
@@ -875,7 +863,6 @@ impl ScenarioCompiler {
                 unresolved_competing_group_ids: unresolved,
             },
             active_workstreams,
-            running_experiment_refs,
             constraints,
             decisions,
             open_loops,
@@ -1656,7 +1643,6 @@ fn same_scenario_content(left: &Scenario, right: &Scenario) -> bool {
         && left.completed_outcomes == right.completed_outcomes
         && left.relevant_artifacts == right.relevant_artifacts
         && left.support_atom_ids == right.support_atom_ids
-        && left.running_experiment_refs == right.running_experiment_refs
         && left.active_worktree_snapshot_id == right.active_worktree_snapshot_id
         && left.worktree_lineage_refs == right.worktree_lineage_refs
 }
@@ -1690,7 +1676,6 @@ struct ScenarioView {
     episodes: BTreeMap<evertrace_domain::ids::WorkEpisodeId, (WorkEpisode, u64)>,
     attempts: BTreeMap<evertrace_domain::ids::AttemptId, (Attempt, u64)>,
     atoms: BTreeMap<evertrace_domain::ids::AtomId, (Atom, u64)>,
-    experiments: BTreeMap<evertrace_domain::ids::ExperimentRunId, (ExperimentRun, u64)>,
     artifacts: BTreeMap<evertrace_domain::ids::WorkArtifactId, (WorkArtifact, u64)>,
 }
 impl ScenarioView {
@@ -1710,7 +1695,6 @@ impl ScenarioView {
                     | "work_episode"
                     | "attempt"
                     | "atom_revision"
-                    | "experiment_run"
                     | "work_artifact"
             ) {
                 continue;
@@ -1753,14 +1737,6 @@ impl ScenarioView {
                 }
                 JournalPayload::AtomRecorded(value) => {
                     replace_seq(&mut view.atoms, value.atom_id, *value, row.source_event_seq);
-                }
-                JournalPayload::ExperimentRunRecorded(value) => {
-                    replace_seq(
-                        &mut view.experiments,
-                        value.run_id,
-                        *value,
-                        row.source_event_seq,
-                    );
                 }
                 JournalPayload::WorkArtifactRecorded(value) => {
                     replace_seq(

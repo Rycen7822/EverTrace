@@ -11,12 +11,11 @@ use evertrace_domain::{
 use crate::{
     JournalPayload, JournalPayloadRef, ObjectRow, ObjectRowKind, ProjectionSnapshot, StoreError,
     projections::{
-        CurrentFacts, ProjectionJournalDelta, l3_core_projection, procedure_context_effect,
-        recall_need, recall_trigger_contract, synthesis::wiki_render_identity, validate_delta,
-        wiki_projection,
+        CurrentFacts, ProjectionJournalDelta, l3_core_projection, recall_need,
+        recall_trigger_contract, synthesis::wiki_render_identity, validate_delta, wiki_projection,
     },
     relations::{
-        RelationProjectionRow, build_attempt_relation_rows, build_autoresearch_relation_rows,
+        RelationProjectionRow, build_artifact_relation_rows, build_attempt_relation_rows,
         build_capture_relation_rows, build_core_support_relation_rows, build_episode_relation_rows,
         build_operation_burst_relation_rows, build_physical_relation_rows,
         build_procedure_usage_relation_rows, build_recovery_application_relation_rows,
@@ -34,8 +33,8 @@ use crate::{
 
 use super::derive::{exact_identifier_row_at_search_generation, surface_row, wiki_search_row};
 use super::relation_assembly::{
-    add_attempt, add_autoresearch, add_burst, add_capture, add_correction, add_episode,
-    add_physical, add_recovery, add_repository, add_semantic, add_work_binding, add_work_identity,
+    add_artifact, add_attempt, add_burst, add_capture, add_correction, add_episode, add_physical,
+    add_recovery, add_repository, add_semantic, add_work_binding, add_work_identity,
     index_typed_ids, update_capture_relations,
 };
 
@@ -732,7 +731,6 @@ fn derive_l0002_projection_rows(
     let mut recovery_requests = BTreeMap::new();
     let mut recovery_bundles = BTreeMap::new();
     let mut recovery_applications = BTreeMap::new();
-    let mut runs = BTreeMap::new();
     let mut results = BTreeMap::new();
     let mut artifacts = BTreeMap::new();
     let mut atoms = BTreeMap::new();
@@ -780,7 +778,6 @@ fn derive_l0002_projection_rows(
             || recall_need(row)?.is_some()
             || l3_core_projection(row)?.is_some()
             || wiki_projection(row)?.is_some()
-            || procedure_context_effect(row)?.is_some()
             || crate::session_import::restore_current(row)?.is_some()
         {
             continue;
@@ -805,7 +802,6 @@ fn derive_l0002_projection_rows(
         if recall_trigger_contract(row)?.is_some()
             || recall_need(row)?.is_some()
             || l3_core_projection(row)?.is_some()
-            || procedure_context_effect(row)?.is_some()
             || crate::session_import::restore_current(row)?.is_some()
         {
             continue;
@@ -1016,9 +1012,6 @@ fn derive_l0002_projection_rows(
                 *value,
                 row.source_event_seq,
             ),
-            JournalPayload::ExperimentRunRecorded(value) => {
-                latest(&mut runs, value.run_id, *value, row.source_event_seq)
-            }
             JournalPayload::ResultEvidenceRecorded(value) => latest(
                 &mut results,
                 value.result_evidence_id,
@@ -1252,9 +1245,9 @@ fn derive_l0002_projection_rows(
         build_recovery_application_relation_rows(&values(&recovery_applications))?,
         &endpoint_seqs,
     );
-    add_autoresearch(
+    add_artifact(
         &mut relations,
-        build_autoresearch_relation_rows(&values(&runs), &values(&results), &values(&artifacts))?,
+        build_artifact_relation_rows(&values(&results), &values(&artifacts))?,
         &endpoint_seqs,
     );
     add_semantic(

@@ -278,7 +278,6 @@ uuid_id!(WorkEpisodeId, "ep");
 uuid_id!(OperationBurstId, "burst");
 uuid_id!(AttemptId, "att");
 uuid_id!(CompetingAttemptGroupId, "cmp");
-uuid_id!(ExperimentRunId, "run");
 uuid_id!(ResultEvidenceId, "result");
 uuid_id!(AtomId, "atom");
 uuid_id!(ProcedureId, "proc");
@@ -334,7 +333,6 @@ impl_new_v7!(
     AttemptId,
     CompetingAttemptGroupId,
     OperationBurstId,
-    ExperimentRunId,
     ResultEvidenceId,
     AtomId,
     ProcedureId,
@@ -370,7 +368,6 @@ pub enum AnyPublicId {
     OperationBurst(OperationBurstId),
     Attempt(AttemptId),
     CompetingAttemptGroup(CompetingAttemptGroupId),
-    ExperimentRun(ExperimentRunId),
     ResultEvidence(ResultEvidenceId),
     Atom(AtomId),
     Procedure(ProcedureId),
@@ -412,7 +409,6 @@ impl AnyPublicId {
             Self::OperationBurst(_) => "burst",
             Self::Attempt(_) => "att",
             Self::CompetingAttemptGroup(_) => "cmp",
-            Self::ExperimentRun(_) => "run",
             Self::ResultEvidence(_) => "result",
             Self::Atom(_) => "atom",
             Self::Procedure(_) => "proc",
@@ -461,7 +457,6 @@ impl FromStr for AnyPublicId {
             "burst" => Ok(Self::OperationBurst(value.parse()?)),
             "att" => Ok(Self::Attempt(value.parse()?)),
             "cmp" => Ok(Self::CompetingAttemptGroup(value.parse()?)),
-            "run" => Ok(Self::ExperimentRun(value.parse()?)),
             "result" => Ok(Self::ResultEvidence(value.parse()?)),
             "atom" => Ok(Self::Atom(value.parse()?)),
             "proc" => Ok(Self::Procedure(value.parse()?)),

@@ -108,9 +108,6 @@ pub fn source_references_for(row: &ObjectRow, payload: &JournalPayload) -> BTree
         JournalPayload::WorkArtifactRecorded(value) => {
             refs.extend(value.revision.parent_revision_id.map(|id| id.to_string()));
         }
-        JournalPayload::ExperimentRunRecorded(value) => {
-            refs.extend(value.parent_revision_id.map(|id| id.to_string()));
-        }
         JournalPayload::ResultEvidenceRecorded(value) => {
             refs.extend(value.parent_revision_id.map(|id| id.to_string()));
         }
@@ -246,37 +243,6 @@ impl JournalAdmissionState {
         Ok(Some((previous.revision_id, replacement.revision_id)))
     }
 
-    pub(crate) fn run_attempt_at_admission(
-        &self,
-        run: &evertrace_domain::work::ExperimentRun,
-        fence: u64,
-        budget: &mut ReadDependencyBudget,
-        cancelled: &std::sync::atomic::AtomicBool,
-        deadline: std::time::Instant,
-    ) -> Result<Option<RevisionId>, StoreError> {
-        if run.attempt_binding_status != evertrace_domain::work::AttemptBindingStatus::Resolved {
-            return Ok(None);
-        }
-        let id = run.attempt_id.ok_or(StoreError::StoreCorrupt)?;
-        let head = self.attempts.get(&id).ok_or(StoreError::StoreCorrupt)?;
-        let Some((attempt, _)) = revision_at(head, fence, budget, cancelled, deadline, |value| {
-            value
-                .predecessor_revision_id
-                .and_then(|parent| self.attempt_revisions.get(&parent))
-                .filter(|(prior, _)| prior.attempt_id == id)
-        })?
-        else {
-            return Ok(None);
-        };
-        if attempt.attempt_id != id
-            || attempt.workstream_id != run.workstream_id
-            || attempt.strategy_contract_fingerprint != run.strategy_contract_fingerprint
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        Ok(Some(attempt.revision_id))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reference_metadata_context(
         &self,
@@ -365,12 +331,10 @@ impl JournalAdmissionState {
                     | "recovery_bundle"
                     | "recovery_application_revision"
                     | "work_artifact"
-                    | "experiment_run"
                     | "result_evidence"
                     | "procedure_usage_revision"
                     | "procedure_negative_evidence"
                     | "procedure_negative_review"
-                    | "procedure_context_effect"
                     | "global_support_contract"
                     | "global_support_validation"
                     | "task"
@@ -388,20 +352,11 @@ impl JournalAdmissionState {
             .payload_json
             .as_deref()
             .ok_or(StoreError::StoreCorrupt)?;
-        let (payload, mut refs) = if root.object_kind.as_deref() == Some("procedure_context_effect")
-        {
-            let value: evertrace_domain::procedure::ProcedureContextEffectProjection =
-                serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?;
-            value.validate().map_err(|_| StoreError::StoreCorrupt)?;
-            (None, procedure_effect::read_references(&value))
-        } else {
-            let value: JournalPayload =
-                serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?;
-            let refs = source_references_for(root, &value);
-            (Some(value), refs)
-        };
+        let value: JournalPayload =
+            serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?;
+        let mut refs = source_references_for(root, &value);
+        let payload = Some(value);
         let artifact_refs = match payload.as_ref() {
-            Some(JournalPayload::ExperimentRunRecorded(run)) => run.work_artifact_refs.as_slice(),
             Some(JournalPayload::ResultEvidenceRecorded(result)) => {
                 result.raw_artifact_refs.as_slice()
             }
@@ -519,21 +474,6 @@ impl JournalAdmissionState {
                 return Ok(O::TooLarge);
             };
             refs.insert(artifact.revision.revision_id.to_string());
-        }
-        if let Some(JournalPayload::ExperimentRunRecorded(run)) = payload.as_ref()
-            && let Some(id) = run.attempt_id
-        {
-            // This is the recorded binding, not today's adoption or verifier state.
-            refs.remove(&id.to_string());
-            if run.attempt_binding_status == evertrace_domain::work::AttemptBindingStatus::Resolved
-            {
-                let Some(attempt) =
-                    self.run_attempt_at_admission(run, fence()?, &mut budget, cancelled, deadline)?
-                else {
-                    return Ok(O::TooLarge);
-                };
-                refs.insert(attempt.to_string());
-            }
         }
         let mut unrecorded_results = BTreeSet::new();
         if let Some(JournalPayload::AttemptRecorded(attempt)) = payload.as_ref() {
@@ -671,12 +611,6 @@ impl JournalAdmissionState {
                 refs.insert(revision.to_string());
             }
         }
-        refs.extend(
-            retained
-                .iter()
-                .filter(|row| row.object_kind.as_deref() == Some("procedure_context_effect"))
-                .map(|row| row.row_id.clone()),
-        );
         let contracts: Box<dyn Iterator<Item = RevisionId> + '_> = match payload.as_ref() {
             Some(JournalPayload::AtomRecorded(atom)) => Box::new(
                 self.scenario_core
@@ -841,28 +775,17 @@ impl JournalAdmissionState {
                     .values()
                     .map(|(stream, _)| (stream.task_id == task.task_id, stream.revision_id)),
             ),
-            Some(JournalPayload::WorkstreamRecorded(stream)) => Box::new(
-                self.episodes
-                    .values()
-                    .map(|(episode, _)| {
-                        (
-                            episode.workstream_id == stream.workstream_id,
-                            episode.revision_id,
-                        )
-                    })
-                    .chain(self.experiment_runs.values().map(|(run, _)| {
-                        (run.workstream_id == stream.workstream_id, run.revision_id)
-                    })),
-            ),
-            Some(JournalPayload::AttemptRecorded(attempt)) => {
-                Box::new(self.experiment_runs.values().map(|(run, _)| {
+            Some(JournalPayload::WorkstreamRecorded(stream)) => {
+                Box::new(self.episodes.values().map(|(episode, _)| {
                     (
-                        run.attempt_binding_status
-                            == evertrace_domain::work::AttemptBindingStatus::Resolved
-                            && run.attempt_id == Some(attempt.attempt_id)
-                            && run.workstream_id == attempt.workstream_id,
-                        run.revision_id,
+                        episode.workstream_id == stream.workstream_id,
+                        episode.revision_id,
                     )
+                }))
+            }
+            Some(JournalPayload::AttemptRecorded(attempt)) => {
+                Box::new(self.result_evidence.values().map(|(result, _)| {
+                    (result.attempt_id == attempt.attempt_id, result.revision_id)
                 }))
             }
             Some(JournalPayload::RecoveryBundleRecorded(bundle)) => {
@@ -870,15 +793,6 @@ impl JournalAdmissionState {
                     (
                         application.recovery_bundle_id == bundle.recovery_bundle_id,
                         application.revision_id,
-                    )
-                }))
-            }
-            Some(JournalPayload::ExperimentRunRecorded(run)) => {
-                Box::new(self.result_evidence.values().map(|(result, _)| {
-                    (
-                        result.experiment_run_id == run.run_id
-                            && result.experiment_run_revision_id == run.revision_id,
-                        result.revision_id,
                     )
                 }))
             }
@@ -934,11 +848,9 @@ impl JournalAdmissionState {
         {
             refs.remove(value);
         }
-        // These rows borrow their exact input revision; it is a parent link, not a self alias.
-        if !matches!(
-            root.object_kind.as_deref(),
-            Some("procedure_context_effect" | "work_checkpoint")
-        ) && let Some(value) = &root.current_revision_id
+        // This row borrows its exact input revision; it is a parent link, not a self alias.
+        if root.object_kind.as_deref() != Some("work_checkpoint")
+            && let Some(value) = &root.current_revision_id
         {
             refs.remove(value);
         }

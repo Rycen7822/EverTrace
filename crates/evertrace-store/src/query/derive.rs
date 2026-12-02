@@ -207,7 +207,7 @@ pub fn scoped_research_source(
 ) -> Result<SearchProjectionRow, StoreError> {
     let eligible = match row.object_kind.as_deref() {
         Some("attempt") => row == attempt,
-        Some("experiment_run" | "result_evidence") => true,
+        Some("result_evidence") => true,
         _ => false,
     };
     if !eligible || attempt.object_kind.as_deref() != Some("attempt") {
@@ -557,14 +557,6 @@ fn allowlisted_object_text(
             ],
             0,
         )),
-        JournalPayload::ExperimentRunRecorded(value) => Some((
-            safe_experiment_fields(
-                &value.metric_definition,
-                &value.data_fingerprint,
-                &value.environment_fingerprint,
-            ),
-            value.created_at_us,
-        )),
         JournalPayload::OperationDerived(value) => Some((
             vec![serde_json::json!({
                 "operation_kind": value.operation_kind,
@@ -647,18 +639,6 @@ fn allowlisted_object_text(
         | JournalPayload::GlobalSupportValidationRecorded(_) => Some((Vec::new(), 0)),
         _ => None,
     }
-}
-
-fn safe_experiment_fields(
-    metric_definition: &str,
-    data_fingerprint: &str,
-    environment_fingerprint: &str,
-) -> Vec<String> {
-    vec![
-        metric_definition.into(),
-        data_fingerprint.into(),
-        environment_fingerprint.into(),
-    ]
 }
 
 fn safe_artifact_fields(logical_name: &str, media_type: &str) -> Vec<String> {
@@ -776,90 +756,60 @@ fn hex(bytes: [u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
     use evertrace_domain::{
-        ids::{ExperimentRunId, SourceReceiptId, WorkstreamId, WorktreeSnapshotId},
+        ids::{WorkArtifactId, WorkEpisodeId},
         revision::RevisionId,
         work::{
-            AttemptBindingStatus, ExperimentRun, MultiCasMetricPolicy, RunContractValidity,
-            RunExecutionStatus, RunObservability, RunOrigin, SeedPolicy, VariableDeclaration,
+            ArtifactActor, ArtifactDerivability, ArtifactPayloadStatus, ArtifactRetention,
+            ArtifactRevision, ArtifactScope, WorkArtifact, WorkArtifactKind,
         },
     };
 
     use super::*;
 
     #[test]
-    fn external_keys_references_and_debug_metrics_are_not_search_text() {
+    fn external_references_and_debug_metrics_are_not_search_text() {
         let secret = "S19_SECRET_CANARY_bearer_token";
-        let experiment = bounded_search_text(
-            "01890f47-6a4a-7cc1-98b9-01890f476e00",
-            &safe_experiment_fields("metric", "data", "environment"),
-        );
-        let artifact = bounded_search_text(
+        let artifact_text = bounded_search_text(
             "01890f47-6a4a-7cc1-98b9-01890f476e01",
-            &safe_artifact_fields("report", "text/plain"),
+            &safe_artifact_fields("safe-report", "text/plain"),
         );
-        assert!(!experiment.contains(secret));
-        assert!(!artifact.contains(secret));
-        assert!(!experiment.contains("ParsedMetric"));
-        assert!(!artifact.contains("ParsedMetric"));
+        assert!(!artifact_text.contains(secret));
+        assert!(!artifact_text.contains("ParsedMetric"));
 
-        let mut run = ExperimentRun {
-            run_id: ExperimentRunId::new_v7(),
-            revision_id: RevisionId::new_v7(),
-            parent_revision_id: None,
-            workstream_id: WorkstreamId::new_v7(),
-            attempt_id: None,
-            attempt_binding_status: AttemptBindingStatus::Unresolved,
-            strategy_contract_fingerprint: [0x19; 32],
-            origin: RunOrigin::External,
-            external_system_id: Some("external-runner".into()),
-            external_run_key: Some(secret.into()),
-            source_receipt_refs: vec![
-                SourceReceiptId::from_str(&format!("src:{}", "19".repeat(32))).unwrap(),
-            ],
-            observability: RunObservability::Declared,
-            execution_status: RunExecutionStatus::Unknown,
-            contract_validity: RunContractValidity::Unknown,
-            experiment_contract_fingerprint: [0; 32],
-            code_snapshot_id: WorktreeSnapshotId::new_v7(),
-            data_fingerprint: "safe-data".into(),
-            normalized_config: Vec::new(),
-            variable_declaration: VariableDeclaration {
-                varied: Vec::new(),
-                fixed: Vec::new(),
-                uncontrolled: Vec::new(),
+        let artifact = WorkArtifact {
+            work_artifact_id: WorkArtifactId::new_v7(),
+            revision: ArtifactRevision {
+                revision_id: RevisionId::new_v7(),
+                parent_revision_id: None,
+                kind: WorkArtifactKind::File,
+                logical_name: "safe-report".into(),
+                scope: ArtifactScope::Global,
+                media_type: "text/plain".into(),
+                content_blob_ref: None,
+                external_reference: Some(secret.into()),
+                content_fingerprint: None,
+                payload_status: ArtifactPayloadStatus::MetadataOnly,
+                produced_by_refs: vec![ArtifactActor::WorkEpisode(WorkEpisodeId::new_v7())],
+                consumed_by_refs: Vec::new(),
+                source_observation_refs: Vec::new(),
+                derivability: ArtifactDerivability::Original,
+                retention: ArtifactRetention::Task,
+                created_at_us: 19,
             },
-            comparison_key: [0; 32],
-            seed_policy: SeedPolicy::Fixed,
-            seed_values: vec!["7".into()],
-            nondeterministic: false,
-            metric_definition: "safe-metric".into(),
-            metric_extractor_version: "safe-parser-v1".into(),
-            multi_cas_metric_policy: MultiCasMetricPolicy::RejectMultipleParsed,
-            environment_fingerprint: "safe-environment".into(),
-            comparison_execution_binding: None,
-            work_artifact_refs: Vec::new(),
-            terminal_evidence_refs: Vec::new(),
-            created_at_us: 19,
-            started_at_us: None,
-            ended_at_us: None,
         };
-        run.experiment_contract_fingerprint = run.recompute_exact_contract_fingerprint().unwrap();
-        run.comparison_key = run.recompute_comparison_key().unwrap();
-        run.validate().unwrap();
-        let run_id = run.run_id.to_string();
-        let revision_id = run.revision_id.to_string();
+        artifact.validate().unwrap();
+        let artifact_id = artifact.work_artifact_id.to_string();
+        let revision_id = artifact.revision.revision_id.to_string();
         let object = crate::ObjectRow {
-            row_id: format!("experiment_run:{run_id}"),
+            row_id: format!("object:work:work_artifact:{revision_id}"),
             row_kind: crate::ObjectRowKind::Data,
             row_class: Some(crate::ObjectRowClass::Object),
             object_family: Some(crate::ObjectFamily::Work),
-            object_kind: Some("experiment_run".into()),
-            object_id: Some(run_id),
+            object_kind: Some("work_artifact".into()),
+            object_id: Some(artifact_id),
             current_revision_id: Some(revision_id),
-            lifecycle: Some("unknown".into()),
+            lifecycle: Some("metadata_only".into()),
             epistemic: None,
             authority: None,
             publication_state: None,
@@ -868,10 +818,10 @@ mod tests {
             repository_id: None,
             worktree_id: None,
             task_id: None,
-            workstream_id: Some(run.workstream_id.to_string()),
+            workstream_id: None,
             session_id: None,
             payload_json: Some(
-                serde_json::to_string(&JournalPayload::ExperimentRunRecorded(Box::new(run)))
+                serde_json::to_string(&JournalPayload::WorkArtifactRecorded(Box::new(artifact)))
                     .unwrap()
                     .into(),
             ),
@@ -880,6 +830,6 @@ mod tests {
         };
         let projected = exact_identifier_row(&object, 19, true).unwrap().unwrap();
         assert!(!projected.text.contains(secret));
-        assert!(projected.text.contains("safe-metric"));
+        assert!(projected.text.contains("safe-report"));
     }
 }

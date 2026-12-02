@@ -9,8 +9,8 @@ use evertrace_domain::{
         host_occurrence_id_for_exact, host_occurrence_id_for_nonexact,
     },
     ids::{
-        CommandId, ExperimentRunId, HostOccurrenceId, OperationId, RepositoryId, ScopeEffectId,
-        SourceObservationId, WorkArtifactId, WorktreeId, WorktreeSnapshotId,
+        CommandId, HostOccurrenceId, OperationId, RepositoryId, ScopeEffectId, SourceObservationId,
+        WorkArtifactId, WorktreeId, WorktreeSnapshotId,
     },
 };
 use evertrace_store::{
@@ -262,7 +262,6 @@ impl PhysicalNormalizer {
                     worktree_instance_id: claim.worktree_instance_id,
                     pre_snapshot_id: claim.pre_snapshot_id,
                     post_snapshot_id: claim.post_snapshot_id,
-                    experiment_run_ids: claim.experiment_run_ids,
                     artifact_refs: claim.artifact_refs,
                     evidence_refs: claim.evidence_refs,
                 });
@@ -696,7 +695,6 @@ struct ScopeClaimKey {
     worktree_instance_id: Option<WorktreeId>,
     pre_snapshot_id: Option<WorktreeSnapshotId>,
     post_snapshot_id: Option<WorktreeSnapshotId>,
-    experiment_run_ids: Vec<ExperimentRunId>,
     artifact_refs: Vec<WorkArtifactId>,
 }
 
@@ -707,8 +705,6 @@ fn merge_scope_claims(
     for observation in observations {
         for claim in &observation.scope_effect_claims {
             claim.validate().map_err(|_| NormalizeError::InvalidInput)?;
-            let mut runs = claim.experiment_run_ids.clone();
-            runs.sort();
             let mut artifacts = claim.artifact_refs.clone();
             artifacts.sort();
             let key = ScopeClaimKey {
@@ -717,7 +713,6 @@ fn merge_scope_claims(
                 worktree_instance_id: claim.worktree_instance_id,
                 pre_snapshot_id: claim.pre_snapshot_id,
                 post_snapshot_id: claim.post_snapshot_id,
-                experiment_run_ids: runs,
                 artifact_refs: artifacts,
             };
             let evidence = claims.entry(key).or_default();
@@ -733,7 +728,6 @@ fn merge_scope_claims(
             worktree_instance_id: key.worktree_instance_id,
             pre_snapshot_id: key.pre_snapshot_id,
             post_snapshot_id: key.post_snapshot_id,
-            experiment_run_ids: key.experiment_run_ids,
             artifact_refs: key.artifact_refs,
             evidence_refs: evidence_refs.into_iter().collect(),
         })
@@ -746,7 +740,6 @@ fn effect_matches_claim(effect: &ScopeEffect, claim: &ScopeEffectClaim) -> bool 
         && effect.worktree_instance_id == claim.worktree_instance_id
         && effect.pre_snapshot_id == claim.pre_snapshot_id
         && effect.post_snapshot_id == claim.post_snapshot_id
-        && effect.experiment_run_ids == claim.experiment_run_ids
         && effect.artifact_refs == claim.artifact_refs
 }
 

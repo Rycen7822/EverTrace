@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ids::{
-        AttemptId, CompetingAttemptGroupId, ExperimentRunId, OperationId, ScopeEffectId, TaskId,
-        WorkArtifactId, WorkBindingRevisionId, WorkEpisodeId, WorkstreamId,
+        AttemptId, CompetingAttemptGroupId, OperationId, ScopeEffectId, TaskId, WorkArtifactId,
+        WorkBindingRevisionId, WorkEpisodeId, WorkstreamId,
     },
     work::{WorkError, task::strictly_ordered_unique},
 };
@@ -38,7 +38,6 @@ pub struct PrimaryWorkBinding {
     pub workstream_id: Option<WorkstreamId>,
     pub episode_id: Option<WorkEpisodeId>,
     pub attempt_id: Option<AttemptId>,
-    pub experiment_run_id: Option<ExperimentRunId>,
     pub competing_group_id: Option<CompetingAttemptGroupId>,
 }
 
@@ -48,15 +47,11 @@ impl PrimaryWorkBinding {
             && self.workstream_id.is_none()
             && self.episode_id.is_none()
             && self.attempt_id.is_none()
-            && self.experiment_run_id.is_none()
             && self.competing_group_id.is_none()
     }
 
     const fn has_future_ref(&self) -> bool {
-        self.episode_id.is_some()
-            || self.attempt_id.is_some()
-            || self.experiment_run_id.is_some()
-            || self.competing_group_id.is_some()
+        self.episode_id.is_some() || self.attempt_id.is_some() || self.competing_group_id.is_some()
     }
 }
 
@@ -81,7 +76,6 @@ pub enum SecondaryBindingTarget {
     Workstream(WorkstreamId),
     Episode(WorkEpisodeId),
     Attempt(AttemptId),
-    ExperimentRun(ExperimentRunId),
     CompetingGroup(CompetingAttemptGroupId),
     Artifact(WorkArtifactId),
 }

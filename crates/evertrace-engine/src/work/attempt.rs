@@ -395,7 +395,6 @@ pub fn new_attempt(
         worktree_instance_ids,
         execution_lane_ids,
         competing_group_ids: vec![],
-        experiment_run_ids: vec![],
         execution_status: AttemptExecutionStatus::Proposed,
         adoption_status: AttemptAdoptionStatus::None,
         verification: AttemptVerification::Unverified,

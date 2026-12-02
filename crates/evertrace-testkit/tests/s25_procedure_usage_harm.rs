@@ -47,16 +47,14 @@ use evertrace_domain::{
     },
     work::{
         AssignmentStatus, Attempt, AttemptAdoptionStatus, AttemptOutcomeState, AttemptVerification,
-        ContractField, ExperimentRun, MultiCasMetricPolicy, PhaseContract, PhaseKind,
-        PrimaryWorkBinding, SeedPolicy, StrategyContract, Task, TaskIdentityConfidence,
-        TaskLifecycle, TaskScopeMembership, VariableDeclaration, WorkBindingRevision, Workstream,
-        WorkstreamStatus,
+        PhaseContract, PhaseKind, PrimaryWorkBinding, StrategyContract, Task,
+        TaskIdentityConfidence, TaskLifecycle, TaskScopeMembership, WorkBindingRevision,
+        Workstream, WorkstreamStatus,
     },
 };
 use evertrace_engine::{
     HumanActionOutcome, HumanGovernanceService, HumanNegativeDecision, NormalizationSnapshot,
     PhysicalNormalizer,
-    autoresearch::{RunCreateInput, create_experiment_run},
     procedure::{
         ProcedureAcceptanceContext, ProcedureAcceptanceResolution, ProcedureCandidate,
         ProcedureDecision, ProcedureNegativeRequest, ProcedureNegativeResolution,
@@ -1117,40 +1115,12 @@ async fn prepare_usage_evidence(
     .then(|| "objective_verifier_failed".into());
     successful.work_binding_revision_refs = vec![binding_id];
     successful.source_watermark = adopted.source_watermark + 1;
-    let run = create_experiment_run(
-        &successful,
-        RunCreateInput {
-            workstream_id: stream.workstream_id,
-            source_receipt_refs: vec![intent_receipt.source_receipt_id],
-            code_snapshot_id: snapshot_id,
-            data_fingerprint: format!("data-{label}"),
-            normalized_config: vec![ContractField {
-                name: "mode".into(),
-                value: "fixed".into(),
-            }],
-            variable_declaration: VariableDeclaration {
-                varied: Vec::new(),
-                fixed: vec!["mode".into()],
-                uncontrolled: Vec::new(),
-            },
-            seed_policy: SeedPolicy::Fixed,
-            seed_values: vec![label.into()],
-            nondeterministic: false,
-            metric_definition: "verification".into(),
-            metric_extractor_version: "evertrace.result_metric.v1".into(),
-            multi_cas_metric_policy: MultiCasMetricPolicy::RejectMultipleParsed,
-            environment_fingerprint: format!("environment-{label}"),
-            created_at_us: at,
-        },
-    )
-    .unwrap();
     let cas_id: CasId = format!("cas:{}", "cd".repeat(32)).parse().unwrap();
     let result = ResultEvidence {
         result_evidence_id: evertrace_domain::ids::ResultEvidenceId::new_v7(),
         revision_id: RevisionId::new_v7(),
         parent_revision_id: None,
-        experiment_run_id: run.run_id,
-        experiment_run_revision_id: run.revision_id,
+        attempt_id: successful.attempt_id,
         result_scope: ResultScope::Partial,
         raw_artifact_refs: Vec::new(),
         raw_cas_refs: vec![cas_id],
@@ -1209,7 +1179,6 @@ async fn prepare_usage_evidence(
             workstream_id: Some(stream.workstream_id),
             episode_id: successful.episode_id,
             attempt_id: Some(successful.attempt_id),
-            experiment_run_id: Some(run.run_id),
             competing_group_id: None,
         },
         secondary_bindings: Vec::new(),
@@ -1225,7 +1194,6 @@ async fn prepare_usage_evidence(
                 vec![
                     JournalPayload::AttemptRecorded(Box::new(successful.clone())),
                     JournalPayload::WorkBindingRecorded(Box::new(binding)),
-                    JournalPayload::ExperimentRunRecorded(Box::new(run)),
                     JournalPayload::ResultEvidenceRecorded(Box::new(result.clone())),
                 ],
             ),
@@ -3333,7 +3301,6 @@ struct RealUsageStage {
     strategy: StrategyContract,
     cas_id: CasId,
     result: ResultEvidence,
-    run: ExperimentRun,
     post_normalized: NormalizationSnapshot,
     post_binding: WorkBindingRevision,
     post_attempt: Attempt,
@@ -3359,7 +3326,6 @@ struct LocalizedHarmStage {
     search: SearchContext,
     constraints: ConstraintState,
     harm_action: ProcedureUsageRevision,
-    harm_run: ExperimentRun,
     failed_attempt: Attempt,
     replay_violation: ResultEvidence,
 }
@@ -3371,7 +3337,7 @@ struct HarmReviewedStage {
 }
 
 fn harm_result(
-    harm_run: &ExperimentRun,
+    attempt_id: evertrace_domain::ids::AttemptId,
     cas_id: CasId,
     revision_id: RevisionId,
     verifier_receipt: Option<VerifierReceipt>,
@@ -3390,8 +3356,7 @@ fn harm_result(
         result_evidence_id: evertrace_domain::ids::ResultEvidenceId::new_v7(),
         revision_id,
         parent_revision_id: None,
-        experiment_run_id: harm_run.run_id,
-        experiment_run_revision_id: harm_run.revision_id,
+        attempt_id,
         result_scope: ResultScope::Partial,
         raw_artifact_refs: Vec::new(),
         raw_cas_refs: vec![cas_id],
@@ -3528,40 +3493,12 @@ async fn prepare_real_router_usage_stage() -> RealUsageStage {
     adopted.verification = AttemptVerification::Passed;
     adopted.work_binding_revision_refs = vec![binding_id];
     adopted.source_watermark = 9;
-    let run = create_experiment_run(
-        &adopted,
-        RunCreateInput {
-            workstream_id: stream.workstream_id,
-            source_receipt_refs: vec![intent_receipt.source_receipt_id],
-            code_snapshot_id: snapshot_id,
-            data_fingerprint: "data-s25".into(),
-            normalized_config: vec![ContractField {
-                name: "mode".into(),
-                value: "fixed".into(),
-            }],
-            variable_declaration: VariableDeclaration {
-                varied: Vec::new(),
-                fixed: vec!["mode".into()],
-                uncontrolled: Vec::new(),
-            },
-            seed_policy: SeedPolicy::Fixed,
-            seed_values: vec!["25".into()],
-            nondeterministic: false,
-            metric_definition: "verification".into(),
-            metric_extractor_version: "evertrace.result_metric.v1".into(),
-            multi_cas_metric_policy: MultiCasMetricPolicy::RejectMultipleParsed,
-            environment_fingerprint: "environment-s25".into(),
-            created_at_us: 9,
-        },
-    )
-    .unwrap();
     let cas_id: CasId = format!("cas:{}", "ab".repeat(32)).parse().unwrap();
     let result = ResultEvidence {
         result_evidence_id: evertrace_domain::ids::ResultEvidenceId::new_v7(),
         revision_id: RevisionId::new_v7(),
         parent_revision_id: None,
-        experiment_run_id: run.run_id,
-        experiment_run_revision_id: run.revision_id,
+        attempt_id: adopted.attempt_id,
         result_scope: ResultScope::Partial,
         raw_artifact_refs: Vec::new(),
         raw_cas_refs: vec![cas_id],
@@ -3601,7 +3538,6 @@ async fn prepare_real_router_usage_stage() -> RealUsageStage {
             workstream_id: Some(stream.workstream_id),
             episode_id: Some(episode.episode_id),
             attempt_id: Some(adopted.attempt_id),
-            experiment_run_id: Some(run.run_id),
             competing_group_id: None,
         },
         secondary_bindings: Vec::new(),
@@ -3622,20 +3558,12 @@ async fn prepare_real_router_usage_stage() -> RealUsageStage {
     )
     .unwrap();
     let mut activation_events = activation.events().to_vec();
-    activation_events.extend([
-        JournalEventDraft::runtime(
-            9,
-            CONFIG,
-            "s25-test-v1",
-            JournalPayload::ExperimentRunRecorded(Box::new(run.clone())),
-        ),
-        JournalEventDraft::runtime(
-            9,
-            CONFIG,
-            "s25-test-v1",
-            JournalPayload::ResultEvidenceRecorded(Box::new(result.clone())),
-        ),
-    ]);
+    activation_events.push(JournalEventDraft::runtime(
+        9,
+        CONFIG,
+        "s25-test-v1",
+        JournalPayload::ResultEvidenceRecorded(Box::new(result.clone())),
+    ));
     writer
         .commit(
             &JournalCommand::new(CommandId::new_v7(), activation_events).unwrap(),
@@ -3836,7 +3764,6 @@ async fn prepare_real_router_usage_stage() -> RealUsageStage {
                 workstream_id: Some(stream.workstream_id),
                 episode_id: adopted.episode_id,
                 attempt_id: Some(post_attempt.attempt_id),
-                experiment_run_id: Some(run.run_id),
                 competing_group_id: None,
             },
             secondary_bindings: Vec::new(),
@@ -3946,7 +3873,6 @@ async fn prepare_real_router_usage_stage() -> RealUsageStage {
         strategy,
         cas_id,
         result,
-        run,
         post_normalized,
         post_binding,
         post_attempt,
@@ -3966,7 +3892,6 @@ async fn complete_real_router_usage_stage(stage: RealUsageStage) -> StableProced
         strategy,
         cas_id,
         result,
-        run,
         post_normalized,
         post_binding,
         post_attempt,
@@ -4047,63 +3972,6 @@ async fn complete_real_router_usage_stage(stage: RealUsageStage) -> StableProced
         row.relation_kind.as_deref() == Some("procedure_usage_to_action_operation")
             && row.target_id.as_deref() == Some(post_operation_id.to_string().as_str())
     }));
-    let mut run_successor = run.clone();
-    run_successor.revision_id = RevisionId::new_v7();
-    run_successor.parent_revision_id = Some(run.revision_id);
-    run_successor
-        .source_receipt_refs
-        .push(evidence_receipt.source_receipt_id);
-    run_successor.source_receipt_refs.sort();
-    run.validate_successor(&run_successor).unwrap();
-    let run_successor_id = run_successor.revision_id;
-    writer
-        .commit(
-            &command(
-                14,
-                vec![JournalPayload::ExperimentRunRecorded(Box::new(
-                    run_successor,
-                ))],
-            ),
-            14,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        writer.project().await.unwrap(),
-        writer.full_projection().await.unwrap(),
-        "a later Run revision cannot corrupt historical Result linkage"
-    );
-    let stale_result_view =
-        ProcedureUsageCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    assert!(
-        advance_procedure_usage(
-            &stale_result_view,
-            proposal_context(14),
-            3,
-            ProcedureUsageAdvance {
-                usage_id: outcome.procedure_usage_id,
-                stage: ProcedureUsageStage::Outcome,
-                attempt_ids: outcome.attempt_ids.clone(),
-                action_episode_revision_ids: outcome.action_episode_revision_ids.clone(),
-                verification_episode_revision_ids: outcome
-                    .verification_episode_revision_ids
-                    .clone(),
-                action_operation_refs: outcome.action_operation_refs.clone(),
-                verification_operation_refs: outcome.verification_operation_refs.clone(),
-                work_binding_revision_refs: outcome.work_binding_revision_refs.clone(),
-                scope_effect_refs: outcome.scope_effect_refs.clone(),
-                evidence_refs: outcome.evidence_refs.clone(),
-            },
-            &ConstraintState {
-                bindings: vec![ConstraintBinding {
-                    field: ConstraintField::ArtifactKind,
-                    value: ConstraintValue::Text("release".into()),
-                }],
-            },
-            None,
-        )
-        .is_err()
-    );
     let mut occurrence_successor = post_normalized.occurrences[0].clone();
     occurrence_successor.normalization_revision += 1;
     occurrence_successor.previous_normalization_revision =
@@ -4194,7 +4062,6 @@ async fn complete_real_router_usage_stage(stage: RealUsageStage) -> StableProced
     let mut adverse = result.clone();
     adverse.result_evidence_id = evertrace_domain::ids::ResultEvidenceId::new_v7();
     adverse.revision_id = RevisionId::new_v7();
-    adverse.experiment_run_revision_id = run_successor_id;
     adverse.parsed_metric = None;
     adverse.parser_receipt.status = ParserStatus::Failed;
     adverse.parser_receipt.failure_code = Some(ParserFailureCode::MetricParseFailed);
@@ -4558,36 +4425,15 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
     failed_attempt.failure_signature = Some("objective_verifier_failed".into());
     failed_attempt.work_binding_revision_refs = vec![harm_binding_id];
     failed_attempt.source_watermark = 23;
-    let harm_run = create_experiment_run(
-        &failed_attempt,
-        RunCreateInput {
-            workstream_id: harm_stream.workstream_id,
-            source_receipt_refs: vec![harm_intent_receipt.source_receipt_id],
-            code_snapshot_id: snapshot_id,
-            data_fingerprint: "data-s25-harm".into(),
-            normalized_config: vec![ContractField {
-                name: "mode".into(),
-                value: "failed".into(),
-            }],
-            variable_declaration: VariableDeclaration {
-                varied: Vec::new(),
-                fixed: vec!["mode".into()],
-                uncontrolled: Vec::new(),
-            },
-            seed_policy: SeedPolicy::Fixed,
-            seed_values: vec!["2525".into()],
-            nondeterministic: false,
-            metric_definition: "verification".into(),
-            metric_extractor_version: "evertrace.result_metric.v1".into(),
-            multi_cas_metric_policy: MultiCasMetricPolicy::RejectMultipleParsed,
-            environment_fingerprint: "environment-s25".into(),
-            created_at_us: 23,
-        },
-    )
-    .unwrap();
-    let neutral_result = harm_result(&harm_run, cas_id, RevisionId::new_v7(), None, None);
+    let neutral_result = harm_result(
+        failed_attempt.attempt_id,
+        cas_id,
+        RevisionId::new_v7(),
+        None,
+        None,
+    );
     let replay_pass = harm_result(
-        &harm_run,
+        failed_attempt.attempt_id,
         cas_id,
         RevisionId::new_v7(),
         Some(VerifierReceipt {
@@ -4598,7 +4444,7 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
         None,
     );
     let replay_violation = harm_result(
-        &harm_run,
+        failed_attempt.attempt_id,
         cas_id,
         RevisionId::new_v7(),
         Some(VerifierReceipt {
@@ -4629,7 +4475,6 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
             workstream_id: Some(harm_stream.workstream_id),
             episode_id: failed_attempt.episode_id,
             attempt_id: Some(failed_attempt.attempt_id),
-            experiment_run_id: Some(harm_run.run_id),
             competing_group_id: None,
         },
         secondary_bindings: Vec::new(),
@@ -4645,7 +4490,6 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
                 vec![
                     JournalPayload::AttemptRecorded(Box::new(failed_attempt.clone())),
                     JournalPayload::WorkBindingRecorded(Box::new(harm_binding)),
-                    JournalPayload::ExperimentRunRecorded(Box::new(harm_run.clone())),
                     JournalPayload::ResultEvidenceRecorded(Box::new(neutral_result.clone())),
                     JournalPayload::ResultEvidenceRecorded(Box::new(replay_pass.clone())),
                     JournalPayload::ResultEvidenceRecorded(Box::new(replay_violation.clone())),
@@ -4807,7 +4651,7 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
         "pre-negative replay cannot close review"
     );
     let mut post_negative_mismatch = harm_result(
-        &harm_run,
+        failed_attempt.attempt_id,
         cas_id,
         RevisionId::new_v7(),
         Some(VerifierReceipt {
@@ -4829,7 +4673,7 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
     )
     .await;
     let post_negative_replay = harm_result(
-        &harm_run,
+        failed_attempt.attempt_id,
         cas_id,
         RevisionId::new_v7(),
         Some(VerifierReceipt {
@@ -4926,7 +4770,6 @@ async fn record_localized_harm_stage(stage: StableProcedureStage) -> LocalizedHa
         search,
         constraints,
         harm_action,
-        harm_run,
         failed_attempt,
         replay_violation,
     }
@@ -4939,7 +4782,6 @@ async fn confirm_harm_stage(stage: LocalizedHarmStage) -> HarmReviewedStage {
         search,
         constraints,
         harm_action,
-        harm_run,
         failed_attempt,
         replay_violation,
     } = stage;
@@ -4954,7 +4796,13 @@ async fn confirm_harm_stage(stage: LocalizedHarmStage) -> HarmReviewedStage {
         procedure,
         config,
     } = fixture;
-    let second_neutral = harm_result(&harm_run, cas_id, RevisionId::new_v7(), None, None);
+    let second_neutral = harm_result(
+        failed_attempt.attempt_id,
+        cas_id,
+        RevisionId::new_v7(),
+        None,
+        None,
+    );
     let second_neutral_ref = second_neutral.revision_id.to_string();
     let mut later_failed_attempt = failed_attempt.clone();
     later_failed_attempt.revision_id = RevisionId::new_v7();
@@ -5250,70 +5098,7 @@ async fn replace_after_confirmed_harm_stage(stage: HarmReviewedStage) {
     writer.commit(&later_replacement_command, 36).await.unwrap();
     let final_projection = writer.project().await.unwrap();
     assert_eq!(final_projection, writer.full_projection().await.unwrap());
-    let effect_rows = final_projection
-        .rows
-        .iter()
-        .filter(|row| row.object_kind.as_deref() == Some("procedure_context_effect"))
-        .collect::<Vec<_>>();
-    assert!(!effect_rows.is_empty());
-    assert!(effect_rows.iter().all(|row| {
-        serde_json::from_str::<
-            evertrace_domain::procedure::ProcedureContextEffectProjection,
-        >(row.payload_json.as_deref().unwrap())
-        .is_ok_and(|effect| {
-            effect.evidence_class
-                == evertrace_domain::procedure::ProcedureEffectEvidenceClass::ObservationalAssociation
-                && !effect.context.complete_for(&std::collections::BTreeSet::from([
-                    ConstraintField::Phase,
-                ]))
-        })
-    }));
-    let terminal_review_watermark = final_projection
-        .data_rows()
-        .filter(|row| row.object_kind.as_deref() == Some("procedure_negative_review"))
-        .filter(|row| {
-            serde_json::from_str::<JournalPayload>(row.payload_json.as_deref().unwrap()).is_ok_and(
-                |payload| {
-                    matches!(
-                        payload,
-                        JournalPayload::ProcedureNegativeReviewRecorded(review)
-                            if matches!(
-                                review.status,
-                                ProcedureNegativeReviewStatus::Dismissed
-                                    | ProcedureNegativeReviewStatus::Superseded
-                            )
-                    )
-                },
-            )
-        })
-        .map(|row| row.source_event_seq)
-        .max()
-        .unwrap();
-    assert!(
-        effect_rows
-            .iter()
-            .any(|row| row.source_event_seq >= terminal_review_watermark)
-    );
-    assert!(effect_rows.iter().all(|row| {
-        serde_json::from_str::<evertrace_domain::procedure::ProcedureContextEffectProjection>(
-            row.payload_json.as_deref().unwrap(),
-        )
-        .is_ok_and(|effect| effect.effect != evertrace_domain::procedure::ProcedureEffect::Negative)
-    }));
-    assert!(
-        writer
-            .search_rows()
-            .await
-            .unwrap()
-            .iter()
-            .all(|row| { row.object_kind.as_deref() != Some("procedure_context_effect") })
-    );
     let relation_rows = writer.relation_rows().await.unwrap();
-    assert!(
-        relation_rows.iter().all(|row| {
-            row.relation_kind.as_deref() != Some("procedure_context_effect_authority")
-        })
-    );
     for expected in [
         "procedure_usage_to_revision",
         "procedure_usage_to_task",

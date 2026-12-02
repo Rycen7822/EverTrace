@@ -8,13 +8,13 @@ use std::{
 use evertrace_domain::{
     error::ErrorCode,
     evidence::{SourceInstanceId, SourceReceipt, SourceRevision},
-    ids::{ExperimentRunId, OperationId, RepositoryId, SourceObservationId, WorktreeId},
+    ids::{OperationId, RepositoryId, SourceObservationId, WorktreeId},
     query::{
         ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MemoryScopeSelection,
         MetadataReadOutcome, RevisionOrderPosition,
     },
     revision::RevisionId,
-    work::{AssignmentStatus, Attempt, ExperimentRun},
+    work::{AssignmentStatus, Attempt},
 };
 use evertrace_store::{
     JournalPayload, ObjectRow, ObjectRowClass, projections::StoredFieldsContext,
@@ -433,11 +433,9 @@ impl LiveEpisodeRead {
             || !episode.semantic_digest_refs.is_empty()
             || !episode.failure_refs.is_empty()
             || !episode.work_artifact_refs.is_empty()
-            || !episode.experiment_run_refs.is_empty()
             || attempt.lifecycle_status != AttemptLifecycleStatus::Active
             || attempt.execution_status != AttemptExecutionStatus::Proposed
             || attempt.outcome_state != AttemptOutcomeState::Unknown
-            || !attempt.experiment_run_ids.is_empty()
             || attempt.verification != AttemptVerification::Unverified
             || attempt.adoption_status != AttemptAdoptionStatus::None
             || !attempt.execution_lane_ids.is_empty()
@@ -526,7 +524,6 @@ impl LiveEpisodeRead {
                         .primary_binding
                         .attempt_id
                         .is_some_and(|id| id != *attempt_id)
-                    || binding.primary_binding.experiment_run_id.is_some()
                     || binding.primary_binding.competing_group_id.is_some()
                 {
                     return None;
@@ -1095,9 +1092,6 @@ fn physical_effect_read<'a>(
     })
 }
 
-pub(crate) const ATTEMPT_RUN_RELATION: &str = "run_to_attempt";
-pub(crate) const RUN_RESULT_RELATION: &str = "result_produced_by_run";
-
 fn research_shard(
     selection: MemoryScopeSelection,
     row: &ObjectRow,
@@ -1124,100 +1118,16 @@ fn research_shard(
     }
 }
 
-pub(crate) fn research_run_binds(
-    attempt: &evertrace_domain::work::Attempt,
-    run: &evertrace_domain::work::ExperimentRun,
-    snapshot: &evertrace_domain::repository::WorktreeSnapshot,
-) -> bool {
-    use evertrace_domain::{repository::SnapshotCaptureStatus, work::AttemptBindingStatus};
-    run.validate().is_ok()
-        && run.attempt_id == Some(attempt.attempt_id)
-        && run.attempt_binding_status == AttemptBindingStatus::Resolved
-        && run.workstream_id == attempt.workstream_id
-        && run.strategy_contract_fingerprint == attempt.strategy_contract_fingerprint
-        && run.code_snapshot_id == snapshot.worktree_snapshot_id
-        && attempt
-            .worktree_instance_ids
-            .contains(&snapshot.worktree_instance_id)
-        && snapshot.capture_status == SnapshotCaptureStatus::Complete
-}
-
-pub(crate) fn research_result_binds(
-    result: &evertrace_domain::semantic::ResultEvidence,
-    run: &evertrace_domain::work::ExperimentRun,
-) -> bool {
-    use evertrace_domain::{
-        semantic::{EvidenceCompleteness, ResultScope},
-        work::{RunContractValidity, RunExecutionStatus, RunObservability},
-    };
+fn result_evidence_verified(result: &evertrace_domain::semantic::ResultEvidence) -> bool {
+    use evertrace_domain::semantic::{EvidenceCompleteness, ResultScope, VerifierStatus};
     result.validate().is_ok()
         && result.result_scope == ResultScope::Complete
         && result.completeness == EvidenceCompleteness::Complete
-        && result.experiment_run_id == run.run_id
-        && result.experiment_run_revision_id == run.revision_id
-        && run.observability == RunObservability::Full
-        && run.execution_status == RunExecutionStatus::Completed
-        && run.contract_validity == RunContractValidity::Valid
-}
-
-pub(crate) async fn check_research_archive(
-    row: &ObjectRow,
-    writer: &WriterHandle,
-    cas_dir: &std::path::Path,
-    index: &BTreeMap<&str, Vec<&ObjectRow>>,
-    budget: &mut RelationArchiveBudget,
-    deadline: Instant,
-) -> bool {
-    let Some(payload) = row
-        .payload_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok())
-    else {
-        return false;
-    };
-    match payload {
-        JournalPayload::ExperimentRunRecorded(run) => {
-            let observations = run
-                .source_receipt_refs
-                .iter()
-                .chain(&run.terminal_evidence_refs)
-                .map(|id| {
-                    let key = format!("object:evidence:source_receipt:{id}");
-                    let [row] = index.get(key.as_str())?.as_slice() else {
-                        return None;
-                    };
-                    let JournalPayload::SourceReceiptRecorded(receipt) =
-                        serde_json::from_str(row.payload_json.as_deref()?).ok()?
-                    else {
-                        return None;
-                    };
-                    (receipt.source_receipt_id == *id)
-                        .then(|| receipt.source_observation_id.to_string())
-                })
-                .collect::<Option<BTreeSet<_>>>();
-            let Some(observations) = observations else {
-                return false;
-            };
-            check_relation_archive(&observations, writer, cas_dir, index, budget, deadline).await
-        }
-        JournalPayload::ResultEvidenceRecorded(result) => {
-            let revision = result.experiment_run_revision_id.to_string();
-            let Some(rows) = index.get(revision.as_str()) else {
-                return false;
-            };
-            let Some(row) = rows.iter().find(|row| {
-                row.object_kind.as_deref() == Some("experiment_run")
-                    && row.current_revision_id.as_ref() == Some(&revision)
-            }) else {
-                return false;
-            };
-            let Ok(JournalPayload::ExperimentRunRecorded(run)) = decode_search_work(row) else {
-                return false;
-            };
-            reparse_research_result(writer, result, run, cas_dir, budget, deadline).await
-        }
-        _ => false,
-    }
+        && result.failure.is_none()
+        && result
+            .verifier_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.status == VerifierStatus::Passed)
 }
 
 // The ordinary native producer can record a parsed result without a complete execution contract.
@@ -1229,32 +1139,41 @@ pub(crate) fn recorded_native_partial_result(
         && result.completeness == EvidenceCompleteness::Incomplete
         && result.verifier_receipt.is_none()
         && !result.raw_cas_refs.is_empty()
-        && evertrace_domain::work::is_native_test_parser(&result.parser_receipt.parser_version)
+        && matches!(
+            result.parser_receipt.parser_version.as_str(),
+            "evertrace.native_test_result.v1"
+                | "evertrace.native_test_result.v2"
+                | "evertrace.native_test_result.v3"
+        )
 }
 
-fn selected_result_inputs<'a>(
-    row: &ObjectRow,
-    inputs: &'a [ObjectRow],
-) -> Option<(
-    Box<evertrace_domain::semantic::ResultEvidence>,
-    &'a ObjectRow,
-    Box<evertrace_domain::work::ExperimentRun>,
-)> {
-    let JournalPayload::ResultEvidenceRecorded(result) = decode_search_work(row).ok()? else {
-        return None;
-    };
-    let revision = result.experiment_run_revision_id.to_string();
-    let run_row = inputs.iter().find(|row| {
-        row.object_kind.as_deref() == Some("experiment_run")
-            && row.current_revision_id.as_deref() == Some(revision.as_str())
-    })?;
-    let JournalPayload::ExperimentRunRecorded(run) = decode_search_work(run_row).ok()? else {
-        return None;
-    };
-    Some((result, run_row, run))
+async fn verify_result_cas_archive(
+    writer: &WriterHandle,
+    refs: Vec<evertrace_domain::ids::CasId>,
+    cas_dir: &std::path::Path,
+    budget: &mut RelationArchiveBudget,
+    deadline: Instant,
+) -> bool {
+    if refs.is_empty() {
+        return true;
+    }
+    read_relation_archive(
+        writer,
+        cas_dir,
+        budget,
+        deadline,
+        move |cas, remaining, check| {
+            for reference in refs {
+                let digest = evertrace_domain::evidence::hex(&reference.as_digest()).parse()?;
+                remaining.verify(cas, &digest, check, &mut |_| Ok(()))?;
+            }
+            Ok(())
+        },
+    )
+    .await
 }
 
-/// Reparse an already authorized exact Result and its pinned Run under the caller's budget.
+/// Verify an already authorized exact Result and its referenced CAS blobs under the caller's budget.
 pub(crate) async fn reparse_selected_result(
     writer: &WriterHandle,
     context: &StoredFieldsContext,
@@ -1262,56 +1181,16 @@ pub(crate) async fn reparse_selected_result(
     budget: &mut RelationArchiveBudget,
     deadline: Instant,
 ) -> bool {
-    let Some((result, _, run)) = context
-        .selected
-        .as_ref()
-        .and_then(|row| selected_result_inputs(row, &context.rows))
-    else {
+    let Some(row) = context.selected.as_ref() else {
         return false;
     };
-    reparse_research_result(writer, result, run, cas_dir, budget, deadline).await
-}
-
-// Search and work-action eligibility use the original parser and the same archive limits.
-async fn reparse_research_result(
-    writer: &WriterHandle,
-    result: Box<evertrace_domain::semantic::ResultEvidence>,
-    run: Box<evertrace_domain::work::ExperimentRun>,
-    cas_dir: &std::path::Path,
-    budget: &mut RelationArchiveBudget,
-    deadline: Instant,
-) -> bool {
-    use crate::autoresearch::{read_result_cohort, result_reparse_limits};
-    if !research_result_binds(&result, &run) {
+    let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_work(row) else {
+        return false;
+    };
+    if !result_evidence_verified(&result) {
         return false;
     }
-    // Reserve the parser's bound for this result's inputs, not a full sixteen-input member.
-    let (encoded_limit, decoded_limit) = result_reparse_limits(result.raw_cas_refs.len());
-    let Some(encoded) = budget.encoded.checked_sub(encoded_limit) else {
-        return false;
-    };
-    let Some(decoded) = budget.decoded.checked_sub(decoded_limit) else {
-        return false;
-    };
-    *budget = RelationArchiveBudget { encoded, decoded };
-    let cas_dir = cas_dir.to_owned();
-    writer
-        .read_handle()
-        .read_blocking(move |cancel| {
-            let verified = read_result_cohort(&cas_dir, &[(&result, &run)], &mut || {
-                cancel
-                    .check()
-                    .map_err(|_| evertrace_capture::CasError::ReadCancelled)?;
-                if Instant::now() >= deadline {
-                    return Err(evertrace_capture::CasError::ReadCancelled);
-                }
-                Ok(())
-            })
-            .is_ok_and(|assessment| assessment.compatible);
-            Ok(verified)
-        })
-        .await
-        .unwrap_or_default()
+    verify_result_cas_archive(writer, result.raw_cas_refs, cas_dir, budget, deadline).await
 }
 
 pub(crate) const LINEAGE_RELATIONS: [&str; 2] = [
@@ -1325,8 +1204,6 @@ pub(crate) struct LineageQuery {
     pub revision: String,
     pub current: bool,
     pub requested: [bool; 2],
-    pub verification: bool,
-    pub current_only: bool,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -1346,16 +1223,6 @@ impl RelationRead {
             .iter()
             .any(|row| row.candidate_id.as_deref() == Some(reference))
     }
-}
-
-struct RecordedResearchRun {
-    attempt: ObjectRow,
-    attempt_current: bool,
-    row: ObjectRow,
-    run: Box<ExperimentRun>,
-    current: bool,
-    tree: WorktreeId,
-    archive_intact: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -2119,8 +1986,6 @@ impl SearchReadAccess<'_> {
             revision,
             current,
             requested,
-            verification: false,
-            current_only,
         };
         self.lineage_operands(&query, context).await
     }
@@ -2471,31 +2336,24 @@ impl SearchReadAccess<'_> {
             || !usage.accepts_adopted_attempt(&attempt)
             || attempt.verification != AttemptVerification::Passed
             || !attempt.outcome_refs.contains(&reference)
+            || result.attempt_id != *attempt_id
+            || !result_evidence_verified(&result)
         {
             return None;
         }
-        let run_revision = result.experiment_run_revision_id.to_string();
-        let record = self
-            .check_exact_record(&run_revision, &run_revision, "experiment_run")
-            .await
-            .ok()?;
-        let JournalPayload::ExperimentRunRecorded(run) =
-            decode_search_work(record.selected.as_ref()?).ok()?
-        else {
-            return None;
+        let worktree = match usage.local_context.worktree_id {
+            Some(tree) if attempt.worktree_instance_ids.contains(&tree) => tree,
+            Some(_) => return None,
+            None => *attempt.worktree_instance_ids.first()?,
         };
-        let (_, run, worktree, true) = self
-            .research_run_in_scope(
-                (repository, usage.local_context.worktree_id, &attempt),
-                (record, run),
-                cas_dir,
-                budget,
-            )
-            .await?
-        else {
-            return None;
-        };
-        if !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline).await
+        if !verify_result_cas_archive(
+            self.writer,
+            result.raw_cas_refs,
+            cas_dir,
+            budget,
+            self.deadline,
+        )
+        .await
         {
             return None;
         }
@@ -2505,175 +2363,7 @@ impl SearchReadAccess<'_> {
         Some((row, source))
     }
 
-    /// Follow one named Run without opening its Attempt's other Runs.
-    pub(crate) async fn research_relation(
-        &self,
-        search: &evertrace_store::SearchIndex,
-        (selection, relation): (MemoryScopeSelection, super::ResearchRelation),
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Option<ScopedWorkRead> {
-        if let Some(operands) = relation.recorded_operands() {
-            return Box::pin(self.recorded_research_relation(selection, operands, cas_dir, budget))
-                .await;
-        }
-        let (selected_attempt, run_id) = relation.current_operands()?;
-        let include_attempt = selected_attempt.is_some();
-        let (attempt_id, preselected_run) = if let Some(id) = selected_attempt {
-            (id, None)
-        } else {
-            let record = self.current_research_run(run_id).await?;
-            (record.1.attempt_id?, Some(record))
-        };
-        let attempt_key = attempt_id.to_string();
-        let run_key = run_id.to_string();
-        let root = self
-            .checked_current_reference(&attempt_key, None, "attempt")
-            .await
-            .ok()?
-            .selected?;
-        let JournalPayload::AttemptRecorded(attempt) = decode_search_work(&root).ok()? else {
-            return None;
-        };
-        if attempt.attempt_id != attempt_id {
-            return None;
-        }
-        let (repository, worktree) = research_shard(selection, &root, &attempt)?;
-        let mut path = RelationRead {
-            missing: relation.kinds().iter().copied().collect(),
-            ..Default::default()
-        };
-        if include_attempt && let Some(tree) = worktree {
-            path.rows.push(
-                evertrace_store::query::scoped_research_source(&root, &root, tree, true).ok()?,
-            );
-        }
-        let checked = async {
-            let record = match preselected_run {
-                Some(record) => record,
-                None => self.current_research_run(run_id).await?,
-            };
-            self.research_run_in_scope((repository, worktree, &attempt), record, cas_dir, budget)
-                .await
-        };
-        let checked = checked.await;
-        let Some((run_row, run, run_tree, true)) = checked else {
-            let archive_gap = checked.is_some();
-            return (include_attempt || archive_gap).then(|| ScopedWorkRead {
-                rows: include_attempt.then_some(root).into_iter().collect(),
-                path,
-                archive_gap,
-                ..Default::default()
-            });
-        };
-        path.rows.push(
-            evertrace_store::query::scoped_research_source(&run_row, &root, run_tree, true).ok()?,
-        );
-        if include_attempt {
-            path.edges
-                .push((run_key.clone(), attempt_key, ATTEMPT_RUN_RELATION.into()));
-            path.missing.remove(ATTEMPT_RUN_RELATION);
-        }
-        if matches!(relation, super::ResearchRelation::AttemptRun(..)) {
-            return Some(ScopedWorkRead {
-                rows: vec![root, run_row],
-                path,
-                ..Default::default()
-            });
-        }
-        let mut rows = vec![run_row];
-        let nominees = async {
-            let index = search
-                .snapshot_after_validated_frontier(self.frontier)
-                .await
-                .ok()?;
-            if index.frontier() != self.frontier || index.authoritative_frontier() != self.frontier
-            {
-                return None;
-            }
-            let results = index
-                .adjacent_relations(
-                    std::slice::from_ref(&run_key),
-                    &[RUN_RESULT_RELATION.into()],
-                    RelationDirection::Adjacent,
-                    2,
-                )
-                .await
-                .ok()??;
-            let [link] = results.edges.as_slice() else {
-                return None;
-            };
-            if results.incomplete || link.target_id.as_ref() != Some(&run_key) {
-                return None;
-            }
-            link.source_id.clone()
-        };
-        if let Ok(Some(result_key)) = tokio::time::timeout_at(self.deadline.into(), nominees).await
-            && let Ok(mut closure) = self
-                .checked_current_reference(&result_key, None, "result_evidence")
-                .await
-            && let Some(row) = closure.selected.take()
-            && let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_work(&row)
-            && reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
-                .await
-        {
-            path.rows.push(
-                evertrace_store::query::scoped_research_source(&row, &root, run_tree, true).ok()?,
-            );
-            path.edges
-                .push((result_key, run_key, RUN_RESULT_RELATION.into()));
-            path.missing.remove(RUN_RESULT_RELATION);
-            rows.push(row);
-        }
-        if include_attempt {
-            rows.insert(0, root);
-        }
-        Some(ScopedWorkRead {
-            rows,
-            path,
-            ..Default::default()
-        })
-    }
-
-    /// A run named without a relation still needs its admitted Attempt and original source bytes.
-    pub(crate) async fn named_run_lookup(
-        &self,
-        selection: MemoryScopeSelection,
-        revision: RevisionId,
-        current_only: bool,
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Option<ScopedWorkRead> {
-        let run = self
-            .recorded_research_run(selection, None, revision, cas_dir, budget)
-            .await?;
-        if current_only && !run.current {
-            return None;
-        }
-        if !run.archive_intact {
-            return Some(ScopedWorkRead {
-                archive_gap: true,
-                ..Default::default()
-            });
-        }
-        let source = evertrace_store::query::scoped_research_source(
-            &run.row,
-            &run.attempt,
-            run.tree,
-            run.current,
-        )
-        .ok()?;
-        Some(ScopedWorkRead {
-            rows: vec![run.row],
-            path: RelationRead {
-                rows: vec![source],
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    }
-
-    /// Exact result roots use the original Run and scorer even when no relation was requested.
+    /// Exact result roots verify their admitted Attempt scope and referenced CAS blobs.
     pub(crate) async fn named_result_lookup(
         &self,
         selection: MemoryScopeSelection,
@@ -2695,74 +2385,54 @@ impl SearchReadAccess<'_> {
             return None;
         }
         let row = context.selected.take()?;
-        let (result, run_row, run) = selected_result_inputs(&row, &context.rows)?;
+        let JournalPayload::ResultEvidenceRecorded(result) = decode_search_work(&row).ok()? else {
+            return None;
+        };
         let partial = recorded_native_partial_result(&result);
-        if partial
-            && (!run.is_declaration_only()
-                || result.experiment_run_id != run.run_id
-                || result.parser_receipt.parser_version != run.metric_extractor_version)
-        {
+        if !partial && !result_evidence_verified(&result) {
             return None;
         }
-        let unavailable_archive = || {
-            Some(ScopedWorkRead {
+        let attempt_row = self
+            .checked_current_reference(&result.attempt_id.to_string(), None, "attempt")
+            .await
+            .ok()?
+            .selected?;
+        let JournalPayload::AttemptRecorded(attempt) = decode_search_work(&attempt_row).ok()?
+        else {
+            return None;
+        };
+        if attempt.attempt_id != result.attempt_id {
+            return None;
+        }
+        let (_, worktree) = research_shard(selection, &attempt_row, &attempt)?;
+        let tree = worktree.or_else(|| attempt.worktree_instance_ids.first().copied());
+        if !verify_result_cas_archive(
+            self.writer,
+            result.raw_cas_refs,
+            cas_dir,
+            budget,
+            self.deadline,
+        )
+        .await
+        {
+            return Some(ScopedWorkRead {
                 archive_gap: true,
                 ..Default::default()
-            })
-        };
-        let (run, mut source) = if selection == MemoryScopeSelection::All && !partial {
-            let index = physical_read_index(&context.rows);
-            if !check_research_archive(run_row, self.writer, cas_dir, &index, budget, self.deadline)
-                .await
-            {
-                return unavailable_archive();
-            }
-            (run, None)
-        } else {
-            let pinned = self
-                .recorded_research_run(selection, None, run.revision_id, cas_dir, budget)
-                .await?;
-            if !pinned.archive_intact {
-                return unavailable_archive();
-            }
-            let source = evertrace_store::query::scoped_research_source(
-                &row,
-                &pinned.attempt,
-                pinned.tree,
-                current,
-            )
-            .ok()?;
-            (pinned.run, Some(source))
-        };
-        if partial {
-            let refs = result.raw_cas_refs;
-            if !read_relation_archive(
-                self.writer,
-                cas_dir,
-                budget,
-                self.deadline,
-                move |cas, remaining, check| {
-                    for reference in refs {
-                        let digest =
-                            evertrace_domain::evidence::hex(&reference.as_digest()).parse()?;
-                        remaining.verify(cas, &digest, check, &mut |_| Ok(()))?;
-                    }
-                    Ok(())
-                },
-            )
-            .await
-            {
-                return unavailable_archive();
-            }
-            source
-                .as_mut()?
-                .text
-                .push_str("\nrecorded partial result (not verified)");
-        } else if !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
-            .await
-        {
-            return unavailable_archive();
+            });
         }
+        let source = if selection == MemoryScopeSelection::All && !partial {
+            None
+        } else {
+            let mut source =
+                evertrace_store::query::scoped_research_source(&row, &attempt_row, tree?, current)
+                    .ok()?;
+            if partial {
+                source
+                    .text
+                    .push_str("\nrecorded partial result (not verified)");
+            }
+            Some(source)
+        };
         Some(ScopedWorkRead {
             rows: vec![row],
             path: RelationRead {
@@ -2771,361 +2441,6 @@ impl SearchReadAccess<'_> {
             },
             ..Default::default()
         })
-    }
-
-    async fn recorded_research_run(
-        &self,
-        selection: MemoryScopeSelection,
-        named_attempt: Option<RevisionId>,
-        run_revision: RevisionId,
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Option<RecordedResearchRun> {
-        let run_key = run_revision.to_string();
-        let run_record = self
-            .check_exact_record(&run_key, &run_key, "experiment_run")
-            .await
-            .ok()?;
-        let run_current = run_record.selected_revision_current?;
-        let JournalPayload::ExperimentRunRecorded(run) =
-            decode_search_work(run_record.selected.as_ref()?).ok()?
-        else {
-            return None;
-        };
-        let attempt_revision = run_record.run_attempt_at_admission?;
-        if run.revision_id != run_revision || named_attempt.is_some_and(|id| id != attempt_revision)
-        {
-            return None;
-        }
-        let attempt_key = attempt_revision.to_string();
-        let attempt_record = self
-            .check_exact_record(&attempt_key, &attempt_key, "attempt")
-            .await
-            .ok()?;
-        let attempt_current = attempt_record.selected_revision_current?;
-        let root = attempt_record.selected?;
-        let JournalPayload::AttemptRecorded(attempt) = decode_search_work(&root).ok()? else {
-            return None;
-        };
-        let (repository, worktree) = research_shard(selection, &root, &attempt)?;
-        let (run_row, run, tree, archive_intact) = self
-            .research_run_in_scope(
-                (repository, worktree, &attempt),
-                (run_record, run),
-                cas_dir,
-                budget,
-            )
-            .await?;
-        Some(RecordedResearchRun {
-            attempt: root,
-            attempt_current,
-            row: run_row,
-            run,
-            current: run_current,
-            tree,
-            archive_intact,
-        })
-    }
-
-    async fn recorded_research_relation(
-        &self,
-        selection: MemoryScopeSelection,
-        (named_attempt, run_revision, result_revision): (
-            Option<RevisionId>,
-            RevisionId,
-            Option<RevisionId>,
-        ),
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Option<ScopedWorkRead> {
-        let RecordedResearchRun {
-            attempt,
-            attempt_current,
-            row,
-            run,
-            current,
-            tree,
-            archive_intact,
-        } = self
-            .recorded_research_run(selection, named_attempt, run_revision, cas_dir, budget)
-            .await?;
-        let mut path = RelationRead {
-            missing: [
-                named_attempt.map(|_| ATTEMPT_RUN_RELATION),
-                result_revision.map(|_| RUN_RESULT_RELATION),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            ..Default::default()
-        };
-        if !archive_intact {
-            return Some(ScopedWorkRead {
-                path,
-                archive_gap: true,
-                ..Default::default()
-            });
-        }
-        use evertrace_store::query::scoped_research_source;
-        let run_key = run_revision.to_string();
-        let mut rows = Vec::with_capacity(3);
-        if let Some(named) = named_attempt {
-            path.rows
-                .push(scoped_research_source(&attempt, &attempt, tree, attempt_current).ok()?);
-            path.edges.push((
-                run_key.clone(),
-                named.to_string(),
-                ATTEMPT_RUN_RELATION.into(),
-            ));
-            path.missing.remove(ATTEMPT_RUN_RELATION);
-        }
-        path.rows
-            .push(scoped_research_source(&row, &attempt, tree, current).ok()?);
-        rows.push(row);
-        if let Some(result_revision) = result_revision {
-            let result_key = result_revision.to_string();
-            if let Ok(mut context) = self
-                .check_exact_record(&result_key, &result_key, "result_evidence")
-                .await
-                && let Some(current) = context.selected_revision_current
-                && let Some(row) = context.selected.take()
-                && let Ok(JournalPayload::ResultEvidenceRecorded(result)) = decode_search_work(&row)
-                && result.revision_id == result_revision
-                && reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
-                    .await
-            {
-                path.rows
-                    .push(scoped_research_source(&row, &attempt, tree, current).ok()?);
-                path.edges
-                    .push((result_key, run_key, RUN_RESULT_RELATION.into()));
-                path.missing.remove(RUN_RESULT_RELATION);
-                rows.push(row);
-            }
-        }
-        if named_attempt.is_some() {
-            rows.insert(0, attempt);
-        }
-        Some(ScopedWorkRead {
-            rows,
-            path,
-            ..Default::default()
-        })
-    }
-
-    async fn current_research_run(
-        &self,
-        id: ExperimentRunId,
-    ) -> Option<(Box<StoredFieldsContext>, Box<ExperimentRun>)> {
-        let context = self
-            .checked_current_reference(&id.to_string(), None, "experiment_run")
-            .await
-            .ok()?;
-        let JournalPayload::ExperimentRunRecorded(run) =
-            decode_search_work(context.selected.as_ref()?).ok()?
-        else {
-            return None;
-        };
-        (run.run_id == id).then_some((context, run))
-    }
-
-    /// Keep scope qualification separate from the archive check so an authorized missing source is not a scope mismatch.
-    async fn research_run_in_scope(
-        &self,
-        (repository, expected_tree, attempt): (RepositoryId, Option<WorktreeId>, &Attempt),
-        (mut closure, run): (Box<StoredFieldsContext>, Box<ExperimentRun>),
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Option<(ObjectRow, Box<ExperimentRun>, WorktreeId, bool)> {
-        let row = closure.selected.take()?;
-        // The Run's existing exact read includes its pinned Snapshot and source receipts.
-        let index = physical_read_index(&closure.rows);
-        let [snapshot] = index
-            .get(run.code_snapshot_id.to_string().as_str())?
-            .as_slice()
-        else {
-            return None;
-        };
-        let JournalPayload::WorktreeSnapshotRecorded(snapshot) =
-            decode_search_work(snapshot).ok()?
-        else {
-            return None;
-        };
-        let [worktree] = index
-            .get(snapshot.worktree_instance_id.to_string().as_str())?
-            .as_slice()
-        else {
-            return None;
-        };
-        let JournalPayload::WorktreeInstanceRecorded(worktree) =
-            decode_search_work(worktree).ok()?
-        else {
-            return None;
-        };
-        if worktree.worktree_instance_id != snapshot.worktree_instance_id
-            || worktree.repository_instance_id != repository
-            || expected_tree.is_some_and(|id| id != snapshot.worktree_instance_id)
-            || !research_run_binds(attempt, &run, &snapshot)
-        {
-            return None;
-        }
-        let archive_intact =
-            check_research_archive(&row, self.writer, cas_dir, &index, budget, self.deadline).await;
-        Some((row, run, snapshot.worktree_instance_id, archive_intact))
-    }
-
-    pub(crate) async fn snapshot_verification(
-        &self,
-        selection: MemoryScopeSelection,
-        id: evertrace_domain::ids::WorktreeSnapshotId,
-        current_only: bool,
-        slots: usize,
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, RelationRead)> {
-        let key = id.to_string();
-        let context = self
-            .check_exact_record(&key, &key, "worktree_snapshot")
-            .await
-            .ok()?;
-        let row = context.selected?;
-        let JournalPayload::WorktreeSnapshotRecorded(snapshot) = decode_search_work(&row).ok()?
-        else {
-            return None;
-        };
-        if snapshot.worktree_snapshot_id != id
-            || snapshot.capture_status
-                != evertrace_domain::repository::SnapshotCaptureStatus::Complete
-        {
-            return None;
-        }
-        let tree_id = snapshot.worktree_instance_id;
-        let tree_key = evertrace_store::repository::worktree_row_id(&tree_id);
-        let tree = context.rows.iter().find(|row| row.row_id == tree_key)?;
-        let JournalPayload::WorktreeInstanceRecorded(tree) = decode_search_work(tree).ok()? else {
-            return None;
-        };
-        let repository = tree.repository_instance_id;
-        if tree.worktree_instance_id != tree_id
-            || !matches!(selection,
-                MemoryScopeSelection::Repository { repository_id } if repository_id == repository)
-                && !matches!(selection, MemoryScopeSelection::Worktree { worktree_id } if worktree_id == tree_id)
-        {
-            return None;
-        }
-        let mut path = RelationRead {
-            rows: vec![
-                evertrace_store::query::canonical_lineage_source(&row, repository, true).ok()?,
-            ],
-            ..Default::default()
-        };
-        let mut rows = vec![row];
-        rows.extend(
-            self.verify_lineage(
-                (repository, current_only),
-                &mut path,
-                slots,
-                cas_dir,
-                budget,
-            )
-            .await,
-        );
-        Some((rows, path))
-    }
-
-    /// Select scorer outputs only for the exact snapshots already admitted to this path.
-    pub(crate) async fn verify_lineage(
-        &self,
-        (repository, current_only): (evertrace_domain::ids::RepositoryId, bool),
-        lineage: &mut RelationRead,
-        slots: usize,
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Vec<ObjectRow> {
-        use evertrace_domain::query::SNAPSHOT_VERIFICATION_RESULT as KIND;
-        let snapshots: BTreeMap<evertrace_domain::ids::WorktreeSnapshotId, _> = lineage
-            .rows
-            .iter()
-            .filter(|row| row.object_kind.as_deref() == Some("worktree_snapshot"))
-            .filter_map(|row| {
-                Some((
-                    row.source_ref.as_deref()?.parse().ok()?,
-                    row.worktree_id.clone()?,
-                ))
-            })
-            .collect();
-        if snapshots.is_empty() {
-            return Vec::new();
-        }
-        let remaining = slots.saturating_sub(lineage.rows.len());
-        let readers = self.writer.read_handle();
-        let results = readers.snapshot_result_revisions(
-            snapshots.keys().copied().collect(),
-            self.frontier,
-            current_only,
-            remaining + 1,
-        );
-        let deadline = tokio::time::Instant::from_std(self.deadline);
-        let Ok(Ok(Some(results))) = tokio::time::timeout_at(deadline, results).await else {
-            lineage.missing.insert(KIND);
-            return Vec::new();
-        };
-        if results.len() > remaining {
-            // The extra nominee is not authorized and must never surface as an omitted reference.
-            lineage.missing.insert(KIND);
-        }
-        let mut verified = BTreeSet::new();
-        let mut operands = Vec::new();
-        for (key, revision, current) in results.into_iter().take(remaining) {
-            let result = self.verified_result(&key, &revision, &snapshots, cas_dir, budget);
-            let Ok(Some((row, snapshot))) = tokio::time::timeout_at(deadline, result).await else {
-                lineage.missing.insert(KIND);
-                continue;
-            };
-            let Ok(mut source) =
-                evertrace_store::query::canonical_lineage_source(&row, repository, current)
-            else {
-                lineage.missing.insert(KIND);
-                continue;
-            };
-            source.worktree_id = snapshots.get(&snapshot).cloned();
-            lineage.rows.push(source);
-            operands.push(row);
-            verified.insert(snapshot);
-            lineage
-                .edges
-                .push((snapshot.to_string(), revision, KIND.into()));
-        }
-        if verified.len() != snapshots.len() {
-            lineage.missing.insert(KIND);
-        }
-        operands
-    }
-
-    async fn verified_result(
-        &self,
-        key: &str,
-        revision: &str,
-        snapshots: &BTreeMap<evertrace_domain::ids::WorktreeSnapshotId, String>,
-        cas_dir: &std::path::Path,
-        budget: &mut RelationArchiveBudget,
-    ) -> Option<(ObjectRow, evertrace_domain::ids::WorktreeSnapshotId)> {
-        let mut context = self
-            .check_exact_record(key, revision, "result_evidence")
-            .await
-            .ok()?;
-        let row = context.selected.take()?;
-        let (result, run_row, run) = selected_result_inputs(&row, &context.rows)?;
-        let index = physical_read_index(&context.rows);
-        let snapshot = run.code_snapshot_id;
-        if !snapshots.contains_key(&snapshot)
-            || !check_research_archive(run_row, self.writer, cas_dir, &index, budget, self.deadline)
-                .await
-            || !reparse_research_result(self.writer, result, run, cas_dir, budget, self.deadline)
-                .await
-        {
-            return None;
-        }
-        Some((row, snapshot))
     }
 }
 
@@ -3833,7 +3148,6 @@ fn binding_shard_authorization_rows(
     let primary = &binding.primary_binding;
     if !binding.secondary_bindings.is_empty()
         || primary.attempt_id.is_some()
-        || primary.experiment_run_id.is_some()
         || primary.competing_group_id.is_some()
     {
         return Ok(None);

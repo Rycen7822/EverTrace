@@ -3,7 +3,6 @@
 
 //! Minimal engine service boundary for the local daemon.
 
-pub mod autoresearch;
 pub mod capture;
 mod config_reload;
 pub use config_reload::{ConfigReloadError, ConfigReloadResult, ConfigReloadService};

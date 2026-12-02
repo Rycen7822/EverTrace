@@ -309,10 +309,8 @@ impl McpActionService {
             work_relation,
             Some(
                 WorkRelation::Transition { .. }
-                    | WorkRelation::SnapshotVerification { .. }
                     | WorkRelation::OperationEffects(..)
                     | WorkRelation::OperationBinding(_)
-                    | WorkRelation::Research(_)
                     | WorkRelation::ProcedureUsage(..)
             )
         );
@@ -325,7 +323,7 @@ impl McpActionService {
                 } | WorkRelation::OperationEffects(_, Some(_), _)
                     | WorkRelation::ProcedureUsage(..)
             )
-        ) || matches!(work_relation, Some(WorkRelation::Research(relation)) if relation.is_recorded());
+        );
         let scope_boundary = if let Some(WorkRelation::TaskWorkstream(task_id)) = work_relation {
             let requested = ScopeBoundary::Task { task_id };
             if scope.anchor.task_id != Some(task_id)
@@ -489,16 +487,7 @@ impl McpActionService {
                     explicit_relation.then_some(evertrace_domain::query::AnswerShape::SourceSnippet)
                 },
                 lifecycle_boundary: filters.lifecycle.unwrap_or(
-                    if atom_revision_history
-                        || exact_work_relation
-                        || matches!(
-                            work_relation,
-                            Some(
-                                WorkRelation::Research(_)
-                                    | WorkRelation::SnapshotVerification { .. }
-                            )
-                        )
-                    {
+                    if atom_revision_history || exact_work_relation {
                         LifecycleBoundary::Any
                     } else if episode_history {
                         LifecycleBoundary::Terminal
@@ -1592,11 +1581,7 @@ impl McpActionService {
                 }
                 Some((proof.rows, proof.path))
             }
-            WorkRelation::Transition {
-                id,
-                version,
-                verification,
-            } => {
+            WorkRelation::Transition { id, version } => {
                 if slots < 3 {
                     return None;
                 }
@@ -1608,50 +1593,8 @@ impl McpActionService {
                     _ => return None,
                 };
                 let current_only = version.is_none();
-                let (mut rows, mut path) = Box::pin(access.selected_lineage(
-                    (id, version),
-                    shard,
-                    [!verification, true],
-                    current_only,
-                ))
-                .await?;
-                if verification {
-                    rows.extend(
-                        Box::pin(access.verify_lineage(
-                            (shard.0, current_only),
-                            &mut path,
-                            slots,
-                            &self.runtime_snapshot.cas_dir,
-                            archive,
-                        ))
-                        .await,
-                    );
-                }
-                Some((rows, path))
-            }
-            WorkRelation::SnapshotVerification { id, current_only }
-                if slots >= 2 && scope.anchor.task_id.is_none() =>
-            {
-                Box::pin(access.snapshot_verification(
-                    physical_selection()?,
-                    id,
-                    current_only,
-                    slots,
-                    &self.runtime_snapshot.cas_dir,
-                    archive,
-                ))
-                .await
-            }
-            WorkRelation::Research(research) if slots > usize::from(relation.hops()) => {
-                Box::pin(access.research_relation(
-                    &self.search_index,
-                    (physical_selection()?, research),
-                    &self.runtime_snapshot.cas_dir,
-                    archive,
-                ))
-                .await
-                .filter(|proof| !proof.rows.is_empty())
-                .map(|proof| (proof.rows, proof.path))
+                Box::pin(access.selected_lineage((id, version), shard, [true, true], current_only))
+                    .await
             }
             WorkRelation::ProcedureUsage(procedure, usage, evidence)
                 if slots > usize::from(relation.hops()) =>
@@ -1672,9 +1615,7 @@ impl McpActionService {
                 ))
                 .await
             }
-            WorkRelation::SnapshotVerification { .. }
-            | WorkRelation::Research(_)
-            | WorkRelation::ProcedureUsage(..) => None,
+            WorkRelation::ProcedureUsage(..) => None,
             WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
                 &self.search_index,
                 task,

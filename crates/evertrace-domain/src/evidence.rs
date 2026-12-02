@@ -4,9 +4,9 @@ use thiserror::Error;
 use crate::{
     canonical::{CanonicalBytesHasher, CanonicalValue, sha256},
     ids::{
-        CaptureOutageIntervalId, DuplicateGroupId, ExecutionLaneId, ExperimentRunId,
-        HostOccurrenceId, OperationId, RepositoryId, ScopeEffectId, SourceObservationId,
-        SourceReceiptId, TaskId, WorkArtifactId, WorktreeId, WorktreeSnapshotId,
+        CaptureOutageIntervalId, DuplicateGroupId, ExecutionLaneId, HostOccurrenceId, OperationId,
+        RepositoryId, ScopeEffectId, SourceObservationId, SourceReceiptId, TaskId, WorkArtifactId,
+        WorktreeId, WorktreeSnapshotId,
     },
 };
 
@@ -244,7 +244,6 @@ pub struct ScopeEffectClaim {
     pub worktree_instance_id: Option<WorktreeId>,
     pub pre_snapshot_id: Option<WorktreeSnapshotId>,
     pub post_snapshot_id: Option<WorktreeSnapshotId>,
-    pub experiment_run_ids: Vec<ExperimentRunId>,
     pub artifact_refs: Vec<WorkArtifactId>,
     pub evidence_refs: Vec<SourceObservationId>,
 }
@@ -255,13 +254,11 @@ impl ScopeEffectClaim {
             && self.worktree_instance_id.is_none()
             && self.pre_snapshot_id.is_none()
             && self.post_snapshot_id.is_none()
-            && self.experiment_run_ids.is_empty()
             && self.artifact_refs.is_empty()
             && self.evidence_refs.is_empty()
         {
             return Err(EvidenceError::InvalidScopeEffect);
         }
-        require_unique(&self.experiment_run_ids)?;
         require_unique(&self.artifact_refs)?;
         require_unique(&self.evidence_refs)
     }
@@ -1157,7 +1154,6 @@ pub struct ScopeEffect {
     pub worktree_instance_id: Option<WorktreeId>,
     pub pre_snapshot_id: Option<WorktreeSnapshotId>,
     pub post_snapshot_id: Option<WorktreeSnapshotId>,
-    pub experiment_run_ids: Vec<ExperimentRunId>,
     pub artifact_refs: Vec<WorkArtifactId>,
     pub evidence_refs: Vec<SourceObservationId>,
 }
@@ -1294,7 +1290,6 @@ impl ScopeEffect {
             worktree_instance_id: self.worktree_instance_id,
             pre_snapshot_id: self.pre_snapshot_id,
             post_snapshot_id: self.post_snapshot_id,
-            experiment_run_ids: self.experiment_run_ids.clone(),
             artifact_refs: self.artifact_refs.clone(),
             evidence_refs: self.evidence_refs.clone(),
         }

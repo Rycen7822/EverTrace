@@ -243,7 +243,15 @@ const SELECT_BATCH_OBJECT_ROWS_WITHOUT_SOURCE_FACTS: &str = "SELECT o.row_id, o.
 const DELETE_ALL_REMOVED_OBJECTS: &str =
     "DELETE FROM object_rows WHERE row_id NOT IN (SELECT row_id FROM projection_batch_ids)";
 const DELETE_FAMILY_REMOVED_OBJECTS: &str = "DELETE FROM object_rows WHERE object_kind = ?1 AND row_id NOT IN (SELECT row_id FROM projection_batch_ids)";
-const SELECT_ROUTE_SCOPE_OBJECTS: &str = "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, projection_generation FROM object_rows WHERE row_kind = 'data' AND ((object_kind IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) AND (task_id = ?11 OR repository_id = ?12 OR worktree_id = ?13)) OR object_kind = ?14) ORDER BY row_id";
+const SELECT_ROUTE_SCOPE_OBJECTS: &str = concat!(
+    "SELECT row_id, row_kind, row_class, object_family, object_kind, object_id, ",
+    "current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, ",
+    "project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, ",
+    "source_event_seq, projection_generation FROM object_rows WHERE row_kind = 'data' ",
+    "AND ((object_kind IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ",
+    "AND (task_id = ?10 OR repository_id = ?11 OR worktree_id = ?12)) OR object_kind = ?13) ",
+    "ORDER BY row_id"
+);
 
 const SELECT_RELATION_ROWS: &str = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation FROM relation_rows ORDER BY row_id";
 const SELECT_RELATION_CHECKPOINT: &str = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation FROM relation_rows WHERE row_id = ?1";
@@ -252,13 +260,12 @@ const SELECT_RELATION_CHECKPOINT: &str = "SELECT row_id, relation_kind, source_i
 /// These are the same values the previous native predicate used; the query is
 /// deliberately parametrised by task/repository/worktree plus this closed set
 /// instead of growing a general SQL predicate language.
-const NORMAL_SEARCH_ROUTE_SCOPE_KINDS: [&str; 10] = [
+const NORMAL_SEARCH_ROUTE_SCOPE_KINDS: [&str; 9] = [
     "task",
     "workstream",
     "work_episode",
     "attempt",
     "atom_revision",
-    "experiment_run",
     "work_artifact",
     "scenario",
     "work_binding",
@@ -302,7 +309,6 @@ pub(crate) struct ObjectReconcile {
     pub recall: bool,
     pub core: bool,
     pub wiki: bool,
-    pub procedure_effect: bool,
     pub all: bool,
 }
 
@@ -718,7 +724,7 @@ impl SqliteState {
         self.with_connection(|connection| {
             let end: Vec<u8> = connection.query_row(
                 "SELECT seq FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
-                     WHERE seq=?1 AND event_type IN ('attempt_recorded_v1','experiment_run_recorded_v1',
+                     WHERE seq=?1 AND event_type IN ('attempt_recorded_v1',
                          'result_evidence_recorded_v1','segmentation_correction_recorded_v1','operation_derived_v1',
                          'execution_lane_recorded_v1','capture_receipt_recorded_v1','procedure_negative_evidence_recorded_v1'))
                  ORDER BY ordinal DESC LIMIT 1",
@@ -759,22 +765,6 @@ impl SqliteState {
                 return Err(StoreError::StoreCorrupt);
             }
             Ok(observation)
-        })
-    }
-
-    pub(crate) fn same_journal_command(&self, cohort: [u64; 3]) -> Result<bool, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare("SELECT command_id FROM journal_events WHERE seq=?1")
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut command_at = |seq: u64| -> Result<String, StoreError> {
-                statement
-                    .query_row(params![seq.to_be_bytes().as_slice()], |row| row.get(0))
-                    .map_err(|_| StoreError::StoreCorrupt)
-            };
-            let [run, result, episode] = cohort;
-            let command = command_at(episode)?;
-            Ok(command_at(result)? == command && command_at(run)? == command)
         })
     }
 
@@ -1197,18 +1187,6 @@ impl SqliteState {
         self.projection_object_page(kind.object_kind(), after.max(start), end, 64)
     }
 
-    pub(crate) fn procedure_effect_objects(
-        &self,
-        revision: evertrace_domain::revision::RevisionId,
-    ) -> Result<Vec<ObjectRow>, StoreError> {
-        self.projection_object_page(
-            "procedure_context_effect",
-            &format!("projection:procedure_effect:{revision}:"),
-            &format!("projection:procedure_effect:{revision};"),
-            65,
-        )
-    }
-
     fn projection_object_page(
         &self,
         kind: &str,
@@ -1375,7 +1353,6 @@ impl SqliteState {
                     NORMAL_SEARCH_ROUTE_SCOPE_KINDS[6],
                     NORMAL_SEARCH_ROUTE_SCOPE_KINDS[7],
                     NORMAL_SEARCH_ROUTE_SCOPE_KINDS[8],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[9],
                     task,
                     repository,
                     worktree,
@@ -2056,9 +2033,6 @@ fn reconcile_families(reconcile: &ObjectReconcile) -> Vec<&'static str> {
     }
     if reconcile.wiki {
         families.push(crate::projections::WIKI_INDEX_KIND);
-    }
-    if reconcile.procedure_effect {
-        families.push("procedure_context_effect");
     }
     families
 }
@@ -3121,68 +3095,6 @@ pub(crate) fn read_relation_neighbours(
     }))
 }
 
-/// Scope an Attempt's Run nominations before charging them to the neighbour window.
-pub(crate) fn read_worktree_attempt_runs(
-    connection: &Connection,
-    frontier: u64,
-    (attempt, workstream, worktree): (
-        evertrace_domain::ids::AttemptId,
-        evertrace_domain::ids::WorkstreamId,
-        evertrace_domain::ids::WorktreeId,
-    ),
-    limit: usize,
-) -> Result<Option<Vec<String>>, StoreError> {
-    let _transaction = connection
-        .unchecked_transaction()
-        .map_err(|_| StoreError::Io)?;
-    if !relations_at_frontier(connection, frontier)?
-        || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
-    {
-        return Ok(None);
-    }
-    // A Run's snapshot and Workstream never change. Historical rows locate the same Run,
-    // but only the current relation can nominate it; IN deduplicates revisions.
-    const KIND: &str = "run_to_attempt";
-    let prefix = format!("edge:{}:{KIND}", KIND.len());
-    let end = format!("{prefix}:");
-    let sql = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation
-        FROM relation_rows
-        WHERE row_id >= ?5 AND row_id < ?6 AND relation_kind = ?7 AND target_id = ?1
-        AND source_id IN (
-            SELECT run.object_id FROM object_rows run CROSS JOIN object_rows snapshot
-            ON snapshot.row_id = 'object:work:worktree_snapshot:' || json_extract(run.payload_json, '$.value.code_snapshot_id')
-            WHERE run.row_id >= 'object:work:experiment_run:' AND run.row_id < 'object:work:experiment_run;'
-            AND run.object_kind = 'experiment_run' AND run.workstream_id = ?2
-            AND snapshot.object_kind = 'worktree_snapshot'
-            AND json_extract(snapshot.payload_json, '$.value.worktree_instance_id') = ?3
-            AND json_extract(snapshot.payload_json, '$.value.capture_status') = 'complete'
-        ) ORDER BY row_id LIMIT ?4";
-    let mut statement = connection
-        .prepare(sql)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let mut rows = statement
-        .query(params![
-            attempt.to_string(),
-            workstream.to_string(),
-            worktree.to_string(),
-            limit as u16,
-            prefix,
-            end,
-            KIND,
-        ])
-        .map_err(|_| StoreError::Io)?;
-    let mut runs = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| StoreError::Io)? {
-        let edge = relation_row_from_sql(row)?;
-        edge.validate()?;
-        if edge.source_event_seq > frontier {
-            return Err(StoreError::StoreCorrupt);
-        }
-        runs.push(edge.source_id.ok_or(StoreError::StoreCorrupt)?);
-    }
-    Ok(Some(runs))
-}
-
 fn read_search_scope_row(
     connection: &Connection,
     selection: evertrace_domain::query::MemoryScopeSelection,
@@ -3510,67 +3422,6 @@ impl crate::StoreReadHandle {
                 rows.push(row);
             }
             Ok(Some(rows))
-        })
-        .await
-    }
-
-    /// Nominate exact Result revisions for at most two pinned Snapshot operands.
-    pub async fn snapshot_result_revisions(
-        &self,
-        snapshots: Vec<evertrace_domain::ids::WorktreeSnapshotId>,
-        frontier: u64,
-        current_only: bool,
-        limit: usize,
-    ) -> Result<Option<Vec<(String, String, bool)>>, StoreError> {
-        if !(1..=2).contains(&snapshots.len()) || !(1..=33).contains(&limit) {
-            return Err(StoreError::InvalidInput);
-        }
-        self.read(move |connection, cancel| {
-            let _transaction = connection.unchecked_transaction().map_err(|_| StoreError::Io)?;
-            if read_persisted_frontier(connection)? != frontier
-                || read_object_checkpoint(connection)?.is_none_or(|(current, _)| current != frontier)
-            {
-                return Ok(None);
-            }
-            // Nominate by the sealed Run revision. Resolve the heads once for those stable
-            // Result IDs, including newer revisions that the nomination predicates did not match.
-            let sql = "WITH pinned AS MATERIALIZED (
-                    SELECT r.row_id, r.object_id, r.current_revision_id, r.source_event_seq
-                    FROM object_rows r CROSS JOIN object_rows run
-                    ON run.row_id = 'object:work:experiment_run:' || json_extract(r.payload_json, '$.value.experiment_run_revision_id')
-                    WHERE r.row_id >= 'object:work:result_evidence:' AND r.row_id < 'object:work:result_evidence;'
-                    AND r.object_kind = 'result_evidence' AND run.object_kind = 'experiment_run'
-                    AND json_extract(r.payload_json, '$.value.result_scope') = 'complete'
-                    AND json_extract(run.payload_json, '$.value.code_snapshot_id') IN (?1, ?2)
-                    ORDER BY r.row_id LIMIT CASE WHEN ?3 THEN -1 ELSE ?4 END
-                ), heads AS (
-                    SELECT object_id, MAX(source_event_seq) AS seq
-                    FROM object_rows
-                    WHERE row_id >= 'object:work:result_evidence:' AND row_id < 'object:work:result_evidence;'
-                    AND EXISTS (SELECT 1 FROM pinned) AND object_id IN (SELECT object_id FROM pinned)
-                    GROUP BY object_id
-                )
-                SELECT p.object_id, p.current_revision_id, p.source_event_seq = h.seq AS current
-                FROM pinned p JOIN heads h ON h.object_id = p.object_id
-                WHERE NOT ?3 OR current ORDER BY p.row_id LIMIT ?4";
-            let mut statement = connection.prepare(sql).map_err(|_| StoreError::StoreCorrupt)?;
-            let params = rusqlite::params![
-                snapshots[0].to_string(),
-                snapshots.get(1).map(ToString::to_string),
-                current_only,
-                limit as u16,
-            ];
-            let mut rows = statement.query(params).map_err(|_| StoreError::StoreCorrupt)?;
-            let mut revisions = Vec::new();
-            while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
-                cancel.check()?;
-                revisions.push((
-                    row.get(0).map_err(|_| StoreError::StoreCorrupt)?,
-                    row.get(1).map_err(|_| StoreError::StoreCorrupt)?,
-                    row.get(2).map_err(|_| StoreError::StoreCorrupt)?,
-                ));
-            }
-            Ok(Some(revisions))
         })
         .await
     }

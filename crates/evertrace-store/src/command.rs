@@ -27,7 +27,7 @@ use evertrace_domain::{
     },
     work::{
         AdmissionFailureObservability, Attempt, CaptureReceipt, CompetingAttemptGroup,
-        ExecutionLane, ExperimentRun, OperationBurst, SegmentationCorrection, Task, WorkArtifact,
+        ExecutionLane, OperationBurst, SegmentationCorrection, Task, WorkArtifact,
         WorkBindingRevision, WorkCheckpoint, WorkEpisode, Workstream,
     },
 };
@@ -607,7 +607,6 @@ pub enum JournalPayload {
     RecoveryCaptureRequestRecorded(Box<RecoveryCaptureRequest>),
     RecoveryBundleRecorded(Box<RecoveryBundle>),
     RecoveryApplicationRecorded(Box<RecoveryApplication>),
-    ExperimentRunRecorded(Box<ExperimentRun>),
     ResultEvidenceRecorded(Box<ResultEvidence>),
     WorkArtifactRecorded(Box<WorkArtifact>),
     AtomRecorded(Box<Atom>),
@@ -699,7 +698,6 @@ impl JournalPayload {
             Self::RecoveryCaptureRequestRecorded(_) => "recovery_capture_request_recorded_v1",
             Self::RecoveryBundleRecorded(_) => "recovery_bundle_recorded_v1",
             Self::RecoveryApplicationRecorded(_) => "recovery_application_recorded_v1",
-            Self::ExperimentRunRecorded(_) => "experiment_run_recorded_v1",
             Self::ResultEvidenceRecorded(_) => "result_evidence_recorded_v1",
             Self::WorkArtifactRecorded(_) => "work_artifact_recorded_v1",
             Self::AtomRecorded(_) => ATOM_RECORDED_EVENT_TYPE,
@@ -755,8 +753,7 @@ impl JournalPayload {
             Self::RecoveryCaptureRequestRecorded(_)
             | Self::RecoveryBundleRecorded(_)
             | Self::RecoveryApplicationRecorded(_) => RecordClass::ObjectEvent,
-            Self::ExperimentRunRecorded(_)
-            | Self::ResultEvidenceRecorded(_)
+            Self::ResultEvidenceRecorded(_)
             | Self::WorkArtifactRecorded(_)
             | Self::AtomRecorded(_)
             | Self::RevisionProposalRecorded(_)
@@ -938,9 +935,6 @@ impl JournalPayload {
                 value.validate().map_err(|_| StoreError::InvalidInput)
             }
             Self::RecoveryApplicationRecorded(value) => {
-                value.validate().map_err(|_| StoreError::InvalidInput)
-            }
-            Self::ExperimentRunRecorded(value) => {
                 value.validate().map_err(|_| StoreError::InvalidInput)
             }
             Self::ResultEvidenceRecorded(value) => {
@@ -1196,7 +1190,6 @@ impl JournalPayload {
             Self::RecoveryApplicationRecorded(value) => {
                 tagged_json("recovery_application_recorded", value)
             }
-            Self::ExperimentRunRecorded(value) => tagged_json("experiment_run_recorded", value),
             Self::ResultEvidenceRecorded(value) => tagged_json("result_evidence_recorded", value),
             Self::WorkArtifactRecorded(value) => tagged_json("work_artifact_recorded", value),
             Self::AtomRecorded(value) => tagged_json("atom_recorded", value),

@@ -1224,8 +1224,7 @@ pub(crate) fn synthesis_trigger(episode: &WorkEpisode) -> Option<SemanticDigestT
             || !episode.completed_outcome_refs.is_empty()
             || !episode.selected_outcome_refs.is_empty()
             || !episode.verification_refs.is_empty()
-            || !episode.open_loops.is_empty()
-            || !episode.experiment_run_refs.is_empty();
+            || !episode.open_loops.is_empty();
         return valuable.then_some(SemanticDigestTrigger::EpisodeFinalization);
     }
     (episode.lifecycle_status == EpisodeLifecycle::Open

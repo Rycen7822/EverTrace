@@ -13,9 +13,7 @@ use super::{
         RelationSources, RequestDeadline, candidate_limit, exact_query_reference, hard_compatible,
         identifier_only_temporal_query, scoped_lexical_query,
     },
-    read_context::{
-        ATTEMPT_RUN_RELATION, RUN_RESULT_RELATION, RelationArchiveBudget, SearchReadAccess,
-    },
+    read_context::{RelationArchiveBudget, SearchReadAccess},
 };
 
 pub(super) struct ScopedCandidateRead<'a> {
@@ -931,8 +929,7 @@ impl<'a> NativeRetrieval<'a> {
                     && !super::read_context::LINEAGE_RELATIONS.contains(&kind.as_str())
                     && !matches!(
                         kind.as_str(),
-                        SNAPSHOT_VERIFICATION_RESULT
-                            | super::TASK_WORKSTREAM_RELATION
+                        super::TASK_WORKSTREAM_RELATION
                             | PROCEDURE_USAGE_RELATION
                             | USAGE_NEGATIVE_EVIDENCE_RELATION
                             | USAGE_OUTCOME_RELATION
@@ -1156,10 +1153,7 @@ impl<'a> NativeRetrieval<'a> {
                         || discover
                         || matches!(
                             kind.as_str(),
-                            "episode_to_attempt"
-                                | ATTEMPT_RUN_RELATION
-                                | RUN_RESULT_RELATION
-                                | super::TASK_WORKSTREAM_RELATION
+                            "episode_to_attempt" | super::TASK_WORKSTREAM_RELATION
                         ))
                 {
                     incomplete.insert(kind.clone());
@@ -1174,18 +1168,6 @@ impl<'a> NativeRetrieval<'a> {
             } else {
                 refs.difference(&visited).cloned().collect()
             };
-        }
-        if kinds.iter().any(|kind| kind == RUN_RESULT_RELATION) {
-            let verified_runs: BTreeSet<_> = relation_links
-                .iter()
-                .filter_map(|(_, run, kind)| (kind == RUN_RESULT_RELATION).then_some(run))
-                .collect();
-            if relation_links
-                .iter()
-                .any(|(run, _, kind)| kind == ATTEMPT_RUN_RELATION && !verified_runs.contains(run))
-            {
-                incomplete.insert(RUN_RESULT_RELATION.into());
-            }
         }
         let revision_bridge = self.time_scope.and_then(|scope| {
             scope.missing_revision_bridge(&self.result.candidates, self.deadline)
@@ -1266,11 +1248,6 @@ impl<'a> NativeRetrieval<'a> {
         }
         if let Some(read) = self.relation_read {
             incomplete.extend(read.missing.iter().map(|kind| (*kind).to_owned()));
-        }
-        if incomplete.contains(ATTEMPT_RUN_RELATION)
-            && kinds.iter().any(|kind| kind == RUN_RESULT_RELATION)
-        {
-            incomplete.insert(RUN_RESULT_RELATION.into());
         }
         if ordinary_dispute
             && (incomplete.contains("atom_contradicts")

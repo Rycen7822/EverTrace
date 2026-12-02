@@ -35,7 +35,7 @@ pub use journal::{JOURNAL_TABLE, JournalRow};
 pub use migrations::MigrationOutcome;
 pub use objects::{OBJECTS_CHECKPOINT_ID, OBJECTS_TABLE, ObjectRow, ObjectRowClass, ObjectRowKind};
 pub use projections::{
-    AttemptCurrentView, AutoresearchCurrentView, CaptureCurrentContext, CaptureCurrentItem,
+    ArtifactCurrentView, AttemptCurrentView, CaptureCurrentContext, CaptureCurrentItem,
     CurrentFacts, EpisodeCurrentView, InventoryCurrentContext, MemoriesCurrentContext,
     MemoryBrowseContext, NamedCurrentDependency, ObjectDeletionCandidateAdmissionView,
     OperationBurstCurrentView, PassiveSourceCurrentContext, PassiveSourceCurrentItem,

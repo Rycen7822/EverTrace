@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ids::{
         AttemptId, CaptureOutageIntervalId, CaptureReceiptId, CompetingAttemptGroupId,
-        ExecutionLaneId, ExperimentRunId, OperationBurstId, RepositoryId, SourceObservationId,
-        TaskId, WorkArtifactId, WorkEpisodeId, WorkstreamId, WorktreeId, WorktreeSnapshotId,
+        ExecutionLaneId, OperationBurstId, RepositoryId, SourceObservationId, TaskId,
+        WorkArtifactId, WorkEpisodeId, WorkstreamId, WorktreeId, WorktreeSnapshotId,
         WorktreeTransitionId,
     },
     repository::WorktreeSnapshot,
@@ -346,7 +346,6 @@ pub struct WorkEpisode {
     pub boundary_candidate: Option<BoundaryCandidateState>,
     pub capture_summary: CaptureSummary,
     pub segmentation_correction_refs: Vec<RevisionId>,
-    pub experiment_run_refs: Vec<ExperimentRunId>,
     pub work_artifact_refs: Vec<WorkArtifactId>,
     pub semantic_digest_refs: Vec<String>,
 }
@@ -411,7 +410,6 @@ impl WorkEpisode {
             boundary_candidate: None,
             capture_summary: CaptureSummary::default(),
             segmentation_correction_refs: vec![],
-            experiment_run_refs: vec![],
             work_artifact_refs: vec![],
             semantic_digest_refs: vec![],
         };
@@ -472,11 +470,6 @@ impl WorkEpisode {
             || (self.boundary_status == BoundaryStatus::Candidate)
                 != self.boundary_candidate.is_some()
             || !all_lists
-            || (!self.experiment_run_refs.is_empty()
-                && (self.experiment_run_refs.len() != 1
-                    || self.phase_contract.phase_kind != super::PhaseKind::Execute
-                    || self.lifecycle_status == EpisodeLifecycle::Open
-                    || self.exit_worktree_snapshot_id.is_none()))
             || !self.work_artifact_refs.is_empty()
             || (self.lifecycle_status == EpisodeLifecycle::Open
                 && (self.boundary_status == BoundaryStatus::Confirmed
@@ -525,9 +518,7 @@ impl WorkEpisode {
                 (BoundaryStatus::Provisional, BoundaryStatus::Candidate)
                     | (BoundaryStatus::Candidate, BoundaryStatus::Provisional)
                     | (BoundaryStatus::Candidate, BoundaryStatus::Confirmed)
-            )
-            || (next.boundary_status == BoundaryStatus::Confirmed
-                && next.experiment_run_refs.len() == 1);
+            );
         if next.episode_id != self.episode_id
             || next.revision_generation != next_generation
             || next.predecessor_revision_id != Some(self.revision_id)
@@ -542,8 +533,6 @@ impl WorkEpisode {
             || next.semantic_watermark < self.semantic_watermark
             || next.confirmation_watermark < self.confirmation_watermark
             || next.capture_watermark < self.capture_watermark
-            || (!self.experiment_run_refs.is_empty()
-                && next.experiment_run_refs != self.experiment_run_refs)
             || !lifecycle_ok
             || !boundary_ok
             || self.lifecycle_status == EpisodeLifecycle::Superseded

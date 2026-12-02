@@ -748,7 +748,6 @@ fn record_data(
         P::ExecutionLaneRecorded(value) => semantic_record(&value, None, query, check),
         P::CaptureReceiptRecorded(value) => semantic_record(&value, None, query, check),
         P::SegmentationCorrectionRecorded(value) => semantic_record(&value, None, query, check),
-        P::ExperimentRunRecorded(value) => semantic_record(&value, None, query, check),
         P::ResultEvidenceRecorded(value) => semantic_record(&value, None, query, check),
         P::ProcedureUsageRecorded(value) => semantic_record(&value, None, query, check),
         P::ProcedureNegativeEvidenceRecorded(value) => semantic_record(&value, None, query, check),
@@ -774,7 +773,6 @@ fn record_data(
         }
         P::WorkEpisodeRecorded(value) => {
             let info = Info::Work {
-                analysis_entry: None,
                 goal_bytes: value.phase_contract.local_goal.len() as u64,
                 open_loop_bytes: value
                     .open_loops
@@ -1094,7 +1092,6 @@ impl EngineService {
         } else {
             let payload = root.payload_json.clone().ok_or(ErrorCode::StoreCorrupt)?;
             let selected_query = query.clone();
-            let current_effect = root.object_kind.as_deref() == Some("procedure_context_effect");
             let source_rows = if root.object_kind.as_deref() == Some("work_artifact") {
                 before
                     .rows
@@ -1122,15 +1119,6 @@ impl EngineService {
                     };
                     let read = || {
                         check()?;
-                        if current_effect {
-                            let value: evertrace_domain::procedure::ProcedureContextEffectProjection =
-                                serde_json::from_str(&payload).map_err(|_| ErrorCode::StoreCorrupt)?;
-                            value.validate().map_err(|_| ErrorCode::StoreCorrupt)?;
-                            let data = semantic_record(&value, None, &selected_query, &check)?
-                                .map(|(_, window)| (evertrace_domain::query::ExactRecordInfo::CurrentProcedureEffect, window));
-                            check()?;
-                            return Ok((if data.is_some() { State::Ready } else { State::Unsupported }, data));
-                        }
                         let payload =
                             serde_json::from_str(&payload).map_err(|_| ErrorCode::StoreCorrupt)?;
                         let data =
@@ -1190,7 +1178,6 @@ impl EngineService {
             || before.selected != current.selected
             || before.rows != current.rows
             || before.source_suppressed != current.source_suppressed
-            || before.analysis_entry() != current.analysis_entry()
             || before.current_support_validation != current.current_support_validation
             || before.current_support != current.current_support
         {
@@ -1198,11 +1185,6 @@ impl EngineService {
         } else {
             result.content_state = read_state;
             if let Some((mut info, window)) = data {
-                if let evertrace_domain::query::ExactRecordInfo::Work { analysis_entry, .. } =
-                    &mut info
-                {
-                    *analysis_entry = current.analysis_entry().cloned();
-                }
                 if matches!(
                     current
                         .selected
@@ -1327,7 +1309,6 @@ impl EngineService {
         query: Box<evertrace_domain::query::RevisionCompareQuery>,
         effective_config_hash: [u8; 32],
         report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
-        cas_dir: std::path::PathBuf,
     ) -> Result<evertrace_domain::query::RevisionPairFields, ErrorCode> {
         use evertrace_domain::query::{
             ExactFieldsQuery, HumanContentState as State, MetadataReadOutcome as Outcome,
@@ -1398,71 +1379,6 @@ impl EngineService {
             }
             sides.push(side);
         }
-        let mut result_assessment = None;
-        if sides.iter().all(|side| {
-            side.content_state == State::Ready
-                && side
-                    .selection
-                    .as_ref()
-                    .is_some_and(|value| value.object_kind == "result_evidence")
-        }) {
-            let mut members = Vec::with_capacity(2);
-            for context in before.iter() {
-                use evertrace_store::JournalPayload as P;
-                let root = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
-                let P::ResultEvidenceRecorded(result) = serde_json::from_str(
-                    root.payload_json
-                        .as_deref()
-                        .ok_or(ErrorCode::StoreCorrupt)?,
-                )
-                .map_err(|_| ErrorCode::StoreCorrupt)?
-                else {
-                    return Err(ErrorCode::StoreCorrupt);
-                };
-                let run_revision = result.experiment_run_revision_id.to_string();
-                let row = context
-                    .rows
-                    .iter()
-                    .find(|row| {
-                        row.object_kind.as_deref() == Some("experiment_run")
-                            && row.current_revision_id.as_deref() == Some(run_revision.as_str())
-                    })
-                    .ok_or(ErrorCode::StoreCorrupt)?;
-                let P::ExperimentRunRecorded(run) = serde_json::from_str(
-                    row.payload_json.as_deref().ok_or(ErrorCode::StoreCorrupt)?,
-                )
-                .map_err(|_| ErrorCode::StoreCorrupt)?
-                else {
-                    return Err(ErrorCode::StoreCorrupt);
-                };
-                members.push((result, run));
-            }
-            let readers = writer.read_handle();
-            let reparse = readers.read_blocking(move |cancel| {
-                let refs = members
-                    .iter()
-                    .map(|(result, run)| (result.as_ref(), run.as_ref()))
-                    .collect::<Vec<_>>();
-                Ok(crate::autoresearch::read_result_cohort(
-                    &cas_dir,
-                    &refs,
-                    &mut || {
-                        if cancel.is_cancelled() || Instant::now() >= deadline {
-                            Err(evertrace_capture::CasError::ReadCancelled)
-                        } else {
-                            Ok(())
-                        }
-                    },
-                ))
-            });
-            result_assessment = Some(
-                tokio::time::timeout_at(deadline.into(), reparse)
-                    .await
-                    .map_err(|_| ErrorCode::ResourceExhausted)?
-                    .map_err(|_| ErrorCode::Internal)?
-                    .map_err(|_| ErrorCode::StoreCorrupt)?,
-            );
-        }
         let after = writer
             .read_stored_pair_context(query.clone(), cancelled, deadline, effective_config_hash)
             .await
@@ -1518,15 +1434,11 @@ impl EngineService {
             } else {
                 None
             };
-        if object_kind != Some(Kind::Result) {
-            result_assessment = None;
-        }
         let result = RevisionPairFields {
             query: *query,
             object_kind,
             left,
             right,
-            result_assessment,
         };
         if !result.validate() {
             return Err(ErrorCode::ResourceExhausted);
@@ -1963,10 +1875,8 @@ impl EngineService {
                 if page.records.iter().any(|record| {
                     record.content_state != S::Ready
                         && match source_kind {
-                            Some("experiment_run" | "result_evidence") => {
+                            Some("result_evidence") => {
                                 record.stable_key.starts_with("object:work:work_artifact:")
-                                    || (source_kind == Some("experiment_run")
-                                        && record.stable_key.starts_with("object:work:attempt:"))
                             }
                             Some("attempt") => {
                                 record

@@ -609,7 +609,6 @@ fn exportable(payload: &JournalPayload) -> bool {
             | JournalPayload::WorkCheckpointRecorded(_)
             | JournalPayload::ExecutionLaneRecorded(_)
             | JournalPayload::CaptureReceiptRecorded(_)
-            | JournalPayload::ExperimentRunRecorded(_)
             | JournalPayload::ResultEvidenceRecorded(_)
             | JournalPayload::WorkArtifactRecorded(_)
             | JournalPayload::OperationDerived(_)
@@ -852,7 +851,7 @@ fn selected_current_revision(
     id: &str,
 ) -> ExportResult<String> {
     use evertrace_store::{
-        AttemptCurrentView, AutoresearchCurrentView, EpisodeCurrentView, SegmentationCurrentState,
+        ArtifactCurrentView, AttemptCurrentView, EpisodeCurrentView, SegmentationCurrentState,
         SegmentationCurrentView,
     };
     macro_rules! from_view {
@@ -898,9 +897,8 @@ fn selected_current_revision(
             .operation(id.parse().map_err(|_| Failure::Corrupt)?)
             .map(|value| format!("{}@{}", value.operation_id, value.operation_revision))
             .ok_or(Failure::Conflict),
-        "experiment_run" => from_view!(AutoresearchCurrentView, runs, revision_id),
-        "result_evidence" => from_view!(AutoresearchCurrentView, results, revision_id),
-        "work_artifact" => AutoresearchCurrentView::from_snapshot(packet)
+        "result_evidence" => from_view!(ArtifactCurrentView, results, revision_id),
+        "work_artifact" => ArtifactCurrentView::from_snapshot(packet)
             .map_err(|_| Failure::Corrupt)?
             .artifacts
             .get(&id.parse().map_err(|_| Failure::Corrupt)?)

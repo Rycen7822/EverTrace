@@ -53,10 +53,6 @@ pub struct ProcedureUsageCurrentView {
         evertrace_domain::ids::AttemptId,
         evertrace_domain::work::Attempt,
     >,
-    runs: std::collections::BTreeMap<
-        evertrace_domain::ids::ExperimentRunId,
-        (evertrace_domain::work::ExperimentRun, u64),
-    >,
     results: std::collections::BTreeMap<RevisionId, evertrace_domain::semantic::ResultEvidence>,
     result_seqs: std::collections::BTreeMap<RevisionId, u64>,
     episodes: std::collections::BTreeMap<RevisionId, evertrace_domain::work::WorkEpisode>,
@@ -447,15 +443,6 @@ impl ProcedureUsageCurrentView {
                 });
             }
         }
-        if active_attempt.is_some()
-            && let Some(experiment) = &execution.experiment
-            && experiment.confidence == evertrace_domain::query::QueryStateConfidence::Confirmed
-        {
-            constraints.bindings.push(ConstraintBinding {
-                field: ConstraintField::ExperimentState,
-                value: ConstraintValue::Text(experiment.run.execution_status.as_str().into()),
-            });
-        }
         constraints.bindings.sort_by_key(|binding| binding.field);
         constraints
             .validate()
@@ -776,7 +763,6 @@ impl ProcedureUsageCurrentView {
                         | "workstream"
                         | "work_binding"
                         | "attempt"
-                        | "experiment_run"
                         | "result_evidence"
                         | "work_episode"
                         | "work_checkpoint"
@@ -799,7 +785,7 @@ impl ProcedureUsageCurrentView {
                     .any(|id| wanted.contains(id));
                 let contextual = matches!(
                     kind,
-                    "workstream" | "work_binding" | "attempt" | "experiment_run" | "work_episode"
+                    "workstream" | "work_binding" | "attempt" | "work_episode"
                 ) && task.as_ref().is_some_and(|id: &String| json.contains(id))
                     && stream.as_ref().is_some_and(|id: &String| json.contains(id));
                 let procedure_control = match kind {
@@ -868,13 +854,6 @@ impl ProcedureUsageCurrentView {
                     JournalPayload::WorkBindingRecorded(value) => {
                         wanted.insert(value.operation_id.to_string());
                         operation_ids.insert(value.operation_id.to_string());
-                        wanted.extend(
-                            value
-                                .primary_binding
-                                .experiment_run_id
-                                .iter()
-                                .map(ToString::to_string),
-                        );
                         wanted.extend(value.scope_effect_refs.iter().map(ToString::to_string));
                     }
                     JournalPayload::WorkEpisodeRecorded(value) => {
@@ -887,15 +866,11 @@ impl ProcedureUsageCurrentView {
                         );
                     }
                     JournalPayload::AttemptRecorded(value) => {
-                        wanted.extend(value.experiment_run_ids.iter().map(ToString::to_string));
                         wanted.extend(value.outcome_refs);
-                    }
-                    JournalPayload::ExperimentRunRecorded(value) => {
-                        wanted.insert(value.run_id.to_string());
                     }
                     JournalPayload::ResultEvidenceRecorded(value) => {
                         wanted.insert(value.result_evidence_id.to_string());
-                        wanted.insert(value.experiment_run_id.to_string());
+                        wanted.insert(value.attempt_id.to_string());
                     }
                     JournalPayload::OperationDerived(value) => {
                         wanted.insert(value.host_occurrence_id.to_string());
@@ -1129,7 +1104,6 @@ impl ProcedureUsageCurrentView {
                             "workstream"
                                 | "work_binding"
                                 | "attempt"
-                                | "experiment_run"
                                 | "result_evidence"
                                 | "work_episode"
                                 | "host_occurrence"
@@ -1274,17 +1248,6 @@ impl ProcedureUsageCurrentView {
                     }
                     if replace {
                         view.attempts.insert(value.attempt_id, *value);
-                    }
-                }
-                JournalPayload::ExperimentRunRecorded(value) => {
-                    let replace = view.runs.get(&value.run_id).is_none_or(|(current, seq)| {
-                        current.created_at_us < value.created_at_us
-                            || current.created_at_us == value.created_at_us
-                                && *seq < row.source_event_seq
-                    });
-                    if replace {
-                        view.runs
-                            .insert(value.run_id, (*value, row.source_event_seq));
                     }
                 }
                 JournalPayload::ResultEvidenceRecorded(value) => {
@@ -1585,10 +1548,6 @@ struct NegativeReviewInputs<'a> {
         evertrace_domain::ids::AttemptId,
         evertrace_domain::work::Attempt,
     >,
-    runs: &'a std::collections::BTreeMap<
-        evertrace_domain::ids::ExperimentRunId,
-        (evertrace_domain::work::ExperimentRun, u64),
-    >,
     results: &'a std::collections::BTreeMap<RevisionId, evertrace_domain::semantic::ResultEvidence>,
     result_seqs: &'a std::collections::BTreeMap<RevisionId, u64>,
     current_result_ids: Option<&'a [RevisionId]>,
@@ -1612,7 +1571,6 @@ impl ProcedureUsageCurrentView {
                 .get(&revision)
                 .is_some_and(|(event, _)| event.can_confirm_reviewed_harm()),
             attempts: &self.attempts,
-            runs: &self.runs,
             results: &self.results,
             result_seqs: &self.result_seqs,
             current_result_ids: None,
@@ -1670,7 +1628,6 @@ pub(crate) fn select_negative_review_facts(
         current_procedure: facts.current_procedure,
         can_confirm_harm: facts.can_confirm_harm,
         attempts: &facts.attempts,
-        runs: &facts.runs,
         results: &facts.results,
         result_seqs: &facts.result_seqs,
         current_result_ids: Some(&facts.current_result_ids),
@@ -1831,16 +1788,9 @@ impl NegativeReviewInputs<'_> {
         (!result_revision_ids.is_empty()
             && result_revision_ids.len() <= MAX_CANDIDATES
             && result_revision_ids.iter().all(|id| {
-                self.results.get(id).is_some_and(|result| {
-                    self.runs
-                        .get(&result.experiment_run_id)
-                        .is_some_and(|(run, _)| {
-                            run.revision_id == result.experiment_run_revision_id
-                                && run
-                                    .attempt_id
-                                    .is_some_and(|attempt| usage.attempt_ids.contains(&attempt))
-                        })
-                })
+                self.results
+                    .get(id)
+                    .is_some_and(|result| usage.attempt_ids.contains(&result.attempt_id))
             }))
         .then_some(result_revision_ids)
     }
@@ -1877,9 +1827,7 @@ impl NegativeReviewInputs<'_> {
                         evertrace_store::projections::negative_review_result_matches(
                             *seq,
                             proof_after,
-                            self.runs
-                                .get(&result.experiment_run_id)
-                                .and_then(|(run, _)| run.attempt_id),
+                            Some(result.attempt_id),
                             &usage.attempt_ids,
                         )
                     })
@@ -1900,12 +1848,6 @@ impl NegativeReviewInputs<'_> {
                         && result.verifier_receipt.as_ref().is_some_and(|receipt| {
                             receipt.status == evertrace_domain::semantic::VerifierStatus::Passed
                         })
-                        && self
-                            .runs
-                            .get(&result.experiment_run_id)
-                            .is_some_and(|(run, _)| {
-                                run.revision_id == result.experiment_run_revision_id
-                            })
                 })
             })
     }
@@ -1920,9 +1862,7 @@ impl NegativeReviewInputs<'_> {
                         Some(evertrace_domain::semantic::ResultFailure::Verifier(
                             evertrace_domain::semantic::VerifierFailureCode::DeterministicReparseMismatch
                         ))
-                    ) && self.runs.get(&result.experiment_run_id).is_some_and(|(run, _)| {
-                        run.revision_id == result.experiment_run_revision_id
-                    })
+                    )
                 })
             })
     }
@@ -2025,16 +1965,10 @@ pub fn record_procedure_negative(
     }) {
         return Err(SemanticServiceError::InvalidInput);
     }
-    if results.iter().any(|result| {
-        view.runs
-            .get(&result.experiment_run_id)
-            .is_none_or(|(run, _)| {
-                run.revision_id != result.experiment_run_revision_id
-                    || run
-                        .attempt_id
-                        .is_none_or(|attempt| !usage.attempt_ids.contains(&attempt))
-            })
-    }) {
+    if results
+        .iter()
+        .any(|result| !usage.attempt_ids.contains(&result.attempt_id))
+    {
         return Err(SemanticServiceError::InvalidInput);
     }
     let [attempt_id] = usage.attempt_ids.as_slice() else {
@@ -2317,16 +2251,9 @@ pub fn review_procedure_negative(
         })
         .transpose()?
         .unwrap_or(usage);
-    let tied = results.iter().all(|result| {
-        view.runs
-            .get(&result.experiment_run_id)
-            .is_some_and(|(run, _)| {
-                run.revision_id == result.experiment_run_revision_id
-                    && run
-                        .attempt_id
-                        .is_some_and(|attempt| proof_usage.attempt_ids.contains(&attempt))
-            })
-    });
+    let tied = results
+        .iter()
+        .all(|result| proof_usage.attempt_ids.contains(&result.attempt_id));
     let proof_valid = match action {
         ProcedureNegativeReviewAction::ResolveAsIneffective => {
             current.status == evertrace_domain::procedure::ProcedureNegativeReviewStatus::Pending
@@ -2986,11 +2913,7 @@ fn verified_result_refs(
         }) {
             return false;
         }
-        let Some((run, _)) = view.runs.get(&result.experiment_run_id) else {
-            return false;
-        };
-        if run.revision_id != result.experiment_run_revision_id
-            || run.attempt_id != Some(attempt_id)
+        if result.attempt_id != attempt_id
             || result.verifier_receipt.as_ref().is_none_or(|receipt| {
                 receipt.status != evertrace_domain::semantic::VerifierStatus::Passed
             })
@@ -3144,7 +3067,6 @@ pub(crate) fn procedure_input_watermark_rows(rows: &[evertrace_store::ObjectRow]
                         | "host_occurrence"
                         | "work_binding"
                         | "attempt"
-                        | "experiment_run"
                         | "result_evidence"
                         | "work_episode"
                         | "work_checkpoint"
@@ -3261,11 +3183,7 @@ impl ProcedureUsageCurrentView {
                     || binding.primary_binding.workstream_id
                         != current.primary_binding.workstream_id
                     || binding.primary_binding.attempt_id != current.primary_binding.attempt_id
-                    || binding.primary_binding.episode_id != current.primary_binding.episode_id
-                    || binding
-                        .primary_binding
-                        .experiment_run_id
-                        .is_some_and(|id| Some(id) != current.primary_binding.experiment_run_id))
+                    || binding.primary_binding.episode_id != current.primary_binding.episode_id)
             {
                 return None;
             }
@@ -3399,10 +3317,7 @@ impl ProcedureUsageCurrentView {
         usage: evertrace_domain::ids::ProcedureUsageId,
         after: u64,
         deadline: std::time::Instant,
-        terminal: Option<(
-            &evertrace_domain::work::ExperimentRun,
-            &evertrace_domain::semantic::ResultEvidence,
-        )>,
+        terminal: Option<&evertrace_domain::semantic::ResultEvidence>,
     ) -> Option<Vec<evertrace_domain::ids::OperationId>> {
         use evertrace_domain::ids::OperationId;
         if steps.is_empty() {
@@ -3420,9 +3335,8 @@ impl ProcedureUsageCurrentView {
                 let candidate =
                     self.operation_in_window(attempt, &window, cas, usage, deadline, |id| {
                         !require_terminal
-                            || terminal.is_some_and(|(run, result)| {
-                                self.operation_matches_result(id, run, result)
-                            })
+                            || terminal
+                                .is_some_and(|result| self.operation_matches_result(id, result))
                     })?;
                 let mut path = path.clone();
                 path.push(candidate);
@@ -3430,7 +3344,7 @@ impl ProcedureUsageCurrentView {
             };
             if terminal.is_some() {
                 // Keep the earliest complete prefix both with and without a terminal match.
-                // An unanchored prefix cannot displace the later proof for the actual Run.
+                // An unanchored prefix cannot displace the later proof for the actual result.
                 verified = [
                     verified.as_ref().and_then(|path| extend(path, false)),
                     prefix.as_ref().and_then(|path| extend(path, true)),
@@ -3522,7 +3436,6 @@ impl ProcedureUsageCurrentView {
     fn operation_matches_result(
         &self,
         operation_id: &evertrace_domain::ids::OperationId,
-        run: &evertrace_domain::work::ExperimentRun,
         result: &evertrace_domain::semantic::ResultEvidence,
     ) -> bool {
         let binding = self
@@ -3530,7 +3443,7 @@ impl ProcedureUsageCurrentView {
             .get(operation_id)
             .and_then(|id| self.bindings.get(id));
         if binding
-            .is_none_or(|binding| binding.primary_binding.experiment_run_id != Some(run.run_id))
+            .is_none_or(|binding| binding.primary_binding.attempt_id != Some(result.attempt_id))
         {
             return false;
         }
@@ -3542,15 +3455,13 @@ impl ProcedureUsageCurrentView {
                 return false;
             };
             let receipt_id = observation.source_receipt_ref;
-            // The CAS identifies bytes, not which execution produced them.
-            run.terminal_evidence_refs.contains(&receipt_id)
-                && self.receipts.get(&receipt_id).is_some_and(|receipt| {
-                    receipt.source_observation_id == *id
-                        && result
-                            .raw_cas_refs
-                            .iter()
-                            .any(|cas| cas.to_string() == format!("cas:{}", receipt.cas_ref))
-                })
+            self.receipts.get(&receipt_id).is_some_and(|receipt| {
+                receipt.source_observation_id == *id
+                    && result
+                        .raw_cas_refs
+                        .iter()
+                        .any(|cas| cas.to_string() == format!("cas:{}", receipt.cas_ref))
+            })
         })
     }
 
@@ -3855,12 +3766,7 @@ impl ProcedureUsageCurrentView {
                     && result.verifier_receipt.as_ref().is_some_and(|receipt| {
                         receipt.status == evertrace_domain::semantic::VerifierStatus::Passed
                     })
-                    && let Some((run, _)) = self.runs.get(&result.experiment_run_id)
-                    && run.revision_id == result.experiment_run_revision_id
-                    && run.attempt_id == Some(attempt.attempt_id)
-                    && run.observability == evertrace_domain::work::RunObservability::Full
-                    && run.execution_status == evertrace_domain::work::RunExecutionStatus::Completed
-                    && run.contract_validity == evertrace_domain::work::RunContractValidity::Valid
+                    && result.attempt_id == attempt.attempt_id
                     && let Some(verification) = self.matching_operations(
                         attempt,
                         &draft.done.verify,
@@ -3868,7 +3774,7 @@ impl ProcedureUsageCurrentView {
                         usage_id,
                         after,
                         deadline,
-                        Some((run, result)),
+                        Some(result),
                     )
                 {
                     request.evidence_refs.push(reference.clone());
@@ -4256,8 +4162,8 @@ mod negative_review_selection_tests {
     use super::*;
     use evertrace_domain::{
         ids::{
-            AttemptId, ExperimentRunId, ProcedureNegativeEvidenceId, ProcedureUsageId,
-            ResultEvidenceId, TaskId, WorkArtifactId, WorkstreamId, WorktreeSnapshotId,
+            AttemptId, ProcedureNegativeEvidenceId, ProcedureUsageId, ResultEvidenceId, TaskId,
+            WorkArtifactId, WorkstreamId,
         },
         procedure::{
             ProcedureAttributionBasis, ProcedureCorrelationState, ProcedureLocalContext,
@@ -4269,11 +4175,6 @@ mod negative_review_selection_tests {
         semantic::{
             EvidenceCompleteness, MetricValue, ParserReceipt, ParserStatus, ResultEvidence,
             ResultFailure, ResultScope, VerifierFailureCode, VerifierReceipt, VerifierStatus,
-        },
-        work::{
-            AttemptBindingStatus, ContractField, ExperimentRun, MultiCasMetricPolicy,
-            RunContractValidity, RunExecutionStatus, RunObservability, RunOrigin, SeedPolicy,
-            VariableDeclaration,
         },
     };
 
@@ -4462,7 +4363,6 @@ mod negative_review_selection_tests {
         current.work_binding_revision_id = WorkBindingRevisionId::new_v7();
         current.revision_generation = 2;
         current.predecessor_revision_id = Some(first.work_binding_revision_id);
-        current.primary_binding.experiment_run_id = Some(ExperimentRunId::new_v7());
         first.validate_successor(&current).unwrap();
         usage.action_operation_refs = vec![first.operation_id];
         usage.work_binding_revision_refs = vec![first.work_binding_revision_id];
@@ -4829,9 +4729,7 @@ mod negative_review_selection_tests {
 
         let (mut mixed, negative_id) = review_view(ResultKind::Passed);
         let attempt_id = mixed.usages.values().next().unwrap().attempt_ids[0];
-        let run_id = mixed.runs.keys().next().copied().unwrap();
-        let run_revision = mixed.runs[&run_id].0.revision_id;
-        let mismatch = result(run_id, run_revision, ResultKind::Mismatch);
+        let mismatch = result(attempt_id, ResultKind::Mismatch);
         mixed.result_seqs.insert(mismatch.revision_id, 13);
         mixed.results.insert(mismatch.revision_id, mismatch);
         assert!(
@@ -4841,7 +4739,6 @@ mod negative_review_selection_tests {
                 .available_decisions
                 .is_empty()
         );
-        assert_eq!(mixed.runs[&run_id].0.attempt_id, Some(attempt_id));
 
         let (mut terminal, negative_id) = review_view(ResultKind::Passed);
         terminal
@@ -4910,9 +4807,7 @@ mod negative_review_selection_tests {
             created_at_us: 1,
         };
         view.usages.insert(usage_id, usage);
-        let run = run(attempt_id);
-        let evidence = result(run.run_id, run.revision_id, kind);
-        view.runs.insert(run.run_id, (run, 12));
+        let evidence = result(attempt_id, kind);
         view.result_seqs.insert(evidence.revision_id, 12);
         view.results.insert(evidence.revision_id, evidence);
         let negative_id = ProcedureNegativeEvidenceId::new_v7();
@@ -4952,56 +4847,7 @@ mod negative_review_selection_tests {
         (view, negative_id)
     }
 
-    fn run(attempt_id: AttemptId) -> ExperimentRun {
-        ExperimentRun {
-            run_id: ExperimentRunId::new_v7(),
-            revision_id: RevisionId::new_v7(),
-            parent_revision_id: None,
-            workstream_id: WorkstreamId::new_v7(),
-            attempt_id: Some(attempt_id),
-            attempt_binding_status: AttemptBindingStatus::Resolved,
-            strategy_contract_fingerprint: [1; 32],
-            origin: RunOrigin::Local,
-            external_system_id: None,
-            external_run_key: None,
-            source_receipt_refs: Vec::new(),
-            observability: RunObservability::Full,
-            execution_status: RunExecutionStatus::Completed,
-            contract_validity: RunContractValidity::Valid,
-            experiment_contract_fingerprint: [2; 32],
-            code_snapshot_id: WorktreeSnapshotId::new_v7(),
-            data_fingerprint: "data".into(),
-            normalized_config: vec![ContractField {
-                name: "mode".into(),
-                value: "test".into(),
-            }],
-            variable_declaration: VariableDeclaration {
-                varied: Vec::new(),
-                fixed: vec!["mode".into()],
-                uncontrolled: Vec::new(),
-            },
-            comparison_key: [3; 32],
-            seed_policy: SeedPolicy::Fixed,
-            seed_values: vec!["1".into()],
-            nondeterministic: false,
-            metric_definition: "verification".into(),
-            metric_extractor_version: "parser-v1".into(),
-            multi_cas_metric_policy: MultiCasMetricPolicy::RejectMultipleParsed,
-            environment_fingerprint: "environment".into(),
-            comparison_execution_binding: None,
-            work_artifact_refs: Vec::new(),
-            terminal_evidence_refs: Vec::new(),
-            created_at_us: 1,
-            started_at_us: Some(1),
-            ended_at_us: Some(2),
-        }
-    }
-
-    fn result(
-        run_id: ExperimentRunId,
-        run_revision: RevisionId,
-        kind: ResultKind,
-    ) -> ResultEvidence {
+    fn result(attempt_id: AttemptId, kind: ResultKind) -> ResultEvidence {
         let artifact = WorkArtifactId::new_v7();
         let (verifier_receipt, completeness, failure) = match kind {
             ResultKind::Passed => (
@@ -5029,8 +4875,7 @@ mod negative_review_selection_tests {
             result_evidence_id: ResultEvidenceId::new_v7(),
             revision_id: RevisionId::new_v7(),
             parent_revision_id: None,
-            experiment_run_id: run_id,
-            experiment_run_revision_id: run_revision,
+            attempt_id,
             result_scope: ResultScope::Partial,
             raw_artifact_refs: vec![artifact],
             raw_cas_refs: Vec::new(),

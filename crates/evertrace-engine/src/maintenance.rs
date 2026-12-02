@@ -1572,7 +1572,6 @@ pub struct BackgroundScheduler {
     synthesis: SynthesisPlanner,
     dreaming: DreamingConfig,
     capture_cursor: Arc<tokio::sync::Mutex<CaptureScan>>,
-    controlled_cursor: Arc<tokio::sync::Mutex<crate::autoresearch::ControlledSourceScan>>,
     segmentation_after: Arc<tokio::sync::Mutex<u64>>,
     artifact_scan: Arc<tokio::sync::Mutex<(tokio::time::Instant, u64, bool)>>,
     dispatch: Option<Arc<RwLock<()>>>,
@@ -1606,7 +1605,6 @@ impl BackgroundScheduler {
             synthesis,
             dreaming,
             capture_cursor: Arc::new(tokio::sync::Mutex::new(CaptureScan::default())),
-            controlled_cursor: Arc::default(),
             segmentation_after: Arc::default(),
             artifact_scan: Arc::new(tokio::sync::Mutex::new((
                 tokio::time::Instant::now(),
@@ -1688,173 +1686,6 @@ impl BackgroundScheduler {
             .synthesis
             .with_inventory(operation.inventory.clone());
         operation.run_once_inner().await
-    }
-
-    async fn resolve_controlled_sources(
-        &self,
-        current: &CurrentFacts,
-    ) -> Result<(BackgroundProgress, bool), BackgroundSchedulerError> {
-        use crate::autoresearch::{
-            AutoresearchCommandContext, AutoresearchError, ControlledRunCommand,
-            ControlledRunResolver, controlled_source_snapshot,
-        };
-        let report_guard = self.report.read().await;
-        let (sources, more) = {
-            let mut cursor = self.controlled_cursor.lock().await;
-            cursor.observe_context(
-                self.runtime.effective_config_hash,
-                report_guard
-                    .as_ref()
-                    .map(|report| report.project_policy().protected_digest()),
-            );
-            cursor.page(current)
-        };
-        let mut outcome = BackgroundProgress {
-            completed: 0,
-            retryable: more,
-        };
-        if sources.is_empty() {
-            return Ok((outcome, more));
-        }
-        let report = report_guard.clone();
-        drop(report_guard);
-        let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone())
-            .map_err(|_| BackgroundSchedulerError::Store)?;
-        let resolver = ControlledRunResolver::new(cas);
-        for source in sources {
-            let snapshot = match controlled_source_snapshot(current, source, &resolver) {
-                Ok(Some(snapshot)) => snapshot,
-                Ok(None) | Err(AutoresearchError::EvidenceIncomplete) => continue,
-                Err(AutoresearchError::SelectionDeferred) => {
-                    self.controlled_cursor.lock().await.defer();
-                    outcome.retryable = true;
-                    continue;
-                }
-                Err(_) => return Err(BackgroundSchedulerError::Store),
-            };
-            let refs = snapshot
-                .rows
-                .iter()
-                .filter(|row| row.object_kind.as_deref() == Some("source_observation"))
-                .filter_map(|row| row.object_id.as_ref()?.parse::<SourceObservationId>().ok())
-                .map(|id| id.to_string())
-                .chain(std::iter::once(source.to_string()))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            if refs.len() > 64 {
-                continue;
-            }
-            let mut repositories = BTreeSet::new();
-            for row in &snapshot.rows {
-                if let Some(id) = &row.repository_id {
-                    repositories.insert(id.parse().map_err(|_| BackgroundSchedulerError::Store)?);
-                }
-                if row.object_kind.as_deref() == Some("repository") {
-                    let id = row
-                        .object_id
-                        .as_ref()
-                        .ok_or(BackgroundSchedulerError::Store)?;
-                    repositories.insert(id.parse().map_err(|_| BackgroundSchedulerError::Store)?);
-                }
-            }
-            if !crate::repository::blocked_repositories(
-                &self.writer,
-                repositories.clone(),
-                report.as_ref(),
-                self.runtime.effective_config_hash,
-            )
-            .await
-            .map_err(|_| BackgroundSchedulerError::Store)?
-            .is_empty()
-            {
-                continue;
-            }
-            if !crate::session_import::blocked_source_observations(
-                &self.writer,
-                report.as_ref(),
-                current,
-                &refs,
-                self.runtime.effective_config_hash,
-            )
-            .await
-            .map_err(|_| BackgroundSchedulerError::Store)?
-            .is_empty()
-            {
-                continue;
-            }
-            let context = AutoresearchCommandContext {
-                command_id: CommandId::new_v7(),
-                occurred_at_us: now_us()?,
-                effective_config_hash: self.runtime.effective_config_hash,
-                algorithm_revision: "controlled_run_resolver_v1",
-            };
-            let command = match resolver.resolve_source(&snapshot, source, &context) {
-                Ok(ControlledRunCommand::NoDelta) => continue,
-                Ok(ControlledRunCommand::Declaration { command, .. })
-                | Ok(ControlledRunCommand::Result { command })
-                | Ok(ControlledRunCommand::Terminal { command, .. }) => command,
-                Err(AutoresearchError::Store(_)) => return Err(BackgroundSchedulerError::Store),
-                // Absent/contradictory/untrusted evidence is not a write or a fabricated terminal result.
-                Err(_) => continue,
-            };
-            let authority = crate::repository::RepositoryReadAuthority::observed(report.as_ref());
-            let (denied, mut revoked) =
-                match crate::session_import::source_observations_read_assessment(
-                    &self.writer,
-                    &authority,
-                    current,
-                    &refs,
-                )
-                .await
-                {
-                    Ok(assessment) => assessment,
-                    Err(crate::session_import::SessionImportServiceError::Unavailable) => {
-                        self.controlled_cursor.lock().await.defer();
-                        outcome.retryable = true;
-                        continue;
-                    }
-                    Err(_) => return Err(BackgroundSchedulerError::Store),
-                };
-            let (blocked, observations) = crate::repository::repository_read_assessment(
-                &self.writer,
-                repositories,
-                &authority,
-                Instant::now() + Duration::from_millis(250),
-            )
-            .await
-            .map_err(|_| BackgroundSchedulerError::Store)?;
-            revoked.extend(observations);
-            crate::repository::record_trust_revocations(
-                &self.writer,
-                revoked,
-                self.runtime.effective_config_hash,
-            )
-            .await
-            .map_err(|_| BackgroundSchedulerError::Store)?;
-            if !denied.is_empty() || !blocked.is_empty() {
-                continue;
-            }
-            match self
-                .writer
-                .commit_if_frontier(command, now_us()?, current.frontier())
-                .await
-            {
-                Ok(_) => {
-                    outcome.completed = 1;
-                    outcome.retryable = true;
-                    self.controlled_cursor.lock().await.resume_after(source);
-                    return Ok((outcome, false));
-                }
-                Err(WriterActorError::StaleFrontier) => {
-                    self.controlled_cursor.lock().await.retry();
-                    outcome.retryable = true;
-                    return Ok((outcome, false));
-                }
-                Err(_) => return Err(BackgroundSchedulerError::Writer),
-            }
-        }
-        Ok((outcome, more))
     }
 
     fn capture_admission(&self) -> (CaptureAdmissionState, bool) {
@@ -1939,27 +1770,8 @@ impl BackgroundScheduler {
             }
         }
         if optional_allowed {
-            // A page without a write can still leave candidates ahead. Advance the cursor
-            // within this bounded turn; refresh the facts only after a durable change.
-            for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
-                if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
-                {
-                    break;
-                }
-                let (controlled, more_sources) = self.resolve_controlled_sources(&snapshot).await?;
-                retryable |= controlled.retryable;
-                completed += controlled.completed;
-                if controlled.completed != 0 {
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
-                } else if !more_sources || controlled.retryable {
-                    break;
-                }
-            }
-            for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
+            const SEGMENTATION_PAGE_LIMIT: usize = 4;
+            for index in 0..SEGMENTATION_PAGE_LIMIT {
                 if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
                 {
                     break;

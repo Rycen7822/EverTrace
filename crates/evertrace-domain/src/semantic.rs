@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    ids::{CasId, ExperimentRunId, ResultEvidenceId, WorkArtifactId},
+    ids::{AttemptId, CasId, ResultEvidenceId, WorkArtifactId},
     revision::RevisionId,
 };
 
@@ -212,8 +212,7 @@ pub struct ResultEvidence {
     pub result_evidence_id: ResultEvidenceId,
     pub revision_id: RevisionId,
     pub parent_revision_id: Option<RevisionId>,
-    pub experiment_run_id: ExperimentRunId,
-    pub experiment_run_revision_id: RevisionId,
+    pub attempt_id: AttemptId,
     pub result_scope: ResultScope,
     pub raw_artifact_refs: Vec<WorkArtifactId>,
     pub raw_cas_refs: Vec<CasId>,
@@ -291,8 +290,7 @@ impl ResultEvidence {
             || self.failure != next.failure;
         if self.result_evidence_id != next.result_evidence_id
             || next.parent_revision_id != Some(self.revision_id)
-            || self.experiment_run_id != next.experiment_run_id
-            || self.experiment_run_revision_id != next.experiment_run_revision_id
+            || self.attempt_id != next.attempt_id
             || self.result_scope != next.result_scope
             || !contains_all(&next.raw_artifact_refs, &self.raw_artifact_refs)
             || !contains_all(&next.raw_cas_refs, &self.raw_cas_refs)

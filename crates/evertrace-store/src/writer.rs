@@ -265,15 +265,11 @@ fn normal_search_linked_references(
                 references.extend(value.checkpoint_refs.iter().cloned());
             }
             JournalPayload::AttemptRecorded(value) if include_route => {
-                references.extend(value.experiment_run_ids.iter().map(ToString::to_string));
                 references.extend(value.outcome_refs.iter().cloned());
-            }
-            JournalPayload::ExperimentRunRecorded(value) if include_route => {
-                references.insert(value.run_id.to_string());
             }
             JournalPayload::ResultEvidenceRecorded(value) if include_route => {
                 references.insert(value.result_evidence_id.to_string());
-                references.insert(value.experiment_run_id.to_string());
+                references.insert(value.attempt_id.to_string());
             }
             _ => {}
         }
@@ -1713,8 +1709,6 @@ impl JournalWriter {
                 .admission_state
                 .checkpoint_by_reference(&reference.stable_key)
                 .is_some()
-                || evertrace_domain::query::procedure_effect_revision(&reference.stable_key)
-                    .is_some()
                 || evertrace_domain::query::parse_operation_revision(query.lookup_ref()).is_some()
             {
                 self.stored_fields_at_state(
@@ -1792,37 +1786,7 @@ impl JournalWriter {
             } else {
                 None
             };
-            let mut retained = historical.into_iter().collect::<Vec<_>>();
-            if let Some(root) = source.selected.as_ref()
-                && root.object_kind.as_deref() == Some("procedure_revision")
-            {
-                let mut sqlite = self.lock_sqlite()?;
-                let stamp = sqlite.stamp()?;
-                if stamp.object_checkpoint != source.state.frontier
-                    || stamp.object_generation != crate::projections::PROJECTION_GENERATION
-                {
-                    return Ok(O::Conflict(source.state.frontier));
-                }
-                let revision = root
-                    .current_revision_id
-                    .as_ref()
-                    .ok_or(StoreError::StoreCorrupt)?
-                    .parse()
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                let effects = sqlite.procedure_effect_objects(revision)?;
-                if effects.len() > 64 {
-                    return Ok(O::TooLarge);
-                }
-                for row in &effects {
-                    if row.projection_generation != stamp.object_generation
-                        || row.source_event_seq > source.state.frontier
-                        || crate::projections::procedure_context_effect(row)?.is_none()
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                }
-                retained.extend(effects);
-            }
+            let retained = historical.into_iter().collect::<Vec<_>>();
             let checkpoint_tools = if let Some(root) = source.selected.as_ref()
                 && root.object_kind.as_deref() == Some("work_checkpoint")
             {
@@ -1836,7 +1800,6 @@ impl JournalWriter {
                     root.object_kind.as_deref(),
                     Some(
                         "attempt"
-                            | "experiment_run"
                             | "result_evidence"
                             | "segmentation_correction"
                             | "execution_lane"
@@ -1962,46 +1925,9 @@ impl JournalWriter {
         evertrace_domain::query::MetadataReadOutcome<crate::projections::StoredFieldsContext>,
         StoreError,
     > {
-        use evertrace_domain::query::{ExactReadQuery, MetadataReadOutcome};
         let (before, state) = self.metadata_read_boundary(effective_config_hash)?;
         let mut budget = crate::projections::ReadDependencyBudget::default();
-        let mut result =
-            self.stored_fields_at_state(query, state, cancelled, deadline, &mut budget)?;
-        if let MetadataReadOutcome::Page(context) = &mut result {
-            if let Some(entry) = &context.analysis_entry
-                && !self.lock_sqlite()?.same_journal_command(entry.cohort)?
-            {
-                context.analysis_entry = None;
-            }
-            if matches!(query, ExactReadQuery::Record(record) if record.reference.revision_ref.is_some())
-                && let Some(row) = context.selected.as_ref()
-                && row.object_kind.as_deref() == Some("experiment_run")
-            {
-                let json = row
-                    .payload_json
-                    .as_deref()
-                    .ok_or(StoreError::StoreCorrupt)?;
-                let JournalPayload::ExperimentRunRecorded(run) =
-                    serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?
-                else {
-                    return Err(StoreError::StoreCorrupt);
-                };
-                if run.attempt_binding_status
-                    == evertrace_domain::work::AttemptBindingStatus::Resolved
-                {
-                    let fence = self
-                        .lock_sqlite()?
-                        .admission_command_end(row.source_event_seq)?;
-                    if !(row.source_event_seq..=context.state.frontier).contains(&fence) {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    // This request-local witness supplements, but does not change, the exact read's access inputs.
-                    context.run_attempt_at_admission = self
-                        .admission_state
-                        .run_attempt_at_admission(&run, fence, &mut budget, cancelled, deadline)?;
-                }
-            }
-        }
+        let result = self.stored_fields_at_state(query, state, cancelled, deadline, &mut budget)?;
         self.finish_metadata_read(before, cancelled)?;
         Ok(result)
     }
@@ -2017,49 +1943,9 @@ impl JournalWriter {
         evertrace_domain::query::MetadataReadOutcome<crate::projections::StoredFieldsContext>,
         StoreError,
     > {
-        use evertrace_domain::query::{
-            ExactReadQuery, MetadataReadOutcome as O, procedure_effect_revision,
-        };
+        use evertrace_domain::query::{ExactReadQuery, MetadataReadOutcome as O};
         if !query.validate() {
             return Err(StoreError::InvalidInput);
-        }
-        if let ExactReadQuery::Record(record) = query
-            && let Some(revision) = procedure_effect_revision(&record.reference.stable_key)
-        {
-            if record
-                .reference
-                .revision_ref
-                .as_ref()
-                .is_some_and(|expected| *expected != revision.to_string())
-            {
-                return Ok(O::Conflict(state.frontier));
-            }
-            let row = {
-                let mut sqlite = self.lock_sqlite()?;
-                let stamp = sqlite.stamp()?;
-                if stamp.object_checkpoint != state.frontier
-                    || stamp.object_generation != crate::projections::PROJECTION_GENERATION
-                {
-                    return Ok(O::Conflict(state.frontier));
-                }
-                let row = sqlite.object_row(&record.reference.stable_key)?;
-                if row.as_ref().is_some_and(|row| {
-                    row.object_kind.as_deref() != Some("procedure_context_effect")
-                        || row.projection_generation != stamp.object_generation
-                        || row.source_event_seq > state.frontier
-                }) {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                row
-            };
-            return self.admission_state.stored_fields_context_for_row(
-                row,
-                state,
-                cancelled,
-                deadline,
-                budget,
-                crate::projections::SupportRead::Frozen,
-            );
         }
         if let ExactReadQuery::Record(record) = query
             && let Some(row) = self

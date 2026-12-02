@@ -856,7 +856,6 @@ fn current_scenario(seed: &Seed) -> Scenario {
             phase_kind: PhaseKind::Implement,
             open_episode_id: Some(seed.episode.episode_id),
         }],
-        running_experiment_refs: vec![],
         constraints: vec![],
         decisions: vec![],
         open_loops: vec!["loop:review-proposal".into()],

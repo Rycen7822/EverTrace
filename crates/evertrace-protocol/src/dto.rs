@@ -563,7 +563,6 @@ pub struct HumanRepositoryPurgePreview {
     pub affected_work_count: u32,
     pub affected_atom_count: u32,
     pub affected_procedure_count: u32,
-    pub affected_experiment_run_count: u32,
     pub affected_result_evidence_count: u32,
     pub affected_artifact_count: u32,
     pub affected_recovery_count: u32,

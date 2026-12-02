@@ -12,8 +12,8 @@ use evertrace_domain::{
     },
     ids::{
         AtomId, AttemptId, CaptureOutageIntervalId, CasId, CompetingAttemptGroupId,
-        ExecutionLaneId, ExperimentRunId, HostOccurrenceId, IntegrationEventId, JobId,
-        OperationBurstId, OperationId, ProcedureId, ProcedureNegativeEvidenceId, ProcedureUsageId,
+        ExecutionLaneId, HostOccurrenceId, IntegrationEventId, JobId, OperationBurstId,
+        OperationId, ProcedureId, ProcedureNegativeEvidenceId, ProcedureUsageId,
         RecoveryApplicationId, RecoveryBundleId, RecoveryCaptureRequestId, RepositoryId,
         ResultEvidenceId, RevisionProposalId, ScopeEffectId, SourceObservationId, SourceReceiptId,
         TaskId, WorkArtifactId, WorkBindingRevisionId, WorkEpisodeId, WorkstreamId, WorktreeId,
@@ -39,11 +39,10 @@ use evertrace_domain::{
         TUI_ACCEPTANCE_EVENT_MANIFEST_REF, UserAuthorizationMode, VerifierStatus,
     },
     work::{
-        AssignmentStatus, Attempt, AttemptAdoptionStatus, AttemptBindingStatus,
-        AttemptExecutionStatus, AttemptLifecycleStatus, AttemptOutcomeState, AttemptVerification,
-        CaptureReceipt, CompetingAttemptGroup, CompetingResolutionStatus, ExecutionLane,
-        ExperimentRun, LaneStatus, OperationBurst, ResumeStateAssessment, RunContractValidity,
-        RunExecutionStatus, RunObservability, SegmentationCorrection, SourceCoverage, Task,
+        AssignmentStatus, Attempt, AttemptAdoptionStatus, AttemptExecutionStatus,
+        AttemptLifecycleStatus, AttemptOutcomeState, AttemptVerification, CaptureReceipt,
+        CompetingAttemptGroup, CompetingResolutionStatus, ExecutionLane, LaneStatus,
+        OperationBurst, ResumeStateAssessment, SegmentationCorrection, SourceCoverage, Task,
         TaskIdentityConfidence, WorkArtifact, WorkBindingRevision, WorkCheckpoint, WorkEpisode,
         Workstream,
     },
@@ -66,14 +65,13 @@ use crate::{
     sqlite_state::{ObjectReconcile, SqliteHandle},
 };
 
-mod autoresearch;
+mod artifact;
 mod compiled;
 mod inventory;
 mod memories;
 pub use compiled::{CompiledDirectoryContext, CompiledEntriesContext, CompiledSourceReference};
 mod overview;
 mod procedure;
-mod procedure_effect;
 mod procedure_validation;
 mod recall_ledger;
 #[path = "recall_projection.rs"]
@@ -88,8 +86,8 @@ pub use references::{ReferenceReadContext, select_object_row_rows, source_refere
 mod source_catalog;
 pub use source_archive::SourceArchiveMetadataContext;
 pub(crate) mod synthesis;
-pub use autoresearch::AutoresearchCurrentView;
-use autoresearch::{record_artifact, record_result, record_run};
+pub use artifact::ArtifactCurrentView;
+use artifact::{record_artifact, record_result};
 pub use inventory::{
     INVENTORY_JOB_KIND, INVENTORY_OBJECT_KIND, InventoryCurrentContext, RepositoryReadContext,
     inventory_job_context_ref, inventory_job_worktree, inventory_repository_target,
@@ -153,12 +151,6 @@ pub fn wiki_projection(
     row: &ObjectRow,
 ) -> Result<Option<evertrace_domain::semantic::WikiProjection>, StoreError> {
     synthesis::restore_wiki_projection(row)
-}
-
-pub(crate) fn procedure_context_effect(
-    row: &ObjectRow,
-) -> Result<Option<evertrace_domain::procedure::ProcedureContextEffectProjection>, StoreError> {
-    procedure_effect::restore(row)
 }
 
 pub(crate) const PROJECTION_GENERATION: u64 = 1;
@@ -375,7 +367,6 @@ impl ProjectionSnapshot {
             if recall_projection::contract(row)?.is_some()
                 || crate::session_import::restore_current(row)?.is_some()
                 || l3_core_projection(row)?.is_some()
-                || procedure_effect::restore(row)?.is_some()
                 || recall_ledger::need(row)?.is_some()
             {
                 continue;
@@ -2402,9 +2393,6 @@ struct ReducerState {
     recovery_applications: BTreeMap<RecoveryApplicationId, (RecoveryApplication, u64)>,
     recovery_application_revisions:
         BTreeMap<evertrace_domain::revision::RevisionId, (RecoveryApplication, u64)>,
-    experiment_runs: BTreeMap<ExperimentRunId, (ExperimentRun, u64)>,
-    experiment_run_revisions:
-        BTreeMap<evertrace_domain::revision::RevisionId, (ExperimentRun, u64)>,
     result_evidence: BTreeMap<ResultEvidenceId, (ResultEvidence, u64)>,
     result_evidence_revisions:
         BTreeMap<evertrace_domain::revision::RevisionId, (ResultEvidence, u64)>,
@@ -2527,9 +2515,6 @@ pub(crate) struct JournalAdmissionState {
     recovery_applications: BTreeMap<RecoveryApplicationId, (RecoveryApplication, u64)>,
     recovery_application_revisions:
         BTreeMap<evertrace_domain::revision::RevisionId, (RecoveryApplication, u64)>,
-    experiment_runs: BTreeMap<ExperimentRunId, (ExperimentRun, u64)>,
-    experiment_run_revisions:
-        BTreeMap<evertrace_domain::revision::RevisionId, (ExperimentRun, u64)>,
     result_evidence: BTreeMap<ResultEvidenceId, (ResultEvidence, u64)>,
     result_evidence_revisions:
         BTreeMap<evertrace_domain::revision::RevisionId, (ResultEvidence, u64)>,
@@ -2768,18 +2753,10 @@ pub struct StoredFieldsContext {
     pub selected: Option<ObjectRow>,
     pub rows: Vec<ObjectRow>,
     pub source_suppressed: bool,
-    pub(crate) analysis_entry: Option<autoresearch::AnalysisEntry>,
-    pub run_attempt_at_admission: Option<RevisionId>,
     pub selected_revision_current: Option<bool>,
     pub support_contract_ref: Option<RevisionId>,
     pub current_support_validation: Option<RevisionId>,
     pub current_support: Option<evertrace_domain::query::CurrentSupportSummary>,
-}
-
-impl StoredFieldsContext {
-    pub fn analysis_entry(&self) -> Option<&evertrace_domain::query::ExactRecordRef> {
-        self.analysis_entry.as_ref().map(|entry| &entry.result)
-    }
 }
 
 /// A bounded current read, not a complete projection or a reusable reader.
@@ -2885,7 +2862,6 @@ pub struct NegativeReviewFacts {
     pub current_procedure: Option<RevisionId>,
     pub can_confirm_harm: bool,
     pub attempts: BTreeMap<AttemptId, Attempt>,
-    pub runs: BTreeMap<ExperimentRunId, (ExperimentRun, u64)>,
     pub results: BTreeMap<RevisionId, ResultEvidence>,
     pub result_seqs: BTreeMap<RevisionId, u64>,
     pub current_result_ids: Vec<RevisionId>,
@@ -3214,7 +3190,6 @@ pub struct ScopeCurrentContext {
     pub facts: Vec<JournalPayload>,
     pub capture_context: Option<Box<evertrace_domain::query::QueryCaptureContext>>,
     pub related_scope_shards: Vec<evertrace_domain::query::QueryRelatedScopeShard>,
-    pub experiment_source: Option<evertrace_domain::query::QueryExperimentSource>,
     pub verification_sources: Vec<evertrace_domain::query::QueryVerificationSource>,
 }
 
@@ -3534,7 +3509,6 @@ fn read_dependencies_with_support(
                     .chain(value.post_snapshot_id)
                     .map(|id| id.to_string()),
             );
-            refs.extend(value.experiment_run_ids.iter().map(ToString::to_string));
             refs.extend(value.artifact_refs.iter().map(ToString::to_string));
             refs.extend(value.evidence_refs.iter().map(ToString::to_string));
         }
@@ -3786,7 +3760,6 @@ fn read_dependencies_with_support(
             refs.extend(primary.workstream_id.map(|id| id.to_string()));
             refs.extend(primary.episode_id.map(|id| id.to_string()));
             refs.extend(primary.attempt_id.map(|id| id.to_string()));
-            refs.extend(primary.experiment_run_id.map(|id| id.to_string()));
             refs.extend(primary.competing_group_id.map(|id| id.to_string()));
             use evertrace_domain::work::SecondaryBindingTarget as Target;
             refs.extend(
@@ -3798,7 +3771,6 @@ fn read_dependencies_with_support(
                         Target::Workstream(id) => id.to_string(),
                         Target::Episode(id) => id.to_string(),
                         Target::Attempt(id) => id.to_string(),
-                        Target::ExperimentRun(id) => id.to_string(),
                         Target::CompetingGroup(id) => id.to_string(),
                         Target::Artifact(id) => id.to_string(),
                     }),
@@ -3862,7 +3834,6 @@ fn read_dependencies_with_support(
                     .map(ToString::to_string),
             );
             refs.extend(value.operation_burst_refs.iter().map(ToString::to_string));
-            refs.extend(value.experiment_run_refs.iter().map(ToString::to_string));
             refs.extend(value.semantic_digest_refs.iter().cloned());
             refs.extend(value.verification_refs.iter().cloned());
             refs.extend(value.failure_refs.iter().cloned());
@@ -3917,14 +3888,6 @@ fn read_dependencies_with_support(
                     .chain(&value.supersede_evidence_refs)
                     .cloned(),
             );
-        }
-        JournalPayload::ExperimentRunRecorded(value) => {
-            refs.insert(value.workstream_id.to_string());
-            refs.insert(value.code_snapshot_id.to_string());
-            refs.extend(value.attempt_id.map(|id| id.to_string()));
-            refs.extend(value.source_receipt_refs.iter().map(ToString::to_string));
-            refs.extend(value.terminal_evidence_refs.iter().map(ToString::to_string));
-            refs.extend(value.work_artifact_refs.iter().map(ToString::to_string));
         }
         JournalPayload::ProcedureUsageRecorded(value) => {
             refs.insert(value.procedure_revision_id.to_string());
@@ -4017,7 +3980,7 @@ fn read_dependencies_with_support(
             }
         }
         JournalPayload::ResultEvidenceRecorded(value) => {
-            refs.insert(value.experiment_run_revision_id.to_string());
+            refs.insert(value.attempt_id.to_string());
             refs.extend(value.raw_artifact_refs.iter().map(ToString::to_string));
         }
         JournalPayload::WorkArtifactRecorded(value) => {
@@ -4030,7 +3993,6 @@ fn read_dependencies_with_support(
                 use evertrace_domain::work::ArtifactActor as A;
                 refs.insert(match actor {
                     A::Operation(id) => id.to_string(),
-                    A::ExperimentRun(id) => id.to_string(),
                     A::WorkEpisode(id) => id.to_string(),
                 });
             }
@@ -4239,7 +4201,6 @@ struct ObjectDeletionPreviewInputs<'a> {
     checkpoints: &'a BTreeMap<String, (WorkCheckpoint, u64)>,
     corrections: &'a BTreeMap<RevisionId, (SegmentationCorrection, u64)>,
     recovery_applications: &'a BTreeMap<RecoveryApplicationId, (RecoveryApplication, u64)>,
-    experiment_runs: &'a BTreeMap<ExperimentRunId, (ExperimentRun, u64)>,
     work_artifacts: &'a BTreeMap<WorkArtifactId, (WorkArtifact, u64)>,
     atoms: &'a BTreeMap<AtomId, (Atom, u64)>,
     atom_revisions: &'a BTreeMap<RevisionId, (Atom, u64)>,
@@ -4280,7 +4241,6 @@ struct RepositoryScopePreviewInputs<'a> {
     recovery_request_revisions: &'a BTreeMap<RevisionId, (RecoveryCaptureRequest, u64)>,
     recovery_bundles: &'a BTreeMap<RecoveryBundleId, (RecoveryBundle, u64)>,
     recovery_application_revisions: &'a BTreeMap<RevisionId, (RecoveryApplication, u64)>,
-    experiment_run_revisions: &'a BTreeMap<RevisionId, (ExperimentRun, u64)>,
     result_evidence_revisions: &'a BTreeMap<RevisionId, (ResultEvidence, u64)>,
     artifact_revisions: &'a BTreeMap<RevisionId, (WorkArtifact, u64)>,
     recall_ledger: &'a recall_ledger::RecallLedgerState,
@@ -4310,7 +4270,6 @@ pub(crate) struct RepositoryClosureKeys {
     competing_group_ids: BTreeSet<CompetingAttemptGroupId>,
     episode_ids: BTreeSet<WorkEpisodeId>,
     episode_revision_ids: BTreeSet<RevisionId>,
-    run_ids: BTreeSet<ExperimentRunId>,
     result_ids: BTreeSet<ResultEvidenceId>,
     artifact_ids: BTreeSet<WorkArtifactId>,
     recovery_request_ids: BTreeSet<RecoveryCaptureRequestId>,
@@ -5023,7 +4982,6 @@ impl ReducerState {
             checkpoints: &self.checkpoints,
             corrections: &self.corrections,
             recovery_applications: &self.recovery_applications,
-            experiment_runs: &self.experiment_runs,
             work_artifacts: &self.work_artifacts,
             atoms: &self.atoms,
             atom_revisions: &self.atom_revisions,
@@ -5065,7 +5023,6 @@ impl ReducerState {
             recovery_request_revisions: &self.recovery_request_revisions,
             recovery_bundles: &self.recovery_bundles,
             recovery_application_revisions: &self.recovery_application_revisions,
-            experiment_run_revisions: &self.experiment_run_revisions,
             result_evidence_revisions: &self.result_evidence_revisions,
             artifact_revisions: &self.artifact_revisions,
             recall_ledger: &self.recall_ledger,
@@ -5740,7 +5697,6 @@ impl JournalAdmissionState {
         let mut primary_worktree = None;
         let mut capture_context = None;
         let mut related_scope_shards = Vec::new();
-        let mut experiment_source = None;
         let mut verification_sources = Vec::new();
         if let Some(session) = request.session.as_deref() {
             let mut lanes = Vec::new();
@@ -5896,23 +5852,6 @@ impl JournalAdmissionState {
                                     facts.push(payload);
                                 }
                             }
-                            // As in execution materialization: ambiguity is unknown,
-                            // not a reason to load every Run or select a compatible old binding.
-                            if let [binding] = current_bindings.as_slice()
-                                && binding.assignment_status == AssignmentStatus::Resolved
-                                && let Some((run, seq)) = binding
-                                    .primary_binding
-                                    .experiment_run_id
-                                    .and_then(|id| self.experiment_runs.get(&id))
-                            {
-                                let payload =
-                                    JournalPayload::ExperimentRunRecorded(Box::new(run.clone()));
-                                if self.scope_fact_visible(&payload, *seq)? {
-                                    experiment_source =
-                                        Some(self.scope_experiment_source(lane, binding, run)?);
-                                    facts.push(payload);
-                                }
-                            }
                             if let [current] = current_bindings.as_slice()
                                 && current.assignment_status == AssignmentStatus::Resolved
                             {
@@ -6013,7 +5952,6 @@ impl JournalAdmissionState {
             facts,
             capture_context,
             related_scope_shards,
-            experiment_source,
             verification_sources,
         })
     }
@@ -6279,14 +6217,6 @@ impl JournalAdmissionState {
         for (value, seq) in referenced_history(
             references,
             &revisions,
-            &self.experiment_run_revisions,
-            |value| value.run_id,
-        ) {
-            rows.push(experiment_run_row(value.clone(), *seq)?);
-        }
-        for (value, seq) in referenced_history(
-            references,
-            &revisions,
             &self.result_evidence_revisions,
             |value| value.result_evidence_id,
         ) {
@@ -6426,19 +6356,6 @@ impl JournalAdmissionState {
             });
         if let Some((value, seq)) = artifact {
             return Ok(vec![work_artifact_row(value, *seq)?]);
-        }
-        let run = reference
-            .parse::<RevisionId>()
-            .ok()
-            .and_then(|id| self.experiment_run_revisions.get(&id))
-            .or_else(|| {
-                reference
-                    .parse::<ExperimentRunId>()
-                    .ok()
-                    .and_then(|id| self.experiment_runs.get(&id))
-            });
-        if let Some((value, seq)) = run {
-            return Ok(vec![experiment_run_row(value.clone(), *seq)?]);
         }
         let result = reference
             .parse::<RevisionId>()
@@ -6888,10 +6805,6 @@ impl JournalAdmissionState {
                 self.host_occurrences
                     .get(&id)
                     .map(|(value, _)| format!("{id}@{}", value.normalization_revision))
-            } else if let Ok(id) = reference.parse::<ExperimentRunId>() {
-                self.experiment_runs
-                    .get(&id)
-                    .map(|(value, _)| value.revision_id.to_string())
             } else if let Ok(id) = reference.parse::<ResultEvidenceId>() {
                 self.result_evidence
                     .get(&id)
@@ -7220,7 +7133,6 @@ impl JournalAdmissionState {
                                 | "recovery_bundle"
                                 | "recovery_application_revision"
                                 | "work_artifact"
-                                | "experiment_run"
                                 | "result_evidence"
                                 | "execution_lane"
                                 | "capture_receipt"
@@ -7448,8 +7360,6 @@ impl JournalAdmissionState {
             selected: None,
             rows: Vec::new(),
             source_suppressed: false,
-            analysis_entry: None,
-            run_attempt_at_admission: None,
             selected_revision_current: None,
             support_contract_ref: None,
             current_support_validation: None,
@@ -7466,22 +7376,11 @@ impl JournalAdmissionState {
                 root.object_kind.as_deref(),
                 Some("source_receipt" | "source_observation" | "capture_receipt")
             );
-        let mut effect_scope = None;
         let mut cohort = None;
         let mut current_support = None;
         let mut repaired_authority = None;
         let mut visited = BTreeSet::new();
-        let mut pending = if let Some(value) = procedure_effect::restore(&root)? {
-            if let evertrace_domain::procedure::ProcedureContextAnchor::Repository {
-                repository_id,
-                worktree_id,
-                ..
-            } = &value.context.anchor
-            {
-                effect_scope = Some((*repository_id, *worktree_id));
-            }
-            procedure_effect::read_references(&value)
-        } else {
+        let mut pending = {
             let payload: JournalPayload = serde_json::from_str(
                 root.payload_json
                     .as_deref()
@@ -7497,10 +7396,6 @@ impl JournalAdmissionState {
                     .attempts
                     .get(&attempt.attempt_id)
                     .map(|(head, _)| head.revision_id == attempt.revision_id),
-                JournalPayload::ExperimentRunRecorded(run) => self
-                    .experiment_runs
-                    .get(&run.run_id)
-                    .map(|(head, _)| head.revision_id == run.revision_id),
                 JournalPayload::ResultEvidenceRecorded(result) => self
                     .result_evidence
                     .get(&result.result_evidence_id)
@@ -7685,13 +7580,6 @@ impl JournalAdmissionState {
                 // original occurrence can be appended after the Operation in its command.
                 visited.extend([id.to_string(), operation.operation_id.to_string()]);
                 refs.insert(format!("{id}@{}", witness.normalization_revision));
-            }
-            if let JournalPayload::WorkEpisodeRecorded(episode) = &payload
-                && let Some(entry) = self.experiment_analysis_entry(episode, cancelled, deadline)?
-            {
-                refs.remove(&entry.result.stable_key);
-                refs.extend(entry.result.revision_ref.iter().cloned());
-                context.analysis_entry = Some(entry);
             }
             // Direct lane/receipt bodies inherit known physical scopes without changing source identity.
             // A lane reference in an ordinary Work read is not an aggregate lane body.
@@ -7933,14 +7821,6 @@ impl JournalAdmissionState {
         // An omitted support edge is not permission to ignore missing or removed provenance.
         context.source_suppressed |=
             requires_complete_provenance && context.rows.len() != dependency_count;
-        // Keep the anchor's read gate even if its Worktree/Task dependencies were removed by scope purge.
-        // Apply transient scope only after canonical projection filtering/restore has finished.
-        if let Some((repository, worktree)) = effect_scope
-            && let Some(row) = context.rows.iter_mut().find(|row| row.row_id == root_id)
-        {
-            row.repository_id = Some(repository.to_string());
-            row.worktree_id = Some(worktree.to_string());
-        }
         context.selected = context
             .rows
             .iter()
@@ -7972,13 +7852,6 @@ impl JournalAdmissionState {
                 provenance_degraded: validation.provenance_degraded,
                 surviving_support_refs: validation.surviving_support_refs.clone(),
             });
-        }
-        // Only the read selection uses the existing projection coordinate as its reference.
-        // Keep persisted/filter input rows canonical: a projection is not a new public object.
-        if let Some(row) = &mut context.selected
-            && row.object_kind.as_deref() == Some("procedure_context_effect")
-        {
-            row.object_id = Some(row.row_id.clone());
         }
         Ok(Outcome::Page(Box::new(context)))
     }
@@ -8046,11 +7919,6 @@ impl JournalAdmissionState {
                 v.result_evidence_id.to_string(),
                 v.revision_id.to_string(),
             ),
-            JournalPayload::ExperimentRunRecorded(v) => (
-                "experiment_run",
-                v.run_id.to_string(),
-                v.revision_id.to_string(),
-            ),
             JournalPayload::WorkBindingRecorded(v) => (
                 "work_binding",
                 v.work_binding_revision_id.to_string(),
@@ -8107,22 +7975,6 @@ impl JournalAdmissionState {
                 row.row_id = format!("object:work:result_evidence:{revision}");
                 row
             }
-            JournalPayload::ExperimentRunRecorded(v) => {
-                let mut row = work_identity_row(
-                    kind,
-                    id,
-                    revision.clone(),
-                    v.execution_status.as_str(),
-                    None,
-                    Some(v.workstream_id.to_string()),
-                    None,
-                    None,
-                    payload,
-                    seq,
-                )?;
-                row.row_id = format!("object:work:experiment_run:{revision}");
-                row
-            }
             JournalPayload::WorkEpisodeRecorded(v) => {
                 let mut row = work_identity_row(
                     kind,
@@ -8152,10 +8004,11 @@ impl JournalAdmissionState {
         bindings: &BTreeMap<OperationId, (&WorkBindingRevision, &u64)>,
     ) -> Result<Option<evertrace_domain::query::QueryVerificationSource>, StoreError> {
         use evertrace_domain::{
-            semantic::{EvidenceCompleteness, ParserStatus, ResultScope, VerifierStatus},
-            work::{
-                AttemptVerification, RunContractValidity, RunExecutionStatus, RunObservability,
+            evidence::{
+                CaptureCompleteness, CorrelationStrength, NormalizationState, PairingState,
             },
+            semantic::{EvidenceCompleteness, ParserStatus, ResultScope, VerifierStatus},
+            work::AttemptVerification,
         };
         if !matches!(
             attempt.verification,
@@ -8177,7 +8030,8 @@ impl JournalAdmissionState {
             let Some((result, seq)) = selected else {
                 continue;
             };
-            if result.result_scope != ResultScope::Complete
+            if result.attempt_id != attempt.attempt_id
+                || result.result_scope != ResultScope::Complete
                 || result.completeness != EvidenceCompleteness::Complete
                 || result.parser_receipt.status != ParserStatus::Parsed
                 || result
@@ -8191,28 +8045,11 @@ impl JournalAdmissionState {
             {
                 continue;
             }
-            let Some((run, seq)) = self
-                .experiment_run_revisions
-                .get(&result.experiment_run_revision_id)
-            else {
-                continue;
-            };
-            if run.run_id != result.experiment_run_id
-                || run.attempt_id != Some(attempt.attempt_id)
-                || run.attempt_binding_status != AttemptBindingStatus::Resolved
-                || run.workstream_id != attempt.workstream_id
-                || run.strategy_contract_fingerprint != attempt.strategy_contract_fingerprint
-                || run.comparison_execution_binding.is_none()
-                || run.execution_status != RunExecutionStatus::Completed
-                || run.observability != RunObservability::Full
-                || run.contract_validity != RunContractValidity::Valid
-                || !self.scope_fact_visible(
-                    &JournalPayload::ExperimentRunRecorded(Box::new(run.clone())),
-                    *seq,
-                )?
-            {
-                continue;
-            }
+            let result_cas = result
+                .raw_cas_refs
+                .iter()
+                .map(|cas| hex(&cas.as_digest()))
+                .collect::<BTreeSet<_>>();
             for id in &attempt.work_binding_revision_refs {
                 let Some((pinned, _)) = self.work_bindings.get(id) else {
                     continue;
@@ -8227,7 +8064,6 @@ impl JournalAdmissionState {
                     || binding.primary_binding.workstream_id != Some(attempt.workstream_id)
                     || binding.primary_binding.episode_id != attempt.episode_id
                     || binding.primary_binding.attempt_id != Some(attempt.attempt_id)
-                    || binding.primary_binding.experiment_run_id != Some(run.run_id)
                     || !self.scope_fact_visible(
                         &JournalPayload::WorkBindingRecorded(Box::new((*binding).clone())),
                         **seq,
@@ -8235,10 +8071,52 @@ impl JournalAdmissionState {
                 {
                     continue;
                 }
-                let source = self.scope_experiment_source(evidence_lane, binding, run)?;
-                if let Some(operation_revision) = source.operation_revision
-                    && !source.receipt_refs.is_empty()
+                let Some((operation, _)) =
+                    self.operations
+                        .get(&binding.operation_id)
+                        .filter(|(operation, _)| {
+                            evidence_lane
+                                .operation_ids
+                                .contains(&operation.operation_id)
+                                && operation
+                                    .execution_lane_id
+                                    .is_none_or(|id| id == evidence_lane.execution_lane_id)
+                                && operation.pairing_state == PairingState::Paired
+                        })
+                else {
+                    continue;
+                };
+                if self
+                    .host_occurrences
+                    .get(&operation.host_occurrence_id)
+                    .is_none_or(|(occurrence, _)| {
+                        occurrence.correlation_strength != CorrelationStrength::Exact
+                            || occurrence.normalization_state
+                                == NormalizationState::NormalizationConflicted
+                            || occurrence.possible_duplicate_group_id.is_some()
+                    })
                 {
+                    continue;
+                }
+                let mut receipt_refs = Vec::new();
+                for obs_id in &operation.result_source_observation_refs {
+                    let Some((observation, _)) = self.source_observations.get(obs_id) else {
+                        continue;
+                    };
+                    if let Some((receipt, seq)) =
+                        self.source_receipts.get(&observation.source_receipt_ref)
+                        && receipt.capture_completeness == CaptureCompleteness::Complete
+                        && result_cas.contains(&receipt.cas_ref)
+                        && !self
+                            .capture_product_rows(vec![source_receipt_row(receipt, *seq)?])?
+                            .is_empty()
+                    {
+                        receipt_refs.push(receipt.source_receipt_id);
+                    }
+                }
+                receipt_refs.sort();
+                receipt_refs.dedup();
+                if !receipt_refs.is_empty() {
                     // The explicit decision is Attempt.verification. Parsed metrics
                     // and the receipt verifier only establish its observed provenance.
                     return Ok(Some(evertrace_domain::query::QueryVerificationSource {
@@ -8247,77 +8125,15 @@ impl JournalAdmissionState {
                         verification_lane_id: evidence_lane.execution_lane_id,
                         result_id: result.result_evidence_id,
                         result_revision_id: result.revision_id,
-                        run_revision_id: run.revision_id,
                         work_binding_revision_id: binding.work_binding_revision_id,
                         operation_id: binding.operation_id,
-                        operation_revision,
-                        receipt_refs: source.receipt_refs,
+                        operation_revision: operation.operation_revision,
+                        receipt_refs,
                     }));
                 }
             }
         }
         Ok(None)
-    }
-
-    fn scope_experiment_source(
-        &self,
-        lane: &ExecutionLane,
-        binding: &WorkBindingRevision,
-        run: &ExperimentRun,
-    ) -> Result<evertrace_domain::query::QueryExperimentSource, StoreError> {
-        let mut source = evertrace_domain::query::QueryExperimentSource {
-            work_binding_revision_id: binding.work_binding_revision_id,
-            operation_revision: None,
-            receipt_refs: Vec::new(),
-        };
-        // The canonical lane can own an Operation before its optional normalized
-        // back-link is reconciled. A conflicting back-link is never accepted.
-        let Some((operation, _)) =
-            self.operations
-                .get(&binding.operation_id)
-                .filter(|(operation, _)| {
-                    lane.operation_ids.contains(&operation.operation_id)
-                        && operation
-                            .execution_lane_id
-                            .is_none_or(|id| id == lane.execution_lane_id)
-                })
-        else {
-            return Ok(source);
-        };
-        source.operation_revision = Some(operation.operation_revision);
-        if operation.pairing_state != evertrace_domain::evidence::PairingState::Paired
-            || self.host_occurrences.get(&operation.host_occurrence_id).is_none_or(|(occurrence, _)| {
-                occurrence.correlation_strength != evertrace_domain::evidence::CorrelationStrength::Exact
-                    || occurrence.normalization_state == evertrace_domain::evidence::NormalizationState::NormalizationConflicted
-                    || occurrence.possible_duplicate_group_id.is_some()
-            })
-        {
-            return Ok(source);
-        }
-        let (references, observations) = if run.ended_at_us.is_some() {
-            (
-                &run.terminal_evidence_refs,
-                &operation.result_source_observation_refs,
-            )
-        } else {
-            (
-                &run.source_receipt_refs,
-                &operation.input_source_observation_refs,
-            )
-        };
-        for id in references {
-            if let Some((receipt, seq)) = self.source_receipts.get(id)
-                && receipt.capture_completeness
-                    == evertrace_domain::evidence::CaptureCompleteness::Complete
-                && observations.contains(&receipt.source_observation_id)
-                && !self
-                    .capture_product_rows(vec![source_receipt_row(receipt, *seq)?])?
-                    .is_empty()
-            {
-                source.receipt_refs.push(*id);
-            }
-        }
-        Ok(source)
     }
 
     fn scope_capture_context(
@@ -8634,26 +8450,6 @@ impl JournalAdmissionState {
         }
     }
 
-    fn inbox_runs(
-        &self,
-        deleted: &InboxDeletedProducts,
-    ) -> BTreeMap<ExperimentRunId, (&ExperimentRun, u64)> {
-        let mut runs = BTreeMap::new();
-        for (value, seq) in self.experiment_run_revisions.values() {
-            if !deleted.ids.revision_ids.contains(&value.revision_id)
-                && self.inbox_scope_visible(None, |c| c.references_run(value))
-                && runs.get(&value.run_id).is_none_or(
-                    |(prior, prior_seq): &(&ExperimentRun, u64)| {
-                        (prior.created_at_us, *prior_seq) < (value.created_at_us, *seq)
-                    },
-                )
-            {
-                runs.insert(value.run_id, (value, *seq));
-            }
-        }
-        runs
-    }
-
     fn inbox_result_visible(&self, value: &ResultEvidence, deleted: &InboxDeletedProducts) -> bool {
         !deleted.ids.revision_ids.contains(&value.revision_id)
             && self.inbox_scope_visible(None, |c| c.references_result(value))
@@ -8769,7 +8565,6 @@ impl JournalAdmissionState {
             }
         }
         let proof_after = negative_seq.max(review_seq);
-        let runs = self.inbox_runs(deleted);
         let mut replay = BTreeMap::new();
         let heads = negative_review_current_result_heads(
             self.result_evidence_revisions
@@ -8783,11 +8578,10 @@ impl JournalAdmissionState {
                 .get(&value.revision_id)
                 .ok_or(StoreError::StoreCorrupt)?
                 .1;
-            let run = runs.get(&value.experiment_run_id).copied();
             if negative_review_result_matches(
                 seq,
                 proof_after,
-                run.and_then(|(v, _)| v.attempt_id),
+                Some(value.attempt_id),
                 &usage.attempt_ids,
             ) {
                 replay.insert(value.result_evidence_id, (value, seq));
@@ -8812,12 +8606,6 @@ impl JournalAdmissionState {
             }
         }
         for (revision, (value, seq)) in results {
-            if let Some((run, run_seq)) = runs.get(&value.experiment_run_id).copied() {
-                facts
-                    .runs
-                    .entry(run.run_id)
-                    .or_insert_with(|| (run.clone(), run_seq));
-            }
             facts.results.insert(revision, value.clone());
             facts.result_seqs.insert(revision, seq);
         }
@@ -9828,7 +9616,6 @@ impl JournalAdmissionState {
             checkpoints: &self.checkpoints,
             corrections: &self.corrections,
             recovery_applications: &self.recovery_applications,
-            experiment_runs: &self.experiment_runs,
             work_artifacts: &self.work_artifacts,
             atoms: &self.atoms,
             atom_revisions: &self.atom_revisions,
@@ -9870,7 +9657,6 @@ impl JournalAdmissionState {
             recovery_request_revisions: &self.recovery_request_revisions,
             recovery_bundles: &self.recovery_bundles,
             recovery_application_revisions: &self.recovery_application_revisions,
-            experiment_run_revisions: &self.experiment_run_revisions,
             result_evidence_revisions: &self.result_evidence_revisions,
             artifact_revisions: &self.artifact_revisions,
             recall_ledger: &self.recall_ledger,
@@ -10659,23 +10445,12 @@ fn derive_repository_scope_purge_plan(
     }) {
         cross_scope_dependency = true;
     }
-    let target_runs = inputs
-        .experiment_run_revisions
-        .values()
-        .filter_map(|(run, _)| {
-            (target_workstreams.contains(&run.workstream_id)
-                || run
-                    .attempt_id
-                    .is_some_and(|id| target_attempts.contains(&id)))
-            .then_some(run.run_id)
-        })
-        .collect::<BTreeSet<_>>();
     let target_results = inputs
         .result_evidence_revisions
         .values()
         .filter_map(|(result, _)| {
-            target_runs
-                .contains(&result.experiment_run_id)
+            target_attempts
+                .contains(&result.attempt_id)
                 .then_some(result.result_evidence_id)
         })
         .collect::<BTreeSet<_>>();
@@ -10810,23 +10585,12 @@ fn derive_repository_scope_purge_plan(
                 .source_observation_refs
                 .iter()
                 .any(|id| target_observations.contains(id))
-    }) || inputs.experiment_run_revisions.values().any(|(run, _)| {
-        !target_runs.contains(&run.run_id)
-            && (target_snapshot_ids.contains(&run.code_snapshot_id)
-                || run
-                    .source_receipt_refs
-                    .iter()
-                    .any(|id| target_receipt_ids.contains(id))
-                || run
-                    .work_artifact_refs
-                    .iter()
-                    .any(|id| target_artifacts.contains(id)))
     }) || inputs
         .result_evidence_revisions
         .values()
         .any(|(result, _)| {
             !target_results.contains(&result.result_evidence_id)
-                && (target_runs.contains(&result.experiment_run_id)
+                && (target_attempts.contains(&result.attempt_id)
                     || result
                         .raw_artifact_refs
                         .iter()
@@ -11035,7 +10799,6 @@ fn derive_repository_scope_purge_plan(
     ])?;
     let affected_atom_count = bounded_aggregate_count(&[target_atom_ids.len()])?;
     let affected_procedure_count = bounded_aggregate_count(&[target_procedure_ids.len()])?;
-    let affected_experiment_run_count = bounded_aggregate_count(&[target_runs.len()])?;
     let affected_result_evidence_count = bounded_aggregate_count(&[target_results.len()])?;
     let affected_artifact_count = bounded_aggregate_count(&[target_artifacts.len()])?;
     let relationship_only_count = bounded_aggregate_count(&[
@@ -11072,7 +10835,6 @@ fn derive_repository_scope_purge_plan(
         competing_group_ids: target_competing_group_ids,
         episode_ids: target_episodes,
         episode_revision_ids: target_episode_revision_ids,
-        run_ids: target_runs,
         result_ids: target_results,
         artifact_ids: target_artifacts,
         recovery_request_ids: target_recovery_request_ids,
@@ -11118,7 +10880,6 @@ fn derive_repository_scope_purge_plan(
         affected_work_count,
         affected_atom_count,
         affected_procedure_count,
-        affected_experiment_run_count,
         affected_result_evidence_count,
         affected_artifact_count,
         affected_recovery_count,
@@ -11639,32 +11400,12 @@ impl RepositoryClosureKeys {
             || self.worktree_ids.contains(&value.worktree_instance_id)
     }
 
-    fn references_run(&self, value: &ExperimentRun) -> bool {
-        if self.repository_id.is_none() {
-            return false;
-        }
-        self.run_ids.contains(&value.run_id)
-            || self.workstream_ids.contains(&value.workstream_id)
-            || value
-                .attempt_id
-                .is_some_and(|id| self.attempt_ids.contains(&id))
-            || self.snapshot_ids.contains(&value.code_snapshot_id)
-            || value
-                .source_receipt_refs
-                .iter()
-                .any(|id| self.source_receipt_ids.contains(id))
-            || value
-                .work_artifact_refs
-                .iter()
-                .any(|id| self.artifact_ids.contains(id))
-    }
-
     fn references_result(&self, value: &ResultEvidence) -> bool {
         if self.repository_id.is_none() {
             return false;
         }
         self.result_ids.contains(&value.result_evidence_id)
-            || self.run_ids.contains(&value.experiment_run_id)
+            || self.attempt_ids.contains(&value.attempt_id)
             || value
                 .raw_artifact_refs
                 .iter()
@@ -11851,8 +11592,6 @@ impl RepositoryClosureKeys {
                     .iter()
                     .any(|id| self.atom_ids.contains(id)))
             }
-            Some("procedure_context_effect") => Ok(procedure_effect::restore(row)?
-                .is_some_and(|value| self.revision_ids.contains(&value.procedure_revision_id))),
             _ => Ok(false),
         }
     }
@@ -12038,9 +11777,6 @@ impl RepositoryClosureKeys {
                         .primary_binding
                         .workstream_id
                         .is_some_and(|id| self.workstream_ids.contains(&id))
-                    || value
-                        .experiment_run_id
-                        .is_some_and(|id| self.run_ids.contains(&id))
             }
             JournalPayload::WorkEpisodeRecorded(value) => self.references_episode(value),
             JournalPayload::WorkCheckpointRecorded(value) => {
@@ -12072,7 +11808,6 @@ impl RepositoryClosureKeys {
                         .contains(&value.target_worktree_instance_id)
                     || self.recovery_bundle_ids.contains(&value.recovery_bundle_id)
             }
-            JournalPayload::ExperimentRunRecorded(value) => self.references_run(value),
             JournalPayload::ResultEvidenceRecorded(value) => self.references_result(value),
             JournalPayload::WorkArtifactRecorded(value) => {
                 self.artifact_ids.contains(&value.work_artifact_id)
@@ -12104,10 +11839,6 @@ impl RepositoryClosureKeys {
                     || value
                         .active_worktree_snapshot_id
                         .is_some_and(|id| self.snapshot_ids.contains(&id))
-                    || value
-                        .running_experiment_refs
-                        .iter()
-                        .any(|id| self.run_ids.contains(id))
                     || value
                         .constraints
                         .iter()
@@ -12385,17 +12116,6 @@ fn other_live_source_observations(
                 .map(|receipt| receipt.result_source_observation_id),
         );
     }
-    for (run, _) in inputs.experiment_runs.values() {
-        for receipt_id in run
-            .source_receipt_refs
-            .iter()
-            .chain(&run.terminal_evidence_refs)
-        {
-            if let Some((receipt, _)) = inputs.source_receipts.get(receipt_id) {
-                refs.insert(receipt.source_observation_id);
-            }
-        }
-    }
     for (artifact, _) in inputs.work_artifacts.values() {
         refs.extend(artifact.revision.source_observation_refs.iter().copied());
     }
@@ -12496,8 +12216,6 @@ impl JournalAdmissionState {
         extend_keys!(self.episodes);
         extend_keys!(self.episode_revisions);
         refs.extend(self.checkpoints.keys().cloned());
-        extend_keys!(self.experiment_runs);
-        extend_keys!(self.experiment_run_revisions);
         extend_keys!(self.result_evidence);
         extend_keys!(self.result_evidence_revisions);
         extend_keys!(self.work_artifacts);
@@ -13119,12 +12837,6 @@ impl JournalAdmissionState {
         .map_err(|_| StoreError::InvalidInput)?;
         self.validate_procedure_usage_command(command.events().iter().map(|event| &event.payload))
             .map_err(|_| StoreError::InvalidInput)?;
-        autoresearch::validate_controlled_command(
-            self.controlled_run_admission(),
-            command.events().iter().map(|event| &event.payload),
-            false,
-            StoreError::InvalidInput,
-        )?;
         let command_payloads = command
             .events()
             .iter()
@@ -13442,12 +13154,6 @@ impl JournalAdmissionState {
                 .map(|(row, (payload, _, _))| (payload, row.source_kind)),
         )?;
         self.validate_procedure_usage_command(parsed.iter().map(|(payload, _, _)| payload))?;
-        autoresearch::validate_controlled_command(
-            self.controlled_run_admission(),
-            parsed.iter().map(|(payload, _, _)| payload),
-            true,
-            StoreError::StoreCorrupt,
-        )?;
         let command_payloads = parsed
             .iter()
             .map(|(payload, _, _)| payload)
@@ -14032,11 +13738,6 @@ impl JournalAdmissionState {
                 } else {
                     None
                 }
-            },
-            |id| {
-                self.experiment_run_revisions
-                    .get(id)
-                    .map(|(value, _)| value)
             },
         )
     }
@@ -14975,16 +14676,6 @@ impl JournalAdmissionState {
                     StoreError::StoreCorrupt,
                 )?
             }
-            JournalPayload::ExperimentRunRecorded(value) => {
-                save_map!(experiment_runs, value.run_id; experiment_run_revisions, value.revision_id);
-                record_run(
-                    &mut self.experiment_runs,
-                    Some(&mut self.experiment_run_revisions),
-                    *value,
-                    seq,
-                    StoreError::StoreCorrupt,
-                )?
-            }
             JournalPayload::ResultEvidenceRecorded(value) => {
                 save_map!(
                     result_evidence, value.result_evidence_id;
@@ -15181,7 +14872,6 @@ impl JournalAdmissionState {
             &self.attempts,
             &self.competing_groups,
             &self.episodes,
-            &self.experiment_runs,
         )?;
         validate_attempt_relations(
             &self.attempts,
@@ -15236,17 +14926,13 @@ impl JournalAdmissionState {
             attempt_revisions: &self.attempt_revisions,
             competing_group_revisions: &self.competing_group_revisions,
         })?;
-        autoresearch::validate_relations(autoresearch::AutoresearchRelationInputs {
-            runs: &self.experiment_runs,
-            run_revisions: &self.experiment_run_revisions,
+        artifact::validate_relations(artifact::ArtifactRelationInputs {
             results: &self.result_evidence,
             artifacts: &self.work_artifacts,
             attempts: &self.attempts,
             tasks: &self.tasks,
-            workstreams: &self.workstreams,
             operations: &self.operations,
             episodes: &self.episodes,
-            snapshots: &self.worktree_snapshots,
             repositories: &self.repositories,
             worktrees: &self.worktrees,
             source_receipts: &self.source_receipts,
@@ -16112,13 +15798,6 @@ fn apply_event(
             row.seq,
             StoreError::StoreCorrupt,
         )?,
-        JournalPayload::ExperimentRunRecorded(value) => record_run(
-            &mut state.experiment_runs,
-            Some(&mut state.experiment_run_revisions),
-            *value,
-            row.seq,
-            StoreError::StoreCorrupt,
-        )?,
         JournalPayload::ResultEvidenceRecorded(value) => record_result(
             &mut state.result_evidence,
             Some(&mut state.result_evidence_revisions),
@@ -16963,7 +16642,6 @@ fn validate_work_binding_relations(
     attempts: &BTreeMap<AttemptId, (Attempt, u64)>,
     groups: &BTreeMap<CompetingAttemptGroupId, (CompetingAttemptGroup, u64)>,
     episodes: &BTreeMap<WorkEpisodeId, (WorkEpisode, u64)>,
-    runs: &BTreeMap<ExperimentRunId, (ExperimentRun, u64)>,
 ) -> Result<(), StoreError> {
     current_binding_lineage(bindings.values().map(|(binding, _)| binding))?;
     for (binding, _) in bindings.values() {
@@ -17042,22 +16720,6 @@ fn validate_work_binding_relations(
                         return Err(StoreError::StoreCorrupt);
                     }
                 }
-                if let Some(run_id) = binding.primary_binding.experiment_run_id {
-                    let run = &runs.get(&run_id).ok_or(StoreError::StoreCorrupt)?.0;
-                    let run_attempt_id = run.attempt_id.ok_or(StoreError::StoreCorrupt)?;
-                    let attempt = &attempts
-                        .get(&run_attempt_id)
-                        .ok_or(StoreError::StoreCorrupt)?
-                        .0;
-                    if binding.assignment_status != AssignmentStatus::Resolved
-                        || binding.primary_binding.attempt_id != Some(run_attempt_id)
-                        || run.workstream_id != workstream_id
-                        || attempt.task_id != task_id
-                        || attempt.workstream_id != workstream_id
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                }
             }
             (None, None) => {
                 if binding.assignment_status == AssignmentStatus::Resolved {
@@ -17075,7 +16737,6 @@ fn derive_competing_selected_evidence<'a>(
     mut integration: impl FnMut(&IntegrationEventId) -> Option<&'a IntegrationEvent>,
     mut result: impl FnMut(&ResultEvidenceId) -> Option<&'a ResultEvidence>,
     mut result_revision: impl FnMut(&RevisionId) -> Option<&'a ResultEvidence>,
-    mut run: impl FnMut(&RevisionId) -> Option<&'a ExperimentRun>,
 ) -> Option<Vec<String>> {
     if attempt.adoption_status != AttemptAdoptionStatus::Integrated
         || attempt.verification != AttemptVerification::Passed
@@ -17097,18 +16758,6 @@ fn derive_competing_selected_evidence<'a>(
         return None;
     }
 
-    // A passed check on the source revision (or any other snapshot) is not
-    // acceptance of the Git merge destination. Patch transfers keep their
-    // separate equivalence/revalidation contract.
-    let git_destinations = integrations
-        .iter()
-        .filter(|event| event.kind.ancestry_based())
-        .map(|event| event.destination_snapshot_id)
-        .collect::<BTreeSet<_>>();
-    let has_patch_transfer = integrations
-        .iter()
-        .any(|event| !event.kind.ancestry_based());
-    let mut verified_destinations = BTreeSet::new();
     let mut result_refs = BTreeSet::new();
     for reference in &attempt.parent_verification_refs {
         // A logical Result ID binds its current revision; a pinned revision UUID must be read exact.
@@ -17123,6 +16772,7 @@ fn derive_competing_selected_evidence<'a>(
             continue;
         };
         if result.validate().is_err()
+            || result.attempt_id != attempt.attempt_id
             || result.result_scope != ResultScope::Complete
             || result.completeness != EvidenceCompleteness::Complete
             || result.parser_receipt.status != ParserStatus::Parsed
@@ -17133,29 +16783,7 @@ fn derive_competing_selected_evidence<'a>(
         {
             continue;
         }
-        let Some(run) = run(&result.experiment_run_revision_id) else {
-            continue;
-        };
-        if run.validate().is_err()
-            || run.revision_id != result.experiment_run_revision_id
-            || run.run_id != result.experiment_run_id
-            || run.attempt_binding_status != AttemptBindingStatus::Resolved
-            || run.attempt_id != Some(attempt.attempt_id)
-            || run.observability != RunObservability::Full
-            || run.execution_status != RunExecutionStatus::Completed
-            || run.contract_validity != RunContractValidity::Valid
-            || run.workstream_id != attempt.workstream_id
-            || run.strategy_contract_fingerprint != attempt.strategy_contract_fingerprint
-        {
-            continue;
-        }
-        let verifies_git_destination = git_destinations.contains(&run.code_snapshot_id);
-        if verifies_git_destination {
-            verified_destinations.insert(run.code_snapshot_id);
-        }
-        if verifies_git_destination || has_patch_transfer {
-            result_refs.insert(reference.clone());
-        }
+        result_refs.insert(reference.clone());
     }
     if result_refs.is_empty() {
         return None;
@@ -17163,10 +16791,6 @@ fn derive_competing_selected_evidence<'a>(
 
     let mut refs = integrations
         .into_iter()
-        .filter(|event| {
-            !event.kind.ancestry_based()
-                || verified_destinations.contains(&event.destination_snapshot_id)
-        })
         .map(|event| event.integration_event_id.to_string())
         .chain(result_refs)
         .collect::<Vec<_>>();
@@ -17203,7 +16827,6 @@ fn canonical_mark_new_attempt_child(
         worktree_instance_ids: source.worktree_instance_ids.clone(),
         execution_lane_ids: Vec::new(),
         competing_group_ids: Vec::new(),
-        experiment_run_ids: Vec::new(),
         execution_status: AttemptExecutionStatus::Proposed,
         adoption_status: AttemptAdoptionStatus::None,
         verification: AttemptVerification::Unverified,
@@ -17870,9 +17493,8 @@ impl ReducerState {
             &self.recovery_application_revisions,
             StoreError::StoreCorrupt,
         )?;
-        autoresearch::rebuild_runs(&mut self.experiment_runs, &self.experiment_run_revisions)?;
-        autoresearch::rebuild_results(&mut self.result_evidence, &self.result_evidence_revisions)?;
-        autoresearch::rebuild_artifacts(&mut self.work_artifacts, &self.artifact_revisions)?;
+        artifact::rebuild_results(&mut self.result_evidence, &self.result_evidence_revisions)?;
+        artifact::rebuild_artifacts(&mut self.work_artifacts, &self.artifact_revisions)?;
         semantic::rebuild_atoms(&mut self.atoms, &self.atom_revisions)?;
         semantic::rebuild_proposals(&mut self.proposals, &self.proposal_revisions)?;
         self.procedure.rebuild()?;
@@ -17939,9 +17561,6 @@ impl ReducerState {
                 continue;
             }
             if synthesis::restore_wiki_projection(row)?.is_some() {
-                continue;
-            }
-            if procedure_effect::restore(row)?.is_some() {
                 continue;
             }
             if let Some(need) = recall_ledger::need(row)? {
@@ -18792,25 +18411,6 @@ impl ReducerState {
                 )?;
                 false
             }
-            JournalPayload::ExperimentRunRecorded(value) => {
-                let value = *value;
-                let mut normalized = row.clone();
-                normalized.row_id = format!("object:work:experiment_run:{}", value.run_id);
-                require_work_identity_row(
-                    &normalized,
-                    "experiment_run",
-                    &value.run_id.to_string(),
-                    &value.revision_id.to_string(),
-                    None,
-                    Some(&value.workstream_id.to_string()),
-                    None,
-                    None,
-                    value.execution_status.as_str(),
-                )?;
-                self.experiment_run_revisions
-                    .insert(value.revision_id, (value, row.source_event_seq))
-                    .is_some()
-            }
             JournalPayload::ResultEvidenceRecorded(value) => {
                 let value = *value;
                 let mut normalized = row.clone();
@@ -19023,14 +18623,6 @@ impl ReducerState {
             self.procedure
                 .rows(PROJECTION_GENERATION, &self.scenario_core)?,
         );
-        rows.extend(self.procedure.effect_rows(
-            &self.episode_revisions,
-            &self.worktree_snapshots,
-            &self.worktrees,
-            &self.result_evidence_revisions,
-            &self.artifact_revisions,
-            PROJECTION_GENERATION,
-        )?);
         rows.extend(self.scenario_core.rows(
             &self.atom_revisions,
             &conflicted,
@@ -19406,9 +18998,6 @@ impl ReducerState {
             self.recovery_bundles,
             self.recovery_application_revisions,
         )?);
-        for (value, seq) in self.experiment_run_revisions.into_values() {
-            rows.push(experiment_run_row(value, seq)?);
-        }
         for (value, seq) in self.result_evidence_revisions.into_values() {
             rows.push(result_evidence_row(value, seq)?);
         }
@@ -19657,7 +19246,6 @@ impl ReducerState {
             &self.attempts,
             &self.competing_groups,
             &self.episodes,
-            &self.experiment_runs,
         )?;
         validate_attempt_relations(
             &self.attempts,
@@ -19712,17 +19300,13 @@ impl ReducerState {
             attempt_revisions: &self.attempt_revisions,
             competing_group_revisions: &self.competing_group_revisions,
         })?;
-        autoresearch::validate_relations(autoresearch::AutoresearchRelationInputs {
-            runs: &self.experiment_runs,
-            run_revisions: &self.experiment_run_revisions,
+        artifact::validate_relations(artifact::ArtifactRelationInputs {
             results: &self.result_evidence,
             artifacts: &self.work_artifacts,
             attempts: &self.attempts,
             tasks: &self.tasks,
-            workstreams: &self.workstreams,
             operations: &self.operations,
             episodes: &self.episodes,
-            snapshots: &self.worktree_snapshots,
             repositories: &self.repositories,
             worktrees: &self.worktrees,
             source_receipts: &self.source_receipts,
@@ -19814,8 +19398,6 @@ impl ReducerState {
             recovery_bundles: self.recovery_bundles.clone(),
             recovery_applications: self.recovery_applications.clone(),
             recovery_application_revisions: self.recovery_application_revisions.clone(),
-            experiment_runs: self.experiment_runs.clone(),
-            experiment_run_revisions: self.experiment_run_revisions.clone(),
             result_evidence: self.result_evidence.clone(),
             result_evidence_revisions: self.result_evidence_revisions.clone(),
             work_artifacts: self.work_artifacts.clone(),
@@ -20125,24 +19707,6 @@ fn evidence_object_row_fields(fields: EvidenceRowFields, source_event_seq: u64) 
         source_event_seq,
         projection_generation: PROJECTION_GENERATION,
     }
-}
-
-fn experiment_run_row(value: ExperimentRun, seq: u64) -> Result<ObjectRow, StoreError> {
-    let revision = value.revision_id;
-    let mut row = work_identity_row(
-        "experiment_run",
-        value.run_id.to_string(),
-        revision.to_string(),
-        value.execution_status.as_str(),
-        None,
-        Some(value.workstream_id.to_string()),
-        None,
-        None,
-        &JournalPayload::ExperimentRunRecorded(Box::new(value)),
-        seq,
-    )?;
-    row.row_id = format!("object:work:experiment_run:{revision}");
-    Ok(row)
 }
 
 fn result_evidence_row(value: ResultEvidence, seq: u64) -> Result<ObjectRow, StoreError> {
@@ -20823,7 +20387,6 @@ impl ProjectionWorker {
                     recall: true,
                     core: true,
                     wiki: true,
-                    procedure_effect: true,
                     all: true,
                 },
                 None,
@@ -20927,15 +20490,6 @@ impl ProjectionWorker {
         })?;
         let reconcile_recall = reconcile_core;
         let reconcile_wiki = reconcile_core;
-        let reconcile_procedure_effect = delta.iter().any(|row| {
-            matches!(
-                row.event_type.as_str(),
-                "procedure_usage_recorded_v1"
-                    | "procedure_negative_evidence_recorded_v1"
-                    | "procedure_negative_review_recorded_v1"
-                    | "worktree_snapshot_recorded_v1"
-            )
-        });
         let reconcile_all = delta.iter().try_fold(false, |reconcile, row| {
             if row.event_type == "object_deletion_ledger_recorded_v1" {
                 return Ok::<_, StoreError>(true);
@@ -20982,11 +20536,8 @@ impl ProjectionWorker {
             }
             state.validate_evidence_relations()?;
         }
-        let ordinary_upsert = !reconcile_all
-            && !reconcile_recall
-            && !reconcile_core
-            && !reconcile_wiki
-            && !reconcile_procedure_effect;
+        let ordinary_upsert =
+            !reconcile_all && !reconcile_recall && !reconcile_core && !reconcile_wiki;
         let direct_facts = return_current_facts
             && !reconcile_all
             && source_facts.is_some_and(|facts| {
@@ -21008,7 +20559,6 @@ impl ProjectionWorker {
                 reconcile_recall,
                 reconcile_core,
                 reconcile_wiki,
-                reconcile_procedure_effect,
                 None,
             );
             changed.extend(facts.source_rows_after(checkpoint_frontier)?);
@@ -21022,7 +20572,6 @@ impl ProjectionWorker {
                     recall: reconcile_recall,
                     core: reconcile_core,
                     wiki: reconcile_wiki,
-                    procedure_effect: reconcile_procedure_effect,
                     all: false,
                 },
                 Some(checkpoint_frontier),
@@ -21076,7 +20625,6 @@ impl ProjectionWorker {
                 reconcile_recall,
                 reconcile_core,
                 reconcile_wiki,
-                reconcile_procedure_effect,
                 source_facts
                     .filter(|_| ordinary_upsert)
                     .map(|_| checkpoint_frontier),
@@ -21093,7 +20641,6 @@ impl ProjectionWorker {
                 recall: reconcile_recall,
                 core: reconcile_core,
                 wiki: reconcile_wiki,
-                procedure_effect: reconcile_procedure_effect,
                 all: reconcile_all,
             },
             source_facts.map(|_| checkpoint_frontier),
@@ -21267,7 +20814,6 @@ impl ProjectionWorker {
                 recall: true,
                 core: true,
                 wiki: true,
-                procedure_effect: true,
                 all: true,
             },
             None,
@@ -21484,7 +21030,6 @@ fn incremental_changed_rows(
     reconcile_recall: bool,
     reconcile_core: bool,
     reconcile_wiki: bool,
-    reconcile_procedure_effect: bool,
     source_prefix_checkpoint: Option<u64>,
 ) -> Vec<ObjectRow> {
     expected
@@ -21507,8 +21052,6 @@ fn incremental_changed_rows(
                     && row.object_kind.as_deref() == Some(scenario_core::CORE_PROJECTION_KIND)
                 || reconcile_wiki
                     && row.object_kind.as_deref() == Some(synthesis::WIKI_PROJECTION_KIND)
-                || reconcile_procedure_effect
-                    && row.object_kind.as_deref() == Some("procedure_context_effect")
                 || current_by_id.get(row.row_id.as_str()).copied() != Some(*row)
         })
         .cloned()
@@ -21554,9 +21097,9 @@ mod tests {
         },
         ids::{
             AttemptId, CaptureOutageIntervalId, CasId, CommandId, CompetingAttemptGroupId,
-            ExecutionLaneId, ExperimentRunId, HostOccurrenceId, IntegrationEventId, JobId,
-            OperationId, ResultEvidenceId, SourceObservationId, SourceReceiptId, TaskId,
-            WorkstreamId, WorktreeId, WorktreeSnapshotId,
+            ExecutionLaneId, HostOccurrenceId, IntegrationEventId, JobId, OperationId,
+            ResultEvidenceId, SourceObservationId, SourceReceiptId, TaskId, WorkstreamId,
+            WorktreeId, WorktreeSnapshotId,
         },
         repository::{
             FilesystemIdentity, GitObjectFormat, GitRegistrationState, IntegrationKind,
@@ -21564,13 +21107,10 @@ mod tests {
         },
         semantic::{MetricValue, ParserReceipt, VerifierReceipt},
         work::{
-            AdmissionFailureObservability, AttemptAdoptionStatus, AttemptBindingStatus,
-            AttemptExecutionStatus, AttemptLifecycleStatus, AttemptOutcomeState,
-            AttemptVerification, ComparisonExecutionBinding, CompetingConflictKind,
-            CompetingResolutionStatus, ContractField, LaneLifecycleEvidence, LivenessState,
-            MetricDirection, MultiCasMetricPolicy, PrimaryWorkBinding, RunContractValidity,
-            RunExecutionStatus, RunObservability, RunOrigin, SeedPolicy, StrategyContract,
-            VariableDeclaration,
+            AdmissionFailureObservability, AttemptAdoptionStatus, AttemptExecutionStatus,
+            AttemptLifecycleStatus, AttemptOutcomeState, AttemptVerification,
+            CompetingConflictKind, CompetingResolutionStatus, LaneLifecycleEvidence, LivenessState,
+            PrimaryWorkBinding, StrategyContract,
         },
     };
 
@@ -22568,8 +22108,6 @@ mod tests {
         let group_id = CompetingAttemptGroupId::new_v7();
         let attempt_id = AttemptId::new_v7();
         let integration_id = IntegrationEventId::new_v7();
-        let run_id = ExperimentRunId::new_v7();
-        let run_revision_id = RevisionId::new_v7();
         let result_id = ResultEvidenceId::new_v7();
         let result_revision_id = RevisionId::new_v7();
         let workstream_id = WorkstreamId::new_v7();
@@ -22585,7 +22123,6 @@ mod tests {
             worktree_instance_ids: Vec::new(),
             execution_lane_ids: Vec::new(),
             competing_group_ids: vec![group_id],
-            experiment_run_ids: Vec::new(),
             execution_status: AttemptExecutionStatus::Proposed,
             adoption_status: AttemptAdoptionStatus::Integrated,
             verification: AttemptVerification::Passed,
@@ -22625,7 +22162,6 @@ mod tests {
         };
         attempt.strategy_contract_fingerprint = attempt.strategy_contract.fingerprint().unwrap();
         attempt.validate().unwrap();
-        let strategy_fingerprint = attempt.strategy_contract_fingerprint;
         let integration = IntegrationEvent {
             integration_event_id: integration_id,
             repository_instance_id: RepositoryId::new_v7(),
@@ -22643,84 +22179,12 @@ mod tests {
             assessment: LineageAssessment::Proven,
         };
         integration.validate().unwrap();
-        let source_receipt_id = SourceReceiptId::from_digest([1; 32]);
-        let terminal_receipt_id = SourceReceiptId::from_digest([2; 32]);
-        let declaration_revision_id = RevisionId::new_v7();
-        let mut run = ExperimentRun {
-            run_id,
-            revision_id: run_revision_id,
-            parent_revision_id: Some(declaration_revision_id),
-            workstream_id,
-            attempt_id: Some(attempt_id),
-            attempt_binding_status: AttemptBindingStatus::Resolved,
-            strategy_contract_fingerprint: strategy_fingerprint,
-            origin: RunOrigin::Local,
-            external_system_id: None,
-            external_run_key: None,
-            source_receipt_refs: vec![source_receipt_id],
-            observability: RunObservability::Full,
-            execution_status: RunExecutionStatus::Completed,
-            contract_validity: RunContractValidity::Valid,
-            experiment_contract_fingerprint: [0; 32],
-            code_snapshot_id: WorktreeSnapshotId::new_v7(),
-            data_fingerprint: "data:test".into(),
-            normalized_config: Vec::<ContractField>::new(),
-            variable_declaration: VariableDeclaration::default(),
-            comparison_key: [0; 32],
-            seed_policy: SeedPolicy::Unspecified,
-            seed_values: Vec::new(),
-            nondeterministic: false,
-            metric_definition: "score".into(),
-            metric_extractor_version: "test-v1".into(),
-            multi_cas_metric_policy: MultiCasMetricPolicy::RejectMultipleParsed,
-            environment_fingerprint: "environment:test".into(),
-            comparison_execution_binding: Some(ComparisonExecutionBinding {
-                binding_version: 1,
-                toolchain_revision: "rust-1.97.1".into(),
-                model_revision: "model-v1".into(),
-                harness_revision: "harness-v1".into(),
-                algorithm_revision: "algorithm-v1".into(),
-                budget: 100,
-                procedure_exposure_revision_id: None,
-                metric_direction: MetricDirection::HigherIsBetter,
-                metric_unit: "score".into(),
-                positive_delta_threshold: "0.05".into(),
-                negative_delta_threshold: "0.03".into(),
-            }),
-            work_artifact_refs: Vec::new(),
-            terminal_evidence_refs: vec![terminal_receipt_id],
-            created_at_us: 1,
-            started_at_us: Some(1),
-            ended_at_us: Some(2),
-        };
-        run.experiment_contract_fingerprint = run.recompute_exact_contract_fingerprint().unwrap();
-        run.comparison_key = run.recompute_comparison_key().unwrap();
-        run.validate().unwrap();
-        let mut declaration = run.clone();
-        declaration.revision_id = declaration_revision_id;
-        declaration.parent_revision_id = None;
-        declaration.observability = RunObservability::Declared;
-        declaration.execution_status = RunExecutionStatus::Unknown;
-        declaration.contract_validity = RunContractValidity::Unknown;
-        declaration.terminal_evidence_refs.clear();
-        declaration.ended_at_us = None;
-        declaration.validate().unwrap();
-        declaration.validate_successor(&run).unwrap();
-        let mut run_successor = run.clone();
-        run_successor.revision_id = RevisionId::new_v7();
-        run_successor.parent_revision_id = Some(run.revision_id);
-        run_successor
-            .source_receipt_refs
-            .push(SourceReceiptId::from_digest([3; 32]));
-        run_successor.source_receipt_refs.sort();
-        run.validate_successor(&run_successor).unwrap();
         let cas_id = CasId::from_digest([6; 32]);
         let result = ResultEvidence {
             result_evidence_id: result_id,
             revision_id: result_revision_id,
             parent_revision_id: None,
-            experiment_run_id: run_id,
-            experiment_run_revision_id: run_revision_id,
+            attempt_id,
             result_scope: ResultScope::Complete,
             raw_artifact_refs: Vec::new(),
             raw_cas_refs: vec![cas_id],
@@ -22750,46 +22214,16 @@ mod tests {
         let repository_id = RepositoryId::new_v7();
         let closure = RepositoryClosureKeys {
             repository_id: Some(repository_id),
-            snapshot_ids: BTreeSet::from([run.code_snapshot_id]),
-            source_receipt_ids: BTreeSet::from([source_receipt_id]),
             artifact_ids: BTreeSet::from([referenced_artifact_id]),
             ..RepositoryClosureKeys::default()
         };
-        let mut run_by_snapshot = run.clone();
-        run_by_snapshot.source_receipt_refs = vec![SourceReceiptId::from_digest([4; 32])];
-        run_by_snapshot.work_artifact_refs.clear();
-        run_by_snapshot.experiment_contract_fingerprint = run_by_snapshot
-            .recompute_exact_contract_fingerprint()
-            .unwrap();
-        run_by_snapshot.comparison_key = run_by_snapshot.recompute_comparison_key().unwrap();
-        run_by_snapshot.validate().unwrap();
-        let mut run_by_receipt = run.clone();
-        run_by_receipt.code_snapshot_id = WorktreeSnapshotId::new_v7();
-        run_by_receipt.work_artifact_refs.clear();
-        run_by_receipt.experiment_contract_fingerprint = run_by_receipt
-            .recompute_exact_contract_fingerprint()
-            .unwrap();
-        run_by_receipt.comparison_key = run_by_receipt.recompute_comparison_key().unwrap();
-        run_by_receipt.validate().unwrap();
-        let mut run_with_artifact = run.clone();
-        run_with_artifact.code_snapshot_id = WorktreeSnapshotId::new_v7();
-        run_with_artifact.source_receipt_refs = vec![SourceReceiptId::from_digest([5; 32])];
-        run_with_artifact.work_artifact_refs = vec![referenced_artifact_id];
-        run_with_artifact.experiment_contract_fingerprint = run_with_artifact
-            .recompute_exact_contract_fingerprint()
-            .unwrap();
-        run_with_artifact.comparison_key = run_with_artifact.recompute_comparison_key().unwrap();
-        run_with_artifact.validate().unwrap();
         let mut result_with_artifact = result.clone();
         result_with_artifact.raw_artifact_refs = vec![referenced_artifact_id];
         result_with_artifact.parser_receipt.input_artifact_refs = vec![referenced_artifact_id];
         result_with_artifact.validate().unwrap();
-        let successors = [
-            JournalPayload::ExperimentRunRecorded(Box::new(run_by_snapshot)),
-            JournalPayload::ExperimentRunRecorded(Box::new(run_by_receipt)),
-            JournalPayload::ExperimentRunRecorded(Box::new(run_with_artifact)),
-            JournalPayload::ResultEvidenceRecorded(Box::new(result_with_artifact)),
-        ];
+        let successors = [JournalPayload::ResultEvidenceRecorded(Box::new(
+            result_with_artifact,
+        ))];
         let mut admission = JournalAdmissionState::default();
         admission.repository_closures.insert(repository_id, closure);
         for successor in &successors {
@@ -22852,18 +22286,6 @@ mod tests {
         state
             .integration_events
             .insert(integration_id, (integration.clone(), 1));
-        state
-            .experiment_runs
-            .insert(run_id, (run_successor.clone(), 2));
-        state
-            .experiment_run_revisions
-            .insert(declaration.revision_id, (declaration, 1));
-        state
-            .experiment_run_revisions
-            .insert(run.revision_id, (run.clone(), 2));
-        state
-            .experiment_run_revisions
-            .insert(run_successor.revision_id, (run_successor, 3));
         state.result_evidence.insert(result_id, (result.clone(), 1));
         state
             .result_evidence_revisions
@@ -22911,14 +22333,12 @@ mod tests {
         );
         let attempt_payload = JournalPayload::AttemptRecorded(Box::new(attempt));
         let integration_payload = JournalPayload::IntegrationEventRecorded(Box::new(integration));
-        let run_payload = JournalPayload::ExperimentRunRecorded(Box::new(run));
         let result_payload = JournalPayload::ResultEvidenceRecorded(Box::new(result));
         assert_eq!(
             empty.validate_competing_selected_command(
                 [
                     (&attempt_payload, SourceKind::System),
                     (&integration_payload, SourceKind::System),
-                    (&run_payload, SourceKind::System),
                     (&result_payload, SourceKind::System),
                     (&selected_payload, SourceKind::Manual),
                 ],
@@ -22989,27 +22409,11 @@ mod tests {
         };
 
         assert_eq!(
-            incremental_changed_rows(
-                &expected.rows,
-                &current_by_id,
-                false,
-                false,
-                false,
-                false,
-                None,
-            ),
+            incremental_changed_rows(&expected.rows, &current_by_id, false, false, false, None,),
             vec![expected.rows[0].clone()]
         );
         assert_eq!(
-            incremental_changed_rows(
-                &expected.rows,
-                &current_by_id,
-                true,
-                false,
-                false,
-                false,
-                None,
-            ),
+            incremental_changed_rows(&expected.rows, &current_by_id, true, false, false, None,),
             expected.rows
         );
     }
@@ -23871,7 +23275,6 @@ mod tests {
             recall: true,
             core: true,
             wiki: true,
-            procedure_effect: true,
             all: true,
         }
     }

@@ -6,7 +6,7 @@ use std::{
 use crate::{
     JournalPayload, StoreError,
     relations::{
-        AttemptRelationKind, AutoresearchRelationKind, CaptureRelationKind, EpisodeRelationKind,
+        ArtifactRelationKind, AttemptRelationKind, CaptureRelationKind, EpisodeRelationKind,
         OperationBurstRelationKind, PhysicalRelationKind, RecoveryRelationKind,
         RelationProjectionRow, RepositoryRelationKind, SegmentationCorrectionRelationKind,
         SemanticRelationKind, WorkBindingRelationKind, WorkIdentityRelationKind,
@@ -315,29 +315,19 @@ pub(super) fn add_recovery(
         ));
     }
 }
-pub(super) fn add_autoresearch(
+pub(super) fn add_artifact(
     out: &mut BTreeSet<RelationProjectionRow>,
-    rows: Vec<crate::relations::AutoresearchRelationRow>,
+    rows: Vec<crate::relations::ArtifactRelationRow>,
     endpoint_seqs: &BTreeMap<String, u64>,
 ) {
     for row in rows {
         let kind = match row.kind {
-            AutoresearchRelationKind::RunToWorkstream => "run_to_workstream",
-            AutoresearchRelationKind::RunToAttempt => "run_to_attempt",
-            AutoresearchRelationKind::RunToArtifact => "run_to_artifact",
-            AutoresearchRelationKind::ResultProducedByRun => "result_produced_by_run",
-            AutoresearchRelationKind::ResultToRawArtifact => "result_to_raw_artifact",
-            AutoresearchRelationKind::ArtifactProducedByOperation => {
-                "artifact_produced_by_operation"
-            }
-            AutoresearchRelationKind::ArtifactProducedByRun => "artifact_produced_by_run",
-            AutoresearchRelationKind::ArtifactProducedByEpisode => "artifact_produced_by_episode",
-            AutoresearchRelationKind::ArtifactConsumedByOperation => {
-                "artifact_consumed_by_operation"
-            }
-            AutoresearchRelationKind::ArtifactConsumedByRun => "artifact_consumed_by_run",
-            AutoresearchRelationKind::ArtifactConsumedByEpisode => "artifact_consumed_by_episode",
-            AutoresearchRelationKind::ArtifactRevisionSuccessor => "artifact_revision_successor",
+            ArtifactRelationKind::ResultToRawArtifact => "result_to_raw_artifact",
+            ArtifactRelationKind::ArtifactProducedByOperation => "artifact_produced_by_operation",
+            ArtifactRelationKind::ArtifactProducedByEpisode => "artifact_produced_by_episode",
+            ArtifactRelationKind::ArtifactConsumedByOperation => "artifact_consumed_by_operation",
+            ArtifactRelationKind::ArtifactConsumedByEpisode => "artifact_consumed_by_episode",
+            ArtifactRelationKind::ArtifactRevisionSuccessor => "artifact_revision_successor",
         };
         out.insert(RelationProjectionRow::edge(
             kind,
@@ -430,7 +420,6 @@ pub(super) fn update_capture_relations(
             || crate::projections::recall_need(row)?.is_some()
             || crate::projections::l3_core_projection(row)?.is_some()
             || crate::projections::wiki_projection(row)?.is_some()
-            || crate::projections::procedure_context_effect(row)?.is_some()
             || crate::session_import::restore_current(row)?.is_some()
         {
             continue;

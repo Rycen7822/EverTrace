@@ -1,10 +1,12 @@
 //! S12 Task/Workstream command and derived-state facade.
 
+pub mod artifact;
 pub mod attempt;
 pub mod episode;
 pub mod task;
 pub mod workstream;
 
+pub use artifact::{ArtifactError, ArtifactService};
 pub use episode::{
     activate_episode, close_episode_and_optionally_open, confirm_episode_boundary,
     link_attempt_to_episode, new_episode, next_episode, record_episode_correction, save_checkpoint,
