@@ -44,9 +44,9 @@ Effective-config output reads disk; doctor health/current diagnostics come from 
 
 ## 编译、内存与磁盘 / Builds, RAM and disk
 
-找不到 `protoc`：安装 Protocol Buffers 编译器并确保 Cargo 能在 PATH 找到；不要仅因此更新 LanceDB 或 Cargo.lock。编译器/linker 被 kill 或 WSL 崩溃时，先看系统 OOM 记录和可用资源，再用单 job、禁用 incremental 和串行测试。不能把“再试一次”当成资源修复。
+离线或定制构建若需指定本地 `libzvec_c_api.so`，设置 `ZVEC_LIB_DIR` 并配合 `ZVEC_AUTO_BUILD=0`；不要借此随意升级 `Cargo.lock`。编译器/linker 被 kill 或 WSL 崩溃时，先看系统 OOM 记录和可用资源，再用单 job、禁用 incremental 和串行测试。不能把“再试一次”当成资源修复。
 
-For missing `protoc`, install the compiler and ensure Cargo can locate it; do not update LanceDB/Cargo.lock as a workaround. If compilation/linking is killed or WSL crashes, inspect OOM/resource evidence first, then use one build job, no incremental compilation and serial tests. A retry alone is not a resource fix.
+For offline or custom builds supplying a local `libzvec_c_api.so`, set `ZVEC_LIB_DIR` with `ZVEC_AUTO_BUILD=0`; do not update `Cargo.lock` as a workaround. If compilation/linking is killed or WSL crashes, inspect OOM/resource evidence first, then use one build job, no incremental compilation and serial tests. A retry alone is not a resource fix.
 
 ```sh
 free -h
@@ -54,9 +54,9 @@ df -h .
 du -sh target
 ```
 
-`du` 对大 target 也需要时间。不要运行第二个 Cargo 来“加速”第一个，不创建多份大型 target/数据备份；清理前检查安装服务是否引用待删二进制。具体命令见[开发指南](development.md)。数据根损坏时不要用 `cargo clean` 或删除 Lance manifest 试图修数据库。
+`du` 对大 target 也需要时间。不要运行第二个 Cargo 来“加速”第一个，不创建多份大型 target/数据备份；清理前检查安装服务是否引用待删二进制。具体命令见[开发指南](development.md)。数据根损坏时不要用 `cargo clean` 或手工删除 `store/` 元数据试图修数据库。
 
-Even `du` can take time on a large target. Do not run a second Cargo to accelerate the first or duplicate large targets/backups. Check installed binary references before cleanup. See [Development](development.md). Neither `cargo clean` nor deleting Lance manifests repairs a damaged database.
+Even `du` can take time on a large target. Do not run a second Cargo to accelerate the first or duplicate large targets/backups. Check installed binary references before cleanup. See [Development](development.md). Neither `cargo clean` nor deleting store metadata files repairs a damaged database.
 
 ## 如何提交问题 / Reporting an issue
 

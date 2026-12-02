@@ -1,101 +1,81 @@
-profile_version = 1
+profile_version = 2
 status = "passed"
-observed_on = "2026-08-26"
+observed_on = "2026-12-02"
 rust_release = "1.97.1"
 rust_commit = "8bab26f4f68e0e26f0bb7960be334d5b520ea452"
 target = "x86_64-unknown-linux-gnu"
-lancedb_version = "0.37.1"
-lancedb_tag = "v0.37.1"
-lancedb_commit = "b89f87f206abd79a069833cee01f0c029ddb1397"
-database_kind = "local_embedded_lancedb"
-cross_table_atomicity = false
+database_kind = "local_sqlite_fts5_and_zvec"
+sqlite_user_version = 3
+zvec_version = "0.8.1"
+zvec_tag = "v0.8.1"
+zvec_commit = "30d662db4d2467937d843443074b34743bcc9baa"
+zvec_rust_version = "0.8.1"
+zvec_rust_commit = "e8c0c45d26ca2ef614e5f7949503f27ab7ec58ae"
+zvec_prebuilt_sha256 = "c678f45db0de17650730b835390219f267b508f28e77291b381138bf74e455ad"
+cross_store_atomicity = false
 production_schema_created = false
 
 [dependencies]
-arrow = "58.3.0"
-arrow_array = "58.3.0"
-arrow_schema = "58.3.0"
-arrow_buffer = "58.4.0"
-datafusion = "54.1.0"
-lance = "10.0.0"
-lance_index = "10.0.0"
-lance_tokenizer = "10.0.0"
-
-[probe_schema]
-name = "probe_row_v1"
-canonical_fingerprint = "b273bef6d4cfde3e6c9b069fa185964bb9ebd6e70ce9a2eb3ec42f6f42e72e03"
-fields = ["id:int64:not_null", "command_id:utf8:not_null", "text:utf8:not_null", "generation:int64:not_null"]
+rusqlite = "0.40.1"
+zvec_rust = "0.8.1"
+zvec_rust_sys = "0.8.1"
+zvec_rust_build = "0.8.1"
 
 [fts]
-index_kind = "lance_fts"
+index_kind = "sqlite_fts5"
 column = "text"
-base_tokenizer = "icu"
+normalizer = "cjk_bigram_ascii_folding_v1"
 lower_case = true
 stem = false
 remove_stop_words = false
 ascii_folding = true
-with_position = false
 mixed_chinese_english = true
-default_query_includes_latest_unindexed_rows = true
-fast_search_excludes_latest_unindexed_rows_until_index_optimize = true
+transactional_with_search_rows = true
 delta_fallback_required = false
 
-[scalar_index]
-approved = false
-kind = "none"
-columns = []
-decision = "no S06 benchmark proved a scalar index necessary"
+[vector]
+index_kind = "zvec_vec_only"
+lazy_open = true
+enable_mmap = true
+supported_indexes = ["hnsw", "ivf", "ivf_rabitq", "diskann", "flat"]
+default_quantize = "int8"
 
 [concurrency]
-lancedb_enforces_evertrace_single_writer = false
+sqlite_wal_multi_process_read = true
+zvec_single_process_exclusive_write = true
 evertrace_sibling_writer_lock_required = true
 
 [verified]
-local_connect_create_open = true
-record_batch_add = true
-filter_select_count = true
-handle_close_reopen = true
-single_table_commit = true
-merge_insert_insert_if_absent = true
-merge_insert_matched_update_disabled = true
-exact_command_retry_query = true
-fts_create_query = true
-fts_indexed_and_unindexed_visibility = true
-table_version_list_checkout_restore = true
-delete = true
-compact = true
-index_optimize = true
-conservative_prune = true
-exclusive_aggressive_prune = true
-handles_closed_directory_snapshot = true
-snapshot_independent_reopen = true
-crash_reopen = true
-concurrent_reads_one_writer = true
-second_process_commit_visibility = true
-schema_mismatch_rejected = true
-missing_manifest_rejected = true
-malformed_manifest_isolated = true
+sqlite_fts5_enabled = true
+sqlite_fts5_mixed_language = true
+sqlite_fts5_transactional_visibility = true
+sqlite_exact_substring_no_wildcard = true
+sqlite_wal_concurrent_readers = true
+zvec_vec_only_create_open_upsert_query = true
+zvec_vec_only_hnsw_int8_mmap = true
+zvec_delete_and_optimize = true
+zvec_handles_closed_directory_snapshot = true
+zvec_snapshot_independent_reopen = true
+zvec_crash_wal_reopen = true
+zvec_corrupt_manifest_typed_error = true
+zvec_in_process_concurrent_reads_one_writer = true
 
 [characterization]
-environment = "Linux 6.18.33.2-microsoft-standard-WSL2 x86_64"
-cpu = "Intel Core Ultra 7 265K"
-build_profile = "cargo test dev profile"
-core_probe_latency_ms = 15
-process_rss_kib = 159136
+environment = "Linux x86_64 glibc 2.39"
+build_profile = "cargo build --release"
+zvec_vec_only_empty_pss_mib = 30.10
+zvec_vec_only_10k_768d_insert_ms = 159
+zvec_vec_only_10k_768d_qps = 2099
 fixed_cross_machine_threshold = false
 
 [[unsupported_behavior]]
-key = "cross_table_atomic_commit"
+key = "cross_store_atomic_commit"
 result = "unsupported_and_not_assumed"
 
 [[unsupported_behavior]]
-key = "fast_search_unindexed_visibility"
-result = "latest_unindexed_rows_are_hidden_until_index_optimize"
+key = "zvec_fts_jieba_in_daemon"
+result = "rejected_due_to_158mib_uncompressed_dict_heap; fts_served_by_sqlite_fts5"
 
 [[unsupported_behavior]]
-key = "malformed_short_manifest_direct_open"
-result = "upstream_lance_10_debug_build_panics; probe_isolated_in_child_process; missing_manifest_returns_error"
-
-[[unsupported_behavior]]
-key = "aggressive_prune_with_other_handles"
-result = "unsupported; delete_unverified_true_is_exclusive_only"
+key = "zvec_cross_process_read_only_while_rw_open"
+result = "unsupported_due_to_exclusive_collection_lock; scalar_and_fts_served_by_sqlite_wal"

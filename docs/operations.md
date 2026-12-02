@@ -22,11 +22,11 @@ Use private configuration/data permissions; do not share the daemon socket or co
 
 ## 运行目录和服务 / Runtime directories and service
 
-在 `runtime.data_dir` 下，`store/` 保存数据库、`cas/` 保存受保护内容、`spool/` 保存待摄入采集、`runtime/` 保存 socket/运行快照，其他目录由具体维护功能创建。不要逐个编辑文件或用 sqlite 工具操作 LanceDB。不要复制正在写入的整个数据根来冒充一致备份。
+在 `runtime.data_dir` 下，`store/` 保存数据库、`cas/` 保存受保护内容、`spool/` 保存待摄入采集、`runtime/` 保存 socket/运行快照，其他目录由具体维护功能创建。不要直接编辑 `store/` 下的 SQLite 或 Zvec 原生文件，也不要复制正在写入的整个数据根来冒充一致备份。
 
 Within `runtime.data_dir`, `store/` holds the database, `cas/` protected content, `spool/` pending capture and `runtime/` the socket/runtime snapshot. Maintenance creates other directories as needed.
 
-Do not edit native files, use SQLite tools on LanceDB, or treat a copy of a live data root as a consistent backup.
+Do not edit native SQLite/Zvec files under `store/` directly, or treat a copy of a live data root as a consistent backup.
 
 使用受管用户服务时： / For a managed user service:
 

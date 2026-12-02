@@ -24,9 +24,9 @@ Supported host events / permitted session records
               independent review                local browser
 ```
 
-Hook 是同步、轻量的采集入口，不打开 LanceDB，不等待后台 LLM，也不向宿主注入记忆正文。daemon 负责摄入、状态解释、后台任务、权限判断和写入。用户入口通过同一 daemon 访问，不再各自直接写数据库。
+Hook 是同步、轻量的采集入口，不打开 SQLite/Zvec 检索引擎，不等待后台 LLM，也不向宿主注入记忆正文。daemon 负责摄入、状态解释、后台任务、权限判断和写入。用户入口通过同一 daemon 访问，不再各自直接写数据库。
 
-The Hook is a synchronous capture entry point. It does not open LanceDB, wait for background LLM work, or inject memory bodies into the host. The daemon owns ingestion, interpretation, background work, access checks and writes. User interfaces use the daemon rather than independent database writers.
+The Hook is a synchronous capture entry point. It does not open SQLite/Zvec search storage, wait for background LLM work, or inject memory bodies into the host. The daemon owns ingestion, interpretation, background work, access checks and writes. User interfaces use the daemon rather than independent database writers.
 
 后台模型复用 Engine 的单一 `SemanticProvider`，显式选择 Chat Completions、Responses 或 Messages 的 wire 格式；共用 HTTP、并发、预算和业务 JSON 校验。协议差异不进入领域对象、持久化 schema、Hook 或 MCP 操作面；不增加 SDK、模型路由器、自动提供方回退或远程会话。配置与兼容限制见[后台模型](configuration.md#后台模型--background-model)。
 
@@ -41,7 +41,7 @@ Protocol differences do not enter domain objects, storage schemas, Hook or MCP a
 | `evertrace-domain` | ID、不可变 revision、配置、领域对象与校验；不承担 I/O。 / IDs, immutable revisions, config, domain types and validation, without I/O. |
 | `evertrace-capture` | 内容保护、设备密钥、CAS、framing、durable spool、采集准入。 / Protection, device key, CAS, frames, durable spool and admission. |
 | `evertrace-codex` | 宿主格式、能力探测、接线、绑定和来源适配；不是通用权限后门。 / Host formats, probes, wiring, bindings and source adaptation. |
-| `evertrace-store` | SQLite 权威 journal/current/runtime/relations、Lance 派生检索、CAS 与持久化维护。 / Authoritative SQLite state, derived Lance search, CAS and persistence maintenance. |
+| `evertrace-store` | SQLite 权威 journal/current/runtime/relations 与 FTS5 检索、Zvec 懒加载向量索引、CAS 与持久化维护。 / Authoritative SQLite state and FTS5 search, lazy Zvec vector index, CAS and persistence maintenance. |
 | `evertrace-engine` | 业务编排、摄入/归一、后台合成与复核、权限、检索、恢复及治理服务。 / Runtime orchestration, ingestion, background synthesis/review, authorization and services. |
 | `evertrace-protocol` | 本地协议 framing、握手、请求/响应、MCP schema 和 DTO。 / Local transport, handshake, envelopes, MCP schema and DTOs. |
 | `evertrace-tui` | 迁移期保留的旧终端消费者，不是管理功能的目标入口。 / Retained terminal consumer during migration, not the target management UI. |
@@ -55,7 +55,7 @@ Protocol differences do not enter domain objects, storage schemas, Hook or MCP a
 
 `evertrace --web` 显式启动匹配版本的独立 `webui/` Python 包。Python 不只是静态资源服务器：它组织管理页面的读模型、内容分段和导航，经受保护 UDS 调用 Rust 的有限数据读取。HTML/CSS/字体和必要 JavaScript 外置，修改 Python 或页面不要求 Cargo。
 
-Rust 保留正常 Agent 使用所需的摄入、领域计算、权限/来源/删除门、检索、恢复及单 writer。分页字段、内容窗口与资格判定由原数据 owner 提供，Python 不直开 SQLite、LanceDB 或 CAS，也不另建业务真源。
+Rust 保留正常 Agent 使用所需的摄入、领域计算、权限/来源/删除门、检索、恢复及单 writer。分页字段、内容窗口与资格判定由原数据 owner 提供，Python 不直开 SQLite、Zvec 或 CAS，也不另建业务真源。
 
 Explicit `evertrace --web` starts the matching independent Python package. Python owns management read models, content navigation, HTTP/sessions and templates/assets, using finite native reads over the protected UDS. Web edits do not require Cargo.
 
@@ -71,9 +71,9 @@ Without `--web`, core modes run without Python Web processes, assets, caches, li
 
 ## 持久化与身份 / Persistence and identity
 
-`evertrace.sqlite` 保存权威 journal、current、runtime 和 relations，由单 writer 维护。`evertrace_search.lance/` 保存可重建的检索投影，CAS 保存受保护内容。客户端统一经 daemon 访问。
+`evertrace.sqlite` 保存权威 journal、current、runtime、relations 及可重建的 FTS5 检索投影，由单 writer 维护；`evertrace_search.zvec/` 仅在启用向量时懒加载保存可重建向量索引，CAS 保存受保护内容。客户端统一经 daemon 访问。
 
-Embedded SQLite is authoritative: `evertrace.sqlite` holds the sole append-only command/event journal and writer-owned objects/runtime/relations/indexes. `evertrace_search.lance/` contains rebuildable exact/FTS/vector search projections only; CAS holds protected payloads.
+Embedded SQLite is authoritative: `evertrace.sqlite` holds the sole append-only command/event journal and writer-owned objects/runtime/relations/FTS5 search projections. `evertrace_search.zvec/` is lazily opened only for rebuildable Zvec vector indexes; CAS holds protected payloads.
 
 Clients access storage through the daemon. No separate database service is required.
 

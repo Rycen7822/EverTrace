@@ -60,9 +60,9 @@ Checks cover assembly, read paths, sessions and restart. Private source controls
 
 ## 构建与资源 / Build and resource controls
 
-Lance/Arrow 的初次构建、链接和集成测试可能很重。一个终端启动一个 Cargo；不要同时让多个 agent 构建。以下环境变量仅影响本次命令/当前 shell，不改永久系统配置：
+初次构建、链接和集成测试可能较耗内存。一个终端启动一个 Cargo；不要同时让多个 agent 构建。以下环境变量仅影响本次命令/当前 shell，不改永久系统配置：
 
-Initial Lance/Arrow compilation, linking and integration tests can be expensive. Run one Cargo process group at a time, including across agents. These variables affect the command/current shell rather than permanent system configuration:
+Initial compilation, linking and integration tests can be expensive. Run one Cargo process group at a time, including across agents. These variables affect the command/current shell rather than permanent system configuration:
 
 ```sh
 export CARGO_BUILD_JOBS=1
@@ -120,7 +120,7 @@ The subshell restores the environment on exit and preserves existing RUSTFLAGS. 
   fi
   export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
   export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C linker=cc -C link-arg=-fuse-ld=mold"
-  cargo +1.97.1 test --locked -p evertrace-store --test lancedb_compatibility --no-run
+  cargo +1.97.1 test --locked -p evertrace-store --test search_engine_compatibility --no-run
 )
 ```
 
@@ -179,9 +179,9 @@ CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo +1.97.1 clippy --locked --workspace
 CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1 cargo +1.97.1 test --locked --workspace --all-targets --all-features
 ```
 
-测试中的故障注入可能刻意启动失败的子进程，包括损坏 Lance manifest 的负例。应同时检查父测试结果、完整 suite 和 Cargo 最终退出码；不能因为历史上某条 FAILED 是预期，就忽略新失败。
+测试中的故障注入可能刻意启动失败的子进程，包括损坏存储 manifest 的负例。应同时检查父测试结果、完整 suite 和 Cargo 最终退出码；不能因为历史上某条 FAILED 是预期，就忽略新失败。
 
-Fault-injection tests may deliberately launch failing children, including corrupted Lance-manifest cases. Inspect the parent assertion, complete suite and Cargo exit status. A previously expected FAILED line does not make a new failure acceptable.
+Fault-injection tests may deliberately launch failing children, including corrupted store-manifest cases. Inspect the parent assertion, complete suite and Cargo exit status. A previously expected FAILED line does not make a new failure acceptable.
 
 运行 ignored 测试前，先准备其列明的输入，包括要求的旧 Hook 二进制。验收 collector 消费已有证据，不属于普通构建步骤。
 
