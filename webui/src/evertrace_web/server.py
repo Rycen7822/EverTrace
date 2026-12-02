@@ -38,12 +38,12 @@ from .scopes import read_scopes
 from .memories import _body as _memory_preview_body, read_memories, read_overview
 from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
 from .system import read_system_overview, submit_host_check, submit_repository_access, submit_session_import_admin
-from .configuration import precheck_toml_draft, read_config_view, submit_config_reload, submit_config_write
+from .configuration import precheck_toml_draft, submit_config_reload, submit_config_write
 from .maintenance import (
     lookup_management_outcome, read_forget_preview, read_purge_preview, submit_forget_object,
     submit_maintenance_job, submit_purge_repository, submit_recovery_apply,
 )
-from .exports import download_export_file, read_export_files, submit_export
+from .exports import download_export_file, submit_export
 
 ROOT = Path(__file__).resolve().parent
 CSP = (
@@ -1001,7 +1001,7 @@ class App:
                     result = await reader(self.backend, payload["reference"], frontier,
                         payload["revision"], payload["object_kind"])
                     if (kind == "competing_attempt_group" and result.get("items")
-                        and self.backend.confirmation_channel is not None):
+                        and self.backend.confirmation_available):
                         item = result["items"][0]
                         group = item["semantic_detail"]["content"]
                         if group and group["value"]["resolution_status"] in ("open", "unresolved"):
@@ -1018,7 +1018,7 @@ class App:
                                 result = {"kind": "conflict"}
                             else:
                                 attempt["verifier_results"] = verifiers
-                        if result.get("items") and attempt and self.backend.confirmation_channel is not None:
+                        if result.get("items") and attempt and self.backend.confirmation_available:
                             body_frontier, _ = result["read_boundary"]
                             if await self.backend.web_mark_new_attempt_available(item["revision_ref"], body_frontier):
                                 result["mark_new_frontier"] = body_frontier
@@ -1036,7 +1036,7 @@ class App:
                 else:
                     raise BackendError("invalid_input")
                 if (surface == "explorer" and kind == "procedure_revision" and result.get("items")
-                    and self.backend.confirmation_channel is not None):
+                    and self.backend.confirmation_available):
                     item = result["items"][0]
                     if (item["semantic_detail"]["state"] == "ready"
                         and item.get("publication_state") in ("active_probationary", "active_stable", "review_hold")):
@@ -1049,18 +1049,10 @@ class App:
                 data = present_detail(self.templates, result, surface)
             elif payload.get("kind") == "system_diagnostics" and set(payload) == {"kind"}:
                 data = await read_system_overview(self.backend, self.templates)
-            elif payload.get("kind") == "repository_access" and set(payload) == {"kind"}:
-                data = await self.backend.repository_access_overview(limit=64)
-            elif payload.get("kind") == "config" and set(payload) == {"kind"}:
-                data = await read_config_view(self.backend)
             elif payload.get("kind") == "forget_preview":
                 data = await read_forget_preview(self.backend, payload)
             elif payload.get("kind") == "purge_preview":
                 data = await read_purge_preview(self.backend, payload)
-            elif payload.get("kind") == "export_files":
-                data = await read_export_files(self.backend, payload)
-            elif payload.get("kind") == "management_outcome" and set(payload) == {"kind", "request_id", "query"}:
-                data = await lookup_management_outcome(self.backend, {"request_id": payload["request_id"], "query": payload["query"]})
             else:
                 return JSONResponse({"error": "read_unavailable"}, status_code=400)
         except BackendError as error:
@@ -1463,6 +1455,7 @@ async def serve(context, port, channel):
     verify_peer(channel)
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     connection = None
+    backend = None
     try:
         connection = await asyncio.open_unix_connection(sock=channel, limit=16_384)
         backend = Backend(context["socket"], context["config_hash"], context["build_id"], connection)
@@ -1491,7 +1484,9 @@ async def serve(context, port, channel):
         await uvicorn.Server(config).serve(sockets=[listener])
     finally:
         listener.close()
-        if connection is not None:
+        if backend is not None:
+            backend.close()
+        elif connection is not None:
             connection[1].transport.abort()
 
 

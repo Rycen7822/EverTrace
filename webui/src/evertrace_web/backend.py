@@ -277,6 +277,21 @@ class Backend:
         self.build_id = build_id
         self.confirmation_channel = confirmation_channel
         self.confirmation_lock = asyncio.Lock() if confirmation_channel is not None else None
+        self._confirmation_max_frame = MAX_FRAME
+
+    @property
+    def confirmation_available(self):
+        return self.confirmation_lock is not None
+
+    def _drop_confirmation_channel(self):
+        channel = self.confirmation_channel
+        self.confirmation_channel = None
+        self._confirmation_max_frame = MAX_FRAME
+        if channel is not None:
+            channel[1].transport.abort()
+
+    def close(self):
+        self._drop_confirmation_channel()
 
     async def health(self):
         return await self._request(None)
@@ -734,7 +749,7 @@ class Backend:
         return proposal_action_result(reply)
 
     async def web_support_actions(self, validation, frontier):
-        if self.confirmation_channel is None:
+        if not self.confirmation_available:
             return {}
         result = await self._request({"kind": "web_support_action_eligibility",
             "expected_validation_revision_id": validation, "expected_frontier": frontier})
@@ -1173,58 +1188,88 @@ class Backend:
             raise BackendError("invalid_read_response")
         return result["result"]
 
+    @staticmethod
+    async def _send_frame(writer, value, maximum):
+        raw = _encode(value)
+        if not 0 < len(raw) <= maximum:
+            raise BackendError("frame_too_large", keep_channel=True)
+        writer.write(struct.pack("!I", len(raw)) + raw)
+        await writer.drain()
+
+    @staticmethod
+    async def _receive_frame(reader, maximum):
+        size = struct.unpack("!I", await reader.readexactly(4))[0]
+        if not 0 < size <= maximum:
+            raise BackendError("invalid_frame")
+        return _decode(await reader.readexactly(size), canonical=True)
+
+    async def _open_connection(self):
+        before = _private_socket(self.path)
+        reader, writer = await asyncio.open_unix_connection(str(self.path), limit=16_384)
+        try:
+            verify_peer(writer.get_extra_info("socket"))
+            if before != _private_socket(self.path):
+                raise BackendError("socket_changed")
+            maximum = MAX_FRAME
+            await self._send_frame(
+                writer,
+                {
+                    "kind": "handshake",
+                    "body": {
+                        "protocol_version": 1,
+                        "client_kind": "web",
+                        "build_id": self.build_id,
+                        "max_frame": maximum,
+                    },
+                },
+                maximum,
+            )
+            ack = await self._receive_frame(reader, maximum)
+            body = ack.get("body", {})
+            if (
+                ack.get("kind") != "handshake_ack"
+                or body.get("protocol_version") != 1
+                or body.get("build_id") != self.build_id
+                or type(body.get("max_frame")) is not int
+                or not 0 < body["max_frame"] <= maximum
+            ):
+                raise BackendError("version_mismatch")
+            return reader, writer, body["max_frame"]
+        except BaseException:
+            writer.transport.abort()
+            raise
+
+    async def _ensure_confirmation_channel(self):
+        if self.confirmation_channel is not None:
+            reader, writer = self.confirmation_channel
+            if reader.at_eof() or writer.is_closing():
+                self._drop_confirmation_channel()
+        if self.confirmation_channel is None:
+            reader, writer, maximum = await self._open_connection()
+            self.confirmation_channel = (reader, writer)
+            self._confirmation_max_frame = maximum
+            return reader, writer, maximum, False
+        return self.confirmation_channel[0], self.confirmation_channel[1], self._confirmation_max_frame, True
+
     async def _request(self, read, *, confirmation=False, action=None, request_id=None, raw_command=None, timeout=5.0):
         async def execute():
             writer = None
             try:
                 if confirmation:
-                    if self.confirmation_channel is None:
-                        raise BackendError("confirmation_channel_unavailable")
-                    reader, writer = self.confirmation_channel
+                    reader, writer, maximum, reused = await self._ensure_confirmation_channel()
                 else:
-                    before = _private_socket(self.path)
-                    reader, writer = await asyncio.open_unix_connection(str(self.path), limit=16_384)
-                    verify_peer(writer.get_extra_info("socket"))
-                    if before != _private_socket(self.path):
-                        raise BackendError("socket_changed")
-                maximum = MAX_FRAME
-
-                async def send(value):
-                    raw = _encode(value)
-                    if not 0 < len(raw) <= maximum:
-                        raise BackendError("frame_too_large")
-                    writer.write(struct.pack("!I", len(raw)) + raw)
-                    await writer.drain()
-
-                async def receive():
-                    size = struct.unpack("!I", await reader.readexactly(4))[0]
-                    if not 0 < size <= maximum:
-                        raise BackendError("invalid_frame")
-                    return _decode(await reader.readexactly(size), canonical=True)
-
-                if not confirmation:
-                    await send({"kind": "handshake", "body": {
-                        "protocol_version": 1, "client_kind": "web", "build_id": self.build_id, "max_frame": maximum,
-                    }})
-                    ack = await receive()
-                    body = ack.get("body", {})
-                    if (
-                        ack.get("kind") != "handshake_ack"
-                        or body.get("protocol_version") != 1
-                        or body.get("build_id") != self.build_id
-                        or type(body.get("max_frame")) is not int
-                        or not 0 < body["max_frame"] <= maximum
-                    ):
-                        raise BackendError("version_mismatch")
-                    maximum = body["max_frame"]
+                    reader, writer, maximum = await self._open_connection()
+                    reused = False
 
                 async def call(command, identity=None):
                     identity = _request_id() if identity is None else identity
-                    await send(
-                        {"kind": "command", "body": {"request_id": identity, "command": command}}
+                    await self._send_frame(
+                        writer,
+                        {"kind": "command", "body": {"request_id": identity, "command": command}},
+                        maximum,
                     )
                     for _ in range(32):
-                        response = await receive()
+                        response = await self._receive_frame(reader, maximum)
                         if response.get("kind") == "notification":
                             continue
                         body = response.get("body", {})
@@ -1237,7 +1282,15 @@ class Backend:
                         return body["response"]
                     raise BackendError("notification_budget")
 
-                health = (await call("health"))["health"]
+                try:
+                    health = (await call("health"))["health"]
+                except (BackendError, OSError, asyncio.IncompleteReadError) as error:
+                    if not confirmation or not reused or isinstance(error, BackendError) and error.keep_channel:
+                        raise
+                    # No mutation has been sent yet; reconnect once if the idle channel went stale.
+                    self._drop_confirmation_channel()
+                    reader, writer, maximum, _ = await self._ensure_confirmation_channel()
+                    health = (await call("health"))["health"]
                 pure_health = read is None and action is None and raw_command is None
                 if pure_health:
                     return health
@@ -1301,15 +1354,12 @@ class Backend:
                 try:
                     return await execute()
                 except BackendError as error:
-                    if not error.keep_channel and self.confirmation_channel is not None:
-                        self.confirmation_channel[1].transport.abort()
-                        self.confirmation_channel = None
+                    if not error.keep_channel:
+                        self._drop_confirmation_channel()
                     raise
                 except (Exception, asyncio.CancelledError):
                     # Never reuse a channel whose request/response boundary may be lost.
-                    if self.confirmation_channel is not None:
-                        self.confirmation_channel[1].transport.abort()
-                        self.confirmation_channel = None
+                    self._drop_confirmation_channel()
                     raise
 
         try:

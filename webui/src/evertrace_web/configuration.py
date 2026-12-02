@@ -1,19 +1,8 @@
-"""Redacted TOML configuration inspection, non-authoritative draft precheck, and optimistic write/reload."""
+"""Non-authoritative TOML draft precheck and optimistic config write/reload."""
 
 import tomllib
 
 from .backend import BackendError, _valid_uuid7, valid_hex64
-
-
-async def read_config_view(backend):
-    doc = await backend.config_read()
-    return {
-        "source": doc["source"],
-        "file_hash": doc["file_hash"],
-        "active_hash": doc.get("active_hash", ""),
-        "pending_hash": doc.get("pending_hash"),
-        "authoritative": "native",
-    }
 
 
 def precheck_toml_draft(payload):

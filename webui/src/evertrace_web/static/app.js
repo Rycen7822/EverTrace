@@ -65,9 +65,12 @@ function clear() {
   $("next-page").disabled = true;
   $("atom-create-open").hidden = true;
 }
+let overviewController = null;
 function cancel() {
   state.controller?.abort();
   state.controller = null;
+  overviewController?.abort();
+  overviewController = null;
 }
 function notice(text) {
   $("notice").textContent = text;
@@ -1439,24 +1442,40 @@ function renderExportResult() {
     box.appendChild(btn);
   }
 }
+function isEditingSystemOverview(container) {
+  const active = document.activeElement;
+  return Boolean(active && container.contains(active) && active.matches("input, textarea, select"));
+}
 async function loadSystemOverview(force = false) {
   if (!state.active || document.hidden || state.route !== "system") return;
   const container = $("system-overview");
-  const active = document.activeElement;
-  const editing = active && container.contains(active) && active.matches("input, textarea, select");
-  if (!force && (state.configDirty || editing)) return;
-  const res = await api("read", { kind: "system_diagnostics" });
-  if (!state.active || document.hidden || state.route !== "system") return;
-  const saved = [
-    "repo-access-status", "config-feedback", "maintenance-feedback", "mgmt-outcome-status",
-  ].map((id) => [id, $(id)?.textContent || ""]);
-  state.configDirty = false;
-  if (patchHtml(container, res.html)) {
-    for (const [id, text] of saved) {
-      if (text && $(id)) $(id).textContent = text;
+  if (!force && (state.configDirty || isEditingSystemOverview(container))) return;
+  if (!force && overviewController) return;
+  if (force) {
+    overviewController?.abort();
+    overviewController = null;
+  }
+  const controller = new AbortController();
+  overviewController = controller;
+  try {
+    const res = await api("read", { kind: "system_diagnostics" }, controller.signal);
+    if (overviewController !== controller || !state.active || document.hidden || state.route !== "system") return;
+    if (!force && (state.configDirty || isEditingSystemOverview(container))) return;
+    const saved = [
+      "repo-access-status", "config-feedback", "maintenance-feedback", "mgmt-outcome-status",
+    ].map((id) => [id, $(id)?.textContent || ""]);
+    if (patchHtml(container, res.html)) {
+      state.configDirty = false;
+      for (const [id, text] of saved) {
+        if (text && $(id)) $(id).textContent = text;
+      }
+      renderExportQueue();
+      renderExportResult();
     }
-    renderExportQueue();
-    renderExportResult();
+  } catch (error) {
+    if (error?.name === "AbortError") return;
+  } finally {
+    if (overviewController === controller) overviewController = null;
   }
 }
 async function readObservations(controller, health) {
@@ -2867,18 +2886,15 @@ $("logout").onclick = async () => {
 };
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    $("job-id").value = "";
-    resetProposalLookup();
-    restoreSourceControls = true;
-    $("source-session").value = "";
-    $("source-unassigned").checked = false;
+    clearInterval(poller);
+    poller = null;
     cancel();
-    clear();
-    $("system-overview").replaceChildren();
-    state.configDirty = false;
-    clearDirectory();
-    if ($("scope-dialog").open) $("scope-dialog").close();
-  } else if (state.active) refresh();
+    directory.controller?.abort();
+    directory.controller = null;
+  } else if (state.active) {
+    if (!poller) poller = setInterval(refresh, 5000);
+    refresh();
+  }
 });
 window.addEventListener("pagehide", () => closed("网页会话已离开。"));
 window.addEventListener("pageshow", (event) => {

@@ -53,13 +53,6 @@ async def submit_export(backend, payload):
     }
 
 
-async def read_export_files(backend, payload):
-    if set(payload) != {"kind", "export_id"} or not valid_export_id(payload["export_id"]):
-        raise BackendError("invalid_input")
-    reply = await backend.export_download(payload["export_id"], None)
-    return {"export_id": reply["export_id"], "files": reply["files"]}
-
-
 async def download_export_file(backend, payload):
     if (
         set(payload) != {"export_id", "file_name"}
