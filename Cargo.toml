@@ -55,3 +55,85 @@ debug = false
 # Publisher verification streams a large native image within its bounded read deadline.
 [profile.dev.package."sha2:0.10.9"]
 opt-level = 3
+
+# Keep EverTrace crates and hot runtime deps (rusqlite, libsqlite3-sys, zstd, sha2, tokio) at
+# opt-level = 3 while shrinking heavy cold/monomorphized query/storage/tokenizer dependencies.
+# Leave lto default (R571) and panic = "unwind" (lance-encoding sparse decode and tokio task
+# isolation rely on catch_unwind at runtime).
+[profile.release]
+opt-level = 3
+strip = "symbols"
+
+[profile.release.package]
+arrow = { opt-level = "s" }
+arrow-arith = { opt-level = "s" }
+arrow-array = { opt-level = "s" }
+arrow-buffer = { opt-level = "s" }
+arrow-cast = { opt-level = "s" }
+arrow-csv = { opt-level = "s" }
+arrow-data = { opt-level = "s" }
+arrow-ipc = { opt-level = "s" }
+arrow-json = { opt-level = "s" }
+arrow-ord = { opt-level = "s" }
+arrow-row = { opt-level = "s" }
+arrow-schema = { opt-level = "s" }
+arrow-select = { opt-level = "s" }
+arrow-string = { opt-level = "s" }
+datafusion = { opt-level = "s" }
+datafusion-catalog = { opt-level = "s" }
+datafusion-catalog-listing = { opt-level = "s" }
+datafusion-common = { opt-level = "s" }
+datafusion-common-runtime = { opt-level = "s" }
+datafusion-datasource = { opt-level = "s" }
+datafusion-datasource-arrow = { opt-level = "s" }
+datafusion-datasource-csv = { opt-level = "s" }
+datafusion-datasource-json = { opt-level = "s" }
+datafusion-doc = { opt-level = "s" }
+datafusion-execution = { opt-level = "s" }
+datafusion-expr = { opt-level = "s" }
+datafusion-expr-common = { opt-level = "s" }
+datafusion-functions = { opt-level = "s" }
+datafusion-functions-aggregate = { opt-level = "s" }
+datafusion-functions-aggregate-common = { opt-level = "s" }
+datafusion-functions-nested = { opt-level = "s" }
+datafusion-functions-table = { opt-level = "s" }
+datafusion-functions-window = { opt-level = "s" }
+datafusion-functions-window-common = { opt-level = "s" }
+datafusion-optimizer = { opt-level = "s" }
+datafusion-physical-expr = { opt-level = "s" }
+datafusion-physical-expr-adapter = { opt-level = "s" }
+datafusion-physical-expr-common = { opt-level = "s" }
+datafusion-physical-optimizer = { opt-level = "s" }
+datafusion-physical-plan = { opt-level = "s" }
+datafusion-pruning = { opt-level = "s" }
+datafusion-session = { opt-level = "s" }
+datafusion-sql = { opt-level = "s" }
+icu_locale_fallback_data = { opt-level = "s" }
+icu_normalizer_data = { opt-level = "s" }
+icu_properties_data = { opt-level = "s" }
+icu_segmenter_data = { opt-level = "s" }
+jieba-rs = { opt-level = "s" }
+lance = { opt-level = "s" }
+lance-arrow = { opt-level = "s" }
+lance-arrow-scalar = { opt-level = "s" }
+lance-arrow-stats = { opt-level = "s" }
+lance-bitpacking = { opt-level = "s" }
+lance-core = { opt-level = "s" }
+lance-datafusion = { opt-level = "s" }
+lance-datagen = { opt-level = "s" }
+lance-encoding = { opt-level = "s" }
+lance-file = { opt-level = "s" }
+lance-index = { opt-level = "s" }
+lance-index-core = { opt-level = "s" }
+lance-io = { opt-level = "s" }
+lance-linalg = { opt-level = "s" }
+lance-namespace = { opt-level = "s" }
+lance-namespace-impls = { opt-level = "s" }
+lance-namespace-reqwest-client = { opt-level = "s" }
+lance-select = { opt-level = "s" }
+lance-table = { opt-level = "s" }
+lance-tokenizer = { opt-level = "s" }
+lancedb = { opt-level = "s" }
+lindera = { opt-level = "s" }
+lindera-dictionary = { opt-level = "s" }
+sqlparser = { opt-level = "s" }
