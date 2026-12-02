@@ -6,16 +6,12 @@ use std::{
     env,
     error::Error,
     fs,
-    io::Write,
-    os::{
-        fd::AsRawFd,
-        unix::{
-            fs::{MetadataExt, PermissionsExt},
-            process::CommandExt,
-        },
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::Duration,
 };
 
@@ -62,7 +58,7 @@ pub async fn run(config: Option<PathBuf>, port: u16) -> Result<(), Box<dyn Error
     )?;
     let socket = data.join("runtime/evertraced-v1.sock");
     let config_hash = hex(&effective.hash());
-    let (client, health) = tokio::time::timeout(Duration::from_secs(5), async {
+    let health = tokio::time::timeout(Duration::from_secs(5), async {
         let mut client = LocalClient::connect(
             &socket,
             env!("CARGO_PKG_VERSION"),
@@ -70,10 +66,9 @@ pub async fn run(config: Option<PathBuf>, port: u16) -> Result<(), Box<dyn Error
             Duration::from_secs(5),
         )
         .await?;
-        let health = client
+        client
             .request(RequestId::new_v7(), WireCommand::Health)
-            .await?;
-        Ok::<_, evertrace_protocol::error::ProtocolError>((client, health))
+            .await
     })
     .await
     .map_err(
@@ -92,40 +87,20 @@ pub async fn run(config: Option<PathBuf>, port: u16) -> Result<(), Box<dyn Error
     let executable = env::current_exe()?;
     let directory = executable.parent().ok_or_else(component_error)?;
     let (python, entry) = component(directory)?;
-    let mut probe = tokio::process::Command::new(&python);
-    probe.arg("-I").arg("-B").arg(&entry);
-    super::companion::probe(
-        probe,
-        &format!("evertrace-web {}", env!("CARGO_PKG_VERSION")),
-    )
-    .await
-    .map_err(|error| format!("optional Python Web component is unavailable: {error}"))?;
-    let channel = client.into_web_launcher_stream()?;
-    let descriptor = serde_json::to_vec(&serde_json::json!({
-        "socket": socket,
-        "config_hash": config_hash,
-        "build_id": env!("CARGO_PKG_VERSION"),
-        "channel_fd": channel.as_raw_fd(),
-    }))?;
-    // Bound the anonymous descriptor by Linux's minimum PIPE_BUF before exec.
-    if descriptor.len() > 4096 || channel.as_raw_fd() < 3 {
-        return Err("invalid Web startup descriptor".into());
-    }
-    let (reader, mut writer) = std::io::pipe()?;
-    writer.write_all(&descriptor)?;
-    drop(writer);
-    // No child is launched after the component probe except the exec below.
-    rustix::io::fcntl_setfd(&channel, rustix::io::FdFlags::empty())?;
     let error = Command::new(python)
         .arg("-I")
         .arg("-B")
         .arg(entry)
-        .arg("--startup-stdin")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--config-hash")
+        .arg(&config_hash)
         .arg("--port")
         .arg(port.to_string())
+        .arg("--build-id")
+        .arg(env!("CARGO_PKG_VERSION"))
         .env_clear()
         .current_dir(directory)
-        .stdin(Stdio::from(reader))
         .exec();
     Err(format!(
         "replacing launcher with Python Web failed ({})",

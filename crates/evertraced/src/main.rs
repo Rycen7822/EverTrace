@@ -26,7 +26,6 @@ mod mcp_output;
 
 use std::{
     env, fs,
-    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
         Arc,
@@ -78,23 +77,6 @@ use evertrace_protocol::{
 };
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
-
-fn is_web_launcher(peer: evertrace_protocol::dto::PeerCredentials) -> bool {
-    let Ok(daemon) = env::current_exe() else {
-        return false;
-    };
-    let Ok(owner) = fs::metadata(&daemon) else {
-        return false;
-    };
-    let Ok(launcher) = fs::symlink_metadata(daemon.with_file_name("evertrace")) else {
-        return false;
-    };
-    if !launcher.is_file() || launcher.uid() != owner.uid() || launcher.mode() & 0o6022 != 0 {
-        return false;
-    }
-    fs::metadata(format!("/proc/{}/exe", peer.pid))
-        .is_ok_and(|exe| (exe.dev(), exe.ino()) == (launcher.dev(), launcher.ino()))
-}
 
 fn lifecycle_filter<S>(engine: Arc<EngineService>) -> impl tracing_subscriber::layer::Filter<S>
 where
@@ -362,8 +344,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         recovery_action_service
             .reconcile_pending_on_startup()
             .await?;
-        let options =
-            ServerOptions::new(env!("CARGO_PKG_VERSION")).with_web_launcher(is_web_launcher);
+        let options = ServerOptions::new(env!("CARGO_PKG_VERSION"));
         let server = LocalServer::bind(&data_dir, options)?;
         let ingestor = evertrace_engine::EvidenceIngestor::new(
             runtime_snapshot.clone(),
@@ -477,7 +458,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let maintenance_active = Arc::clone(&handler_maintenance_active);
             let dispatch_gate = Arc::clone(&handler_dispatch_gate);
             async move {
-                // Only the inherited launcher socket admits closed durable Web actions.
+                // Same-UID Web clients with matching build_id admit closed Web reads and actions.
                 let web_only = matches!(
                     &command,
                     ProtocolCommand::HumanGovernance(request) if request.is_web_only_action()
@@ -490,12 +471,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let web_durable = command.is_durable_web_action();
                 let verified_web = context.client_kind == ClientKind::Web
-                    && context.web_launcher
                     && context.peer_credentials.is_some();
                 if (web_only && !verified_web)
                     || (context.client_kind == ClientKind::Web
-                        && (context.peer_credentials.is_none()
-                            || !(web_read || (web_durable && verified_web))))
+                        && (!verified_web || !(web_read || web_durable)))
                 {
                     return Err(ErrorCode::Untrusted);
                 }
@@ -1089,7 +1068,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 HumanReadRequest::ProposalReview {
                                     proposal_id, expected_revision_id, expected_frontier, expected_digest, atom_edit, procedure_edit,
                                 } => {
-                                    if context.client_kind != ClientKind::Web || expected_digest.is_some() && !context.web_launcher {
+                                    if !verified_web {
                                         return Err(ErrorCode::Untrusted);
                                     }
                                     Box::pin(read_proposal_review(

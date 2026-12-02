@@ -19,7 +19,7 @@ use evertrace_protocol::{
     handshake::{Handshake, HandshakeAck},
     notification::{Notification, NotificationEnvelope},
     request_health,
-    response::{HealthResponse, Response, ResponseEnvelope},
+    response::{HealthResponse, Response},
 };
 use tempfile::TempDir;
 use tokio::{
@@ -702,88 +702,33 @@ async fn interactive_connections_keep_idle_observation_but_bound_started_frames(
 }
 
 #[tokio::test]
-async fn split_receiver_stays_idle_then_receives_server_stopping() {
-    let temp = TempDir::new().unwrap();
-    let socket = temp.path().join("idle-notification.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let peer = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let _: ClientEnvelope = read_frame(&mut stream, MAX_FRAME_SIZE, WAIT).await.unwrap();
-        write_frame(
-            &mut stream,
-            &ServerEnvelope::HandshakeAck(HandshakeAck {
-                protocol_version: PROTOCOL_VERSION,
-                build_id: "server".into(),
-                max_frame: MAX_FRAME_SIZE as u32,
-            }),
-            MAX_FRAME_SIZE,
-            WAIT,
-        )
+async fn web_client_requires_matching_build_id_and_stays_idle_across_frame_timeout() {
+    let (temp, socket, shutdown, task) = start_server(HealthMode::Normal).await;
+    fs::set_permissions(data_dir(&temp), PermissionsExt::from_mode(0o700)).unwrap();
+    assert!(
+        LocalClient::connect(&socket, "mismatched", ClientKind::Web, WAIT)
+            .await
+            .is_err()
+    );
+    let mut client = LocalClient::connect(&socket, "server", ClientKind::Web, WAIT)
         .await
         .unwrap();
-        let ClientEnvelope::Command(command) =
-            read_frame(&mut stream, MAX_FRAME_SIZE, WAIT).await.unwrap()
-        else {
-            panic!("expected command")
-        };
-        write_frame(
-            &mut stream,
-            &ServerEnvelope::Response(ResponseEnvelope {
-                request_id: command.request_id,
-                response: Response::Health(health(HealthMode::Normal)),
-            }),
-            MAX_FRAME_SIZE,
-            WAIT,
-        )
-        .await
-        .unwrap();
-        sleep(Duration::from_millis(80)).await;
-        write_frame(
-            &mut stream,
-            &ServerEnvelope::Notification(NotificationEnvelope {
-                notification: Notification::ServerStopping,
-            }),
-            MAX_FRAME_SIZE,
-            WAIT,
-        )
-        .await
-        .unwrap();
-    });
-    let client = LocalClient::connect(
-        &socket,
-        "client",
-        ClientKind::Cli,
-        Duration::from_millis(20),
-    )
-    .await
-    .unwrap();
-    let std_stream = client.into_web_launcher_stream().unwrap();
-    std_stream.set_nonblocking(true).unwrap();
-    let mut stream = UnixStream::from_std(std_stream).unwrap();
-    write_frame(
-        &mut stream,
-        &ClientEnvelope::Command(CommandEnvelope {
-            request_id: request_id(),
-            command: Command::Health,
-        }),
-        MAX_FRAME_SIZE,
-        Duration::from_millis(20),
-    )
-    .await
-    .unwrap();
     assert!(matches!(
-        read_frame::<ServerEnvelope>(&mut stream, MAX_FRAME_SIZE, WAIT)
+        client.request(request_id(), Command::Health).await.unwrap(),
+        Response::Health(_)
+    ));
+    // Stay idle longer than ServerOptions::frame_timeout (60ms) to verify persistent Web UDS.
+    sleep(Duration::from_millis(120)).await;
+    assert!(matches!(
+        client
+            .request(RequestId::new_v7(), Command::Health)
             .await
             .unwrap(),
-        ServerEnvelope::Response(_)
+        Response::Health(_)
     ));
-    assert!(matches!(
-        read_frame::<ServerEnvelope>(&mut stream, MAX_FRAME_SIZE, WAIT)
-            .await
-            .unwrap(),
-        ServerEnvelope::Notification(value) if value.notification == Notification::ServerStopping
-    ));
-    peer.await.unwrap();
+    let _ = shutdown.send(true);
+    drop(client);
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

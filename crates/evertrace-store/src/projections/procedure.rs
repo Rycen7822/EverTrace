@@ -198,6 +198,16 @@ impl ProcedureState {
             .map(|(value, _)| value.to_state)
     }
 
+    pub(super) fn negative_evidence_for_revision(
+        &self,
+        id: RevisionId,
+    ) -> impl Iterator<Item = ProcedureNegativeEvidenceId> + '_ {
+        self.negative_evidence_by_revision
+            .get(&id)
+            .into_iter()
+            .flat_map(|ids| ids.iter().copied())
+    }
+
     pub(super) fn procedure_support_repair_ready(&self, revision: RevisionId) -> bool {
         self.current_publication
             .get(&revision)

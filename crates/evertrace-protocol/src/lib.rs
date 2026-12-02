@@ -63,7 +63,6 @@ pub struct ServerOptions {
     pub build_id: String,
     pub frame_timeout: Duration,
     pub connection_limit: usize,
-    web_launcher: Option<fn(dto::PeerCredentials) -> bool>,
 }
 
 #[cfg(feature = "runtime")]
@@ -73,13 +72,7 @@ impl ServerOptions {
             build_id: build_id.into(),
             frame_timeout: Duration::from_secs(2),
             connection_limit: DEFAULT_CONNECTION_LIMIT,
-            web_launcher: None,
         }
-    }
-
-    pub fn with_web_launcher(mut self, verify: fn(dto::PeerCredentials) -> bool) -> Self {
-        self.web_launcher = Some(verify);
-        self
     }
 }
 
@@ -292,21 +285,17 @@ where
             gid: peer.gid(),
         })
     });
-    let mut web_launcher = false;
     if handshake.client_kind == dto::ClientKind::Web {
         let peer = peer_credentials.ok_or(ProtocolError::IdentityUnavailable)?;
-        if peer.uid != effective_uid()? {
+        if peer.uid != effective_uid()? || handshake.build_id != options.build_id {
             return Err(ProtocolError::IdentityUnavailable);
         }
-        web_launcher = handshake.build_id == options.build_id
-            && options.web_launcher.is_some_and(|verify| verify(peer));
     }
     let negotiated_max = handshake.max_frame.min(MAX_FRAME_SIZE as u32);
     let connection_context = dto::ConnectionContext {
         connection_id,
         client_kind: handshake.client_kind,
         peer_credentials,
-        web_launcher,
         mcp_returned: None,
         connection_lifetime: std::sync::Arc::new(()),
     };
@@ -337,11 +326,12 @@ where
     loop {
         let message = tokio::select! {
             result = async {
-                // Interactive clients and the inherited Web channel may idle.
+                // Interactive and persistent Web/MCP/CLI channels may idle between frames.
                 // Once a frame starts, the existing prefix/payload limits still apply.
-                if connection_context.web_launcher
-                    || matches!(connection_context.client_kind, dto::ClientKind::Mcp | dto::ClientKind::Cli)
-                {
+                if matches!(
+                    connection_context.client_kind,
+                    dto::ClientKind::Web | dto::ClientKind::Mcp | dto::ClientKind::Cli
+                ) {
                     read_frame_after_idle::<ClientEnvelope>(&mut stream, negotiated_max as usize, options.frame_timeout).await
                 } else {
                     read_frame::<ClientEnvelope>(&mut stream, negotiated_max as usize, options.frame_timeout).await
@@ -419,8 +409,8 @@ where
             } else {
                 pending_mcp_return = None;
             }
-            let durable_web_action =
-                context.web_launcher && command.command.is_durable_web_action();
+            let durable_web_action = context.client_kind == dto::ClientKind::Web
+                && command.command.is_durable_web_action();
             let result = if durable_web_action {
                 // Once the Web decision is admitted, losing the socket is not a rollback.
                 Box::pin(command_handler(
@@ -683,14 +673,6 @@ impl LocalClient {
             ServerEnvelope::Error(_) => Err(ProtocolError::RequestIdMismatch),
             _ => Err(ProtocolError::UnexpectedMessage),
         }
-    }
-
-    /// Transfer the already-negotiated connection to the packaged Python companion.
-    pub fn into_web_launcher_stream(self) -> Result<StdUnixStream, ProtocolError> {
-        if self.negotiated_max != MAX_FRAME_SIZE {
-            return Err(ProtocolError::InvalidNegotiation);
-        }
-        self.stream.into_std().map_err(ProtocolError::Connect)
     }
 }
 

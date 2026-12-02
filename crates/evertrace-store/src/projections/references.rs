@@ -635,6 +635,23 @@ impl JournalAdmissionState {
                 return Ok(O::TooLarge);
             }
         }
+        if let Some(JournalPayload::ProcedureRevisionRecorded(procedure)) = payload.as_ref() {
+            for negative_id in self
+                .procedure
+                .negative_evidence_for_revision(procedure.revision_id)
+            {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(StoreError::Io);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Ok(O::TooLarge);
+                }
+                refs.insert(negative_id.to_string());
+                if refs.len() > READ_DEPENDENCY_LIMIT {
+                    return Ok(O::TooLarge);
+                }
+            }
+        }
         if let Some(JournalPayload::GlobalSupportContractRecorded(contract)) = payload.as_ref()
             && let Some(validation) = self
                 .scenario_core
@@ -997,5 +1014,257 @@ impl JournalAdmissionState {
             page,
             targets,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evertrace_domain::{
+        ids::{ProcedureId, ProcedureNegativeEvidenceId, ProcedureUsageId, TaskId, WorkstreamId},
+        procedure::{
+            ProcedureActions, ProcedureAttributionBasis, ProcedureCorrelationState, ProcedureDone,
+            ProcedureDraft, ProcedureKind, ProcedureLocalContext, ProcedureNegativeDecisionSource,
+            ProcedureNegativeEvidence, ProcedureNegativeLevel, ProcedureNegativeReviewEvent,
+            ProcedureNegativeReviewStatus, ProcedurePublicationState, ProcedureRevision,
+            ProcedureScope, ProcedureStateEvent, ProcedureStateReason, ProcedureTruth,
+            ProcedureUsagePhase, ProcedureUsageRevision, ProcedureUsageRouteDecision,
+            ProcedureUsageStage, ProcedureWhen,
+        },
+        query::{
+            ExactRecordRef, HumanContentState, MetadataReadOutcome, ObjectReadState,
+            ReadDataIdentity,
+        },
+        semantic::{ConstraintExpr, ConstraintField},
+    };
+    use std::{
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn procedure_revision_reference_metadata_includes_linked_negative_evidence() {
+        let mut admission = JournalAdmissionState::default();
+        let procedure_id = ProcedureId::new_v7();
+        let revision_id = RevisionId::new_v7();
+        let usage_id = ProcedureUsageId::new_v7();
+        let usage_revision_id = RevisionId::new_v7();
+        let negative_id = ProcedureNegativeEvidenceId::new_v7();
+        let review_id = RevisionId::new_v7();
+        let task_id = TaskId::new_v7();
+        let revision = ProcedureRevision {
+            procedure_id,
+            revision_id,
+            parent_revision_id: None,
+            revision_generation: 1,
+            draft: ProcedureDraft {
+                scope: ProcedureScope::Global,
+                title: "Safe deploy".into(),
+                summary: "Run check before deploy".into(),
+                kind: ProcedureKind::Workflow,
+                when: ProcedureWhen {
+                    goals: vec!["deploy".into()],
+                    targets: vec!["service".into()],
+                    signals: vec!["ci".into()],
+                    stage: "verify".into(),
+                    requires: Vec::new(),
+                    excludes: Vec::new(),
+                },
+                condition_ir_version: 1,
+                applicability_expr: ConstraintExpr::Exists {
+                    field: ConstraintField::Phase,
+                },
+                avoid_expr: ConstraintExpr::Exists {
+                    field: ConstraintField::FailureSignature,
+                },
+                completion_expr: ConstraintExpr::Exists {
+                    field: ConstraintField::VerifierState,
+                },
+                stage_alignment: None,
+                actions: ProcedureActions {
+                    stages: vec!["verify".into()],
+                    branches: Vec::new(),
+                    avoid: Vec::new(),
+                },
+                done: ProcedureDone {
+                    success: vec!["pass".into()],
+                    abort: vec!["fail".into()],
+                    verify: vec!["test".into()],
+                },
+                pitfalls: Vec::new(),
+                evidence_refs: vec!["evidence".into()],
+                support_revision_refs: vec![RevisionId::new_v7()],
+            },
+            source_watermark: 1,
+            created_at_us: 1,
+        };
+        let state_event = ProcedureStateEvent {
+            state_event_id: RevisionId::new_v7(),
+            procedure_revision_id: revision_id,
+            from_state: None,
+            to_state: ProcedurePublicationState::ActiveProbationary,
+            reason: ProcedureStateReason::Accepted,
+            resume_state: None,
+            evidence_refs: vec!["evidence".into()],
+            created_at_us: 2,
+        };
+        let usage = ProcedureUsageRevision {
+            procedure_usage_id: usage_id,
+            usage_revision_id,
+            predecessor_revision_id: None,
+            revision_generation: 1,
+            procedure_revision_id: revision_id,
+            task_id,
+            workstream_id: WorkstreamId::new_v7(),
+            exposure_episode_revision_id: RevisionId::new_v7(),
+            decision_boundary_ref: "deploy-boundary".into(),
+            route_decision: ProcedureUsageRouteDecision::Apply,
+            stage: ProcedureUsageStage::Outcome,
+            attempt_ids: Vec::new(),
+            action_episode_revision_ids: Vec::new(),
+            verification_episode_revision_ids: Vec::new(),
+            action_operation_refs: Vec::new(),
+            verification_operation_refs: Vec::new(),
+            work_binding_revision_refs: Vec::new(),
+            scope_effect_refs: Vec::new(),
+            correlation_state: ProcedureCorrelationState::Resolved,
+            eligible: ProcedureTruth::True,
+            action_aligned: ProcedureTruth::True,
+            verifier_aligned: ProcedureTruth::False,
+            outcome_supported: ProcedureTruth::False,
+            local_context: ProcedureLocalContext {
+                repository_id: None,
+                worktree_id: None,
+                phase: ProcedureUsagePhase::InProgress,
+                failure_signature: None,
+            },
+            source_watermark: 3,
+            evidence_refs: vec!["usage-1".into()],
+            created_at_us: 3,
+        };
+        let negative = ProcedureNegativeEvidence {
+            negative_evidence_id: negative_id,
+            level: ProcedureNegativeLevel::ConfirmedHarm,
+            procedure_revision_id: revision_id,
+            procedure_usage_id: usage_id,
+            task_id,
+            session_id: "session-1".into(),
+            evidence_refs: vec!["harm-1".into()],
+            observed_effect: "broke build".into(),
+            expected_effect: "green build".into(),
+            confounders: Vec::new(),
+            attribution_basis: ProcedureAttributionBasis::ReplayInvariantViolation,
+            decision_source: ProcedureNegativeDecisionSource::TypedReplayInvariant,
+            local_context: None,
+            created_at_us: 4,
+        };
+        let mut review_refs = vec!["harm-1".to_owned(), usage_revision_id.to_string()];
+        review_refs.sort();
+        let review = ProcedureNegativeReviewEvent {
+            review_event_id: review_id,
+            negative_evidence_id: negative_id,
+            predecessor_review_event_id: None,
+            review_generation: 1,
+            status: ProcedureNegativeReviewStatus::Pending,
+            reason: "initial_negative_review".into(),
+            successor_usage_revision_id: None,
+            evidence_refs: review_refs,
+            created_at_us: 4,
+        };
+        for (seq, payload) in [
+            (
+                1,
+                JournalPayload::ProcedureRevisionRecorded(Box::new(revision)),
+            ),
+            (
+                2,
+                JournalPayload::ProcedureStateRecorded(Box::new(state_event)),
+            ),
+            (3, JournalPayload::ProcedureUsageRecorded(Box::new(usage))),
+            (
+                4,
+                JournalPayload::ProcedureNegativeEvidenceRecorded(Box::new(negative)),
+            ),
+            (
+                5,
+                JournalPayload::ProcedureNegativeReviewRecorded(Box::new(review)),
+            ),
+        ] {
+            admission.procedure.restore(payload, seq).unwrap();
+        }
+        admission.procedure.rebuild().unwrap();
+        let read_state = ObjectReadState {
+            frontier: 5,
+            data_identity: ReadDataIdentity {
+                database_device: 1,
+                database_inode: 2,
+                incarnation: 3,
+            },
+            effective_config_hash: "0".repeat(64),
+        };
+        let proc_row = admission
+            .stored_reference_rows(&revision_id.to_string())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("procedure row");
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut budget = ReadDependencyBudget::default();
+        let MetadataReadOutcome::Page(source) = admission
+            .stored_fields_context_for_row(
+                Some(proc_row),
+                read_state,
+                &cancelled,
+                deadline,
+                &mut budget,
+                super::SupportRead::Frozen,
+            )
+            .unwrap()
+        else {
+            panic!("expected procedure source page");
+        };
+        let reference = ExactRecordRef {
+            stable_key: revision_id.to_string(),
+            revision_ref: Some(revision_id.to_string()),
+        };
+        let MetadataReadOutcome::Page(context) = admission
+            .reference_metadata_context(
+                &reference,
+                None,
+                50,
+                *source,
+                budget,
+                Vec::new(),
+                &[],
+                Some(5),
+                |_| Ok(MetadataReadOutcome::Page(Box::new(None))),
+                &cancelled,
+                deadline,
+            )
+            .unwrap()
+        else {
+            panic!("expected reference page");
+        };
+        assert_eq!(context.page.content_state, HumanContentState::Ready);
+        let negative_record =
+            context
+                .page
+                .records
+                .iter()
+                .find(|record| {
+                    record.metadata.as_ref().and_then(|value| {
+                        value.get("object_kind").and_then(serde_json::Value::as_str)
+                    }) == Some("procedure_negative_evidence")
+                })
+                .expect("procedure_revision must emit linked procedure_negative_evidence row");
+        assert_eq!(negative_record.content_state, HumanContentState::Ready);
+        assert_eq!(
+            negative_record
+                .metadata
+                .as_ref()
+                .and_then(|value| value.get("object_id").and_then(serde_json::Value::as_str)),
+            Some(negative_id.to_string().as_str())
+        );
     }
 }
