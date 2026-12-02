@@ -705,13 +705,6 @@ mod tests {
             spool: spool
                 .freeze_backup_boundary(&guard, runtime.generation)
                 .unwrap(),
-            hook: crate::backup::BackupHookBoundary {
-                current_generation: None,
-                retained_generations: Vec::new(),
-                pin_count: 0,
-                pinned_generation_count: 0,
-                files: Vec::new(),
-            },
         };
         drop(guard);
         let backup_id = JobId::new_v7();

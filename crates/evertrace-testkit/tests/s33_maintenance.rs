@@ -10,7 +10,6 @@ use evertrace_capture::{
     DurableSpool, RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode, RecoveryGateMode, RuntimeSnapshot,
     SpoolLimits, copy_exact_sha256_hex,
 };
-use evertrace_codex::install::{HookGeneration, StableLauncher};
 use evertrace_domain::{
     config::{DreamingConfig, EffectiveConfig, GlobalPromotionConfig, LlmConfig},
     evidence::{
@@ -199,7 +198,7 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
         .collect::<BTreeSet<_>>();
     // Invalid command time fails after the verified copy, not before candidate creation.
     assert!(matches!(
-        evertrace_store::restore::prepare(&data, &backup, -1, CONFIG, |_, _| Ok(())).await,
+        evertrace_store::restore::prepare(&data, &backup, -1, CONFIG).await,
         Err(evertrace_store::restore::RestoreError::Store(
             StoreError::InvalidInput
         ))
@@ -215,7 +214,7 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
         std::fs::read(backup.join("manifest.json")).unwrap(),
         manifest_before
     );
-    let prepared = evertrace_store::restore::prepare(&data, &backup, 3, CONFIG, |_, _| Ok(()))
+    let prepared = evertrace_store::restore::prepare(&data, &backup, 3, CONFIG)
         .await
         .unwrap();
     let evertrace_store::restore::RestorePreparation::Candidate(candidate) = prepared else {
@@ -296,15 +295,10 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
     assert_eq!(progress.next_ordinal, 1);
     handle.shutdown().await.unwrap();
     actor.await.unwrap().unwrap();
-    let prepared = evertrace_store::restore::prepare(
-        &data,
-        &backup,
-        progress.recorded_at_us + 1,
-        CONFIG,
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
+    let prepared =
+        evertrace_store::restore::prepare(&data, &backup, progress.recorded_at_us + 1, CONFIG)
+            .await
+            .unwrap();
     let evertrace_store::restore::RestorePreparation::Candidate(candidate) = prepared else {
         panic!("intermediate deletion must prepare a candidate");
     };
@@ -320,51 +314,13 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
         restored.events.get(&repository_id).unwrap().stage,
         evertrace_domain::purge::ScopePurgeStage::Purged
     );
-    // The second post-swap validation fails after configuration publication.
-    // Both names must return to their original identity/content under one lock.
+    drop(candidate);
     let old_config = std::fs::read(&config).unwrap();
     let external_config_root =
         TempDir::new_in("/dev/shm").unwrap_or_else(|_| TempDir::new().unwrap());
-    if std::os::unix::fs::MetadataExt::dev(&external_config_root.path().metadata().unwrap())
-        == std::os::unix::fs::MetadataExt::dev(&root.path().metadata().unwrap())
-    {
-        eprintln!(
-            "cross-filesystem configuration proof unavailable: temporary directories share a device"
-        );
-    }
     let external_config = external_config_root.path().join("config.toml");
     std::fs::write(&external_config, &old_config).unwrap();
     std::fs::set_permissions(&external_config, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let replacement_config = [old_config.as_slice(), b"\n# restored configuration\n"].concat();
-    let validations = std::cell::Cell::new(0);
-    let failure = candidate
-        .activate(&external_config, &replacement_config, |root| {
-            assert_child_fence_busy(root, "writer");
-            assert_child_fence_busy(root, "shared");
-            validations.set(validations.get() + 1);
-            if validations.get() == 2 {
-                assert_eq!(std::fs::read(&external_config).unwrap(), replacement_config);
-                Err(evertrace_store::restore::RestoreError::Io)
-            } else {
-                Ok(())
-            }
-        })
-        .await;
-    assert!(failure.is_err());
-    assert_eq!(validations.get(), 2);
-    assert_eq!(std::fs::read(&config).unwrap(), old_config);
-    assert_eq!(std::fs::read(&external_config).unwrap(), old_config);
-    let live = JournalWriter::open(&data).await.unwrap();
-    assert_eq!(
-        ScopePurgeCurrentView::from_snapshot(&live.full_projection().await.unwrap())
-            .unwrap()
-            .events
-            .get(&repository_id)
-            .unwrap()
-            .stage,
-        evertrace_domain::purge::ScopePurgeStage::PhysicalDeleting
-    );
-    drop(live);
     let config_failure_parent = root.path().join("config-publish-failure");
     std::fs::create_dir(&config_failure_parent).unwrap();
     std::fs::set_permissions(
@@ -376,42 +332,24 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
     std::fs::write(&unwritable_config, &old_config).unwrap();
     std::fs::set_permissions(&unwritable_config, std::fs::Permissions::from_mode(0o600)).unwrap();
     let evertrace_store::restore::RestorePreparation::Candidate(candidate) =
-        evertrace_store::restore::prepare(
-            &data,
-            &backup,
-            progress.recorded_at_us + 1,
-            CONFIG,
-            |_, _| Ok(()),
-        )
-        .await
-        .unwrap()
+        evertrace_store::restore::prepare(&data, &backup, progress.recorded_at_us + 1, CONFIG)
+            .await
+            .unwrap()
     else {
         panic!("candidate required")
     };
-    let failure = candidate
-        .activate(&unwritable_config, &old_config, |_| {
-            std::fs::set_permissions(
-                &config_failure_parent,
-                std::fs::Permissions::from_mode(0o500),
-            )
-            .unwrap();
-            Ok(())
-        })
-        .await;
+    std::fs::set_permissions(
+        &config_failure_parent,
+        std::fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let failure = candidate.activate(&unwritable_config, &old_config).await;
     std::fs::set_permissions(
         &config_failure_parent,
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    let Err(evertrace_store::restore::RestoreError::ResidualConfiguration {
-        temporary, saved, ..
-    }) = failure
-    else {
-        panic!("unwritable configuration staging must report its retained locators");
-    };
-    assert_eq!(temporary.parent(), Some(config_failure_parent.as_path()));
-    assert_eq!(saved.parent(), Some(config_failure_parent.as_path()));
-    assert!(temporary.exists() && saved.exists());
+    assert!(failure.is_err());
     assert_eq!(std::fs::read(&unwritable_config).unwrap(), old_config);
     let live = JournalWriter::open(&data).await.unwrap();
     assert_eq!(
@@ -487,7 +425,6 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
             .recall_cues
             .is_empty()
     );
-    StableLauncher::validate_restored_package(&data, &data).unwrap();
     let restored_key = DeviceKeyStore::new(data.join("keys")).load().unwrap();
     assert_ne!(
         old_cache_identity,
@@ -959,7 +896,7 @@ fn scheduler(
     handle: evertrace_engine::WriterHandle,
     runtime: RuntimeSnapshot,
 ) -> BackgroundScheduler {
-    let report = Arc::new(RwLock::new(None::<evertrace_codex::HostProbeReport>));
+    let report = Arc::new(RwLock::new(None::<evertrace_codex::CodexCapabilities>));
     BackgroundScheduler::new(
         handle.clone(),
         SessionCatalogService::new(handle.clone(), CONFIG),
@@ -2945,55 +2882,6 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     runtime
         .publish(&RuntimeSnapshot::snapshot_path(&data_dir))
         .unwrap();
-    let absent_hook = StableLauncher::freeze_backup_snapshot(&data_dir).unwrap();
-    assert_eq!(absent_hook.current_generation, None);
-    assert!(absent_hook.files.is_empty());
-    std::fs::write(data_dir.join("hook-v1"), b"partial-install").unwrap();
-    std::fs::set_permissions(
-        data_dir.join("hook-v1"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    assert!(StableLauncher::freeze_backup_snapshot(&data_dir).is_err());
-    std::fs::remove_file(data_dir.join("hook-v1")).unwrap();
-    let launcher = StableLauncher::open(&data_dir).unwrap();
-    for generation in 1..=2_u64 {
-        let directory = data_dir.join(format!("hooks/generations/{generation}"));
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let executable = directory.join("evertrace-hook");
-        std::fs::write(&executable, format!("hook-generation-{generation}")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let generation_runtime = directory.join("hook-runtime-v1.json");
-        let mut snapshot = runtime.clone();
-        snapshot.generation += generation;
-        for cue in &mut snapshot.recall_cues {
-            cue.runtime_generation = snapshot.generation;
-            *cue = cue.clone().seal().unwrap();
-        }
-        snapshot.publish(&generation_runtime).unwrap();
-        launcher
-            .publish_generation(HookGeneration {
-                generation,
-                protocol_version: 1,
-                executable,
-                runtime_snapshot: generation_runtime,
-                compatible: true,
-            })
-            .unwrap();
-        if generation == 1 {
-            assert_eq!(
-                launcher
-                    .resolve_for_session("session-backup-old")
-                    .unwrap()
-                    .generation,
-                1
-            );
-        }
-    }
-    launcher
-        .install_launcher_binary(&data_dir.join("hooks/generations/2/evertrace-hook"))
-        .unwrap();
 
     let repository_id = RepositoryId::new_v7();
     let mut payload = vec![0_u8; 1024 * 1024];
@@ -3048,7 +2936,7 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
         HumanActionOutcome::Applied { .. }
     ));
 
-    let report = Arc::new(RwLock::new(None::<evertrace_codex::HostProbeReport>));
+    let report = Arc::new(RwLock::new(None::<evertrace_codex::CodexCapabilities>));
     let (backup_tx, mut backup_rx) = mpsc::channel(1);
     let scheduler = BackgroundScheduler::new(
         handle.clone(),
@@ -3102,13 +2990,6 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     })
     .await
     .expect("streaming backup must expose its private staging interval");
-    assert_eq!(
-        launcher
-            .resolve_for_session("session-backup-after-boundary")
-            .unwrap()
-            .generation,
-        2
-    );
     let post_boundary = CaptureRuntime::open(runtime.clone())
         .unwrap()
         .capture(capture_input(
@@ -3154,41 +3035,9 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
         evertrace_store::SEARCH_PROJECTION_GENERATION
     );
     assert_eq!(manifest.compiler_watermark, manifest.frontier);
-    assert_eq!(manifest.hook_current_generation, Some(2));
-    assert_eq!(manifest.hook_retained_generations, [1, 2]);
-    assert_eq!(manifest.hook_pin_count, 1);
-    assert_eq!(manifest.session_pinned_hook_artifact_count, 1);
-    for required in [
-        "hook-v1",
-        "hooks/registry-v1.json",
-        "hooks/pins/session-backup-old.pin",
-        "hooks/generations/1/evertrace-hook",
-        "hooks/generations/1/hook-runtime-v1.json",
-        "hooks/generations/2/evertrace-hook",
-        "hooks/generations/2/hook-runtime-v1.json",
-    ] {
-        assert!(
-            manifest
-                .files
-                .iter()
-                .any(|file| file.relative_path == required)
-        );
-    }
-    assert!(!manifest.files.iter().any(|file| {
-        file.relative_path == "hooks/pins/session-backup-after-boundary.pin"
-            || file.relative_path == "hooks/registry.lock"
-    }));
     let backed_up_runtime =
         RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&backup_dir)).unwrap();
     assert!(backed_up_runtime.recall_cues.is_empty());
-    for generation in 1..=2 {
-        let relative = format!("hooks/generations/{generation}/hook-runtime-v1.json");
-        let live = RuntimeSnapshot::load(&data_dir.join(&relative)).unwrap();
-        let saved = RuntimeSnapshot::load(&backup_dir.join(&relative)).unwrap();
-        assert_eq!(saved, live.sanitized_for_backup().unwrap());
-        assert_eq!(saved.generation, runtime.generation + generation);
-        assert_eq!(live.recall_cues.len(), 1);
-    }
     assert_eq!(
         RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&data_dir))
             .unwrap()
@@ -3213,10 +3062,6 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
             || file.relative_path.starts_with("backups/")
             || file.relative_path.contains(".staging-")
     }));
-    let offline_launcher = root.path().join("offline-hook-v1");
-    let offline_hooks = root.path().join("offline-hooks");
-    std::fs::rename(data_dir.join("hook-v1"), &offline_launcher).unwrap();
-    std::fs::rename(data_dir.join("hooks"), &offline_hooks).unwrap();
     assert_eq!(
         verify_backup(&data_dir, backup_job_id)
             .await
@@ -3234,7 +3079,7 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
             .unwrap(),
         HumanActionOutcome::Applied { .. }
     ));
-    let report = Arc::new(RwLock::new(None::<evertrace_codex::HostProbeReport>));
+    let report = Arc::new(RwLock::new(None::<evertrace_codex::CodexCapabilities>));
     let verify_scheduler = BackgroundScheduler::new(
         handle.clone(),
         SessionCatalogService::new(handle.clone(), effective.hash()),
@@ -3296,13 +3141,6 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     );
     assert_eq!(summary["compiler_watermark"], summary["frontier"]);
     assert_eq!(summary["spool_source_watermark_count"], 1);
-    assert_eq!(summary["hook_current_generation"], 2);
-    assert_eq!(
-        summary["hook_retained_generations"],
-        serde_json::json!([1, 2])
-    );
-    assert_eq!(summary["hook_pin_count"], 1);
-    assert_eq!(summary["session_pinned_hook_artifact_count"], 1);
     assert_eq!(
         handle
             .create_backup(backup_job_id, config_path.clone(), runtime.clone())
@@ -3320,49 +3158,6 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
             .count(),
         1
     );
-    std::fs::rename(&offline_launcher, data_dir.join("hook-v1")).unwrap();
-    std::fs::rename(&offline_hooks, data_dir.join("hooks")).unwrap();
-
-    let generation_runtime = data_dir.join("hooks/generations/1/hook-runtime-v1.json");
-    let original_runtime = std::fs::read(&generation_runtime).unwrap();
-    std::fs::write(&generation_runtime, b"malformed-runtime").unwrap();
-    let malformed_job = JobId::new_v7();
-    assert!(
-        handle
-            .create_backup(malformed_job, config_path.clone(), runtime.clone())
-            .await
-            .unwrap()
-            .is_err()
-    );
-    assert!(
-        !data_dir
-            .join("backups")
-            .join(format!("backup-{malformed_job}"))
-            .exists()
-    );
-    std::fs::write(&generation_runtime, original_runtime).unwrap();
-
-    let missing_reference_job_id = JobId::new_v7();
-    let old_pin = data_dir.join("hooks/pins/session-backup-old.pin");
-    std::fs::write(&old_pin, b"3").unwrap();
-    assert!(
-        handle
-            .create_backup(
-                missing_reference_job_id,
-                config_path.clone(),
-                runtime.clone(),
-            )
-            .await
-            .unwrap()
-            .is_err()
-    );
-    assert!(
-        !data_dir
-            .join("backups")
-            .join(format!("backup-{missing_reference_job_id}"))
-            .exists()
-    );
-    std::fs::write(old_pin, b"1").unwrap();
 
     let spool =
         DurableSpool::open_read_only(runtime.spool_dir.clone(), runtime.spool_limits().unwrap())
@@ -3395,7 +3190,7 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     let canonical_manifest_bytes = std::fs::read(&manifest_path).unwrap();
     let canonical_manifest: BackupManifest =
         serde_json::from_slice(&canonical_manifest_bytes).unwrap();
-    let runtime_relative = "hooks/generations/1/hook-runtime-v1.json";
+    let runtime_relative = "runtime/hook-runtime-v1.json";
     let saved_runtime_path = backup_dir.join(runtime_relative);
     let clean_runtime = std::fs::read(&saved_runtime_path).unwrap();
     let cue_runtime = std::fs::read(data_dir.join(runtime_relative)).unwrap();
@@ -3414,49 +3209,6 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     }
     std::fs::write(&saved_runtime_path, clean_runtime).unwrap();
     std::fs::write(&manifest_path, &canonical_manifest_bytes).unwrap();
-    let hook_registry_relative = "hooks/registry-v1.json";
-    let hook_registry_path = backup_dir.join(hook_registry_relative);
-    let canonical_hook_registry = std::fs::read(&hook_registry_path).unwrap();
-    let mut tampered_hook_registry: serde_json::Value =
-        serde_json::from_slice(&canonical_hook_registry).unwrap();
-    tampered_hook_registry["current_generation"] = serde_json::Value::from(1_u64);
-    let tampered_hook_registry = serde_json::to_vec(&tampered_hook_registry).unwrap();
-    std::fs::write(&hook_registry_path, &tampered_hook_registry).unwrap();
-    let mut tampered_hook_manifest = canonical_manifest.clone();
-    let hook_registry_entry = tampered_hook_manifest
-        .files
-        .iter_mut()
-        .find(|file| file.relative_path == hook_registry_relative)
-        .unwrap();
-    hook_registry_entry.size = u64::try_from(tampered_hook_registry.len()).unwrap();
-    hook_registry_entry.sha256 = Some(file_sha256(&tampered_hook_registry));
-    std::fs::write(
-        &manifest_path,
-        serde_json::to_vec(&tampered_hook_manifest).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        handle
-            .create_backup(backup_job_id, config_path.clone(), runtime.clone())
-            .await
-            .unwrap()
-            .is_err()
-    );
-    std::fs::write(&hook_registry_path, &canonical_hook_registry).unwrap();
-    std::fs::write(&manifest_path, &canonical_manifest_bytes).unwrap();
-
-    let copied_generation = backup_dir.join("hooks/generations/1/evertrace-hook");
-    let copied_generation_bytes = std::fs::read(&copied_generation).unwrap();
-    std::fs::remove_file(&copied_generation).unwrap();
-    assert!(
-        handle
-            .create_backup(backup_job_id, config_path.clone(), runtime.clone())
-            .await
-            .unwrap()
-            .is_err()
-    );
-    std::fs::write(&copied_generation, &copied_generation_bytes).unwrap();
-    std::fs::set_permissions(&copied_generation, std::fs::Permissions::from_mode(0o600)).unwrap();
     let cas_relative = canonical_manifest
         .files
         .iter()

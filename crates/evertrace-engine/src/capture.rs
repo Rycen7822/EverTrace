@@ -8,11 +8,7 @@ use evertrace_capture::{
     SealedFrame, decode_validated_record_body,
 };
 use evertrace_codex::{
-    adapter_manifest::{
-        AdapterCapabilityManifest, AdmissionFailureObservability as ManifestObservability,
-        CaptureGuarantee, ObservableCapability,
-    },
-    source_catalog::compile_capture_contract,
+    AdmissionFailureObservability as ManifestObservability, CaptureGuarantee, CodexCapabilities,
 };
 use evertrace_domain::evidence::{
     CaptureGapMarkerEvidence, CaptureOutageInterval, CaptureOutagePositiveSource,
@@ -435,7 +431,7 @@ pub(crate) const CAPTURE_ALGORITHM_REVISION: &str = "capture-reconciliation-v8";
 #[derive(Clone)]
 pub struct ReconcileInput {
     pub runtime_snapshot: RuntimeSnapshot,
-    pub adapter_manifests: Vec<AdapterCapabilityManifest>,
+    pub adapter_manifests: Vec<CodexCapabilities>,
     pub liveness: Vec<LivenessObservation>,
     pub reconciled_gaps: Vec<ReconciledEvidence>,
     pub reconciled_outages: Vec<ReconciledEvidence>,
@@ -1271,7 +1267,7 @@ fn validate_reconcile_input(input: &ReconcileInput) -> Result<(), ReconcileError
         return Err(ReconcileError::InvalidInput);
     }
     for manifest in &input.adapter_manifests {
-        compile_capture_contract(manifest, []).map_err(|_| ReconcileError::Manifest)?;
+        manifest.validate().map_err(|_| ReconcileError::Manifest)?;
     }
     Ok(())
 }
@@ -1725,45 +1721,6 @@ fn lane_ids_for_groups(
         .collect())
 }
 
-fn observed_capabilities(receipts: &[&SourceReceipt]) -> Vec<ObservableCapability> {
-    let mut values = BTreeSet::new();
-    let child_ids = receipts
-        .iter()
-        .filter_map(|receipt| receipt.lifecycle.as_ref())
-        .filter_map(|lifecycle| lifecycle.child_session_id.clone())
-        .collect::<BTreeSet<_>>();
-    if child_ids.len() == 1 {
-        values.insert(ObservableCapability::ChildSessionId);
-    }
-    for receipt in receipts {
-        if let Some(lifecycle) = &receipt.lifecycle {
-            if lifecycle.spawn_event_ref.is_some() {
-                values.insert(ObservableCapability::DelegationStart);
-            }
-            if lifecycle.terminal_event_ref.is_some() {
-                values.insert(ObservableCapability::DelegationEnd);
-            }
-            if lifecycle.host_final_return {
-                values.insert(ObservableCapability::ChildFinalResult);
-            }
-        }
-        match receipt.observation_role {
-            ObservationRole::Intent => {
-                values.insert(ObservableCapability::ChildToolCall);
-            }
-            ObservationRole::Result => {
-                values.insert(ObservableCapability::ChildToolResult);
-            }
-            ObservationRole::Lifecycle
-            | ObservationRole::Message
-            | ObservationRole::StateProbe
-            | ObservationRole::Artifact
-            | ObservationRole::Other => {}
-        }
-    }
-    values.into_iter().collect()
-}
-
 fn identities_for_gap(
     state: &CurrentCaptureState,
     gap: &CaptureGapMarkerEvidence,
@@ -1835,16 +1792,14 @@ fn dirty_rows(frontier: &ReconciliationFrontier, limit: usize) -> Vec<DirtyRow> 
 
 #[derive(Clone)]
 struct ManifestEvaluation<'a> {
-    manifests: Vec<&'a AdapterCapabilityManifest>,
+    manifests: Vec<&'a CodexCapabilities>,
     coverage: Vec<CoverageLevel>,
-    required: BTreeSet<String>,
-    observed: BTreeSet<String>,
     child_session_id: Option<String>,
 }
 
 fn evaluate_manifests<'a>(
     receipts: &[&SourceReceipt],
-    manifests: &'a BTreeMap<String, &'a AdapterCapabilityManifest>,
+    manifests: &'a BTreeMap<String, &'a CodexCapabilities>,
 ) -> Result<ManifestEvaluation<'a>, ReconcileError> {
     let ids = receipts
         .iter()
@@ -1860,26 +1815,12 @@ fn evaluate_manifests<'a>(
         .flatten();
     let mut values = Vec::new();
     let mut coverage = Vec::new();
-    let mut required = BTreeSet::new();
-    let mut observed = BTreeSet::new();
     for id in ids {
         let manifest = manifests.get(id).copied().ok_or(ReconcileError::Manifest)?;
-        let manifest_receipts = receipts
-            .iter()
-            .copied()
-            .filter(|receipt| receipt.adapter_manifest_ref == id)
-            .collect::<Vec<_>>();
-        let contract =
-            compile_capture_contract(manifest, observed_capabilities(&manifest_receipts))
-                .map_err(|_| ReconcileError::Manifest)?;
-        required.extend(contract.required_for_full);
-        observed.extend(contract.observed);
+        manifest.validate().map_err(|_| ReconcileError::Manifest)?;
         coverage.push(match manifest.capture_guarantee {
             CaptureGuarantee::Opaque => CoverageLevel::Opaque,
             CaptureGuarantee::Partial => CoverageLevel::Partial,
-            CaptureGuarantee::Full if !contract.missing_required.is_empty() => {
-                CoverageLevel::Partial
-            }
             CaptureGuarantee::Full => CoverageLevel::Full,
         });
         values.push(manifest);
@@ -1887,8 +1828,6 @@ fn evaluate_manifests<'a>(
     Ok(ManifestEvaluation {
         manifests: values,
         coverage,
-        required,
-        observed,
         child_session_id,
     })
 }
@@ -2011,7 +1950,7 @@ fn missing_intervals(
 fn source_summaries(
     lane_receipts: &[&SourceReceipt],
     all_receipts: &[SourceReceipt],
-    manifests: &BTreeMap<String, &AdapterCapabilityManifest>,
+    manifests: &BTreeMap<String, &CodexCapabilities>,
 ) -> Result<Vec<SourceSummary>, ReconcileError> {
     let relevant_sources = lane_receipts
         .iter()
@@ -2442,7 +2381,7 @@ fn operation_lane_successors_typed(
 struct LaneReconcileContext<'a> {
     retain_unobserved: bool,
     input: &'a ReconcileInput,
-    manifests: &'a BTreeMap<String, &'a AdapterCapabilityManifest>,
+    manifests: &'a BTreeMap<String, &'a CodexCapabilities>,
     groups: &'a BTreeMap<LaneIncarnationKey, Vec<SourceReceipt>>,
     lane_ids: &'a BTreeMap<LaneIncarnationKey, ExecutionLaneId>,
     selected_dirty: &'a [DirtyRow],
@@ -2910,8 +2849,8 @@ fn reconcile_lane_groups(
                 .map(|source| source.source_ref.clone())
                 .collect(),
             manifest_coverage: manifest.coverage,
-            required_for_full: manifest.required,
-            observed_capabilities: manifest.observed,
+            required_for_full: BTreeSet::new(),
+            observed_capabilities: BTreeSet::new(),
             admission_failure_observability: weakest_observability(&manifest.manifests),
             independent_reconciliation: independent_value.is_some(),
             admission_failure_evidence_refs: gap_refs.iter().cloned().collect(),
@@ -2952,10 +2891,7 @@ fn reconcile_lane_groups(
                 })
                 .collect(),
             causal_race: false,
-            ordering_best_effort: manifest.manifests.iter().any(|manifest| {
-                manifest.recovery_ordering
-                    != evertrace_codex::adapter_manifest::RecoveryOrdering::FencedHost
-            }),
+            ordering_best_effort: false,
             reasoning_visibility: receipts
                 .iter()
                 .filter_map(|receipt| receipt.lifecycle.as_ref())
@@ -2999,9 +2935,7 @@ fn reconcile_lane_groups(
     Ok(())
 }
 
-fn weakest_observability(
-    manifests: &[&AdapterCapabilityManifest],
-) -> AdmissionFailureObservability {
+fn weakest_observability(manifests: &[&CodexCapabilities]) -> AdmissionFailureObservability {
     manifests.iter().fold(
         AdmissionFailureObservability::Complete,
         |current, manifest| {

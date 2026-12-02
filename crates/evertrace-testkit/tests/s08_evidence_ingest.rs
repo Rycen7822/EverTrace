@@ -591,7 +591,7 @@ async fn native_first_ingest_freezes_probe_without_rewriting_old_observations() 
         EvidenceIngestor::new(snapshot.clone(), handle.clone(), [1; 32], "native-test").unwrap();
     let reconcile = ReconcileInput {
         runtime_snapshot: snapshot.clone(),
-        adapter_manifests: vec![native_generation_report(1).unwrap().manifest().clone()],
+        adapter_manifests: vec![native_generation_report(1).unwrap()],
         liveness: vec![],
         reconciled_gaps: vec![],
         reconciled_outages: vec![],

@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use evertrace_codex::{
-    HostProbeReport, adapter_manifest::MaxHostResolvedScope, policy::PolicyEvidence,
-};
+use evertrace_codex::{CodexCapabilities, MaxHostResolvedScope, policy::ProjectPolicyEvidence};
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, ObservationRole, SourceObservation, SourceReceipt,
@@ -33,8 +31,8 @@ pub struct CurrentPolicyBinding {
 
 impl CurrentPolicyBinding {
     pub fn from_verified_host_probe(
-        report: &HostProbeReport,
-        evidence: &PolicyEvidence,
+        report: &CodexCapabilities,
+        evidence: &ProjectPolicyEvidence,
         provenance: PolicyAuthorityProvenance,
         observation: &SourceObservation,
         receipt: &SourceReceipt,
@@ -53,10 +51,10 @@ impl CurrentPolicyBinding {
         let declared_scope_matches = matches!(
             (evidence.resolved_scope, &provenance.host_resolved_scope),
             (
-                Some(MaxHostResolvedScope::Repository),
+                MaxHostResolvedScope::Repository,
                 PolicyHostScope::Repository { .. }
             ) | (
-                Some(MaxHostResolvedScope::Worktree),
+                MaxHostResolvedScope::Worktree,
                 PolicyHostScope::Worktree { .. }
             )
         );
@@ -84,7 +82,7 @@ impl CurrentPolicyBinding {
             || observation.payload_fingerprint != evidence.content_digest
             || receipt.adapter_manifest_ref != provenance.adapter_manifest_id
             || observation.correlation.adapter_manifest_ref != provenance.adapter_manifest_id
-            || report.manifest().adapter_manifest_id != provenance.adapter_manifest_id
+            || report.adapter_manifest_id != provenance.adapter_manifest_id
             || !evidence.evidence_refs.contains(&observation_ref)
             || !evidence.evidence_refs.contains(&receipt_ref)
             || receipt.repository_instance_id != host_resolved_scope.repository_id()

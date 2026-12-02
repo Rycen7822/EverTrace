@@ -690,7 +690,7 @@ pub(crate) async fn allowed(
     writer: &crate::WriterHandle,
     snapshot: &CurrentFacts,
     job: &DurableJob,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<bool, SemanticServiceError> {
     if source::is_source(job) {
         return source::allowed(writer, snapshot, job, report).await;
@@ -710,7 +710,7 @@ pub(crate) async fn allowed_input(
     snapshot: &CurrentFacts,
     job: &DurableJob,
     input: &Input,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<bool, SemanticServiceError> {
     let validation = {
         let view = SemanticCurrentView::from_rows(snapshot.frontier(), snapshot.other_rows())?;
@@ -747,7 +747,7 @@ async fn allowed_refs(
     refs: &[String],
     scope: &ProcedureScope,
     config_hash: [u8; 32],
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<bool, SemanticServiceError> {
     let rows = snapshot
         .other_data_rows()
@@ -838,7 +838,7 @@ async fn allowed_refs(
 pub(crate) async fn readable_revisions(
     writer: &crate::WriterHandle,
     snapshot: &ProjectionSnapshot,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     config: [u8; 32],
     scope: (
         Option<evertrace_domain::ids::RepositoryId>,
@@ -865,7 +865,7 @@ pub(crate) async fn readable_revisions(
 pub(crate) async fn readable_revisions_from_rows(
     writer: &crate::WriterHandle,
     all_rows: &[evertrace_store::ObjectRow],
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     config: [u8; 32],
     scope: (
         Option<evertrace_domain::ids::RepositoryId>,
@@ -1078,7 +1078,7 @@ pub(crate) async fn execute(
     planner: &super::SynthesisPlanner,
     snapshot: CurrentFacts,
     job: &DurableJob,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     at: i64,
     runtime: &evertrace_capture::RuntimeSnapshot,
 ) -> Result<(JournalCommand, Option<Input>), SemanticServiceError> {

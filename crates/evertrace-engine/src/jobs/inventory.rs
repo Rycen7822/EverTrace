@@ -13,7 +13,7 @@ use evertrace_capture::{
     ConfinedFileIdentity, ConfinedReadLimits, ConfinedRoot, DeviceKey, ProtectedPayload, protect,
 };
 use evertrace_codex::{
-    HostProbeReport,
+    CodexCapabilities,
     inventory::{FiniteSourceSelection, source_selection},
 };
 use evertrace_domain::inventory::{
@@ -59,7 +59,7 @@ struct InventorySlot {
     context: InventoryContext,
     session_ref: String,
     host: Arc<crate::repository::NativeHostContext>,
-    report: Arc<HostProbeReport>,
+    report: Arc<CodexCapabilities>,
     worktree_root: PathBuf,
     repository: RepositoryInstance,
     scan: Option<InventoryScan>,
@@ -189,14 +189,14 @@ impl InventoryWorker {
             let repository = repositories
                 .get(&worktree.repository_instance_id)
                 .ok_or(InventoryWorkerError::Store)?;
-            let Some(profile) = report.manifest().capability_inventory_profile else {
+            let Some(profile) = report.capability_inventory_profile else {
                 continue;
             };
             let context = InventoryContext {
                 repository_id: repository.repository_id,
                 worktree_id: worktree.worktree_instance_id,
                 cwd: host.cwd.to_string_lossy().into_owned(),
-                adapter_manifest_id: report.manifest().adapter_manifest_id.clone(),
+                adapter_manifest_id: report.adapter_manifest_id.clone(),
                 profile,
                 host_home: host.home.to_string_lossy().into_owned(),
                 host_config_root: host.config_root.to_string_lossy().into_owned(),
@@ -412,14 +412,14 @@ impl InventoryWorker {
             {
                 continue;
             }
-            let Some(profile) = report.manifest().capability_inventory_profile else {
+            let Some(profile) = report.capability_inventory_profile else {
                 continue;
             };
             let context = InventoryContext {
                 repository_id: repository.repository_id,
                 worktree_id,
                 cwd: host.cwd.to_string_lossy().into_owned(),
-                adapter_manifest_id: report.manifest().adapter_manifest_id.clone(),
+                adapter_manifest_id: report.adapter_manifest_id.clone(),
                 profile,
                 host_home: host.home.to_string_lossy().into_owned(),
                 host_config_root: host.config_root.to_string_lossy().into_owned(),
@@ -1166,7 +1166,7 @@ impl InventoryScan {
     pub(crate) fn new(
         context: InventoryContext,
         host: Arc<crate::repository::NativeHostContext>,
-        report: Arc<HostProbeReport>,
+        report: Arc<CodexCapabilities>,
         worktree_root: &Path,
         budget: &JobBudget,
     ) -> Result<Self, InventoryScanError> {

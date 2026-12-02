@@ -13,17 +13,17 @@ use evertrace_store::{JournalCommand, JournalEventDraft, JournalPayload};
 /// Retained human reads may use the daemon's native user configuration without
 /// observing a Host/session; other ingest/execution callers retain report-only gating.
 pub(crate) enum RepositoryReadAuthority<'a> {
-    Observed(&'a evertrace_codex::HostProbeReport),
+    Observed(&'a evertrace_codex::CodexCapabilities),
     CurrentConfig(std::path::PathBuf),
     Unavailable,
 }
 
 impl<'a> RepositoryReadAuthority<'a> {
-    pub(crate) fn observed(report: Option<&'a evertrace_codex::HostProbeReport>) -> Self {
+    pub(crate) fn observed(report: Option<&'a evertrace_codex::CodexCapabilities>) -> Self {
         report.map_or(Self::Unavailable, Self::Observed)
     }
 
-    pub(crate) fn retained(report: Option<&'a evertrace_codex::HostProbeReport>) -> Self {
+    pub(crate) fn retained(report: Option<&'a evertrace_codex::CodexCapabilities>) -> Self {
         if let Some(report) = report {
             return Self::Observed(report);
         }
@@ -48,7 +48,7 @@ impl<'a> RepositoryReadAuthority<'a> {
         !matches!(self, Self::Unavailable)
     }
 
-    fn report(&self) -> Option<&evertrace_codex::HostProbeReport> {
+    fn report(&self) -> Option<&evertrace_codex::CodexCapabilities> {
         match self {
             Self::Observed(report) => Some(report),
             _ => None,
@@ -251,7 +251,7 @@ pub(crate) async fn record_trust_revocations(
 pub(crate) async fn blocked_repositories(
     writer: &crate::WriterHandle,
     ids: BTreeSet<RepositoryId>,
-    report: Option<&evertrace_codex::probe::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     config_hash: [u8; 32],
 ) -> Result<BTreeSet<RepositoryId>, crate::WriterActorError> {
     blocked_repositories_before(
@@ -267,7 +267,7 @@ pub(crate) async fn blocked_repositories(
 pub(crate) async fn blocked_repositories_before(
     writer: &crate::WriterHandle,
     ids: BTreeSet<RepositoryId>,
-    report: Option<&evertrace_codex::probe::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     config_hash: [u8; 32],
     deadline: Instant,
 ) -> Result<BTreeSet<RepositoryId>, crate::WriterActorError> {
@@ -449,7 +449,7 @@ async fn inventory_read_assessment_gate(
                 && host.home.to_str() == Some(context.host_home.as_str())
                 && host.config_root.to_str() == Some(context.host_config_root.as_str())
                 && host.profile == context.host_profile
-                && report.manifest().adapter_manifest_id == context.adapter_manifest_id
+                && report.adapter_manifest_id == context.adapter_manifest_id
                 && host.selections_observed
                 && host.current_before(deadline)
         });

@@ -406,8 +406,7 @@ async fn resolve_procedure_coverage_core(
                         && host.config_root.to_str()
                             == Some(value.context.host_config_root.as_str())
                         && host.profile == value.context.host_profile
-                        && report.manifest().adapter_manifest_id
-                            == value.context.adapter_manifest_id
+                        && report.adapter_manifest_id == value.context.adapter_manifest_id
                 })
             {
                 for ((session, repository, worktree), &(seq, time)) in &source_boundaries {

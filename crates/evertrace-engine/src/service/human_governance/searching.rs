@@ -935,12 +935,15 @@ async fn search_state_selection(
     ))
 }
 
-type SearchPolicy = Option<(String, Option<evertrace_codex::policy::PolicyEvidence>)>;
+type SearchPolicy = Option<(
+    String,
+    Option<evertrace_codex::policy::ProjectPolicyEvidence>,
+)>;
 
-fn search_policy(report: Option<&evertrace_codex::HostProbeReport>) -> SearchPolicy {
+fn search_policy(report: Option<&evertrace_codex::CodexCapabilities>) -> SearchPolicy {
     report.map(|value| {
         (
-            value.manifest().adapter_manifest_id.clone(),
+            value.adapter_manifest_id.clone(),
             value.current_project_policy_evidence(),
         )
     })
@@ -2016,7 +2019,7 @@ impl HumanGovernanceService {
     async fn search_scope_gap(
         &self,
         repository: Result<Option<RepositoryId>, &'static str>,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: std::time::Instant,
     ) -> Result<Option<&'static str>, HumanGovernanceError> {
         Ok(match repository {
@@ -2073,7 +2076,7 @@ impl HumanGovernanceService {
         &self,
         index: &std::collections::BTreeMap<&str, Vec<&ObjectRow>>,
         selection: MemoryScopeSelection,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: std::time::Instant,
     ) -> Result<Option<BTreeSet<RepositoryId>>, HumanGovernanceError> {
         let MemoryScopeSelection::Task { task_id } = selection else {
@@ -2087,7 +2090,7 @@ impl HumanGovernanceService {
     async fn blocked_task_shard_list(
         &self,
         shards: Option<&[RepositoryId]>,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: std::time::Instant,
     ) -> Result<Option<BTreeSet<RepositoryId>>, HumanGovernanceError> {
         match shards {
@@ -2493,7 +2496,7 @@ impl HumanGovernanceService {
         .await
     }
 
-    async fn search_report(&self) -> Option<evertrace_codex::HostProbeReport> {
+    async fn search_report(&self) -> Option<evertrace_codex::CodexCapabilities> {
         match &self.session_report {
             Some(value) => value.read().await.clone(),
             None => None,
@@ -2504,7 +2507,7 @@ impl HumanGovernanceService {
         &self,
         query: &LineageQuery,
         frontier: u64,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: std::time::Instant,
     ) -> Option<RelationRead> {
         let access = crate::search::read_context::SearchReadAccess {
@@ -2523,7 +2526,7 @@ impl HumanGovernanceService {
         search: &evertrace_store::SearchIndex,
         (selection, relation): (MemoryScopeSelection, ClosedWorkRelation),
         (frontier, repository): (u64, Option<RepositoryId>),
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<ScopedWorkRead> {
@@ -2834,7 +2837,7 @@ impl HumanGovernanceService {
         (selection, shard_repository): (MemoryScopeSelection, Option<RepositoryId>),
         snapshot: &ProjectionSnapshot,
         index: &export::SearchReadIndex<'_>,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         archive: &mut RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Option<ScopedWorkRead> {
@@ -2931,7 +2934,7 @@ impl HumanGovernanceService {
         &self,
         (selection, relation): (MemoryScopeSelection, ClosedWorkRelation),
         cursor: &mut SearchHitCursor,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         let runtime = self
@@ -3197,7 +3200,7 @@ impl HumanGovernanceService {
         &self,
         query: &HumanSearchQuery,
         cursor: &mut SearchHitCursor,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         let reader = self.writer.read_handle();

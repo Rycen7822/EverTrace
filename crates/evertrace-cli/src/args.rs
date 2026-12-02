@@ -20,11 +20,7 @@ pub enum Command {
     Doctor {
         refresh_host: Option<PathBuf>,
     },
-    Upgrade {
-        check_package: Option<PathBuf>,
-        live_host: Option<PathBuf>,
-        commit: bool,
-    },
+    Upgrade,
     Install {
         host_executable: PathBuf,
         live_canary: bool,
@@ -89,8 +85,6 @@ const PATH_REQUIRED: &str =
 const REFS_REQUIRED: &str = "--export takes 1 to 64 object refs and accepts no options";
 const SOCKET_REQUIRED: &str = "--config-reload --socket requires an absolute socket path";
 const RESTORE_REQUIRED: &str = "--restore requires a backup directory path";
-const PACKAGE_REQUIRED: &str =
-    "--upgrade requires --check PACKAGE_DIRECTORY or an explicit PACKAGE_DIRECTORY";
 const ADMIN_REQUIRED: &str = "--admin requires a valid session or repository action";
 const BACKUP_REQUIRED: &str = "--backup requires create or verify BACKUP_JOB_ID";
 const HOST_REQUIRED: &str =
@@ -159,7 +153,7 @@ impl Args {
                 live_canary: trailing_flag(&mut values, "--live-canary")?,
             },
             b"--uninstall" => Command::Uninstall,
-            b"--upgrade" => parse_upgrade(&mut values)?,
+            b"--upgrade" => Command::Upgrade,
             b"--backup" => match values.next().as_deref().and_then(|value| value.to_str()) {
                 Some("create") => Command::BackupCreate,
                 Some("verify") => Command::BackupVerify {
@@ -223,38 +217,6 @@ fn trailing_flag(
         Some(value) if value == flag => Ok(true),
         _ => Err(ParseError::Usage),
     }
-}
-
-/// Check and publication keep their original qualification difference: only the
-/// positional package form asks for publication, and publication needs
-/// `--live-host`.
-fn parse_upgrade(values: &mut impl Iterator<Item = OsString>) -> Result<Command, ParseError> {
-    let mut commit = false;
-    let check_package = match values.next() {
-        None => None,
-        Some(flag) if flag == "--check" => {
-            Some(argument_path(values).map_err(|_| ParseError::Rejected(PACKAGE_REQUIRED))?)
-        }
-        Some(package) if !package.as_encoded_bytes().starts_with(b"-") => {
-            commit = true;
-            Some(PathBuf::from(package))
-        }
-        Some(_) => return Err(ParseError::Rejected(PACKAGE_REQUIRED)),
-    };
-    let live_host = if check_package.is_some() {
-        match values.next() {
-            None => None,
-            Some(flag) if flag == "--live-host" => Some(argument_path(values)?),
-            _ => return Err(ParseError::Usage),
-        }
-    } else {
-        None
-    };
-    Ok(Command::Upgrade {
-        check_package,
-        live_host,
-        commit,
-    })
 }
 
 fn parse_host_locator(
@@ -375,9 +337,7 @@ Modes:
   --install HOST_EXECUTABLE [--live-canary]
   --uninstall
   --upgrade
-      Upgrade the existing native store offline.
-  --upgrade --check PACKAGE_DIRECTORY [--live-host HOST_EXECUTABLE]
-  --upgrade PACKAGE_DIRECTORY --live-host HOST_EXECUTABLE
+      Verify the existing native store offline.
   --backup create
   --backup verify BACKUP_JOB_ID
   --restore BACKUP_PATH
@@ -462,30 +422,8 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            parse(&["--upgrade", "--check", "/package"])
-                .unwrap()
-                .command,
-            Command::Upgrade {
-                live_host: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse(&["--upgrade", "--check", "/package", "--live-host", "/host"])
-                .unwrap()
-                .command,
-            Command::Upgrade {
-                live_host: Some(_),
-                ..
-            }
-        ));
+        assert_eq!(parse(&["--upgrade"]).unwrap().command, Command::Upgrade);
+        assert!(parse(&["--upgrade", "--check", "/package"]).is_err());
         assert!(parse(&["--upgrade", "--live-host", "/host"]).is_err());
-        assert!(matches!(
-            parse(&["--upgrade", "/package", "--live-host", "/host"])
-                .unwrap()
-                .command,
-            Command::Upgrade { commit: true, .. }
-        ));
     }
 }

@@ -37,13 +37,13 @@ pub struct RecallCueService {
     runtime_generation: u64,
     effective_config_hash: [u8; 32],
     runtime_snapshot_path: std::path::PathBuf,
-    report: Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>>,
+    report: Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>>,
 }
 
 impl RecallCueService {
     pub fn with_session_report(
         mut self,
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Self {
         self.report = Some(report);
         self

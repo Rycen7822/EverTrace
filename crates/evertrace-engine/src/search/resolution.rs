@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use evertrace_codex::HostProbeReport;
+use evertrace_codex::CodexCapabilities;
 use evertrace_domain::{
     error::ErrorCode,
     ids::RepositoryId,
@@ -43,7 +43,7 @@ impl SemanticSearchResolution {
         readable: &BTreeSet<String>,
         index: &BTreeMap<&str, Vec<&ObjectRow>>,
         query: &SearchContext,
-        report: Option<&HostProbeReport>,
+        report: Option<&CodexCapabilities>,
         now_us: i64,
         deadline: Instant,
         check_pruned_source: impl Fn(&str) -> F + Send,
@@ -306,8 +306,8 @@ fn decode(row: &ObjectRow) -> Result<JournalPayload, SearchError> {
 
 fn current_policy_binding<'a>(
     atom: &Atom,
-    report: &HostProbeReport,
-    evidence: &evertrace_codex::policy::PolicyEvidence,
+    report: &CodexCapabilities,
+    evidence: &evertrace_codex::policy::ProjectPolicyEvidence,
     lookup: impl Fn(&str) -> Option<&'a ObjectRow>,
 ) -> Option<CurrentPolicyBinding> {
     let provenance = atom.policy_authority_provenance.as_ref()?;
@@ -342,7 +342,7 @@ pub(crate) struct CurrentRule {
 /// A read-authorized current Atom, evaluated without inferring a winner from the returned set.
 pub(crate) fn current_rule_precondition(
     selected: &StoredFieldsContext,
-    report: Option<&HostProbeReport>,
+    report: Option<&CodexCapabilities>,
     context: &ResolverContext,
 ) -> Option<CurrentRule> {
     let JournalPayload::AtomRecorded(atom) = decode(selected.selected.as_ref()?).ok()? else {
@@ -354,7 +354,7 @@ pub(crate) fn current_rule_precondition(
 fn rule_precondition(
     atom: &Atom,
     selected: &StoredFieldsContext,
-    report: Option<&HostProbeReport>,
+    report: Option<&CodexCapabilities>,
     context: &ResolverContext,
     core: bool,
 ) -> Option<CurrentRule> {
@@ -405,7 +405,7 @@ pub(crate) async fn scoped_rule_semantics(
     access: &SearchReadAccess<'_>,
     context: &ResolverContext,
     budget: &mut RetrievalBudget,
-    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+    report: Option<&tokio::sync::RwLock<Option<CodexCapabilities>>>,
 ) -> SemanticSearchResolution {
     let mut semantics = SemanticSearchResolution {
         frontier: access.frontier,
@@ -634,7 +634,7 @@ pub(crate) async fn checked_core_rule(
     access: &SearchReadAccess<'_>,
     scope: &CoreScopeIdentity,
     revision: RevisionId,
-    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+    report: Option<&tokio::sync::RwLock<Option<CodexCapabilities>>>,
     context: &ResolverContext,
 ) -> Result<(RevisionId, CurrentRule), ErrorCode> {
     let read = access.checked_core_membership(revision).await?;
@@ -712,7 +712,7 @@ pub(crate) async fn resolve_scoped_rules(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
     context: &ResolverContext,
-    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+    report: Option<&tokio::sync::RwLock<Option<CodexCapabilities>>>,
     rules: &mut BTreeMap<String, CurrentRule>,
     proved_core: &BTreeSet<String>,
     budget: &mut RetrievalBudget,
@@ -856,7 +856,7 @@ async fn core_candidates(
 
 async fn read_rule_precondition(
     selected: &StoredFieldsContext,
-    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+    report: Option<&tokio::sync::RwLock<Option<CodexCapabilities>>>,
     context: &ResolverContext,
 ) -> Option<CurrentRule> {
     let live = match report {
@@ -872,7 +872,7 @@ async fn apply_explicit_rule_updates(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
     context: &ResolverContext,
-    report: Option<&tokio::sync::RwLock<Option<HostProbeReport>>>,
+    report: Option<&tokio::sync::RwLock<Option<CodexCapabilities>>>,
     states: &mut BTreeMap<String, CurrentRule>,
     proved_core: &BTreeSet<String>,
     budget: &mut RetrievalBudget,

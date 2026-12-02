@@ -38,35 +38,26 @@ pub fn install_offline(
         }
         _ => return Err(invalid()),
     };
-    evertrace_codex::install::managed_install(
-        paths,
-        &bytes,
-        uninstall,
-        |_generation, destination| {
-            let snapshot_path = RuntimeSnapshot::snapshot_path(&paths.data_root);
-            let mut runtime = match std::fs::symlink_metadata(&snapshot_path) {
-                Ok(_) => {
-                    RuntimeSnapshot::load(&snapshot_path).map_err(|_| InstallError::InvalidType)?
+    evertrace_codex::install::managed_install(paths, &bytes, uninstall, || {
+        let snapshot_path = RuntimeSnapshot::snapshot_path(&paths.data_root);
+        match std::fs::symlink_metadata(&snapshot_path) {
+            Ok(_) => {
+                RuntimeSnapshot::load(&snapshot_path).map_err(|_| InstallError::InvalidType)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _lock = evertrace_store::SiblingWriterLock::acquire(&paths.data_root)
+                    .map_err(|_| InstallError::LockBusy)?;
+                if snapshot_path.try_exists().map_err(|_| InstallError::Io)? {
+                    return Err(InstallError::InvalidType);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let _lock = evertrace_store::SiblingWriterLock::acquire(&paths.data_root)
-                        .map_err(|_| InstallError::LockBusy)?;
-                    if snapshot_path.try_exists().map_err(|_| InstallError::Io)? {
-                        return Err(InstallError::InvalidType);
-                    }
-                    crate::publish_recovery_runtime(&paths.data_root, &config, None)
-                        .map_err(|_| InstallError::InvalidType)?
-                }
-                Err(_) => return Err(InstallError::Io),
-            };
-            runtime.recovery_gate = evertrace_capture::RecoveryGateMode::Disabled;
-            runtime.recovery_adapter_manifest_id = None;
-            runtime.recall_cue_gate = evertrace_capture::RecallCueGateMode::Disabled;
-            runtime.recall_cue_adapter_manifest_id = None;
-            runtime.recall_cues.clear();
-            runtime.publish(destination).map_err(|_| InstallError::Io)
-        },
-    )
+                crate::publish_recovery_runtime(&paths.data_root, &config, None)
+                    .map(|_| ())
+                    .map_err(|_| InstallError::InvalidType)
+            }
+            Err(_) => Err(InstallError::Io),
+        }
+    })
 }
 
 use std::{
@@ -78,7 +69,7 @@ use std::{
 };
 
 use evertrace_capture::{CaptureAdmissionState, RuntimeSnapshot};
-use evertrace_codex::HostProbeReport;
+use evertrace_codex::CodexCapabilities;
 use evertrace_domain::{
     config::DreamingConfig,
     ids::{CommandId, JobId, SourceObservationId},
@@ -93,7 +84,7 @@ use evertrace_store::{
     BackupError, BackupSummary, DirtyTargetKind, DurableJob, EventScope, JobBudget, JobLease,
     JobStatus, JobTerminalAudit, JobTerminalOutcome, JobTerminalReason, JournalCommand,
     JournalEventDraft, JournalPayload, QUIESCED_BACKUP_CREATE_JOB_KIND,
-    QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView, SourceKind, restore::RestoreError,
+    QUIESCED_BACKUP_VERIFY_JOB_KIND, RuntimeSchedulerView, SourceKind,
 };
 use thiserror::Error;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc, oneshot, watch};
@@ -149,794 +140,9 @@ fn procedure_usage_last_jobs(
     Some(last_jobs)
 }
 
-pub(crate) fn freeze_hook_backup(
-    data_dir: &Path,
-) -> Result<evertrace_store::backup::BackupHookBoundary, BackupError> {
-    let snapshot = evertrace_codex::install::StableLauncher::freeze_backup_snapshot(data_dir)
-        .map_err(|error| match error {
-            evertrace_codex::install::InstallError::ResourceExhausted => {
-                BackupError::ResourceExhausted
-            }
-            evertrace_codex::install::InstallError::LockBusy => BackupError::Io,
-            _ => BackupError::Corrupt,
-        })?;
-    Ok(evertrace_store::backup::BackupHookBoundary {
-        current_generation: snapshot.current_generation,
-        retained_generations: snapshot.retained_generations,
-        pin_count: snapshot.pin_count,
-        pinned_generation_count: snapshot.pinned_generation_count,
-        files: snapshot
-            .files
-            .into_iter()
-            .map(|file| evertrace_store::backup::BackupFrozenFile {
-                directories: file.directories,
-                source: file.source,
-                relative_path: file.relative_path,
-                device: file.device,
-                inode: file.inode,
-                length: file.length,
-                modified_seconds: file.modified_seconds,
-                modified_nanoseconds: file.modified_nanoseconds,
-                changed_seconds: file.changed_seconds,
-                changed_nanoseconds: file.changed_nanoseconds,
-            })
-            .collect(),
-    })
-}
-
-pub struct PackageUpgradeCheck {
-    pub backup: std::path::PathBuf,
-    pub migrated: bool,
-    pub generation: Option<u64>,
-    pub native_prepared: bool,
-    pub materials_validated: bool,
-    pub candidate_native_verified: bool,
-    pub candidate_daemon_verified: bool,
-    pub candidate_host: Option<crate::HostCanaryDiagnostic>,
-    pub published: bool,
-    pub service_running: Option<bool>,
-    pub service_error: bool,
-    pub service_recovery: Option<&'static str>,
-}
-
-#[derive(Debug, Error)]
-pub enum PackageUpgradeError {
-    #[error(transparent)]
-    Preparation(#[from] evertrace_store::restore::RestoreError),
-    #[error("package upgrade did not complete: {cause}; previous service recovery={recovery}")]
-    Service {
-        cause: evertrace_store::restore::RestoreError,
-        recovery: &'static str,
-    },
-    #[error(
-        "service quiesce failed: {cause}; service may have stopped; previous service recovery={recovery}"
-    )]
-    Quiesce {
-        cause: evertrace_codex::install::InstallError,
-        recovery: &'static str,
-    },
-}
-
-async fn resume_unpublished_service(
-    service: &evertrace_codex::install::PackageService,
-    data: &Path,
-    original: Option<&evertrace_capture::ConfinedRoot>,
-    eligible: bool,
-) -> &'static str {
-    use std::os::unix::fs::PermissionsExt;
-
-    if !eligible {
-        return "withheld_uncertain";
-    }
-    let Some(original) = original else {
-        return "withheld_unverified_native";
-    };
-    let runtime_path = data.join("runtime");
-    let Ok(runtime) = evertrace_capture::ConfinedRoot::open_owned_private(&runtime_path) else {
-        return "withheld_unverified_native";
-    };
-    // Recovery filesystem roots may be public-readable, but the installed
-    // daemon runtime has the stricter existing 0700 contract.
-    if !std::fs::symlink_metadata(&runtime_path)
-        .is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == 0o700)
-    {
-        return "withheld_unverified_native";
-    }
-    if evertrace_store::restore::verify_package_resume(data, original)
-        .await
-        .is_err()
-        || runtime.revalidate_stable().is_err()
-    {
-        return "withheld_unverified_native";
-    }
-    match service.resume() {
-        Ok(Some(_)) => "restored",
-        Ok(None) => "not_managed_or_unchanged",
-        Err(_) => "failed",
-    }
-}
-
-pub async fn verify_package_native(
-    native: &Path,
-    cas: &Path,
-) -> Result<(), evertrace_store::restore::RestoreError> {
-    evertrace_store::restore::verify_package_native(native, cas).await
-}
-
-/// Mint one verified backup of the current isolated store for a package check.
-/// The caller owns exclusive writer access (service quiesced or no daemon); the
-/// store itself is never copied through a candidate locator.
-async fn create_check_backup(
-    data_dir: &Path,
-    config_path: &Path,
-) -> Result<
-    (
-        std::path::PathBuf,
-        evertrace_store::backup::BackupSummary,
-        evertrace_store::ClosedJournalWriter,
-    ),
-    RestoreError,
-> {
-    let runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(data_dir))
-        .map_err(|_| RestoreError::Store(evertrace_store::StoreError::StoreCorrupt))?;
-    let mut writer = Some(crate::jobs::open_writer(data_dir).await?);
-    let job_id = evertrace_domain::ids::JobId::new_v7();
-    let summary =
-        crate::jobs::create_quiesced_backup(&mut writer, job_id, config_path.to_owned(), runtime)
-            .await
-            .map_err(|_| RestoreError::Io)?
-            .map_err(|_| RestoreError::Io)?;
-    // The same sibling lock stays held, physically closed, through backup
-    // verification, native verification and package publish/rollback. It is
-    // released only immediately before the service is started again.
-    let mut writer = writer.take().ok_or(RestoreError::Io)?;
-    let guard = match writer.quiesce_for_backup().await? {
-        Some(guard) => guard,
-        // Known SQLite-busy checkpoint: the package check reports the typed
-        // failure and never swaps or publishes any directory.
-        None => return Err(RestoreError::Store(evertrace_store::StoreError::Io)),
-    };
-    let closed = writer.close_for_backup(guard)?;
-    Ok((
-        data_dir.join("backups").join(format!("backup-{job_id}")),
-        summary,
-        closed,
-    ))
-}
-
-/// Pre-publication only. The returned materials result never certifies a Host
-/// or package-ready state; the verified backup survives candidate disposal.
-/// Private scratch root for one package check. The native store is never
-/// copied or rewritten: only the candidate package materials and probes need
-/// an owned directory, removed on every ordinary exit.
-struct PackageCheckScratch {
-    path: std::path::PathBuf,
-    custody: Option<evertrace_capture::ConfinedRoot>,
-    retained: bool,
-}
-
-impl PackageCheckScratch {
-    fn create(data_dir: &Path) -> Result<Self, evertrace_store::restore::RestoreError> {
-        use std::os::unix::fs::DirBuilderExt;
-        // Generation publication uses hard links: scratch must share the
-        // data-root filesystem, including when data_dir is a mount point.
-        let path = data_dir.join(format!(
-            ".package-check-{}",
-            evertrace_domain::ids::JobId::new_v7()
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(|_| evertrace_store::restore::RestoreError::Io)?;
-        let custody = evertrace_capture::ConfinedRoot::open_owned_private(&path)
-            .map_err(|_| evertrace_store::restore::RestoreError::Io)?;
-        Ok(Self {
-            path,
-            custody: Some(custody),
-            retained: false,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn retain(&mut self) {
-        self.retained = true;
-    }
-
-    fn cleanup(&mut self) -> Result<(), evertrace_store::restore::RestoreError> {
-        use evertrace_store::restore::RestoreError;
-        let custody = self.custody.as_ref().ok_or(RestoreError::Io)?;
-        custody.revalidate_stable().map_err(|_| RestoreError::Io)?;
-        std::fs::remove_dir_all(&self.path).map_err(|_| RestoreError::Io)?;
-        self.custody = None;
-        Ok(())
-    }
-}
-
-impl Drop for PackageCheckScratch {
-    fn drop(&mut self) {
-        if !self.retained && self.custody.is_some() {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
-pub async fn check_package_upgrade<F, Fut, G, Run>(
-    data_dir: &Path,
-    config_path: &Path,
-    host_config: &Path,
-    unit: &Path,
-    package: &Path,
-    health: F,
-    live: (Option<crate::HostCanaryRequest>, G),
-) -> Result<PackageUpgradeCheck, PackageUpgradeError>
-where
-    F: Fn(std::path::PathBuf) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-    G: Fn(std::path::PathBuf, crate::HostCanaryRequest) -> Run,
-    Run: std::future::Future<Output = Option<crate::HostCanaryDiagnostic>>,
-{
-    package_upgrade(
-        data_dir,
-        config_path,
-        host_config,
-        unit,
-        (package, None),
-        health,
-        live,
-    )
-    .await
-}
-
-pub async fn package_upgrade<F, Fut, G, Run>(
-    data_dir: &Path,
-    config_path: &Path,
-    host_config: &Path,
-    unit: &Path,
-    package_mode: (&Path, Option<&Path>),
-    health: F,
-    live: (Option<crate::HostCanaryRequest>, G),
-) -> Result<PackageUpgradeCheck, PackageUpgradeError>
-where
-    F: Fn(std::path::PathBuf) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-    G: Fn(std::path::PathBuf, crate::HostCanaryRequest) -> Run,
-    Run: std::future::Future<Output = Option<crate::HostCanaryDiagnostic>>,
-{
-    use evertrace_store::restore::RestoreError;
-    let (package, systemctl) = package_mode;
-    let (live_host, canary) = live;
-    if systemctl.is_some() && live_host.is_none() {
-        return Err(RestoreError::Store(evertrace_store::StoreError::InvalidInput).into());
-    }
-    let mut preflight = evertrace_codex::install::preflight_package_check(
-        data_dir,
-        config_path,
-        host_config,
-        unit,
-        package,
-    )
-    .map_err(|_| RestoreError::Store(evertrace_store::StoreError::InvalidInput))?;
-    if let Some(host) = &live_host {
-        let executable = Path::new(&host.host_executable);
-        // A check can still verify the native candidate and package binaries
-        // when the selected Host is absent. Its canary reports Unavailable;
-        // publication continues to require a validated executable locator.
-        let absent = match std::fs::symlink_metadata(executable) {
-            Ok(_) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => return Err(RestoreError::Io.into()),
-        };
-        if systemctl.is_some() || !absent {
-            preflight
-                .bind_inventory_host(executable)
-                .map_err(|_| RestoreError::Store(evertrace_store::StoreError::InvalidInput))?;
-        }
-    }
-    preflight
-        .bind_runtime_source(&RuntimeSnapshot::snapshot_path(data_dir))
-        .map_err(|_| RestoreError::Store(evertrace_store::StoreError::InvalidInput))?;
-    let original_native = evertrace_capture::ConfinedRoot::open_owned_private(
-        &evertrace_store::connection::native_root(data_dir),
-    )
-    .ok();
-    let service = if let Some(path) = systemctl {
-        match evertrace_codex::install::PackageService::quiesce(&preflight, path) {
-            Ok(service) => Some(service),
-            Err((service, cause)) => {
-                let recovery = resume_unpublished_service(
-                    &service,
-                    data_dir,
-                    original_native.as_ref(),
-                    preflight.revalidate_original().is_ok(),
-                )
-                .await;
-                return Err(PackageUpgradeError::Quiesce { cause, recovery });
-            }
-        }
-    } else {
-        None
-    };
-    let mut may_resume = false;
-    // The preflight revalidation is captured before the validation block moves
-    // the preflight; the recovery path re-verifies the old side independently.
-    let preflight_original_ok = preflight.revalidate_original().is_ok();
-    let result: Result<PackageUpgradeCheck, RestoreError> = async {
-        let generation = preflight.generation();
-        let mut scratch = match PackageCheckScratch::create(data_dir) {
-            Ok(scratch) => scratch,
-            Err(error) => {
-                may_resume = preflight.revalidate_original().is_ok();
-                return Err(error);
-            }
-        };
-        let native = evertrace_store::connection::native_root(data_dir);
-        let cas = data_dir.join("cas");
-        // Mint a verified pre-upgrade backup of the current v4 store; restore
-        // authority comes from that backup.
-        let (backup, _backup_summary, closed) =
-            match create_check_backup(data_dir, config_path).await {
-                Ok(value) => value,
-                Err(error) => {
-                    may_resume = preflight.revalidate_original().is_ok();
-                    return Err(error);
-                }
-            };
-        let mut check_lock = Some(closed);
-        let mut candidate_native_verified = false;
-        let mut candidate_daemon_verified = false;
-        let mut candidate_host = None;
-        let validation = async {
-            let mut runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(data_dir))
-                .map_err(|_| RestoreError::Store(evertrace_store::StoreError::StoreCorrupt))?;
-            runtime.generation = runtime.generation.checked_add(1).ok_or(RestoreError::Io)?;
-            runtime.recovery_gate = evertrace_capture::RecoveryGateMode::Disabled;
-            runtime.recovery_adapter_manifest_id = None;
-            runtime.recall_cue_gate = evertrace_capture::RecallCueGateMode::Disabled;
-            runtime.recall_cue_adapter_manifest_id = None;
-            runtime.recall_cues.clear();
-            let materials = evertrace_codex::install::prepare_package_check(
-                preflight,
-                scratch.path(),
-                |destination| {
-                    runtime
-                        .publish(destination)
-                        .map_err(|_| evertrace_codex::install::InstallError::Io)
-                },
-            )
-            .map_err(|_| RestoreError::Store(evertrace_store::StoreError::InvalidInput))?;
-            let candidate_runtime = RuntimeSnapshot::load(&materials.runtime)
-                .map_err(|_| RestoreError::Store(evertrace_store::StoreError::StoreCorrupt))?;
-            probe_package_capture(scratch.path(), &materials.executable, &candidate_runtime)?;
-            evertrace_store::restore::verify_package_native(&native, &cas).await?;
-            run_package_native(&package.join("evertraced"), &native, &cas).await?;
-            candidate_native_verified = true;
-            candidate_host =
-                probe_package_daemon(package, materials.generation, &health, live_host, &canary)
-                    .await?;
-            candidate_daemon_verified = true;
-            materials
-                .validate()
-                .map_err(|_| RestoreError::Store(evertrace_store::StoreError::InvalidInput))?;
-            Ok::<_, RestoreError>(materials)
-        }
-        .await;
-        if systemctl.is_some()
-            && validation.is_ok()
-            && candidate_host
-                .as_ref()
-                .is_some_and(crate::HostCanaryDiagnostic::installed_path_observed)
-        {
-            let mut materials = validation?;
-            materials
-                .stage_generation(data_dir)
-                .map_err(|_| RestoreError::ResidualCandidate {
-                    directory: data_dir.to_owned(),
-                    cause: Box::new(evertrace_store::StoreError::InvalidInput.into()),
-                })?;
-            let fence = evertrace_capture::MaintenanceFence::open(data_dir).map_err(|_| {
-                RestoreError::ResidualCandidate {
-                    directory: data_dir.to_owned(),
-                    cause: Box::new(RestoreError::Io),
-                }
-            })?;
-            let published = {
-                let Ok(_guard) = fence.exclusive() else {
-                    scratch.retain();
-                    return Err(RestoreError::ResidualCandidate {
-                        directory: scratch.path().to_owned(),
-                        cause: Box::new(RestoreError::Io),
-                    });
-                };
-                materials.commit(data_dir, &RuntimeSnapshot::snapshot_path(data_dir))
-            };
-            match published {
-                evertrace_codex::install::PackageCommit::Committed => {}
-                evertrace_codex::install::PackageCommit::Restored => {
-                    materials.discard_staged().map_err(|_| {
-                        RestoreError::ResidualCandidate {
-                            directory: data_dir.to_owned(),
-                            cause: Box::new(RestoreError::Io),
-                        }
-                    })?;
-                    may_resume = preflight_original_ok;
-                    return Err(RestoreError::Io);
-                }
-                evertrace_codex::install::PackageCommit::Uncertain => {
-                    scratch.retain();
-                    return Err(RestoreError::NativePublicationUncertain {
-                        active: data_dir.to_owned(),
-                        preserved: scratch.path().to_owned(),
-                    });
-                }
-            }
-            drop(check_lock.take());
-            let resumed = service.as_ref().expect("commit service").resume();
-            let mut service_running = resumed.as_ref().map_or(Some(false), |value| *value);
-            let mut service_error = resumed.is_err();
-            if service_running == Some(true) {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-                loop {
-                    if tokio::time::timeout_at(
-                        deadline,
-                        health(data_dir.join("runtime/evertraced-v1.sock")),
-                    )
-                    .await
-                    .unwrap_or(false)
-                    {
-                        break;
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        service_running = Some(false);
-                        service_error = true;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            }
-            scratch.cleanup()?;
-            return Ok(PackageUpgradeCheck {
-                backup,
-                migrated: false,
-                generation: Some(generation),
-                native_prepared: false,
-                materials_validated: true,
-                candidate_native_verified,
-                candidate_daemon_verified,
-                candidate_host,
-                published: true,
-                service_running,
-                service_error,
-                service_recovery: None,
-            });
-        }
-        // Failed checks dispose only this owned scratch candidate; any unknown
-        // residual is an explicit error.
-        if matches!(&validation, Err(RestoreError::ResidualCandidate { directory, .. }) if directory.starts_with(scratch.path()))
-        {
-            scratch.retain();
-            return validation.map(|_| unreachable!());
-        }
-        if let Err(error) = scratch.cleanup() {
-            scratch.retain();
-            return Err(error);
-        }
-        if matches!(&validation, Err(RestoreError::ResidualCandidate { .. })) {
-            return validation.map(|_| unreachable!());
-        }
-        may_resume = validation.is_ok();
-        Ok(PackageUpgradeCheck {
-            backup,
-            migrated: false,
-            generation: validation
-                .as_ref()
-                .ok()
-                .map(|materials| materials.generation),
-            native_prepared: false,
-            materials_validated: validation.is_ok(),
-            candidate_native_verified,
-            candidate_daemon_verified,
-            candidate_host,
-            published: false,
-            service_running: None,
-            service_error: false,
-            service_recovery: None,
-        })
-    }
-    .await;
-    let Some(service) = service else {
-        return result.map_err(Into::into);
-    };
-    if result.as_ref().is_ok_and(|value| value.published) {
-        return result.map_err(Into::into);
-    }
-    let recovery =
-        resume_unpublished_service(&service, data_dir, original_native.as_ref(), may_resume).await;
-    match result {
-        Err(cause) => Err(PackageUpgradeError::Service { cause, recovery }),
-        Ok(mut value) => {
-            value.service_error = !matches!(recovery, "restored" | "not_managed_or_unchanged");
-            value.service_recovery = Some(recovery);
-            Ok(value)
-        }
-    }
-}
-
 pub enum OfflineRestoreOutcome {
     Historical { directory: std::path::PathBuf },
     Activated(evertrace_store::restore::RestoreActivated),
-}
-
-struct PackageProbeChild(Option<std::process::Child>);
-
-impl Drop for PackageProbeChild {
-    fn drop(&mut self) {
-        if crate::recovery::finish_owned_child(&mut self.0, true).is_err() {
-            tracing::warn!("package probe child cleanup failed");
-        }
-    }
-}
-
-async fn run_package_native(
-    executable: &Path,
-    native: &Path,
-    cas: &Path,
-) -> Result<(), evertrace_store::restore::RestoreError> {
-    use evertrace_store::restore::RestoreError;
-    use std::{
-        io::Read,
-        os::{
-            fd::OwnedFd,
-            unix::{net::UnixStream, process::CommandExt},
-        },
-        process::Stdio,
-    };
-    let (mut reader, output) = UnixStream::pair().map_err(|_| RestoreError::Io)?;
-    reader.set_nonblocking(true).map_err(|_| RestoreError::Io)?;
-    let descriptor: OwnedFd = output.into();
-    let mut child = PackageProbeChild(Some(
-        std::process::Command::new(executable)
-            .args(["--verify-package-native"])
-            .arg(native)
-            .arg("--cas")
-            .arg(cas)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(descriptor))
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|_| RestoreError::Io)?,
-    ));
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let mut output = Vec::new();
-    let result =
-        async {
-            loop {
-                let mut buffer = [0; 1024];
-                match reader.read(&mut buffer) {
-                    Ok(count) => output.extend_from_slice(&buffer[..count]),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => return Err(RestoreError::Io),
-                }
-                if output.len() > 4096 || std::time::Instant::now() >= deadline {
-                    return Err(RestoreError::Io);
-                }
-                if let Some(status) = crate::recovery::finish_owned_child(&mut child.0, false)
-                    .map_err(|_| RestoreError::ResidualCandidate {
-                        directory: native.to_owned(),
-                        cause: Box::new(RestoreError::Io),
-                    })?
-                {
-                    // Drain only the bounded bytes already available after group cleanup.
-                    loop {
-                        match reader.read(&mut buffer) {
-                            Ok(0) => break,
-                            Ok(count) if output.len() + count <= 4096 => {
-                                output.extend_from_slice(&buffer[..count])
-                            }
-                            _ => return Err(RestoreError::Io),
-                        }
-                    }
-                    return if status.success() && output == b"candidate native verified\n" {
-                        Ok(())
-                    } else {
-                        Err(RestoreError::Io)
-                    };
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-        .await;
-    crate::recovery::finish_owned_child(&mut child.0, true).map_err(|_| {
-        RestoreError::ResidualCandidate {
-            directory: native.to_owned(),
-            cause: Box::new(RestoreError::Io),
-        }
-    })?;
-    result
-}
-
-async fn probe_package_daemon<F, Fut, G, Run>(
-    package: &Path,
-    generation: u64,
-    health: &F,
-    live_host: Option<crate::HostCanaryRequest>,
-    canary: &G,
-) -> Result<Option<crate::HostCanaryDiagnostic>, evertrace_store::restore::RestoreError>
-where
-    F: Fn(std::path::PathBuf) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-    G: Fn(std::path::PathBuf, crate::HostCanaryRequest) -> Run,
-    Run: std::future::Future<Output = Option<crate::HostCanaryDiagnostic>>,
-{
-    use evertrace_store::restore::RestoreError;
-    use std::{
-        io::Write,
-        os::unix::{
-            fs::{DirBuilderExt, OpenOptionsExt},
-            process::CommandExt,
-        },
-        process::Stdio,
-    };
-    let invalid = || RestoreError::Store(evertrace_store::StoreError::StoreCorrupt);
-    // Do not inherit TMPDIR or the potentially long historical native locator.
-    if !std::fs::symlink_metadata("/tmp")
-        .map_err(|_| invalid())?
-        .is_dir()
-    {
-        return Err(invalid());
-    }
-    let temporary =
-        evertrace_capture::ConfinedRoot::open(Path::new("/tmp")).map_err(|_| invalid())?;
-    let wrapper = Path::new("/tmp").join(format!("et-pkg-{}", JobId::new_v7()));
-    let root = wrapper.join("data");
-    let uncertain = || RestoreError::ResidualCandidate {
-        directory: wrapper.clone(),
-        cause: Box::new(RestoreError::Io),
-    };
-    use std::os::unix::ffi::OsStrExt;
-    if root
-        .join("runtime/evertraced-v1.sock")
-        .as_os_str()
-        .as_bytes()
-        .len()
-        >= 108
-    {
-        return Err(invalid());
-    }
-    temporary.revalidate_stable().map_err(|_| invalid())?;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&wrapper)
-        .map_err(|_| RestoreError::Io)?;
-    let custody =
-        evertrace_capture::ConfinedRoot::open_owned_private(&wrapper).map_err(|_| uncertain())?;
-    let result = async {
-    temporary.revalidate_stable().map_err(|_| uncertain())?;
-    std::fs::DirBuilder::new().mode(0o700).create(&root).map_err(|_| RestoreError::Io)?;
-    let mut config = evertrace_domain::config::EffectiveConfig::default()
-        .config()
-        .clone();
-    config.runtime.data_dir = root.to_str().ok_or_else(invalid)?.to_owned();
-    config.llm.enabled = false;
-    let config = evertrace_domain::config::EffectiveConfig::new(config).map_err(|_| invalid())?;
-    let config_path = root.join("probe.toml");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&config_path)
-        .map_err(|_| RestoreError::Io)?;
-    file.write_all(config.to_toml().map_err(|_| invalid())?.as_bytes())
-        .map_err(|_| RestoreError::Io)?;
-    file.sync_all().map_err(|_| RestoreError::Io)?;
-    drop(file);
-    let check_id = JobId::new_v7().to_string();
-    let mut command = std::process::Command::new(package.join("evertraced"));
-    if live_host.is_none() {
-        command.env_clear().env("HOME", &root).env("XDG_CONFIG_HOME", &root);
-    }
-    let mut daemon = PackageProbeChild(Some(
-        command
-            .arg("--config")
-            .arg(&config_path)
-            .arg("--candidate-check").arg(&check_id).arg(generation.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|_| RestoreError::Io)?,
-    ));
-    let result = async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if crate::recovery::finish_owned_child(&mut daemon.0, false).map_err(|_| uncertain())?.is_some() { return Err(invalid()); }
-            let ready = tokio::time::timeout_at(deadline, health(root.join("runtime/evertraced-v1.sock"))).await.map_err(|_| invalid())?;
-            if ready { break; }
-            if tokio::time::Instant::now() >= deadline { return Err(invalid()); }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let runtime_path = RuntimeSnapshot::snapshot_path(&root);
-        let runtime = RuntimeSnapshot::load(&runtime_path).map_err(|_| invalid())?;
-        if runtime.effective_config_hash != config.hash() { return Err(invalid()); }
-        let launcher = root.join("hook-v1");
-        let native = serde_json::json!({
-            "cwd": root, "hook_event_name":"PreToolUse", "model":"package-probe", "permission_mode":"default",
-            "session_id":"package-daemon-probe", "tool_input":{"command":"printf package-daemon-probe"},
-            "tool_name":"Bash", "tool_use_id":"one", "transcript_path":null, "turn_id":"one"
-        });
-        let mut hook = PackageProbeChild(Some(std::process::Command::new(launcher)
-            .arg("--launcher-root").arg(&root).env_clear().stdin(Stdio::piped())
-            .stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|_| RestoreError::Io)?));
-        let hook_result = async {
-        let input = serde_json::to_vec(&native).map_err(|_| invalid())?;
-        hook.0.as_mut().ok_or_else(invalid)?
-            .stdin.take().ok_or_else(invalid)?
-            .write_all(&input).map_err(|_| RestoreError::Io)?;
-        loop {
-            if let Some(status) = crate::recovery::finish_owned_child(&mut hook.0, false).map_err(|_| uncertain())? {
-                if !status.success() { return Err(invalid()); }
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline { return Err(invalid()); }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        }.await;
-        crate::recovery::finish_owned_child(&mut hook.0, true).map_err(|_| uncertain())?;
-        hook_result?;
-        loop {
-            let readers = evertrace_store::StoreReadHandle::open_read_only(&root).await.map_err(|_| invalid())?;
-            let payloads = readers.journal_rows().await.map_err(|_| invalid())?.iter().map(|row| row.payload()).collect::<Result<Vec<_>, _>>()?;
-            let receipt = payloads.iter().find_map(|payload| match payload {
-                JournalPayload::SourceReceiptRecorded(receipt) if receipt.source_session_ref == "package-daemon-probe" => Some(receipt), _ => None,
-            });
-            let normalized = payloads.iter().any(|payload| matches!(payload, JournalPayload::HostOccurrenceNormalized(_)));
-            if let Some(receipt) = receipt && normalized
-                && payloads.iter().any(|payload| matches!(payload,
-                    JournalPayload::SourceIngestWatermark(value) if value.source_instance_id == receipt.source_instance_id)) {
-                if payloads.iter().any(|payload| matches!(payload,
-                    JournalPayload::ExecutionLaneRecorded(_) | JournalPayload::CaptureReceiptRecorded(_))) {
-                    return Err(invalid());
-                }
-                let cas = evertrace_capture::CasStore::open_existing(runtime.cas_dir.clone()).map_err(|_| invalid())?;
-                let digest = evertrace_capture::CasStore::parse_digest(&receipt.cas_ref).map_err(|_| invalid())?;
-                let (payload, _) = cas.read_bounded(&digest, 64 * 1024, 64 * 1024).map_err(|_| invalid())?;
-                if !payload.windows(b"package-daemon-probe".len()).any(|value| value == b"package-daemon-probe") { return Err(invalid()); }
-                break;
-            }
-            drop(readers);
-            if tokio::time::Instant::now() >= deadline { return Err(invalid()); }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if let Some(request) = live_host {
-            let result = tokio::time::timeout(
-                Duration::from_secs(35), canary(root.join("runtime/evertraced-v1.sock"), request),
-            ).await.map_err(|_| invalid())?.ok_or_else(invalid)?;
-            if result.scope != (crate::HostCanaryScope::Candidate { check_id: check_id.clone(), generation }) { return Err(invalid()); }
-            if result.status == crate::HostCanaryStatus::Observed && !result.installed_path_observed() { return Err(invalid()); }
-            Ok(Some(result))
-        } else { Ok(None) }
-    }.await;
-    crate::recovery::finish_owned_child(&mut daemon.0, true).map_err(|_| {
-        RestoreError::ResidualCandidate {
-            directory: wrapper.clone(),
-            cause: Box::new(RestoreError::Io),
-        }
-    })?;
-    result
-    }.await;
-    // Uncertain process custody must never authorize removing its files.
-    if matches!(&result, Err(RestoreError::ResidualCandidate { .. })) {
-        return result;
-    }
-    temporary.revalidate_stable().map_err(|_| uncertain())?;
-    custody.revalidate_stable().map_err(|_| uncertain())?;
-    std::fs::remove_dir_all(&wrapper).map_err(|_| uncertain())?;
-    result
 }
 
 /// Offline only: no actor, provider, socket or background scheduler is started.
@@ -949,14 +155,7 @@ pub async fn restore_offline(
 ) -> Result<OfflineRestoreOutcome, evertrace_store::restore::RestoreError> {
     use evertrace_store::restore::{RestoreError, RestorePreparation};
     let at = now_us().map_err(|_| RestoreError::Io)?;
-    let preparation = evertrace_store::restore::prepare(
-        data_dir,
-        backup,
-        at,
-        config_hash,
-        verify_hook_backup_assets,
-    )
-    .await?;
+    let preparation = evertrace_store::restore::prepare(data_dir, backup, at, config_hash).await?;
     let RestorePreparation::Candidate(mut candidate) = preparation else {
         let RestorePreparation::Historical { directory } = preparation else {
             unreachable!()
@@ -976,46 +175,25 @@ pub async fn restore_offline(
         let config =
             evertrace_domain::config::EffectiveConfig::new(restored).map_err(|_| invalid())?;
         let config_bytes = config.to_toml().map_err(|_| invalid())?.into_bytes();
-        let package = evertrace_codex::install::StableLauncher::prepare_restored_package(
-            candidate.path(),
-            data_dir,
-            current_hook,
-        )
-        .map_err(|_| invalid())?;
         let mut runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(candidate.path()))
             .map_err(|_| invalid())?;
         let current_generation = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(data_dir))
             .map_err(|_| invalid())?
             .generation;
-        let mut max_generation = runtime.generation.max(current_generation);
-        for path in &package.pinned_runtime_files {
-            let mut pinned = RuntimeSnapshot::load(path).map_err(|_| invalid())?;
-            max_generation = max_generation.max(pinned.generation);
-            relocate_restore_runtime(&mut pinned, data_dir, config.hash());
-            pinned.publish(path).map_err(|_| invalid())?;
-        }
-        runtime.generation = max_generation.checked_add(1).ok_or_else(invalid)?;
+        runtime.generation = runtime
+            .generation
+            .max(current_generation)
+            .checked_add(1)
+            .ok_or_else(invalid)?;
         relocate_restore_runtime(&mut runtime, data_dir, config.hash());
         runtime
             .publish(&RuntimeSnapshot::snapshot_path(candidate.path()))
             .map_err(|_| invalid())?;
-        runtime
-            .publish(&package.current_runtime_file)
-            .map_err(|_| invalid())?;
         evertrace_capture::DeviceKeyStore::new(candidate.path().join("keys"))
             .load_or_create()
             .map_err(|_| invalid())?;
-        probe_package_capture(
-            candidate.path(),
-            &candidate.path().join("hook-v1"),
-            &runtime,
-        )?;
+        probe_package_capture(candidate.path(), current_hook, &runtime)?;
         validate_restore_jobs(&mut candidate, &config, at).await?;
-        evertrace_codex::install::StableLauncher::validate_restored_package(
-            candidate.path(),
-            data_dir,
-        )
-        .map_err(|_| invalid())?;
         Ok::<_, RestoreError>(config_bytes)
     }
     .await;
@@ -1023,12 +201,7 @@ pub async fn restore_offline(
         Ok(bytes) => bytes,
         Err(error) => return Err(candidate.discard(error)),
     };
-    let activated = candidate
-        .activate(config_path, &config_bytes, |root| {
-            evertrace_codex::install::StableLauncher::validate_restored_package(root, root)
-                .map_err(|_| RestoreError::Store(evertrace_store::StoreError::StoreCorrupt))
-        })
-        .await?;
+    let activated = candidate.activate(config_path, &config_bytes).await?;
     Ok(OfflineRestoreOutcome::Activated(activated))
 }
 
@@ -1454,22 +627,6 @@ fn replacement_import_job(job: &DurableJob, config_hash: [u8; 32]) -> DurableJob
     replacement
 }
 
-pub(crate) fn verify_hook_backup_assets(
-    directory: &Path,
-    summary: &BackupSummary,
-) -> Result<(), BackupError> {
-    let semantic = evertrace_codex::install::StableLauncher::verify_backup_snapshot(directory)
-        .map_err(|_| BackupError::Corrupt)?;
-    if semantic.current_generation != summary.hook_current_generation
-        || semantic.retained_generations != summary.hook_retained_generations
-        || semantic.pin_count != summary.hook_pin_count
-        || semantic.pinned_generation_count != summary.session_pinned_hook_artifact_count
-    {
-        return Err(BackupError::Corrupt);
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum BackgroundLane {
     Critical,
@@ -1519,7 +676,7 @@ impl QuiescedBackupRequest {
 struct ClaimedJob {
     current: CurrentFacts,
     job: DurableJob,
-    report: Option<OwnedRwLockReadGuard<Option<HostProbeReport>>>,
+    report: Option<OwnedRwLockReadGuard<Option<CodexCapabilities>>>,
 }
 
 #[derive(Debug, Error)]
@@ -1567,7 +724,7 @@ pub struct BackgroundScheduler {
     catalog: SessionCatalogService,
     import: SessionImportWorker,
     inventory: Option<crate::jobs::InventoryWorker>,
-    report: Arc<RwLock<Option<HostProbeReport>>>,
+    report: Arc<RwLock<Option<CodexCapabilities>>>,
     runtime: RuntimeSnapshot,
     synthesis: SynthesisPlanner,
     dreaming: DreamingConfig,
@@ -1590,7 +747,7 @@ impl BackgroundScheduler {
         writer: WriterHandle,
         catalog: SessionCatalogService,
         import: SessionImportWorker,
-        report: Arc<RwLock<Option<HostProbeReport>>>,
+        report: Arc<RwLock<Option<CodexCapabilities>>>,
         runtime: RuntimeSnapshot,
         synthesis: SynthesisPlanner,
         dreaming: DreamingConfig,
@@ -2188,8 +1345,8 @@ impl BackgroundScheduler {
         let capture_candidates = {
             let current_manifest = report
                 .as_ref()
-                .filter(|report| report.manifest().validate().is_ok())
-                .map(|report| report.manifest().adapter_manifest_id.as_str());
+                .filter(|report| report.validate().is_ok())
+                .map(|report| report.adapter_manifest_id.as_str());
             // The representative dirty kind is not the complete set: reconciliation
             // may already be covered while physical normalization still needs work.
             let physical_targets = view
@@ -2198,20 +1355,6 @@ impl BackgroundScheduler {
                 .filter(|dirty| dirty.target_kind == DirtyTargetKind::PhysicalNormalization)
                 .map(|dirty| dirty.target_id.as_str())
                 .collect::<BTreeSet<_>>();
-            let mut retained_manifests = None;
-            let load_retained_manifests = || {
-                self.runtime
-                    .data_dir()
-                    .ok()
-                    .and_then(|data| {
-                        evertrace_codex::install::StableLauncher::retained_native_reports(data).ok()
-                    })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|report| report.manifest().validate().is_ok())
-                    .map(|report| report.manifest().adapter_manifest_id.clone())
-                    .collect::<BTreeSet<_>>()
-            };
             let active_capture_targets = view
                 .jobs
                 .iter()
@@ -2254,25 +1397,18 @@ impl BackgroundScheduler {
                         dirty.target_kind,
                         &dirty.target_id,
                     );
-                    if current_manifest.is_none()
-                        && (!physical
-                            || retained_manifests
-                                .get_or_insert_with(&load_retained_manifests)
-                                .is_empty())
-                        && !weak_import
-                    {
+                    let manifest = receipt.adapter_manifest_ref.as_str();
+                    let native_physical = physical
+                        && native_generation_manifest(manifest, self.runtime.generation).is_some();
+                    if current_manifest.is_none() && !native_physical && !weak_import {
                         return Ok(None);
                     }
                     // The primary receipt is only a necessary admission condition;
                     // the complete dependency manifest check below remains authoritative.
-                    let manifest = receipt.adapter_manifest_ref.as_str();
-                    Ok((weak_import
-                        || current_manifest == Some(manifest)
-                        || (physical
-                            && retained_manifests
-                                .get_or_insert_with(&load_retained_manifests)
-                                .contains(manifest)))
-                    .then_some(dirty.target_id))
+                    Ok(
+                        (weak_import || current_manifest == Some(manifest) || native_physical)
+                            .then_some(dirty.target_id),
+                    )
                 })
                 .collect::<Result<Vec<_>, BackgroundSchedulerError>>()?
                 .into_iter()
@@ -3602,9 +2738,6 @@ impl BackgroundScheduler {
             .data_dir()
             .map_err(|_| BackgroundSchedulerError::Store)?
             .to_owned();
-        let backup_directory = data_dir
-            .join("backups")
-            .join(format!("backup-{backup_job_id}"));
         let prepared = tokio::task::spawn_blocking(move || {
             evertrace_store::backup::prepare_backup_verification(&data_dir, backup_job_id)
         })
@@ -3612,12 +2745,7 @@ impl BackgroundScheduler {
         .map_err(|_| BackgroundSchedulerError::Store)?;
         let result = match prepared {
             Ok(verification) => {
-                match evertrace_store::backup::complete_backup_verification(verification).await {
-                    Ok(summary) => {
-                        verify_hook_backup_assets(&backup_directory, &summary).map(|()| summary)
-                    }
-                    Err(error) => Err(error),
-                }
+                evertrace_store::backup::complete_backup_verification(verification).await
             }
             Err(error) => Err(error),
         };
@@ -5343,14 +4471,24 @@ fn is_verified_importer_weak_normalization(
         && receipt.lifecycle.is_none()
 }
 
+fn native_generation_manifest(manifest_id: &str, max_generation: u64) -> Option<CodexCapabilities> {
+    let generation = manifest_id
+        .strip_prefix("native-hook-v1-generation-")?
+        .parse::<u64>()
+        .ok()?;
+    (generation > 0 && generation <= max_generation)
+        .then(|| CodexCapabilities::for_native_generation(generation).ok())
+        .flatten()
+}
+
 fn capture_item_manifest_matches(
     item: &evertrace_store::ReconciliationWorkItem,
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
 ) -> bool {
-    if report.manifest().validate().is_err() {
+    if report.validate().is_err() {
         return false;
     }
-    let manifest_id = report.manifest().adapter_manifest_id.as_str();
+    let manifest_id = report.adapter_manifest_id.as_str();
     let receipts = item.dependencies.iter().filter_map(|dependency| {
         if let JournalPayload::SourceReceiptRecorded(receipt) = &dependency.payload {
             Some(receipt.adapter_manifest_ref.as_str())
@@ -5370,9 +4508,9 @@ fn capture_item_manifest_matches(
 
 fn resolve_capture_manifests(
     item: &evertrace_store::ReconciliationWorkItem,
-    current: Option<&HostProbeReport>,
+    current: Option<&CodexCapabilities>,
     runtime: &RuntimeSnapshot,
-) -> Option<Vec<evertrace_codex::adapter_manifest::AdapterCapabilityManifest>> {
+) -> Option<Vec<CodexCapabilities>> {
     let mut sources = BTreeMap::<_, BTreeSet<_>>::new();
     for dependency in &item.dependencies {
         if let JournalPayload::SourceReceiptRecorded(receipt) = &dependency.payload {
@@ -5383,8 +4521,7 @@ fn resolve_capture_manifests(
         }
     }
     if sources.len() <= 1 {
-        return resolve_capture_report(item, current, runtime)
-            .map(|report| vec![report.manifest().clone()]);
+        return resolve_capture_report(item, current, runtime).map(|report| vec![report]);
     }
     // One lane can retain observations from real adapter upgrades. Verify each
     // actual source contract; a current report cannot grant an older source's gate.
@@ -5412,16 +4549,16 @@ fn resolve_capture_manifests(
                 _ => true,
             });
         let report = resolve_capture_report(&selected, current, runtime)?;
-        manifests.push(report.manifest().clone());
+        manifests.push(report);
     }
     Some(manifests)
 }
 
 fn resolve_capture_report(
     item: &evertrace_store::ReconciliationWorkItem,
-    current: Option<&HostProbeReport>,
+    current: Option<&CodexCapabilities>,
     runtime: &RuntimeSnapshot,
-) -> Option<HostProbeReport> {
+) -> Option<CodexCapabilities> {
     if let Some(report) = current.filter(|report| capture_item_manifest_matches(item, report)) {
         return Some(report.clone());
     }
@@ -5430,10 +4567,15 @@ fn resolve_capture_report(
     if item.target_kind != DirtyTargetKind::PhysicalNormalization {
         return None;
     }
-    evertrace_codex::install::StableLauncher::retained_native_reports(runtime.data_dir().ok()?)
-        .ok()?
-        .into_iter()
-        .find(|report| capture_item_manifest_matches(item, report))
+    let manifest_id = item.dependencies.iter().find_map(|dependency| {
+        if let JournalPayload::SourceReceiptRecorded(receipt) = &dependency.payload {
+            Some(receipt.adapter_manifest_ref.as_str())
+        } else {
+            None
+        }
+    })?;
+    let report = native_generation_manifest(manifest_id, runtime.generation)?;
+    capture_item_manifest_matches(item, &report).then_some(report)
 }
 
 async fn fail_exhausted_llm_job(

@@ -83,7 +83,7 @@ pub struct RecoveryActionService {
     writer: WriterHandle,
     fence: RecoveryMutationFence,
     custody: Arc<ActionCustody>,
-    report: Option<Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>>,
+    report: Option<Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>>,
     #[cfg(test)]
     faults: Arc<TestFaultState>,
 }
@@ -246,7 +246,7 @@ impl RecoveryActionService {
 
     pub fn with_session_report(
         mut self,
-        report: Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Self {
         self.report = Some(report);
         self

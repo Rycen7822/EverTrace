@@ -31,7 +31,7 @@ pub(crate) use validation::{
 
 pub(crate) fn recall_read_access<'a>(
     writer: &'a crate::WriterHandle,
-    report: Option<&'a evertrace_codex::HostProbeReport>,
+    report: Option<&'a evertrace_codex::CodexCapabilities>,
     task: TaskId,
     frontier: u64,
     config_hash: [u8; 32],

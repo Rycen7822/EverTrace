@@ -197,7 +197,7 @@ impl NativeHostContext {
         }
         let executable = File::open(host.path("exe")).ok()?;
         if FileIdentity::from(executable.metadata().ok()?) != host.executable
-            || !evertrace_codex::probe::inventory_profile_version(
+            || !evertrace_codex::inventory_profile_version(
                 &PathBuf::from(format!("/proc/self/fd/{}", executable.as_raw_fd())),
                 budget.deadline,
             )

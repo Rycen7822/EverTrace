@@ -155,18 +155,6 @@ fn map_host_canary(
     use evertrace_engine::HostCanaryStatus as Source;
     use evertrace_protocol::dto::HostCanaryStatus as Target;
     evertrace_protocol::dto::HostCanaryDiagnostic {
-        scope: match value.scope {
-            evertrace_engine::HostCanaryScope::Installed => {
-                evertrace_protocol::dto::HostCanaryScope::Installed
-            }
-            evertrace_engine::HostCanaryScope::Candidate {
-                check_id,
-                generation,
-            } => evertrace_protocol::dto::HostCanaryScope::Candidate {
-                check_id,
-                generation,
-            },
-        },
         status: match value.status {
             Source::NotRun => Target::NotRun,
             Source::Running => Target::Running,
@@ -181,14 +169,6 @@ fn map_host_canary(
         native_delivery_observed: value.native_delivery_observed,
         mcp_claim_consumed: value.mcp_claim_consumed,
         capture_receipt_observed: value.capture_receipt_observed,
-        // Only the fixed display projection crosses the protocol boundary;
-        // the evaluated report/evidence remains owned by this daemon.
-        qualification: value.qualification.map(|value| {
-            serde_json::from_value(
-                serde_json::to_value(value).expect("qualification serialization"),
-            )
-            .expect("closed qualification DTO matches adapter codes")
-        }),
     }
 }
 
@@ -248,22 +228,6 @@ fn notify_session_import(wakeup: &tokio::sync::watch::Sender<u64>) {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let raw = env::args_os().skip(1).collect::<Vec<_>>();
-    if raw
-        .first()
-        .is_some_and(|value| value == "--verify-package-native")
-    {
-        if raw.len() != 4 || raw[2] != "--cas" {
-            return Err("usage: evertraced --verify-package-native PATH --cas PATH".into());
-        }
-        evertrace_engine::maintenance::verify_package_native(
-            std::path::Path::new(&raw[1]),
-            std::path::Path::new(&raw[3]),
-        )
-        .await?;
-        println!("candidate native verified");
-        return Ok(());
-    }
     let args = StartupArgs::parse()?;
     let config_path = config_path(args.config)?;
     let source = fs::read_to_string(&config_path)?;
@@ -280,23 +244,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     tracing::subscriber::set_global_default(subscriber)?;
     tracing::info!(target: "evertrace_lifecycle", "daemon starting");
-    if args.candidate.is_some() && engine.effective_config().config().llm.enabled {
-        return Err("candidate daemon requires llm.enabled=false".into());
-    }
     let home = env::var_os("HOME").map(PathBuf::from);
     let data_dir = resolve_data_dir(&engine.data_dir(), home.as_deref(), |name| {
         env::var_os(name)
     })?;
-    if args.candidate.is_some() {
-        let candidate_config = std::path::absolute(&config_path)?;
-        // At most the explicit config may pre-exist; reject any native/other
-        // user asset before publishing runtime or opening a writer.
-        for entry in fs::read_dir(&data_dir)? {
-            if entry?.path() != candidate_config {
-                return Err("candidate daemon requires a fresh disposable root".into());
-            }
-        }
-    }
     // Signal setup can fail: do it before spawning any writer or producer.
     // Keep this receiver alive during startup and maintenance awaits.
     let shutdown_signal = wait_for_signal()?;
@@ -317,7 +268,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // before a single producer task is spawned. A failure therefore stops and
     // joins the writer through one cleanup arm; no producer task can be
     // orphaned by an early `?`.
-    let candidate = args.candidate;
     let startup = async {
         let config_reload = Arc::new(evertrace_engine::ConfigReloadService::new(
             Arc::clone(&engine),
@@ -330,24 +280,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let current_session_catalog_report = Arc::new(RwLock::new(None));
         let mcp_bindings =
             McpBindingAuthority::from_device_key_dir(&runtime_snapshot.device_key_dir)?;
-        let mut host_canary = evertrace_engine::HostCanaryService::new(
+        let host_canary = evertrace_engine::HostCanaryService::new(
             writer_handle.as_ref().ok_or("writer unavailable")?.clone(),
             data_dir.clone(),
             std::path::absolute(&config_path)?,
             runtime_snapshot.effective_config_hash,
             mcp_bindings.clone(),
         );
-        if let Some((check_id, generation)) = candidate.as_ref() {
-            let executable = env::current_exe()?;
-            host_canary = host_canary.with_candidate(
-                check_id.clone(),
-                *generation,
-                executable
-                    .parent()
-                    .ok_or("candidate package unavailable")?
-                    .to_owned(),
-            )?;
-        }
         let session_import_admin = SessionImportAdminService::new(
             writer_handle.as_ref().ok_or("writer unavailable")?.clone(),
             Arc::clone(&current_session_catalog_report),
@@ -2555,7 +2494,6 @@ fn map_human_error(error: HumanGovernanceError) -> ErrorCode {
 struct StartupArgs {
     config: Option<PathBuf>,
     maintenance: bool,
-    candidate: Option<(String, u64)>,
 }
 
 impl StartupArgs {
@@ -2563,39 +2501,20 @@ impl StartupArgs {
         let mut values = env::args_os().skip(1);
         let mut config = None;
         let mut maintenance = false;
-        let mut candidate = None;
         while let Some(value) = values.next() {
             if value == "--config" && config.is_none() {
                 config = Some(PathBuf::from(
                     values.next().ok_or("--config requires a path")?,
                 ));
-            } else if value == "--candidate-check" && candidate.is_none() {
-                let id = values
-                    .next()
-                    .and_then(|value| value.into_string().ok())
-                    .ok_or("candidate id required")?;
-                let generation = values
-                    .next()
-                    .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
-                    .filter(|value| *value > 0)
-                    .ok_or("candidate generation required")?;
-                if id.len() > 128 {
-                    return Err("invalid candidate id");
-                }
-                candidate = Some((id, generation));
             } else if value == "--maintenance" && !maintenance {
                 maintenance = true;
             } else {
                 return Err("usage: evertraced [--config PATH] [--maintenance]");
             }
         }
-        if candidate.is_some() && (maintenance || config.is_none()) {
-            return Err("candidate requires explicit config and normal runtime");
-        }
         Ok(Self {
             config,
             maintenance,
-            candidate,
         })
     }
 }

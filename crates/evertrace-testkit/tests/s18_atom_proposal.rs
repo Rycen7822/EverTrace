@@ -1,11 +1,6 @@
 use std::collections::BTreeSet;
 
-use evertrace_codex::{
-    HostProbeReport,
-    adapter_manifest::{AdapterKind, MaxHostResolvedScope},
-    policy::{PolicyCandidateOrigin, PolicyEvidence},
-    probe::{EvidenceSourceKind as ProbeEvidenceSourceKind, ProbeContext, ProbeEvidence},
-};
+use evertrace_codex::{CodexCapabilities, MaxHostResolvedScope, policy::ProjectPolicyEvidence};
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceByteRange,
@@ -57,9 +52,8 @@ struct ScopeFixture {
 struct VerifiedPolicyFixture {
     receipt: SourceReceipt,
     observation: SourceObservation,
-    evidence: PolicyEvidence,
-    context: ProbeContext,
-    report: HostProbeReport,
+    evidence: ProjectPolicyEvidence,
+    report: CodexCapabilities,
     provenance: PolicyAuthorityProvenance,
     binding: CurrentPolicyBinding,
 }
@@ -267,37 +261,20 @@ fn verified_policy_source(
         observation.source_observation_id.to_string(),
     ];
     evidence_refs.sort();
-    let evidence = PolicyEvidence {
+    let evidence = ProjectPolicyEvidence {
         policy_source_kind: policy_source_kind.clone(),
-        origin: PolicyCandidateOrigin::HostPolicySurface,
-        host_loaded: true,
-        readback_supported: true,
-        readback_matches: true,
         source_revision: observation.source_revision.as_str().into(),
         content_digest: observation.payload_fingerprint.clone(),
-        resolved_scope: Some(resolved_scope),
-        current_trust: true,
-        current: true,
-        revoked: false,
+        resolved_scope,
         evidence_refs,
     };
-    let context = ProbeContext {
-        adapter_kind: AdapterKind::CodexSessionJsonl,
-        adapter_revision: format!("policy-probe-{label}"),
-        observed_host_version_range: "s18-observed".into(),
-        eligible_event_manifest_ref: "s18_policy_event_manifest".into(),
-        evidence_source: ProbeEvidenceSourceKind::ObservedHostCanary,
-    };
-    let report = HostProbeReport::evaluate(
-        &context,
-        &ProbeEvidence {
-            policy: Some(evidence.clone()),
-            ..ProbeEvidence::empty()
-        },
-    )
-    .unwrap();
-    receipt.adapter_manifest_ref = report.manifest().adapter_manifest_id.clone();
-    observation.correlation.adapter_manifest_ref = report.manifest().adapter_manifest_id.clone();
+    let mut report = CodexCapabilities::unobserved(format!("policy-probe-{label}"));
+    report.codex_version = "s18-observed".into();
+    report.eligible_event_manifest_refs = vec!["s18_policy_event_manifest".into()];
+    report.project_policy = Some(evidence.clone());
+    report.validate().unwrap();
+    receipt.adapter_manifest_ref = report.adapter_manifest_id.clone();
+    observation.correlation.adapter_manifest_ref = report.adapter_manifest_id.clone();
     let provenance = PolicyAuthorityProvenance {
         policy_source_kind,
         policy_source_revision_ref: observation.source_revision.as_str().into(),
@@ -316,7 +293,7 @@ fn verified_policy_source(
                 repository_instance_id: scope.repository.repository_id,
             },
         },
-        adapter_manifest_id: report.manifest().adapter_manifest_id.clone(),
+        adapter_manifest_id: report.adapter_manifest_id.clone(),
     };
     let binding = CurrentPolicyBinding::from_verified_host_probe(
         &report,
@@ -330,7 +307,6 @@ fn verified_policy_source(
         receipt,
         observation,
         evidence,
-        context,
         report,
         provenance,
         binding,
@@ -1151,73 +1127,31 @@ fn project_policy_requires_the_exact_current_host_probe_surface() {
         )
         .is_ok()
     );
-    for evidence_source in [
-        ProbeEvidenceSourceKind::SyntheticFixture,
-        ProbeEvidenceSourceKind::OfficialCodexHookContract,
-        ProbeEvidenceSourceKind::NoHostEvidence,
-    ] {
-        let mut context = verified.context.clone();
-        context.evidence_source = evidence_source;
-        let report = HostProbeReport::evaluate(
-            &context,
-            &ProbeEvidence {
-                policy: Some(verified.evidence.clone()),
-                ..ProbeEvidence::empty()
-            },
+    let mut unobserved = verified.report.clone();
+    unobserved.project_policy = None;
+    assert!(
+        CurrentPolicyBinding::from_verified_host_probe(
+            &unobserved,
+            &verified.evidence,
+            verified.provenance.clone(),
+            &verified.observation,
+            &verified.receipt,
         )
-        .unwrap();
-        let mut provenance = verified.provenance.clone();
-        provenance.adapter_manifest_id = report.manifest().adapter_manifest_id.clone();
-        let mut receipt = verified.receipt.clone();
-        receipt.adapter_manifest_ref = report.manifest().adapter_manifest_id.clone();
-        let mut observation = verified.observation.clone();
-        observation.correlation.adapter_manifest_ref =
-            report.manifest().adapter_manifest_id.clone();
-        assert!(
-            CurrentPolicyBinding::from_verified_host_probe(
-                &report,
-                &verified.evidence,
-                provenance,
-                &observation,
-                &receipt,
-            )
-            .is_err()
-        );
-    }
+        .is_err()
+    );
     let mut changed_declared_scope = verified.evidence.clone();
-    changed_declared_scope.resolved_scope = Some(MaxHostResolvedScope::Worktree);
+    changed_declared_scope.resolved_scope = MaxHostResolvedScope::Worktree;
     assert!(
         verified
             .report
             .verify_project_policy_evidence(&changed_declared_scope)
             .is_err()
     );
-
-    for origin in [
-        PolicyCandidateOrigin::RepositoryTrust,
-        PolicyCandidateOrigin::Readme,
-        PolicyCandidateOrigin::Agents,
-        PolicyCandidateOrigin::OrdinaryText,
-    ] {
-        let mut candidate = verified.clone();
-        candidate.evidence.origin = origin;
-        assert!(
-            CurrentPolicyBinding::from_verified_host_probe(
-                &candidate.report,
-                &candidate.evidence,
-                candidate.provenance,
-                &candidate.observation,
-                &candidate.receipt,
-            )
-            .is_err()
-        );
-    }
     for mutate in [
-        |evidence: &mut PolicyEvidence| evidence.host_loaded = false,
-        |evidence: &mut PolicyEvidence| evidence.readback_matches = false,
-        |evidence: &mut PolicyEvidence| evidence.current_trust = false,
-        |evidence: &mut PolicyEvidence| evidence.current = false,
-        |evidence: &mut PolicyEvidence| evidence.revoked = true,
+        |evidence: &mut ProjectPolicyEvidence| evidence.policy_source_kind.clear(),
+        |evidence: &mut ProjectPolicyEvidence| evidence.source_revision.clear(),
+        |evidence: &mut ProjectPolicyEvidence| evidence.content_digest = "not-hex".into(),
+        |evidence: &mut ProjectPolicyEvidence| evidence.evidence_refs.clear(),
     ] {
         let mut candidate = verified.clone();
         mutate(&mut candidate.evidence);

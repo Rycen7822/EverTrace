@@ -33,7 +33,7 @@ const CONFIG: [u8; 32] = [28; 32];
 async fn read_memories_batch(
     writer: &evertrace_engine::WriterHandle,
     expected_frontier: Option<u64>,
-    report: &Arc<RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: &Arc<RwLock<Option<evertrace_codex::CodexCapabilities>>>,
 ) -> evertrace_domain::query::MemoryMetadataPage {
     match Box::pin(evertrace_engine::EngineService::read_metadata_batch(
         writer.clone(),
@@ -458,7 +458,7 @@ async fn imported_messages_scenario(
     async fn read(
         mcp: &evertrace_engine::McpActionService,
         bindings: &evertrace_engine::McpBindingAuthority,
-        report: &evertrace_codex::HostProbeReport,
+        report: &evertrace_codex::CodexCapabilities,
         workspace: &std::path::Path,
         session: &str,
         action: evertrace_engine::McpServiceAction,
@@ -505,7 +505,7 @@ async fn imported_messages_scenario(
     async fn read_methods(
         mcp: &evertrace_engine::McpActionService,
         binding: &evertrace_engine::McpBindingAuthority,
-        report: &evertrace_codex::HostProbeReport,
+        report: &evertrace_codex::CodexCapabilities,
         workspace: &std::path::Path,
         session: &str,
         expected: &[(String, String)],
@@ -3709,7 +3709,7 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
 #[derive(Clone)]
 struct DualProofMutationFixture {
     writer: evertrace_engine::WriterHandle,
-    report: Arc<RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: Arc<RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     worker: SessionImportWorker,
     configured_runtime: RuntimeSnapshot,
     revoke_session: String,

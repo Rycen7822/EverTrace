@@ -40,7 +40,7 @@ pub struct McpResolvedScope {
     pub workspace: PublicWorkspace,
     pub anchor: Option<BindingAnchor>,
     pub mechanism: McpScopeMechanism,
-    pub(crate) repository_report: Option<Arc<evertrace_codex::probe::HostProbeReport>>,
+    pub(crate) repository_report: Option<Arc<evertrace_codex::CodexCapabilities>>,
     pub(crate) inventory_host: Option<Arc<crate::repository::NativeHostContext>>,
 }
 
@@ -84,11 +84,7 @@ struct CanaryBindingObservation {
 /// This is one probe's transient mechanism evidence, not a connection/lane lease.
 #[derive(Clone)]
 pub(crate) struct CanaryConsumedClaim {
-    pub token: String,
     pub anchor: BindingAnchor,
-    pub issued_at: Instant,
-    pub expires_at: Instant,
-    pub consumed_at: Instant,
 }
 
 struct McpClaim {
@@ -96,14 +92,14 @@ struct McpClaim {
     workspace: PublicWorkspace,
     canonical_call_auth_tag: [u8; 32],
     expires_at: Instant,
-    repository_report: Option<Arc<evertrace_codex::probe::HostProbeReport>>,
+    repository_report: Option<Arc<evertrace_codex::CodexCapabilities>>,
 }
 
 struct McpPinnedCwd {
     path: String,
     expires_at: Instant,
     inventory_host: Option<Arc<crate::repository::NativeHostContext>>,
-    inventory_report: Option<Arc<evertrace_codex::HostProbeReport>>,
+    inventory_report: Option<Arc<evertrace_codex::CodexCapabilities>>,
     inventory_session: Option<String>,
     inventory_pending: bool,
 }
@@ -183,7 +179,7 @@ impl McpBindingAuthority {
     pub fn issue_with_report(
         &self,
         issue: McpBindingIssue,
-        repository_report: Option<Arc<evertrace_codex::probe::HostProbeReport>>,
+        repository_report: Option<Arc<evertrace_codex::CodexCapabilities>>,
     ) -> Result<McpBindingGrant, McpBindingError> {
         let anchor = BindingAnchor {
             session_id: issue.session_id,
@@ -349,7 +345,7 @@ impl McpBindingAuthority {
     ) -> Vec<(
         String,
         Arc<crate::repository::NativeHostContext>,
-        Arc<evertrace_codex::HostProbeReport>,
+        Arc<evertrace_codex::CodexCapabilities>,
     )> {
         use std::ops::Bound::{Excluded, Unbounded};
         let Ok(state) = self.state.lock() else {
@@ -401,7 +397,7 @@ impl McpBindingAuthority {
         &self,
     ) -> Vec<(
         Arc<crate::repository::NativeHostContext>,
-        Arc<evertrace_codex::HostProbeReport>,
+        Arc<evertrace_codex::CodexCapabilities>,
     )> {
         let Ok(state) = self.state.lock() else {
             return Vec::new();
@@ -485,11 +481,7 @@ impl McpBindingAuthority {
                         observation.conflicted = true;
                     } else {
                         observation.consumed = Some(CanaryConsumedClaim {
-                            token,
                             anchor: claim.anchor.clone(),
-                            issued_at,
-                            expires_at: claim.expires_at,
-                            consumed_at: now,
                         });
                     }
                 }
@@ -615,13 +607,9 @@ mod tests {
                 .mechanism,
             McpScopeMechanism::CwdOnly
         );
-        let report = Arc::new(
-            evertrace_codex::HostProbeReport::evaluate(
-                &evertrace_codex::ProbeContext::unobserved_codex(),
-                &evertrace_codex::ProbeEvidence::empty(),
-            )
-            .unwrap(),
-        );
+        let report = Arc::new(evertrace_codex::CodexCapabilities::unobserved(
+            evertrace_codex::CODEX_LOCAL_MANIFEST_ID,
+        ));
         let grant = authority
             .issue_with_report(issue_for(&original), Some(Arc::clone(&report)))
             .unwrap();
@@ -678,12 +666,13 @@ mod tests {
             .resolve(&call(&grant.bound_workspace, "nonce-current"))
             .unwrap();
         let observed = authority.canary_claim("nonce-current").unwrap();
-        assert!(observed.issued_at <= observed.consumed_at);
-        assert!(observed.consumed_at < observed.expires_at);
-        assert!(!observed.token.is_empty());
+        assert_eq!(
+            observed.anchor.session_id,
+            resolved.anchor.unwrap().session_id
+        );
         assert_eq!(
             authority.canary_session("nonce-current"),
-            Some(resolved.anchor.unwrap().session_id)
+            Some(observed.anchor.session_id)
         );
         assert!(
             authority

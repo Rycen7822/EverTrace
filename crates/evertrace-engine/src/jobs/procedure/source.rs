@@ -194,7 +194,7 @@ pub(crate) async fn jobs(
     limit: usize,
     access: (
         &crate::WriterHandle,
-        Option<&evertrace_codex::HostProbeReport>,
+        Option<&evertrace_codex::CodexCapabilities>,
     ),
     ready: impl Fn(&SemanticSourceTarget) -> bool,
 ) -> Result<Vec<DurableJob>, SemanticServiceError> {
@@ -331,7 +331,7 @@ pub(super) async fn allowed(
     writer: &crate::WriterHandle,
     snapshot: &evertrace_store::projections::CurrentFacts,
     job: &DurableJob,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<bool, SemanticServiceError> {
     let input = match input(snapshot, job) {
         Ok(value) => value,
@@ -348,7 +348,7 @@ async fn allowed_input(
     snapshot: &evertrace_store::projections::CurrentFacts,
     job: &DurableJob,
     input: &SourceInput,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<bool, SemanticServiceError> {
     if crate::session_import::source_summary_receipts(
         snapshot,
@@ -387,7 +387,7 @@ pub(super) async fn execute(
     planner: &super::super::SynthesisPlanner,
     snapshot: evertrace_store::projections::CurrentFacts,
     job: &DurableJob,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     at: i64,
     runtime: &evertrace_capture::RuntimeSnapshot,
 ) -> Result<JournalCommand, SemanticServiceError> {

@@ -79,7 +79,7 @@ async fn read_job_result(
 /// Canonical read-only source/repository assessment, shared with existing detail/export readers.
 pub(super) async fn check_source_access(
     writer: &crate::WriterHandle,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     all_rows: &[ObjectRow],
     rows: &[&ObjectRow],
     deadline: Instant,
@@ -304,7 +304,7 @@ fn member_scoped_fields(row: &ObjectRow) -> bool {
 pub(super) async fn fields_access(
     writer: &crate::WriterHandle,
     context: &evertrace_store::projections::StoredFieldsContext,
-    report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     deadline: Instant,
 ) -> Result<(), ErrorCode> {
     if context.source_suppressed {
@@ -317,7 +317,7 @@ pub(super) async fn fields_access(
 async fn source_fields_access(
     writer: &crate::WriterHandle,
     context: &evertrace_store::projections::StoredFieldsContext,
-    report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     deadline: Instant,
 ) -> Result<(), ErrorCode> {
     let root = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
@@ -333,7 +333,7 @@ async fn source_fields_access(
 async fn fields_scope_access(
     writer: &crate::WriterHandle,
     context: &evertrace_store::projections::StoredFieldsContext,
-    report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     deadline: Instant,
 ) -> Result<(), ErrorCode> {
     let root = context.selected.as_ref().ok_or(ErrorCode::StoreCorrupt)?;
@@ -807,7 +807,7 @@ impl EngineService {
         writer: crate::WriterHandle,
         query: Box<evertrace_domain::query::ExactSourceTextQuery>,
         effective_config_hash: [u8; 32],
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
         cas_dir: std::path::PathBuf,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ExactSourceWindow>,
@@ -993,7 +993,7 @@ impl EngineService {
         writer: crate::WriterHandle,
         query: Box<evertrace_domain::query::ExactRecordQuery>,
         effective_config_hash: [u8; 32],
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
         cas_dir: std::path::PathBuf,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ExactRecordWindow>,
@@ -1212,7 +1212,7 @@ impl EngineService {
         writer: crate::WriterHandle,
         query: Box<evertrace_domain::query::ExactFieldsQuery>,
         effective_config_hash: [u8; 32],
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<evertrace_domain::query::ExactStoredFields, ErrorCode> {
         use evertrace_domain::query::{
             ExactReadQuery, HumanContentState as State, MetadataReadOutcome,
@@ -1308,7 +1308,7 @@ impl EngineService {
         writer: crate::WriterHandle,
         query: Box<evertrace_domain::query::RevisionCompareQuery>,
         effective_config_hash: [u8; 32],
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<evertrace_domain::query::RevisionPairFields, ErrorCode> {
         use evertrace_domain::query::{
             ExactFieldsQuery, HumanContentState as State, MetadataReadOutcome as Outcome,
@@ -1456,7 +1456,7 @@ impl EngineService {
         config_hash: [u8; 32],
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
-        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ScopeMetadataPage>,
         crate::WriterActorError,
@@ -1683,7 +1683,7 @@ impl EngineService {
         config_hash: [u8; 32],
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
-        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<
             evertrace_domain::source::SourceArchiveMetadataPage,
@@ -1756,7 +1756,7 @@ impl EngineService {
         config_hash: [u8; 32],
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
-        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<
             evertrace_domain::query::ReferenceMetadataPage,
@@ -1938,7 +1938,7 @@ impl EngineService {
         state: &evertrace_domain::query::ObjectReadState,
         config_hash: [u8; 32],
         deadline: Instant,
-        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<
             evertrace_domain::query::ReferenceMetadataPage,
@@ -2045,7 +2045,7 @@ impl EngineService {
         query: Box<evertrace_domain::query::MetadataBatchQuery>,
         effective_config_hash: [u8; 32],
         llm: &evertrace_domain::config::LlmConfig,
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadBatch>,
         crate::WriterActorError,
@@ -2283,7 +2283,7 @@ impl EngineService {
         config_hash: [u8; 32],
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
-        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<
             evertrace_domain::query::ProcedureUsageMetadataPage,
@@ -2430,7 +2430,7 @@ impl EngineService {
         effective_config_hash: [u8; 32],
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
-        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::RecallLedgerPage>,
         crate::WriterActorError,
@@ -2530,7 +2530,7 @@ impl EngineService {
         query: Box<evertrace_domain::query::MetadataBatchQuery>,
         effective_config_hash: [u8; 32],
         llm: &evertrace_domain::config::LlmConfig,
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
     ) -> Result<
@@ -2726,7 +2726,7 @@ impl EngineService {
         after: Option<String>,
         limit: u16,
         config_hash: [u8; 32],
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Result<Result<evertrace_domain::query::ReviewRecords, u64>, ErrorCode> {
         use evertrace_domain::query::{
             ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome as O,
@@ -2942,7 +2942,7 @@ fn compiled_cursor(
 pub struct CompiledProjectionReader {
     writer: crate::WriterHandle,
     effective_config_hash: [u8; 32],
-    report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     cas_dir: std::path::PathBuf,
 }
 
@@ -2950,7 +2950,7 @@ impl CompiledProjectionReader {
     pub fn new(
         writer: crate::WriterHandle,
         effective_config_hash: [u8; 32],
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
         cas_dir: std::path::PathBuf,
     ) -> Self {
         Self {

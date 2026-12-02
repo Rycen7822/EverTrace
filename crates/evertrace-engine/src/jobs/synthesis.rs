@@ -466,7 +466,7 @@ impl SynthesisPlanner {
         writer: &crate::WriterHandle,
         _access: (
             &evertrace_capture::RuntimeSnapshot,
-            Option<&evertrace_codex::HostProbeReport>,
+            Option<&evertrace_codex::CodexCapabilities>,
         ),
         admission: F,
     ) -> Result<JournalCommand, crate::semantic::SemanticServiceError>

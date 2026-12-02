@@ -13,10 +13,8 @@ use evertrace_capture::{
     DeviceKeyStore, DurableSpool, RUNTIME_SNAPSHOT_VERSION, RuntimeSnapshot, SpoolError,
     SpoolLimits, SpoolRecord, encode_frame, scan_frames,
 };
-use evertrace_codex::{
-    HookDiagnostic,
-    hook_input::{CAPTURE_HOOK_INPUT_VERSION, CaptureHookInput, HookEventKind, HookInputError},
-    install::{HookGeneration, StableLauncher, shadow_canary_diagnostic},
+use evertrace_codex::hook_input::{
+    CAPTURE_HOOK_INPUT_VERSION, CaptureHookInput, HookEventKind, HookInputError,
 };
 use evertrace_domain::evidence::{
     CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
@@ -577,14 +575,11 @@ fn hook_path_is_daemon_independent_secret_safe_and_shadow_only() {
             .windows(secret.len())
             .any(|window| window == secret.as_bytes())
     );
-    let durable_frame_observed = frames.len() == 1
-        && frames[0].record.spool_record_id == "record-a"
-        && frames[0].record.source_observation_id.starts_with("obs:")
-        && frames[0].record.cas_refs == vec![cas_digest];
-    assert_eq!(shadow_canary_diagnostic(durable_frame_observed), None);
-    assert_eq!(
-        shadow_canary_diagnostic(false),
-        Some(HookDiagnostic::WiredUnobserved)
+    assert!(
+        frames.len() == 1
+            && frames[0].record.spool_record_id == "record-a"
+            && frames[0].record.source_observation_id.starts_with("obs:")
+            && frames[0].record.cas_refs == vec![cas_digest]
     );
 }
 
@@ -722,124 +717,6 @@ fn runtime_snapshot_is_private_atomic_and_rejects_invalid_records() {
     );
     fs::write(&path, b"corrupt").unwrap();
     assert!(RuntimeSnapshot::load(&path).is_err());
-}
-
-#[test]
-fn generation_registry_pins_old_sessions_and_retains_previous_compatible() {
-    let temp = TempDir::new().unwrap();
-    let data = temp.path().join("data");
-    let launcher = StableLauncher::open(&data).unwrap();
-    let generation = |number| {
-        let directory = data.join(format!("hooks/generations/{number}"));
-        fs::create_dir(&directory).unwrap();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-        let executable = directory.join("evertrace-hook");
-        let runtime_snapshot = directory.join("hook-runtime-v1.json");
-        fs::write(&executable, b"binary").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&runtime_snapshot, b"snapshot").unwrap();
-        fs::set_permissions(&runtime_snapshot, fs::Permissions::from_mode(0o600)).unwrap();
-        HookGeneration {
-            generation: number,
-            protocol_version: 1,
-            executable,
-            runtime_snapshot,
-            compatible: true,
-        }
-    };
-    launcher.publish_generation(generation(1)).unwrap();
-    launcher.publish_generation(generation(2)).unwrap();
-    assert_eq!(
-        launcher
-            .resolve_for_session("session-old")
-            .unwrap()
-            .generation,
-        2
-    );
-    launcher.publish_generation(generation(3)).unwrap();
-    assert_eq!(
-        launcher
-            .resolve_for_session("session-old")
-            .unwrap()
-            .generation,
-        2
-    );
-    assert_eq!(
-        launcher
-            .resolve_for_session("session-new")
-            .unwrap()
-            .generation,
-        3
-    );
-    // The historical catalog entry remains, but its unreferenced assets need not.
-    fs::remove_dir_all(data.join("hooks/generations/1")).unwrap();
-    assert_eq!(
-        launcher
-            .resolve_for_session("session-next")
-            .unwrap()
-            .generation,
-        3
-    );
-    assert_eq!(launcher.retained_generations().unwrap(), vec![2, 3]);
-    launcher
-        .install_launcher_binary(&data.join("hooks/generations/2/evertrace-hook"))
-        .unwrap();
-    let frozen = StableLauncher::freeze_backup_snapshot(&data).unwrap();
-    assert_eq!(frozen.current_generation, Some(3));
-    assert_eq!(frozen.retained_generations, [2, 3]);
-    assert_eq!(frozen.pin_count, 3);
-    assert_eq!(frozen.pinned_generation_count, 2);
-    assert!(
-        !frozen
-            .files
-            .iter()
-            .any(|file| file.relative_path.starts_with("hooks/generations/1"))
-    );
-    let original = data.join("hooks/generations/2");
-    let moved = temp.path().join("outside-generation");
-    fs::rename(&original, &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, &original).unwrap();
-    assert!(StableLauncher::freeze_backup_snapshot(&data).is_err());
-    assert!(launcher.resolve_for_session("session-old").is_err());
-    assert_eq!(
-        fs::metadata(launcher.launcher_path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
-}
-
-#[test]
-fn corrupt_generation_registry_is_not_overwritten_on_publish() {
-    let temp = TempDir::new().unwrap();
-    let data = temp.path().join("data");
-    let launcher = StableLauncher::open(&data).unwrap();
-    let generation = |number| {
-        let directory = data.join(format!("hooks/generations/{number}"));
-        fs::create_dir(&directory).unwrap();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-        let executable = directory.join("evertrace-hook");
-        let runtime_snapshot = directory.join("hook-runtime-v1.json");
-        fs::write(&executable, b"binary").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&runtime_snapshot, b"snapshot").unwrap();
-        fs::set_permissions(&runtime_snapshot, fs::Permissions::from_mode(0o600)).unwrap();
-        HookGeneration {
-            generation: number,
-            protocol_version: 1,
-            executable,
-            runtime_snapshot,
-            compatible: true,
-        }
-    };
-    launcher.publish_generation(generation(1)).unwrap();
-    let registry = data.join("hooks/registry-v1.json");
-    let corrupt = b"{not-valid-json";
-    fs::write(&registry, corrupt).unwrap();
-    assert!(launcher.publish_generation(generation(2)).is_err());
-    assert_eq!(fs::read(registry).unwrap(), corrupt);
 }
 
 #[test]

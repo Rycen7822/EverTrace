@@ -60,7 +60,7 @@ impl McpActionService {
 
     pub(super) async fn blocked_read_rows(
         &self,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         snapshot: &ProjectionSnapshot,
         rows: &[&ObjectRow],
         repository_context: Option<evertrace_domain::ids::RepositoryId>,
@@ -71,7 +71,7 @@ impl McpActionService {
 
     async fn blocked_read_rows_from_rows(
         &self,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         all_rows: &[ObjectRow],
         rows: &[&ObjectRow],
         repository_context: Option<evertrace_domain::ids::RepositoryId>,
@@ -164,7 +164,7 @@ impl McpActionService {
         request_id: RequestId,
         scope_label: &str,
         repository: RepositoryId,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: std::time::Instant,
     ) -> Result<Option<McpServiceResult>, McpServiceError> {
         let expires = tokio::time::Instant::from_std(deadline);

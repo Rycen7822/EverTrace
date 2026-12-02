@@ -8,10 +8,7 @@ use evertrace_capture::{
     CaptureAdmissionState, CaptureRecordInput, CaptureRuntime, DeviceKeyStore,
     RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode, RecoveryGateMode, RuntimeSnapshot,
 };
-use evertrace_codex::{
-    EvidenceSourceKind as ProbeEvidenceSourceKind, HostProbeReport, ProbeContext, ProbeEvidence,
-    adapter_manifest::AdapterKind,
-};
+use evertrace_codex::CodexCapabilities;
 use evertrace_domain::{
     config::{DreamingConfig, DurationValue, LlmConfig, ValidatedBaseUrl},
     evidence::{
@@ -133,7 +130,7 @@ fn runtime(root: &Path) -> RuntimeSnapshot {
 fn make_scheduler(
     writer: WriterHandle,
     runtime: RuntimeSnapshot,
-    report: Arc<RwLock<Option<HostProbeReport>>>,
+    report: Arc<RwLock<Option<CodexCapabilities>>>,
 ) -> BackgroundScheduler {
     make_scheduler_with_interval(
         writer,
@@ -146,7 +143,7 @@ fn make_scheduler(
 fn make_scheduler_with_interval(
     writer: WriterHandle,
     runtime: RuntimeSnapshot,
-    report: Arc<RwLock<Option<HostProbeReport>>>,
+    report: Arc<RwLock<Option<CodexCapabilities>>>,
     integrity_sweep_interval: std::time::Duration,
 ) -> BackgroundScheduler {
     let dreaming = DreamingConfig {
@@ -168,22 +165,16 @@ fn make_scheduler_with_interval(
     )
 }
 
-fn synthetic_report() -> HostProbeReport {
-    HostProbeReport::evaluate(
-        &ProbeContext {
-            adapter_kind: AdapterKind::CodexHook,
-            adapter_revision: "s29-synthetic-hook-v1".into(),
-            observed_host_version_range: "s29-test".into(),
-            eligible_event_manifest_ref: "s29-capture-events-v1".into(),
-            evidence_source: ProbeEvidenceSourceKind::SyntheticFixture,
-        },
-        &ProbeEvidence::empty(),
-    )
-    .unwrap()
+fn synthetic_report() -> CodexCapabilities {
+    let mut report = CodexCapabilities::unobserved("s29-synthetic-hook-v1");
+    report.codex_version = "s29-test".into();
+    report.eligible_event_manifest_refs = vec!["s29-capture-events-v1".into()];
+    report.validate().unwrap();
+    report
 }
 
-fn capture_input(report: &HostProbeReport) -> CaptureRecordInput {
-    let manifest = report.manifest();
+fn capture_input(report: &CodexCapabilities) -> CaptureRecordInput {
+    let manifest = report;
     let role = ObservationRole::Lifecycle;
     CaptureRecordInput {
         source_local_evidence: None,
@@ -1636,7 +1627,7 @@ async fn capture_frontier_completes_bounded_work_and_retains_waiting_inputs() {
         )
         .await
         .unwrap();
-    let manifest = report.read().await.as_ref().unwrap().manifest().clone();
+    let manifest = report.read().await.as_ref().unwrap().clone();
     reconcile_observations_once(
         ReconcileInput {
             runtime_snapshot: runtime,
@@ -1704,17 +1695,10 @@ async fn capture_scan_finishes_unadmittable_pages_and_reaches_later_targets() {
         .unwrap();
     let runtime = runtime(temp.path());
     let report = synthetic_report();
-    let later_report = HostProbeReport::evaluate(
-        &ProbeContext {
-            adapter_kind: AdapterKind::CodexHook,
-            adapter_revision: "s29-later-hook-v1".into(),
-            observed_host_version_range: "s29-test".into(),
-            eligible_event_manifest_ref: "s29-capture-events-v1".into(),
-            evidence_source: ProbeEvidenceSourceKind::SyntheticFixture,
-        },
-        &ProbeEvidence::empty(),
-    )
-    .unwrap();
+    let mut later_report = CodexCapabilities::unobserved("s29-later-hook-v1");
+    later_report.codex_version = "s29-test".into();
+    later_report.eligible_event_manifest_refs = vec!["s29-capture-events-v1".into()];
+    later_report.validate().unwrap();
     let later_index = (0..81_u64)
         .max_by_key(|index| {
             use evertrace_domain::evidence::{
@@ -1863,10 +1847,7 @@ async fn capture_scan_finishes_unadmittable_pages_and_reaches_later_targets() {
 
 #[tokio::test]
 async fn capture_scan_retained_report_does_not_hide_coexisting_physical_dirty() {
-    use evertrace_codex::{
-        hook_input::native_generation_report,
-        install::{HookGeneration, StableLauncher},
-    };
+    use evertrace_codex::hook_input::native_generation_report;
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let temp = TempDir::new().unwrap();
@@ -1875,26 +1856,6 @@ async fn capture_scan_retained_report_does_not_hide_coexisting_physical_dirty() 
         .load_or_create()
         .unwrap();
     let runtime = runtime(temp.path());
-    let launcher = StableLauncher::open(temp.path()).unwrap();
-    let directory = temp.path().join("hooks/generations/1");
-    fs::create_dir(&directory).unwrap();
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-    let executable = directory.join("evertrace-hook");
-    let runtime_snapshot = directory.join("hook-runtime-v1.json");
-    // Only retained generation identity is read; this test never executes a Hook.
-    fs::write(&executable, b"s29 retained generation").unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(&runtime_snapshot, serde_json::to_vec(&runtime).unwrap()).unwrap();
-    fs::set_permissions(&runtime_snapshot, fs::Permissions::from_mode(0o600)).unwrap();
-    launcher
-        .publish_generation(HookGeneration {
-            generation: 1,
-            protocol_version: 1,
-            executable,
-            runtime_snapshot,
-            compatible: true,
-        })
-        .unwrap();
     let report = native_generation_report(1).unwrap();
     let mut capture = CaptureRuntime::open(runtime.clone()).unwrap();
     for index in 0..41 {

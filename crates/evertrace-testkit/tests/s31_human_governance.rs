@@ -738,7 +738,7 @@ async fn mark_new_attempt_creates_one_unknown_child_and_replays_after_reopen() {
 async fn protected_archive_export(
     root: &Path,
     transcript: &Path,
-    report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     session: &str,
 ) {
     // Exercise a source-only archive through the existing import pipeline.

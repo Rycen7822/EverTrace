@@ -898,7 +898,7 @@ impl McpActionService {
     async fn passive_source_blocked(
         &self,
         context: &evertrace_store::PassiveSourceCurrentContext,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
     ) -> Result<BTreeSet<String>, McpServiceError> {
         let mut sources = BTreeMap::new();
         let mut blocked = BTreeSet::new();
@@ -1185,7 +1185,7 @@ impl McpActionService {
         &self,
         input: &str,
         trusted_repos: &std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
-        report: Option<&evertrace_codex::probe::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         seen_refs: &mut std::collections::BTreeSet<String>,
         items: &mut Vec<McpServiceItem>,
         next_refs: &mut Vec<String>,

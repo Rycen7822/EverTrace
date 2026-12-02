@@ -11,11 +11,8 @@ use evertrace_capture::{
     CasDigest, ConfinedEntryType, ConfinedFileIdentity, ConfinedReadError, ConfinedRoot,
 };
 use evertrace_codex::{
-    HostProbeReport,
-    adapter_manifest::SessionCatalogRootKind,
-    policy::RepositoryTrustState,
-    source_catalog::{SessionCatalogRootError, qualify_requested_session_root},
-    source_time::source_timestamp_us,
+    CodexCapabilities, SessionCatalogRootError, SessionCatalogRootKind,
+    policy::RepositoryTrustState, qualify_requested_session_root, source_time::source_timestamp_us,
 };
 use evertrace_domain::{
     evidence::SourceRevision,
@@ -102,7 +99,7 @@ pub enum SessionImportServiceError {
 #[derive(Clone)]
 pub struct SessionImportAdminService {
     writer: WriterHandle,
-    report: Arc<RwLock<Option<HostProbeReport>>>,
+    report: Arc<RwLock<Option<CodexCapabilities>>>,
     effective_config_hash: [u8; 32],
 }
 
@@ -256,7 +253,7 @@ impl SessionCatalogService {
     pub async fn observe_native_session_source(
         &self,
         request_id: RequestId,
-        report: &HostProbeReport,
+        report: &CodexCapabilities,
         session_id: &str,
         transcript_path: &str,
         source_reference: &str,
@@ -277,7 +274,7 @@ impl SessionCatalogService {
     pub async fn observe_native_session_source_with_permit(
         &self,
         request_id: RequestId,
-        report: &HostProbeReport,
+        report: &CodexCapabilities,
         session_id: &str,
         transcript_path: &str,
         source_reference: &str,
@@ -836,7 +833,7 @@ impl SessionCatalogService {
         &self,
         session_id: &str,
         transcript_path: &str,
-        report: Option<&HostProbeReport>,
+        report: Option<&CodexCapabilities>,
         deadline: Instant,
     ) -> Result<bool, SessionImportServiceError> {
         let (root, relative) =
@@ -894,7 +891,7 @@ impl SessionCatalogService {
 
     pub async fn refresh(
         &self,
-        report: &HostProbeReport,
+        report: &CodexCapabilities,
     ) -> Result<usize, SessionImportServiceError> {
         let mut cursor = self
             .cursor
@@ -1150,7 +1147,7 @@ impl SessionCatalogService {
 
     pub async fn refresh_active(
         &self,
-        report: &HostProbeReport,
+        report: &CodexCapabilities,
     ) -> Result<usize, SessionImportServiceError> {
         let mut cursor = self
             .cursor
@@ -1414,7 +1411,7 @@ impl SessionImportAdminService {
 
     pub const fn new(
         writer: WriterHandle,
-        report: Arc<RwLock<Option<HostProbeReport>>>,
+        report: Arc<RwLock<Option<CodexCapabilities>>>,
         effective_config_hash: [u8; 32],
     ) -> Self {
         Self {
@@ -1701,7 +1698,7 @@ impl SessionImportAdminService {
 
 #[cfg(test)]
 fn catalog_codex_sessions(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     requested_root: &Path,
     repositories: &RepositoryCurrentView,
     budget: SessionCatalogBudget,
@@ -1734,7 +1731,7 @@ struct CatalogPage {
 }
 
 fn catalog_codex_sessions_after(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     requested_root: &Path,
     repositories: &RepositoryCurrentView,
     budget: SessionCatalogBudget,
@@ -2675,7 +2672,7 @@ fn discover_source_repository(
 /// Current restrictions for already durable receipts. Source-file availability
 /// and approval for a newer revision do not authorize or invalidate old CAS.
 pub(crate) fn source_read_allowed(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     context: &evertrace_store::SessionImportContext,
     deadline: Instant,
 ) -> bool {
@@ -2750,7 +2747,7 @@ fn source_read_decision(
 }
 
 pub(crate) fn source_ingest_read_allowed(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     context: &evertrace_store::SessionImportContext,
     deadline: Instant,
 ) -> bool {
@@ -2814,7 +2811,7 @@ pub(crate) fn source_ingest_read_allowed(
 }
 
 fn source_header_current(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     current: &SessionImportCurrent,
     deadline: Instant,
 ) -> Option<SessionMetaRecord> {
@@ -2855,7 +2852,7 @@ fn source_header_current(
 /// backfill is disabled. Only this source's bounded admission context is used.
 pub(crate) async fn preflight_import_context(
     writer: &WriterHandle,
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     context: &evertrace_store::SessionImportContext,
     config_hash: [u8; 32],
 ) -> Result<bool, SessionImportServiceError> {
@@ -3278,7 +3275,7 @@ pub(crate) fn validate_source_summary_receipts(
 /// and detail readers continue to use the row-based path below.
 pub(crate) async fn blocked_source_observations(
     writer: &WriterHandle,
-    report: Option<&HostProbeReport>,
+    report: Option<&CodexCapabilities>,
     current: &evertrace_store::projections::CurrentFacts,
     refs: &[String],
     config_hash: [u8; 32],
@@ -3332,7 +3329,7 @@ pub(crate) async fn source_observations_read_assessment(
 /// full-projection wrapper above.
 pub(crate) async fn blocked_source_rows_from_rows_before(
     writer: &WriterHandle,
-    report: Option<&HostProbeReport>,
+    report: Option<&CodexCapabilities>,
     all_rows: &[evertrace_store::ObjectRow],
     rows: &[&evertrace_store::ObjectRow],
     config_hash: [u8; 32],
@@ -3516,7 +3513,7 @@ pub(crate) async fn source_rows_read_assessment(
 
 pub(crate) async fn blocked_source_instances(
     writer: &WriterHandle,
-    report: Option<&HostProbeReport>,
+    report: Option<&CodexCapabilities>,
     sources: BTreeMap<String, String>,
     config_hash: [u8; 32],
     deadline: Option<Instant>,
@@ -4322,7 +4319,7 @@ mod tests {
             transcript
         }
 
-        fn report(&self, transcript: &Path, session_id: &str) -> HostProbeReport {
+        fn report(&self, transcript: &Path, session_id: &str) -> CodexCapabilities {
             observe_session_catalog_report(
                 transcript.to_str(),
                 session_id,
@@ -4334,7 +4331,7 @@ mod tests {
 
         async fn commit_unrelated_metadata(
             &self,
-            report: &HostProbeReport,
+            report: &CodexCapabilities,
             session_id: &str,
         ) -> u64 {
             let items = catalog_codex_sessions(

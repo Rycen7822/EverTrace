@@ -10,24 +10,13 @@ use evertrace_protocol::resolve_data_dir;
 use crate::{commands::config, daemon_client};
 
 fn print_canary(result: &evertrace_protocol::dto::HostCanaryDiagnostic) {
-    println!("host_canary={:?} scope={:?}", result.status, result.scope);
-    let Some(report) = &result.qualification else {
-        println!("host_qualification=unavailable: no current evaluated report");
-        return;
-    };
     println!(
-        "hook={:?} mcp_binding={:?} mechanism={:?}; unique_execution_context=unproven",
-        report.hook_activation, report.mcp_binding, report.mcp_mechanism
+        "host_canary={:?} native_delivery_observed={} mcp_claim_consumed={} capture_receipt_observed={}",
+        result.status,
+        result.native_delivery_observed,
+        result.mcp_claim_consumed,
+        result.capture_receipt_observed
     );
-    for (name, gate) in [
-        ("capture", &report.capture),
-        ("recovery", &report.recovery),
-        ("active_search_due", &report.active_search_due),
-        ("strong_normalization", &report.strong_normalization),
-        ("project_policy", &report.project_policy),
-    ] {
-        println!("{name}={:?} reason={:?}", gate.result, gate.reason);
-    }
 }
 
 pub async fn run(

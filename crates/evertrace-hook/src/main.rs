@@ -5,8 +5,6 @@ use std::{
     env,
     io::{self, Read, Write},
     path::Path,
-    process::{Command, Stdio},
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,11 +15,11 @@ use evertrace_capture::{
 use evertrace_codex::{
     binding::{
         BINDING_PROTOCOL_REVISION, CanonicalBindingCall, NativeHookSpecificOutput,
-        NativePermissionDecision, NativePreToolUseOutput, NativeSessionStart, NativeToolUse,
-        NativeToolUseEvent, PublicWorkspace, validated_bound_workspace,
+        NativeInputSubmission, NativePermissionDecision, NativePreToolUseOutput,
+        NativeSessionStart, NativeToolUse, NativeToolUseEvent, PublicWorkspace,
+        validated_bound_workspace,
     },
     hook_input::{CaptureHookInput, HookEventKind, MAX_CAPTURE_HOOK_INPUT},
-    install::StableLauncher,
     recovery::classify_codex_pretool_candidate,
 };
 use evertrace_domain::evidence::{
@@ -41,8 +39,6 @@ use evertrace_protocol::{
 };
 
 const CHILD_TIMEOUT: Duration = Duration::from_secs(2);
-// Covers the validated 120s Recovery ceiling plus bounded child setup/cleanup.
-const LAUNCHER_CHILD_TIMEOUT: Duration = Duration::from_secs(122);
 const RECOVERY_CLEANUP_RESERVE: Duration = Duration::from_millis(25);
 const RECALL_CUE_CONTEXT: &[u8] = concat!(
     "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"additionalContext\":",
@@ -57,20 +53,48 @@ fn main() {
 fn run() -> Result<(), ()> {
     let started = Instant::now();
     let mut arguments = env::args_os().skip(1);
-    let mode = arguments.next().ok_or(())?;
+    let flag = arguments.next().ok_or(())?;
     let path = arguments.next().ok_or(())?;
-    if arguments.next().is_some() {
+    if flag != "--runtime-snapshot" || arguments.next().is_some() {
         return Err(());
     }
     let bytes = read_input()?;
-    match mode.to_str() {
-        Some("--runtime-snapshot") => capture(
-            Path::new(&path),
-            CaptureHookInput::from_json(&bytes).map_err(|_| ())?,
-            started,
-        ),
-        Some("--binding-runtime-snapshot") => binding_rewrite(Path::new(&path), &bytes),
-        Some("--launcher-root") => launch(Path::new(&path), &bytes, started),
+    let snapshot = RuntimeSnapshot::load(Path::new(&path)).map_err(|_| ())?;
+    dispatch(snapshot, &bytes, started)
+}
+
+fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result<(), ()> {
+    let capture_input = CaptureHookInput::from_json(bytes).ok();
+    let native_input = NativeToolUse::from_json(bytes).ok();
+    let submission = NativeInputSubmission::from_json(bytes).ok();
+    let session_start = NativeSessionStart::from_json(bytes).ok();
+    match (capture_input, native_input, submission, session_start) {
+        (Some(input), None, None, None) => capture(snapshot, input, started),
+        (None, Some(native), None, None)
+            if native.hook_event_name == NativeToolUseEvent::PreToolUse
+                && native.targets_evertrace() =>
+        {
+            binding_rewrite(&snapshot, bytes)
+        }
+        (None, Some(native), None, None) => {
+            let mut normalized =
+                CaptureHookInput::from_native(native, snapshot.generation).map_err(|_| ())?;
+            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
+            capture(snapshot, normalized, started)
+        }
+        (None, None, Some(submission), None) => {
+            let mut normalized = CaptureHookInput::from_submission(submission, snapshot.generation)
+                .map_err(|_| ())?;
+            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
+            capture(snapshot, normalized, started)
+        }
+        (None, None, None, Some(session_start)) => {
+            let mut normalized =
+                CaptureHookInput::from_session_start(session_start, snapshot.generation)
+                    .map_err(|_| ())?;
+            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
+            capture(snapshot, normalized, started)
+        }
         _ => Err(()),
     }
 }
@@ -127,8 +151,7 @@ fn freeze_native_namespace(
     namespace_from_header(call, &bytes, identity.device, identity.inode, identity.size).ok()
 }
 
-fn capture(snapshot_path: &Path, input: CaptureHookInput, started: Instant) -> Result<(), ()> {
-    let snapshot = RuntimeSnapshot::load(snapshot_path).map_err(|_| ())?;
+fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant) -> Result<(), ()> {
     let source_observation = source_observation_request(&input);
     // External metadata is frozen before opening/locking the capture spool.
     let source_local_evidence = input.native_source_call().map(|mut call| {
@@ -313,10 +336,7 @@ fn source_observation_request(
             (native.session_id, native.transcript_path?, None)
         }
         HookEventKind::InputSubmitted => {
-            let native = evertrace_codex::binding::NativeInputSubmission::from_json(
-                input.payload.as_bytes(),
-            )
-            .ok()?;
+            let native = NativeInputSubmission::from_json(input.payload.as_bytes()).ok()?;
             (native.session_id, native.transcript_path?, native.agent_id)
         }
         _ => return None,
@@ -377,7 +397,7 @@ fn recovery_preflight(
     })
 }
 
-fn binding_rewrite(snapshot_path: &Path, bytes: &[u8]) -> Result<(), ()> {
+fn binding_rewrite(snapshot: &RuntimeSnapshot, bytes: &[u8]) -> Result<(), ()> {
     let mut native = NativeToolUse::<McpToolInput>::from_json(bytes).map_err(|_| ())?;
     native.validate_host_fields().map_err(|_| ())?;
     if !native.targets_evertrace() || !native.tool_input.validate() {
@@ -390,7 +410,6 @@ fn binding_rewrite(snapshot_path: &Path, bytes: &[u8]) -> Result<(), ()> {
         input: native.tool_input.input.clone(),
         refs: native.tool_input.refs.clone(),
     };
-    let snapshot = RuntimeSnapshot::load(snapshot_path).map_err(|_| ())?;
     let issued = request_mcp_binding_sync(
         &snapshot.recovery_socket_path,
         env!("CARGO_PKG_VERSION"),
@@ -418,139 +437,6 @@ fn binding_rewrite(snapshot_path: &Path, bytes: &[u8]) -> Result<(), ()> {
     io::stdout()
         .write_all(&output.to_json().map_err(|_| ())?)
         .map_err(|_| ())
-}
-
-struct InvocationChild {
-    child: Option<std::process::Child>,
-    snapshot: evertrace_capture::InvocationSnapshot,
-}
-
-impl Drop for InvocationChild {
-    fn drop(&mut self) {
-        let reaped = if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            child.wait().is_ok()
-        } else {
-            true
-        };
-        if reaped {
-            let _ = self.snapshot.remove();
-        }
-    }
-}
-
-fn launch(root: &Path, bytes: &[u8], started: Instant) -> Result<(), ()> {
-    let capture_input = CaptureHookInput::from_json(bytes).ok();
-    let native_input = NativeToolUse::from_json(bytes).ok();
-    let submission = evertrace_codex::binding::NativeInputSubmission::from_json(bytes).ok();
-    let session_start = NativeSessionStart::from_json(bytes).ok();
-    let (session_id, binding_mode) =
-        match (&capture_input, &native_input, &submission, &session_start) {
-            (Some(input), None, None, None) => (input.session_id.as_str(), false),
-            (None, None, Some(input), None) => (input.session_id.as_str(), false),
-            (None, None, None, Some(input)) => (input.session_id.as_str(), false),
-            (None, Some(input), None, None) => (
-                input.session_id.as_str(),
-                input.hook_event_name == NativeToolUseEvent::PreToolUse
-                    && input.targets_evertrace(),
-            ),
-            _ => return Err(()),
-        };
-    let launcher = StableLauncher::open(root).map_err(|_| ())?;
-    let generation = launcher.resolve_for_session(session_id).map_err(|_| ())?;
-    evertrace_capture::CasStore::open(root.join("cas")).map_err(|_| ())?;
-    let fence = evertrace_capture::MaintenanceFence::open(root).map_err(|_| ())?;
-    if let Ok(exclusive) = fence.exclusive() {
-        evertrace_capture::InvocationSnapshot::clean_interrupted(root, &exclusive)
-            .map_err(|_| ())?;
-    }
-    let guard = loop {
-        match fence.shared() {
-            Ok(guard) => break guard,
-            Err(evertrace_capture::CasError::LockBusy)
-                if started.elapsed() < Duration::from_secs(1) =>
-            {
-                thread::sleep(Duration::from_millis(5))
-            }
-            Err(_) => return Err(()),
-        }
-    };
-    let invocation =
-        evertrace_capture::InvocationSnapshot::prepare(root, &generation.runtime_snapshot, &guard)
-            .map_err(|_| ())?;
-    let mut running = InvocationChild {
-        child: None,
-        snapshot: invocation,
-    };
-    let normalized = if !binding_mode && let Some(native) = native_input {
-        Some(CaptureHookInput::from_native(native, generation.generation).map_err(|_| ())?)
-    } else if let Some(submission) = submission {
-        Some(CaptureHookInput::from_submission(submission, generation.generation).map_err(|_| ())?)
-    } else if let Some(session_start) = session_start {
-        Some(
-            CaptureHookInput::from_session_start(session_start, generation.generation)
-                .map_err(|_| ())?,
-        )
-    } else {
-        None
-    };
-    let encoded;
-    let bytes = if let Some(mut normalized) = normalized {
-        // Typed decoding supplies routing metadata, not replacement source bytes.
-        normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-        encoded = normalized.to_json().map_err(|_| ())?;
-        encoded.as_slice()
-    } else {
-        bytes
-    };
-    let child_timeout = LAUNCHER_CHILD_TIMEOUT;
-    let deadline = started.checked_add(child_timeout).ok_or(())?;
-    if Instant::now() >= deadline {
-        return Err(());
-    }
-    // The launcher has not started its stdin writer thread yet. Only this
-    // spawn inherits the duplicate of the parent's shared flock description.
-    let inherited = guard.inherit_shared_for_spawn().map_err(|_| ())?;
-    // Only a capture with an exact lane can emit a cue. Native weak deliveries have no lifecycle witness.
-    let may_emit = running.snapshot.has_recall_cues()
-        && capture_input.as_ref().is_some_and(|input| {
-            input.event_kind == HookEventKind::PreToolUse && input.lifecycle.is_some()
-        });
-    let child = Command::new(generation.executable)
-        .arg(if binding_mode {
-            "--binding-runtime-snapshot"
-        } else {
-            "--runtime-snapshot"
-        })
-        .arg(running.snapshot.path())
-        .stdin(Stdio::piped())
-        .stdout(if binding_mode || may_emit {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        })
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ())?;
-    drop(inherited);
-    running.child = Some(child);
-    let child = running.child.as_mut().ok_or(())?;
-    let mut child_stdin = child.stdin.take().ok_or(())?;
-    let input = bytes.to_vec();
-    let writer = thread::spawn(move || child_stdin.write_all(&input));
-    loop {
-        if child.try_wait().map_err(|_| ())?.is_some() {
-            running.child = None;
-            return writer.join().map_err(|_| ())?.map_err(|_| ());
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
-            return Err(());
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
 }
 
 fn recovery_candidate_matches(snapshot: &RuntimeSnapshot, input: &CaptureHookInput) -> bool {
@@ -686,8 +572,7 @@ mod budget_proof {
     }
 
     #[test]
-    fn launcher_and_barrier_budgets_are_bounded_without_sleeping() {
-        assert_eq!(LAUNCHER_CHILD_TIMEOUT, Duration::from_secs(122));
+    fn barrier_budget_is_bounded_without_sleeping() {
         assert_eq!(
             recovery_barrier_budget(
                 Duration::from_secs(10),

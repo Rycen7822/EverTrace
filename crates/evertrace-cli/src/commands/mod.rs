@@ -25,11 +25,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Command::ConfigShowEffective => config::show_effective(args.config),
         Command::ConfigReload { socket } => config::reload(args.config, socket).await,
         Command::Doctor { refresh_host } => doctor::run(args.config, refresh_host).await,
-        Command::Upgrade {
-            check_package,
-            live_host,
-            commit,
-        } => restore::upgrade(args.config, check_package, live_host, commit).await,
+        Command::Upgrade => restore::upgrade(args.config).await,
         Command::Install {
             host_executable,
             live_canary,

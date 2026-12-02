@@ -6,8 +6,6 @@ use evertrace_domain::evidence::{
 };
 use evertrace_domain::work::LaneLifecycleEvidence;
 
-use crate::capability::CanaryStatus;
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEventKind {
@@ -21,19 +19,6 @@ pub enum HookEventKind {
     SourceClose,
     ParentSessionEnd,
     LivenessProbe,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HookActivationEvidence {
-    pub wiring_detected: bool,
-    pub trusted: bool,
-    pub enabled: bool,
-    pub expected_hash: Option<String>,
-    pub observed_hash: Option<String>,
-    pub canary: CanaryStatus,
-    pub evidence_refs: Vec<String>,
-    pub protected_digest: Option<String>,
 }
 
 pub const CAPTURE_HOOK_INPUT_VERSION: u16 = 5;
@@ -89,14 +74,8 @@ impl std::fmt::Debug for CaptureHookInput {
 
 pub fn native_generation_report(
     generation: u64,
-) -> Result<crate::probe::HostProbeReport, HookInputError> {
-    if generation == 0 {
-        return Err(HookInputError::Invalid);
-    }
-    let mut context = crate::probe::ProbeContext::unobserved_codex();
-    context.adapter_revision = format!("native-hook-v1-generation-{generation}");
-    crate::probe::HostProbeReport::evaluate(&context, &crate::probe::ProbeEvidence::empty())
-        .map_err(|_| HookInputError::Invalid)
+) -> Result<crate::CodexCapabilities, HookInputError> {
+    crate::CodexCapabilities::for_native_generation(generation).map_err(|_| HookInputError::Invalid)
 }
 
 impl CaptureHookInput {
@@ -226,7 +205,7 @@ impl CaptureHookInput {
             CorrelationField, CorrelationFieldClaim, ObservationRole, SourceInstanceId,
         };
         let report = native_generation_report(generation)?;
-        let manifest = report.manifest().adapter_manifest_id.clone();
+        let manifest = report.adapter_manifest_id;
         let source = SourceInstanceId::new_v7().as_str().to_owned();
         let role = match event_kind {
             HookEventKind::PreToolUse => ObservationRole::Intent,
@@ -255,8 +234,7 @@ impl CaptureHookInput {
             source_kind: EvidenceSourceKind::CodexHook,
             identity_domain: "native-hook-delivery-v1".into(),
             adapter_manifest_ref: manifest.clone(),
-            eligible_event_manifest_ref: crate::source_catalog::CODEX_ELIGIBLE_EVENT_MANIFEST
-                .into(),
+            eligible_event_manifest_ref: crate::CODEX_ELIGIBLE_EVENT_MANIFEST.into(),
             source_revision_mode: SourceRevisionMode::Append,
             previous_source_revision: None,
             source_ref: source.clone(),

@@ -5331,12 +5331,10 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
     fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
     let runtime =
         evertrace_engine::publish_recovery_runtime(&fixture.store_path, &config, None).unwrap();
-    let manifest = evertrace_codex::hook_input::native_generation_report(runtime.generation)
-        .unwrap()
-        .manifest()
-        .clone();
+    let manifest =
+        evertrace_codex::hook_input::native_generation_report(runtime.generation).unwrap();
     let manifest_id = manifest.adapter_manifest_id.clone();
-    let eligible = evertrace_codex::source_catalog::CODEX_ELIGIBLE_EVENT_MANIFEST.to_owned();
+    let eligible = evertrace_codex::CODEX_ELIGIBLE_EVENT_MANIFEST.to_owned();
     let (handle, writer_task) = spawn_writer(fixture.writer, 8).unwrap();
     let (_, mut observation) = source("mcp-lifecycle", "session start", 5, fixture.repository_id);
     observation.correlation.adapter_manifest_ref = manifest_id.clone();
@@ -5884,17 +5882,12 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             .unwrap();
             let native_manifest = manifest.clone();
             let mut synthetic_manifest = native_manifest.clone();
-            synthetic_manifest.adapter_version = "synthetic-s25-physical".into();
-            synthetic_manifest.event_identity =
-                evertrace_codex::adapter_manifest::EventIdentity::StableNative;
+            synthetic_manifest.adapter_manifest_id = "synthetic-s25-physical".into();
             synthetic_manifest.eligible_event_manifest_refs = vec!["eligible-s25".into()];
-            synthetic_manifest.observable = evertrace_codex::source_catalog::ELIGIBLE_CAPABILITIES
-                .iter().copied().filter(|value| {
-                    *value != evertrace_codex::adapter_manifest::ObservableCapability::RawHiddenReasoning
-                }).collect();
-            synthetic_manifest.unavailable_by_design =
-                vec![evertrace_codex::adapter_manifest::ObservableCapability::RawHiddenReasoning];
-            synthetic_manifest.finalize_content_revision().unwrap();
+            synthetic_manifest.capture_guarantee = evertrace_codex::CaptureGuarantee::Full;
+            synthetic_manifest.admission_failure_observability =
+                evertrace_codex::AdmissionFailureObservability::Complete;
+            synthetic_manifest.validate().unwrap();
             // These are the fixture's separately declared synthetic Exact
             // sources, not an upgrade of the weak native lifecycle above.
             let mut physical = Vec::new();

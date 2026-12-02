@@ -167,7 +167,7 @@ pub struct McpActionService {
     operation_config: Option<std::sync::Arc<evertrace_domain::config::EffectiveConfig>>,
     native_peer: Option<(crate::repository::NativeHostPeer, std::sync::Weak<()>)>,
     session_report:
-        Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>>,
+        Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>>,
 }
 
 impl McpActionService {
@@ -184,7 +184,7 @@ impl McpActionService {
 
     pub fn with_session_report(
         mut self,
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Self {
         self.session_report = Some(report);
         self

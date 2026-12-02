@@ -2541,7 +2541,6 @@ pub(crate) async fn create_quiesced_backup(
         .join(format!("backup-{backup_job_id}"));
     match std::fs::symlink_metadata(&published) {
         Ok(_) => {
-            let backup_directory = published.clone();
             let prepared = tokio::task::spawn_blocking(move || {
                 evertrace_store::backup::prepare_backup_verification(&data_dir, backup_job_id)
             })
@@ -2549,15 +2548,7 @@ pub(crate) async fn create_quiesced_backup(
             .map_err(|_| WriterActorError::Store)?;
             return Ok(match prepared {
                 Ok(verification) => {
-                    match evertrace_store::backup::complete_backup_verification(verification).await
-                    {
-                        Ok(summary) => crate::maintenance::verify_hook_backup_assets(
-                            &backup_directory,
-                            &summary,
-                        )
-                        .map(|()| summary),
-                        Err(error) => Err(error),
-                    }
+                    evertrace_store::backup::complete_backup_verification(verification).await
                 }
                 Err(error) => Err(error),
             });
@@ -2601,14 +2592,7 @@ pub(crate) async fn create_quiesced_backup(
         .map_err(|_| WriterActorError::Store)?;
     drop(guard);
     drop(spool);
-    let hook = match super::super::maintenance::freeze_hook_backup(&data_dir) {
-        Ok(hook) => hook,
-        Err(error) => return Ok(Err(error)),
-    };
-    let boundary = evertrace_store::backup::BackupFrozenBoundary {
-        spool: boundary,
-        hook,
-    };
+    let boundary = evertrace_store::backup::BackupFrozenBoundary { spool: boundary };
 
     let guard = match writer
         .as_mut()
@@ -2643,19 +2627,9 @@ pub(crate) async fn create_quiesced_backup(
     let (closed, result) = match staged {
         Ok(staging) => match closed.verify_staged_backup(&staging).await {
             Ok(summary) => {
-                match crate::maintenance::verify_hook_backup_assets(staging.directory(), &summary) {
-                    Ok(()) => tokio::task::spawn_blocking(move || {
-                        closed.publish_staged_backup(staging, summary)
-                    })
+                tokio::task::spawn_blocking(move || closed.publish_staged_backup(staging, summary))
                     .await
-                    .map_err(|_| WriterActorError::Store)?,
-                    Err(error) => tokio::task::spawn_blocking(move || {
-                        let cleanup = closed.discard_staged_backup(&staging);
-                        (closed, cleanup.err().map_or(Err(error), Err))
-                    })
-                    .await
-                    .map_err(|_| WriterActorError::Store)?,
-                }
+                    .map_err(|_| WriterActorError::Store)?
             }
             Err(error) => tokio::task::spawn_blocking(move || {
                 let cleanup = closed.discard_staged_backup(&staging);

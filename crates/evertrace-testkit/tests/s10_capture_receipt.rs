@@ -10,14 +10,8 @@ use evertrace_capture::{
     RUNTIME_SNAPSHOT_VERSION, RuntimeSnapshot, SpoolError, SpoolLimits,
 };
 use evertrace_codex::{
-    adapter_manifest::{
-        AdapterCapabilityManifest, AdapterKind,
-        AdmissionFailureObservability as ManifestObservability, CaptureGuarantee, CueBoundary,
-        EventIdentity, ObservableCapability, RecoveryOrdering, SubagentTrace, TrustReadback,
-    },
-    capability::{McpBindingMechanism, McpSessionBinding},
+    AdmissionFailureObservability as ManifestObservability, CaptureGuarantee, CodexCapabilities,
     hook_input::{CAPTURE_HOOK_INPUT_VERSION, CaptureHookInput, HookEventKind},
-    source_catalog::REQUIRED_FOR_FULL,
 };
 use evertrace_domain::{
     evidence::{
@@ -454,37 +448,14 @@ fn runtime_snapshot(root: &Path) -> RuntimeSnapshot {
     }
 }
 
-fn manifest() -> AdapterCapabilityManifest {
-    let mut manifest = AdapterCapabilityManifest {
-        adapter_manifest_id: String::new(),
-        adapter_kind: AdapterKind::CodexSessionJsonl,
-        adapter_version: "s10-test".into(),
-        host_version_range: "test".into(),
-        eligible_event_manifest_refs: refs(&["eligible-s10"]),
-        event_identity: EventIdentity::StableNative,
-        capture_guarantee: CaptureGuarantee::Full,
-        recovery_ordering: RecoveryOrdering::FencedHost,
-        cue_boundary: CueBoundary::Unavailable,
-        subagent_trace: SubagentTrace::Full,
-        trust_readback: TrustReadback::Unavailable,
-        project_policy_surfaces: Vec::new(),
-        session_catalog_root_contracts: Vec::new(),
-        capability_inventory_profile: None,
-        admission_failure_observability: ManifestObservability::Complete,
-        mcp_session_binding: McpSessionBinding::Unavailable,
-        mcp_binding_mechanism: McpBindingMechanism::None,
-        observable: vec![
-            ObservableCapability::DelegationStart,
-            ObservableCapability::ChildSessionId,
-            ObservableCapability::ChildToolCall,
-            ObservableCapability::ChildToolResult,
-            ObservableCapability::ChildFinalResult,
-            ObservableCapability::DelegationEnd,
-        ],
-        unavailable_by_design: vec![ObservableCapability::RawHiddenReasoning],
-        required_for_full: REQUIRED_FOR_FULL.to_vec(),
-    };
-    manifest.finalize_content_revision().unwrap();
+fn manifest() -> CodexCapabilities {
+    let mut manifest = CodexCapabilities::unobserved("s10-test-manifest");
+    manifest.codex_version = "test".into();
+    manifest.eligible_event_manifest_refs = refs(&["eligible-s10"]);
+    manifest.capture_guarantee = CaptureGuarantee::Full;
+    manifest.admission_failure_observability = ManifestObservability::Complete;
+    manifest.capability_inventory_profile = None;
+    manifest.validate().unwrap();
     manifest
 }
 
@@ -682,7 +653,7 @@ fn current_capture_state(
 
 fn reconcile_input(
     snapshot: RuntimeSnapshot,
-    manifest: AdapterCapabilityManifest,
+    manifest: CodexCapabilities,
     liveness: Vec<LivenessObservation>,
     occurred_at_us: i64,
     max_items: usize,

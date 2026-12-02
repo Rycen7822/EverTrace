@@ -8,12 +8,10 @@ pub const RECOVERY_ALGORITHM_REVISION: &str = "s16_recovery_v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostCanaryDiagnostic {
-    pub scope: HostCanaryScope,
     pub status: HostCanaryStatus,
     pub native_delivery_observed: bool,
     pub mcp_claim_consumed: bool,
     pub capture_receipt_observed: bool,
-    pub qualification: Option<evertrace_codex::probe::HostProbeQualification>,
 }
 
 impl HostCanaryDiagnostic {
@@ -21,17 +19,9 @@ impl HostCanaryDiagnostic {
     /// CaptureComplete, unique execution lanes, recovery, policy or @due.
     pub fn installed_path_observed(&self) -> bool {
         self.status == HostCanaryStatus::Observed
-            && self.qualification.as_ref().is_some_and(|value| {
-                value.hook_activation == evertrace_codex::HookActivation::Active
-                    && value.mcp_binding == evertrace_codex::McpSessionBinding::Exact
-                    && value.mcp_mechanism == evertrace_codex::McpBindingMechanism::HookStamped
-            })
+            && self.native_delivery_observed
+            && self.mcp_claim_consumed
     }
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HostCanaryScope {
-    Installed,
-    Candidate { check_id: String, generation: u64 },
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostCanaryStatus {
@@ -72,8 +62,6 @@ fn managed_default_host_config() -> Option<std::path::PathBuf> {
 /// diagnostics/checks only; it never modifies pinned/runtime capability gates.
 #[derive(Clone)]
 pub struct HostCanaryService {
-    candidate: Option<(String, u64, std::path::PathBuf)>,
-    candidate_assets: Vec<(std::path::PathBuf, [u64; 7])>,
     writer: crate::WriterHandle,
     data_root: std::path::PathBuf,
     config_path: std::path::PathBuf,
@@ -86,7 +74,6 @@ pub struct HostCanaryService {
 struct CurrentCanary {
     identity: Option<CanaryIdentity>,
     diagnostic: HostCanaryDiagnostic,
-    report: Option<evertrace_codex::HostProbeReport>,
 }
 
 struct CanaryEvidence {
@@ -96,14 +83,11 @@ struct CanaryEvidence {
     post: std::collections::BTreeMap<String, CanaryDelivery>,
     session: Option<(String, Option<String>)>,
     conflicted: bool,
-    report: Option<evertrace_codex::HostProbeReport>,
 }
 
 struct CanaryDelivery {
     source_ref: String,
     observation: evertrace_domain::ids::SourceObservationId,
-    receipt: evertrace_domain::ids::SourceReceiptId,
-    protected_digest: String,
 }
 
 impl Default for CanaryEvidence {
@@ -115,7 +99,6 @@ impl Default for CanaryEvidence {
             post: Default::default(),
             session: None,
             conflicted: false,
-            report: None,
         }
     }
 }
@@ -161,21 +144,15 @@ mod canary_evidence_tests {
     use super::*;
 
     #[test]
-    fn diagnostic_booleans_do_not_replace_an_evaluated_report() {
+    fn observed_diagnostic_requires_delivery_and_binding() {
         let mut diagnostic = canary_diagnostic(HostCanaryStatus::Observed);
         diagnostic.native_delivery_observed = true;
+        assert!(!diagnostic.installed_path_observed());
         diagnostic.mcp_claim_consumed = true;
-        assert!(!diagnostic.installed_path_observed());
-        let report = evertrace_codex::HostProbeReport::evaluate(
-            &evertrace_codex::ProbeContext::unobserved_codex(),
-            &evertrace_codex::ProbeEvidence::empty(),
-        )
-        .unwrap();
-        diagnostic.qualification = Some(report.qualification());
-        assert!(!diagnostic.installed_path_observed());
+        assert!(diagnostic.installed_path_observed());
         diagnostic.status = HostCanaryStatus::EvidenceMissing;
-        diagnostic.mcp_claim_consumed = false;
-        let timeout = canary_timeout(diagnostic);
+        assert!(!diagnostic.installed_path_observed());
+        let timeout = canary_timeout();
         assert_eq!(timeout, canary_diagnostic(HostCanaryStatus::TimedOut));
     }
 
@@ -250,17 +227,9 @@ struct CanaryIdentity {
     directories: Vec<(std::path::PathBuf, u64, u64)>,
     generation: u64,
     wiring_hash: String,
-    wiring: CanaryWiring,
-}
-
-#[derive(Clone)]
-enum CanaryWiring {
-    Installed {
-        data: std::path::PathBuf,
-        config: std::path::PathBuf,
-        host: std::path::PathBuf,
-    },
-    Candidate([String; 7]),
+    data: std::path::PathBuf,
+    config: std::path::PathBuf,
+    host: std::path::PathBuf,
 }
 
 fn canary_file_identity(path: &std::path::Path) -> Option<[u64; 7]> {
@@ -292,65 +261,27 @@ impl CanaryIdentity {
         data: &std::path::Path,
         config: &std::path::Path,
         request: &HostCanaryRequest,
-        deadline: std::time::Instant,
-        candidate_package: Option<&std::path::Path>,
     ) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let (cli, wiring_hash, wiring) = if let Some(package) = candidate_package {
-            let arguments = evertrace_codex::install::candidate_host_arguments();
-            (
-                package.join("evertrace-mcp"),
-                evertrace_codex::install::candidate_wiring_hash(&arguments),
-                CanaryWiring::Candidate(arguments),
-            )
-        } else {
-            let (cli, hash) = evertrace_codex::install::installed_wiring_hash(
-                data,
-                config,
-                std::path::Path::new(&request.host_config),
-            )
-            .ok()?;
-            (
-                cli,
-                hash,
-                CanaryWiring::Installed {
-                    data: data.to_owned(),
-                    config: config.to_owned(),
-                    host: request.host_config.clone().into(),
-                },
-            )
-        };
-        let snapshot =
-            evertrace_codex::install::StableLauncher::freeze_current_snapshot(data, deadline)
-                .ok()?;
-        let generation = snapshot.generation;
-        let mut directories = snapshot
-            .files
-            .iter()
-            .flat_map(|file| file.directories.clone())
-            .collect::<Vec<_>>();
-        let mut paths = snapshot
-            .files
-            .into_iter()
-            .map(|file| file.source)
-            .collect::<Vec<_>>();
-        if paths.len() > 16 {
-            return None;
-        }
-        paths.extend([
-            cli,
+        let targets = evertrace_codex::install::installed_wiring_targets(
+            data,
+            config,
+            std::path::Path::new(&request.host_config),
+        )
+        .ok()?;
+        let runtime_path = evertrace_capture::RuntimeSnapshot::snapshot_path(data);
+        let generation = evertrace_capture::RuntimeSnapshot::load(&runtime_path)
+            .ok()?
+            .generation;
+        let paths = vec![
+            targets.cli,
+            targets.hook,
             config.to_owned(),
             std::path::PathBuf::from(&request.host_config),
             std::path::PathBuf::from(&request.host_executable),
-            evertrace_capture::RuntimeSnapshot::snapshot_path(data),
-        ]);
-        if let Some(package) = candidate_package {
-            paths.extend([
-                package.join("evertrace"),
-                package.join("evertraced"),
-                package.join("evertrace-hook"),
-            ]);
-        }
+            runtime_path,
+        ];
+        let mut directories = Vec::new();
         for path in &paths {
             let parent = path.parent()?;
             let metadata = std::fs::symlink_metadata(parent).ok()?;
@@ -358,9 +289,6 @@ impl CanaryIdentity {
         }
         directories.sort();
         directories.dedup();
-        if directories.len() > 64 {
-            return None;
-        }
         let files = paths
             .into_iter()
             .map(|path| Some((path.clone(), canary_file_identity(&path)?)))
@@ -369,21 +297,16 @@ impl CanaryIdentity {
             files,
             directories,
             generation,
-            wiring_hash,
-            wiring,
+            wiring_hash: targets.wiring_hash,
+            data: data.to_owned(),
+            config: config.to_owned(),
+            host: request.host_config.clone().into(),
         })
     }
     fn wiring_valid(&self) -> bool {
         self.valid()
-            && match &self.wiring {
-                CanaryWiring::Installed { data, config, host } => {
-                    evertrace_codex::install::installed_wiring_hash(data, config, host)
-                        .is_ok_and(|(_, hash)| hash == self.wiring_hash)
-                }
-                CanaryWiring::Candidate(arguments) => {
-                    evertrace_codex::install::candidate_wiring_hash(arguments) == self.wiring_hash
-                }
-            }
+            && evertrace_codex::install::installed_wiring_hash(&self.data, &self.config, &self.host)
+                .is_ok_and(|(_, hash)| hash == self.wiring_hash)
             && self.valid()
     }
     fn valid(&self) -> bool {
@@ -404,20 +327,15 @@ impl CanaryIdentity {
 
 fn canary_diagnostic(status: HostCanaryStatus) -> HostCanaryDiagnostic {
     HostCanaryDiagnostic {
-        scope: HostCanaryScope::Installed,
         status,
         native_delivery_observed: false,
         mcp_claim_consumed: false,
         capture_receipt_observed: false,
-        qualification: None,
     }
 }
 
-fn canary_timeout(previous: HostCanaryDiagnostic) -> HostCanaryDiagnostic {
-    HostCanaryDiagnostic {
-        scope: previous.scope,
-        ..canary_diagnostic(HostCanaryStatus::TimedOut)
-    }
+fn canary_timeout() -> HostCanaryDiagnostic {
+    canary_diagnostic(HostCanaryStatus::TimedOut)
 }
 
 struct CanaryRun {
@@ -503,7 +421,6 @@ impl Drop for CanaryRun {
             && let Some(current) = current.as_mut()
         {
             current.diagnostic = canary_diagnostic(HostCanaryStatus::Interrupted);
-            current.report = None;
         }
         if std::fs::symlink_metadata(&self.directory).is_ok_and(|value| {
             value.is_dir()
@@ -525,8 +442,6 @@ impl HostCanaryService {
         bindings: crate::McpBindingAuthority,
     ) -> Self {
         Self {
-            candidate: None,
-            candidate_assets: Vec::new(),
             writer,
             data_root,
             config_path,
@@ -544,68 +459,7 @@ impl HostCanaryService {
         operation
     }
 
-    /// Only the explicit disposable candidate daemon startup uses this mode.
-    pub fn with_candidate(
-        mut self,
-        check_id: String,
-        generation: u64,
-        package: std::path::PathBuf,
-    ) -> Result<Self, &'static str> {
-        if check_id.parse::<evertrace_domain::ids::JobId>().is_err() || generation == 0 {
-            return Err("invalid candidate identity");
-        }
-        evertrace_capture::ConfinedRoot::open_owned_private(&self.data_root)
-            .map_err(|_| "invalid candidate root")?;
-        for name in ["evertrace", "evertrace-mcp", "evertrace-hook", "evertraced"] {
-            let path = package.join(name);
-            let identity = canary_file_identity(&path).ok_or("invalid candidate package")?;
-            self.candidate_assets.push((path, identity));
-        }
-        let runtime = evertrace_capture::RuntimeSnapshot::load(
-            &evertrace_capture::RuntimeSnapshot::snapshot_path(&self.data_root),
-        )
-        .map_err(|_| "invalid candidate runtime")?;
-        evertrace_codex::install::prepare_probe_generation(
-            &self.data_root,
-            &package.join("evertrace-hook"),
-            generation,
-            |path| {
-                runtime
-                    .publish(path)
-                    .map_err(|_| evertrace_codex::install::InstallError::Io)
-            },
-        )
-        .map_err(|_| "candidate generation unavailable")?;
-        let snapshot = evertrace_codex::install::StableLauncher::freeze_current_snapshot(
-            &self.data_root,
-            std::time::Instant::now() + std::time::Duration::from_secs(3),
-        )
-        .map_err(|_| "candidate snapshot unavailable")?;
-        for path in snapshot.files.into_iter().map(|file| file.source).chain([
-            self.config_path.clone(),
-            evertrace_capture::RuntimeSnapshot::snapshot_path(&self.data_root),
-        ]) {
-            let identity = canary_file_identity(&path).ok_or("invalid candidate asset")?;
-            self.candidate_assets.push((path, identity));
-        }
-        self.candidate = Some((check_id, generation, package));
-        Ok(self)
-    }
-
-    fn scoped(&self, mut result: HostCanaryDiagnostic) -> HostCanaryDiagnostic {
-        if let Some((check_id, generation, _)) = &self.candidate {
-            result.scope = HostCanaryScope::Candidate {
-                check_id: check_id.clone(),
-                generation: *generation,
-            };
-        }
-        result
-    }
-
     pub fn current(&self) -> Option<HostCanaryDiagnostic> {
-        if self.candidate.is_some() {
-            return None;
-        }
         let mut current = self.current.lock().ok()?;
         let current = current.as_mut()?;
         if current
@@ -614,24 +468,20 @@ impl HostCanaryService {
             .is_some_and(|identity| !identity.valid())
         {
             current.diagnostic = canary_diagnostic(HostCanaryStatus::IdentityChanged);
-            current.report = None;
         }
-        let mut diagnostic = current.diagnostic.clone();
-        diagnostic.qualification = current.report.as_ref().map(|report| report.qualification());
-        Some(diagnostic)
+        Some(current.diagnostic.clone())
     }
 
     /// Lists registered hosts using Native wiring verification without probing children or providers.
     pub fn registered_hosts(&self) -> Vec<RegisteredHostInfo> {
-        let wiring_verified = self.candidate.is_none()
-            && managed_default_host_config().is_some_and(|host_config| {
-                evertrace_codex::install::inventory_wiring_locators(
-                    &self.data_root,
-                    &self.config_path,
-                    &host_config,
-                )
-                .is_ok()
-            });
+        let wiring_verified = managed_default_host_config().is_some_and(|host_config| {
+            evertrace_codex::install::inventory_wiring_locators(
+                &self.data_root,
+                &self.config_path,
+                &host_config,
+            )
+            .is_ok()
+        });
         vec![RegisteredHostInfo {
             host_id: REGISTERED_CODEX_HOST_ID.into(),
             label: "Codex (受管接入)".into(),
@@ -640,7 +490,7 @@ impl HostCanaryService {
     }
 
     pub async fn run_registered(&self, host_id: &str) -> Result<HostCanaryDiagnostic, ()> {
-        if host_id != REGISTERED_CODEX_HOST_ID || self.candidate.is_some() {
+        if host_id != REGISTERED_CODEX_HOST_ID {
             return Err(());
         }
         let Some(host_config) = managed_default_host_config() else {
@@ -663,28 +513,21 @@ impl HostCanaryService {
 
     pub async fn run(&self, request: HostCanaryRequest) -> HostCanaryDiagnostic {
         let Ok(_permit) = self.running.try_lock() else {
-            return self.scoped(canary_diagnostic(HostCanaryStatus::Running));
+            return canary_diagnostic(HostCanaryStatus::Running);
         };
         let budget = std::time::Duration::from_secs(30);
         let deadline = std::time::Instant::now() + budget;
-        let result = self.scoped(
-            tokio::time::timeout(budget, self.run_inner(request, deadline))
-                .await
-                .unwrap_or_else(|_| canary_timeout(canary_diagnostic(HostCanaryStatus::Running))),
-        );
-        if self.candidate.is_some() {
-            return result;
-        }
+        let result = tokio::time::timeout(budget, self.run_inner(request, deadline))
+            .await
+            .unwrap_or_else(|_| canary_timeout());
         if let Ok(mut current) = self.current.lock() {
             if let Some(stored) = current.as_mut() {
                 stored.diagnostic = result.clone();
-                stored.diagnostic.qualification = None;
             } else {
                 // A failed preflight is still the current attempt, not NotRun.
                 *current = Some(CurrentCanary {
                     identity: None,
                     diagnostic: result.clone(),
-                    report: None,
                 });
             }
         }
@@ -706,9 +549,7 @@ impl HostCanaryService {
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
-        if self.candidate.is_none()
-            && let Ok(mut current) = self.current.lock()
-        {
+        if let Ok(mut current) = self.current.lock() {
             *current = None;
         }
         let host_config = std::path::Path::new(&request.host_config);
@@ -722,7 +563,7 @@ impl HostCanaryService {
         {
             return canary_diagnostic(Status::Unavailable);
         }
-        if !evertrace_codex::probe::probe_install_host(
+        if !evertrace_codex::probe_install_host(
             std::path::Path::new(&request.host_executable),
             host_config.parent().unwrap(),
         )
@@ -730,24 +571,10 @@ impl HostCanaryService {
         {
             return canary_diagnostic(Status::Unavailable);
         }
-        let Some(identity) = CanaryIdentity::capture(
-            &self.data_root,
-            &self.config_path,
-            &request,
-            deadline,
-            self.candidate
-                .as_ref()
-                .map(|(_, _, package)| package.as_path()),
-        ) else {
+        let Some(identity) = CanaryIdentity::capture(&self.data_root, &self.config_path, &request)
+        else {
             return canary_diagnostic(Status::Unavailable);
         };
-        if self
-            .candidate
-            .as_ref()
-            .is_some_and(|(_, generation, _)| *generation != identity.generation)
-        {
-            return canary_diagnostic(Status::IdentityChanged);
-        }
         let config_current = (|| {
             let file = evertrace_capture::open_regular_nofollow(&self.config_path).ok()?;
             let mut source = String::new();
@@ -769,13 +596,6 @@ impl HostCanaryService {
         })()
         .unwrap_or(false);
         if !config_current || !identity.valid() {
-            return canary_diagnostic(Status::IdentityChanged);
-        }
-        if self
-            .candidate_assets
-            .iter()
-            .any(|(path, expected)| canary_file_identity(path).as_ref() != Some(expected))
-        {
             return canary_diagnostic(Status::IdentityChanged);
         }
         let Ok(snapshot) = self.writer.project().await else {
@@ -813,13 +633,10 @@ impl HostCanaryService {
         if !self.bindings.begin_canary(&nonce, &workspace, deadline) {
             return canary_diagnostic(Status::Running);
         }
-        if self.candidate.is_none()
-            && let Ok(mut current) = self.current.lock()
-        {
+        if let Ok(mut current) = self.current.lock() {
             *current = Some(CurrentCanary {
                 identity: Some(identity.clone()),
                 diagnostic: canary_diagnostic(Status::Running),
-                report: None,
             });
         }
         // Git initialization is local only; no user repository or credentials are copied.
@@ -882,18 +699,6 @@ impl HostCanaryService {
         }
         let descriptor: std::os::fd::OwnedFd = child_output.into();
         let mut host_command = Command::new(&request.host_executable);
-        if let Some((_, _, package)) = &self.candidate {
-            let CanaryWiring::Candidate(arguments) = &identity.wiring else {
-                return canary_diagnostic(Status::IdentityChanged);
-            };
-            for argument in arguments {
-                host_command.arg("-c").arg(argument);
-            }
-            host_command
-                .env("EVERTRACE_CANDIDATE_ROOT", &self.data_root)
-                .env("EVERTRACE_CANDIDATE_CONFIG", &self.config_path)
-                .env("EVERTRACE_CANDIDATE_PACKAGE", package);
-        }
         let spawned = host_command
             .args(["exec", "--sandbox", "read-only", "--cd"])
             .arg(&directory)
@@ -910,7 +715,6 @@ impl HostCanaryService {
         run.child = Some(child);
         let mut output_bytes = 0usize;
         let mut host_finished = false;
-        let mut last_evidence = canary_diagnostic(Status::EvidenceMissing);
         let result = loop {
             let mut buffer = [0u8; 4096];
             for _ in 0..17 {
@@ -937,7 +741,7 @@ impl HostCanaryService {
                 if !identity.wiring_valid() {
                     break canary_diagnostic(Status::IdentityChanged);
                 }
-                break canary_timeout(last_evidence);
+                break canary_timeout();
             }
             let exited = match run.finish_child(false) {
                 Ok(status) => status,
@@ -968,23 +772,13 @@ impl HostCanaryService {
                 if result.status != Status::EvidenceMissing {
                     break result;
                 }
-                last_evidence = result;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
-        if self.candidate.is_none()
-            && let Ok(mut current) = self.current.lock()
-        {
-            let mut diagnostic = result.clone();
-            diagnostic.qualification = None;
+        if let Ok(mut current) = self.current.lock() {
             *current = Some(CurrentCanary {
                 identity: Some(identity),
-                diagnostic,
-                report: if result.qualification.is_some() {
-                    evidence.report.take()
-                } else {
-                    None
-                },
+                diagnostic: result.clone(),
             });
         }
         run.completed = true;
@@ -1009,12 +803,9 @@ impl HostCanaryService {
         let Ok(cas) = evertrace_capture::CasStore::open_existing(self.data_root.join("cas")) else {
             return result;
         };
-        let mut context = evertrace_codex::ProbeContext::unobserved_codex();
-        context.adapter_revision = format!("native-hook-v1-generation-{}", identity.generation);
-        let Ok(report) = evertrace_codex::HostProbeReport::evaluate(
-            &context,
-            &evertrace_codex::ProbeEvidence::empty(),
-        ) else {
+        let Ok(report) =
+            evertrace_codex::CodexCapabilities::for_native_generation(identity.generation)
+        else {
             return result;
         };
         let mut observations = std::collections::BTreeSet::new();
@@ -1063,7 +854,7 @@ impl HostCanaryService {
         let mut live_refs = std::collections::BTreeSet::new();
         for receipt in receipts {
             if !observations.contains(&receipt.source_receipt_id)
-                || receipt.adapter_manifest_ref != report.manifest().adapter_manifest_id
+                || receipt.adapter_manifest_ref != report.adapter_manifest_id
                 || receipt.source_kind != evertrace_domain::evidence::EvidenceSourceKind::CodexHook
             {
                 continue;
@@ -1120,10 +911,6 @@ impl HostCanaryService {
             let delivery = CanaryDelivery {
                 source_ref,
                 observation: receipt.source_observation_id,
-                receipt: receipt.source_receipt_id,
-                protected_digest: evertrace_capture::CasStore::parse_digest(&receipt.cas_ref)
-                    .expect("read_once verified this CAS reference")
-                    .as_hex(),
             };
             if destination.insert(native.tool_use_id, delivery).is_some() {
                 evidence.conflicted = true;
@@ -1139,7 +926,6 @@ impl HostCanaryService {
                     claim.anchor.agent_id.clone(),
                 ))
         });
-        let mut matched = None;
         for (tool, before) in &evidence.pre {
             if live_refs.contains(&before.source_ref)
                 && let Some(after) = evidence.post.get(tool)
@@ -1153,11 +939,10 @@ impl HostCanaryService {
                 })
             {
                 result.native_delivery_observed = true;
-                matched = Some((before, after));
                 result.capture_receipt_observed |= capture_receipts.iter().any(|receipt| {
                     receipt
                         .adapter_manifest_ids
-                        .contains(&report.manifest().adapter_manifest_id)
+                        .contains(&report.adapter_manifest_id)
                         && receipt.source_revision_refs.contains(&before.source_ref)
                         && receipt.source_revision_refs.contains(&after.source_ref)
                 });
@@ -1166,64 +951,6 @@ impl HostCanaryService {
         if result.native_delivery_observed && result.mcp_claim_consumed {
             result.status = Status::Observed;
         }
-        if let Some((before, after)) = matched {
-            use evertrace_codex::{
-                capability::{CanaryStatus, McpBindingEvidence},
-                hook_input::HookActivationEvidence,
-            };
-            let refs = vec![
-                before.receipt.to_string(),
-                after.receipt.to_string(),
-                before.observation.to_string(),
-                after.observation.to_string(),
-            ];
-            let mut compiled = evertrace_codex::ProbeEvidence::empty();
-            compiled.hook = Some(HookActivationEvidence {
-                wiring_detected: true,
-                // The selected Host executed the owned wiring in this run;
-                // no trust bypass is added by this invocation.
-                trusted: true,
-                enabled: true,
-                expected_hash: Some(identity.wiring_hash.clone()),
-                observed_hash: Some(identity.wiring_hash.clone()),
-                canary: CanaryStatus::Passed,
-                evidence_refs: refs.clone(),
-                protected_digest: Some(before.protected_digest.clone()),
-            });
-            if result.mcp_claim_consumed
-                && let Some(claim) = binding_claim
-            {
-                let mut refs = refs;
-                refs.push(format!("mcp-claim:{}", claim.token));
-                compiled.mcp = Some(McpBindingEvidence::HookStampedClaim {
-                    claim_id: claim.token,
-                    session_id: claim.anchor.session_id,
-                    // One local monotonic origin at actual claim issuance.
-                    issued_at: 0,
-                    expires_at: claim.expires_at.duration_since(claim.issued_at).as_nanos() as u64,
-                    observed_at: claim.consumed_at.duration_since(claim.issued_at).as_nanos()
-                        as u64,
-                    call_hash_matches: true,
-                    parameter_matches: true,
-                    atomically_consumed: true,
-                    replayed: false,
-                    tampered: false,
-                    rewrite_conflict: false,
-                    daemon_generation_matches: true,
-                    evidence_refs: refs,
-                    protected_digest: before.protected_digest.clone(),
-                });
-            }
-            context.evidence_source = evertrace_codex::EvidenceSourceKind::ObservedHostCanary;
-            if let Ok(report) = evertrace_codex::HostProbeReport::evaluate(&context, &compiled) {
-                result.qualification = Some(report.qualification());
-                evidence.report = Some(report);
-            } else {
-                return canary_diagnostic(Status::Unavailable);
-            }
-        }
-        // These one-record weak sources do not establish CaptureReceipt or any
-        // stable host sequence, normalization, recovery, policy or @due gate.
         result
     }
 }
@@ -1246,7 +973,7 @@ pub struct RecoveryRuntimeSettings {
 impl RecoveryRuntimeSettings {
     pub fn compile(
         config: &evertrace_domain::config::EffectiveConfig,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         generation: u64,
     ) -> Result<Self, RecoveryError> {
         let recovery = &config.config().recovery;
@@ -1262,23 +989,11 @@ impl RecoveryRuntimeSettings {
                 .ok_or(RecoveryError::InvalidInput)
         };
         let active_manifest = report
-            .filter(|value| {
-                value.recovery_barrier_active()
-                    && value.recovery().adapter_manifest_revision()
-                        == value.manifest().adapter_manifest_id
-                    && value.manifest().validate().is_ok()
-            })
-            .map(|value| value.manifest().adapter_manifest_id.clone());
+            .filter(|value| value.recovery_barrier_active())
+            .map(|value| value.adapter_manifest_id.clone());
         let recall_cue_manifest = report
-            .filter(|value| {
-                let receipt = value.active_search_due();
-                receipt.gate_kind() == evertrace_codex::GateKind::ActiveSearchDue
-                    && receipt.result() == evertrace_codex::GateResult::Enabled
-                    && receipt.reason() == evertrace_codex::GateReason::RequirementsSatisfied
-                    && receipt.adapter_manifest_revision() == value.manifest().adapter_manifest_id
-                    && value.manifest().validate().is_ok()
-            })
-            .map(|value| value.manifest().adapter_manifest_id.clone());
+            .filter(|value| value.recall_cue_active())
+            .map(|value| value.adapter_manifest_id.clone());
         Ok(Self {
             generation,
             effective_config_hash: config.hash(),
@@ -1306,7 +1021,7 @@ impl RecoveryRuntimeSettings {
 pub fn publish_recovery_runtime(
     data_dir: &std::path::Path,
     config: &evertrace_domain::config::EffectiveConfig,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<evertrace_capture::RuntimeSnapshot, RecoveryError> {
     let snapshot = prepare_recovery_runtime(data_dir, config, report)?;
     snapshot
@@ -1318,7 +1033,7 @@ pub fn publish_recovery_runtime(
 pub(crate) fn prepare_recovery_runtime(
     data_dir: &std::path::Path,
     config: &evertrace_domain::config::EffectiveConfig,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<evertrace_capture::RuntimeSnapshot, RecoveryError> {
     evertrace_capture::DeviceKeyStore::new(data_dir.join("keys"))
         .load_or_create()

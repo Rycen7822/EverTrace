@@ -125,32 +125,8 @@ impl BackupTableStates {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BackupFrozenFile {
-    pub directories: Vec<(PathBuf, u64, u64)>,
-    pub source: PathBuf,
-    pub relative_path: PathBuf,
-    pub device: u64,
-    pub inode: u64,
-    pub length: u64,
-    pub modified_seconds: i64,
-    pub modified_nanoseconds: i64,
-    pub changed_seconds: i64,
-    pub changed_nanoseconds: i64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BackupHookBoundary {
-    pub current_generation: Option<u64>,
-    pub retained_generations: Vec<u64>,
-    pub pin_count: u32,
-    pub pinned_generation_count: u32,
-    pub files: Vec<BackupFrozenFile>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackupFrozenBoundary {
     pub spool: SpoolBackupBoundary,
-    pub hook: BackupHookBoundary,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -209,10 +185,6 @@ pub struct BackupManifest {
     pub compiler_watermark: u64,
     pub effective_config_hash: [u8; 32],
     pub runtime_generation: u64,
-    pub hook_current_generation: Option<u64>,
-    pub hook_retained_generations: Vec<u64>,
-    pub hook_pin_count: u32,
-    pub session_pinned_hook_artifact_count: u32,
     pub schema_revision: String,
     pub backup_algorithm_revision: String,
     pub object_deletion_generation: u64,
@@ -242,10 +214,6 @@ pub struct BackupSummary {
     pub compiler_watermark: u64,
     pub effective_config_hash: [u8; 32],
     pub runtime_generation: u64,
-    pub hook_current_generation: Option<u64>,
-    pub hook_retained_generations: Vec<u64>,
-    pub hook_pin_count: u32,
-    pub session_pinned_hook_artifact_count: u32,
     pub object_deletion_generation: u64,
     pub repository_purge_generation: u64,
     pub file_count: u32,
@@ -349,7 +317,6 @@ struct PlannedDirectory {
 
 #[derive(Debug)]
 struct PlannedSource {
-    hook_directories: Vec<(PathBuf, u64, u64)>,
     source: PathBuf,
     relative: PathBuf,
     kind: BackupFileKind,
@@ -400,7 +367,7 @@ pub(crate) fn prepare_backup(
 ) -> Result<BackupPlan, BackupError> {
     let (data_dir, native_dir) = roots;
     let (config_path, expected_runtime) = identity;
-    let BackupFrozenBoundary { spool, hook } = boundary;
+    let BackupFrozenBoundary { spool } = boundary;
     expected_runtime
         .validate()
         .map_err(|_| BackupError::InvalidInput)?;
@@ -414,7 +381,6 @@ pub(crate) fn prepare_backup(
     {
         return Err(BackupError::InvalidInput);
     }
-    validate_hook_boundary(&hook)?;
     validate_private_directory(data_dir)?;
     let backups_dir = data_dir.join("backups");
     ensure_private_directory(&backups_dir)?;
@@ -505,36 +471,6 @@ pub(crate) fn prepare_backup(
                 &mut sources,
             )?;
         }
-    }
-    for file in &hook.files {
-        if file
-            .source
-            .strip_prefix(data_dir)
-            .ok()
-            .is_none_or(|relative| relative != file.relative_path)
-        {
-            return Err(BackupError::InvalidInput);
-        }
-        push_frozen_source(
-            &file.source,
-            &file.relative_path,
-            FileIdentity {
-                device: file.device,
-                inode: file.inode,
-                size: file.length,
-                modified_seconds: file.modified_seconds,
-                modified_nanoseconds: file.modified_nanoseconds,
-                changed_seconds: file.changed_seconds,
-                changed_nanoseconds: file.changed_nanoseconds,
-            },
-            &mut sources,
-        )?;
-        let source = sources.last_mut().ok_or(BackupError::Corrupt)?;
-        source.hook_directories = file.directories.clone();
-        if source.hook_directories.len() != source.relative.components().count() {
-            return Err(BackupError::InvalidInput);
-        }
-        revalidate_source(source)?;
     }
     let runtime_path = RuntimeSnapshot::snapshot_path(data_dir);
     let current_runtime = RuntimeSnapshot::load(&runtime_path).map_err(|_| BackupError::Corrupt)?;
@@ -667,10 +603,6 @@ pub(crate) fn prepare_backup(
             compiler_watermark: snapshot.frontier,
             effective_config_hash: current_runtime.effective_config_hash,
             runtime_generation: current_runtime.generation,
-            hook_current_generation: hook.current_generation,
-            hook_retained_generations: hook.retained_generations,
-            hook_pin_count: hook.pin_count,
-            session_pinned_hook_artifact_count: hook.pinned_generation_count,
             schema_revision: profile.into(),
             backup_algorithm_revision: QUIESCED_BACKUP_ALGORITHM_REVISION.into(),
             object_deletion_generation: object_deletions.generation,
@@ -718,49 +650,16 @@ pub(crate) fn stage_backup(mut plan: BackupPlan) -> Result<BackupStaging, Backup
                     let parent = destination.parent().ok_or(BackupError::InvalidInput)?;
                     ensure_staging_parents(&plan.staging_dir, parent)?;
                     let mut input = open_source(source)?;
-                    let mut size = source.identity.size;
-                    let digest = if source.relative.starts_with("hooks/generations")
-                        && source
-                            .relative
-                            .file_name()
-                            .is_some_and(|name| name == "hook-runtime-v1.json")
-                    {
-                        if size > MAX_AUXILIARY_FILE_BYTES {
-                            return Err(BackupError::ResourceExhausted);
-                        }
-                        let mut bytes = Vec::new();
-                        Read::by_ref(&mut input)
-                            .take(size + 1)
-                            .read_to_end(&mut bytes)
-                            .map_err(|_| BackupError::Io)?;
-                        if bytes.len() as u64 != size {
-                            return Err(BackupError::IdentityChanged);
-                        }
-                        revalidate_source(source)?;
-                        RuntimeSnapshot::from_bytes(&bytes)
-                            .and_then(|snapshot| snapshot.sanitized_for_backup())
-                            .and_then(|snapshot| snapshot.publish(&destination))
-                            .map_err(|_| BackupError::Corrupt)?;
-                        let final_identity = private_file_identity(&destination)?;
-                        size = final_identity.size;
-                        copy_exact_sha256_hex(
-                            &mut open_exact_file(&destination, final_identity)?,
-                            &mut io::sink(),
-                            size,
-                        )
-                        .map_err(|_| BackupError::Corrupt)?
-                    } else {
-                        let mut output = OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(0o600)
-                            .open(&destination)
-                            .map_err(|_| BackupError::Io)?;
-                        let digest = copy_exact_sha256_hex(&mut input, &mut output, size)
-                            .map_err(|_| BackupError::Corrupt)?;
-                        output.sync_all().map_err(|_| BackupError::Io)?;
-                        digest
-                    };
+                    let size = source.identity.size;
+                    let mut output = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&destination)
+                        .map_err(|_| BackupError::Io)?;
+                    let digest = copy_exact_sha256_hex(&mut input, &mut output, size)
+                        .map_err(|_| BackupError::Corrupt)?;
+                    output.sync_all().map_err(|_| BackupError::Io)?;
                     revalidate_source(source)?;
                     files.push(BackupFileManifest {
                         relative_path: relative_string(&source.relative)?,
@@ -1022,10 +921,6 @@ fn summary_from_manifest(
         compiler_watermark: manifest.compiler_watermark,
         effective_config_hash: manifest.effective_config_hash,
         runtime_generation: manifest.runtime_generation,
-        hook_current_generation: manifest.hook_current_generation,
-        hook_retained_generations: manifest.hook_retained_generations.clone(),
-        hook_pin_count: manifest.hook_pin_count,
-        session_pinned_hook_artifact_count: manifest.session_pinned_hook_artifact_count,
         object_deletion_generation: manifest.object_deletion_generation,
         repository_purge_generation: manifest.repository_purge_generation,
         file_count: u32::try_from(manifest.files.len())
@@ -1504,19 +1399,6 @@ fn validate_config_and_runtime(
     directory: &Path,
     manifest: &BackupManifest,
 ) -> Result<(), BackupError> {
-    for generation in &manifest.hook_retained_generations {
-        let path = directory.join(format!(
-            "hooks/generations/{generation}/hook-runtime-v1.json"
-        ));
-        let before = private_file_identity(&path)?;
-        if before.size > MAX_AUXILIARY_FILE_BYTES {
-            return Err(BackupError::ResourceExhausted);
-        }
-        let snapshot = RuntimeSnapshot::load(&path).map_err(|_| BackupError::Corrupt)?;
-        if !snapshot.recall_cues.is_empty() || private_file_identity(&path)? != before {
-            return Err(BackupError::Corrupt);
-        }
-    }
     let config_path = directory.join("config/config.toml");
     let config_identity = private_file_identity(&config_path)?;
     let config = read_small_utf8_file(&config_path, config_identity)?;
@@ -1598,106 +1480,6 @@ fn backup_watermarks(
     Ok((source, 0))
 }
 
-fn validate_hook_boundary(boundary: &BackupHookBoundary) -> Result<(), BackupError> {
-    let paths = boundary
-        .files
-        .iter()
-        .map(|file| file.relative_path.to_str().map(str::to_owned))
-        .collect::<Option<BTreeSet<_>>>()
-        .ok_or(BackupError::InvalidInput)?;
-    if hook_snapshot_paths(
-        boundary.current_generation,
-        &boundary.retained_generations,
-        boundary.pin_count,
-        boundary.pinned_generation_count,
-        &paths,
-    )
-    .is_none()
-    {
-        return Err(BackupError::InvalidInput);
-    }
-    Ok(())
-}
-
-fn valid_hook_manifest(manifest: &BackupManifest) -> bool {
-    let paths = manifest
-        .files
-        .iter()
-        .filter(|file| {
-            file.kind == BackupFileKind::Regular
-                && (file.relative_path == "hook-v1" || file.relative_path.starts_with("hooks/"))
-        })
-        .map(|file| file.relative_path.clone())
-        .collect::<BTreeSet<_>>();
-    hook_snapshot_paths(
-        manifest.hook_current_generation,
-        &manifest.hook_retained_generations,
-        manifest.hook_pin_count,
-        manifest.session_pinned_hook_artifact_count,
-        &paths,
-    )
-    .is_some()
-}
-
-fn hook_snapshot_paths(
-    current_generation: Option<u64>,
-    retained_generations: &[u64],
-    pin_count: u32,
-    pinned_generation_count: u32,
-    actual: &BTreeSet<String>,
-) -> Option<BTreeSet<String>> {
-    if retained_generations.contains(&0)
-        || retained_generations
-            .windows(2)
-            .any(|pair| pair[0] >= pair[1])
-        || usize::try_from(pinned_generation_count).ok()? > retained_generations.len()
-        || pinned_generation_count > pin_count
-    {
-        return None;
-    }
-    let Some(current_generation) = current_generation else {
-        return (retained_generations.is_empty()
-            && pin_count == 0
-            && pinned_generation_count == 0
-            && actual.is_empty())
-        .then(BTreeSet::new);
-    };
-    if current_generation == 0 || !retained_generations.contains(&current_generation) {
-        return None;
-    }
-    let mut expected = BTreeSet::from(["hook-v1".to_owned(), "hooks/registry-v1.json".to_owned()]);
-    for generation in retained_generations {
-        expected.insert(format!("hooks/generations/{generation}/evertrace-hook"));
-        expected.insert(format!(
-            "hooks/generations/{generation}/hook-runtime-v1.json"
-        ));
-    }
-    let pin_paths = actual
-        .iter()
-        .filter(|path| valid_hook_pin_path(path))
-        .cloned()
-        .collect::<Vec<_>>();
-    if u32::try_from(pin_paths.len()).ok()? != pin_count {
-        return None;
-    }
-    expected.extend(pin_paths);
-    (expected == *actual).then_some(expected)
-}
-
-fn valid_hook_pin_path(path: &str) -> bool {
-    let Some(session_id) = path
-        .strip_prefix("hooks/pins/")
-        .and_then(|value| value.strip_suffix(".pin"))
-    else {
-        return false;
-    };
-    !session_id.is_empty()
-        && session_id.len() <= 128
-        && session_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
 fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
     if manifest.manifest_version != MANIFEST_VERSION
         || manifest.frontier == 0
@@ -1716,7 +1498,6 @@ fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
         || manifest.compiler_watermark != manifest.frontier
         || manifest.effective_config_hash == [0; 32]
         || manifest.runtime_generation == 0
-        || !valid_hook_manifest(manifest)
         || manifest.schema_revision != manifest.table_states.profile()?
         || manifest.backup_algorithm_revision != QUIESCED_BACKUP_ALGORITHM_REVISION
         || manifest.files.is_empty()
@@ -1727,7 +1508,6 @@ fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
         || manifest.spool_cas_refs.len() > MAX_BACKUP_FILES
         || manifest.spool_files.len() > MAX_BACKUP_FILES
         || manifest.spool_generations.len() > MAX_BACKUP_FILES
-        || manifest.hook_retained_generations.len() > MAX_BACKUP_FILES
         || manifest.files.windows(2).any(|pair| {
             pair[0].relative_path >= pair[1].relative_path
                 || strict_relative(&pair[0].relative_path).is_err()
@@ -1985,7 +1765,6 @@ fn push_source(
     let metadata = fs::symlink_metadata(source).map_err(|_| BackupError::Io)?;
     validate_source_metadata(&metadata, &kind)?;
     output.push(PlannedSource {
-        hook_directories: Vec::new(),
         source: source.to_owned(),
         relative: relative.to_owned(),
         kind,
@@ -2005,7 +1784,6 @@ fn push_frozen_source(
     }
     strict_relative(relative.to_str().ok_or(BackupError::InvalidInput)?)?;
     let planned = PlannedSource {
-        hook_directories: Vec::new(),
         source: source.to_owned(),
         relative: relative.to_owned(),
         kind: BackupFileKind::Regular,
@@ -2027,13 +1805,7 @@ const fn map_spool_file_kind(kind: SpoolBackupFileKind) -> BackupSpoolFileKind {
 
 fn open_source(source: &PlannedSource) -> Result<File, BackupError> {
     revalidate_source(source)?;
-    let file = if let Some((root, _, _)) = source.hook_directories.last() {
-        evertrace_capture::ConfinedRoot::open_owned_private(root)
-            .and_then(|root| root.open_regular_file(&source.relative))
-            .map_err(|_| BackupError::IdentityChanged)?
-    } else {
-        open_regular_nofollow(&source.source).map_err(|_| BackupError::IdentityChanged)?
-    };
+    let file = open_regular_nofollow(&source.source).map_err(|_| BackupError::IdentityChanged)?;
     let opened = file.metadata().map_err(|_| BackupError::Io)?;
     if identity(&opened) != source.identity || !opened.is_file() {
         return Err(BackupError::IdentityChanged);
@@ -2043,15 +1815,6 @@ fn open_source(source: &PlannedSource) -> Result<File, BackupError> {
 }
 
 fn revalidate_source(source: &PlannedSource) -> Result<(), BackupError> {
-    let mut parent = source.source.as_path();
-    for (path, device, inode) in &source.hook_directories {
-        parent = parent.parent().ok_or(BackupError::InvalidInput)?;
-        let metadata = fs::symlink_metadata(path).map_err(|_| BackupError::IdentityChanged)?;
-        validate_source_metadata(&metadata, &BackupFileKind::Directory)?;
-        if path != parent || metadata.dev() != *device || metadata.ino() != *inode {
-            return Err(BackupError::IdentityChanged);
-        }
-    }
     let metadata = fs::symlink_metadata(&source.source).map_err(|_| BackupError::Io)?;
     validate_source_metadata(&metadata, &source.kind)?;
     if identity(&metadata) != source.identity {
@@ -2393,42 +2156,5 @@ mod tests {
             BackupError::IdentityChanged
         );
         assert_ne!(private_file_identity(&path).unwrap(), expected);
-
-        let generation = root.path().join("generation");
-        fs::create_dir(&generation).unwrap();
-        fs::set_permissions(&generation, fs::Permissions::from_mode(0o700)).unwrap();
-        let hook = generation.join("hook");
-        fs::write(&hook, b"hook").unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o600)).unwrap();
-        let mut sources = Vec::new();
-        push_source(
-            &hook,
-            Path::new("generation/hook"),
-            BackupFileKind::Regular,
-            &mut sources,
-        )
-        .unwrap();
-        let source = sources.last_mut().unwrap();
-        for directory in [&generation, root.path()] {
-            let metadata = fs::metadata(directory).unwrap();
-            source
-                .hook_directories
-                .push((directory.to_owned(), metadata.dev(), metadata.ino()));
-        }
-        open_source(source).unwrap();
-        let displaced = root.path().join("displaced");
-        fs::rename(&generation, &displaced).unwrap();
-        // Moving the same directory back through a symlink preserves leaf identity.
-        std::os::unix::fs::symlink(&displaced, &generation).unwrap();
-        assert!(open_source(source).is_err());
-        fs::remove_file(&generation).unwrap();
-        fs::create_dir(&generation).unwrap();
-        fs::set_permissions(&generation, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::rename(displaced.join("hook"), &hook).unwrap();
-        // Even the original regular file cannot legitimize a replacement directory.
-        assert_eq!(
-            open_source(source).unwrap_err(),
-            BackupError::IdentityChanged
-        );
     }
 }

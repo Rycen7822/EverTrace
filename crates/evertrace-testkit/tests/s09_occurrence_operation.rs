@@ -1,12 +1,6 @@
 use std::{collections::BTreeSet, str::FromStr};
 
-use evertrace_codex::{
-    HostProbeReport,
-    hook_input::{CAPTURE_HOOK_INPUT_VERSION, CaptureHookInput, HookEventKind},
-    probe::{
-        EvidenceSourceKind as ProbeEvidenceSourceKind, GateResult, NormalizationCanaryEvidence,
-    },
-};
+use evertrace_codex::hook_input::{CAPTURE_HOOK_INPUT_VERSION, CaptureHookInput, HookEventKind};
 use evertrace_domain::{
     evidence::{
         CanonicalEventFamily, CaptureCompleteness, ContentTrust, CorrelationAdmission,
@@ -26,9 +20,6 @@ use evertrace_store::{
     relations::{PhysicalRelationKind, build_physical_relation_rows},
 };
 use tempfile::TempDir;
-
-#[path = "../src/probe.rs"]
-mod probe_fixture;
 
 const CONFIG_HASH: [u8; 32] = [0x91; 32];
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1231,50 +1222,6 @@ async fn journal_projection_replay_relations_and_no_delta_are_closed() {
         writer.commit(&conflicting, 4).await,
         Err(StoreError::IdempotencyConflict)
     );
-}
-
-#[test]
-fn strong_canary_requires_observed_positive_and_all_negative_canaries() {
-    let mut evidence = probe_fixture::fixture("complete");
-    let normalization = evidence.normalization.as_mut().unwrap();
-    for observation in &mut normalization.observations {
-        observation.occurrence_schema_version = 1;
-        observation.host_instance_id = "host-a".into();
-    }
-    normalization.canaries = NormalizationCanaryEvidence {
-        fork_isolated: true,
-        resume_isolated: true,
-        retry_ordinal_isolated: true,
-        replay_deduplicated: true,
-        nonidentity_similarity_not_merged: true,
-        missing_field_rejected: true,
-        field_conflict_rejected: true,
-    };
-    let mut context = probe_fixture::fixture_context("complete");
-    context.evidence_source = ProbeEvidenceSourceKind::ObservedHostCanary;
-    let report = HostProbeReport::evaluate(&context, &evidence).unwrap();
-    assert_eq!(report.strong_normalization().result(), GateResult::Enabled);
-
-    for break_canary in [
-        |value: &mut NormalizationCanaryEvidence| value.fork_isolated = false,
-        |value: &mut NormalizationCanaryEvidence| value.resume_isolated = false,
-        |value: &mut NormalizationCanaryEvidence| value.retry_ordinal_isolated = false,
-        |value: &mut NormalizationCanaryEvidence| value.replay_deduplicated = false,
-        |value: &mut NormalizationCanaryEvidence| {
-            value.nonidentity_similarity_not_merged = false;
-        },
-        |value: &mut NormalizationCanaryEvidence| value.missing_field_rejected = false,
-        |value: &mut NormalizationCanaryEvidence| value.field_conflict_rejected = false,
-    ] {
-        let mut broken = evidence.clone();
-        break_canary(&mut broken.normalization.as_mut().unwrap().canaries);
-        let report = HostProbeReport::evaluate(&context, &broken).unwrap();
-        assert_eq!(report.strong_normalization().result(), GateResult::Disabled);
-        assert_eq!(report.capture().result(), GateResult::Enabled);
-        assert_eq!(report.recovery().result(), GateResult::Enabled);
-        assert_eq!(report.active_search_due().result(), GateResult::Enabled);
-        assert_eq!(report.project_policy().result(), GateResult::Enabled);
-    }
 }
 
 #[test]

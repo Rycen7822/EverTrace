@@ -4,13 +4,7 @@ use evertrace_capture::{
     CaptureOutcome, CaptureRecordInput, CaptureRuntime, CasDigest, CasStore, ConfinedFileIdentity,
 };
 use evertrace_codex::{
-    adapter_manifest::{
-        AdapterCapabilityManifest, AdapterKind,
-        AdmissionFailureObservability as ManifestObservability, CaptureGuarantee, CueBoundary,
-        EventIdentity, ObservableCapability, RecoveryOrdering, SubagentTrace, TrustReadback,
-    },
-    capability::{McpBindingMechanism, McpSessionBinding},
-    source_catalog::REQUIRED_FOR_FULL,
+    AdmissionFailureObservability as ManifestObservability, CaptureGuarantee, CodexCapabilities,
 };
 use evertrace_domain::{
     evidence::{
@@ -723,39 +717,14 @@ fn read_terminal_evidence(
     serde_json::from_slice(&bytes).map_err(|_| RecoveryError::InvalidSuccessor)
 }
 
-fn recovery_manifest() -> Result<AdapterCapabilityManifest, RecoveryError> {
-    let mut manifest = AdapterCapabilityManifest {
-        adapter_manifest_id: String::new(),
-        adapter_kind: AdapterKind::Other,
-        adapter_version: "s17-supervised-recovery-v1".into(),
-        host_version_range: "evertraced-internal-v1".into(),
-        eligible_event_manifest_refs: vec![ELIGIBLE_EVENTS.into()],
-        event_identity: EventIdentity::StableNative,
-        capture_guarantee: CaptureGuarantee::Full,
-        recovery_ordering: RecoveryOrdering::FencedHost,
-        cue_boundary: CueBoundary::Unavailable,
-        subagent_trace: SubagentTrace::Full,
-        trust_readback: TrustReadback::Unavailable,
-        project_policy_surfaces: vec![],
-        session_catalog_root_contracts: vec![],
-        capability_inventory_profile: None,
-        admission_failure_observability: ManifestObservability::Complete,
-        mcp_session_binding: McpSessionBinding::Unavailable,
-        mcp_binding_mechanism: McpBindingMechanism::None,
-        observable: vec![
-            ObservableCapability::DelegationStart,
-            ObservableCapability::ChildSessionId,
-            ObservableCapability::ChildToolCall,
-            ObservableCapability::ChildToolResult,
-            ObservableCapability::ChildFinalResult,
-            ObservableCapability::DelegationEnd,
-        ],
-        unavailable_by_design: vec![ObservableCapability::RawHiddenReasoning],
-        required_for_full: REQUIRED_FOR_FULL.to_vec(),
-    };
-    manifest
-        .finalize_content_revision()
-        .map_err(|_| RecoveryError::Store)?;
+fn recovery_manifest() -> Result<CodexCapabilities, RecoveryError> {
+    let mut manifest = CodexCapabilities::unobserved("s17-supervised-recovery-v1");
+    manifest.codex_version = "evertraced-internal-v1".into();
+    manifest.eligible_event_manifest_refs = vec![ELIGIBLE_EVENTS.into()];
+    manifest.capture_guarantee = CaptureGuarantee::Full;
+    manifest.admission_failure_observability = ManifestObservability::Complete;
+    manifest.capability_inventory_profile = None;
+    manifest.validate().map_err(|_| RecoveryError::Store)?;
     Ok(manifest)
 }
 

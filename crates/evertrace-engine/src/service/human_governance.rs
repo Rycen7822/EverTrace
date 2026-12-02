@@ -315,7 +315,7 @@ pub struct HumanGovernanceService {
     runtime_snapshot: Option<RuntimeSnapshot>,
     global_promotion: GlobalPromotionConfig,
     session_report:
-        Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>>,
+        Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>>,
     inventory_bindings: Option<crate::McpBindingAuthority>,
 }
 
@@ -345,7 +345,7 @@ impl HumanGovernanceService {
 
     pub fn with_session_report(
         mut self,
-        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Self {
         self.session_report = Some(report);
         self

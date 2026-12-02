@@ -241,7 +241,7 @@ pub fn spawn_recall_worker_with_config(
     mut runtime: evertrace_capture::RuntimeSnapshot,
     data_dir: std::path::PathBuf,
     config: Option<std::sync::Arc<crate::ConfigReloadService>>,
-    report: Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>>,
+    report: Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>>,
 ) -> tokio::task::JoinHandle<()> {
     let mut frontier = writer.subscribe_recall_frontier();
     tokio::spawn(async move {
@@ -284,7 +284,7 @@ async fn process_recall_batch(
     data_dir: &std::path::Path,
     abandon_claims: bool,
     config: Option<&crate::ConfigReloadService>,
-    report: Option<&tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: Option<&tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
 ) -> Result<(), crate::WriterActorError> {
     if let Some(config) = config {
         runtime.effective_config_hash = config
@@ -449,7 +449,7 @@ async fn publish_cues(
     data_dir: &std::path::Path,
     occurred_at_us: i64,
     config: Option<&crate::ConfigReloadService>,
-    report: Option<&tokio::sync::RwLock<Option<evertrace_codex::HostProbeReport>>>,
+    report: Option<&tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
 ) -> Result<(), crate::WriterActorError> {
     let contexts = writer.recall_current_contexts(32).await?;
     let observed = match report {

@@ -58,16 +58,14 @@ fn source_frontier(context: &ReconciliationArtifactContext) -> u64 {
 
 fn missing_manifest(
     context: &ReconciliationArtifactContext,
-    report: Option<&HostProbeReport>,
+    report: Option<&CodexCapabilities>,
 ) -> bool {
     context
         .dependencies
         .iter()
         .any(|dependency| match &dependency.payload {
             JournalPayload::SourceReceiptRecorded(receipt) if receipt.lifecycle.is_some() => report
-                .is_none_or(|report| {
-                    report.manifest().adapter_manifest_id != receipt.adapter_manifest_ref
-                }),
+                .is_none_or(|report| report.adapter_manifest_id != receipt.adapter_manifest_ref),
             _ => false,
         })
 }
@@ -241,10 +239,7 @@ impl BackgroundScheduler {
             reconcile_artifact_once(
                 ReconcileInput {
                     runtime_snapshot: self.runtime.clone(),
-                    adapter_manifests: report
-                        .into_iter()
-                        .map(|report| report.manifest().clone())
-                        .collect(),
+                    adapter_manifests: report.into_iter().collect(),
                     liveness: Vec::new(),
                     reconciled_gaps: Vec::new(),
                     reconciled_outages: Vec::new(),

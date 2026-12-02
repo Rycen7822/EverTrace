@@ -226,7 +226,7 @@ pub(crate) fn job_scope(
 
 pub(crate) async fn allowed(
     writer: &crate::WriterHandle,
-    report: Option<&evertrace_codex::HostProbeReport>,
+    report: Option<&evertrace_codex::CodexCapabilities>,
     current: &CurrentFacts,
     input: &SourceInput,
     config_hash: [u8; 32],
@@ -393,7 +393,7 @@ impl SynthesisPlanner {
         &self,
         current: &CurrentFacts,
         writer: &crate::WriterHandle,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
         effective_config_hash: [u8; 32],
         limit: usize,
         max_wall_time: std::time::Duration,
@@ -578,7 +578,7 @@ impl SynthesisPlanner {
         max_wall_time: std::time::Duration,
         runtime: &evertrace_capture::RuntimeSnapshot,
         writer: &crate::WriterHandle,
-        report: Option<&evertrace_codex::HostProbeReport>,
+        report: Option<&evertrace_codex::CodexCapabilities>,
     ) -> Result<JournalCommand, crate::semantic::SemanticServiceError> {
         if job.state != JobStatus::Leased
             || !self.job_is_current(

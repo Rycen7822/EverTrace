@@ -6,15 +6,10 @@ use std::{
 
 use evertrace_capture::{ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
 use evertrace_codex::{
-    adapter_manifest::{AdapterKind, SessionCatalogRootKind},
-    capability::CanaryStatus,
+    CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, SessionCatalogRootKind,
+    SessionCatalogRootResult, SessionCatalogRootState,
     policy::{RepositoryTrustResult, RepositoryTrustState, parse_repository_trust},
-    probe::{
-        CODEX_SESSION_LAYOUT_REVISION, EvidenceSourceKind, HostProbeReport, ProbeContext,
-        ProbeEvidence, SessionCatalogRootEvidence,
-    },
-    source_catalog::CODEX_ELIGIBLE_EVENT_MANIFEST,
-    source_catalog::qualify_requested_session_root,
+    qualify_requested_session_root,
 };
 use evertrace_domain::ids::WorktreeId;
 use evertrace_store::repository::RepositoryCurrentView;
@@ -75,7 +70,7 @@ fn observe_session_catalog_root(
     session_id: &str,
     tool_use_id: &str,
     agent_id: Option<&str>,
-) -> Result<SessionCatalogRootEvidence, SessionCatalogObservationError> {
+) -> Result<SessionCatalogRootResult, SessionCatalogObservationError> {
     observe_session_catalog_root_at(
         transcript_path,
         session_id,
@@ -93,18 +88,9 @@ pub fn observe_session_catalog_report(
     session_id: &str,
     tool_use_id: &str,
     agent_id: Option<&str>,
-) -> Result<HostProbeReport, SessionCatalogObservationError> {
+) -> Result<CodexCapabilities, SessionCatalogObservationError> {
     let root = observe_session_catalog_root(transcript_path, session_id, tool_use_id, agent_id)?;
-    let context = ProbeContext {
-        adapter_kind: AdapterKind::CodexHook,
-        adapter_revision: "codex-native-binding-v1".into(),
-        observed_host_version_range: "official-native-pre-tool-v1".into(),
-        eligible_event_manifest_ref: CODEX_ELIGIBLE_EVENT_MANIFEST.into(),
-        evidence_source: EvidenceSourceKind::ObservedHostCanary,
-    };
-    let mut evidence = ProbeEvidence::empty();
-    evidence.session_catalog_roots = vec![root];
-    HostProbeReport::evaluate(&context, &evidence)
+    CodexCapabilities::for_session_root("codex-native-binding-v1", root)
         .map_err(|_| SessionCatalogObservationError::InvalidNativeInput)
 }
 
@@ -116,7 +102,7 @@ pub fn observe_session_source_report(
     agent_id: Option<&str>,
     source_reference: &str,
     deadline: Instant,
-) -> Result<HostProbeReport, SessionCatalogObservationError> {
+) -> Result<CodexCapabilities, SessionCatalogObservationError> {
     let (root, _) = observe_session_source_root_at(
         Some(transcript_path),
         session_id,
@@ -124,16 +110,7 @@ pub fn observe_session_source_report(
         source_reference,
         deadline.min(Instant::now() + SESSION_ROOT_PROBE_BUDGET),
     )?;
-    let context = ProbeContext {
-        adapter_kind: AdapterKind::CodexHook,
-        adapter_revision: "codex-native-session-source-v1".into(),
-        observed_host_version_range: "official-native-session-start-v1".into(),
-        eligible_event_manifest_ref: CODEX_ELIGIBLE_EVENT_MANIFEST.into(),
-        evidence_source: EvidenceSourceKind::ObservedHostCanary,
-    };
-    let mut evidence = ProbeEvidence::empty();
-    evidence.session_catalog_roots = vec![root];
-    HostProbeReport::evaluate(&context, &evidence)
+    CodexCapabilities::for_session_root("codex-native-session-source-v1", root)
         .map_err(|_| SessionCatalogObservationError::InvalidNativeInput)
 }
 
@@ -143,7 +120,7 @@ fn observe_session_catalog_root_at(
     tool_use_id: &str,
     agent_id: Option<&str>,
     deadline: Instant,
-) -> Result<(SessionCatalogRootEvidence, PathBuf), SessionCatalogObservationError> {
+) -> Result<(SessionCatalogRootResult, PathBuf), SessionCatalogObservationError> {
     if tool_use_id.is_empty()
         || tool_use_id.len() > 256
         || tool_use_id.bytes().any(|byte| byte.is_ascii_control())
@@ -165,7 +142,7 @@ fn observe_session_source_root_at(
     agent_id: Option<&str>,
     source_reference: &str,
     deadline: Instant,
-) -> Result<(SessionCatalogRootEvidence, PathBuf), SessionCatalogObservationError> {
+) -> Result<(SessionCatalogRootResult, PathBuf), SessionCatalogObservationError> {
     if session_id.is_empty()
         || session_id.len() > 256
         || session_id.bytes().any(|byte| byte.is_ascii_control())
@@ -237,13 +214,13 @@ fn observe_session_source_root_at(
         .revalidate()
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
     let root_identity = confined.identity();
-    let evidence = SessionCatalogRootEvidence {
+    let evidence = SessionCatalogRootResult {
         root_kind: SessionCatalogRootKind::CodexSessions,
-        canonical_absolute_path: root.to_string_lossy().into_owned(),
+        state: SessionCatalogRootState::Ready,
+        canonical_absolute_path: Some(root.to_string_lossy().into_owned()),
         layout_revision: CODEX_SESSION_LAYOUT_REVISION.into(),
-        filesystem_device: root_identity.device,
-        filesystem_inode: root_identity.inode,
-        canary: CanaryStatus::Passed,
+        filesystem_device: Some(root_identity.device),
+        filesystem_inode: Some(root_identity.inode),
         evidence_refs: vec![source_reference.to_owned()],
     };
     Ok((evidence, root))
@@ -253,7 +230,7 @@ fn observe_session_source_root_at(
 /// report. No caller path participates: the ready root is selected from the
 /// report and must survive exact qualification before `config.toml` is read.
 pub fn read_report_repository_trust(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     current: &RepositoryCurrentView,
     worktree_id: WorktreeId,
 ) -> RepositoryTrustResult {
@@ -266,7 +243,7 @@ pub fn read_report_repository_trust(
 }
 
 pub(crate) fn read_report_repository_trust_before(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     current: &RepositoryCurrentView,
     worktree_id: WorktreeId,
     deadline: Instant,
@@ -275,7 +252,7 @@ pub(crate) fn read_report_repository_trust_before(
 }
 
 pub(crate) fn read_report_worktree_trust_before(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     worktree: Option<&evertrace_domain::repository::WorktreeInstance>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
@@ -296,7 +273,7 @@ pub(crate) fn read_report_worktree_trust_before(
 /// The path is a verified current candidate or a recorded repository locator;
 /// it selects a Host trust entry, never grants historical Worktree identity.
 pub(crate) fn read_report_path_trust_before(
-    report: &HostProbeReport,
+    report: &CodexCapabilities,
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {

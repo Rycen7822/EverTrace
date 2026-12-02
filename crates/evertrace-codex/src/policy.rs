@@ -1,35 +1,39 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::adapter_manifest::MaxHostResolvedScope;
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyCandidateOrigin {
-    HostPolicySurface,
-    RepositoryTrust,
-    Readme,
-    Agents,
-    Comment,
-    SkillText,
-    OrdinaryText,
-}
+use crate::capabilities::MaxHostResolvedScope;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct PolicyEvidence {
+pub struct ProjectPolicyEvidence {
     pub policy_source_kind: String,
-    pub origin: PolicyCandidateOrigin,
-    pub host_loaded: bool,
-    pub readback_supported: bool,
-    pub readback_matches: bool,
     pub source_revision: String,
     pub content_digest: String,
-    pub resolved_scope: Option<MaxHostResolvedScope>,
-    pub current_trust: bool,
-    pub current: bool,
-    pub revoked: bool,
+    pub resolved_scope: MaxHostResolvedScope,
     pub evidence_refs: Vec<String>,
+}
+
+impl ProjectPolicyEvidence {
+    pub fn validate(&self) -> Result<(), crate::CapabilityError> {
+        if self.policy_source_kind.is_empty()
+            || self.policy_source_kind.len() > 256
+            || self.source_revision.is_empty()
+            || self.source_revision.len() > 256
+            || self.content_digest.len() != 64
+            || !self
+                .content_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || self.evidence_refs.is_empty()
+            || self.evidence_refs.iter().any(String::is_empty)
+            || self.evidence_refs.iter().collect::<BTreeSet<_>>().len() != self.evidence_refs.len()
+        {
+            return Err(crate::CapabilityError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -90,15 +94,4 @@ pub fn parse_repository_trust(
         Some("untrusted") => Ok(RepositoryTrustState::Untrusted),
         _ => Ok(RepositoryTrustState::Unknown),
     }
-}
-
-pub(crate) fn scope_within(actual: MaxHostResolvedScope, maximum: MaxHostResolvedScope) -> bool {
-    matches!(
-        (actual, maximum),
-        (MaxHostResolvedScope::Worktree, _)
-            | (
-                MaxHostResolvedScope::Repository,
-                MaxHostResolvedScope::Repository
-            )
-    )
 }

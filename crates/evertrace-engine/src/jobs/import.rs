@@ -11,10 +11,7 @@ use evertrace_capture::{
     CaptureOutcome, CaptureRecordInput, CaptureRuntime, ConfinedEntryType, ConfinedFileIdentity,
     ConfinedRoot, DeviceKey, DeviceKeyStore, DurableSpool, RuntimeSnapshot, protect,
 };
-use evertrace_codex::{
-    HostProbeReport, adapter_manifest::SessionCatalogRootKind,
-    source_catalog::qualify_requested_session_root,
-};
+use evertrace_codex::{CodexCapabilities, SessionCatalogRootKind, qualify_requested_session_root};
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceByteRange,
@@ -82,7 +79,7 @@ pub enum SessionImportError {
 pub struct SessionImportWorker {
     writer: WriterHandle,
     runtime: RuntimeSnapshot,
-    report: Arc<RwLock<Option<HostProbeReport>>>,
+    report: Arc<RwLock<Option<CodexCapabilities>>>,
     verified_prefix: Arc<Mutex<BTreeMap<String, VerifiedPrefix>>>,
     next_session: Arc<Mutex<Option<String>>>,
     operation_config: Option<Arc<evertrace_domain::config::EffectiveConfig>>,
@@ -193,7 +190,7 @@ impl SessionImportWorker {
     pub fn new(
         writer: WriterHandle,
         runtime: RuntimeSnapshot,
-        report: Arc<RwLock<Option<HostProbeReport>>>,
+        report: Arc<RwLock<Option<CodexCapabilities>>>,
     ) -> Result<Self, SessionImportError> {
         runtime
             .validate()
@@ -1577,7 +1574,7 @@ impl SessionImportWorker {
 
     fn authorized_source(
         &self,
-        report: &HostProbeReport,
+        report: &CodexCapabilities,
         context: &SessionImportContext,
         deadline: Instant,
     ) -> Result<(ConfinedRoot, PathBuf, ConfinedFileIdentity), SessionImportError> {

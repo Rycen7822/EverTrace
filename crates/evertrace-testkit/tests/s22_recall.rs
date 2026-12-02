@@ -794,15 +794,10 @@ async fn offline_restore_resets_claim_authority_without_erasing_presentation_evi
         .data_dir
         .join("backups")
         .join(format!("backup-{backup_id}"));
-    let prepared = evertrace_store::restore::prepare(
-        &running.data_dir,
-        &backup,
-        at + 4,
-        effective.hash(),
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
+    let prepared =
+        evertrace_store::restore::prepare(&running.data_dir, &backup, at + 4, effective.hash())
+            .await
+            .unwrap();
     let evertrace_store::restore::RestorePreparation::Candidate(candidate) = prepared else {
         panic!("current authority required")
     };

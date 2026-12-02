@@ -5,18 +5,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// Recover the live source through normal startup, then keep its lock while
-/// the closed store undergoes the same strict checks as a candidate.
-async fn close_live_native_for_verification(
-    data_dir: &Path,
-    lock: crate::SiblingWriterLock,
-) -> Result<crate::ClosedJournalWriter, RestoreError> {
-    let mut writer =
-        crate::JournalWriter::open_with_lock(lock, crate::StoreReadHandle::open(data_dir)).await?;
-    let guard = writer.quiesce_for_backup().await?.ok_or(StoreError::Io)?;
-    Ok(writer.close_for_backup(guard)?)
-}
-
 /// Full read-only validation of a current-format v4 store: authoritative SQLite
 /// `USER_VERSION = 3` rows, `search_rows` + `search_fts` integrity, and optional
 /// `evertrace_search.zvec/` readability. It never repairs and returns the live
@@ -52,30 +40,6 @@ pub(crate) async fn verify_native_store_tables(
         return Err(StoreError::Projection.into());
     }
     expected.live_cas_refs().map_err(Into::into)
-}
-
-/// Before service recovery, verify the current native container under the
-/// sibling lock: open through normal writer startup to catch up any derived
-/// projection lag, then close and pass strict read-only verification.
-pub async fn verify_package_resume(
-    data: &Path,
-    original: &evertrace_capture::ConfinedRoot,
-) -> Result<(), RestoreError> {
-    let lock = crate::SiblingWriterLock::acquire(data)?;
-    original.revalidate_stable().map_err(|_| RestoreError::Io)?;
-    let canonical = crate::connection::native_root(data);
-    evertrace_capture::ConfinedRoot::open_owned_private(&canonical)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if crate::sqlite_state::inspect_sqlite_user_version(&canonical)?
-        != Some(crate::sqlite_state::USER_VERSION)
-    {
-        return Err(StoreError::StoreCorrupt.into());
-    }
-    let closed_writer = close_live_native_for_verification(data, lock).await?;
-    verify_package_native(&canonical, &data.join("cas")).await?;
-    original.revalidate_stable().map_err(|_| RestoreError::Io)?;
-    drop(closed_writer);
-    Ok(())
 }
 
 /// Read-only candidate validation: no writer, migration, catch-up or repair.
@@ -169,18 +133,15 @@ impl RestoreCandidate {
         Ok(())
     }
 
-    /// The adapter validates its own fixed roles after the root has moved. No
-    /// server or worker is started while the original sibling lock remains held.
     pub async fn activate(
         self,
         config_path: &Path,
         config_bytes: &[u8],
-        validate_hook: impl Fn(&Path) -> Result<(), RestoreError>,
     ) -> Result<RestoreActivated, RestoreError> {
         self.activate_with_root_sync(
             config_path,
             config_bytes,
-            validate_hook,
+            |_| Ok(()),
             std::fs::File::sync_all,
         )
         .await
@@ -628,7 +589,6 @@ pub async fn prepare(
     backup: &Path,
     occurred_at_us: i64,
     config_hash: [u8; 32],
-    verify_hook: impl Fn(&Path, &crate::BackupSummary) -> Result<(), crate::BackupError>,
 ) -> Result<RestorePreparation, RestoreError> {
     if occurred_at_us < 0 {
         return Err(StoreError::InvalidInput.into());
@@ -659,10 +619,7 @@ pub async fn prepare(
     let result = async {
         crate::backup::copy_restore_candidate(&source, &path, &custody)?;
         let verified = crate::backup::prepare_verification_directory(&path, None)?;
-        let summary = crate::backup::complete_backup_verification_ref(&verified).await?;
-        // Adapter-owned hook assets are verified against the copied candidate
-        // before Historical is returned.
-        verify_hook(&path, &summary)?;
+        let _summary = crate::backup::complete_backup_verification_ref(&verified).await?;
         let mut current_writer = match current {
             CurrentStoreFormat::Empty => {
                 return Ok(RestorePreparation::Historical {
@@ -1261,48 +1218,7 @@ pub(crate) fn ledger_command(rows: &[&JournalRow]) -> Result<bool, StoreError> {
 mod tests {
     use super::*;
     use crate::{JobLease, JournalEventDraft};
-    use evertrace_domain::ids::{CommandId, JobId};
-
-    async fn current_store(data: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(data.parent().unwrap())
-            .ok();
-        let writer = crate::JournalWriter::open(data).await.unwrap();
-        drop(writer);
-        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    #[tokio::test]
-    async fn live_resume_recovers_valid_projection_lag() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().join("data");
-        current_store(&data).await;
-        let mut writer = crate::JournalWriter::open(&data).await.unwrap();
-        let command = crate::JournalCommand::new(
-            CommandId::new_v7(),
-            vec![JournalEventDraft::runtime(
-                1,
-                [1; 32],
-                "projection-lag-test",
-                JournalPayload::DirtyTarget(crate::DirtyTarget {
-                    target_kind: crate::DirtyTargetKind::ObjectsProjection,
-                    target_id: "objects".into(),
-                    algorithm_revision: "projection-lag-test".into(),
-                    source_watermark: 1,
-                }),
-            )],
-        )
-        .unwrap();
-        writer.commit(&command, 1).await.unwrap();
-        writer.shutdown().await.unwrap();
-        let native = crate::connection::native_root(&data);
-        assert!(verify_native_store_tables(&native).await.is_err());
-        let original = evertrace_capture::ConfinedRoot::open_owned_private(&data).unwrap();
-        verify_package_resume(&data, &original).await.unwrap();
-        verify_native_store_tables(&native).await.unwrap();
-    }
+    use evertrace_domain::ids::JobId;
 
     #[tokio::test]
     async fn root_sync_is_required_for_activation_and_rollback_with_nested_config() {
