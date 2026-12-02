@@ -8,11 +8,9 @@ EverTrace retains permitted activity as traceable evidence, produces background 
 
 **Status: source-build preview for controlled local trials, not a fully validated turnkey release.** The local implementation has automated test coverage; compatibility with your actual host and the quality of your chosen model must still be checked.
 
-The current source uses embedded SQLite for the authoritative journal and current/runtime/relation state, embedded LanceDB for derived retrieval indexes, and CAS for protected payloads.
+The current source uses embedded SQLite (with FTS5 lexical search) for the authoritative journal and current/runtime/relation/search projections, optional lazy embedded Zvec for vector search, and CAS for protected payloads.
 
-Older all-Lance storage diagrams and three-program installation examples do not describe this checkout.
-
-Use the four-program package below and the guarded maintenance commands; do not manually edit or copy live database files to match an older layout.
+Use the four-program package below and the guarded maintenance commands; do not manually edit live database files.
 
 This describes the code, not completed real-data migration or release qualification.
 
@@ -133,7 +131,7 @@ Use a non-sensitive test project first. Do not treat recovery bundles as your on
 
 Local design archives under `docs/baseline/`, orchestration records under `.work/`, and agent instruction/state files are intentionally ignored. They are not prerequisites for following these public guides. Do not force-add private notes, model credentials or runtime data.
 
-Local architecture maintenance uses `document_set_version = 72` and `tools/release_architecture_baseline.py` for validated, atomic updates of the private design archive; this is not the product release version.
+Local architecture maintenance uses `document_set_version = 73` and `tools/release_architecture_baseline.py` for validated, atomic updates of the private design archive; this is not the product release version.
 
 See [Development](docs/development.md) for checks and resource limits. Report reproducible failures with the commit, platform, command and sanitized error; never attach raw session archives or credentials.
 

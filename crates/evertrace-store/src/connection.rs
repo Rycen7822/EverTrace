@@ -21,9 +21,8 @@ pub fn native_root(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("store")
 }
 
-/// Ensure the common `store/` container exists and reject any retired Lance
-/// physical layout before any write. A real old store is a job for the
-/// explicit offline converter, never an automatic in-place migration.
+/// Ensure the private `store/` container exists and validate any existing
+/// optional vector directory before opening the database.
 pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreError> {
     use std::os::unix::fs::DirBuilderExt;
     let native = native_root(data_dir);
@@ -31,28 +30,6 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
         Ok(_) => {
             evertrace_capture::ConfinedRoot::open_owned_private(&native)
                 .map_err(|_| crate::StoreError::StoreCorrupt)?;
-            for table in [
-                crate::JOURNAL_TABLE,
-                crate::OBJECTS_TABLE,
-                crate::RELATIONS_TABLE,
-                crate::SEARCH_TABLE,
-            ] {
-                match std::fs::symlink_metadata(native.join(format!("{table}.lance"))) {
-                    Ok(metadata) => {
-                        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                            return Err(crate::StoreError::StoreCorrupt);
-                        }
-                        if table == crate::SEARCH_TABLE
-                            && !crate::JournalWriter::store_database_exists(data_dir)?
-                        {
-                            return Err(crate::StoreError::StoreCorrupt);
-                        }
-                        return Err(crate::StoreError::UpgradeRequired);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(crate::StoreError::Io),
-                }
-            }
             let zvec = native.join(crate::vector_index::VECTOR_INDEX_DIR);
             match std::fs::symlink_metadata(&zvec) {
                 Ok(_) => {
@@ -70,20 +47,6 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => return Err(crate::StoreError::Io),
     };
-    if !crate::JournalWriter::store_database_exists(data_dir)? {
-        for table in [
-            crate::JOURNAL_TABLE,
-            crate::OBJECTS_TABLE,
-            crate::RELATIONS_TABLE,
-            crate::SEARCH_TABLE,
-        ] {
-            match std::fs::symlink_metadata(data_dir.join(format!("{table}.lance"))) {
-                Ok(_) => return Err(crate::StoreError::UpgradeRequired),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(crate::StoreError::Io),
-            }
-        }
-    }
     if container_missing {
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -218,8 +181,8 @@ fn validate_read_path(data_dir: &Path, identity: &BoundIdentity) -> Result<(), c
 
 /// Shared read side of one store. It owns the permit budget (at most two
 /// short read-only connections), the maintenance fence real readers drain
-/// through and the one Lance search connection the writer published. There is
-/// deliberately no reader actor, registry or per-session pool.
+/// through and the shared SQLite + lazy Zvec read handles published by the
+/// writer. There is deliberately no reader actor, registry or per-session pool.
 #[derive(Clone)]
 pub struct StoreReadHandle {
     inner: Arc<ReadHandleInner>,

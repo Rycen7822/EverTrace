@@ -23,17 +23,6 @@ pub fn advance_object_checkpoint(data_dir: &Path) -> Result<(), crate::StoreErro
         .advance_object_checkpoint_for_test()
 }
 
-/// Materialize one valid pre-upgrade v3 layout (`store/evertrace.sqlite` with
-/// `USER_VERSION = 2` + opaque `store/evertrace_search.lance/` directory) from
-/// already-persisted logical journal rows so cross-crate package and
-/// maintenance tests can exercise the zero-Lance offline v3 -> v4 converter.
-pub fn write_v3_conversion_fixture(
-    data_dir: &Path,
-    rows: &[crate::JournalRow],
-) -> Result<(), crate::StoreError> {
-    crate::sqlite_state::write_v3_sqlite_fixture(data_dir, rows)
-}
-
 pub const PROBE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

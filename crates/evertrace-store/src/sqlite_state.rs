@@ -39,11 +39,8 @@ const WAL_FILE_SUFFIX: &str = "-wal";
 const SHM_FILE_SUFFIX: &str = "-shm";
 /// "EVSJ" identifies this physical format in the SQLite header.
 const APPLICATION_ID: i64 = 0x4556_534A;
-/// Physical header of this layout. Version 1 (isolated component gate) and
-/// version 2 (SQLite + Lance search) require the explicit offline converter,
-/// never a silent in-place upgrade.
+/// Physical header of the current SQLite FTS5 + lazy Zvec store layout.
 pub(crate) const USER_VERSION: i64 = 3;
-pub(crate) const LEGACY_V2_USER_VERSION: i64 = 2;
 /// One writer owns this connection. Unexpected contention must not consume
 /// the product's shared two-second request deadline in a hidden SQLite wait.
 const BUSY_TIMEOUT: Duration = Duration::ZERO;
@@ -327,6 +324,7 @@ struct Faults {
 impl SqliteState {
     /// Open (or create) the single physical database below `data_dir/store`.
     /// The caller must already own the store directory and writer lock.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn open(data_dir: &Path) -> Result<Self, StoreError> {
         Self::open_for_writer(data_dir).map(|(state, _)| state)
     }
@@ -356,15 +354,6 @@ impl SqliteState {
             Err(_) => return Err(StoreError::Io),
         }
         Self::open_in(directory_path)
-    }
-
-    /// Open (or create) the single physical database directly in an isolated
-    /// native directory. The offline converter uses this for a candidate whose
-    /// directory itself is the native store; no parent state root is involved.
-    pub(crate) fn open_native(native_dir: &Path) -> Result<Self, StoreError> {
-        let metadata = fs::symlink_metadata(native_dir).map_err(|_| StoreError::Io)?;
-        validate_directory_metadata(&metadata)?;
-        Self::open_in(native_dir.to_owned()).map(|(state, _)| state)
     }
 
     fn open_in(directory_path: PathBuf) -> Result<(Self, StartupSqliteState), StoreError> {
@@ -435,16 +424,8 @@ impl SqliteState {
                     return Err(StoreError::StoreCorrupt);
                 }
                 fresh_file = true;
-            } else {
-                if application_id != APPLICATION_ID {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                if user_version == 1 || user_version == LEGACY_V2_USER_VERSION {
-                    return Err(StoreError::UpgradeRequired);
-                }
-                if user_version != USER_VERSION {
-                    return Err(StoreError::StoreCorrupt);
-                }
+            } else if application_id != APPLICATION_ID || user_version != USER_VERSION {
+                return Err(StoreError::StoreCorrupt);
             }
         }
         connection
@@ -2313,15 +2294,6 @@ pub(crate) struct VerifiedSqliteState {
     pub(crate) search_checkpoint: (u64, u64),
 }
 
-/// Validated physical contents of a retired v3 store (`USER_VERSION == 2`
-/// SQLite database without `search_rows`/`search_fts`). Used by the zero-Lance
-/// offline converter and v3 backup verifier.
-pub(crate) struct VerifiedLegacyV2State {
-    pub(crate) rows: Vec<JournalRow>,
-    pub(crate) object_checkpoint: (u64, u64),
-    pub(crate) relation_checkpoint: (u64, u64),
-}
-
 fn open_immutable_connection(
     native_dir: &Path,
     require_no_sidecars: bool,
@@ -2441,61 +2413,16 @@ pub(crate) fn verify_store_database(native_dir: &Path) -> Result<VerifiedSqliteS
     })
 }
 
-/// Read-only verification of a retired v3 (`USER_VERSION == 2`) SQLite store
-/// database. Requires no LanceDB dependency; used for offline v3 -> v4 upgrade
-/// and historical v3 backup verification.
-pub(crate) fn verify_legacy_v2_database(
-    native_dir: &Path,
-    require_no_sidecars: bool,
-) -> Result<VerifiedLegacyV2State, StoreError> {
-    let connection = open_immutable_connection(native_dir, require_no_sidecars)?;
-    let application_id: i64 = connection
-        .pragma_query_value(None, "application_id", |row| row.get(0))
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let user_version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if application_id != APPLICATION_ID || user_version != LEGACY_V2_USER_VERSION {
-        return Err(StoreError::StoreCorrupt);
-    }
-    validate_legacy_v2_schema(&connection)?;
-    let rows = read_all_rows(&connection)?;
-    validate_journal_rows(&rows)?;
-    let objects = read_object_rows(&connection)?;
-    let object_checkpoint = object_checkpoint_from_rows(&objects)?;
-    let relations = read_relation_rows(&connection)?;
-    let relation_checkpoint = if relations.is_empty() {
-        (0, 0)
-    } else {
-        let row = relations
-            .iter()
-            .find(|row| row.row_id == RELATIONS_CHECKPOINT_ID)
-            .ok_or(StoreError::StoreCorrupt)?;
-        (row.source_event_seq, row.projection_generation)
-    };
-    Ok(VerifiedLegacyV2State {
-        rows,
-        object_checkpoint,
-        relation_checkpoint,
-    })
-}
-
 /// Validate the physical header on a short read-only connection before using
-/// it; a foreign or old isolated file must never be read as this layout.
+/// it; a foreign or mismatched file must never be read as this layout.
 pub(crate) fn validate_read_header(connection: &Connection) -> Result<(), StoreError> {
     let application_id: i64 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(|_| StoreError::StoreCorrupt)?;
-    if application_id != APPLICATION_ID {
-        return Err(StoreError::StoreCorrupt);
-    }
     let user_version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| StoreError::StoreCorrupt)?;
-    if user_version == 1 || user_version == LEGACY_V2_USER_VERSION {
-        return Err(StoreError::UpgradeRequired);
-    }
-    if user_version != USER_VERSION {
+    if application_id != APPLICATION_ID || user_version != USER_VERSION {
         return Err(StoreError::StoreCorrupt);
     }
     Ok(())
@@ -4080,154 +4007,6 @@ fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_legacy_v2_schema(connection: &Connection) -> Result<(), StoreError> {
-    for (name, expected) in [
-        ("journal_events", CREATE_JOURNAL_TABLE),
-        ("object_rows", CREATE_OBJECTS_TABLE),
-        ("relation_rows", CREATE_RELATIONS_TABLE),
-    ] {
-        let schema: String = connection
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
-                params![name],
-                |row| row.get(0),
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        if schema != expected {
-            return Err(StoreError::StoreCorrupt);
-        }
-    }
-    let unexpected: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN ('journal_events', 'object_rows', 'relation_rows'))",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if unexpected {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(())
-}
-
-/// Test-only helper to materialize a valid v3 physical store (`evertrace.sqlite`
-/// `USER_VERSION = 2` with journal/objects/relations + opaque `evertrace_search.lance/`
-/// directory) for offline v3 -> v4 upgrade and rollback tests without LanceDB.
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn write_v3_sqlite_fixture(
-    data_dir: &Path,
-    rows: &[JournalRow],
-) -> Result<(), StoreError> {
-    validate_journal_rows(rows)?;
-    let native = crate::connection::native_root(data_dir);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&native)
-        .map_err(|_| StoreError::Io)?;
-    fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).map_err(|_| StoreError::Io)?;
-    let path = native.join(SQLITE_FILE_NAME);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|_| StoreError::Io)?;
-    let connection = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| StoreError::Io)?;
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .map_err(|_| StoreError::Io)?;
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .map_err(|_| StoreError::Io)?;
-    {
-        let tx = connection
-            .unchecked_transaction()
-            .map_err(|_| StoreError::Io)?;
-        tx.pragma_update(None, "application_id", APPLICATION_ID)
-            .map_err(|_| StoreError::Io)?;
-        tx.pragma_update(None, "user_version", LEGACY_V2_USER_VERSION)
-            .map_err(|_| StoreError::Io)?;
-        tx.execute(CREATE_JOURNAL_TABLE, [])
-            .map_err(|_| StoreError::Io)?;
-        tx.execute(CREATE_OBJECTS_TABLE, [])
-            .map_err(|_| StoreError::Io)?;
-        tx.execute(CREATE_RELATIONS_TABLE, [])
-            .map_err(|_| StoreError::Io)?;
-        for row in rows {
-            tx.execute(
-                INSERT_EVENT,
-                params![
-                    row.seq.to_be_bytes().as_slice(),
-                    row.event_id,
-                    row.command_id.to_string(),
-                    row.command_hash.as_slice(),
-                    i64::from(row.ordinal),
-                    i64::from(row.command_event_count),
-                    row.event_type,
-                    row.record_class.as_str(),
-                    row.object_family.map(ObjectFamily::as_str),
-                    row.object_id,
-                    row.revision_id,
-                    row.scope.project_id,
-                    row.scope.repository_id,
-                    row.scope.worktree_id,
-                    row.scope.task_id,
-                    row.scope.workstream_id,
-                    row.scope.session_id,
-                    row.scope.execution_lane_id,
-                    row.occurred_at_us,
-                    row.ingested_at_us,
-                    row.source_kind.as_str(),
-                    row.source_ref_json,
-                    i64::from(row.payload_schema),
-                    row.payload_json,
-                    row.content_hash.as_slice(),
-                    row.causation_id,
-                    row.correlation_id,
-                    row.effective_config_hash.as_slice(),
-                    row.algorithm_revision,
-                ],
-            )
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        }
-        let objects = crate::projections::reduce_journal(rows)?;
-        for row in &objects.rows {
-            upsert_object_row(&tx, row)?;
-        }
-        let derived = crate::query::derive_l0002_projections(&objects)?;
-        for row in &derived.relations {
-            upsert_relation_row(&tx, row)?;
-        }
-        tx.commit().map_err(|_| StoreError::Io)?;
-    }
-    let _: (i64, i64, i64) = connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .map_err(|_| StoreError::Io)?;
-    connection.close().map_err(|_| StoreError::Io)?;
-    let lance_dir = native.join(format!("{}.lance", crate::SEARCH_TABLE));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&lance_dir)
-        .map_err(|_| StoreError::Io)?;
-    let mut marker = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(lance_dir.join("_legacy_v3.marker"))
-        .map_err(|_| StoreError::Io)?;
-    io::Write::write_all(&mut marker, b"v3-lance-search-placeholder")
-        .map_err(|_| StoreError::Io)?;
-    marker.sync_all().map_err(|_| StoreError::Io)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs::Permissions, os::unix::fs::symlink};
@@ -4630,7 +4409,7 @@ mod tests {
         fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             SqliteState::open(&data_dir).err(),
-            Some(StoreError::UpgradeRequired)
+            Some(StoreError::StoreCorrupt)
         );
     }
 

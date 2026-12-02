@@ -2264,14 +2264,10 @@ pub enum StoreError {
     StoreCorrupt,
     #[error("store migration failed")]
     Migration,
-    #[error("existing native store requires offline evertrace --upgrade")]
-    UpgradeRequired,
     #[error("store projection failed")]
     Projection,
     #[error("store serialization failed")]
     Serialization,
-    #[error("store Arrow operation failed")]
-    Arrow,
     #[error("store search engine operation failed")]
     SearchEngine,
     #[error("store I/O operation failed")]

@@ -17,10 +17,7 @@ use crate::{
         prepare_command,
     },
     connection::StoreReadHandle,
-    journal::{
-        JournalRow, replay_outcome, rows_for_append, validate_complete_command,
-        validate_journal_rows,
-    },
+    journal::{replay_outcome, rows_for_append, validate_complete_command},
     migrations::{L0002, MigrationOutcome},
     objects::{ObjectRow, checkpoint_from_rows},
     projections::{
@@ -972,8 +969,6 @@ impl JournalWriter {
         readers: StoreReadHandle,
     ) -> Result<Self, StoreError> {
         let data_dir = lock.data_dir().to_owned();
-        crate::restore::reject_retained_upgrade_candidate(&data_dir)
-            .map_err(|_| StoreError::UpgradeRequired)?;
         crate::connection::prepare_native_root(&data_dir)?;
         lock.validate_held()?;
         Self::open_on_sqlite(lock, &data_dir, readers).await
@@ -3611,7 +3606,6 @@ impl ClosedJournalWriter {
             backup_job_id,
             &snapshot,
             table_states,
-            crate::backup::BackupShape::Current,
             boundary,
         )
         .and_then(crate::backup::stage_backup);
@@ -3683,159 +3677,6 @@ impl ClosedJournalWriter {
         drop(self.guard.take());
         Ok(writer)
     }
-}
-
-/// The retired physical layouts accepted by the one-shot offline converter.
-/// The caller owns the candidate custody and the original sibling lock; this
-/// type never grants access to a live store.
-pub(crate) enum LegacyCandidate {
-    /// `<root>/store/` is the native directory (offline restore copy layout).
-    StateRoot(PathBuf),
-    /// The directory itself is the native directory (upgrade candidate).
-    Native(PathBuf),
-}
-
-impl LegacyCandidate {
-    fn open_state(&self) -> Result<SqliteState, StoreError> {
-        match self {
-            Self::StateRoot(root) => SqliteState::open(root),
-            Self::Native(native) => SqliteState::open_native(native),
-        }
-    }
-
-    fn native_dir(&self) -> PathBuf {
-        match self {
-            Self::StateRoot(root) => crate::connection::native_root(root),
-            Self::Native(native) => native.clone(),
-        }
-    }
-}
-
-/// Import one already-validated retired journal into a fresh candidate v4
-/// SQLite database (`USER_VERSION = 3` with FTS5), removing the copied v3
-/// database and `evertrace_search.lance/` directory first, then run L0002
-/// derivation deterministically with zero LanceDB dependency.
-pub(crate) async fn bootstrap_legacy_candidate(
-    candidate: &LegacyCandidate,
-    custody: &evertrace_capture::ConfinedRoot,
-    rows: &[JournalRow],
-) -> Result<(), StoreError> {
-    validate_journal_rows(rows)?;
-    let batches = ordered_legacy_commands(rows)?;
-    JournalAdmissionState::from_journal_rows(rows)?;
-    let native = candidate.native_dir();
-    retire_legacy_tables(&native, custody)?;
-    let mut state = candidate.open_state()?;
-    for batch in &batches {
-        state.append_command_rows(batch)?;
-    }
-    if state.rows()? != rows {
-        return Err(StoreError::StoreCorrupt);
-    }
-    let handle = state.handle();
-    crate::migrations::L0002::apply(&handle).await?;
-    let mut state = Arc::try_unwrap(handle)
-        .map_err(|_| StoreError::Io)?
-        .into_inner()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if !state.has_open_connection() || !state.checkpoint_and_close()? {
-        return Err(StoreError::Io);
-    }
-    Ok(())
-}
-
-fn ordered_legacy_commands(rows: &[JournalRow]) -> Result<Vec<Vec<JournalRow>>, StoreError> {
-    let mut by_command: BTreeMap<evertrace_domain::ids::CommandId, Vec<&JournalRow>> =
-        BTreeMap::new();
-    for row in rows {
-        by_command.entry(row.command_id).or_default().push(row);
-    }
-    let mut batches = Vec::with_capacity(by_command.len());
-    for mut batch in by_command.into_values() {
-        batch.sort_by_key(|row| row.ordinal);
-        let first = batch
-            .first()
-            .map(|row| row.seq)
-            .ok_or(StoreError::StoreCorrupt)?;
-        if batch
-            .iter()
-            .enumerate()
-            .any(|(index, row)| row.seq != first + index as u64)
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        batches.push(batch.into_iter().cloned().collect::<Vec<_>>());
-    }
-    batches.sort_by_key(|batch| batch.first().map(|row| row.seq).unwrap_or(0));
-    Ok(batches)
-}
-
-/// Remove only the retired v3 files/directories copied into this candidate
-/// (`evertrace.sqlite` + optional sidecars + `evertrace_search.lance`). Every
-/// path is revalidated through its own held directory; nothing is guessed.
-fn retire_legacy_tables(
-    native: &Path,
-    custody: &evertrace_capture::ConfinedRoot,
-) -> Result<(), StoreError> {
-    custody
-        .revalidate_stable()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    for suffix in ["", "-wal", "-shm"] {
-        let sqlite = native.join(format!("{}{suffix}", crate::sqlite_state::SQLITE_FILE_NAME));
-        match std::fs::symlink_metadata(&sqlite) {
-            Ok(metadata) => {
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                std::fs::remove_file(&sqlite).map_err(|_| StoreError::Io)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(StoreError::Io),
-        }
-    }
-    for name in [
-        crate::JOURNAL_TABLE,
-        crate::OBJECTS_TABLE,
-        crate::RELATIONS_TABLE,
-        crate::SEARCH_TABLE,
-    ] {
-        let path = native.join(format!("{name}.lance"));
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                let table = evertrace_capture::ConfinedRoot::open_owned_private(&path)
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                table
-                    .revalidate_stable()
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                let held = table.proc_cwd_path().map_err(|_| StoreError::Io)?;
-                for entry in std::fs::read_dir(&held).map_err(|_| StoreError::Io)? {
-                    let entry = entry.map_err(|_| StoreError::Io)?;
-                    let metadata =
-                        std::fs::symlink_metadata(entry.path()).map_err(|_| StoreError::Io)?;
-                    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                        std::fs::remove_dir_all(entry.path()).map_err(|_| StoreError::Io)?;
-                    } else {
-                        std::fs::remove_file(entry.path()).map_err(|_| StoreError::Io)?;
-                    }
-                }
-                std::fs::remove_dir(&path).map_err(|_| StoreError::Io)?;
-                File::open(native)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(|_| StoreError::Io)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(StoreError::Io),
-        }
-    }
-    File::open(native)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| StoreError::Io)?;
-    custody
-        .revalidate_stable()
-        .map_err(|_| StoreError::StoreCorrupt)
 }
 
 pub(crate) fn journal_profile(
@@ -3979,10 +3820,10 @@ mod tests {
         SourceCloseReconciliation, reduce_journal,
     };
 
-    /// The single SQLite state replaces the former Lance journal. This view
-    /// mirrors `StartupJournal`: it binds the validated rows to the observed
-    /// physical journal epoch and revalidates identity, structural
-    /// completeness and (when required) admission on refresh.
+    /// Test helper mirroring the startup journal view over SQLite: it binds
+    /// validated rows to the observed physical journal epoch and revalidates
+    /// identity, structural completeness and (when required) admission on
+    /// refresh.
     struct StartupJournal {
         sqlite: SqliteHandle,
         rows: Vec<crate::JournalRow>,

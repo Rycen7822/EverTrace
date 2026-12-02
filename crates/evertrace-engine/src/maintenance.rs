@@ -188,24 +188,15 @@ pub(crate) fn freeze_hook_backup(
 /// Uses no daemon, worker, provider or host-installation side effect.
 pub async fn upgrade_offline(
     data_dir: &Path,
-    config_path: &Path,
 ) -> Result<evertrace_store::restore::NativeUpgradeOutcome, evertrace_store::restore::RestoreError>
 {
-    evertrace_store::restore::upgrade_native(
-        data_dir,
-        config_path,
-        || freeze_hook_backup(data_dir),
-        verify_hook_backup_assets,
-    )
-    .await
+    evertrace_store::restore::upgrade_native(data_dir).await
 }
 
 pub struct PackageUpgradeCheck {
     pub backup: std::path::PathBuf,
     pub migrated: bool,
     pub generation: Option<u64>,
-    /// A private native candidate was prepared for this check; it is discarded
-    /// unless publication was explicitly requested and completed.
     pub native_prepared: bool,
     pub materials_validated: bool,
     pub candidate_native_verified: bool,
@@ -215,7 +206,6 @@ pub struct PackageUpgradeCheck {
     pub service_running: Option<bool>,
     pub service_error: bool,
     pub service_recovery: Option<&'static str>,
-    pub retained_native: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -424,7 +414,7 @@ where
     G: Fn(std::path::PathBuf, crate::HostCanaryRequest) -> Run,
     Run: std::future::Future<Output = Option<crate::HostCanaryDiagnostic>>,
 {
-    use evertrace_store::restore::{NativeUpgradePreparation, RestoreError};
+    use evertrace_store::restore::RestoreError;
     let (package, systemctl) = package_mode;
     let (live_host, canary) = live;
     if systemctl.is_some() && live_host.is_none() {
@@ -484,70 +474,30 @@ where
     let preflight_original_ok = preflight.revalidate_original().is_ok();
     let result: Result<PackageUpgradeCheck, RestoreError> = async {
         let generation = preflight.generation();
-        let preparation = evertrace_store::restore::prepare_native_upgrade(
-            data_dir,
-            config_path,
-            || freeze_hook_backup(data_dir),
-            verify_hook_backup_assets,
-        )
-        .await;
-        let preparation = match preparation {
-            Ok(value) => value,
-            Err(error) => {
-                may_resume = preflight.revalidate_original().is_ok();
-                return Err(error);
-            }
-        };
-        let (mut prepared, mut retained_native) = match preparation {
-            NativeUpgradePreparation::Prepared(prepared) => (Some(prepared), Vec::new()),
-            NativeUpgradePreparation::Unchanged(outcome) => (
-                None,
-                match outcome {
-                    evertrace_store::restore::NativeUpgradeOutcome::Noop { retained_native } => {
-                        retained_native
-                    }
-                    evertrace_store::restore::NativeUpgradeOutcome::Empty => Vec::new(),
-                    evertrace_store::restore::NativeUpgradeOutcome::Published {
-                        retained_native,
-                        ..
-                    } => retained_native,
-                },
-            ),
-        };
-        // A retired layout was already converted into a private native-only
-        // candidate with its published v2 backup; a current store completes
-        // normal projection recovery and remains in place. Package materials
-        // live in their own scratch root and never pollute the candidate.
+        if let Err(error) = evertrace_store::restore::upgrade_native(data_dir).await {
+            may_resume = preflight.revalidate_original().is_ok();
+            return Err(error);
+        }
         let mut scratch = match PackageCheckScratch::create(data_dir) {
             Ok(scratch) => scratch,
             Err(error) => {
-                if let Some(prepared) = prepared.take() {
-                    prepared.discard()?;
-                }
                 may_resume = preflight.revalidate_original().is_ok();
                 return Err(error);
             }
         };
-        let mut check_lock = None;
-        let native_prepared = prepared.is_some();
-        let (native, cas, backup, migrated) = if let Some(prepared) = prepared.as_ref() {
-            (
-                prepared.path().to_owned(),
-                prepared.backup().join("cas"),
-                prepared.backup().to_owned(),
-                prepared.migrated(),
-            )
-        } else {
-            let native = evertrace_store::connection::native_root(data_dir);
-            let cas = data_dir.join("cas");
-            // The check still mints a verified pre-upgrade backup of the
-            // current store even though the native itself is not republished;
-            // restore authority comes from that backup.
-            let (backup, _backup_summary, closed) =
-                create_check_backup(data_dir, config_path).await?;
-            check_lock = Some(closed);
-            (native, cas, backup, false)
-        };
+        let native = evertrace_store::connection::native_root(data_dir);
+        let cas = data_dir.join("cas");
+        // Mint a verified pre-upgrade backup of the current v4 store; restore
+        // authority comes from that backup.
+        let (backup, _backup_summary, closed) =
+            match create_check_backup(data_dir, config_path).await {
+                Ok(value) => value,
+                Err(error) => {
+                    may_resume = preflight.revalidate_original().is_ok();
+                    return Err(error);
+                }
+            };
+        let mut check_lock = Some(closed);
         let mut candidate_native_verified = false;
         let mut candidate_daemon_verified = false;
         let mut candidate_host = None;
@@ -605,114 +555,38 @@ where
                     cause: Box::new(RestoreError::Io),
                 }
             })?;
-            if let Some(prepared) = prepared.take() {
-                // The native candidate is published first, then package assets
-                // commit; any package failure rolls the native back before a
-                // semantic writer resumes.
-                let mut called = false;
-                let outcome = prepared
-                    .publish_package(|| {
-                        called = true;
-                        let Ok(_guard) = fence.exclusive() else {
-                            return evertrace_store::restore::PackagePublication::Uncertain;
-                        };
-                        match materials
-                            .commit(data_dir, &RuntimeSnapshot::snapshot_path(data_dir))
-                        {
-                            evertrace_codex::install::PackageCommit::Committed => {
-                                evertrace_store::restore::PackagePublication::Committed
-                            }
-                            evertrace_codex::install::PackageCommit::Restored
-                                if materials.discard_staged().is_ok() =>
-                            {
-                                evertrace_store::restore::PackagePublication::Restored
-                            }
-                            _ => evertrace_store::restore::PackagePublication::Uncertain,
-                        }
-                    })
-                    .await;
-                if !called
-                    && outcome.is_err()
-                    && !matches!(outcome, Err(RestoreError::NativePublicationUncertain { .. }))
-                {
+            let published = {
+                let Ok(_guard) = fence.exclusive() else {
+                    scratch.retain();
+                    return Err(RestoreError::ResidualCandidate {
+                        directory: scratch.path().to_owned(),
+                        cause: Box::new(RestoreError::Io),
+                    });
+                };
+                materials.commit(data_dir, &RuntimeSnapshot::snapshot_path(data_dir))
+            };
+            match published {
+                evertrace_codex::install::PackageCommit::Committed => {}
+                evertrace_codex::install::PackageCommit::Restored => {
                     materials.discard_staged().map_err(|_| {
                         RestoreError::ResidualCandidate {
                             directory: data_dir.to_owned(),
                             cause: Box::new(RestoreError::Io),
                         }
                     })?;
+                    may_resume = preflight_original_ok;
+                    return Err(RestoreError::Io);
                 }
-                let outcome = match outcome {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        if !matches!(
-                            error,
-                            RestoreError::NativePublicationUncertain { .. }
-                                | RestoreError::ResidualCandidate { .. }
-                        ) {
-                            may_resume = true;
-                        }
-                        return Err(error);
-                    }
-                };
-                retained_native = match outcome {
-                    evertrace_store::restore::NativeUpgradeOutcome::Published {
-                        retained_native,
-                        ..
-                    }
-                    | evertrace_store::restore::NativeUpgradeOutcome::Noop { retained_native } => {
-                        retained_native
-                    }
-                    evertrace_store::restore::NativeUpgradeOutcome::Empty => Vec::new(),
-                };
-            } else {
-                let published = {
-                    let Ok(_guard) = fence.exclusive() else {
-                        scratch.retain();
-                        return Err(RestoreError::ResidualCandidate {
-                            directory: scratch.path().to_owned(),
-                            cause: Box::new(RestoreError::Io),
-                        });
-                    };
-                    materials.commit(data_dir, &RuntimeSnapshot::snapshot_path(data_dir))
-                };
-                match published {
-                    evertrace_codex::install::PackageCommit::Committed => {}
-                    evertrace_codex::install::PackageCommit::Restored => {
-                        // The adapter rolled the package back to the previous
-                        // verified generation: an unpublished failure, never a
-                        // committed publication.
-                        materials.discard_staged().map_err(|_| {
-                            RestoreError::ResidualCandidate {
-                                directory: data_dir.to_owned(),
-                                cause: Box::new(RestoreError::Io),
-                            }
-                        })?;
-                        may_resume = preflight_original_ok;
-                        return Err(RestoreError::Io);
-                    }
-                    evertrace_codex::install::PackageCommit::Uncertain => {
-                        // An uncertain package commit may leave the registry or
-                        // a rollback still referencing the staged generation.
-                        // Never unlink assets that may be active or recoverable:
-                        // retain the scratch and return the typed uncertainty
-                        // without resuming the service.
-                        scratch.retain();
-                        return Err(RestoreError::NativePublicationUncertain {
-                            active: data_dir.to_owned(),
-                            preserved: scratch.path().to_owned(),
-                        });
-                    }
+                evertrace_codex::install::PackageCommit::Uncertain => {
+                    scratch.retain();
+                    return Err(RestoreError::NativePublicationUncertain {
+                        active: data_dir.to_owned(),
+                        preserved: scratch.path().to_owned(),
+                    });
                 }
             }
-            // Publication is complete: release the sibling lock before the
-            // daemon is asked to reopen the store.
             drop(check_lock.take());
-            let resumed = if !retained_native.is_empty() {
-                Err(evertrace_codex::install::InstallError::Io)
-            } else {
-                service.as_ref().expect("commit service").resume()
-            };
+            let resumed = service.as_ref().expect("commit service").resume();
             let mut service_running = resumed.as_ref().map_or(Some(false), |value| *value);
             let mut service_error = resumed.is_err();
             if service_running == Some(true) {
@@ -738,9 +612,9 @@ where
             scratch.cleanup()?;
             return Ok(PackageUpgradeCheck {
                 backup,
-                migrated,
+                migrated: false,
                 generation: Some(generation),
-                native_prepared,
+                native_prepared: false,
                 materials_validated: true,
                 candidate_native_verified,
                 candidate_daemon_verified,
@@ -749,14 +623,7 @@ where
                 service_running,
                 service_error,
                 service_recovery: None,
-                retained_native,
             });
-        }
-        // Check-only (or failed validation) disposes exactly this owned
-        // prepared candidate before any status is reported. An unknown residual
-        // is still an explicit error, never silently adopted or deleted.
-        if let Some(prepared) = prepared.take() {
-            prepared.discard()?;
         }
         // Failed checks dispose only this owned scratch candidate; any unknown
         // residual is an explicit error.
@@ -775,18 +642,17 @@ where
         may_resume = validation.is_ok();
         Ok(PackageUpgradeCheck {
             backup,
-            migrated,
+            migrated: false,
             generation: validation
                 .as_ref()
                 .ok()
                 .map(|materials| materials.generation),
-            native_prepared,
+            native_prepared: false,
             materials_validated: validation.is_ok(),
             candidate_native_verified,
             candidate_daemon_verified,
             candidate_host,
             published: false,
-            retained_native: Vec::new(),
             service_running: None,
             service_error: false,
             service_recovery: None,

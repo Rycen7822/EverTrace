@@ -1,8 +1,7 @@
 use std::{
-    collections::BTreeSet,
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     process::{Command, Stdio},
 };
 
@@ -2487,6 +2486,15 @@ async fn package_check_prepares_native_and_materials_without_publication() {
         fs::copy(paths.cli.parent().unwrap().join(name), package.join(name)).unwrap();
         fs::set_permissions(package.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let zvec_so = paths.cli.parent().unwrap().join("libzvec_c_api.so");
+    if zvec_so.is_file() {
+        fs::copy(&zvec_so, package.join("libzvec_c_api.so")).unwrap();
+        fs::set_permissions(
+            package.join("libzvec_c_api.so"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
     let materials_root = TempDir::new().unwrap();
     let preflight = evertrace_codex::install::preflight_package_check(
         &paths.data_root,
@@ -2631,9 +2639,7 @@ async fn package_check_prepares_native_and_materials_without_publication() {
             .to_string_lossy()
             .starts_with(".upgrade-")
     }));
-    upgrade_offline(&paths.data_root, &paths.config)
-        .await
-        .unwrap();
+    upgrade_offline(&paths.data_root).await.unwrap();
     let canonical = paths.data_root.join("store");
     let metadata = fs::metadata(&canonical).unwrap();
     let backups_before = fs::read_dir(paths.data_root.join("backups"))
@@ -2776,18 +2782,22 @@ async fn package_prepare_failure_restores_service_only_with_verified_old_side() 
         log=log.display(),unit=paths.unit.display(),stopped=stopped.display(),control=control.display()
     )).unwrap();
     fs::set_permissions(&paths.systemctl, fs::Permissions::from_mode(0o700)).unwrap();
-    // A retained legacy locator makes native preparation fail closed before any
-    // candidate or backup is created; the current store itself stays verifiable.
-    fs::write(paths.data_root.join("evertrace_journal.lance"), b"legacy").unwrap();
+    // A corrupt runtime snapshot makes backup preparation fail closed before
+    // any candidate daemon runs; the current store itself stays verifiable.
+    let runtime_path = RuntimeSnapshot::snapshot_path(&paths.data_root);
+    fs::write(&runtime_path, b"corrupt-runtime-snapshot").unwrap();
+    fs::set_permissions(&runtime_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let db_path = paths.data_root.join("store/evertrace.sqlite");
+    let saved_db = fs::read(&db_path).unwrap();
     for case in 0..4 {
         fs::write(&control, case.to_string()).unwrap();
         fs::write(&log, b"").unwrap();
         if stopped.exists() {
             fs::remove_file(&stopped).unwrap();
         }
-        let unknown = paths.data_root.join(".upgrade-unknown");
         if case == 1 {
-            fs::create_dir(&unknown).unwrap();
+            fs::write(&db_path, b"corrupt-sqlite").unwrap();
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
         }
         let error = match evertrace_engine::maintenance::package_upgrade(
             &paths.data_root,
@@ -2814,7 +2824,8 @@ async fn package_prepare_failure_restores_service_only_with_verified_old_side() 
         if case == 1 {
             assert!(error.contains("withheld_unverified_native"), "{error}");
             assert!(!calls.contains("--user start"));
-            fs::remove_dir(unknown).unwrap();
+            fs::write(&db_path, &saved_db).unwrap();
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
         } else {
             assert!(calls.contains("--user start"), "{calls}: {error}");
             assert!(
@@ -4414,314 +4425,6 @@ fn unsupported_host_and_bounded_service_probe_never_publish_wiring() {
     assert!(!paths.unit.exists());
 }
 
-fn cas_blob_names(data_root: &std::path::Path) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let blobs = data_root.join("cas/blobs");
-    let Ok(shards) = fs::read_dir(&blobs) else {
-        return names;
-    };
-    for shard in shards {
-        let shard = shard.unwrap();
-        for blob in fs::read_dir(shard.path()).unwrap() {
-            let blob = blob.unwrap();
-            names.insert(format!(
-                "blobs/{}/{}",
-                shard.file_name().to_string_lossy(),
-                blob.file_name().to_string_lossy()
-            ));
-        }
-    }
-    names
-}
-
-fn spool_file_bytes(data_root: &std::path::Path) -> BTreeSet<(String, Vec<u8>)> {
-    tree_bytes(&data_root.join("spool")).into_iter().collect()
-}
-
-/// A real built evertrace-hook must produce a durable CAS+spool record after the
-/// pre-upgrade backup boundary while the prepared native upgrade still holds its
-/// sibling lock. Publication keeps every durable input in place, and ordinary
-/// engine ingestion then commits the record exactly once across reopen.
-#[tokio::test]
-async fn real_hook_capture_during_prepared_native_upgrade_is_durable_and_ingests_once() {
-    use evertrace_capture::CasStore;
-    use evertrace_codex::install::StableLauncher;
-    use evertrace_store::{
-        backup::{BackupFrozenFile, BackupHookBoundary},
-        restore::{NativeUpgradeOutcome, NativeUpgradePreparation, PackagePublication},
-    };
-    let (_root, paths, _) = fixture();
-    install_offline(&paths, false).unwrap();
-
-    // A real current store gives the retired fixture a nonempty journal, then
-    // the same data root becomes a valid old canonical layout.
-    drop(JournalWriter::open(&paths.data_root).await.unwrap());
-    let rows = evertrace_store::StoreReadHandle::open_read_only(&paths.data_root)
-        .await
-        .unwrap()
-        .journal_rows()
-        .await
-        .unwrap();
-    assert!(!rows.is_empty());
-    fs::remove_dir_all(paths.data_root.join("store")).unwrap();
-    evertrace_store::test_support::write_v3_conversion_fixture(&paths.data_root, &rows).unwrap();
-    CasStore::open(paths.data_root.join("cas")).unwrap();
-    evertrace_capture::DeviceKeyStore::new(paths.data_root.join("keys"))
-        .load_or_create()
-        .unwrap();
-    fs::create_dir_all(paths.data_root.join("spool")).unwrap();
-    fs::set_permissions(
-        paths.data_root.join("spool"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-
-    let identity = |path: &std::path::Path| {
-        let metadata = fs::symlink_metadata(path).unwrap();
-        (metadata.dev(), metadata.ino())
-    };
-    let watched = [
-        paths.data_root.clone(),
-        paths.data_root.join("cas"),
-        paths.data_root.join("spool"),
-        paths.data_root.join("keys"),
-        RuntimeSnapshot::snapshot_path(&paths.data_root),
-        paths.data_root.join("hook-v1"),
-        paths.data_root.join("hooks/generations/1/evertrace-hook"),
-    ];
-    let watched_before = watched
-        .iter()
-        .map(|path| identity(path))
-        .collect::<Vec<_>>();
-    let cas_before = cas_blob_names(&paths.data_root);
-    let spool_before = spool_file_bytes(&paths.data_root);
-
-    let freeze = || {
-        StableLauncher::freeze_backup_snapshot(&paths.data_root)
-            .map(|snapshot| BackupHookBoundary {
-                current_generation: snapshot.current_generation,
-                retained_generations: snapshot.retained_generations,
-                pin_count: snapshot.pin_count,
-                pinned_generation_count: snapshot.pinned_generation_count,
-                files: snapshot
-                    .files
-                    .into_iter()
-                    .map(|file| BackupFrozenFile {
-                        directories: file.directories,
-                        source: file.source,
-                        relative_path: file.relative_path,
-                        device: file.device,
-                        inode: file.inode,
-                        length: file.length,
-                        modified_seconds: file.modified_seconds,
-                        modified_nanoseconds: file.modified_nanoseconds,
-                        changed_seconds: file.changed_seconds,
-                        changed_nanoseconds: file.changed_nanoseconds,
-                    })
-                    .collect(),
-            })
-            .map_err(|_| evertrace_store::BackupError::Io)
-    };
-    let prepared = evertrace_store::restore::prepare_native_upgrade(
-        &paths.data_root,
-        &paths.config,
-        freeze,
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
-    let NativeUpgradePreparation::Prepared(prepared) = prepared else {
-        panic!("a retired canonical layout must prepare a conversion")
-    };
-    let backup = prepared.backup().to_owned();
-
-    // The real installed hook records a durable frame while the prepared
-    // upgrade still holds the sibling writer lock.
-    let native = serde_json::json!({"cwd": paths.data_root, "hook_event_name":"PreToolUse", "model":"test", "permission_mode":"default", "session_id":"native-upgrade-hook", "tool_input":{"command":"true"}, "tool_name":"Bash", "tool_use_id":"upgrade-one", "transcript_path":null, "turn_id":"upgrade-turn"});
-    let started = std::time::Instant::now();
-    let mut hook = Command::new(paths.data_root.join("hook-v1"))
-        .arg("--launcher-root")
-        .arg(&paths.data_root)
-        .current_dir(&paths.data_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    hook.stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&native).unwrap())
-        .unwrap();
-    let output = hook.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "real hook must exit zero: {output:?}"
-    );
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "hook capture must stay inside its original 2s budget"
-    );
-    let cas_after = cas_blob_names(&paths.data_root);
-    let added = cas_after
-        .difference(&cas_before)
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(
-        added.len(),
-        1,
-        "the real hook must durably add exactly one CAS blob: {added:?}"
-    );
-    assert!(paths.data_root.join("cas").join(&added[0]).is_file());
-    // The post-boundary record must not be part of the pre-upgrade backup.
-    assert!(!backup.join("cas").join(&added[0]).exists());
-    let spool_after = spool_file_bytes(&paths.data_root);
-    assert!(
-        spool_after.len() > spool_before.len(),
-        "the real hook must durably append a spool frame"
-    );
-    for entry in &spool_before {
-        assert!(
-            spool_after.contains(entry),
-            "pre-boundary spool record vanished"
-        );
-    }
-
-    let outcome = prepared
-        .publish_package(|| PackagePublication::Committed)
-        .await
-        .unwrap();
-    assert!(matches!(outcome, NativeUpgradeOutcome::Published { .. }));
-    for (path, before) in watched.iter().zip(watched_before) {
-        assert_eq!(identity(path), before, "{}", path.display());
-    }
-    assert!(cas_blob_names(&paths.data_root).contains(&added[0]));
-    assert_eq!(spool_file_bytes(&paths.data_root), spool_after);
-
-    // Ordinary engine ingestion fully commits and projects the record, and a
-    // reopen plus retry replays it without duplicating a row.
-    let effective =
-        EffectiveConfig::parse_toml(&fs::read_to_string(&paths.config).unwrap()).unwrap();
-    let runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&paths.data_root)).unwrap();
-    let writer = evertrace_engine::open_writer(&paths.data_root)
-        .await
-        .unwrap();
-    let (handle, actor) = spawn_writer(writer, 8).unwrap();
-    let first = EvidenceIngestor::new(
-        runtime.clone(),
-        handle.clone(),
-        effective.hash(),
-        "native-upgrade-hook-v1",
-    )
-    .unwrap()
-    .drain_once()
-    .await
-    .unwrap();
-    assert!(first.committed_frames >= 1, "{first:?}");
-    let committed = handle.read_handle().journal_rows().await.unwrap();
-    let receipt_rows = committed
-        .iter()
-        .filter(|row| {
-            row.payload().ok().is_some_and(|payload| {
-                matches!(
-                    payload,
-                    JournalPayload::SourceReceiptRecorded(receipt)
-                        if receipt.source_session_ref == "native-upgrade-hook"
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(receipt_rows.len(), 1, "exactly one receipt row expected");
-    let command_id = receipt_rows[0].command_id;
-    assert!(committed.iter().any(|row| {
-        row.command_id == command_id
-            && row.payload().ok().is_some_and(|payload| {
-                matches!(payload, JournalPayload::SourceObservationRecorded(_))
-            })
-    }));
-    handle.shutdown().await.unwrap();
-    actor.await.unwrap().unwrap();
-
-    let writer = evertrace_engine::open_writer(&paths.data_root)
-        .await
-        .unwrap();
-    let (handle, actor) = spawn_writer(writer, 8).unwrap();
-    EvidenceIngestor::new(
-        runtime,
-        handle.clone(),
-        effective.hash(),
-        "native-upgrade-hook-v1",
-    )
-    .unwrap()
-    .drain_once()
-    .await
-    .unwrap();
-    let replayed = handle.read_handle().journal_rows().await.unwrap();
-    assert_eq!(replayed, committed, "retry after reopen must not duplicate");
-    handle.shutdown().await.unwrap();
-    actor.await.unwrap().unwrap();
-}
-
-fn tree_bytes(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    fn visit(root: &std::path::Path, path: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
-        let Ok(entries) = fs::read_dir(path) else {
-            return;
-        };
-        for entry in entries {
-            let entry = entry.unwrap();
-            let metadata = fs::symlink_metadata(entry.path()).unwrap();
-            if metadata.is_dir() {
-                visit(root, &entry.path(), out);
-            } else {
-                out.push((
-                    entry
-                        .path()
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                    fs::read(entry.path()).unwrap(),
-                ));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    visit(root, root, &mut out);
-    out.sort();
-    out
-}
-
-async fn retired_live_fixture() -> (
-    TempDir,
-    ManagedInstallPaths,
-    EffectiveConfig,
-    Vec<evertrace_store::JournalRow>,
-) {
-    let (root, paths, config) = fixture();
-    install_offline(&paths, false).unwrap();
-    drop(JournalWriter::open(&paths.data_root).await.unwrap());
-    let rows = evertrace_store::StoreReadHandle::open_read_only(&paths.data_root)
-        .await
-        .unwrap()
-        .journal_rows()
-        .await
-        .unwrap();
-    assert!(!rows.is_empty());
-    fs::remove_dir_all(paths.data_root.join("store")).unwrap();
-    evertrace_store::test_support::write_v3_conversion_fixture(&paths.data_root, &rows).unwrap();
-    evertrace_capture::CasStore::open(paths.data_root.join("cas")).unwrap();
-    evertrace_capture::DeviceKeyStore::new(paths.data_root.join("keys"))
-        .load_or_create()
-        .unwrap();
-    fs::create_dir_all(paths.data_root.join("spool")).unwrap();
-    fs::set_permissions(
-        paths.data_root.join("spool"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    (root, paths, config, rows)
-}
-
 fn next_package(root: &std::path::Path, paths: &ManagedInstallPaths) -> std::path::PathBuf {
     let package = root.join("next-package");
     fs::create_dir(&package).unwrap();
@@ -4749,24 +4452,6 @@ fn active_systemctl(paths: &ManagedInstallPaths, root: &std::path::Path) {
         &paths.systemctl,
         format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\nshift\ncase \"$1\" in\nshow) echo '{unit}';;\nis-enabled) echo enabled;;\nis-active) if [ -f '{stopped}' ]; then echo inactive; else echo active; fi;;\ndisable) touch '{stopped}';;\n*) exit 0;;\nesac\n",
-            log = log.display(),
-            unit = paths.unit.display(),
-            stopped = stopped.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&paths.systemctl, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-/// Fake user service whose `disable --now` fails so quiesce must recover the
-/// still-active previous service after verifying the untouched old side.
-fn failing_disable_systemctl(paths: &ManagedInstallPaths, root: &std::path::Path) {
-    let log = root.join("systemctl.log");
-    let stopped = root.join("systemctl-stopped");
-    fs::write(
-        &paths.systemctl,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{log}'\nshift\ncase \"$1\" in\nshow) echo '{unit}';;\nis-enabled) echo enabled;;\nis-active) if [ -f '{stopped}' ]; then echo inactive; else echo active; fi;;\ndisable) exit 1;;\n*) exit 0;;\nesac\n",
             log = log.display(),
             unit = paths.unit.display(),
             stopped = stopped.display()
@@ -4857,234 +4542,10 @@ async fn real_candidate_scope(
     Some((check_id, generation))
 }
 
-fn retired_table_bytes(data_root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    let store = data_root.join("store");
-    let mut entries = vec![(
-        "evertrace.sqlite".to_owned(),
-        fs::read(store.join("evertrace.sqlite")).unwrap(),
-    )];
-    entries.extend(
-        tree_bytes(&store.join(format!("{}.lance", evertrace_store::SEARCH_TABLE)))
-            .into_iter()
-            .map(|(relative, bytes)| {
-                (
-                    format!("{}.lance/{relative}", evertrace_store::SEARCH_TABLE),
-                    bytes,
-                )
-            }),
-    );
-    entries
-}
-
 fn upgrade_request(paths: &ManagedInstallPaths) -> evertrace_engine::HostCanaryRequest {
     evertrace_engine::HostCanaryRequest {
         host_executable: paths.host_executable.to_string_lossy().into_owned(),
         host_config: paths.host_config.to_string_lossy().into_owned(),
-    }
-}
-
-#[tokio::test]
-async fn old_profile_package_check_validates_then_discards_without_publication() {
-    let (_root, paths, _config, rows) = retired_live_fixture().await;
-    let package = next_package(_root.path(), &paths);
-    let legacy_before = retired_table_bytes(&paths.data_root);
-    let host_before = fs::read(&paths.host_config).unwrap();
-    let unit_before = fs::read(&paths.unit).unwrap();
-    let checked = evertrace_engine::maintenance::check_package_upgrade(
-        &paths.data_root,
-        &paths.config,
-        &paths.host_config,
-        &paths.unit,
-        &package,
-        |socket| async move { package_health(socket).await },
-        (None, |_, _| async { None }),
-    )
-    .await
-    .unwrap();
-    assert!(checked.native_prepared && checked.materials_validated);
-    assert!(!checked.published && !checked.migrated);
-    // Check-only disposal: no native publication, no residual candidate, no
-    // package material publication; the untouched v3 store still requires upgrade.
-    assert!(matches!(
-        JournalWriter::open(&paths.data_root).await,
-        Err(evertrace_store::StoreError::UpgradeRequired)
-    ));
-    assert!(!paths.data_root.join("hooks/generations/2").exists());
-    assert!(!fs::read_dir(&paths.data_root).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".upgrade-")
-    }));
-    assert_eq!(retired_table_bytes(&paths.data_root), legacy_before);
-    assert_eq!(fs::read(&paths.host_config).unwrap(), host_before);
-    assert_eq!(fs::read(&paths.unit).unwrap(), unit_before);
-    let manifest: evertrace_store::BackupManifest =
-        serde_json::from_slice(&fs::read(checked.backup.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest.manifest_version, 3);
-    let verified = evertrace_store::verify_backup(&paths.data_root, manifest.backup_job_id)
-        .await
-        .unwrap();
-    assert_eq!(verified.frontier, rows.last().unwrap().seq);
-}
-
-#[tokio::test]
-async fn old_profile_package_publication_and_resume_are_real() {
-    use evertrace_engine::maintenance::package_upgrade;
-    // A legitimate publication through the real Prepared path.
-    {
-        let (root, paths, _config, rows) = retired_live_fixture().await;
-        let package = next_package(root.path(), &paths);
-        active_systemctl(&paths, root.path());
-        fast_failing_host(&paths);
-        let live_socket = paths.data_root.join("runtime/evertraced-v1.sock");
-        let health = move |socket: std::path::PathBuf| {
-            let live_socket = live_socket.clone();
-            async move {
-                if socket == live_socket {
-                    true
-                } else {
-                    package_health(socket).await
-                }
-            }
-        };
-        let canary = move |socket: std::path::PathBuf,
-                           request: evertrace_engine::HostCanaryRequest| {
-            async move {
-                let (check_id, generation) = real_candidate_scope(socket, request).await?;
-                Some(observed_canary(check_id, generation))
-            }
-        };
-        let checked = package_upgrade(
-            &paths.data_root,
-            &paths.config,
-            &paths.host_config,
-            &paths.unit,
-            (&package, Some(&paths.systemctl)),
-            health,
-            (Some(upgrade_request(&paths)), canary),
-        )
-        .await
-        .unwrap();
-        assert!(checked.published && checked.materials_validated);
-        assert!(!checked.migrated && checked.retained_native.is_empty());
-        assert!(checked.candidate_native_verified && checked.candidate_daemon_verified);
-        assert_eq!(checked.service_running, Some(true));
-        assert!(!checked.service_error);
-        let writer = JournalWriter::open(&paths.data_root).await.unwrap();
-        assert_eq!(writer.journal_rows().await.unwrap(), rows);
-        drop(writer);
-        assert!(
-            fs::read_to_string(root.path().join("systemctl.log"))
-                .unwrap()
-                .contains("--user start")
-        );
-        assert!(!fs::read_dir(&paths.data_root).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".upgrade-")
-        }));
-        // The package materials were really published with the candidate
-        // binaries and the registry advanced to the staged generation.
-        assert!(
-            paths
-                .data_root
-                .join("hooks/generations/2/evertrace-hook")
-                .is_file()
-        );
-        let registry: serde_json::Value = serde_json::from_slice(
-            &fs::read(paths.data_root.join("hooks/registry-v1.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(registry["current_generation"], 2);
-    }
-
-    // A failed quiesce on an old v3 root resumes only after
-    // verify_package_resume re-validates the untouched retired source under the
-    // sibling lock; the engine reports that verified recovery as restored.
-    {
-        let (root, paths, _config, _rows) = retired_live_fixture().await;
-        let package = next_package(root.path(), &paths);
-        failing_disable_systemctl(&paths, root.path());
-        let legacy_before = retired_table_bytes(&paths.data_root);
-        let host_before = fs::read(&paths.host_config).unwrap();
-        let error = package_upgrade(
-            &paths.data_root,
-            &paths.config,
-            &paths.host_config,
-            &paths.unit,
-            (&package, Some(&paths.systemctl)),
-            |_| async { true },
-            (Some(upgrade_request(&paths)), |_, _| async { None }),
-        )
-        .await
-        .err()
-        .expect("expected the package upgrade to fail");
-        assert!(
-            error.to_string().contains("service quiesce failed")
-                && error.to_string().contains("recovery=restored"),
-            "{error}"
-        );
-        let calls = fs::read_to_string(root.path().join("systemctl.log")).unwrap();
-        assert!(calls.contains("--user start"), "{calls}");
-        assert!(matches!(
-            JournalWriter::open(&paths.data_root).await,
-            Err(evertrace_store::StoreError::UpgradeRequired)
-        ));
-        assert_eq!(retired_table_bytes(&paths.data_root), legacy_before);
-        assert_eq!(fs::read(&paths.host_config).unwrap(), host_before);
-    }
-
-    // An unknown residual `.upgrade-*` directory on a v3 root withholds resume
-    // until cleared, after which verify_package_resume validates the v3 root.
-    {
-        let (root, paths, _config, _rows) = retired_live_fixture().await;
-        let package = next_package(root.path(), &paths);
-        active_systemctl(&paths, root.path());
-        fs::create_dir(paths.data_root.join(".upgrade-unknown")).unwrap();
-        let legacy_before = retired_table_bytes(&paths.data_root);
-        let live_socket = paths.data_root.join("runtime/evertraced-v1.sock");
-        let health = move |socket: std::path::PathBuf| {
-            let live_socket = live_socket.clone();
-            async move {
-                if socket == live_socket {
-                    true
-                } else {
-                    package_health(socket).await
-                }
-            }
-        };
-        let error = package_upgrade(
-            &paths.data_root,
-            &paths.config,
-            &paths.host_config,
-            &paths.unit,
-            (&package, Some(&paths.systemctl)),
-            health,
-            (Some(upgrade_request(&paths)), |_, _| async { None }),
-        )
-        .await
-        .err()
-        .expect("expected the package upgrade to fail");
-        assert!(
-            error.to_string().contains("withheld_unverified_native"),
-            "{error}"
-        );
-        assert!(
-            !fs::read_to_string(root.path().join("systemctl.log"))
-                .unwrap()
-                .contains("--user start")
-        );
-        assert_eq!(retired_table_bytes(&paths.data_root), legacy_before);
-        fs::remove_dir_all(paths.data_root.join(".upgrade-unknown")).unwrap();
-        let original =
-            evertrace_capture::ConfinedRoot::open_owned_private(&paths.data_root).unwrap();
-        evertrace_store::restore::verify_package_resume(&paths.data_root, &original)
-            .await
-            .unwrap();
     }
 }
 

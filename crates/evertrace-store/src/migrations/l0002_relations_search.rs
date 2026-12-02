@@ -19,6 +19,7 @@ const MIGRATION_COMMAND_ID: &str = "01890f47-6a4a-7cc1-98b9-01890f476a41";
 pub struct L0002;
 
 impl L0002 {
+    #[cfg(test)]
     pub(crate) async fn apply(sqlite: &SqliteHandle) -> Result<MigrationOutcome, StoreError> {
         Self::apply_inner(sqlite, false, None)
             .await

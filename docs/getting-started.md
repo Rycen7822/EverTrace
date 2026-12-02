@@ -14,13 +14,11 @@ Native Windows/macOS support is not claimed here.
 
 Run as your normal user; do not place the data root on cloud-sync/network storage or share it between writers.
 
-源码编译需要 Git、Rust 1.97.1、C/C++ 编译工具、`cmake`、`pkg-config`、`protoc`。
-
-Lance 的构建脚本需要 Protocol Buffers 编译器。
+源码编译需要 Git、Rust 1.97.1、C/C++ 编译工具、`cmake`、`pkg-config`。
 
 只安装 Rust 不够。
 
-Debian/Ubuntu 中对应的常见包名为 `git build-essential cmake pkg-config protobuf-compiler`。
+Debian/Ubuntu 中对应的常见包名为 `git build-essential cmake pkg-config`。
 
 按自己的发行版安装。
 
@@ -32,11 +30,9 @@ Debian/Ubuntu 中对应的常见包名为 `git build-essential cmake pkg-config 
 
 仅 `--web` 按需使用隔离 Python 环境，不把 Python 变成核心入口依赖，不自动安装 Web 依赖。
 
-A source build needs Git, Rust 1.97.1, a C/C++ toolchain, `cmake`, `pkg-config` and `protoc`.
+A source build needs Git, Rust 1.97.1, a C/C++ toolchain, `cmake` and `pkg-config`.
 
-Lance build scripts require the Protocol Buffers compiler.
-
-Common Debian/Ubuntu package names are `git build-essential cmake pkg-config protobuf-compiler`; install the equivalents for your distribution.
+Common Debian/Ubuntu package names are `git build-essential cmake pkg-config`; install the equivalents for your distribution.
 
 Non-Web core binaries do not require Conda/Python.
 

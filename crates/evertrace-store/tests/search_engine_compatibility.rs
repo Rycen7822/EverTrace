@@ -5,13 +5,11 @@ use std::{
     process::Command,
 };
 
-use evertrace_domain::config::EffectiveConfig;
 use evertrace_store::{
     JournalWriter, SearchHardFilter, SearchIndex, StoreError,
-    backup::{BackupHookBoundary, verify_backup},
     fts::{build_match_query, normalize_index_text},
     restore::{NativeUpgradeOutcome, upgrade_native},
-    test_support::{ProbeRow, probe_schema_fingerprint, write_v3_conversion_fixture},
+    test_support::{ProbeRow, probe_schema_fingerprint},
     vector_index::ZvecVectorIndex,
 };
 use tempfile::TempDir;
@@ -198,107 +196,31 @@ fn zvec_corrupt_manifest_returns_typed_error_in_isolated_child() {
 }
 
 #[tokio::test]
-async fn v3_to_v4_zero_lance_offline_upgrade_and_concurrent_snapshots() {
+async fn v4_store_upgrade_noop_concurrent_snapshots_and_lazy_zvec() {
     let temp = TempDir::new().unwrap();
     let data = temp.path().join("data");
     fs::create_dir_all(&data).unwrap();
     fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let default = EffectiveConfig::default();
-    let config_toml = default
-        .to_toml()
-        .unwrap()
-        .replace(&default.config().runtime.data_dir, data.to_str().unwrap());
-    let effective = EffectiveConfig::parse_toml(&config_toml).unwrap();
-    let config_path = temp.path().join("config.toml");
-    fs::write(&config_path, &config_toml).unwrap();
-    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
-
+    // Empty root returns Empty; current v4 store returns Noop after strict verification.
+    assert!(matches!(
+        upgrade_native(&data).await.unwrap(),
+        NativeUpgradeOutcome::Empty
+    ));
     let writer = JournalWriter::open(&data).await.unwrap();
     let rows = writer.journal_rows().await.unwrap();
     drop(writer);
 
-    // Prepare required runtime/cas/spool layout and replace store/ with a real v3 fixture.
-    evertrace_capture::CasStore::open(data.join("cas")).unwrap();
-    fs::create_dir_all(data.join("spool")).unwrap();
-    fs::set_permissions(data.join("spool"), fs::Permissions::from_mode(0o700)).unwrap();
-    let runtime = evertrace_capture::RuntimeSnapshot::for_data_dir(
-        &data,
-        1,
-        evertrace_capture::SpoolLimits {
-            high_watermark_bytes: 16 * 1024 * 1024,
-            low_watermark_bytes: 8 * 1024 * 1024,
-            max_main_files: 64,
-            emergency_slots: 8,
-        },
-        evertrace_capture::RecoverySnapshotSettings {
-            gate: evertrace_capture::RecoveryGateMode::Disabled,
-            preflight_timeout_ms: 1_000,
-            effective_config_hash: effective.hash(),
-            adapter_manifest_id: None,
-            classifier_revision: 1,
-            max_bundle_bytes: 1_048_576,
-            max_untracked_file_bytes: 65_536,
-            max_untracked_total_bytes: 262_144,
-            recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
-            recall_cue_adapter_manifest_id: None,
-        },
-    )
-    .unwrap();
-    runtime
-        .publish(&evertrace_capture::RuntimeSnapshot::snapshot_path(&data))
-        .unwrap();
-
-    fs::remove_dir_all(data.join("store")).unwrap();
-    write_v3_conversion_fixture(&data, &rows).unwrap();
-    assert!(data.join("store/evertrace_search.lance").exists());
-
-    // Normal open must refuse v3 fail-closed with UpgradeRequired.
     assert!(matches!(
-        JournalWriter::open(&data).await,
-        Err(StoreError::UpgradeRequired)
+        upgrade_native(&data).await.unwrap(),
+        NativeUpgradeOutcome::Noop
     ));
-
-    // Offline upgrade converts v3 -> v4 with zero LanceDB and publishes a verified v3 backup.
-    let outcome = upgrade_native(
-        &data,
-        &config_path,
-        || {
-            Ok(BackupHookBoundary {
-                current_generation: None,
-                retained_generations: Vec::new(),
-                pin_count: 0,
-                pinned_generation_count: 0,
-                files: Vec::new(),
-            })
-        },
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
-    let NativeUpgradeOutcome::Published {
-        backup,
-        migrated,
-        retained_native,
-    } = outcome
-    else {
-        panic!("expected Published upgrade outcome, got {outcome:?}");
-    };
-    assert!(!migrated);
-    assert!(retained_native.is_empty());
-    assert!(!data.join("store/evertrace_search.lance").exists());
     assert!(data.join("store/evertrace.sqlite").is_file());
 
-    let manifest: evertrace_store::BackupManifest =
-        serde_json::from_slice(&fs::read(backup.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest.manifest_version, 3);
-    let summary = verify_backup(&data, manifest.backup_job_id).await.unwrap();
-    assert_eq!(summary.frontier, rows.last().unwrap().seq);
-
-    // Reopen upgraded v4 store, open concurrent SearchSnapshots, verify quiesce drains cleanly.
-    let mut upgraded = JournalWriter::open(&data).await.unwrap();
-    assert_eq!(upgraded.journal_rows().await.unwrap(), rows);
-    let index = SearchIndex::open_with_read_handle(&data, upgraded.read_handle())
+    // Open concurrent SearchSnapshots and verify quiesce drains cleanly.
+    let mut live = JournalWriter::open(&data).await.unwrap();
+    assert_eq!(live.journal_rows().await.unwrap(), rows);
+    let index = SearchIndex::open_with_read_handle(&data, live.read_handle())
         .await
         .unwrap();
     let snap_a = index.snapshot().await.unwrap();
@@ -310,12 +232,12 @@ async fn v3_to_v4_zero_lance_offline_upgrade_and_concurrent_snapshots() {
         .unwrap();
     drop((snap_a, snap_b));
 
-    let guard = upgraded
+    let guard = live
         .quiesce_for_backup()
         .await
         .unwrap()
         .expect("quiesce completes after snapshots drop");
-    drop(upgraded.close_for_backup(guard).unwrap());
+    drop(live.close_for_backup(guard).unwrap());
 
     // Confirm no `.zvec` directory was eagerly created on a lexical-only store.
     assert!(

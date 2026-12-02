@@ -567,33 +567,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_four_lance_layout_is_refused_without_being_touched() {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let temporary = tempfile::TempDir::new().unwrap();
-        let data = temporary.path().join("data");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&data)
-            .unwrap();
-        let legacy = data.join(format!("{}.lance", crate::JOURNAL_TABLE));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&legacy)
-            .unwrap();
-        std::fs::write(legacy.join("data.lance"), b"old-format-bytes").unwrap();
-        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(matches!(
-            crate::JournalWriter::open(&data).await,
-            Err(StoreError::UpgradeRequired)
-        ));
-        assert_eq!(
-            std::fs::read(legacy.join("data.lance")).unwrap(),
-            b"old-format-bytes"
-        );
-        assert!(!data.join(crate::sqlite_state::SQLITE_FILE_NAME).exists());
-    }
-
-    #[tokio::test]
     async fn real_gc_grace_restart_delete_report_and_conservative_prune() {
         let (_temporary, writer, runtime, cas) = fixture().await;
         let digest = blob(&runtime, &cas, b"unreferenced pre-transaction orphan");

@@ -84,48 +84,6 @@ async fn fresh_store_uses_one_sqlite_database_and_optional_lazy_zvec() {
 }
 
 #[tokio::test]
-async fn every_retired_lance_table_is_refused_from_both_locators() {
-    use std::os::unix::fs::DirBuilderExt;
-    for (label, canonical) in [("flat", false), ("canonical", true)] {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path().join("store");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        let native = if canonical {
-            let native = root.join("store");
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&native)
-                .unwrap();
-            native
-        } else {
-            root.clone()
-        };
-        let legacy = native.join(format!("{JOURNAL_TABLE}.lance"));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&legacy)
-            .unwrap();
-        std::fs::write(legacy.join("data.lance"), b"retired").unwrap();
-        assert!(
-            matches!(
-                JournalWriter::open(&root).await,
-                Err(StoreError::UpgradeRequired)
-            ),
-            "{label} layout must require the offline converter"
-        );
-        assert_eq!(
-            std::fs::read(legacy.join("data.lance")).unwrap(),
-            b"retired",
-            "{label} layout must be left byte-for-byte untouched"
-        );
-        assert!(!native.join("evertrace.sqlite").exists());
-    }
-}
-
-#[tokio::test]
 async fn external_checkpoint_gap_fails_closed_until_objects_are_rebuilt() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("store");

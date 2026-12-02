@@ -106,9 +106,6 @@ pub async fn upgrade(
         )
         .await?;
         if checked.published {
-            for path in &checked.retained_native {
-                println!("retained_native={}", path.display());
-            }
             println!("candidate_host={:?}", checked.candidate_host);
             println!(
                 "scope=package upgrade=committed generation={:?} backup={} service_running={:?} service_error={}",
@@ -169,27 +166,9 @@ pub async fn upgrade(
     }
     println!("scope=native_store");
     use evertrace_store::restore::NativeUpgradeOutcome;
-    match evertrace_engine::maintenance::upgrade_offline(&data_dir, &config_path).await? {
+    match evertrace_engine::maintenance::upgrade_offline(&data_dir).await? {
         NativeUpgradeOutcome::Empty => println!("upgrade=noop reason=empty_store"),
-        NativeUpgradeOutcome::Noop { retained_native } => {
-            println!("upgrade=noop profile=L0002");
-            for path in retained_native {
-                println!("retained_native={}", path.display());
-            }
-        }
-        NativeUpgradeOutcome::Published {
-            backup,
-            migrated,
-            retained_native,
-        } => {
-            println!(
-                "upgrade=published migrated={migrated} backup={}",
-                backup.display()
-            );
-            for path in retained_native {
-                println!("retained_native={}", path.display());
-            }
-        }
+        NativeUpgradeOutcome::Noop => println!("upgrade=noop profile=L0002"),
     }
     Ok(())
 }
