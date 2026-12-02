@@ -23,32 +23,31 @@ use evertrace_domain::{
     },
     ids::{
         AttemptId, CaptureReceiptId, CasId, CommandId, CompetingAttemptGroupId, ExecutionLaneId,
-        IntegrationEventId, OperationId, RecoveryApplicationId, RecoveryCaptureRequestId,
-        RepositoryId, ScopeEffectId, SourceObservationId, WorktreeId, WorktreeSnapshotId,
+        OperationId, RecoveryApplicationId, RecoveryCaptureRequestId, RepositoryId, ScopeEffectId,
+        SourceObservationId, WorktreeId, WorktreeSnapshotId,
     },
     repository::{
         DestructiveClass, DestructiveDetectionStatus, FilesystemIdentity, GitObjectFormat,
-        GitOperation, GitRegistrationState, IntegrationEvent, IntegrationKind, LineageAssessment,
-        OrderingIntegrity, PathObservation, RECOVERY_ANCHOR_VERIFIER_VERSION,
-        RecoveryAnchorVerifierReceipt, RecoveryApplication, RecoveryApplicationKind,
-        RecoveryApplicationStatus, RecoveryAttemptAnchorClaim, RecoveryCaptureRequest,
-        RecoveryCaptureStatus, RecoveryConfinedFileIdentity, RecoveryInputDeliveryKind,
-        RecoveryInputDeliveryState, RecoveryOmissionReason, RecoveryReasonCode,
-        RecoveryRequestStatus, RecoveryVerificationOutcome, RecoveryVerifierReceipt,
-        RepositoryInstance, SnapshotCaptureStatus, UntrackedCaptureScope, WorktreeInstance,
-        WorktreeKind, WorktreeLifecycle, WorktreeSnapshot,
+        GitOperation, GitRegistrationState, OrderingIntegrity, PathObservation,
+        RECOVERY_ANCHOR_VERIFIER_VERSION, RecoveryAnchorVerifierReceipt, RecoveryApplication,
+        RecoveryApplicationKind, RecoveryApplicationStatus, RecoveryAttemptAnchorClaim,
+        RecoveryCaptureRequest, RecoveryCaptureStatus, RecoveryConfinedFileIdentity,
+        RecoveryInputDeliveryKind, RecoveryInputDeliveryState, RecoveryOmissionReason,
+        RecoveryReasonCode, RecoveryRequestStatus, RecoveryVerificationOutcome,
+        RecoveryVerifierReceipt, RepositoryInstance, SnapshotCaptureStatus, UntrackedCaptureScope,
+        WorktreeInstance, WorktreeKind, WorktreeLifecycle, WorktreeSnapshot,
     },
     revision::RevisionId,
     work::{
-        AttemptAdoptionStatus, AttemptVerification, CompetingAttemptGroup, CompetingConflictKind,
-        CompetingResolutionStatus, PhaseContract, PhaseKind, StrategyContract, Task,
-        TaskIdentityConfidence, TaskLifecycle, TaskScopeMembership, Workstream, WorkstreamStatus,
+        CompetingAttemptGroup, CompetingConflictKind, CompetingResolutionStatus, PhaseContract,
+        PhaseKind, StrategyContract, Task, TaskIdentityConfidence, TaskLifecycle,
+        TaskScopeMembership, Workstream, WorkstreamStatus,
     },
 };
 use evertrace_engine::{
     RecoveryBarrierService, RecoveryBudget, RecoveryCaptureFacts, RecoveryCaptureItem,
-    RecoveryItemKind, RecoveryTicketIssueRequest, RecoveryTicketService,
-    capture_recovery_bundle_until, pending_request_command, publish_recovery_runtime,
+    RecoveryItemKind, capture_recovery_bundle_until, pending_request_command,
+    publish_recovery_runtime,
     repository::{ProbeLimits, probe_recovery_capture_scoped_pinned},
     spawn_writer, terminal_capture_command,
     work::attempt::new_attempt,
@@ -66,12 +65,11 @@ use evertrace_protocol::{
 };
 use evertrace_store::{
     EventScope, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, SourceKind,
-    projections::{AttemptCurrentView, RecoveryCurrentState, RecoveryCurrentView},
+    projections::{RecoveryCurrentState, RecoveryCurrentView},
     relations::{
         RecoveryRelationKind, build_recovery_application_relation_rows,
         build_recovery_relation_rows,
     },
-    repository::RepositoryCurrentView,
 };
 use tempfile::TempDir;
 
@@ -729,290 +727,6 @@ async fn clean_scopes_flow_through_barrier_into_exact_protected_cas_payloads() {
             .collect::<Vec<_>>();
         expected.sort_by(|left, right| left.0.cmp(&right.0));
         assert_eq!(restored, expected, "args={args:?}");
-        let projected = handle.project().await.unwrap();
-        let repositories = RepositoryCurrentView::from_snapshot(&projected).unwrap();
-        let source_worktree = repositories.worktrees[&bundle.source_worktree_instance_id].clone();
-        let source_snapshot = repositories.snapshots[&bundle.source_snapshot_id].clone();
-        let target_worktree_id = WorktreeId::new_v7();
-        let target_snapshot_id = WorktreeSnapshotId::new_v7();
-        let target_path = root
-            .path()
-            .join("ticket-target")
-            .to_string_lossy()
-            .into_owned();
-        let target_observation = |path: String, evidence: &str| PathObservation {
-            path,
-            first_observed_at_us: 30,
-            last_observed_at_us: 30,
-            evidence_refs: vec![evidence.into()],
-        };
-        let target_worktree = WorktreeInstance {
-            worktree_instance_id: target_worktree_id,
-            worktree_revision: 1,
-            predecessor_revision: None,
-            repository_instance_id: source_worktree.repository_instance_id,
-            kind: WorktreeKind::Linked,
-            lifecycle: WorktreeLifecycle::Active,
-            current_path: Some(target_path.clone()),
-            path_history: vec![target_observation(
-                target_path.clone(),
-                "ticket-target-path",
-            )],
-            git_admin_path_history: vec![target_observation(
-                format!("{target_path}/.git"),
-                "ticket-target-admin",
-            )],
-            git_registration_state: GitRegistrationState::Registered,
-            current_snapshot_id: Some(target_snapshot_id),
-            created_event_ref: "ticket-target-created".into(),
-            terminal_event_ref: None,
-            recreated_from_worktree_instance_id: None,
-            recorded_at_us: 30,
-        };
-        let mut target_snapshot = source_snapshot.clone();
-        target_snapshot.worktree_snapshot_id = target_snapshot_id;
-        target_snapshot.worktree_instance_id = target_worktree_id;
-        target_snapshot.captured_at_us = 30;
-        target_snapshot.evidence_refs = vec!["ticket-target-snapshot".into()];
-        let target_event = |payload| JournalEventDraft {
-            occurred_at_us: 30,
-            source_kind: SourceKind::System,
-            scope: EventScope {
-                repository_id: Some(source_worktree.repository_instance_id.to_string()),
-                worktree_id: Some(target_worktree_id.to_string()),
-                ..EventScope::default()
-            },
-            causation_id: None,
-            correlation_id: None,
-            effective_config_hash: [7; 32],
-            algorithm_revision: "s16-ticket-target".into(),
-            payload,
-        };
-        let target_command = JournalCommand::new(
-            CommandId::new_v7(),
-            vec![
-                target_event(JournalPayload::WorktreeInstanceRecorded(Box::new(
-                    target_worktree.clone(),
-                ))),
-                target_event(JournalPayload::WorktreeSnapshotRecorded(Box::new(
-                    target_snapshot.clone(),
-                ))),
-            ],
-        )
-        .unwrap();
-        handle.commit(target_command, 30).await.unwrap();
-        let ticket_request = RecoveryTicketIssueRequest {
-            recovery_bundle_id: bundle.recovery_bundle_id,
-            target_worktree_instance_id: target_worktree_id,
-            pre_application_snapshot_id: target_snapshot_id,
-            application_kind: RecoveryApplicationKind::FileRestore,
-            selected_item_refs: bundle
-                .untracked_file_blob_refs
-                .iter()
-                .map(|value| value.item_ref.clone())
-                .collect(),
-        };
-        let keys = DeviceKeyStore::new(data.join("keys"));
-        let invalid_config_tickets =
-            RecoveryTicketService::new(handle.clone(), cas.clone(), keys.clone(), [0; 32]);
-        assert!(
-            invalid_config_tickets
-                .issue(ticket_request.clone())
-                .await
-                .is_err()
-        );
-        let tickets =
-            RecoveryTicketService::new(handle.clone(), cas.clone(), keys.clone(), [7; 32]);
-        let before_ticket = handle.project().await.unwrap();
-        let ticket = tickets.issue(ticket_request.clone()).await.unwrap();
-        let second_ticket = tickets.issue(ticket_request.clone()).await.unwrap();
-        assert_eq!(before_ticket, handle.project().await.unwrap());
-        assert_eq!(ticket.claims.selected_content_refs.len(), expected.len());
-        assert_eq!(ticket.claims.effective_config_hash, [7; 32]);
-        assert_eq!(
-            ticket.claims.algorithm_revision,
-            evertrace_engine::RECOVERY_ALGORITHM_REVISION
-        );
-        assert!(ticket.claims.issued_at_us >= bundle.captured_at_us);
-        assert!(ticket.claims.issued_at_us >= target_snapshot.captured_at_us);
-        assert_eq!(
-            ticket
-                .claims
-                .prospective_recovery_application_id
-                .as_uuid()
-                .get_version_num(),
-            7
-        );
-        assert_ne!(
-            ticket.claims.prospective_recovery_application_id,
-            second_ticket.claims.prospective_recovery_application_id
-        );
-        assert!(worktree.join("ordinary.txt").exists());
-        let after_first = handle.project().await.unwrap();
-        assert_eq!(tickets.verify(&ticket).await.unwrap(), ticket.claims);
-        assert_eq!(tickets.verify(&ticket).await.unwrap(), ticket.claims);
-        assert_eq!(after_first, handle.project().await.unwrap());
-        let mut conflict = ticket_request.clone();
-        conflict.application_kind = RecoveryApplicationKind::Patch;
-        assert!(tickets.issue(conflict).await.is_err());
-        let mut missing_bundle = ticket_request.clone();
-        missing_bundle.recovery_bundle_id = evertrace_domain::ids::RecoveryBundleId::new_v7();
-        assert!(tickets.issue(missing_bundle).await.is_err());
-        let mut noncurrent_target_snapshot = ticket_request.clone();
-        noncurrent_target_snapshot.pre_application_snapshot_id = bundle.source_snapshot_id;
-        assert!(tickets.issue(noncurrent_target_snapshot).await.is_err());
-
-        let cross_repository_id = RepositoryId::new_v7();
-        let cross_worktree_id = WorktreeId::new_v7();
-        let cross_snapshot_id = WorktreeSnapshotId::new_v7();
-        let mut cross_repository =
-            repositories.repositories[&source_worktree.repository_instance_id].clone();
-        cross_repository.repository_id = cross_repository_id;
-        cross_repository.repository_revision = 1;
-        cross_repository.predecessor_revision = None;
-        cross_repository.current_path = format!("{target_path}-cross-repository");
-        cross_repository.path_history = vec![target_observation(
-            cross_repository.current_path.clone(),
-            "cross-repository-path",
-        )];
-        cross_repository.recorded_at_us = 31;
-        let mut cross_worktree = target_worktree.clone();
-        cross_worktree.worktree_instance_id = cross_worktree_id;
-        cross_worktree.repository_instance_id = cross_repository_id;
-        cross_worktree.current_snapshot_id = Some(cross_snapshot_id);
-        cross_worktree.current_path = Some(format!("{target_path}-cross-worktree"));
-        cross_worktree.path_history = vec![target_observation(
-            cross_worktree.current_path.clone().unwrap(),
-            "cross-worktree-path",
-        )];
-        cross_worktree.git_admin_path_history = vec![target_observation(
-            format!("{target_path}-cross-worktree/.git"),
-            "cross-worktree-admin",
-        )];
-        cross_worktree.recorded_at_us = 31;
-        let mut cross_snapshot = target_snapshot.clone();
-        cross_snapshot.worktree_snapshot_id = cross_snapshot_id;
-        cross_snapshot.worktree_instance_id = cross_worktree_id;
-        cross_snapshot.captured_at_us = 31;
-        let cross_event = |payload| JournalEventDraft {
-            occurred_at_us: 31,
-            source_kind: SourceKind::System,
-            scope: EventScope {
-                repository_id: Some(cross_repository_id.to_string()),
-                worktree_id: Some(cross_worktree_id.to_string()),
-                ..EventScope::default()
-            },
-            causation_id: None,
-            correlation_id: None,
-            effective_config_hash: [7; 32],
-            algorithm_revision: "s16-ticket-cross-repository".into(),
-            payload,
-        };
-        let cross_command = JournalCommand::new(
-            CommandId::new_v7(),
-            vec![
-                cross_event(JournalPayload::RepositoryInstanceRecorded(Box::new(
-                    cross_repository,
-                ))),
-                cross_event(JournalPayload::WorktreeInstanceRecorded(Box::new(
-                    cross_worktree,
-                ))),
-                cross_event(JournalPayload::WorktreeSnapshotRecorded(Box::new(
-                    cross_snapshot,
-                ))),
-            ],
-        )
-        .unwrap();
-        handle.commit(cross_command, 31).await.unwrap();
-        let mut cross_repository_target = ticket_request.clone();
-        cross_repository_target.target_worktree_instance_id = cross_worktree_id;
-        cross_repository_target.pre_application_snapshot_id = cross_snapshot_id;
-        assert!(tickets.issue(cross_repository_target).await.is_err());
-        let mut duplicate = ticket
-            .claims
-            .selected_content_refs
-            .iter()
-            .map(|value| value.item_ref.clone())
-            .collect::<Vec<_>>();
-        duplicate.push(duplicate[0].clone());
-        assert!(
-            tickets
-                .issue(RecoveryTicketIssueRequest {
-                    selected_item_refs: duplicate,
-                    recovery_bundle_id: bundle.recovery_bundle_id,
-                    application_kind: RecoveryApplicationKind::FileRestore,
-                    target_worktree_instance_id: target_worktree_id,
-                    pre_application_snapshot_id: target_snapshot_id,
-                })
-                .await
-                .is_err()
-        );
-        let mut tampered = ticket.clone();
-        tampered.authentication_tag[0] ^= 1;
-        assert!(tickets.verify(&tampered).await.is_err());
-        let mut wrong_target = ticket.clone();
-        wrong_target.claims.target_worktree_instance_id = WorktreeId::new_v7();
-        assert!(tickets.verify(&wrong_target).await.is_err());
-        let mut wrong_cas = ticket.clone();
-        wrong_cas.claims.selected_content_refs[0].payload.cas_ref = "0".repeat(64);
-        assert!(tickets.verify(&wrong_cas).await.is_err());
-        let mut wrong_generation = ticket.clone();
-        wrong_generation.claims.device_key_generation += 1;
-        assert!(tickets.verify(&wrong_generation).await.is_err());
-        let mut encoded = serde_json::to_value(&ticket).unwrap();
-        encoded
-            .as_object_mut()
-            .unwrap()
-            .insert("unknown".into(), serde_json::Value::Bool(true));
-        assert!(
-            serde_json::from_value::<evertrace_engine::RecoveryApplicationTicket>(encoded).is_err()
-        );
-        let mut archived_target = target_worktree;
-        archived_target.worktree_revision = 2;
-        archived_target.predecessor_revision = Some(1);
-        archived_target.lifecycle = WorktreeLifecycle::Archived;
-        archived_target.recorded_at_us = 32;
-        let archive_command = JournalCommand::new(
-            CommandId::new_v7(),
-            vec![JournalEventDraft {
-                occurred_at_us: 32,
-                source_kind: SourceKind::System,
-                scope: EventScope {
-                    repository_id: Some(source_worktree.repository_instance_id.to_string()),
-                    worktree_id: Some(target_worktree_id.to_string()),
-                    ..EventScope::default()
-                },
-                causation_id: None,
-                correlation_id: None,
-                effective_config_hash: [7; 32],
-                algorithm_revision: "s16-ticket-target-archived".into(),
-                payload: JournalPayload::WorktreeInstanceRecorded(Box::new(archived_target)),
-            }],
-        )
-        .unwrap();
-        handle.commit(archive_command, 32).await.unwrap();
-        assert_eq!(tickets.verify(&ticket).await.unwrap(), ticket.claims);
-        if args == ["clean", "-fd"] {
-            handle.shutdown().await.unwrap();
-            task.await.unwrap().unwrap();
-            let restarted = JournalWriter::open(&data).await.unwrap();
-            let (restart_handle, restart_task) = spawn_writer(restarted, 8).unwrap();
-            let restarted_tickets = RecoveryTicketService::new(
-                restart_handle.clone(),
-                cas.clone(),
-                keys.clone(),
-                [7; 32],
-            );
-            assert_eq!(
-                restarted_tickets.verify(&ticket).await.unwrap(),
-                ticket.claims
-            );
-            keys.rotate().unwrap();
-            assert!(restarted_tickets.verify(&ticket).await.is_err());
-            restart_handle.shutdown().await.unwrap();
-            restart_task.await.unwrap().unwrap();
-            continue;
-        }
         handle.shutdown().await.unwrap();
         task.await.unwrap().unwrap();
     }
@@ -1205,7 +919,7 @@ async fn active_attempt_anchor_is_produced_only_from_a_real_single_path_patch_ca
         )
         .await
         .unwrap();
-    let (attempt_id, group_id, attempt_command) = active_attempt_seed_command(&request);
+    let (attempt_id, _group_id, attempt_command) = active_attempt_seed_command(&request);
     writer.commit(&attempt_command, 2).await.unwrap();
     let (handle, task) = spawn_writer(writer, 8).unwrap();
     let barrier = RecoveryBarrierService::new(snapshot.clone(), handle.clone());
@@ -1313,277 +1027,16 @@ async fn active_attempt_anchor_is_produced_only_from_a_real_single_path_patch_ca
         std::fs::read(target_root.join("tracked.txt")).unwrap(),
         b"after\n"
     );
-    assert!(
-        !action
-            .supports_compatible_lineage_transfer(recovery_application_id)
-            .await
-            .unwrap()
-    );
-    let unresolved_frontier = handle.project().await.unwrap().frontier;
-    action.handle(action_request).await.unwrap();
+    let applied_projection = handle.project().await.unwrap();
+    let applied_current = RecoveryCurrentView::from_snapshot(&applied_projection).unwrap();
+    let applied = &applied_current.state.applications[&recovery_application_id];
     assert_eq!(
-        handle.project().await.unwrap().frontier,
-        unresolved_frontier
+        applied.application_status,
+        RecoveryApplicationStatus::Applied
     );
-
-    let attempts = AttemptCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
-    let current_attempt = attempts.attempts[&attempt_id].clone();
-    let current_group = attempts.competing_groups[&group_id].clone();
-    let verifier_ref = "typed:recovery-anchor-selected".to_owned();
-    let integration_id = IntegrationEventId::new_v7();
-    let post_snapshot_id = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap())
-        .unwrap()
-        .state
-        .applications[&recovery_application_id]
-        .post_application_snapshot_id
-        .unwrap();
-    let integration = IntegrationEvent {
-        integration_event_id: integration_id,
-        repository_instance_id: request.repository_instance_id,
-        source_worktree_instance_id: request.worktree_instance_id,
-        source_snapshot_id: claim.source_snapshot_id,
-        destination_worktree_instance_id: target_worktree_id,
-        destination_snapshot_id: post_snapshot_id,
-        kind: IntegrationKind::ManualPatch,
-        commit_refs: vec![],
-        patch_equivalence_refs: vec!["typed:recovery-anchor-patch".into()],
-        conflict_resolution_detected: false,
-        integrated_attempt_ids: vec![attempt_id],
-        revalidated_anchor_refs: vec![],
-        evidence_refs: vec![verifier_ref.clone()],
-        assessment: LineageAssessment::Proven,
-    };
-    integration.validate().unwrap();
-    let mut selected_attempt_revision = current_attempt.clone();
-    selected_attempt_revision.revision_id = revision();
-    selected_attempt_revision.predecessor_revision_id = Some(current_attempt.revision_id);
-    selected_attempt_revision.revision_generation += 1;
-    selected_attempt_revision.adoption_status = AttemptAdoptionStatus::Selected;
-    selected_attempt_revision.source_watermark += 1;
-    current_attempt
-        .validate_successor(&selected_attempt_revision)
-        .unwrap();
-    let mut accepted_attempt = selected_attempt_revision.clone();
-    accepted_attempt.revision_id = revision();
-    accepted_attempt.predecessor_revision_id = Some(selected_attempt_revision.revision_id);
-    accepted_attempt.revision_generation += 1;
-    accepted_attempt.adoption_status = AttemptAdoptionStatus::Integrated;
-    accepted_attempt.integration_event_refs = vec![integration_id];
-    accepted_attempt.verification = AttemptVerification::Passed;
-    accepted_attempt.parent_verification_refs = vec![verifier_ref.clone()];
-    accepted_attempt.source_watermark += 1;
-    selected_attempt_revision
-        .validate_successor(&accepted_attempt)
-        .unwrap();
-    let mut selected_group = current_group.clone();
-    selected_group.revision_id = revision();
-    selected_group.predecessor_revision_id = Some(current_group.revision_id);
-    selected_group.revision_generation = 2;
-    selected_group.resolution_status = CompetingResolutionStatus::Selected;
-    selected_group.selected_attempt_id = Some(attempt_id);
-    selected_group.resolution_evidence_refs = vec![verifier_ref];
-    selected_group.source_watermark += 1;
-    current_group.validate_successor(&selected_group).unwrap();
-    handle
-        .commit(
-            JournalCommand::new(
-                CommandId::new_v7(),
-                [JournalPayload::AttemptRecorded(Box::new(
-                    selected_attempt_revision,
-                ))]
-                .into_iter()
-                .map(|payload| {
-                    JournalEventDraft::runtime(41, [7; 32], "s17-anchor-revalidation", payload)
-                })
-                .collect(),
-            )
-            .unwrap(),
-            41,
-        )
-        .await
-        .unwrap();
-    handle
-        .commit(
-            JournalCommand::new(
-                CommandId::new_v7(),
-                [
-                    JournalPayload::IntegrationEventRecorded(Box::new(integration)),
-                    JournalPayload::AttemptRecorded(Box::new(accepted_attempt)),
-                    JournalPayload::CompetingAttemptGroupRecorded(Box::new(selected_group)),
-                ]
-                .into_iter()
-                .map(|payload| {
-                    JournalEventDraft::runtime(42, [7; 32], "s17-anchor-revalidation", payload)
-                })
-                .collect(),
-            )
-            .unwrap(),
-            42,
-        )
-        .await
-        .unwrap();
-    let before_revalidation = handle.project().await.unwrap();
-    action.handle(action_request).await.unwrap();
-    let after_revalidation = handle.project().await.unwrap();
-    assert_eq!(
-        after_revalidation.frontier,
-        before_revalidation.frontier + 1
-    );
-    assert!(
-        action
-            .supports_compatible_lineage_transfer(recovery_application_id)
-            .await
-            .unwrap()
-    );
-    let revalidated_frontier = after_revalidation.frontier;
-    action.handle(action_request).await.unwrap();
-    assert_eq!(
-        handle.project().await.unwrap().frontier,
-        revalidated_frontier
-    );
-
-    let projected = handle.project().await.unwrap();
-    let attempts = AttemptCurrentView::from_snapshot(&projected).unwrap();
-    let accepted = attempts.attempts[&attempt_id].clone();
-    let late_group_id = CompetingAttemptGroupId::new_v7();
-    let mut competitor = new_attempt(
-        accepted.task_id,
-        accepted.workstream_id,
-        accepted.repository_instance_id,
-        accepted.worktree_instance_ids.clone(),
-        vec![],
-        accepted.strategy_contract.clone(),
-        accepted.source_watermark + 1,
-    )
-    .unwrap();
-    competitor.competing_group_ids = vec![late_group_id];
-    competitor.validate().unwrap();
-    let mut with_late_group = accepted.clone();
-    with_late_group.revision_id = revision();
-    with_late_group.predecessor_revision_id = Some(accepted.revision_id);
-    with_late_group.revision_generation += 1;
-    with_late_group.competing_group_ids.push(late_group_id);
-    with_late_group.competing_group_ids.sort();
-    with_late_group.source_watermark += 1;
-    accepted.validate_successor(&with_late_group).unwrap();
-    let mut member_attempt_ids = vec![attempt_id, competitor.attempt_id];
-    member_attempt_ids.sort();
-    let late_group = CompetingAttemptGroup {
-        competing_group_id: late_group_id,
-        revision_id: revision(),
-        predecessor_revision_id: None,
-        revision_generation: 1,
-        task_id: accepted.task_id,
-        decision_boundary_ref: "recovery-anchor-late-current-acceptance".into(),
-        comparison_contract_ref: None,
-        origin_workstream_id: Some(accepted.workstream_id),
-        origin_episode_id: None,
-        member_workstream_ids: vec![accepted.workstream_id],
-        member_attempt_ids,
-        candidate_snapshot_refs: vec![],
-        target_refs: vec![],
-        conflict_kind: CompetingConflictKind::AlternativeStrategy,
-        resolution_status: CompetingResolutionStatus::Open,
-        selected_attempt_id: None,
-        partially_integrated_attempt_ids: vec![],
-        resolution_evidence_refs: vec![],
-        source_watermark: with_late_group.source_watermark + 1,
-    };
-    late_group.validate().unwrap();
-    handle
-        .commit(
-            JournalCommand::new(
-                CommandId::new_v7(),
-                [
-                    JournalPayload::AttemptRecorded(Box::new(with_late_group.clone())),
-                    JournalPayload::AttemptRecorded(Box::new(competitor)),
-                    JournalPayload::CompetingAttemptGroupRecorded(Box::new(late_group.clone())),
-                ]
-                .into_iter()
-                .map(|payload| {
-                    JournalEventDraft::runtime(43, [7; 32], "s17-anchor-late-group", payload)
-                })
-                .collect(),
-            )
-            .unwrap(),
-            43,
-        )
-        .await
-        .unwrap();
-    assert!(
-        !action
-            .supports_compatible_lineage_transfer(recovery_application_id)
-            .await
-            .unwrap()
-    );
-    let unresolved_frontier = handle.project().await.unwrap().frontier;
-    action.handle(action_request).await.unwrap();
-    assert_eq!(
-        handle.project().await.unwrap().frontier,
-        unresolved_frontier
-    );
-
-    let mut selected_late_group = late_group;
-    let late_group_root_revision = selected_late_group.revision_id;
-    selected_late_group.revision_id = revision();
-    selected_late_group.predecessor_revision_id = Some(late_group_root_revision);
-    selected_late_group.revision_generation = 2;
-    selected_late_group.resolution_status = CompetingResolutionStatus::Selected;
-    selected_late_group.selected_attempt_id = Some(attempt_id);
-    selected_late_group.resolution_evidence_refs = vec!["typed:recovery-anchor-selected".into()];
-    selected_late_group.source_watermark += 1;
-    let current_late_group = AttemptCurrentView::from_snapshot(&handle.project().await.unwrap())
-        .unwrap()
-        .competing_groups[&late_group_id]
-        .clone();
-    current_late_group
-        .validate_successor(&selected_late_group)
-        .unwrap();
-    handle
-        .commit(
-            JournalCommand::new(
-                CommandId::new_v7(),
-                [JournalPayload::CompetingAttemptGroupRecorded(Box::new(
-                    selected_late_group,
-                ))]
-                .into_iter()
-                .map(|payload| {
-                    JournalEventDraft::runtime(44, [7; 32], "s17-anchor-late-selected", payload)
-                })
-                .collect(),
-            )
-            .unwrap(),
-            44,
-        )
-        .await
-        .unwrap();
-    let before_late_revalidation = handle.project().await.unwrap().frontier;
-    action.handle(action_request).await.unwrap();
-    let after_late_revalidation = handle.project().await.unwrap();
-    assert_eq!(
-        after_late_revalidation.frontier,
-        before_late_revalidation + 1
-    );
-    assert!(
-        action
-            .supports_compatible_lineage_transfer(recovery_application_id)
-            .await
-            .unwrap()
-    );
-    let final_frontier = after_late_revalidation.frontier;
-    action.handle(action_request).await.unwrap();
-    assert_eq!(handle.project().await.unwrap().frontier, final_frontier);
-
-    let rebuilt = RecoveryCurrentView::from_snapshot(&after_late_revalidation).unwrap();
-    let mut missing_coverage = rebuilt.state.applications[&recovery_application_id].clone();
-    missing_coverage.anchor_verifier_receipts.clear();
-    assert!(!missing_coverage.has_complete_recorded_lineage_transfer_receipts());
-    let mut tampered = rebuilt.state.applications[&recovery_application_id].clone();
-    tampered.anchor_verifier_receipts[0]
-        .affected_relative_path
-        .cas_ref = "66".repeat(32);
-    assert!(!tampered.has_complete_recorded_lineage_transfer_receipts());
-    let frontier = final_frontier;
+    assert!(applied.post_application_snapshot_id.is_some());
+    assert!(applied.operation_id.is_none());
+    let frontier = applied_projection.frontier;
     let replay = action.handle(action_request).await.unwrap();
     assert!(matches!(
         replay,
@@ -1600,30 +1053,32 @@ async fn active_attempt_anchor_is_produced_only_from_a_real_single_path_patch_ca
     let restarted = JournalWriter::open(root.path()).await.unwrap();
     let full = restarted.full_projection().await.unwrap();
     let full_current = RecoveryCurrentView::from_snapshot(&full).unwrap();
-    assert!(
-        full_current.state.applications[&recovery_application_id]
-            .has_complete_recorded_lineage_transfer_receipts()
+    assert_eq!(
+        full_current.state.applications[&recovery_application_id].application_status,
+        RecoveryApplicationStatus::Applied
+    );
+    assert_eq!(
+        full_current.state.applications[&recovery_application_id].post_application_snapshot_id,
+        applied.post_application_snapshot_id
     );
     let (restart_handle, restart_task) = spawn_writer(restarted, 8).unwrap();
     let restart_projection = restart_handle.project().await.unwrap();
     assert_eq!(restart_projection, full);
-    let restart_current = RecoveryCurrentView::from_snapshot(&restart_projection).unwrap();
-    assert!(
-        restart_current.state.applications[&recovery_application_id]
-            .has_complete_recorded_lineage_transfer_receipts()
-    );
     let restart_action = evertrace_engine::RecoveryActionService::new(
         snapshot,
         restart_handle.clone(),
         barrier.mutation_fence(),
     )
     .with_session_report(report);
-    assert!(
-        restart_action
-            .supports_compatible_lineage_transfer(recovery_application_id)
-            .await
-            .unwrap()
-    );
+    let restarted_replay = restart_action.handle(action_request).await.unwrap();
+    assert!(matches!(
+        restarted_replay,
+        evertrace_engine::RecoveryActionOutcome::Application {
+            recovery_application_id: id,
+            replayed: true,
+            ..
+        } if id == recovery_application_id
+    ));
     assert_eq!(
         restart_handle.project().await.unwrap().frontier,
         full.frontier
@@ -1927,31 +1382,28 @@ fn recovery_probe_enumerates_the_closed_git_clean_scopes() {
     std::fs::write(worktree.join("ordinary.txt"), b"ordinary").unwrap();
     std::fs::write(worktree.join("ignored.txt"), b"ignored").unwrap();
     let limits = ProbeLimits::default();
-    let canonical = std::fs::canonicalize(worktree).unwrap();
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(&canonical).unwrap();
-        FilesystemIdentity {
-            device: meta.dev(),
-            inode: meta.ino(),
-        }
+    let confined = evertrace_capture::ConfinedRoot::open(worktree).unwrap();
+    let cwd = confined.proc_cwd_path().unwrap();
+    let identity = FilesystemIdentity {
+        device: confined.identity().device,
+        inode: confined.identity().inode,
     };
     let standard = probe_recovery_capture_scoped_pinned(
-        &canonical,
+        &cwd,
         identity,
         &limits,
         UntrackedCaptureScope::Standard,
     )
     .unwrap();
     let all = probe_recovery_capture_scoped_pinned(
-        &canonical,
+        &cwd,
         identity,
         &limits,
         UntrackedCaptureScope::StandardAndIgnored,
     )
     .unwrap();
     let ignored = probe_recovery_capture_scoped_pinned(
-        &canonical,
+        &cwd,
         identity,
         &limits,
         UntrackedCaptureScope::IgnoredOnly,
@@ -2022,18 +1474,15 @@ fn mutation_fingerprint_covers_diff_bytes_and_is_unavailable_on_probe_omission()
             .success()
     );
     let limits = ProbeLimits::default();
-    let canonical = std::fs::canonicalize(worktree).unwrap();
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(&canonical).unwrap();
-        FilesystemIdentity {
-            device: meta.dev(),
-            inode: meta.ino(),
-        }
+    let confined = evertrace_capture::ConfinedRoot::open(worktree).unwrap();
+    let cwd = confined.proc_cwd_path().unwrap();
+    let identity = FilesystemIdentity {
+        device: confined.identity().device,
+        inode: confined.identity().inode,
     };
     std::fs::write(worktree.join("tracked.txt"), b"aaaa\n").unwrap();
     let first = probe_recovery_capture_scoped_pinned(
-        &canonical,
+        &cwd,
         identity,
         &limits,
         UntrackedCaptureScope::Standard,
@@ -2041,7 +1490,7 @@ fn mutation_fingerprint_covers_diff_bytes_and_is_unavailable_on_probe_omission()
     .unwrap();
     std::fs::write(worktree.join("tracked.txt"), b"bbbb\n").unwrap();
     let second = probe_recovery_capture_scoped_pinned(
-        &canonical,
+        &cwd,
         identity,
         &limits,
         UntrackedCaptureScope::Standard,
@@ -2052,7 +1501,7 @@ fn mutation_fingerprint_covers_diff_bytes_and_is_unavailable_on_probe_omission()
     assert_ne!(first.fingerprint, second.fingerprint);
 
     let omitted = probe_recovery_capture_scoped_pinned(
-        &canonical,
+        &cwd,
         identity,
         &ProbeLimits {
             max_diff_bytes: 1,

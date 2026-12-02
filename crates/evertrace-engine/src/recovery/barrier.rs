@@ -63,6 +63,9 @@ struct CaptureAndCommitContext<'a> {
     deadline: RecoveryDeadline,
     lease: RecoveryFenceLease,
     pinned_root: evertrace_capture::ConfinedRoot,
+    snapshot_evidence: crate::repository::GitProbeEvidence,
+    capture_evidence: crate::repository::RecoveryGitCaptureEvidence,
+    captured_at_us: i64,
 }
 
 impl RecoveryFenceLease {
@@ -336,6 +339,8 @@ impl RecoveryBarrierService {
                 .unwrap_or(evertrace_domain::repository::UntrackedCaptureScope::Standard)
         };
         let target_probe_path = probe_path.clone();
+        let captured_at_us = current_time_us();
+        let spool_ref = format!("spool:{}", locator.spool_record_id);
         let evidence = tokio::task::spawn_blocking(move || {
             let pinned_root = evertrace_capture::ConfinedRoot::open(&probe_path)
                 .map_err(|_| crate::repository::RepositoryProbeError::InvalidInput)?;
@@ -358,8 +363,8 @@ impl RecoveryBarrierService {
                     &target_probe_path,
                     identity,
                     crate::repository::HostTrustDecision::Trusted,
-                    &["recovery:admission".into()],
-                    current_time_us(),
+                    &[spool_ref],
+                    captured_at_us,
                     &limits,
                     &[],
                     &[],
@@ -521,6 +526,9 @@ impl RecoveryBarrierService {
                 deadline,
                 lease,
                 pinned_root,
+                snapshot_evidence: target_probe,
+                capture_evidence: evidence,
+                captured_at_us,
             })
             .await
         }
@@ -676,9 +684,11 @@ impl RecoveryBarrierService {
             deadline,
             lease,
             pinned_root,
+            snapshot_evidence,
+            capture_evidence,
+            captured_at_us,
         } = context;
         let snapshot_config = self.snapshot.clone();
-        let locator_owned = locator.clone();
         let pending_owned = pending.clone();
         let adapter_manifest_id = adapter_manifest_id.to_owned();
         let target_path = target_path.to_path_buf();
@@ -686,22 +696,22 @@ impl RecoveryBarrierService {
         let attempt_view = attempt_view.clone();
         let cas = cas.clone();
         let (mut prepared, _lease, pinned_root) = tokio::task::spawn_blocking(move || {
-            let mut prepared = crate::repository::with_probe_deadline(deadline.0, || {
-                prepare_capture(PrepareCaptureContext {
-                    runtime: &snapshot_config,
-                    locator: &locator_owned,
-                    pending: &pending_owned,
-                    adapter_manifest_id: &adapter_manifest_id,
-                    target_path: &target_path,
-                    pinned_root: &pinned_root,
-                    protected_target_paths,
-                    repository_view: &repository_view,
-                    attempt_anchor_ids,
-                    artifact_refs,
-                    config_and_run_refs,
-                    cas: &cas,
-                    deadline,
-                })
+            let mut prepared = prepare_capture(PrepareCaptureContext {
+                runtime: &snapshot_config,
+                pending: &pending_owned,
+                adapter_manifest_id: &adapter_manifest_id,
+                target_path: &target_path,
+                pinned_root: &pinned_root,
+                protected_target_paths,
+                repository_view: &repository_view,
+                attempt_anchor_ids,
+                artifact_refs,
+                config_and_run_refs,
+                cas: &cas,
+                deadline,
+                snapshot_evidence,
+                capture_evidence,
+                captured_at_us,
             })?;
             attach_attempt_anchor_claims(
                 &mut prepared,

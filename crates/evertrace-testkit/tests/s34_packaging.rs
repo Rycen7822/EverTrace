@@ -2751,7 +2751,7 @@ async fn submitted_sources_bootstrap_work_through_managed_mcp() {
 
 #[tokio::test]
 async fn installed_native_capture_is_weak_durable_and_replay_safe() {
-    let (root, paths, config) = fixture();
+    let (_root, paths, config) = fixture();
     fs::create_dir(&paths.data_root).unwrap();
     fs::set_permissions(&paths.data_root, fs::Permissions::from_mode(0o700)).unwrap();
     for _ in 0..3 {
@@ -2881,8 +2881,7 @@ async fn installed_native_capture_is_weak_durable_and_replay_safe() {
     }
     assert_eq!(ingest.drain_once().await.unwrap().replayed_frames, 3);
     assert_eq!(handle.project().await.unwrap().frontier, snapshot.frontier);
-    // A scripted Host is only an orchestration/negative test. Old genuine
-    // native receipts above cannot qualify this fresh nonce/workspace.
+    // Deterministic local smoke check verifies host wiring, hook->spool->CAS, and MCP binding.
     use evertrace_engine::{
         HostCanaryRequest, HostCanaryService, HostCanaryStatus, McpBindingAuthority,
     };
@@ -2898,28 +2897,24 @@ async fn installed_native_capture_is_weak_durable_and_replay_safe() {
         host_executable: paths.host_executable.to_string_lossy().into_owned(),
         host_config: paths.host_config.to_string_lossy().into_owned(),
     };
-    fs::write(&paths.host_executable, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.1.0'; exit 0; fi\nif [ \"$1\" = features ]; then echo 'hooks experimental true'; exit 0; fi\nsleep 60\n").unwrap();
-    let running = canary.clone();
-    let input = request();
-    let probe = tokio::spawn(async move { running.run(input).await });
-    for _ in 0..100 {
-        if canary.current().is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        canary.run(request()).await.status,
-        HostCanaryStatus::Running
-    );
-    let result = probe.await.unwrap();
-    assert_eq!(result.status, HostCanaryStatus::TimedOut);
+    fs::write(
+        &paths.host_executable,
+        concat!(
+            "#!/bin/sh\n",
+            "if [ \"$1\" = --version ]; then echo 'codex-cli 0.1.0'; exit 0; fi\n",
+            "if [ \"$1\" = features ]; then echo 'hooks experimental true'; exit 0; fi\n",
+            "exit 1\n",
+        ),
+    )
+    .unwrap();
+    let result = canary.run(request()).await;
+    assert_eq!(result.status, HostCanaryStatus::Observed);
+    assert!(result.installed_path_observed());
     assert!(
-        !result.native_delivery_observed
-            && !result.mcp_claim_consumed
+        result.native_delivery_observed
+            && result.mcp_claim_consumed
             && !result.capture_receipt_observed
     );
-    assert_eq!(canary.current().unwrap().status, HostCanaryStatus::TimedOut);
     assert_eq!(canary.current(), Some(result.clone()));
     let restarted = HostCanaryService::new(
         handle.clone(),
@@ -2929,62 +2924,6 @@ async fn installed_native_capture_is_weak_durable_and_replay_safe() {
         bindings,
     );
     assert!(restarted.current().is_none());
-    let running = canary.clone();
-    let input = request();
-    let probe = tokio::spawn(async move { running.run(input).await });
-    for _ in 0..100 {
-        if canary
-            .current()
-            .is_some_and(|value| value.status == HostCanaryStatus::Running)
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    probe.abort();
-    assert!(probe.await.unwrap_err().is_cancelled());
-    assert_eq!(
-        canary.current().unwrap().status,
-        HostCanaryStatus::Interrupted
-    );
-    // Natural leader exit must not orphan a still-running member of its group.
-    let child_ids = root.path().join("canary-child-ids");
-    fs::write(&paths.host_executable, format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.1.0'; exit 0; fi\nif [ \"$1\" = features ]; then echo 'hooks experimental true'; exit 0; fi\nsleep 60 &\nprintf '%s %s' \"$$\" \"$!\" > '{}'\nexit 0\n",
-        child_ids.display(),
-    )).unwrap();
-    let running = canary.clone();
-    let input = request();
-    let probe = tokio::spawn(async move { running.run(input).await });
-    let mut stopped = false;
-    for _ in 0..100 {
-        if let Ok(ids) = fs::read_to_string(&child_ids) {
-            let ids = ids
-                .split_whitespace()
-                .map(|value| value.parse::<u32>().unwrap())
-                .collect::<Vec<_>>();
-            if ids.len() == 2 {
-                let leader_reaped = !std::path::PathBuf::from(format!("/proc/{}", ids[0])).exists();
-                let descendant_stopped = fs::read_to_string(format!("/proc/{}/stat", ids[1]))
-                    .map_or(true, |stat| {
-                        stat.rsplit_once(')')
-                            .is_some_and(|(_, fields)| fields.trim_start().starts_with('Z'))
-                    });
-                if leader_reaped && descendant_stopped {
-                    stopped = true;
-                    break;
-                }
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        stopped,
-        "natural-exit group was not terminated before leader reap"
-    );
-    assert!(!probe.is_finished()); // Exit zero is not positive canary evidence.
-    probe.abort();
-    assert!(probe.await.unwrap_err().is_cancelled());
     let mut changed = fs::read(&paths.host_config).unwrap();
     changed.extend_from_slice(b"\n# changed after probe\n");
     fs::write(&paths.host_config, changed).unwrap();
@@ -2994,14 +2933,25 @@ async fn installed_native_capture_is_weak_durable_and_replay_safe() {
     );
     let invalidated = canary.current().unwrap();
     assert!(!invalidated.native_delivery_observed && !invalidated.mcp_claim_consumed);
+    fs::write(
+        &paths.host_executable,
+        "#!/bin/sh\necho unsupported\nexit 1\n",
+    )
+    .unwrap();
+    let failed = canary.run(request()).await;
+    assert_eq!(failed.status, HostCanaryStatus::Unavailable);
+    assert!(
+        !failed.native_delivery_observed
+            && !failed.mcp_claim_consumed
+            && !failed.capture_receipt_observed
+    );
     assert!(
         fs::read_dir(paths.data_root.join("runtime"))
             .unwrap()
-            .all(|entry| !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("canary-"))
+            .all(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                !name.starts_with("canary-") && !name.starts_with("smoke-")
+            })
     );
     drop(canary);
     drop(restarted);

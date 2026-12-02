@@ -288,36 +288,6 @@ pub fn verify_mcp_call_auth_tag(
     Ok(mac.verify_slice(provided).is_ok())
 }
 
-/// Authenticates the single canonical S16 bundle-application ticket claims.
-/// This is intentionally not a general-purpose key or signing API.
-pub fn recovery_ticket_auth_tag(
-    claims: &CanonicalValue,
-    key: &DeviceKey,
-) -> Result<[u8; 32], ProtectError> {
-    hmac_sha256(
-        key.bytes(),
-        "evertrace.recovery_application_ticket",
-        1,
-        claims,
-    )
-    .map_err(|_| ProtectError::Digest)
-}
-
-/// Verifies the canonical S16 ticket tag without a timing-sensitive array
-/// comparison at the engine boundary.
-pub fn verify_recovery_ticket_auth_tag(
-    claims: &CanonicalValue,
-    key: &DeviceKey,
-    provided: &[u8; 32],
-) -> Result<bool, ProtectError> {
-    let encoded = encode("evertrace.recovery_application_ticket", 1, claims)
-        .map_err(|_| ProtectError::Digest)?;
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key.bytes()).expect("HMAC-SHA-256 accepts device keys");
-    mac.update(&encoded);
-    Ok(mac.verify_slice(provided).is_ok())
-}
-
 #[derive(Clone, Copy)]
 struct Candidate {
     start: usize,

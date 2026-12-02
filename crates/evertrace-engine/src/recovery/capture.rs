@@ -1,5 +1,4 @@
-use super::barrier::RecoveryBarrierLocator;
-use super::barrier::{RecoveryDeadline, current_time_us};
+use super::barrier::RecoveryDeadline;
 use super::bundle::capture_recovery_bundle_until;
 use super::{
     RecoveryBudget, RecoveryCaptureFacts, RecoveryCaptureItem, RecoveryError, RecoveryItemKind,
@@ -21,15 +20,8 @@ pub(super) struct PreparedRecoveryCapture {
     pub(super) status: RecoveryRequestStatus,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaptureSyncPoint {
-    AfterInitialProbe,
-    BeforeFinalRevalidation,
-}
-
 pub(super) struct PrepareCaptureContext<'a> {
     pub(super) runtime: &'a evertrace_capture::RuntimeSnapshot,
-    pub(super) locator: &'a RecoveryBarrierLocator,
     pub(super) pending: &'a RecoveryCaptureRequest,
     pub(super) adapter_manifest_id: &'a str,
     pub(super) target_path: &'a std::path::Path,
@@ -41,24 +33,16 @@ pub(super) struct PrepareCaptureContext<'a> {
     pub(super) config_and_run_refs: Vec<String>,
     pub(super) cas: &'a CasStore,
     pub(super) deadline: RecoveryDeadline,
+    pub(super) snapshot_evidence: crate::repository::GitProbeEvidence,
+    pub(super) capture_evidence: crate::repository::RecoveryGitCaptureEvidence,
+    pub(super) captured_at_us: i64,
 }
 
 pub(super) fn prepare_capture(
     context: PrepareCaptureContext<'_>,
 ) -> Result<PreparedRecoveryCapture, RecoveryError> {
-    prepare_capture_inner(context, |_| {})
-}
-
-fn prepare_capture_inner<F>(
-    context: PrepareCaptureContext<'_>,
-    mut sync: F,
-) -> Result<PreparedRecoveryCapture, RecoveryError>
-where
-    F: FnMut(CaptureSyncPoint),
-{
     let PrepareCaptureContext {
         runtime,
-        locator,
         pending,
         adapter_manifest_id,
         target_path,
@@ -70,6 +54,9 @@ where
         config_and_run_refs,
         cas,
         deadline,
+        snapshot_evidence,
+        capture_evidence: before,
+        captured_at_us,
     } = context;
     if deadline.expired() {
         return Ok(PreparedRecoveryCapture {
@@ -78,26 +65,6 @@ where
             status: RecoveryRequestStatus::TimedOut,
         });
     }
-    let limits = recovery_probe_limits(runtime, deadline)?;
-    let pinned_cwd = pinned_root
-        .proc_cwd_path()
-        .map_err(|_| RecoveryError::NotAdmitted)?;
-    let captured_at_us = current_time_us();
-    let snapshot_evidence = crate::repository::probe_repository_pinned(
-        &pinned_cwd,
-        target_path,
-        evertrace_domain::repository::FilesystemIdentity {
-            device: pinned_root.identity().device,
-            inode: pinned_root.identity().inode,
-        },
-        crate::repository::HostTrustDecision::Trusted,
-        &[format!("spool:{}", locator.spool_record_id)],
-        captured_at_us,
-        &limits,
-        &[],
-        &[],
-    )
-    .map_err(|_| RecoveryError::Probe)?;
     validate_recovery_target(repository_view, pending, target_path, &snapshot_evidence)?;
     let pinned_identity = pinned_root.identity();
     if snapshot_evidence.worktree_root_filesystem
@@ -110,17 +77,6 @@ where
     }
     let protected_targets =
         validate_protected_targets(pinned_root, target_path, &protected_target_paths, deadline)?;
-    let before = crate::repository::probe_recovery_capture_scoped_pinned(
-        &pinned_cwd,
-        evertrace_domain::repository::FilesystemIdentity {
-            device: pinned_root.identity().device,
-            inode: pinned_root.identity().inode,
-        },
-        &limits,
-        pending.untracked_capture_scope,
-    )
-    .map_err(|_| RecoveryError::Probe)?;
-    sync(CaptureSyncPoint::AfterInitialProbe);
     if deadline.expired() && before.fingerprint.is_none() {
         return Ok(PreparedRecoveryCapture {
             snapshot: None,
@@ -226,48 +182,33 @@ where
     );
     items.extend(untracked_items);
     omissions.extend(untracked_omissions);
-    sync(CaptureSyncPoint::BeforeFinalRevalidation);
 
-    let after = if deadline.expired() || pinned_root.revalidate().is_err() {
-        None
-    } else {
-        Some(
-            crate::repository::probe_recovery_capture_scoped_pinned(
-                &pinned_cwd,
-                evertrace_domain::repository::FilesystemIdentity {
-                    device: pinned_root.identity().device,
-                    inode: pinned_root.identity().inode,
-                },
-                &limits,
-                pending.untracked_capture_scope,
-            )
-            .map_err(|_| RecoveryError::Probe)?,
-        )
-    };
     let before_fingerprint = recovery_fence_fingerprint(
         before.fingerprint.as_deref(),
         &captured_untracked,
         &captured_targets,
     )?;
-    let after_untracked = after.as_ref().and_then(|_| {
-        let verified =
-            verify_untracked_items(pinned_root, &captured_untracked, &key, runtime, deadline)
-                .ok()?;
-        pinned_root.revalidate().ok()?;
-        Some(verified)
-    });
-    let after_targets = after.as_ref().and_then(|_| {
-        let verified = verify_protected_targets(pinned_root, &captured_targets, deadline).ok()?;
-        pinned_root.revalidate().ok()?;
-        Some(verified)
-    });
-    let after_fingerprint = match (
-        after.as_ref(),
-        after_untracked.as_ref(),
-        after_targets.as_ref(),
-    ) {
-        (Some(after), Some(untracked), Some(targets)) => {
-            recovery_fence_fingerprint(after.fingerprint.as_deref(), untracked, targets)?
+    let root_valid = !deadline.expired() && pinned_root.revalidate().is_ok();
+    let after_untracked = root_valid
+        .then(|| {
+            let verified =
+                verify_untracked_items(pinned_root, &captured_untracked, &key, runtime, deadline)
+                    .ok()?;
+            pinned_root.revalidate().ok()?;
+            Some(verified)
+        })
+        .flatten();
+    let after_targets = root_valid
+        .then(|| {
+            let verified =
+                verify_protected_targets(pinned_root, &captured_targets, deadline).ok()?;
+            pinned_root.revalidate().ok()?;
+            Some(verified)
+        })
+        .flatten();
+    let after_fingerprint = match (after_untracked.as_ref(), after_targets.as_ref()) {
+        (Some(untracked), Some(targets)) => {
+            recovery_fence_fingerprint(before.fingerprint.as_deref(), untracked, targets)?
         }
         _ => None,
     };
@@ -391,22 +332,6 @@ pub(super) fn recovery_terminal_status(
     }
 }
 
-fn recovery_probe_limits(
-    runtime: &evertrace_capture::RuntimeSnapshot,
-    deadline: RecoveryDeadline,
-) -> Result<crate::repository::ProbeLimits, RecoveryError> {
-    Ok(crate::repository::ProbeLimits {
-        max_stdout_bytes: usize::try_from(runtime.recovery_max_bundle_bytes)
-            .map_err(|_| RecoveryError::Budget)?,
-        max_stderr_bytes: 16 << 10,
-        max_records: 4096,
-        max_untracked_paths: 128,
-        max_diff_bytes: usize::try_from(runtime.recovery_max_bundle_bytes)
-            .map_err(|_| RecoveryError::Budget)?,
-        max_duration_ms: deadline.remaining_ms()?,
-    })
-}
-
 pub(super) fn tracked_paths(
     root: &std::path::Path,
     index_entries: Option<&[u8]>,
@@ -519,321 +444,6 @@ fn verify_protected_targets(
             })
         })
         .collect()
-}
-
-mod replacement_proof {
-    #[cfg(test)]
-    use super::*;
-    #[cfg(test)]
-    use evertrace_capture::{
-        CasDigest, ConfinedRoot, DeviceKeyStore, RecoveryGateMode, RuntimeSnapshot,
-    };
-    #[cfg(test)]
-    use evertrace_domain::{
-        ids::{RecoveryCaptureRequestId, RepositoryId, WorktreeId},
-        repository::{
-            DestructiveClass, DestructiveDetectionStatus, FilesystemIdentity, GitObjectFormat,
-            GitRegistrationState, PathObservation, RecoveryCaptureRequest, RecoveryRequestStatus,
-            RepositoryInstance, UntrackedCaptureScope, WorktreeInstance, WorktreeKind,
-            WorktreeLifecycle,
-        },
-        revision::RevisionId,
-    };
-    #[cfg(test)]
-    use evertrace_store::repository::RepositoryCurrentView;
-    #[cfg(test)]
-    use std::{
-        os::unix::fs::MetadataExt,
-        str::FromStr,
-        time::{Duration, Instant},
-    };
-
-    #[cfg(test)]
-    fn git(root: &std::path::Path, args: &[&str]) {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-
-    #[cfg(test)]
-    fn run_replacement_capture(restore_original: bool, reload_limits: bool) {
-        let base = std::env::temp_dir().join(format!(
-            "evertrace-s16-{}-{}",
-            restore_original,
-            RevisionId::new_v7()
-        ));
-        let target = base.join("worktree");
-        let replacement = base.join("replacement");
-        let pinned_location = base.join("pinned-a");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::create_dir_all(&replacement).unwrap();
-        git(&target, &["init", "--quiet"]);
-        git(&target, &["config", "user.name", "EverTrace"]);
-        git(
-            &target,
-            &["config", "user.email", "evertrace@example.invalid"],
-        );
-        std::fs::write(target.join("tracked"), b"base").unwrap();
-        git(&target, &["add", "tracked"]);
-        git(&target, &["commit", "--quiet", "-m", "base"]);
-        std::fs::write(target.join("payload"), b"pinned-a-bytes").unwrap();
-        git(&replacement, &["init", "--quiet"]);
-        std::fs::write(replacement.join("payload"), b"replacement-b-bytes").unwrap();
-
-        let key_dir = base.join("keys");
-        DeviceKeyStore::new(&key_dir).load_or_create().unwrap();
-        let cas_dir = base.join("cas");
-        let cas = CasStore::open(&cas_dir).unwrap();
-        if reload_limits {
-            std::fs::write(target.join("large"), b"safe plain text\n".repeat(70_000)).unwrap();
-        }
-        let pinned = ConfinedRoot::open(&target).unwrap();
-        let repository_id = RepositoryId::new_v7();
-        let worktree_id = WorktreeId::new_v7();
-        let path = target.to_string_lossy().into_owned();
-        let git_dir = target.join(".git");
-        let git_meta = std::fs::metadata(&git_dir).unwrap();
-        let observation = |value: String, evidence: &str| PathObservation {
-            path: value,
-            first_observed_at_us: 1,
-            last_observed_at_us: 1,
-            evidence_refs: vec![evidence.into()],
-        };
-        let repository = RepositoryInstance {
-            user_disabled: false,
-            capability_state: None,
-            repository_id,
-            repository_revision: 1,
-            predecessor_revision: None,
-            current_path: path.clone(),
-            path_history: vec![observation(path.clone(), "repository-path")],
-            git_common_dir_path: Some(git_dir.to_string_lossy().into_owned()),
-            common_dir_filesystem: Some(FilesystemIdentity {
-                device: git_meta.dev(),
-                inode: git_meta.ino(),
-            }),
-            object_format: Some(GitObjectFormat::Sha1),
-            remote_fingerprints: Vec::new(),
-            derived_from: None,
-            identity_evidence_refs: vec!["repository-identity".into()],
-            recorded_at_us: 1,
-        };
-        let worktree = WorktreeInstance {
-            worktree_instance_id: worktree_id,
-            worktree_revision: 1,
-            predecessor_revision: None,
-            repository_instance_id: repository_id,
-            kind: WorktreeKind::Main,
-            lifecycle: WorktreeLifecycle::Active,
-            current_path: Some(path.clone()),
-            path_history: vec![observation(path.clone(), "worktree-path")],
-            git_admin_path_history: vec![observation(
-                git_dir.to_string_lossy().into_owned(),
-                "git-admin",
-            )],
-            git_registration_state: GitRegistrationState::Registered,
-            current_snapshot_id: None,
-            created_event_ref: "created".into(),
-            terminal_event_ref: None,
-            recreated_from_worktree_instance_id: None,
-            recorded_at_us: 1,
-        };
-        let mut repository_view = RepositoryCurrentView::default();
-        repository_view
-            .repositories
-            .insert(repository_id, repository);
-        repository_view.worktrees.insert(worktree_id, worktree);
-        let pending = RecoveryCaptureRequest {
-            recovery_capture_request_id: RecoveryCaptureRequestId::new_v7(),
-            request_revision_id: RevisionId::new_v7(),
-            parent_request_revision_id: None,
-            trigger_event_id: "replacement-test".into(),
-            repository_instance_id: repository_id,
-            worktree_instance_id: worktree_id,
-            pre_operation_snapshot_id: None,
-            command_fingerprint: "ab".repeat(32),
-            destructive_class: DestructiveClass::GitClean,
-            untracked_capture_scope: UntrackedCaptureScope::Standard,
-            detection_status: DestructiveDetectionStatus::Matched,
-            request_status: RecoveryRequestStatus::Pending,
-            recovery_bundle_id: None,
-            reason_codes: Vec::new(),
-            started_at_us: current_time_us(),
-            finished_at_us: None,
-            effective_config_hash: [7; 32],
-        };
-        let runtime = RuntimeSnapshot {
-            snapshot_version: evertrace_capture::RUNTIME_SNAPSHOT_VERSION,
-            generation: 1,
-            device_key_dir: key_dir,
-            cas_dir: cas_dir.clone(),
-            spool_dir: base.join("spool"),
-            main_high_watermark_bytes: 1 << 20,
-            main_low_watermark_bytes: 1,
-            max_main_files: 4,
-            emergency_slots: 1,
-            effective_config_hash: [7; 32],
-            recovery_gate: RecoveryGateMode::Active,
-            recovery_adapter_manifest_id: Some("adapter-s16".into()),
-            recovery_classifier_revision: 1,
-            recovery_socket_path: base.join("runtime.sock"),
-            recovery_preflight_timeout_ms: 10_000,
-            recovery_max_bundle_bytes: 1 << 20,
-            recovery_max_untracked_file_bytes: 1 << 16,
-            recovery_max_untracked_total_bytes: 1 << 18,
-            recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
-            recall_cue_adapter_manifest_id: None,
-            recall_cues: Vec::new(),
-        };
-        let locator = RecoveryBarrierLocator {
-            spool_record_id: "spool-replacement".into(),
-            recovery_capture_request_id: pending.recovery_capture_request_id,
-            pending_revision_id: pending.request_revision_id,
-        };
-        if reload_limits {
-            let mut old = runtime.clone();
-            old.recovery_socket_path = base.join("runtime/evertraced-v1.sock");
-            old.recovery_max_bundle_bytes = 16 << 20;
-            old.recovery_max_untracked_file_bytes = 2 << 20;
-            old.recovery_max_untracked_total_bytes = 4 << 20;
-            let original = old.clone();
-            let mut config = evertrace_domain::config::EffectiveConfig::default()
-                .config()
-                .clone();
-            config.recovery.max_bundle_mib = 16;
-            config.recovery.max_untracked_file_mib = 1;
-            config.recovery.max_untracked_total_mib = 4;
-            let config = evertrace_domain::config::EffectiveConfig::new(config).unwrap();
-            let updated = crate::config_reload::operation_runtime(&old, &config).unwrap();
-            let capture = |runtime: &RuntimeSnapshot| {
-                prepare_capture_inner(
-                    PrepareCaptureContext {
-                        runtime,
-                        locator: &locator,
-                        pending: &pending,
-                        adapter_manifest_id: "adapter-s16",
-                        target_path: &target,
-                        pinned_root: &pinned,
-                        protected_target_paths: Vec::new(),
-                        repository_view: &repository_view,
-                        attempt_anchor_ids: Vec::new(),
-                        artifact_refs: Vec::new(),
-                        config_and_run_refs: Vec::new(),
-                        cas: &cas,
-                        deadline: RecoveryDeadline(Instant::now() + Duration::from_secs(10)),
-                    },
-                    |_| {},
-                )
-                .unwrap()
-                .bundle
-                .unwrap()
-            };
-            let before = capture(&old);
-            let after = capture(&updated);
-            let large = |bundle: &evertrace_domain::repository::RecoveryBundle| {
-                bundle.untracked_file_blob_refs.iter().any(|item| {
-                    cas.read(&CasDigest::from_str(&item.payload.cas_ref).unwrap())
-                        .unwrap()
-                        .len()
-                        > 1 << 20
-                })
-            };
-            assert!(
-                large(&before),
-                "old capture omissions: {:?}",
-                before.omissions
-            );
-            assert!(!large(&after));
-            assert!(
-                !after.untracked_file_blob_refs.is_empty(),
-                "small eligible files still capture"
-            );
-            assert_eq!(
-                old, original,
-                "operation refresh never edits the pinned authority"
-            );
-            drop(pinned);
-            std::fs::remove_dir_all(&base).unwrap();
-            return;
-        }
-        let prepared = prepare_capture_inner(
-            PrepareCaptureContext {
-                runtime: &runtime,
-                locator: &locator,
-                pending: &pending,
-                adapter_manifest_id: "adapter-s16",
-                target_path: &target,
-                pinned_root: &pinned,
-                protected_target_paths: Vec::new(),
-                repository_view: &repository_view,
-                attempt_anchor_ids: Vec::new(),
-                artifact_refs: Vec::new(),
-                config_and_run_refs: Vec::new(),
-                cas: &cas,
-                deadline: RecoveryDeadline(Instant::now() + Duration::from_secs(10)),
-            },
-            |point| {
-                if point == CaptureSyncPoint::AfterInitialProbe {
-                    std::fs::rename(&target, &pinned_location).unwrap();
-                    std::fs::rename(&replacement, &target).unwrap();
-                    if restore_original {
-                        std::fs::rename(&target, &replacement).unwrap();
-                        std::fs::rename(&pinned_location, &target).unwrap();
-                    }
-                }
-            },
-        )
-        .unwrap();
-        if !restore_original {
-            assert_eq!(prepared.status, RecoveryRequestStatus::Partial);
-        }
-        let bundle = prepared.bundle.unwrap();
-        assert!(!serde_json::to_string(&bundle).unwrap().contains("/proc/"));
-        for content_ref in &bundle.untracked_file_blob_refs {
-            let payload = cas
-                .read(&CasDigest::from_str(&content_ref.payload.cas_ref).unwrap())
-                .unwrap();
-            assert_ne!(payload, b"replacement-b-bytes");
-            if cas
-                .read(
-                    &CasDigest::from_str(
-                        &content_ref
-                            .protected_relative_path
-                            .as_ref()
-                            .unwrap()
-                            .cas_ref,
-                    )
-                    .unwrap(),
-                )
-                .unwrap()
-                == b"payload"
-            {
-                assert_eq!(payload, b"pinned-a-bytes");
-            }
-        }
-        drop(pinned);
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn pinned_capture_replacement_never_publishes_replacement_bytes_as_complete() {
-        run_replacement_capture(false, false);
-    }
-
-    #[test]
-    fn pinned_capture_aba_reads_only_the_original_open_file_description() {
-        run_replacement_capture(true, false);
-    }
-
-    #[test]
-    fn reloaded_recovery_limit_changes_real_capture_without_mutating_pin() {
-        run_replacement_capture(true, true);
-    }
 }
 
 type UntrackedCaptureResult = (

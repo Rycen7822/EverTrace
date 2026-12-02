@@ -594,12 +594,21 @@ impl RecoveryApplication {
         let initial = self.parent_revision_id.is_none();
         let operation_shape = self.operation_id.is_some() == self.operation_revision.is_some()
             && self.operation_revision.is_none_or(|value| value > 0);
-        let delivered_shape = self.input_delivery_state == RecoveryInputDeliveryState::Delivered
+        let captured_delivered_shape = self.input_delivery_state
+            == RecoveryInputDeliveryState::Delivered
             && self.operation_id.is_some()
             && self.execution_lane_id.is_some()
             && self.capture_receipt_revision_id.is_some()
             && !self.scope_effect_ids.is_empty()
             && !self.input_source_observation_ids.is_empty();
+        let direct_delivered_shape = self.input_delivery_state
+            == RecoveryInputDeliveryState::Delivered
+            && self.operation_id.is_none()
+            && self.execution_lane_id.is_none()
+            && self.capture_receipt_revision_id.is_none()
+            && self.scope_effect_ids.is_empty()
+            && self.input_source_observation_ids.is_empty()
+            && self.result_source_observation_ids.is_empty();
         if self.created_at_us < 0
             || self.ticket_claims_version == 0
             || self.selected_cas_refs.is_empty()
@@ -632,7 +641,7 @@ impl RecoveryApplication {
                     || !self.anchor_verifier_receipts.is_empty())
             || !initial
                 && self.input_delivery_state == RecoveryInputDeliveryState::Delivered
-                && !delivered_shape
+                && !(captured_delivered_shape || direct_delivered_shape)
             || self.input_delivery_state == RecoveryInputDeliveryState::Admitted
                 && (self.operation_id.is_some()
                     || self.execution_lane_id.is_some()
@@ -765,6 +774,20 @@ impl RecoveryApplication {
 }
 
 fn status_evidence_is_valid(value: &RecoveryApplication) -> bool {
+    if value.operation_id.is_none() && value.verifier_receipts.is_empty() {
+        return match value.application_status {
+            RecoveryApplicationStatus::Unknown => true,
+            RecoveryApplicationStatus::Applied => {
+                value.input_delivery_state == RecoveryInputDeliveryState::Delivered
+                    && value.post_application_snapshot_id.is_some()
+                    && Some(value.pre_application_snapshot_id) != value.post_application_snapshot_id
+            }
+            RecoveryApplicationStatus::Failed => {
+                value.input_delivery_state == RecoveryInputDeliveryState::Delivered
+            }
+            RecoveryApplicationStatus::PartiallyApplied => false,
+        };
+    }
     let terminal = match value.application_status {
         RecoveryApplicationStatus::Unknown => return value.verifier_receipts.is_empty(),
         RecoveryApplicationStatus::Applied => RecoveryVerificationOutcome::Applied,

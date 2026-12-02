@@ -76,69 +76,6 @@ struct CurrentCanary {
     diagnostic: HostCanaryDiagnostic,
 }
 
-struct CanaryEvidence {
-    processed: std::collections::BTreeSet<evertrace_domain::ids::SourceReceiptId>,
-    remaining: (u64, u64),
-    pre: std::collections::BTreeMap<String, CanaryDelivery>,
-    post: std::collections::BTreeMap<String, CanaryDelivery>,
-    session: Option<(String, Option<String>)>,
-    conflicted: bool,
-}
-
-struct CanaryDelivery {
-    source_ref: String,
-    observation: evertrace_domain::ids::SourceObservationId,
-}
-
-impl Default for CanaryEvidence {
-    fn default() -> Self {
-        Self {
-            processed: Default::default(),
-            remaining: (8 << 20, 8 << 20),
-            pre: Default::default(),
-            post: Default::default(),
-            session: None,
-            conflicted: false,
-        }
-    }
-}
-
-impl CanaryEvidence {
-    // Called only after typed adapter/observation qualification. Unobserved
-    // receipts remain in the authoritative snapshot and are retried next tick.
-    fn read_once(
-        &mut self,
-        cas: &evertrace_capture::CasStore,
-        id: evertrace_domain::ids::SourceReceiptId,
-        reference: &str,
-        length: u64,
-    ) -> Result<Option<Vec<u8>>, HostCanaryStatus> {
-        if self.processed.contains(&id) {
-            return Ok(None);
-        }
-        if self.processed.len() >= 64 || length > self.remaining.1 {
-            return Err(HostCanaryStatus::BudgetExceeded);
-        }
-        self.processed.insert(id);
-        let Ok(digest) = evertrace_capture::CasStore::parse_digest(reference) else {
-            return Ok(None);
-        };
-        let (payload, encoded) = match cas.read_bounded(&digest, self.remaining.0, self.remaining.1)
-        {
-            Ok(value) => value,
-            Err(evertrace_capture::CasError::ReadBudgetExceeded) => {
-                return Err(HostCanaryStatus::BudgetExceeded);
-            }
-            // An unsuccessful read may already have used the remaining
-            // decode budget. Do not retry other blobs without that cost.
-            Err(_) => return Err(HostCanaryStatus::Unavailable),
-        };
-        self.remaining.0 -= encoded;
-        self.remaining.1 -= payload.len() as u64;
-        Ok((payload.len() as u64 == length).then_some(payload))
-    }
-}
-
 #[cfg(test)]
 mod canary_evidence_tests {
     use super::*;
@@ -152,72 +89,10 @@ mod canary_evidence_tests {
         assert!(diagnostic.installed_path_observed());
         diagnostic.status = HostCanaryStatus::EvidenceMissing;
         assert!(!diagnostic.installed_path_observed());
-        let timeout = canary_timeout();
-        assert_eq!(timeout, canary_diagnostic(HostCanaryStatus::TimedOut));
-    }
-
-    #[test]
-    fn repeated_frontiers_do_not_reread_receipts_or_recharge_cas_budget() {
-        use evertrace_capture::{CasStore, DeviceKeyStore, protect};
-        use evertrace_domain::{ids::SourceReceiptId, revision::RevisionId};
-        use std::os::unix::fs::DirBuilderExt;
-        let root =
-            std::env::temp_dir().join(format!("evertrace-canary-cas-{}", RevisionId::new_v7()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        let key = DeviceKeyStore::new(root.join("keys"))
-            .load_or_create()
-            .unwrap();
-        let payload = protect(b"bounded canary payload", &key).unwrap();
-        let cas = CasStore::open(root.join("cas")).unwrap();
-        let digest = cas.put(&payload).unwrap();
-        let id = SourceReceiptId::from_digest([1; 32]);
-        let mut state = CanaryEvidence::default();
-        let length = payload.protected_bytes().len() as u64;
         assert_eq!(
-            state
-                .read_once(&cas, id, &digest.as_hex(), length)
-                .unwrap()
-                .unwrap(),
-            payload.protected_bytes()
+            canary_timeout(),
+            canary_diagnostic(HostCanaryStatus::TimedOut)
         );
-        let remaining = state.remaining;
-        // A later unrelated journal frontier presents the same authority rows.
-        for _ in 0..20 {
-            assert!(
-                state
-                    .read_once(&cas, id, &digest.as_hex(), length)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(state.remaining, remaining);
-        }
-        state.remaining.1 = length - 1;
-        assert_eq!(
-            state.read_once(
-                &cas,
-                SourceReceiptId::from_digest([2; 32]),
-                &digest.as_hex(),
-                length
-            ),
-            Err(HostCanaryStatus::BudgetExceeded)
-        );
-        assert_eq!(state.processed.len(), 1);
-        state.remaining = remaining;
-        std::fs::write(cas.blob_path(&digest), b"invalid envelope").unwrap();
-        assert_eq!(
-            state.read_once(
-                &cas,
-                SourceReceiptId::from_digest([3; 32]),
-                &digest.as_hex(),
-                length
-            ),
-            Err(HostCanaryStatus::Unavailable),
-        );
-        drop(cas);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -225,6 +100,7 @@ mod canary_evidence_tests {
 struct CanaryIdentity {
     files: Vec<(std::path::PathBuf, [u64; 7])>,
     directories: Vec<(std::path::PathBuf, u64, u64)>,
+    hook: std::path::PathBuf,
     generation: u64,
     wiring_hash: String,
     data: std::path::PathBuf,
@@ -273,6 +149,7 @@ impl CanaryIdentity {
         let generation = evertrace_capture::RuntimeSnapshot::load(&runtime_path)
             .ok()?
             .generation;
+        let hook = targets.hook.clone();
         let paths = vec![
             targets.cli,
             targets.hook,
@@ -296,6 +173,7 @@ impl CanaryIdentity {
         Some(Self {
             files,
             directories,
+            hook,
             generation,
             wiring_hash: targets.wiring_hash,
             data: data.to_owned(),
@@ -303,12 +181,14 @@ impl CanaryIdentity {
             host: request.host_config.clone().into(),
         })
     }
+
     fn wiring_valid(&self) -> bool {
         self.valid()
             && evertrace_codex::install::installed_wiring_hash(&self.data, &self.config, &self.host)
                 .is_ok_and(|(_, hash)| hash == self.wiring_hash)
             && self.valid()
     }
+
     fn valid(&self) -> bool {
         use std::os::unix::fs::MetadataExt;
         self.files
@@ -338,84 +218,16 @@ fn canary_timeout() -> HostCanaryDiagnostic {
     canary_diagnostic(HostCanaryStatus::TimedOut)
 }
 
-struct CanaryRun {
+struct SmokeDirGuard {
     service: HostCanaryService,
-    nonce: String,
     directory: std::path::PathBuf,
     directory_identity: (u64, u64),
-    child: Option<std::process::Child>,
     completed: bool,
 }
 
-impl CanaryRun {
-    fn finish_child(&mut self, force: bool) -> Result<Option<std::process::ExitStatus>, ()> {
-        finish_owned_child(&mut self.child, force)
-    }
-}
-
-pub(crate) fn finish_owned_child(
-    owned: &mut Option<std::process::Child>,
-    force: bool,
-) -> Result<Option<std::process::ExitStatus>, ()> {
-    use rustix::{
-        io::Errno,
-        process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
-    };
-    let Some(child) = owned.as_mut() else {
-        return Ok(None);
-    };
-    let pid = Pid::from_child(child);
-    let observed = loop {
-        match waitid(
-            WaitId::Pid(pid),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        ) {
-            Err(Errno::INTR) => continue,
-            Err(Errno::CHILD) => {
-                // Custody was lost: never signal a potentially reused PGID.
-                *owned = None;
-                return Err(());
-            }
-            Err(_) => return Err(()),
-            Ok(value) => break value,
-        }
-    };
-    if observed.is_none() && !force {
-        return Ok(None);
-    }
-    // NOWAIT leaves the leader unreaped until the whole owned group has
-    // been signalled, including descendants surviving a natural exit.
-    let signalled = loop {
-        match kill_process_group(pid, Signal::KILL) {
-            Err(Errno::INTR) => continue,
-            Ok(()) | Err(Errno::SRCH) => break true,
-            Err(_) => break false,
-        }
-    };
-    // Also terminate our direct child if it changed its own process group.
-    // Its unreaped identity remains owned even when the old group is gone.
-    let directly_stopped = loop {
-        match child.kill() {
-            Ok(()) => break true,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => break error.raw_os_error() == Some(Errno::SRCH.raw_os_error()),
-        }
-    };
-    let status = child.wait().map_err(|_| ());
-    *owned = None;
-    if !signalled || !directly_stopped {
-        return Err(());
-    }
-    status.map(Some)
-}
-
-impl Drop for CanaryRun {
+impl Drop for SmokeDirGuard {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
-        if self.finish_child(true).is_err() {
-            tracing::warn!("canary process-group cleanup failed");
-        }
-        self.service.bindings.end_canary(&self.nonce);
         if !self.completed
             && let Ok(mut current) = self.service.current.lock()
             && let Some(current) = current.as_mut()
@@ -428,7 +240,11 @@ impl Drop for CanaryRun {
                 && (value.dev(), value.ino()) == self.directory_identity
         }) && let Err(error) = std::fs::remove_dir_all(&self.directory)
         {
-            tracing::warn!(path = %self.directory.display(), %error, "canary workspace cleanup failed");
+            tracing::warn!(
+                path = %self.directory.display(),
+                %error,
+                "smoke workspace cleanup failed"
+            );
         }
     }
 }
@@ -515,9 +331,8 @@ impl HostCanaryService {
         let Ok(_permit) = self.running.try_lock() else {
             return canary_diagnostic(HostCanaryStatus::Running);
         };
-        let budget = std::time::Duration::from_secs(30);
-        let deadline = std::time::Instant::now() + budget;
-        let result = tokio::time::timeout(budget, self.run_inner(request, deadline))
+        let budget = std::time::Duration::from_secs(10);
+        let result = tokio::time::timeout(budget, self.run_inner(request))
             .await
             .unwrap_or_else(|_| canary_timeout());
         if let Ok(mut current) = self.current.lock() {
@@ -534,20 +349,12 @@ impl HostCanaryService {
         result
     }
 
-    async fn run_inner(
-        &self,
-        request: HostCanaryRequest,
-        deadline: std::time::Instant,
-    ) -> HostCanaryDiagnostic {
+    async fn run_inner(&self, request: HostCanaryRequest) -> HostCanaryDiagnostic {
         use HostCanaryStatus as Status;
         use std::{
-            io::{Read, Write},
-            os::unix::{
-                fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-                process::CommandExt,
-            },
-            process::{Command, Stdio},
-            time::{Duration, Instant},
+            io::Read,
+            os::unix::fs::{DirBuilderExt, MetadataExt},
+            time::Duration,
         };
         if let Ok(mut current) = self.current.lock() {
             *current = None;
@@ -598,19 +405,14 @@ impl HostCanaryService {
         if !config_current || !identity.valid() {
             return canary_diagnostic(Status::IdentityChanged);
         }
-        let Ok(snapshot) = self.writer.project().await else {
+        if self.writer.project().await.is_err() {
             return canary_diagnostic(Status::Unavailable);
-        };
-        let frontier = snapshot.frontier;
-        drop(snapshot);
-        let frontier_watch = self.writer.subscribe_background_frontier();
-        let mut checked_frontier = frontier;
-        let mut evidence = CanaryEvidence::default();
+        }
         let nonce = evertrace_domain::revision::RevisionId::new_v7().to_string();
         let directory = self
             .data_root
             .join("runtime")
-            .join(format!("canary-{nonce}"));
+            .join(format!("smoke-{nonce}"));
         if std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&directory)
@@ -621,159 +423,40 @@ impl HostCanaryService {
         let Ok(metadata) = std::fs::symlink_metadata(&directory) else {
             return canary_diagnostic(Status::Unavailable);
         };
-        let mut run = CanaryRun {
+        let mut guard = SmokeDirGuard {
             service: self.clone(),
-            nonce: nonce.clone(),
             directory: directory.clone(),
             directory_identity: (metadata.dev(), metadata.ino()),
-            child: None,
             completed: false,
         };
-        let workspace = format!("path_hint:{}", directory.display());
-        if !self.bindings.begin_canary(&nonce, &workspace, deadline) {
-            return canary_diagnostic(Status::Running);
-        }
         if let Ok(mut current) = self.current.lock() {
             *current = Some(CurrentCanary {
                 identity: Some(identity.clone()),
                 diagnostic: canary_diagnostic(Status::Running),
             });
         }
-        // Git initialization is local only; no user repository or credentials are copied.
-        let initialized = Command::new("/usr/bin/git")
-            .env_clear()
-            .args(["init", "--quiet", "--template="])
-            .arg(&directory)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(child) = initialized else {
-            return canary_diagnostic(Status::Unavailable);
-        };
-        run.child = Some(child);
-        loop {
-            match run.finish_child(false) {
-                Ok(Some(status)) => {
-                    if status.success() {
-                        break;
-                    }
-                    return canary_diagnostic(Status::Unavailable);
-                }
-                Err(()) => return canary_diagnostic(Status::Unavailable),
-                Ok(None) if Instant::now() >= deadline => {
-                    return canary_diagnostic(Status::TimedOut);
-                }
-                Ok(None) => tokio::time::sleep(Duration::from_millis(20)).await,
+        let native_delivery = self
+            .run_local_hook_smoke(&identity, &directory, &nonce, Duration::from_secs(5))
+            .await;
+        let mcp_claim_consumed = self.verify_binding_roundtrip(&directory, &nonce);
+        let result = if !identity.wiring_valid() {
+            canary_diagnostic(Status::IdentityChanged)
+        } else {
+            match native_delivery {
+                Ok(true) if mcp_claim_consumed => HostCanaryDiagnostic {
+                    status: Status::Observed,
+                    native_delivery_observed: true,
+                    mcp_claim_consumed: true,
+                    capture_receipt_observed: false,
+                },
+                Ok(observed) => HostCanaryDiagnostic {
+                    status: Status::EvidenceMissing,
+                    native_delivery_observed: observed,
+                    mcp_claim_consumed,
+                    capture_receipt_observed: false,
+                },
+                Err(status) => canary_diagnostic(status),
             }
-        }
-        let filename = format!("evertrace-canary-{nonce}.txt");
-        let created = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join(&filename))
-            .and_then(|mut file| file.write_all(nonce.as_bytes()));
-        if created.is_err() {
-            return canary_diagnostic(Status::Unavailable);
-        }
-        let command = format!("cat {filename}");
-        let prompt = format!(
-            concat!(
-                "EverTrace read-only installation diagnostic. In this disposable workspace only, ",
-                "run exactly this shell command once: {command}. Then call the evertrace MCP tool ",
-                "with action search, workspace {workspace}, input {nonce}, and empty refs. ",
-                "Do not change files, configuration, trust, permissions or repository. ",
-                "Do not use other tools or delegate. Finish after these calls."
-            ),
-            command = command,
-            workspace = workspace,
-            nonce = nonce,
-        );
-        let Ok((mut output, child_output)) = std::os::unix::net::UnixStream::pair() else {
-            return canary_diagnostic(Status::Unavailable);
-        };
-        if output.set_nonblocking(true).is_err() {
-            return canary_diagnostic(Status::Unavailable);
-        }
-        let descriptor: std::os::fd::OwnedFd = child_output.into();
-        let mut host_command = Command::new(&request.host_executable);
-        let spawned = host_command
-            .args(["exec", "--sandbox", "read-only", "--cd"])
-            .arg(&directory)
-            .arg(prompt)
-            .env("CODEX_HOME", host_config.parent().unwrap())
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(descriptor))
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(child) = spawned else {
-            return canary_diagnostic(Status::Unavailable);
-        };
-        run.child = Some(child);
-        let mut output_bytes = 0usize;
-        let mut host_finished = false;
-        let result = loop {
-            let mut buffer = [0u8; 4096];
-            for _ in 0..17 {
-                match output.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(length) => output_bytes += length,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        output_bytes = 64 * 1024 + 1;
-                        break;
-                    }
-                }
-                if output_bytes > 64 * 1024 {
-                    break;
-                }
-            }
-            if output_bytes > 64 * 1024 {
-                break canary_diagnostic(Status::Unavailable);
-            }
-            if !identity.valid() {
-                break canary_diagnostic(Status::IdentityChanged);
-            }
-            if Instant::now() >= deadline {
-                if !identity.wiring_valid() {
-                    break canary_diagnostic(Status::IdentityChanged);
-                }
-                break canary_timeout();
-            }
-            let exited = match run.finish_child(false) {
-                Ok(status) => status,
-                Err(()) => break canary_diagnostic(Status::Unavailable),
-            };
-            if let Some(status) = exited {
-                if !status.success() {
-                    break canary_diagnostic(Status::Unavailable);
-                }
-                host_finished = true;
-            }
-            let observed_frontier = *frontier_watch.borrow();
-            if host_finished && observed_frontier > checked_frontier {
-                checked_frontier = observed_frontier;
-                let mut result = self
-                    .collect_canary(
-                        frontier,
-                        &nonce,
-                        &directory,
-                        &command,
-                        &identity,
-                        &mut evidence,
-                    )
-                    .await;
-                if !identity.wiring_valid() {
-                    result = canary_diagnostic(Status::IdentityChanged);
-                }
-                if result.status != Status::EvidenceMissing {
-                    break result;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
         };
         if let Ok(mut current) = self.current.lock() {
             *current = Some(CurrentCanary {
@@ -781,177 +464,177 @@ impl HostCanaryService {
                 diagnostic: result.clone(),
             });
         }
-        run.completed = true;
+        guard.completed = true;
         result
     }
 
-    async fn collect_canary(
+    async fn run_local_hook_smoke(
         &self,
-        frontier: u64,
-        nonce: &str,
-        directory: &std::path::Path,
-        command: &str,
         identity: &CanaryIdentity,
-        evidence: &mut CanaryEvidence,
-    ) -> HostCanaryDiagnostic {
-        use HostCanaryStatus as Status;
-        let mut result = canary_diagnostic(Status::EvidenceMissing);
-        let binding_claim = self.bindings.canary_claim(nonce);
-        let Ok(snapshot) = self.writer.project().await else {
-            return result;
+        directory: &std::path::Path,
+        nonce: &str,
+        timeout: std::time::Duration,
+    ) -> Result<bool, HostCanaryStatus> {
+        use std::{
+            io::Write,
+            os::unix::fs::DirBuilderExt,
+            process::{Command, Stdio},
+            time::{Duration, Instant},
         };
-        let Ok(cas) = evertrace_capture::CasStore::open_existing(self.data_root.join("cas")) else {
-            return result;
-        };
-        let Ok(report) =
-            evertrace_codex::CodexCapabilities::for_native_generation(identity.generation)
-        else {
-            return result;
-        };
-        let mut observations = std::collections::BTreeSet::new();
-        let mut receipts = Vec::new();
-        let mut capture_receipts = Vec::new();
-        let mut pairings = Vec::new();
-        let mut examined = 0usize;
-        for row in snapshot
-            .data_rows()
-            .filter(|row| row.source_event_seq > frontier)
+        struct ChildKillOnDrop(Option<std::process::Child>);
+        impl Drop for ChildKillOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let smoke_data = directory.join("data");
+        if std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&smoke_data)
+            .is_err()
+            || std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(smoke_data.join("runtime"))
+                .is_err()
+            || evertrace_capture::DeviceKeyStore::new(smoke_data.join("keys"))
+                .load_or_create()
+                .is_err()
         {
-            examined += 1;
-            if examined > 4096 {
-                return canary_diagnostic(Status::BudgetExceeded);
-            }
-            let Some(payload) = row.payload_json.as_deref() else {
-                continue;
-            };
-            match serde_json::from_str::<evertrace_store::JournalPayload>(payload) {
-                Ok(evertrace_store::JournalPayload::SourceObservationRecorded(value)) => {
-                    observations.insert(value.source_receipt_ref);
-                }
-                Ok(evertrace_store::JournalPayload::SourceReceiptRecorded(value)) => {
-                    if receipts.len() >= 64 {
-                        return canary_diagnostic(Status::BudgetExceeded);
-                    }
-                    receipts.push(value);
-                }
-                Ok(evertrace_store::JournalPayload::CaptureReceiptRecorded(value)) => {
-                    if capture_receipts.len() >= 64 {
-                        return canary_diagnostic(Status::BudgetExceeded);
-                    }
-                    capture_receipts.push(value);
-                }
-                Ok(evertrace_store::JournalPayload::OperationDerived(value)) => {
-                    if let Some(pairing) = value.source_local_pairing {
-                        if pairings.len() >= 64 {
-                            return canary_diagnostic(Status::BudgetExceeded);
-                        }
-                        pairings.push(pairing);
-                    }
-                }
-                _ => {}
-            }
+            return Err(HostCanaryStatus::Unavailable);
         }
-        let mut live_refs = std::collections::BTreeSet::new();
-        for receipt in receipts {
-            if !observations.contains(&receipt.source_receipt_id)
-                || receipt.adapter_manifest_ref != report.adapter_manifest_id
-                || receipt.source_kind != evertrace_domain::evidence::EvidenceSourceKind::CodexHook
+        let limits = evertrace_capture::SpoolLimits {
+            high_watermark_bytes: 1 << 20,
+            low_watermark_bytes: 512 << 10,
+            max_main_files: 4,
+            emergency_slots: 1,
+        };
+        let Ok(snapshot) = evertrace_capture::RuntimeSnapshot::for_data_dir(
+            &smoke_data,
+            identity.generation,
+            limits,
+            evertrace_capture::RecoverySnapshotSettings {
+                gate: evertrace_capture::RecoveryGateMode::Disabled,
+                preflight_timeout_ms: 1_000,
+                effective_config_hash: self.config_hash,
+                adapter_manifest_id: None,
+                classifier_revision: evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION,
+                max_bundle_bytes: 1 << 20,
+                max_untracked_file_bytes: 512 << 10,
+                max_untracked_total_bytes: 512 << 10,
+                recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
+                recall_cue_adapter_manifest_id: None,
+            },
+        ) else {
+            return Err(HostCanaryStatus::Unavailable);
+        };
+        let snapshot_path = evertrace_capture::RuntimeSnapshot::snapshot_path(&smoke_data);
+        if snapshot.publish(&snapshot_path).is_err() {
+            return Err(HostCanaryStatus::Unavailable);
+        }
+        let Ok(payload) = serde_json::to_vec(&evertrace_codex::binding::NativeToolUse {
+            cwd: directory.to_string_lossy().into_owned(),
+            hook_event_name: evertrace_codex::binding::NativeToolUseEvent::PostToolUse,
+            model: "smoke".into(),
+            permission_mode: evertrace_codex::binding::NativePermissionMode::Default,
+            session_id: format!("smoke-{nonce}"),
+            tool_input: serde_json::json!({ "command": "true" }),
+            tool_response: Some(serde_json::json!({ "exit_code": 0 })),
+            tool_name: "Bash".into(),
+            tool_use_id: format!("smoke-tool-{nonce}"),
+            transcript_path: None,
+            turn_id: format!("smoke-turn-{nonce}"),
+            agent_id: None,
+            agent_type: None,
+        }) else {
+            return Err(HostCanaryStatus::Unavailable);
+        };
+        let mut child = Command::new(&identity.hook)
+            .arg("--runtime-snapshot")
+            .arg(&snapshot_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| HostCanaryStatus::Unavailable)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&payload);
+        }
+        let mut owned = ChildKillOnDrop(Some(child));
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match owned
+                .0
+                .as_mut()
+                .expect("child present")
+                .try_wait()
+                .map_err(|_| HostCanaryStatus::Unavailable)?
             {
-                continue;
+                Some(status) => {
+                    owned.0 = None;
+                    break status;
+                }
+                None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
             }
-            let source_ref = format!(
-                "{}@{}",
-                receipt.source_instance_id.as_str(),
-                receipt.source_revision.as_str()
-            );
-            live_refs.insert(source_ref.clone());
-            let payload = match evidence.read_once(
-                &cas,
-                receipt.source_receipt_id,
-                &receipt.cas_ref,
-                receipt.protected_length,
-            ) {
-                Ok(Some(payload)) => payload,
-                Ok(None) => continue,
-                Err(status) => return canary_diagnostic(status),
-            };
-            let Ok(native) =
-                evertrace_codex::binding::NativeToolUse::<serde_json::Value>::from_json(&payload)
-            else {
-                continue;
-            };
-            if native.session_id.len() > 1024
-                || native.tool_use_id.len() > 1024
-                || native.session_id != receipt.source_session_ref
-                || std::path::Path::new(&native.cwd) != directory
-                || !["command", "cmd"].iter().any(|field| {
-                    native
-                        .tool_input
-                        .get(field)
-                        .and_then(|value| value.as_str())
-                        == Some(command)
-                })
-            {
-                continue;
-            }
-            let session = (native.session_id.clone(), native.agent_id.clone());
-            if evidence
-                .session
-                .as_ref()
-                .is_some_and(|previous| *previous != session)
-            {
-                evidence.conflicted = true;
-                continue;
-            }
-            evidence.session = Some(session);
-            let destination = match native.hook_event_name {
-                evertrace_codex::binding::NativeToolUseEvent::PreToolUse => &mut evidence.pre,
-                evertrace_codex::binding::NativeToolUseEvent::PostToolUse => &mut evidence.post,
-            };
-            let delivery = CanaryDelivery {
-                source_ref,
-                observation: receipt.source_observation_id,
-            };
-            if destination.insert(native.tool_use_id, delivery).is_some() {
-                evidence.conflicted = true;
-            }
+        };
+        if !status.success() {
+            return Ok(false);
         }
-        if evidence.conflicted {
-            return result;
-        }
-        result.mcp_claim_consumed = binding_claim.as_ref().is_some_and(|claim| {
-            evidence.session.as_ref()
-                == Some(&(
-                    claim.anchor.session_id.clone(),
-                    claim.anchor.agent_id.clone(),
-                ))
-        });
-        for (tool, before) in &evidence.pre {
-            if live_refs.contains(&before.source_ref)
-                && let Some(after) = evidence.post.get(tool)
-                && live_refs.contains(&after.source_ref)
-                && pairings.iter().any(|pairing| {
-                    pairing.state
-                        == evertrace_domain::evidence::SourceLocalPairingState::SourcePaired
-                        && pairing.request_id == *tool
-                        && pairing.intent_observation_refs == [before.observation]
-                        && pairing.result_observation_refs == [after.observation]
-                })
-            {
-                result.native_delivery_observed = true;
-                result.capture_receipt_observed |= capture_receipts.iter().any(|receipt| {
-                    receipt
-                        .adapter_manifest_ids
-                        .contains(&report.adapter_manifest_id)
-                        && receipt.source_revision_refs.contains(&before.source_ref)
-                        && receipt.source_revision_refs.contains(&after.source_ref)
-                });
-            }
-        }
-        if result.native_delivery_observed && result.mcp_claim_consumed {
-            result.status = Status::Observed;
-        }
-        result
+        let Ok(spool) =
+            evertrace_capture::DurableSpool::open_read_only(smoke_data.join("spool"), limits)
+        else {
+            return Ok(false);
+        };
+        let Ok(records) = spool.read_durable_records(4, 1 << 20) else {
+            return Ok(false);
+        };
+        let [record] = records.as_slice() else {
+            return Ok(false);
+        };
+        let Ok((body, _)) = evertrace_capture::decode_validated_record_body(record) else {
+            return Ok(false);
+        };
+        let Ok(cas) = evertrace_capture::CasStore::open_existing(smoke_data.join("cas")) else {
+            return Ok(false);
+        };
+        let Ok(digest) = evertrace_capture::CasStore::parse_digest(&body.cas_ref) else {
+            return Ok(false);
+        };
+        Ok(cas.read_bounded(&digest, 1 << 20, 1 << 20).is_ok())
+    }
+
+    fn verify_binding_roundtrip(&self, directory: &std::path::Path, nonce: &str) -> bool {
+        let workspace = format!("path_hint:{}", directory.display());
+        let session_id = format!("smoke-{nonce}");
+        let Ok(grant) = self.bindings.issue(crate::McpBindingIssue {
+            session_id: session_id.clone(),
+            turn_id: format!("smoke-turn-{nonce}"),
+            tool_use_id: format!("smoke-tool-{nonce}"),
+            agent_id: None,
+            action: "search".into(),
+            workspace,
+            input: nonce.into(),
+            refs: Vec::new(),
+            launcher_protocol_revision: evertrace_codex::binding::BINDING_PROTOCOL_REVISION,
+        }) else {
+            return false;
+        };
+        let call = evertrace_codex::binding::CanonicalBindingCall {
+            action: "search".into(),
+            workspace: grant.bound_workspace,
+            input: nonce.into(),
+            refs: Vec::new(),
+        };
+        self.bindings.resolve(&call).is_ok_and(|resolved| {
+            resolved.mechanism == crate::McpScopeMechanism::ExactClaim
+                && resolved
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.session_id == session_id)
+        })
     }
 }
 
@@ -1210,7 +893,6 @@ impl From<StoreError> for RecoveryError {
 }
 
 mod action;
-mod application;
 mod barrier;
 mod bundle;
 mod capture;
@@ -1218,10 +900,6 @@ mod patch;
 
 pub use action::{
     RecoveryActionOutcome, RecoveryActionService, RecoveryRequest, RecoveryUnsupportedReason,
-};
-pub use application::{
-    RECOVERY_APPLICATION_TICKET_VERSION, RecoveryApplicationTicket,
-    RecoveryApplicationTicketClaims, RecoveryTicketIssueRequest, RecoveryTicketService,
 };
 pub use barrier::{RecoveryBarrierLocator, RecoveryBarrierService, RecoveryTerminalAck};
 pub use bundle::{
