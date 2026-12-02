@@ -785,6 +785,45 @@ impl SynthesisState {
         }
     }
 
+    pub(super) fn rejects_late_source_receipt(
+        &self,
+        receipt: &evertrace_domain::evidence::SourceReceipt,
+    ) -> bool {
+        if receipt.observation_role != evertrace_domain::evidence::ObservationRole::Message {
+            return false;
+        }
+        let obs_ref = receipt.source_observation_id.to_string();
+        let conflicts = |source: &evertrace_domain::semantic::SemanticSourceTarget,
+                         after: u64,
+                         through: u64,
+                         refs: &[String]| {
+            source.source_instance_id == receipt.source_instance_id
+                && source.source_revision == receipt.source_revision
+                && receipt.source_sequence > after
+                && receipt.source_sequence <= through
+                && refs.binary_search(&obs_ref).is_err()
+        };
+        self.runs.values().any(|(run, _)| {
+            run.source_target.as_ref().is_some_and(|source| {
+                conflicts(
+                    source,
+                    run.from_watermark,
+                    run.to_watermark,
+                    &run.selected_direct_refs,
+                )
+            })
+        }) || self.digests.values().any(|(digest, _)| {
+            digest.source_target.as_ref().is_some_and(|source| {
+                conflicts(
+                    source,
+                    digest.from_watermark,
+                    digest.to_watermark,
+                    &digest.selected_direct_refs,
+                )
+            })
+        })
+    }
+
     pub(super) fn restore(&mut self, payload: JournalPayload, seq: u64) -> Result<(), StoreError> {
         if !self.apply(payload, seq)? {
             return Err(StoreError::StoreCorrupt);
@@ -1011,7 +1050,17 @@ fn row(
         current_revision_id: Some(id),
         lifecycle: Some("immutable".into()),
         epistemic: Some("derived".into()),
-        authority: Some(if matches!(payload, JournalPayload::SemanticDigestRecorded(value) if value.source_target.is_some()) { "agent_inferred" } else { "none" }.into()),
+        authority: Some(
+            if matches!(
+                payload,
+                JournalPayload::SemanticDigestRecorded(value) if value.source_target.is_some()
+            ) {
+                "agent_inferred"
+            } else {
+                "none"
+            }
+            .into(),
+        ),
         publication_state: None,
         support_state: None,
         project_id: None,

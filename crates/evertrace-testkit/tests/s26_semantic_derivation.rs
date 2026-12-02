@@ -1925,9 +1925,8 @@ async fn imported_source_prefix_rejects_late_message_before_objects_commit() {
         .checkpoint;
     assert_eq!(objects_checkpoint, frozen.frontier);
 
-    // The late in-interval Message is durably committed, but the very next
-    // sync must reject it at the same persisted boundary as the ordinary
-    // complete algorithm, before any objects commit happens.
+    // Under single-transaction SQLite atomicity, a late in-interval Message is
+    // rejected at commit time before any journal or objects row is persisted.
     let late = session_message(
         "frozen-interval",
         2,
@@ -1938,24 +1937,52 @@ async fn imported_source_prefix_rejects_late_message_before_objects_commit() {
     );
     let first_range = messages[0].0.source_byte_range.clone().unwrap();
     let first_digest = session_prefix_digest(&messages[0].0, &first_range, None);
-    persist_session_message(&mut writer, &late.0, &late.1, Some(&first_digest), 11).await;
-    assert!(writer.journal_rows().await.unwrap().len() as u64 > frozen.frontier);
-    // Independent full replay must reject the same invalid prefix too.
-    assert_eq!(
-        writer.full_projection().await,
-        Err(StoreError::StoreCorrupt)
-    );
-    let rejected = writer.sync_frontier().await;
+    let late_range = late.0.source_byte_range.as_ref().unwrap();
+    let late_digest = session_prefix_digest(&late.0, late_range, Some(&first_digest));
+    let rejected = writer
+        .commit(
+            &command(
+                11,
+                vec![
+                    JournalPayload::SourceReceiptRecorded(Box::new(late.0.clone())),
+                    JournalPayload::SourceObservationRecorded(Box::new(late.1.clone())),
+                    JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                        source_instance_id: late.0.source_instance_id.clone(),
+                        source_revision: late.0.source_revision.clone(),
+                        source_sequence: late.0.source_sequence,
+                        confirmed_prefix_digest: Some(late_digest),
+                        earlier_prefix: None,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::EvidenceSurface,
+                        target_id: late.1.source_observation_id.to_string(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: late.0.source_sequence,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::PhysicalNormalization,
+                        target_id: late.1.source_observation_id.to_string(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: late.0.source_sequence,
+                    }),
+                ],
+            ),
+            11,
+        )
+        .await;
     assert!(
-        matches!(rejected, Err(StoreError::StoreCorrupt)),
-        "a late in-interval Message must fail at the frozen boundary: {rejected:?}"
+        matches!(
+            rejected,
+            Err(StoreError::InvalidInput | StoreError::StoreCorrupt)
+        ),
+        "a late in-interval Message must be rejected atomically at commit: {rejected:?}"
     );
-    assert_eq!(writer.project().await, Err(StoreError::StoreCorrupt));
     assert_eq!(
-        writer.full_projection().await,
-        Err(StoreError::StoreCorrupt)
+        writer.journal_rows().await.unwrap().len() as u64,
+        frozen.frontier
     );
-    // No partial objects commit survived the rejected request.
+    assert_eq!(writer.project().await.unwrap(), frozen);
+    assert_eq!(writer.full_projection().await.unwrap(), frozen);
     let states = writer.backup_table_states().await.unwrap();
     assert_eq!(states.objects.checkpoint, objects_checkpoint);
 }
@@ -2066,9 +2093,46 @@ async fn frozen_source_late_message_sync_then_other_source_rejects_full_restore(
         source.repository_id,
         source.worktree_id,
     );
-    persist_source(&mut writer, &late.0, &late.1, 11).await;
-    let late_frontier = writer.sync_frontier().await.unwrap();
-    assert!(late_frontier > frozen.frontier);
+    let rejected = writer
+        .commit(
+            &command(
+                11,
+                vec![
+                    JournalPayload::SourceReceiptRecorded(Box::new(late.0.clone())),
+                    JournalPayload::SourceObservationRecorded(Box::new(late.1.clone())),
+                    JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                        source_instance_id: late.0.source_instance_id.clone(),
+                        source_revision: late.0.source_revision.clone(),
+                        source_sequence: late.0.source_sequence,
+                        confirmed_prefix_digest: None,
+                        earlier_prefix: None,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::EvidenceSurface,
+                        target_id: late.1.source_observation_id.to_string(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: late.0.source_sequence,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::PhysicalNormalization,
+                        target_id: late.1.source_observation_id.to_string(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: late.0.source_sequence,
+                    }),
+                ],
+            ),
+            11,
+        )
+        .await;
+    assert!(
+        matches!(
+            rejected,
+            Err(StoreError::InvalidInput | StoreError::StoreCorrupt)
+        ),
+        "a late message inside a frozen source run must fail atomically at commit: {rejected:?}"
+    );
+    assert_eq!(writer.project().await.unwrap(), frozen);
+    assert_eq!(writer.full_projection().await.unwrap(), frozen);
     assert_eq!(
         writer
             .backup_table_states()
@@ -2076,13 +2140,10 @@ async fn frozen_source_late_message_sync_then_other_source_rejects_full_restore(
             .unwrap()
             .objects
             .checkpoint,
-        late_frontier
-    );
-    assert_eq!(
-        writer.full_projection().await,
-        Err(StoreError::StoreCorrupt)
+        frozen_checkpoint
     );
 
+    // An unrelated source still commits and projects cleanly afterward.
     let other = direct_source_message(
         "different-source",
         1,
@@ -2091,15 +2152,11 @@ async fn frozen_source_late_message_sync_then_other_source_rejects_full_restore(
         source.worktree_id,
     );
     persist_source(&mut writer, &other.0, &other.1, 12).await;
-    assert_eq!(writer.sync_frontier().await, Err(StoreError::StoreCorrupt));
+    let after_other = writer.sync_frontier().await.unwrap();
+    assert!(after_other > frozen_checkpoint);
     assert_eq!(
-        writer
-            .backup_table_states()
-            .await
-            .unwrap()
-            .objects
-            .checkpoint,
-        late_frontier
+        writer.full_projection().await.unwrap().frontier,
+        after_other
     );
 }
 

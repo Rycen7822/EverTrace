@@ -87,21 +87,6 @@ fn protected_presentation(
     }
 }
 
-pub(crate) fn verify_capture_frame(
-    frame: &SealedFrame,
-    cas: &CasStore,
-) -> Result<VerifiedCapture, IngestError> {
-    verify_capture_frame_bounded(frame, cas, &mut (u64::MAX, u64::MAX))
-}
-
-pub(crate) fn verify_capture_frame_bounded(
-    frame: &SealedFrame,
-    cas: &CasStore,
-    remaining: &mut (u64, u64),
-) -> Result<VerifiedCapture, IngestError> {
-    verify_capture_frame_presented(frame, cas, remaining, None)
-}
-
 pub(crate) fn verify_capture_frame_presented(
     frame: &SealedFrame,
     cas: &CasStore,
@@ -118,6 +103,13 @@ pub(crate) fn verify_capture_frame_presented(
         remaining,
         presentation,
     )
+}
+
+pub(crate) fn verify_capture_record(
+    record: &evertrace_capture::SpoolRecord,
+    cas: &CasStore,
+) -> Result<VerifiedCapture, IngestError> {
+    verify_capture_record_presented(record, cas, &mut (u64::MAX, u64::MAX), None)
 }
 
 pub(crate) fn verify_capture_record_presented(

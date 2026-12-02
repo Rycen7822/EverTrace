@@ -1,11 +1,8 @@
-use std::{
-    str::FromStr,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use evertrace_capture::{
-    CaptureError, CaptureOutcome, CaptureRecordInput, CaptureRuntime, CasDigest, CasStore,
-    DurableSpool, RuntimeSnapshot,
+    CaptureRecordInput, CasStore, DeviceKeyStore, MaintenanceFence, RuntimeSnapshot,
+    prepare_direct_record,
 };
 use evertrace_domain::{
     config::GlobalPromotionConfig,
@@ -36,7 +33,7 @@ use thiserror::Error;
 use super::proposal::acceptance_command;
 use crate::{
     WriterHandle,
-    capture::verify_capture_frame,
+    capture::verify_capture_record,
     ingest::capture_event_drafts,
     procedure::{
         EditedProcedureAcceptance, ProcedureAcceptanceContext, ProcedureAcceptanceResolution,
@@ -146,171 +143,6 @@ impl HumanAcceptanceService {
             runtime_snapshot,
             global_promotion,
         }
-    }
-
-    pub async fn reconcile_reserved_once(&self) -> Result<(), HumanGovernanceError> {
-        let Some(runtime_snapshot) = self.runtime_snapshot.as_ref() else {
-            return Ok(());
-        };
-        let spool = DurableSpool::open_read_only(
-            runtime_snapshot.spool_dir.clone(),
-            runtime_snapshot
-                .spool_limits()
-                .map_err(|_| HumanGovernanceError::Store)?,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        let limit = usize::try_from(runtime_snapshot.max_main_files)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let cas = CasStore::open(runtime_snapshot.cas_dir.clone())
-            .map_err(|_| HumanGovernanceError::Store)?;
-        for segment in spool
-            .isolated_segments(limit)
-            .map_err(|_| HumanGovernanceError::Store)?
-        {
-            let frame = segment
-                .frames()
-                .first()
-                .filter(|_| segment.frames().len() == 1)
-                .ok_or(HumanGovernanceError::Store)?;
-            let verified =
-                verify_capture_frame(frame, &cas).map_err(|_| HumanGovernanceError::Store)?;
-            if is_human_authoring_manifest(&verified.body.eligible_event_manifest_ref) {
-                Box::pin(self.reconcile_web_authoring(&verified, &cas)).await?;
-                spool
-                    .acknowledge_segment(segment, 1)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                continue;
-            }
-            if verified.body.eligible_event_manifest_ref != WEB_ACCEPTANCE_EVENT_MANIFEST_REF {
-                return Err(HumanGovernanceError::Store);
-            }
-            let proposal_id = RevisionProposalId::from_str(&verified.body.source_ref)
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let snapshot = self
-                .writer
-                .project()
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let view = SemanticCurrentView::from_snapshot(&snapshot)
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let reviewed_revision = RevisionId::from_str(verified.body.source_revision.as_str())
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let reviewed = view
-                .proposal_revisions
-                .get(&reviewed_revision)
-                .filter(|value| value.proposal_id == proposal_id)
-                .ok_or(HumanGovernanceError::Store)?;
-            Box::pin(self.reconcile_web(&verified, &cas, &snapshot, &view, reviewed)).await?;
-            spool
-                .acknowledge_segment(segment, 1)
-                .map_err(|_| HumanGovernanceError::Store)?;
-        }
-        Ok(())
-    }
-
-    /// A durable reservation is not a reusable permission: recheck it at the writer's current frontier.
-    async fn reconcile_web(
-        &self,
-        verified: &crate::capture::VerifiedCapture,
-        cas: &CasStore,
-        snapshot: &ProjectionSnapshot,
-        view: &SemanticCurrentView,
-        reviewed: &RevisionProposal,
-    ) -> Result<(), HumanGovernanceError> {
-        let digest =
-            CasDigest::from_str(&verified.body.cas_ref).map_err(|_| HumanGovernanceError::Store)?;
-        let bytes = cas.read(&digest).map_err(|_| HumanGovernanceError::Store)?;
-        let intent = WebAcceptanceIntent::read_canonical(&bytes, reviewed)
-            .filter(|intent| {
-                intent.capture_matches(reviewed, &verified.receipt, &verified.observation)
-            })
-            .ok_or(HumanGovernanceError::Store)?;
-        if let Some(committed) = self
-            .writer
-            .committed_command(verified.body.command_id)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
-        {
-            // A different already-committed use of this request ID cannot be overwritten.
-            if web_acceptance_outcome(&committed, reviewed, |saved| saved == &intent).is_some() {
-                verify_acceptance_payload_cohort(&committed.payloads, verified, reviewed, &intent)?;
-            }
-            return Ok(());
-        }
-        if intent.reviewed_frontier > snapshot.frontier {
-            return Err(HumanGovernanceError::Store);
-        }
-        if view.proposals.get(&reviewed.proposal_id) != Some(reviewed)
-            || !deletion_admission(snapshot, view, reviewed)?
-                .permits_web_acceptance(intent.reauthorization.as_deref())
-            || core_membership_already_active(snapshot, reviewed)?
-        {
-            return Ok(());
-        }
-        let service =
-            crate::HumanGovernanceService::new(self.writer.clone(), self.effective_config_hash);
-        let accessible =
-            if intent.keep_core_atom.is_some() || reviewed.core_conflict_declaration().is_some() {
-                service
-                    .web_core_conflict_current_at(snapshot, view, reviewed)
-                    .await?
-            } else if intent.is_plain_global_creation(reviewed) {
-                service
-                    .web_global_creation_current_at(snapshot, view, reviewed)
-                    .await?
-            } else if reviewed.core_member_base().is_some() {
-                service.proposal_accessible(snapshot, reviewed).await?
-                    && service
-                        .web_core_anchor_at(snapshot, view, reviewed)
-                        .await?
-                        .is_some()
-            } else if reviewed.support_atom_validation().is_some()
-                || reviewed.procedure_support_replacement().is_some()
-            {
-                service
-                    .web_support_proposal_current_at(snapshot, view, reviewed)
-                    .await?
-            } else {
-                service.proposal_accessible(snapshot, reviewed).await?
-            };
-        if !accessible
-            || (intent.reauthorization.is_some()
-                && !global_atom_creation_support_current(snapshot, view, reviewed)?)
-            || !Box::pin(authored_creation_scope_current(
-                &service, snapshot, reviewed,
-            ))
-            .await?
-            || (reviewed.core_creation().is_some()
-                && service
-                    .web_core_anchor_at(snapshot, view, reviewed)
-                    .await?
-                    .is_none())
-            || ((reviewed.operation == ProposalOperation::Replace
-                || intent.deprecated_atom_scope.is_some()
-                || intent.edit().is_some())
-                && !service.web_base_accessible(snapshot, reviewed).await?)
-            || !service.web_merge_accessible_at(snapshot, reviewed).await?
-        {
-            return Ok(());
-        }
-        let at = now_us()?;
-        let command =
-            match self.web_acceptance_command(verified, snapshot, view, reviewed, &intent, at) {
-                Err(HumanGovernanceError::InvalidInput) => return Ok(()),
-                result => result?,
-            };
-        self.writer
-            .commit_if_frontier(command, at, snapshot.frontier)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let committed = self
-            .writer
-            .committed_command(verified.body.command_id)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
-            .ok_or(HumanGovernanceError::Store)?;
-        verify_acceptance_payload_cohort(&committed.payloads, verified, reviewed, &intent)?;
-        Ok(())
     }
 
     fn web_acceptance_command(
@@ -726,41 +558,28 @@ impl HumanAcceptanceService {
             .ok_or(HumanGovernanceError::Store)?;
         let record_id = intent.record_identity(proposal);
         let scope = acceptance_capture_scope(proposal, &view)?;
-        let spool = DurableSpool::open_read_only(
-            runtime.spool_dir.clone(),
-            runtime
-                .spool_limits()
-                .map_err(|_| HumanGovernanceError::Store)?,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
+        let data_dir = runtime
+            .data_dir()
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let fence = MaintenanceFence::open(data_dir).map_err(|_| HumanGovernanceError::Store)?;
+        let _maintenance = fence.shared().map_err(|_| HumanGovernanceError::Store)?;
         let cas =
             CasStore::open(runtime.cas_dir.clone()).map_err(|_| HumanGovernanceError::Store)?;
-        let mut capture = CaptureRuntime::open_for_admission(runtime.clone())
+        let key = DeviceKeyStore::new(runtime.device_key_dir.clone())
+            .load()
             .map_err(|_| HumanGovernanceError::Store)?;
         let capture_record =
             human_acceptance_capture_input(proposal, &canonical, &record_id, scope)?;
-        // A repeated request ID cannot reserve a different confirmation. Different requests
-        // for one proposal compete at the existing journal frontier check.
-        let routing_hint = format!("web-{}", command.as_uuid().hyphenated());
-        let segment = match capture.capture_isolated(capture_record, command, &routing_hint) {
-            Ok(result) if matches!(result.outcome, CaptureOutcome::Durable { .. }) => {
-                result.segment
-            }
-            Err(CaptureError::ReservationExists) => return Ok(HumanActionOutcome::Unknown),
-            _ => return Err(HumanGovernanceError::Store),
-        };
-        let [frame] = segment.frames() else {
-            return Err(HumanGovernanceError::Store);
-        };
+        // Direct CAS + atomic SQLite commit; request-ID idempotency and
+        // frontier CAS guard handle concurrency without spool reservation.
+        let record = prepare_direct_record(runtime, &cas, &key, capture_record, command)
+            .map_err(|_| HumanGovernanceError::Store)?;
         let verified =
-            verify_capture_frame(frame, &cas).map_err(|_| HumanGovernanceError::Store)?;
+            verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
         let at = now_us()?;
         let batch =
             match self.web_acceptance_command(&verified, &snapshot, &view, proposal, &intent, at) {
-                Err(HumanGovernanceError::InvalidInput) => {
-                    acknowledge_web_reservation(&spool, &segment).await?;
-                    return Ok(conflict());
-                }
+                Err(HumanGovernanceError::InvalidInput) => return Ok(conflict()),
                 result => result?,
             };
         match self.writer.commit_if_frontier(batch, at, frontier).await {
@@ -768,10 +587,7 @@ impl HumanAcceptanceService {
             Err(
                 crate::WriterActorError::StaleFrontier
                 | crate::WriterActorError::IdempotencyConflict,
-            ) => {
-                acknowledge_web_reservation(&spool, &segment).await?;
-                return Ok(conflict());
-            }
+            ) => return Ok(conflict()),
             Err(_) => return Err(HumanGovernanceError::Store),
         }
         let committed = self
@@ -783,7 +599,6 @@ impl HumanAcceptanceService {
         verify_acceptance_payload_cohort(&committed.payloads, &verified, proposal, &intent)?;
         let outcome = web_acceptance_outcome(&committed, proposal, |saved| saved == &intent)
             .ok_or(HumanGovernanceError::Store)?;
-        acknowledge_web_reservation(&spool, &segment).await?;
         Ok(outcome)
     }
 
@@ -964,22 +779,6 @@ impl HumanAcceptanceService {
             current_revision_ref: next.proposal_revision_id.to_string(),
             audit_event_ref: audit.clone(),
         })
-    }
-}
-
-async fn acknowledge_web_reservation(
-    spool: &DurableSpool,
-    segment: &evertrace_capture::SealedSegment,
-) -> Result<(), HumanGovernanceError> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-    loop {
-        match spool.acknowledge_claimed_segment(segment, 1) {
-            Ok(()) => return Ok(()),
-            Err(evertrace_capture::SpoolError::Busy) if std::time::Instant::now() < deadline => {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-            Err(_) => return Err(HumanGovernanceError::Store),
-        }
     }
 }
 

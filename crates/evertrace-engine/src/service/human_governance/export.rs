@@ -35,17 +35,6 @@ pub(super) enum Failure {
     Io,
 }
 
-impl From<Failure> for HumanExportDownloadFailure {
-    fn from(failure: Failure) -> Self {
-        match failure {
-            Failure::Denied => Self::Denied,
-            Failure::Conflict => Self::Conflict,
-            Failure::Limit => Self::Limit,
-            Failure::Corrupt | Failure::Io => Self::Corrupt,
-        }
-    }
-}
-
 type ExportResult<T> = Result<T, Failure>;
 
 struct Selection {
@@ -118,6 +107,7 @@ impl HumanGovernanceService {
         if selection.rows != reselected.rows || selection.dependencies != reselected.dependencies {
             return Err(Failure::Conflict);
         }
+        self.check_export_closures(&current, &reselected)?;
         self.selected_access(&current, &reselected, None, None, deadline)
             .await?;
         check_deadline(deadline)?;
@@ -138,6 +128,9 @@ impl HumanGovernanceService {
         Ok(())
     }
 
+    /// Lock-free bounded streaming download directly from the private export
+    /// directory (`0o700`/`0o600`), with access and deletion closures enforced
+    /// once during export creation before publication.
     pub async fn read_export_download(
         &self,
         export_id: &str,
@@ -146,7 +139,6 @@ impl HumanGovernanceService {
         length: u32,
     ) -> Result<HumanExportDownloadResult, HumanExportDownloadFailure> {
         use std::io::{Read, Seek, SeekFrom};
-        let deadline = Instant::now() + EXPORT_DEADLINE;
         if !valid_export_id(export_id)
             || file_name.is_some_and(|name| !valid_export_file_name(name))
             || length == 0
@@ -164,28 +156,13 @@ impl HumanGovernanceService {
             .to_owned();
         let export_id_owned = export_id.to_owned();
         let requested_name = file_name.map(str::to_owned);
-        let inspected = tokio::task::spawn_blocking(move || {
-            inspect_export_directory(&data_dir, &export_id_owned, requested_name.as_deref())
-        })
-        .await
-        .map_err(|_| HumanExportDownloadFailure::Io)??;
-        let current = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanExportDownloadFailure::Io)?;
-        let reselected = select(&current, &inspected.selections, deadline)?;
-        self.check_download_closures(&current, &reselected)?;
-        self.selected_access(&current, &reselected, None, None, deadline)
-            .await?;
-        check_deadline(deadline).map_err(|_| HumanExportDownloadFailure::Limit)?;
-        let export_id_read = export_id.to_owned();
-        let file_name_read = file_name.map(str::to_owned);
-        let files_meta = inspected.files;
         tokio::task::spawn_blocking(move || {
-            let Some(name) = file_name_read else {
+            let inspected =
+                inspect_export_directory(&data_dir, &export_id_owned, requested_name.as_deref())?;
+            let files_meta = inspected.files;
+            let Some(name) = requested_name else {
                 return Ok(HumanExportDownloadResult {
-                    export_id: export_id_read,
+                    export_id: export_id_owned,
                     files: files_meta,
                     file_name: None,
                     offset: 0,
@@ -213,7 +190,7 @@ impl HumanGovernanceService {
             let total_bytes = entry.size_bytes;
             if offset >= total_bytes {
                 return Ok(HumanExportDownloadResult {
-                    export_id: export_id_read,
+                    export_id: export_id_owned,
                     files: files_meta,
                     file_name: Some(name),
                     offset,
@@ -231,7 +208,7 @@ impl HumanGovernanceService {
                 .map_err(|_| HumanExportDownloadFailure::Io)?;
             let end = offset.saturating_add(to_read as u64);
             Ok(HumanExportDownloadResult {
-                export_id: export_id_read,
+                export_id: export_id_owned,
                 files: files_meta,
                 file_name: Some(name),
                 offset,
@@ -244,15 +221,15 @@ impl HumanGovernanceService {
         .map_err(|_| HumanExportDownloadFailure::Io)?
     }
 
-    fn check_download_closures(
+    fn check_export_closures(
         &self,
         snapshot: &ProjectionSnapshot,
         selection: &Selection,
-    ) -> Result<(), HumanExportDownloadFailure> {
-        let deletions = ObjectDeletionCurrentView::from_snapshot(snapshot)
-            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
+    ) -> ExportResult<()> {
+        let deletions =
+            ObjectDeletionCurrentView::from_snapshot(snapshot).map_err(|_| Failure::Corrupt)?;
         let purges = evertrace_store::ScopePurgeCurrentView::from_snapshot(snapshot)
-            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
+            .map_err(|_| Failure::Corrupt)?;
         for row in selection
             .rows
             .iter()
@@ -261,7 +238,7 @@ impl HumanGovernanceService {
             if let Ok(Some(target)) = forget_target(row)
                 && deletions.events.contains_key(&target)
             {
-                return Err(HumanExportDownloadFailure::Denied);
+                return Err(Failure::Denied);
             }
             if row
                 .repository_id
@@ -269,7 +246,7 @@ impl HumanGovernanceService {
                 .and_then(|id| id.parse::<RepositoryId>().ok())
                 .is_some_and(|repo_id| purges.events.contains_key(&repo_id))
             {
-                return Err(HumanExportDownloadFailure::Denied);
+                return Err(Failure::Denied);
             }
         }
         Ok(())
@@ -932,7 +909,6 @@ pub enum HumanExportDownloadFailure {
 struct InspectedExport {
     export_dir: ConfinedRoot,
     files: Vec<HumanExportFileEntry>,
-    selections: Vec<HumanExportSelection>,
 }
 
 fn valid_export_id(value: &str) -> bool {
@@ -987,7 +963,6 @@ fn inspect_export_directory(
     export_id: &str,
     requested_file: Option<&str>,
 ) -> Result<InspectedExport, HumanExportDownloadFailure> {
-    use std::io::Read;
     let _data_root =
         ConfinedRoot::open_owned_private(data_dir).map_err(|_| HumanExportDownloadFailure::Io)?;
     let exports_path = data_dir.join("exports");
@@ -1036,7 +1011,11 @@ fn inspect_export_directory(
             let expected = format!("{}-object.md", &bin.file_name[..2]);
             !files.iter().any(|md| md.file_name == expected)
         });
-    if has_corrupt_attachment {
+    let object_count = files
+        .iter()
+        .filter(|item| item.file_name.ends_with("-object.md"))
+        .count();
+    if has_corrupt_attachment || object_count == 0 || object_count > MAX_SELECTIONS {
         return Err(HumanExportDownloadFailure::Corrupt);
     }
     if let Some(name) = requested_file
@@ -1044,60 +1023,10 @@ fn inspect_export_directory(
     {
         return Err(HumanExportDownloadFailure::NotFound);
     }
-    let mut selections = Vec::new();
-    for entry in files
-        .iter()
-        .filter(|item| item.file_name.ends_with("-object.md"))
-    {
-        let mut file = open_private_export_file(&export_dir, &entry.file_name)?;
-        let mut buf = vec![0u8; 4096.min(entry.size_bytes as usize)];
-        file.read_exact(&mut buf)
-            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
-        let header_end = buf
-            .windows(2)
-            .enumerate()
-            .filter(|(_, pair)| *pair == b"\n\n")
-            .nth(4)
-            .map_or(buf.len(), |(idx, _)| idx);
-        let header = std::str::from_utf8(&buf[..header_end])
-            .map_err(|_| HumanExportDownloadFailure::Corrupt)?;
-        selections.push(parse_export_header(header)?);
-    }
-    if selections.is_empty() || selections.len() > MAX_SELECTIONS {
-        return Err(HumanExportDownloadFailure::Corrupt);
-    }
     export_dir
         .revalidate_stable()
         .map_err(|_| HumanExportDownloadFailure::Io)?;
-    Ok(InspectedExport {
-        export_dir,
-        files,
-        selections,
-    })
-}
-
-fn parse_export_header(header: &str) -> Result<HumanExportSelection, HumanExportDownloadFailure> {
-    let mut object_ref = None;
-    let mut revision_ref = None;
-    for line in header.lines().take(12) {
-        if let Some(value) = line.strip_prefix("Object: ") {
-            object_ref = Some(value.to_owned());
-        } else if let Some(value) = line.strip_prefix("Revision: ") {
-            revision_ref = Some(value.to_owned());
-        }
-    }
-    let object_ref = object_ref
-        .filter(|value| valid_ref(value))
-        .ok_or(HumanExportDownloadFailure::Corrupt)?;
-    let expected_revision_ref = match revision_ref.as_deref() {
-        Some("none") => None,
-        Some(value) if valid_ref(value) => Some(value.to_owned()),
-        _ => return Err(HumanExportDownloadFailure::Corrupt),
-    };
-    Ok(HumanExportSelection {
-        object_ref,
-        expected_revision_ref,
-    })
+    Ok(InspectedExport { export_dir, files })
 }
 
 pub(super) fn validate_source_archive(

@@ -87,35 +87,21 @@ impl HumanAcceptanceService {
             capture_scope,
             (instance, manifest),
         )?;
-        let spool = DurableSpool::open_read_only(
-            runtime.spool_dir.clone(),
-            runtime
-                .spool_limits()
-                .map_err(|_| HumanGovernanceError::Store)?,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
+        let data_dir = runtime
+            .data_dir()
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let fence = MaintenanceFence::open(data_dir).map_err(|_| HumanGovernanceError::Store)?;
+        let _maintenance = fence.shared().map_err(|_| HumanGovernanceError::Store)?;
         let cas =
             CasStore::open(runtime.cas_dir.clone()).map_err(|_| HumanGovernanceError::Store)?;
-        let mut capture = CaptureRuntime::open_for_admission(runtime.clone())
+        let key = DeviceKeyStore::new(runtime.device_key_dir.clone())
+            .load()
             .map_err(|_| HumanGovernanceError::Store)?;
-        let segment = match capture.capture_isolated(
-            input,
-            command_id,
-            &format!("web-{}", command_id.as_uuid().hyphenated()),
-        ) {
-            Ok(result) if matches!(result.outcome, CaptureOutcome::Durable { .. }) => {
-                result.segment
-            }
-            Err(CaptureError::ReservationExists) => return Ok(HumanActionOutcome::Unknown),
-            _ => return Err(HumanGovernanceError::Store),
-        };
-        let [frame] = segment.frames() else {
-            return Err(HumanGovernanceError::Store);
-        };
+        let record = prepare_direct_record(runtime, &cas, &key, input, command_id)
+            .map_err(|_| HumanGovernanceError::Store)?;
         let verified =
-            verify_capture_frame(frame, &cas).map_err(|_| HumanGovernanceError::Store)?;
+            verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
         if !HumanAtomAuthoring::exact_capture(&verified.receipt) {
-            acknowledge_web_reservation(&spool, &segment).await?;
             return Ok(HumanActionOutcome::Unavailable {
                 reason: "authoring_source_not_exact",
             });
@@ -129,7 +115,6 @@ impl HumanAcceptanceService {
             &verified,
         )?
         else {
-            acknowledge_web_reservation(&spool, &segment).await?;
             return Ok(conflict());
         };
         let outcome = match self
@@ -154,7 +139,6 @@ impl HumanAcceptanceService {
             ) => conflict(),
             Err(_) => return Err(HumanGovernanceError::Store),
         };
-        acknowledge_web_reservation(&spool, &segment).await?;
         Ok(outcome)
     }
 
@@ -198,63 +182,6 @@ impl HumanAcceptanceService {
             return Ok(HumanActionOutcome::Unknown);
         }
         Ok(outcome)
-    }
-
-    pub(super) async fn reconcile_web_authoring(
-        &self,
-        verified: &crate::capture::VerifiedCapture,
-        cas: &CasStore,
-    ) -> Result<(), HumanGovernanceError> {
-        if !HumanAtomAuthoring::exact_capture(&verified.receipt)
-            || self
-                .writer
-                .committed_command(verified.body.command_id)
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?
-                .is_some()
-        {
-            // A later or changed use of an already settled request cannot replace it.
-            return Ok(());
-        }
-        let id = authored_proposal_id(verified.body.command_id)?;
-        let revision = verified
-            .body
-            .source_revision
-            .as_str()
-            .parse::<RevisionId>()
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let digest =
-            CasDigest::from_str(&verified.body.cas_ref).map_err(|_| HumanGovernanceError::Store)?;
-        let payload = cas.read(&digest).map_err(|_| HumanGovernanceError::Store)?;
-        let intent = HumanAtomAuthoring::read_canonical(&payload, id, revision)
-            .ok_or(HumanGovernanceError::Store)?;
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let base = authoring_base(&view, intent.target());
-        let service =
-            crate::HumanGovernanceService::new(self.writer.clone(), self.effective_config_hash);
-        let Some(scope) = authoring_scope(&service, &snapshot, &intent, base).await? else {
-            return Ok(());
-        };
-        if let Some(batch) = self.web_authoring_command(
-            &snapshot,
-            &view,
-            (base, &scope),
-            (id, revision),
-            &intent,
-            verified,
-        )? {
-            self.writer
-                .commit_if_frontier(batch, now_us()?, snapshot.frontier)
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
-        }
-        Ok(())
     }
 
     fn web_authoring_command(

@@ -17,8 +17,8 @@ fn public_id_families_are_strict_and_organize_targets_are_bounded() {
     let digest_families = ["obs", "occ", "src", "wiki", "core", "cas"];
     let uuid_families = [
         "cap", "op", "se", "wb", "repo", "wt", "wts", "wtt", "int", "recreq", "rec", "recapp",
-        "task", "ws", "lane", "ep", "att", "cmp", "run", "atom", "proc", "proposal", "coremem",
-        "art", "dup",
+        "task", "ws", "lane", "ep", "att", "cmp", "atom", "proc", "proposal", "coremem", "art",
+        "dup",
     ];
 
     for family in digest_families {

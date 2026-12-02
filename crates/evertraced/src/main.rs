@@ -167,14 +167,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             runtime_snapshot.clone(),
             Arc::clone(&current_session_catalog_report),
         )?;
-        evertrace_engine::semantic::HumanAcceptanceService::new(
-            handle.clone(),
-            runtime_snapshot.effective_config_hash,
-            Some(runtime_snapshot.clone()),
-            engine.effective_config().config().global_promotion.clone(),
-        )
-        .reconcile_reserved_once()
-        .await?;
         let (session_import_wakeup_tx, session_import_wakeup_rx) = watch::channel(0_u64);
         let (session_import_shutdown_tx, session_import_shutdown_rx) = watch::channel(false);
         let (backup_request_tx, backup_request_rx) = mpsc::channel(1);

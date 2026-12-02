@@ -1003,213 +1003,17 @@ impl JournalPayload {
     }
 
     pub fn canonical_value(&self) -> CanonicalValue {
-        match self {
-            Self::DirtyTarget(value) => tagged("dirty_target", dirty_entries(value)),
-            Self::OutboxEnqueued(value) => tagged(
-                "outbox_enqueued",
-                vec![
-                    ("outbox_id", text(&value.outbox_id)),
-                    (
-                        "dirty",
-                        CanonicalValue::Map(
-                            dirty_entries(&value.dirty)
-                                .into_iter()
-                                .map(|(key, value)| (key.into(), value))
-                                .collect(),
-                        ),
-                    ),
-                ],
-            ),
-            Self::JobState(value) => tagged(
-                "job_state",
-                vec![
-                    ("job_id", text(&value.job_id.to_string())),
-                    ("idempotency_key", text(&value.idempotency_key)),
-                    ("target_revision", text(&value.target_revision)),
-                    ("target_watermark", integer(value.target_watermark)),
-                    ("target_generation", integer(value.target_generation)),
-                    ("kind", text(&value.kind)),
-                    ("algorithm_revision", text(&value.algorithm_revision)),
-                    ("model_id", optional_text(value.model_id.as_deref())),
-                    (
-                        "priority",
-                        CanonicalValue::Integer(i128::from(value.priority)),
-                    ),
-                    ("state", text(job_status(value.state))),
-                    ("attempt", integer(value.attempt)),
-                    ("backoff_until_us", optional_i64(value.backoff_until_us)),
-                    (
-                        "config_hash",
-                        CanonicalValue::Bytes(value.config_hash.to_vec()),
-                    ),
-                    ("budget", job_budget_value(&value.budget)),
-                    ("terminal", job_terminal_value(value.terminal.as_deref())),
-                    ("lease_until_us", optional_i64(value.lease_until_us)),
-                ],
-            ),
-            Self::JobLease(value) => tagged(
-                "job_lease",
-                vec![
-                    ("job_id", text(&value.job_id.to_string())),
-                    ("target_generation", integer(value.target_generation)),
-                    ("attempt", integer(value.attempt)),
-                    (
-                        "lease_until_us",
-                        CanonicalValue::Integer(i128::from(value.lease_until_us)),
-                    ),
-                ],
-            ),
-            Self::ConfigAudit(value) => {
-                let mut fields = vec![
-                    ("config_version", integer(value.config_version)),
-                    (
-                        "effective_config_hash",
-                        CanonicalValue::Bytes(value.effective_config_hash.to_vec()),
-                    ),
-                ];
-                // Legacy audits retain exactly their original canonical fields.
-                if let Some(detail) = &value.reload {
-                    fields.push((
-                        "reload",
-                        CanonicalValue::Map(vec![
-                            (
-                                "previous_config_hash".into(),
-                                CanonicalValue::Bytes(detail.previous_config_hash.to_vec()),
-                            ),
-                            (
-                                "outcome".into(),
-                                text(match detail.outcome {
-                                    ConfigReloadOutcome::Prepared => "prepared",
-                                    ConfigReloadOutcome::Applied => "applied",
-                                    ConfigReloadOutcome::Rejected => "rejected",
-                                    ConfigReloadOutcome::RestartRequired => "restart_required",
-                                }),
-                            ),
-                            (
-                                "source".into(),
-                                text(match detail.source {
-                                    ConfigReloadSource::Startup => "startup",
-                                    ConfigReloadSource::Watcher => "watcher",
-                                    ConfigReloadSource::Cli => "cli",
-                                    ConfigReloadSource::Web => "web",
-                                }),
-                            ),
-                            ("actor".into(), text(&detail.actor)),
-                        ]),
-                    ));
-                }
-                tagged("config_audit", fields)
-            }
-            Self::StaleGenerationAudit(value) => tagged(
-                "stale_generation_audit",
-                vec![
-                    ("job_id", text(&value.job_id.to_string())),
-                    ("expected_generation", integer(value.expected_generation)),
-                    ("observed_generation", integer(value.observed_generation)),
-                ],
-            ),
-            Self::SourceRevisionRecorded(value) => tagged_json("source_revision_recorded", value),
-            Self::SessionImportEventRecorded(value) => {
-                tagged_json("session_import_event_recorded", value)
-            }
-            Self::SourceReceiptRecorded(value) => tagged_json("source_receipt_recorded", value),
-            Self::SourceObservationRecorded(value) => {
-                tagged_json("source_observation_recorded", value)
-            }
-            Self::SourceIngestWatermark(value) => tagged_json("source_ingest_watermark", value),
-            Self::EvidenceSurfaceRecorded(value) => tagged_json("evidence_surface_recorded", value),
-            Self::HostOccurrenceNormalized(value) => {
-                tagged_json("host_occurrence_normalized", value)
-            }
-            Self::OperationDerived(value) => tagged_json("operation_derived", value),
-            Self::ScopeEffectDerived(value) => tagged_json("scope_effect_derived", value),
-            Self::NormalizationWatermark(value) => tagged_json("normalization_watermark", value),
-            Self::ExecutionLaneRecorded(value) => tagged_json("execution_lane_recorded", value),
-            Self::CaptureReceiptRecorded(value) => tagged_json("capture_receipt_recorded", value),
-            Self::CaptureGapMarkerRecorded(value) => {
-                tagged_json("capture_gap_marker_recorded", value)
-            }
-            Self::CaptureOutageIntervalRecorded(value) => {
-                tagged_json("capture_outage_interval_recorded", value)
-            }
-            Self::SourceCloseReconciliation(value) => {
-                tagged_json("source_close_reconciliation", value)
-            }
-            Self::RepositoryInstanceRecorded(value) => {
-                tagged_json("repository_instance_recorded", value)
-            }
-            Self::CapabilityInventoryRecorded(value) => {
-                tagged_json("capability_inventory_recorded", value)
-            }
-            Self::WorktreeInstanceRecorded(value) => {
-                tagged_json("worktree_instance_recorded", value)
-            }
-            Self::WorktreeSnapshotRecorded(value) => {
-                tagged_json("worktree_snapshot_recorded", value)
-            }
-            Self::WorktreeTransitionRecorded(value) => {
-                tagged_json("worktree_transition_recorded", value)
-            }
-            Self::IntegrationEventRecorded(value) => {
-                tagged_json("integration_event_recorded", value)
-            }
-            Self::TaskRecorded(value) => tagged_json("task_recorded", value),
-            Self::WorkstreamRecorded(value) => tagged_json("workstream_recorded", value),
-            Self::WorkBindingRecorded(value) => tagged_json("work_binding_recorded", value),
-            Self::AttemptRecorded(value) => tagged_json("attempt_recorded", value),
-            Self::CompetingAttemptGroupRecorded(value) => {
-                tagged_json("competing_attempt_group_recorded", value)
-            }
-            Self::OperationBurstRecorded(value) => tagged_json("operation_burst_recorded", value),
-            Self::WorkEpisodeRecorded(value) => tagged_json("work_episode_recorded", value),
-            Self::WorkCheckpointRecorded(value) => tagged_json("work_checkpoint_recorded", value),
-            Self::SegmentationCorrectionRecorded(value) => {
-                tagged_json("segmentation_correction_recorded", value)
-            }
-            Self::RecoveryCaptureRequestRecorded(value) => {
-                tagged_json("recovery_capture_request_recorded", value)
-            }
-            Self::RecoveryBundleRecorded(value) => tagged_json("recovery_bundle_recorded", value),
-            Self::RecoveryApplicationRecorded(value) => {
-                tagged_json("recovery_application_recorded", value)
-            }
-            Self::ResultEvidenceRecorded(value) => tagged_json("result_evidence_recorded", value),
-            Self::WorkArtifactRecorded(value) => tagged_json("work_artifact_recorded", value),
-            Self::AtomRecorded(value) => tagged_json("atom_recorded", value),
-            Self::RevisionProposalRecorded(value) => {
-                tagged_json("revision_proposal_recorded", value)
-            }
-            Self::ProcedureRevisionRecorded(value) => {
-                tagged_json("procedure_revision_recorded", value)
-            }
-            Self::ProcedureStateRecorded(value) => tagged_json("procedure_state_recorded", value),
-            Self::ProcedureUsageRecorded(value) => tagged_json("procedure_usage_recorded", value),
-            Self::ProcedureNegativeEvidenceRecorded(value) => {
-                tagged_json("procedure_negative_evidence_recorded", value)
-            }
-            Self::ProcedureNegativeReviewRecorded(value) => {
-                tagged_json("procedure_negative_review_recorded", value)
-            }
-            Self::ScenarioRecorded(value) => tagged_json("scenario_recorded", value),
-            Self::CoreMembershipRecorded(value) => tagged_json("core_membership_recorded", value),
-            Self::GlobalSupportContractRecorded(value) => {
-                tagged_json("global_support_contract_recorded", value)
-            }
-            Self::GlobalSupportValidationRecorded(value) => {
-                tagged_json("global_support_validation_recorded", value)
-            }
-            Self::SemanticDigestRecorded(value) => tagged_json("semantic_digest_recorded", value),
-            Self::SemanticDerivationRunRecorded(value) => {
-                tagged_json("semantic_derivation_run_recorded", value)
-            }
-            Self::ObjectDeletionLedgerRecorded(value) => {
-                tagged_json("object_deletion_ledger_recorded", value)
-            }
-            Self::ScopePurgeProgressRecorded(value) => {
-                tagged_json("scope_purge_progress_recorded", value)
-            }
-            Self::RecallLedgerRecorded(value) => tagged_json("recall_ledger_recorded", value),
-        }
+        let json = serde_json::to_string(self).expect("closed journal payload serializes");
+        let rest = json
+            .strip_prefix("{\"kind\":\"")
+            .expect("tagged journal payload prefix");
+        let (kind, wire) = rest
+            .split_once("\",\"value\":")
+            .expect("tagged journal payload value");
+        let wire = wire
+            .strip_suffix('}')
+            .expect("tagged journal payload suffix");
+        tagged(kind, vec![("closed_payload_json", text(wire))])
     }
 
     pub fn canonical_json(&self) -> Result<String, StoreError> {
@@ -2624,62 +2428,8 @@ fn tagged(kind: &str, entries: Vec<(&str, CanonicalValue)>) -> CanonicalValue {
     ])
 }
 
-fn tagged_json(kind: &str, value: &impl Serialize) -> CanonicalValue {
-    tagged(
-        kind,
-        vec![(
-            "closed_payload_json",
-            text(&serde_json::to_string(value).expect("closed evidence payload serializes")),
-        )],
-    )
-}
-
-fn dirty_entries(value: &DirtyTarget) -> Vec<(&'static str, CanonicalValue)> {
-    vec![
-        ("target_kind", text(value.target_kind.as_str())),
-        ("target_id", text(&value.target_id)),
-        ("algorithm_revision", text(&value.algorithm_revision)),
-        ("source_watermark", integer(value.source_watermark)),
-    ]
-}
-
 fn scope_value(value: &EventScope) -> CanonicalValue {
-    CanonicalValue::Map(vec![
-        (
-            "project_id".into(),
-            optional_text(value.project_id.as_deref()),
-        ),
-        (
-            "repository_id".into(),
-            optional_text(value.repository_id.as_deref()),
-        ),
-        (
-            "worktree_id".into(),
-            optional_text(value.worktree_id.as_deref()),
-        ),
-        ("task_id".into(), optional_text(value.task_id.as_deref())),
-        (
-            "workstream_id".into(),
-            optional_text(value.workstream_id.as_deref()),
-        ),
-        (
-            "session_id".into(),
-            optional_text(value.session_id.as_deref()),
-        ),
-        (
-            "execution_lane_id".into(),
-            optional_text(value.execution_lane_id.as_deref()),
-        ),
-    ])
-}
-
-fn job_status(value: JobStatus) -> &'static str {
-    match value {
-        JobStatus::Queued => "queued",
-        JobStatus::Leased => "leased",
-        JobStatus::Succeeded => "succeeded",
-        JobStatus::Failed => "failed",
-    }
+    text(&serde_json::to_string(value).expect("event scope serializes"))
 }
 
 fn text(value: &str) -> CanonicalValue {
@@ -2688,77 +2438,6 @@ fn text(value: &str) -> CanonicalValue {
 
 fn optional_text(value: Option<&str>) -> CanonicalValue {
     value.map_or(CanonicalValue::Null, text)
-}
-
-fn job_budget_value(value: &JobBudget) -> CanonicalValue {
-    CanonicalValue::Map(
-        [
-            ("max_items".into(), integer(u64::from(value.max_items))),
-            ("max_bytes".into(), optional_u64(value.max_bytes)),
-            (
-                "max_input_tokens".into(),
-                optional_u64(value.max_input_tokens),
-            ),
-            (
-                "max_output_tokens".into(),
-                optional_u64(value.max_output_tokens),
-            ),
-            (
-                "max_calls".into(),
-                value
-                    .max_calls
-                    .map_or(CanonicalValue::Null, |value| integer(u64::from(value))),
-            ),
-            ("max_wall_time_ms".into(), integer(value.max_wall_time_ms)),
-        ]
-        .into_iter()
-        .collect(),
-    )
-}
-
-fn job_terminal_value(value: Option<&JobTerminalAudit>) -> CanonicalValue {
-    value.map_or(CanonicalValue::Null, |value| {
-        CanonicalValue::Map(
-            [
-                (
-                    "outcome".into(),
-                    text(match value.outcome {
-                        JobTerminalOutcome::Succeeded => "succeeded",
-                        JobTerminalOutcome::Failed => "failed",
-                    }),
-                ),
-                (
-                    "reason".into(),
-                    text(match value.reason {
-                        JobTerminalReason::Completed => "completed",
-                        JobTerminalReason::StaleGeneration => "stale_generation",
-                        JobTerminalReason::BudgetExhausted => "budget_exhausted",
-                        JobTerminalReason::SourceUnavailable => "source_unavailable",
-                        JobTerminalReason::Unsupported => "unsupported",
-                        JobTerminalReason::SourceReplaced => "source_replaced",
-                        JobTerminalReason::Revoked => "revoked",
-                        JobTerminalReason::IntegrityFailure => "integrity_failure",
-                    }),
-                ),
-                (
-                    "result_ref".into(),
-                    optional_text(value.result_ref.as_deref()),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        )
-    })
-}
-
-fn optional_u64(value: Option<u64>) -> CanonicalValue {
-    value.map_or(CanonicalValue::Null, integer)
-}
-
-fn optional_i64(value: Option<i64>) -> CanonicalValue {
-    value.map_or(CanonicalValue::Null, |value| {
-        CanonicalValue::Integer(i128::from(value))
-    })
 }
 
 fn integer(value: impl Into<i128>) -> CanonicalValue {
@@ -2826,6 +2505,7 @@ mod tests {
         let json = serde_json::to_value(&audit).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 2);
         assert_eq!(serde_json::from_value::<ConfigAudit>(json).unwrap(), audit);
+        let wire = serde_json::to_string(&audit).unwrap();
         let payload = JournalPayload::ConfigAudit(audit);
         assert_eq!(
             payload.canonical_value(),
@@ -2833,13 +2513,10 @@ mod tests {
                 ("kind".into(), CanonicalValue::String("config_audit".into())),
                 (
                     "value".into(),
-                    CanonicalValue::Map(vec![
-                        ("config_version".into(), CanonicalValue::Integer(1)),
-                        (
-                            "effective_config_hash".into(),
-                            CanonicalValue::Bytes(vec![7; 32])
-                        ),
-                    ])
+                    CanonicalValue::Map(vec![(
+                        "closed_payload_json".into(),
+                        CanonicalValue::String(wire),
+                    )])
                 ),
             ])
         );

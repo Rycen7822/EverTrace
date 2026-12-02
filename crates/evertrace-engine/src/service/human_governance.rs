@@ -227,10 +227,6 @@ impl HumanGovernanceService {
         }
     }
 
-    pub async fn reconcile_reserved_once(&self) -> Result<(), HumanGovernanceError> {
-        self.acceptance().reconcile_reserved_once().await
-    }
-
     pub async fn diagnostics(
         &self,
         config: &evertrace_domain::config::EffectiveConfig,

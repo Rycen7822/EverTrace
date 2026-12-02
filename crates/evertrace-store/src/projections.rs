@@ -13708,6 +13708,9 @@ impl StoreState {
             }
             JournalPayload::SourceReceiptRecorded(value) => {
                 record_known_source(&mut self.source_ranges, &value)?;
+                if self.synthesis.rejects_late_source_receipt(&value) {
+                    return Err(StoreError::StoreCorrupt);
+                }
                 let id = value.source_receipt_id;
                 if self.source_receipts.contains_key(&id) {
                     return Err(StoreError::StoreCorrupt);
@@ -14626,7 +14629,14 @@ fn proof_matches_complete_refs(
 
 pub fn reduce_journal(rows: &[JournalRow]) -> Result<ProjectionSnapshot, StoreError> {
     let frontier = rows.last().map(|row| row.seq).unwrap_or(0);
-    StoreState::from_journal_rows(rows)?.into_snapshot(frontier)
+    let mut state = StoreState::from_journal_rows(rows)?;
+    state.synthesis.rebuild(
+        &state.episodes,
+        &state.episode_revisions,
+        &state.source_receipts,
+        &state.source_observations,
+    )?;
+    state.into_snapshot(frontier)
 }
 
 pub fn object_deletion_preview(

@@ -2616,7 +2616,7 @@ mod tests {
             };
             let original = frame.record.record_body.clone();
             let cas = CasStore::open(runtime.cas_dir.clone()).unwrap();
-            let verified = crate::capture::verify_capture_frame(&frame, &cas).unwrap();
+            let verified = crate::capture::verify_capture_record(&frame.record, &cas).unwrap();
             assert_eq!(
                 verified.body.capture_completeness,
                 CaptureCompleteness::Complete
@@ -2640,7 +2640,7 @@ mod tests {
             frame.record.record_body =
                 evertrace_capture::encode_record_body(&other_profile).unwrap();
             assert!(matches!(
-                crate::capture::verify_capture_frame(&frame, &cas),
+                crate::capture::verify_capture_record(&frame.record, &cas),
                 Err(crate::ingest::IngestError::InvalidRecord)
             ));
             let mut other_classification = verified.body.clone();
@@ -2649,13 +2649,13 @@ mod tests {
             frame.record.record_body =
                 evertrace_capture::encode_record_body(&other_classification).unwrap();
             assert!(matches!(
-                crate::capture::verify_capture_frame(&frame, &cas),
+                crate::capture::verify_capture_record(&frame.record, &cas),
                 Err(crate::ingest::IngestError::InvalidRecord)
             ));
             let mut surface_claim = verified.body;
             surface_claim.surface_eligible = true;
             frame.record.record_body = serde_json::to_vec(&surface_claim).unwrap();
-            assert!(crate::capture::verify_capture_frame(&frame, &cas).is_err());
+            assert!(crate::capture::verify_capture_record(&frame.record, &cas).is_err());
         }
         fs::remove_dir_all(root).unwrap();
     }
