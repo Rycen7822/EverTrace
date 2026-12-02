@@ -12,7 +12,7 @@ use args::Args;
 
 pub(crate) use config_input::resolve_config_path;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let result = match Args::parse(env::args_os().skip(1)) {
         Ok(args) => commands::run(args).await,

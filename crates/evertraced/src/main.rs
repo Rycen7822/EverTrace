@@ -1,9 +1,42 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(warnings)]
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[allow(unsafe_code)]
+mod process_tuning {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const JEMALLOC_CONF_BYTES: &[u8; 70] =
+        b"background_thread:true,narenas:2,dirty_decay_ms:2000,muzzy_decay_ms:0\0";
+
+    // SAFETY: `tikv-jemalloc-sys` builds jemalloc with `--with-jemalloc-prefix=_rjem_`,
+    // declaring a weak `const char *_rjem_malloc_conf` pointer read once on allocator
+    // initialization before `_RJEM_MALLOC_CONF` is merged left-to-right. `&'static [u8; 70]`
+    // has the thin-pointer ABI of `const char *` and points to a static, immutable,
+    // NUL-terminated ASCII string for the process lifetime.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[unsafe(export_name = "_rjem_malloc_conf")]
+    #[used]
+    pub static MALLOC_CONF: &[u8; 70] = JEMALLOC_CONF_BYTES;
+
+    pub(super) fn apply_lance_thread_defaults() {
+        let cpu_threads = std::thread::available_parallelism()
+            .map(|count| count.get().clamp(1, 2))
+            .unwrap_or(2);
+        let cpu_threads = if cpu_threads == 1 { "1" } else { "2" };
+        // SAFETY: Called once at the start of `main()` before building the Tokio runtime or
+        // spawning any Rust, Lance, or SQLite threads. Only jemalloc's decay thread
+        // (`jemalloc_bg_thd`) may already exist, and it never reads `environ`.
+        if std::env::var_os("LANCE_CPU_THREADS").is_none() {
+            unsafe { std::env::set_var("LANCE_CPU_THREADS", cpu_threads) };
+        }
+        if std::env::var_os("LANCE_IO_THREADS").is_none() {
+            unsafe { std::env::set_var("LANCE_IO_THREADS", "2") };
+        }
+    }
+}
 
 mod mcp_output;
 
@@ -90,11 +123,23 @@ where
     })
 }
 
-#[tokio::main]
-async fn main() {
+fn tokio_worker_threads() -> usize {
+    env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get().clamp(2, 4))
+                .unwrap_or(2)
+        })
+}
+
+fn main() {
     // Exact single-argument version report for the same-package launcher check.
     // It runs before any configuration read, Engine construction, tracing
-    // subscriber or Store access, and it enables no other daemon entry point.
+    // subscriber, Tokio runtime, or Store access, and it enables no other
+    // daemon entry point.
     let mut arguments = env::args_os().skip(1);
     if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--version"))
         && arguments.next().is_none()
@@ -102,7 +147,20 @@ async fn main() {
         println!("evertraced {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if let Err(error) = run().await {
+    process_tuning::apply_lance_thread_defaults();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(tokio_worker_threads())
+        .max_blocking_threads(8)
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("evertraced: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = runtime.block_on(run()) {
         eprintln!("evertraced: {error}");
         std::process::exit(1);
     }
