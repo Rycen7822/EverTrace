@@ -377,12 +377,12 @@ impl L0002ProjectionWorker {
         self.search
             .checkout_latest()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let search_version = self
             .search
             .version()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let preloaded_search = startup
             .as_deref_mut()
             .filter(|base| base.search_version == search_version)
@@ -395,7 +395,7 @@ impl L0002ProjectionWorker {
             .search
             .version()
             .await
-            .map_err(|_| StoreError::LanceDb)?
+            .map_err(|_| StoreError::SearchEngine)?
             != search_version
         {
             return Err(StoreError::StoreCorrupt);
@@ -559,12 +559,12 @@ impl L0002ProjectionWorker {
         self.search
             .checkout_latest()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let search_version_after = self
             .search
             .version()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let search_delta_eligible = !search_commit.compacted
             && search_generation == SEARCH_PROJECTION_GENERATION
             && search_diff.changed.len() + search_diff.removed.len() <= DELTA_VERIFY_LIMIT
@@ -584,7 +584,7 @@ impl L0002ProjectionWorker {
                 .search
                 .schema()
                 .await
-                .map_err(|_| StoreError::LanceDb)?
+                .map_err(|_| StoreError::SearchEngine)?
                 .as_ref()
                 != search_schema().as_ref()
             {
@@ -594,7 +594,7 @@ impl L0002ProjectionWorker {
                 .search
                 .count_rows(None)
                 .await
-                .map_err(|_| StoreError::LanceDb)?
+                .map_err(|_| StoreError::SearchEngine)?
                 != expected.search.len()
             {
                 return Err(StoreError::Projection);
@@ -619,7 +619,7 @@ impl L0002ProjectionWorker {
                 .search
                 .version()
                 .await
-                .map_err(|_| StoreError::LanceDb)?
+                .map_err(|_| StoreError::SearchEngine)?
                 != search_version_after
             {
                 return Err(StoreError::StoreCorrupt);
@@ -630,7 +630,7 @@ impl L0002ProjectionWorker {
                 .search
                 .version()
                 .await
-                .map_err(|_| StoreError::LanceDb)?;
+                .map_err(|_| StoreError::SearchEngine)?;
             if search_version_check != search_version_after {
                 return Err(StoreError::StoreCorrupt);
             }

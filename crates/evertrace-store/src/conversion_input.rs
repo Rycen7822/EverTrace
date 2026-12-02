@@ -134,12 +134,12 @@ pub(crate) async fn read_conversion_input(
         .session(crate::connection::native_session())
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     let mut names = connection
         .table_names()
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     names.sort();
     let mut expected = vec![
         crate::JOURNAL_TABLE.to_owned(),
@@ -160,7 +160,7 @@ pub(crate) async fn read_conversion_input(
         .open_table(crate::JOURNAL_TABLE)
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     let journal_version = table_version(&journal).await?;
     let rows = read_journal_rows(&journal).await?;
     if rows.is_empty() {
@@ -183,7 +183,7 @@ pub(crate) async fn read_conversion_input(
         .open_table(crate::OBJECTS_TABLE)
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     let object_version = table_version(&objects).await?;
     let object_rows = read_objects_rows(&objects).await?;
     let object_checkpoint = crate::objects::checkpoint_from_rows(&object_rows)?;
@@ -212,7 +212,7 @@ pub(crate) async fn read_conversion_input(
             .open_table(crate::RELATIONS_TABLE)
             .execute()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let version = table_version(&relations_table).await?;
         let relation_rows = read_relation_rows(&relations_table).await?;
         let checkpoint = crate::relations::checkpoint_from_rows(&relation_rows)?;
@@ -221,12 +221,12 @@ pub(crate) async fn read_conversion_input(
             .open_table(crate::SEARCH_TABLE)
             .execute()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let search_version = table_version(&search_table).await?;
         let indices = search_table
             .list_indices()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         if indices.len() != 1 || indices[0].columns != ["text"] {
             return Err(StoreError::StoreCorrupt);
         }
@@ -296,7 +296,10 @@ pub(crate) async fn read_conversion_input(
 }
 
 async fn table_version(table: &Table) -> Result<u64, StoreError> {
-    let version = table.version().await.map_err(|_| StoreError::LanceDb)?;
+    let version = table
+        .version()
+        .await
+        .map_err(|_| StoreError::SearchEngine)?;
     if version == 0 {
         return Err(StoreError::StoreCorrupt);
     }
@@ -304,14 +307,14 @@ async fn table_version(table: &Table) -> Result<u64, StoreError> {
 }
 
 async fn read_journal_rows(table: &Table) -> Result<Vec<JournalRow>, StoreError> {
-    let schema = table.schema().await.map_err(|_| StoreError::LanceDb)?;
+    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
     if schema.as_ref() != crate::journal::journal_schema().as_ref() {
         return Err(StoreError::StoreCorrupt);
     }
     let mut rows = Vec::new();
     for batch in crate::collect_batches(&table.query())
         .await
-        .map_err(|_| StoreError::LanceDb)?
+        .map_err(|_| StoreError::SearchEngine)?
     {
         rows.extend(crate::journal::rows_from_batch(&batch)?);
     }
@@ -319,14 +322,14 @@ async fn read_journal_rows(table: &Table) -> Result<Vec<JournalRow>, StoreError>
 }
 
 async fn read_objects_rows(table: &Table) -> Result<Vec<ObjectRow>, StoreError> {
-    let schema = table.schema().await.map_err(|_| StoreError::LanceDb)?;
+    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
     if schema.as_ref() != crate::objects::objects_schema().as_ref() {
         return Err(StoreError::StoreCorrupt);
     }
     let mut rows = Vec::new();
     for batch in crate::collect_batches(&table.query())
         .await
-        .map_err(|_| StoreError::LanceDb)?
+        .map_err(|_| StoreError::SearchEngine)?
     {
         rows.extend(objects_from_batch(&batch)?);
     }
@@ -334,14 +337,14 @@ async fn read_objects_rows(table: &Table) -> Result<Vec<ObjectRow>, StoreError> 
 }
 
 async fn read_relation_rows(table: &Table) -> Result<Vec<RelationProjectionRow>, StoreError> {
-    let schema = table.schema().await.map_err(|_| StoreError::LanceDb)?;
+    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
     if schema.as_ref() != crate::relations::relations_schema().as_ref() {
         return Err(StoreError::StoreCorrupt);
     }
     let mut rows = Vec::new();
     for batch in crate::collect_batches(&table.query())
         .await
-        .map_err(|_| StoreError::LanceDb)?
+        .map_err(|_| StoreError::SearchEngine)?
     {
         rows.extend(relations_from_batch(&batch)?);
     }

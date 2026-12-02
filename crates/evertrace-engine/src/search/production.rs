@@ -2234,7 +2234,7 @@ impl ProductionSearch {
         {
             Ok(Vec::new())
         } else if force_fts_failure {
-            Err(StoreError::LanceDb)
+            Err(StoreError::SearchEngine)
         } else {
             let lexical = human_window
                 .then(|| native_lexical_filter(&context, &filter))

@@ -2272,8 +2272,8 @@ pub enum StoreError {
     Serialization,
     #[error("store Arrow operation failed")]
     Arrow,
-    #[error("store LanceDB operation failed")]
-    LanceDb,
+    #[error("store search engine operation failed")]
+    SearchEngine,
     #[error("store I/O operation failed")]
     Io,
 }

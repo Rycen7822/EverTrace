@@ -990,7 +990,7 @@ impl JournalWriter {
         .session(session.clone())
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
         let writer = Self::open_on_connection(lock, &data_dir, connection, readers).await?;
         // Startup validates the entire native history. Keep its metadata from
         // occupying the long-lived writer cache after that work is complete.
@@ -1026,7 +1026,7 @@ impl JournalWriter {
         .session(session.clone())
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
         let writer = Self::open_on_connection(lock, data_dir, connection, readers).await?;
         session.file_metadata_cache().clear().await;
         Ok(writer)
@@ -1046,13 +1046,18 @@ impl JournalWriter {
         search
             .checkout_latest()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let search_already_validated = validated_search_version
-            == Some(search.version().await.map_err(|_| StoreError::LanceDb)?)
+            == Some(
+                search
+                    .version()
+                    .await
+                    .map_err(|_| StoreError::SearchEngine)?,
+            )
             && search
                 .schema()
                 .await
-                .map_err(|_| StoreError::LanceDb)?
+                .map_err(|_| StoreError::SearchEngine)?
                 .as_ref()
                 == crate::search::search_schema().as_ref();
         if !search_already_validated {
@@ -1189,7 +1194,7 @@ impl JournalWriter {
             .search
             .version()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let relation_generation = self
             .lock_sqlite()?
             .relation_checkpoint_row()?
@@ -3055,7 +3060,7 @@ impl JournalWriter {
                 self.search
                     .version()
                     .await
-                    .map_err(|_| StoreError::LanceDb)?
+                    .map_err(|_| StoreError::SearchEngine)?
             } else {
                 0
             };
@@ -3178,7 +3183,7 @@ impl JournalWriter {
                         .search
                         .version()
                         .await
-                        .map_err(|_| StoreError::LanceDb)?;
+                        .map_err(|_| StoreError::SearchEngine)?;
                     if search_version != versions[1] {
                         return Err(StoreError::StoreCorrupt);
                     }
@@ -3318,7 +3323,7 @@ impl JournalWriter {
                             .search
                             .version()
                             .await
-                            .map_err(|_| StoreError::LanceDb)?;
+                            .map_err(|_| StoreError::SearchEngine)?;
                         if search_version != versions[1] {
                             return Err(StoreError::StoreCorrupt);
                         }
@@ -3368,7 +3373,7 @@ impl JournalWriter {
                 self.search
                     .version()
                     .await
-                    .map_err(|_| StoreError::LanceDb)?
+                    .map_err(|_| StoreError::SearchEngine)?
             } else {
                 search_version
             };
@@ -3652,7 +3657,7 @@ impl JournalWriter {
             .table_names()
             .execute()
             .await
-            .map_err(|_| StoreError::LanceDb)
+            .map_err(|_| StoreError::SearchEngine)
     }
 }
 
@@ -3811,7 +3816,7 @@ pub(crate) async fn bootstrap_legacy_candidate(
         .session(crate::connection::native_session())
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     let state = candidate.open_state()?;
     let handle = state.handle();
     crate::migrations::L0002::apply(&handle, &connection).await?;
@@ -4174,7 +4179,7 @@ mod tests {
                 .search
                 .version()
                 .await
-                .map_err(|_| StoreError::LanceDb)?,
+                .map_err(|_| StoreError::SearchEngine)?,
         ])
     }
 

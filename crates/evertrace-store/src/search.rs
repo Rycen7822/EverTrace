@@ -152,7 +152,7 @@ impl SearchIndex {
             .open_table(SEARCH_TABLE)
             .execute()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let frontier = if standalone {
             read_search_rows(&table)
                 .await?
@@ -166,7 +166,7 @@ impl SearchIndex {
         let indices = table
             .list_indices()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         if indices.len() != 1 || indices[0].columns != ["text"] {
             return Err(StoreError::StoreCorrupt);
         }
@@ -272,20 +272,23 @@ impl SearchIndex {
             .open_table(SEARCH_TABLE)
             .execute()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         table
             .checkout_latest()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
-        let version = table.version().await.map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
+        let version = table
+            .version()
+            .await
+            .map_err(|_| StoreError::SearchEngine)?;
         table
             .checkout(version)
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         if table
             .schema()
             .await
-            .map_err(|_| StoreError::LanceDb)?
+            .map_err(|_| StoreError::SearchEngine)?
             .as_ref()
             != search_schema().as_ref()
         {
@@ -855,10 +858,13 @@ async fn query_rows(
         if let Some(filter) = filter {
             query = query.only_if(filter);
         }
-        let mut stream = query.execute().await.map_err(|_| StoreError::LanceDb)?;
+        let mut stream = query
+            .execute()
+            .await
+            .map_err(|_| StoreError::SearchEngine)?;
         let mut selected = Vec::with_capacity(limit);
         while let Some(batch) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-            let batch = batch.map_err(|_| StoreError::LanceDb)?;
+            let batch = batch.map_err(|_| StoreError::SearchEngine)?;
             select_fts_batch(&batch, &mut selected, limit).await?;
         }
         let rows = selected.into_iter().map(|(_, row)| row).collect::<Vec<_>>();
@@ -874,7 +880,7 @@ async fn query_rows(
     }
     let batches = crate::collect_batches(&query)
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     let mut rows = rows_from_batches(batches, false)?;
     rows.sort();
     Ok(rows)
@@ -1620,14 +1626,14 @@ async fn read_search_input(
     table
         .checkout_latest()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
-    let schema = table.schema().await.map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
+    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
     if schema.as_ref() != search_schema().as_ref() {
         return Err(StoreError::StoreCorrupt);
     }
     let batches = crate::collect_batches(&table.query())
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     decode_rows(batches, true, upgrade_input)
 }
 
@@ -1635,8 +1641,8 @@ pub(crate) async fn read_search_checkpoint(table: &Table) -> Result<u64, StoreEr
     table
         .checkout_latest()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
-    let schema = table.schema().await.map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
+    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
     if schema.as_ref() != search_schema().as_ref() {
         return Err(StoreError::StoreCorrupt);
     }
@@ -1666,8 +1672,8 @@ pub(crate) async fn read_search_rows_by_ids(
     table
         .checkout_latest()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
-    let schema = table.schema().await.map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
+    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
     if schema.as_ref() != search_schema().as_ref() {
         return Err(StoreError::StoreCorrupt);
     }

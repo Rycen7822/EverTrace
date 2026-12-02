@@ -109,7 +109,7 @@ pub(crate) async fn connect_native(data_dir: &Path) -> Result<Connection, crate:
         .session(native_session())
         .execute()
         .await
-        .map_err(|_| crate::StoreError::LanceDb)
+        .map_err(|_| crate::StoreError::SearchEngine)
 }
 
 /// Open one short-lived read-only connection to the single physical store
@@ -813,10 +813,10 @@ pub async fn collect_batches(
     let mut stream = query
         .execute()
         .await
-        .map_err(|_| crate::StoreError::LanceDb)?;
+        .map_err(|_| crate::StoreError::SearchEngine)?;
     let mut batches = Vec::new();
     while let Some(batch) = poll_fn(|context| stream.as_mut().poll_next(context)).await {
-        batches.push(batch.map_err(|_| crate::StoreError::LanceDb)?);
+        batches.push(batch.map_err(|_| crate::StoreError::SearchEngine)?);
     }
     Ok(batches)
 }

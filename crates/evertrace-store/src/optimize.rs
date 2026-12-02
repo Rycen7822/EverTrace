@@ -436,7 +436,7 @@ pub(crate) async fn conservative_prune(
             error_if_tagged_old_versions: Some(true),
         })
         .await
-        .map_err(|_| StoreError::LanceDb)?
+        .map_err(|_| StoreError::SearchEngine)?
         .prune
         .ok_or(StoreError::StoreCorrupt)?;
     report.conservative_prune[0].bytes_removed = Some(stats.bytes_removed);

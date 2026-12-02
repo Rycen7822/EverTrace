@@ -42,6 +42,8 @@ tracing-subscriber = { version = "=0.3.20", features = ["env-filter", "fmt"] }
 url = "=2.5.8"
 uuid = { version = "=1.23.0", features = ["serde", "v7"] }
 zstd = "=0.13.3"
+zvec-rust = "=0.8.1"
+zvec-rust-build = "=0.8.1"
 
 [workspace.lints.rust]
 warnings = "deny"

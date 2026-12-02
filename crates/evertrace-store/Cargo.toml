@@ -21,6 +21,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zvec-rust.workspace = true
+
+[build-dependencies]
+zvec-rust-build.workspace = true
 
 [dev-dependencies]
 # Enable fixtures for this crate's integration tests, never for product builds.

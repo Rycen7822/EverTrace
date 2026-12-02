@@ -459,16 +459,16 @@ pub(crate) async fn verify_native_store_tables(
         .session(crate::connection::native_session())
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     let table = connection
         .open_table(crate::SEARCH_TABLE)
         .execute()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     let indices = table
         .list_indices()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     if indices.len() != 1 || indices[0].columns != ["text"] {
         return Err(StoreError::StoreCorrupt.into());
     }

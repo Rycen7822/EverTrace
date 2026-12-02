@@ -19,6 +19,9 @@ tokio.workspace = true
 [lints]
 workspace = true
 
+[build-dependencies]
+zvec-rust-build.workspace = true
+
 [[bin]]
 name = "evertrace"
 path = "src/main.rs"

@@ -116,7 +116,7 @@ impl TestIndexStore {
             .session(crate::connection::native_session())
             .execute()
             .await
-            .map_err(|_| crate::StoreError::LanceDb)?;
+            .map_err(|_| crate::StoreError::SearchEngine)?;
         Ok(Self { connection })
     }
 
@@ -134,7 +134,7 @@ impl TestIndexStore {
             .create_table(name, initial)
             .execute()
             .await
-            .map_err(|_| crate::StoreError::LanceDb)
+            .map_err(|_| crate::StoreError::SearchEngine)
     }
 
     pub async fn open_probe_table(&self, name: &str) -> Result<Table, crate::StoreError> {
@@ -143,7 +143,7 @@ impl TestIndexStore {
             .open_table(name)
             .execute()
             .await
-            .map_err(|_| crate::StoreError::LanceDb)
+            .map_err(|_| crate::StoreError::SearchEngine)
     }
 }
 

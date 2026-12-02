@@ -69,7 +69,7 @@ impl L0002 {
             .table_names()
             .execute()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
+            .map_err(|_| StoreError::SearchEngine)?;
         let has_search = initial_names.iter().any(|name| name == SEARCH_TABLE);
         let has_relation = sqlite
             .lock()
@@ -158,8 +158,11 @@ impl L0002 {
         search
             .checkout_latest()
             .await
-            .map_err(|_| StoreError::LanceDb)?;
-        let validated_search_version = (search.version().await.map_err(|_| StoreError::LanceDb)?
+            .map_err(|_| StoreError::SearchEngine)?;
+        let validated_search_version = (search
+            .version()
+            .await
+            .map_err(|_| StoreError::SearchEngine)?
             == search_version_after)
             .then_some(search_version_after);
 
@@ -185,7 +188,7 @@ async fn open_or_create_search(
             .open_table(SEARCH_TABLE)
             .execute()
             .await
-            .map_err(|_| StoreError::LanceDb)?
+            .map_err(|_| StoreError::SearchEngine)?
     } else {
         connection
             .create_empty_table(SEARCH_TABLE, search_schema())
@@ -196,7 +199,7 @@ async fn open_or_create_search(
     if table
         .schema()
         .await
-        .map_err(|_| StoreError::LanceDb)?
+        .map_err(|_| StoreError::SearchEngine)?
         .as_ref()
         != search_schema().as_ref()
     {
@@ -205,7 +208,7 @@ async fn open_or_create_search(
     if table
         .count_rows(None)
         .await
-        .map_err(|_| StoreError::LanceDb)?
+        .map_err(|_| StoreError::SearchEngine)?
         == 0
     {
         table
@@ -217,10 +220,18 @@ async fn open_or_create_search(
     table
         .checkout_latest()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
-    let search_version = table.version().await.map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
+    let search_version = table
+        .version()
+        .await
+        .map_err(|_| StoreError::SearchEngine)?;
     let rows = crate::search::read_search_rows_for_rebuild(&table).await?;
-    if table.version().await.map_err(|_| StoreError::LanceDb)? != search_version {
+    if table
+        .version()
+        .await
+        .map_err(|_| StoreError::SearchEngine)?
+        != search_version
+    {
         return Err(StoreError::StoreCorrupt);
     }
     let generation = rows
@@ -240,7 +251,7 @@ async fn ensure_fts(table: &Table) -> Result<(), StoreError> {
     let indices = table
         .list_indices()
         .await
-        .map_err(|_| StoreError::LanceDb)?;
+        .map_err(|_| StoreError::SearchEngine)?;
     if indices.is_empty() {
         let params = FtsIndexBuilder::default()
             .base_tokenizer("icu".into())

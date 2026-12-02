@@ -1752,6 +1752,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tokio",
+ "zvec-rust-build",
 ]
 
 [[package]]
@@ -1798,6 +1799,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zvec-rust-build",
 ]
 
 [[package]]
@@ -1839,6 +1841,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zvec-rust",
+ "zvec-rust-build",
 ]
 
 [[package]]
@@ -1856,6 +1860,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "zvec-rust-build",
 ]
 
 [[package]]
@@ -1869,6 +1874,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zvec-rust-build",
 ]
 
 [[package]]
@@ -6164,3 +6170,24 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[package]]
+name = "zvec-rust"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c784dd95b03b840c9607c9716191d81f709ffc0645eaadee4e0a442b910ee74"
+dependencies = [
+ "zvec-rust-sys",
+]
+
+[[package]]
+name = "zvec-rust-build"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a43ee0256377c10d2f2be9cdfbed413f14ced72b68b45faebcec205bd603a8"
+
+[[package]]
+name = "zvec-rust-sys"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48ce89deadf702d2402c84960cd400faf56c62fca5212ef2d2cbceef026c37ee"

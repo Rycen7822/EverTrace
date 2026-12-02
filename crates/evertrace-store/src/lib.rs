@@ -7,6 +7,7 @@ pub mod backup;
 pub mod command;
 pub mod connection;
 pub(crate) mod conversion_input;
+pub mod fts;
 pub mod journal;
 pub mod migrations;
 pub mod objects;
@@ -20,6 +21,7 @@ pub mod restore;
 pub mod search;
 pub mod session_import;
 pub(crate) mod sqlite_state;
+pub mod vector_index;
 
 /// Existing qualification fixtures and fault injection; not a product API.
 #[cfg(feature = "test-utils")]
