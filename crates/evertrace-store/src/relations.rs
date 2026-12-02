@@ -12,10 +12,6 @@ use evertrace_domain::work::{
 };
 use serde::{Deserialize, Serialize};
 
-use std::sync::Arc;
-
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
-
 use crate::StoreError;
 
 pub const RELATIONS_TABLE: &str = "evertrace_relations";
@@ -244,17 +240,6 @@ pub fn is_persisted_relation_kind(kind: &str) -> bool {
             | "semantic_digest_to_task"
             | "semantic_digest_to_direct_source"
     )
-}
-
-pub fn relations_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("row_id", DataType::Utf8, false),
-        Field::new("relation_kind", DataType::Utf8, true),
-        Field::new("source_id", DataType::Utf8, true),
-        Field::new("target_id", DataType::Utf8, true),
-        Field::new("source_event_seq", DataType::UInt64, false),
-        Field::new("projection_generation", DataType::UInt64, false),
-    ]))
 }
 
 mod segmentation;

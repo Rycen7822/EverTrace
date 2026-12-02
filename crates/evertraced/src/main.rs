@@ -20,22 +20,6 @@ mod process_tuning {
     #[unsafe(export_name = "_rjem_malloc_conf")]
     #[used]
     pub static MALLOC_CONF: &[u8; 70] = JEMALLOC_CONF_BYTES;
-
-    pub(super) fn apply_lance_thread_defaults() {
-        let cpu_threads = std::thread::available_parallelism()
-            .map(|count| count.get().clamp(1, 2))
-            .unwrap_or(2);
-        let cpu_threads = if cpu_threads == 1 { "1" } else { "2" };
-        // SAFETY: Called once at the start of `main()` before building the Tokio runtime or
-        // spawning any Rust, Lance, or SQLite threads. Only jemalloc's decay thread
-        // (`jemalloc_bg_thd`) may already exist, and it never reads `environ`.
-        if std::env::var_os("LANCE_CPU_THREADS").is_none() {
-            unsafe { std::env::set_var("LANCE_CPU_THREADS", cpu_threads) };
-        }
-        if std::env::var_os("LANCE_IO_THREADS").is_none() {
-            unsafe { std::env::set_var("LANCE_IO_THREADS", "2") };
-        }
-    }
 }
 
 mod mcp_output;
@@ -147,7 +131,6 @@ fn main() {
         println!("evertraced {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    process_tuning::apply_lance_thread_defaults();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(tokio_worker_threads())

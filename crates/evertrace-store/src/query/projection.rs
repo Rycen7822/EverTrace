@@ -2,13 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use arrow_array::RecordBatchIterator;
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
     revision::RevisionId,
     semantic::Atom,
 };
-use lancedb::Table;
 
 use crate::{
     JournalPayload, JournalPayloadRef, ObjectRow, ObjectRowKind, ProjectionSnapshot, StoreError,
@@ -29,9 +27,7 @@ use crate::{
         rebuild_semantic_relation_rows,
     },
     search::{
-        SEARCH_PROJECTION_GENERATION, SearchProjectionRow, read_search_rows,
-        read_search_rows_by_ids, read_search_rows_for_rebuild, search_batch, search_schema,
-        supported_search_input_generation,
+        SEARCH_PROJECTION_GENERATION, SearchProjectionRow, supported_search_input_generation,
     },
     sqlite_state::{SqliteHandle, SqliteStamp},
 };
@@ -72,12 +68,11 @@ impl<'a> ObjectProjectionView<'a> {
     }
 }
 
-/// Preloaded startup L0002 base rows already validated during `open_on_connection`
+/// Preloaded startup L0002 base rows already validated during `open_for_writer`
 /// so startup catch-up does not rescan unchanged relation or search tables.
 pub(crate) struct StartupL0002Base {
-    pub(crate) relation_stamp: Option<SqliteStamp>,
+    pub(crate) stamp: Option<SqliteStamp>,
     pub(crate) relation_rows: Option<Vec<RelationProjectionRow>>,
-    pub(crate) search_version: u64,
     pub(crate) search_rows: Option<Vec<SearchProjectionRow>>,
 }
 
@@ -157,12 +152,11 @@ impl L0002ProjectionSnapshot {
 #[derive(Clone)]
 pub struct L0002ProjectionWorker {
     sqlite: SqliteHandle,
-    search: Table,
 }
 
 impl L0002ProjectionWorker {
-    pub(crate) fn new(sqlite: SqliteHandle, search: Table) -> Self {
-        Self { sqlite, search }
+    pub(crate) fn new(sqlite: SqliteHandle) -> Self {
+        Self { sqlite }
     }
 
     pub(crate) async fn rebuild_for_restore(
@@ -170,22 +164,14 @@ impl L0002ProjectionWorker {
         objects: &ProjectionSnapshot,
     ) -> Result<(), StoreError> {
         let expected = derive_l0002_projections(objects)?;
-        let relations = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .relation_rows()?;
-        let search = read_search_rows_for_rebuild(&self.search).await?;
+        let (relations, search) = {
+            let state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            (state.relation_rows()?, state.search_rows_for_rebuild()?)
+        };
         commit_relation_rows(&self.sqlite, &relations, &expected.relations)?;
-        commit_search_rows(&self.search, &search, &expected.search, false).await?;
-        if self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .relation_rows()?
-            != expected.relations
-            || read_search_rows(&self.search).await? != expected.search
-        {
+        commit_search_rows(&self.sqlite, &search, &expected.search, false)?;
+        let state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+        if state.relation_rows()? != expected.relations || state.search_rows()? != expected.search {
             return Err(StoreError::Projection);
         }
         Ok(())
@@ -358,55 +344,26 @@ impl L0002ProjectionWorker {
     }
 
     /// Read and validate the complete persisted L0002 base for one journal
-    /// frontier: every old relation/search row, the actual family epochs and
-    /// search version, and the complete journal delta from each checkpoint.
+    /// frontier: every old relation/search row, the actual family epochs,
+    /// and the complete journal delta from each checkpoint.
     async fn prepare_handoff(
         &self,
         objects_frontier: u64,
         journal_delta: Option<ProjectionJournalDelta>,
         mut startup: Option<&mut StartupL0002Base>,
     ) -> Result<L0002Handoff, StoreError> {
-        let (stamp, relation_frontier) = {
+        let (stamp, relation_frontier, search_frontier, search_generation) = {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             let stamp = state.stamp()?;
-            let (frontier, _) = state
+            let (relation_frontier, _) = state
                 .relation_checkpoint_row()?
                 .ok_or(StoreError::StoreCorrupt)?;
-            (stamp, frontier)
+            let (search_frontier, search_generation) = state
+                .search_checkpoint_row()?
+                .ok_or(StoreError::StoreCorrupt)?;
+            (stamp, relation_frontier, search_frontier, search_generation)
         };
-        self.search
-            .checkout_latest()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        let search_version = self
-            .search
-            .version()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        let preloaded_search = startup
-            .as_deref_mut()
-            .filter(|base| base.search_version == search_version)
-            .and_then(|base| base.search_rows.take());
-        let search = match preloaded_search {
-            Some(rows) => rows,
-            None => read_search_rows_for_rebuild(&self.search).await?,
-        };
-        if self
-            .search
-            .version()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?
-            != search_version
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let search_frontier = checkpoint_search(&search)?;
-        let search_generation = search
-            .iter()
-            .find(|row| row.row_id == crate::SEARCH_CHECKPOINT_ID)
-            .ok_or(StoreError::StoreCorrupt)?
-            .projection_generation;
-        let current_versions = [stamp.relations_epoch, search_version];
+        let current_versions = [stamp.relations_epoch, stamp.search_epoch];
         let journal_delta = journal_delta.and_then(|delta| delta.at_epoch(stamp.journal_epoch));
         let journal_frontier = if let Some(frontier) = journal_delta
             .as_ref()
@@ -424,27 +381,45 @@ impl L0002ProjectionWorker {
         {
             return Err(StoreError::StoreCorrupt);
         }
-        let relation_rows = {
+        let (relation_rows, search) = {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            // The point-read checkpoint belongs to the exact persisted base, not merely the same sequence.
+            // The point-read checkpoints belong to the exact persisted base.
             if state.stamp()? != stamp {
                 return Err(StoreError::StoreCorrupt);
             }
             let preloaded_relations = startup
+                .as_deref_mut()
                 .filter(|base| {
-                    base.relation_stamp.is_some_and(|relation_stamp| {
-                        relation_stamp.incarnation == stamp.incarnation
-                            && relation_stamp.data_version == stamp.data_version
-                            && relation_stamp.relations_epoch == stamp.relations_epoch
+                    base.stamp.is_some_and(|base_stamp| {
+                        base_stamp.incarnation == stamp.incarnation
+                            && base_stamp.data_version == stamp.data_version
+                            && base_stamp.relations_epoch == stamp.relations_epoch
                     })
                 })
                 .and_then(|base| base.relation_rows.take());
-            match preloaded_relations {
+            let relation_rows = match preloaded_relations {
                 Some(rows) => rows,
                 None => state.relation_rows()?,
-            }
+            };
+            let preloaded_search = startup
+                .as_deref_mut()
+                .filter(|base| {
+                    base.stamp.is_some_and(|base_stamp| {
+                        base_stamp.incarnation == stamp.incarnation
+                            && base_stamp.data_version == stamp.data_version
+                            && base_stamp.search_epoch == stamp.search_epoch
+                    })
+                })
+                .and_then(|base| base.search_rows.take());
+            let search = match preloaded_search {
+                Some(rows) => rows,
+                None => state.search_rows_for_rebuild()?,
+            };
+            (relation_rows, search)
         };
-        if checkpoint_relation(&relation_rows)? != relation_frontier {
+        if checkpoint_relation(&relation_rows)? != relation_frontier
+            || checkpoint_search(&search)? != search_frontier
+        {
             return Err(StoreError::StoreCorrupt);
         }
         for checkpoint in BTreeSet::from([relation_frontier, search_frontier]) {
@@ -482,8 +457,8 @@ impl L0002ProjectionWorker {
     }
 
     /// Commit the expected derived families, verify the persisted delta (or
-    /// full table on compaction, upgrade, or large diff), and only then return
-    /// their real epochs and search version.
+    /// full table on upgrade or large diff), and only then return their real
+    /// epochs.
     async fn commit_expected(
         &self,
         handoff: L0002Handoff,
@@ -517,17 +492,25 @@ impl L0002ProjectionWorker {
                 .map_err(|_| StoreError::StoreCorrupt)?
                 .commit_relation_rows(&changed_relations, &removed_relations, checkpoint)?;
         }
-        let mut search_diff = diff_search_rows(&search, &expected.search);
+        let search_diff = diff_search_rows(&search, &expected.search);
         drop(search);
-        let search_commit = commit_search_delta(
-            &self.search,
-            &search_diff.changed,
-            &search_diff.removed,
-            fail_search_commit,
-        )
-        .await?;
+        let search_mutated = !search_diff.changed.is_empty() || !search_diff.removed.is_empty();
+        if search_mutated {
+            if fail_search_commit {
+                return Err(StoreError::Projection);
+            }
+            let checkpoint = expected
+                .search
+                .iter()
+                .find(|row| row.row_id == crate::search::SEARCH_CHECKPOINT_ID)
+                .ok_or(StoreError::StoreCorrupt)?;
+            self.sqlite
+                .lock()
+                .map_err(|_| StoreError::StoreCorrupt)?
+                .commit_search_rows(&search_diff.changed, &search_diff.removed, checkpoint)?;
+        }
 
-        let relations_epoch_after = {
+        let (relations_epoch_after, search_epoch_after) = {
             let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             let after_stamp = state.stamp()?;
             if after_stamp.incarnation != stamp.incarnation
@@ -553,92 +536,29 @@ impl L0002ProjectionWorker {
             } else if state.relation_rows()? != expected.relations {
                 return Err(StoreError::Projection);
             }
-            after_stamp.relations_epoch
-        };
 
-        self.search
-            .checkout_latest()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        let search_version_after = self
-            .search
-            .version()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        let search_delta_eligible = !search_commit.compacted
-            && search_generation == SEARCH_PROJECTION_GENERATION
-            && search_diff.changed.len() + search_diff.removed.len() <= DELTA_VERIFY_LIMIT
-            && match &search_commit.merge_result {
-                None => search_version_after == versions[1],
-                Some(result) => {
-                    result.version == versions[1].saturating_add(1)
-                        && search_version_after == result.version
-                        && result.num_inserted_rows == search_diff.expected_inserted
-                        && result.num_updated_rows == search_diff.expected_updated
-                        && result.num_deleted_rows == search_diff.removed.len() as u64
-                        && result.num_attempts == 1
-                }
+            let expected_search_epoch = if search_mutated {
+                versions[1].saturating_add(1)
+            } else {
+                versions[1]
             };
-        if search_delta_eligible {
-            if self
-                .search
-                .schema()
-                .await
-                .map_err(|_| StoreError::SearchEngine)?
-                .as_ref()
-                != search_schema().as_ref()
+            if search_generation == SEARCH_PROJECTION_GENERATION
+                && after_stamp.search_epoch == expected_search_epoch
+                && search_diff.changed.len() + search_diff.removed.len() <= DELTA_VERIFY_LIMIT
             {
-                return Err(StoreError::StoreCorrupt);
-            }
-            if self
-                .search
-                .count_rows(None)
-                .await
-                .map_err(|_| StoreError::SearchEngine)?
-                != expected.search.len()
-            {
-                return Err(StoreError::Projection);
-            }
-            if search_commit.merge_result.is_some() {
-                let mut touched_ids =
-                    Vec::with_capacity(search_diff.changed.len() + search_diff.removed.len());
-                touched_ids.extend(search_diff.changed.iter().map(|row| row.row_id.clone()));
-                touched_ids.extend(search_diff.removed.iter().cloned());
-                let readback = read_search_rows_by_ids(
-                    &self.search,
-                    &touched_ids,
-                    search_diff.changed.len() + 1,
-                )
-                .await?;
-                search_diff.changed.sort();
-                if readback != search_diff.changed {
+                if !state.verify_search_delta(
+                    &search_diff.changed,
+                    &search_diff.removed,
+                    expected.search.len(),
+                )? {
                     return Err(StoreError::Projection);
                 }
-            }
-            if self
-                .search
-                .version()
-                .await
-                .map_err(|_| StoreError::SearchEngine)?
-                != search_version_after
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        } else {
-            let search_after = read_search_rows(&self.search).await?;
-            let search_version_check = self
-                .search
-                .version()
-                .await
-                .map_err(|_| StoreError::SearchEngine)?;
-            if search_version_check != search_version_after {
-                return Err(StoreError::StoreCorrupt);
-            }
-            if search_after != expected.search {
+            } else if state.search_rows()? != expected.search {
                 return Err(StoreError::Projection);
             }
-        }
-        Ok((expected, [relations_epoch_after, search_version_after]))
+            (after_stamp.relations_epoch, after_stamp.search_epoch)
+        };
+        Ok((expected, [relations_epoch_after, search_epoch_after]))
     }
 
     #[cfg(test)]
@@ -683,12 +603,10 @@ impl L0002ProjectionWorker {
     }
 
     pub async fn current(&self) -> Result<L0002ProjectionSnapshot, StoreError> {
-        let relations = self
-            .sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .relation_rows()?;
-        let search = read_search_rows(&self.search).await?;
+        let (relations, search) = {
+            let state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            (state.relation_rows()?, state.search_rows()?)
+        };
         let relation_frontier = checkpoint_relation(&relations)?;
         let search_frontier = checkpoint_search(&search)?;
         if relation_frontier != search_frontier {
@@ -1425,16 +1343,6 @@ fn all_values<K, V: Clone>(map: &BTreeMap<K, (V, u64)>) -> Vec<V> {
 
 const DELTA_VERIFY_LIMIT: usize = 64;
 
-// The merge source contains only changed rows. Deletion must name only rows
-// absent from the complete expected projection, never unchanged target rows.
-fn deleted_row_predicate(removed: &[String]) -> String {
-    let ids = removed
-        .iter()
-        .map(|id| format!("'{}'", id.replace('\'', "''")))
-        .collect::<Vec<_>>();
-    format!("row_id IN ({})", ids.join(","))
-}
-
 fn diff_relation_rows(
     current: &[RelationProjectionRow],
     rows: &[RelationProjectionRow],
@@ -1478,19 +1386,9 @@ fn commit_relation_rows(
         .map_err(|_| StoreError::StoreCorrupt)?
         .commit_relation_rows(&changed, &removed, checkpoint)
 }
-const SEARCH_COMPACT_VERSION_INTERVAL: u64 = 32;
-const SEARCH_COMPACT_FRAGMENT_THRESHOLD: usize = 16;
-
 struct SearchRowDiff {
     changed: Vec<SearchProjectionRow>,
     removed: Vec<String>,
-    expected_inserted: u64,
-    expected_updated: u64,
-}
-
-struct SearchCommitSummary {
-    merge_result: Option<lancedb::table::MergeResult>,
-    compacted: bool,
 }
 
 fn diff_search_rows(
@@ -1501,8 +1399,6 @@ fn diff_search_rows(
         return SearchRowDiff {
             changed: Vec::new(),
             removed: Vec::new(),
-            expected_inserted: 0,
-            expected_updated: 0,
         };
     }
     let previous = current
@@ -1511,19 +1407,9 @@ fn diff_search_rows(
         .collect::<BTreeMap<_, _>>();
     let expected = rows.iter().map(|row| &row.row_id).collect::<BTreeSet<_>>();
     let mut changed = Vec::new();
-    let mut expected_inserted = 0u64;
-    let mut expected_updated = 0u64;
     for row in rows {
-        match previous.get(&row.row_id).copied() {
-            Some(prev) if prev == row => {}
-            Some(_) => {
-                expected_updated = expected_updated.saturating_add(1);
-                changed.push(row.clone());
-            }
-            None => {
-                expected_inserted = expected_inserted.saturating_add(1);
-                changed.push(row.clone());
-            }
+        if previous.get(&row.row_id).copied() != Some(row) {
+            changed.push(row.clone());
         }
     }
     let removed = current
@@ -1531,87 +1417,30 @@ fn diff_search_rows(
         .filter(|row| !expected.contains(&row.row_id))
         .map(|row| row.row_id.clone())
         .collect::<Vec<_>>();
-    SearchRowDiff {
-        changed,
-        removed,
-        expected_inserted,
-        expected_updated,
-    }
+    SearchRowDiff { changed, removed }
 }
 
-async fn commit_search_delta(
-    table: &Table,
-    changed: &[SearchProjectionRow],
-    removed: &[String],
-    fail_before_execute: bool,
-) -> Result<SearchCommitSummary, StoreError> {
-    if changed.is_empty() && removed.is_empty() {
-        return Ok(SearchCommitSummary {
-            merge_result: None,
-            compacted: false,
-        });
-    }
-    let reader = Box::new(RecordBatchIterator::new(
-        vec![Ok(search_batch(changed)?)],
-        search_schema(),
-    ));
-    let mut merge = table.merge_insert(&["row_id"]);
-    merge
-        .when_matched_update_all(None)
-        .when_not_matched_insert_all();
-    if !removed.is_empty() {
-        merge.when_not_matched_by_source_delete(Some(deleted_row_predicate(removed)));
-    }
-    if fail_before_execute {
-        return Err(StoreError::Projection);
-    }
-    let merge_result = merge
-        .execute(reader)
-        .await
-        .map_err(|_| StoreError::Projection)?;
-    let mut compacted = false;
-    if table
-        .version()
-        .await
-        .is_ok_and(|version| version > 0 && version % SEARCH_COMPACT_VERSION_INTERVAL == 0)
-        && let Ok(stats) = table.stats().await
-        && stats.fragment_stats.num_fragments >= SEARCH_COMPACT_FRAGMENT_THRESHOLD
-    {
-        table
-            .optimize(lancedb::table::OptimizeAction::Compact {
-                options: lancedb::table::CompactionOptions::default(),
-                remap_options: None,
-            })
-            .await
-            .map_err(|_| StoreError::Projection)?;
-        if stats.num_indices > 0 {
-            table
-                .optimize(lancedb::table::OptimizeAction::Index(Default::default()))
-                .await
-                .map_err(|_| StoreError::Projection)?;
-        }
-        if let Some(wrapper) = table.dataset()
-            && let Ok(dataset) = wrapper.get().await
-        {
-            dataset.session().file_metadata_cache().clear().await;
-        }
-        compacted = true;
-    }
-    Ok(SearchCommitSummary {
-        merge_result: Some(merge_result),
-        compacted,
-    })
-}
-
-async fn commit_search_rows(
-    table: &Table,
+fn commit_search_rows(
+    sqlite: &SqliteHandle,
     current: &[SearchProjectionRow],
     rows: &[SearchProjectionRow],
     fail_before_execute: bool,
 ) -> Result<(), StoreError> {
     let diff = diff_search_rows(current, rows);
-    commit_search_delta(table, &diff.changed, &diff.removed, fail_before_execute).await?;
-    Ok(())
+    if diff.changed.is_empty() && diff.removed.is_empty() {
+        return Ok(());
+    }
+    if fail_before_execute {
+        return Err(StoreError::Projection);
+    }
+    let checkpoint = rows
+        .iter()
+        .find(|row| row.row_id == crate::search::SEARCH_CHECKPOINT_ID)
+        .ok_or(StoreError::StoreCorrupt)?;
+    sqlite
+        .lock()
+        .map_err(|_| StoreError::StoreCorrupt)?
+        .commit_search_rows(&diff.changed, &diff.removed, checkpoint)
 }
 pub(super) fn checkpoint_relation(rows: &[RelationProjectionRow]) -> Result<u64, StoreError> {
     rows.iter()

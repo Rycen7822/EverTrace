@@ -27,15 +27,6 @@ pub enum MigrationOutcome {
 pub struct L0001;
 
 impl L0001 {
-    /// Crate-private view of the canonical L0001 marker validation for the
-    /// offline converter; it does not alter migration bytes or semantics.
-    pub(crate) fn validate_marker(
-        rows: &[crate::journal::JournalRow],
-        require_present: bool,
-    ) -> Result<bool, StoreError> {
-        validate_migration_marker(rows, require_present)
-    }
-
     #[cfg(test)]
     pub(crate) async fn apply(sqlite: &SqliteHandle) -> Result<MigrationOutcome, StoreError> {
         Self::apply_with_startup(sqlite, false, None).await

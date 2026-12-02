@@ -1,7 +1,5 @@
 use std::{fmt, ops::Deref, sync::Arc};
 
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
-
 use crate::command::{ObjectFamily, StoreError};
 
 pub const OBJECTS_TABLE: &str = "evertrace_objects";
@@ -353,35 +351,6 @@ impl ObjectRow {
         }
         Ok(())
     }
-}
-
-/// Closed logical field set of the objects family. The physical shape is the
-/// single SQLite table; this schema is the logical contract and the future
-/// converter's read boundary.
-pub fn objects_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("row_id", DataType::Utf8, false),
-        Field::new("row_kind", DataType::Utf8, false),
-        Field::new("row_class", DataType::Utf8, true),
-        Field::new("object_family", DataType::Utf8, true),
-        Field::new("object_kind", DataType::Utf8, true),
-        Field::new("object_id", DataType::Utf8, true),
-        Field::new("current_revision_id", DataType::Utf8, true),
-        Field::new("lifecycle", DataType::Utf8, true),
-        Field::new("epistemic", DataType::Utf8, true),
-        Field::new("authority", DataType::Utf8, true),
-        Field::new("publication_state", DataType::Utf8, true),
-        Field::new("support_state", DataType::Utf8, true),
-        Field::new("project_id", DataType::Utf8, true),
-        Field::new("repository_id", DataType::Utf8, true),
-        Field::new("worktree_id", DataType::Utf8, true),
-        Field::new("task_id", DataType::Utf8, true),
-        Field::new("workstream_id", DataType::Utf8, true),
-        Field::new("session_id", DataType::Utf8, true),
-        Field::new("payload_json", DataType::LargeUtf8, true),
-        Field::new("source_event_seq", DataType::UInt64, false),
-        Field::new("projection_generation", DataType::UInt64, false),
-    ]))
 }
 
 pub(crate) fn checkpoint_from_rows(rows: &[ObjectRow]) -> Result<u64, StoreError> {

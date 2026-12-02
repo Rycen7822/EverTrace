@@ -86,17 +86,13 @@ pub struct PreparedNativeUpgrade {
     lock: crate::SiblingWriterLock,
     parent: evertrace_capture::ConfinedRoot,
     source_root: evertrace_capture::ConfinedRoot,
-    source_tables: Vec<(PathBuf, evertrace_capture::ConfinedRoot)>,
     data_dir: PathBuf,
     source: PathBuf,
     canonical: PathBuf,
-    canonical_exists: bool,
     candidate: PathBuf,
     custody: evertrace_capture::ConfinedRoot,
     backup: PathBuf,
-    verification: crate::backup::BackupVerification,
     prepared_manifest: Vec<crate::backup::BackupFileManifest>,
-    table_names: &'static [&'static str],
     migrated: bool,
 }
 
@@ -131,8 +127,9 @@ async fn close_live_native_for_verification(
 }
 
 /// One prepared conversion under the continuously held sibling lock. A
-/// current store never yields a candidate; a retired layout yields exactly one
-/// private native candidate plus its independently verified v2 backup.
+/// current v4 store never yields a candidate; a v3 store (`evertrace.sqlite`
+/// `USER_VERSION = 2` + optional `evertrace_search.lance/`) yields exactly one
+/// private v4 candidate plus its independently verified v3 backup.
 async fn prepare_upgrade_inner(
     data_dir: &Path,
     config_path: &Path,
@@ -155,70 +152,80 @@ async fn prepare_upgrade_inner(
         evertrace_capture::ConfinedRoot::open_owned_private(&canonical)
             .map_err(|_| StoreError::StoreCorrupt)?;
     }
-    // A database at the canonical location always wins over a flat residue: a
-    // valid new store is never re-opened as an old one and a corrupt canonical
-    // is never silently replaced by flat tables.
-    if crate::JournalWriter::store_database_exists(data_dir)? {
-        if !canonical_exists {
-            return Err(StoreError::StoreCorrupt.into());
-        }
-        let canonical_custody = evertrace_capture::ConfinedRoot::open_owned_private(&canonical)
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        let closed = close_live_native_for_verification(data_dir, lock).await?;
-        verify_package_native(&canonical, &data_dir.join("cas")).await?;
-        parent
-            .revalidate_stable()
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        canonical_custody
-            .revalidate_stable()
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        let retained_native = flat_retained_tables(data_dir)?;
-        if check_package && !retained_native.is_empty() {
-            // A package check must not certify a container that still holds an
-            // unconverted retired layout; only the offline path may retain it.
-            return Err(StoreError::StoreCorrupt.into());
-        }
-        drop(closed);
-        return Ok(NativeUpgradePreparation::Unchanged(
-            NativeUpgradeOutcome::Noop { retained_native },
-        ));
-    }
-    let source = if canonical_exists {
-        canonical.as_path()
+    let user_version = if canonical_exists {
+        crate::sqlite_state::inspect_sqlite_user_version(&canonical)?
     } else {
-        data_dir
+        None
     };
-    let Some(legacy) = crate::conversion_input::read_conversion_input(source).await? else {
-        if canonical_exists {
-            // An existing canonical container without either physical format
-            // must never be replaced by a fresh empty database.
-            return Err(StoreError::StoreCorrupt.into());
+    match user_version {
+        Some(crate::sqlite_state::USER_VERSION) => {
+            let canonical_custody = evertrace_capture::ConfinedRoot::open_owned_private(&canonical)
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let closed = close_live_native_for_verification(data_dir, lock).await?;
+            verify_package_native(&canonical, &data_dir.join("cas")).await?;
+            parent
+                .revalidate_stable()
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            canonical_custody
+                .revalidate_stable()
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let retained_native = flat_retained_tables(data_dir)?;
+            if check_package && !retained_native.is_empty() {
+                return Err(StoreError::StoreCorrupt.into());
+            }
+            drop(closed);
+            return Ok(NativeUpgradePreparation::Unchanged(
+                NativeUpgradeOutcome::Noop { retained_native },
+            ));
         }
-        return Ok(NativeUpgradePreparation::Unchanged(
-            NativeUpgradeOutcome::Empty,
-        ));
-    };
+        Some(crate::sqlite_state::LEGACY_V2_USER_VERSION) => {}
+        Some(_) => return Err(StoreError::StoreCorrupt.into()),
+        None => {
+            if !flat_retained_tables(data_dir)?.is_empty() || canonical_exists {
+                return Err(StoreError::StoreCorrupt.into());
+            }
+            return Ok(NativeUpgradePreparation::Unchanged(
+                NativeUpgradeOutcome::Empty,
+            ));
+        }
+    }
+    let source = canonical.as_path();
     let source_root = evertrace_capture::ConfinedRoot::open_owned_private(source)
         .map_err(|_| StoreError::StoreCorrupt)?;
-    let table_names: &'static [&'static str] = if legacy.profile == "L0001" {
-        &[crate::JOURNAL_TABLE, crate::OBJECTS_TABLE]
+    validate_v3_upgrade_container_entries(source)?;
+    let legacy = crate::sqlite_state::verify_legacy_v2_database(source, true)?;
+    let profile = crate::writer::journal_profile(&legacy.rows)?.ok_or(StoreError::StoreCorrupt)?;
+    let frontier = legacy.rows.last().map(|row| row.seq).unwrap_or(0);
+    let compiler_watermark = legacy.object_checkpoint.0;
+    let index_generation = if profile == "L0002" {
+        crate::SEARCH_PROJECTION_GENERATION
     } else {
-        &[
-            crate::JOURNAL_TABLE,
-            crate::OBJECTS_TABLE,
-            crate::RELATIONS_TABLE,
-            crate::SEARCH_TABLE,
-        ]
+        0
     };
-    if canonical_exists {
-        validate_upgrade_container_entries(source, table_names)?;
-    }
-    let table_states = legacy.table_states();
-    let compiler_watermark = legacy.object_checkpoint;
-    let snapshot = legacy.full_snapshot()?;
-    let index_generation = legacy.index_generation;
-    let rows = legacy.rows.clone();
-    drop(legacy);
+    let table_states = crate::BackupTableStates {
+        journal: crate::BackupTableState {
+            version: None,
+            checkpoint: frontier,
+            projection_generation: None,
+        },
+        objects: crate::BackupTableState {
+            version: None,
+            checkpoint: legacy.object_checkpoint.0,
+            projection_generation: Some(legacy.object_checkpoint.1),
+        },
+        relations: (profile == "L0002").then_some(crate::BackupTableState {
+            version: None,
+            checkpoint: legacy.relation_checkpoint.0,
+            projection_generation: Some(legacy.relation_checkpoint.1),
+        }),
+        search: (profile == "L0002").then_some(crate::BackupTableState {
+            version: None,
+            checkpoint: frontier,
+            projection_generation: Some(index_generation),
+        }),
+    };
+    let snapshot = crate::projections::reduce_journal(&legacy.rows)?;
+    let rows = legacy.rows;
 
     let runtime = evertrace_capture::RuntimeSnapshot::load(
         &evertrace_capture::RuntimeSnapshot::snapshot_path(data_dir),
@@ -251,7 +258,7 @@ async fn prepare_upgrade_inner(
         id,
         &snapshot,
         table_states,
-        crate::backup::BackupShape::Legacy {
+        crate::backup::BackupShape::LegacyV3 {
             compiler_watermark,
             index_generation,
         },
@@ -306,7 +313,7 @@ async fn prepare_upgrade_inner(
             &rows,
         )
         .await?;
-        // The converted candidate is a complete current store; its live CAS
+        // The converted candidate is a complete current v4 store; its live CAS
         // closure must be present in the pre-upgrade backup.
         let references = verify_native_store_tables(&candidate).await?;
         if !references.is_empty() {
@@ -323,9 +330,7 @@ async fn prepare_upgrade_inner(
         source_root
             .revalidate_stable()
             .map_err(|_| StoreError::StoreCorrupt)?;
-        if canonical_exists {
-            validate_upgrade_container_entries(source, table_names)?;
-        }
+        validate_v3_upgrade_container_entries(source)?;
         checkpoint(NativePublicationPoint::Prepared)?;
         crate::backup::native_upgrade_manifest(&candidate).map_err(RestoreError::from)
     }
@@ -342,35 +347,19 @@ async fn prepare_upgrade_inner(
             };
         }
     };
-    let source_tables = if canonical_exists {
-        Vec::new()
-    } else {
-        let mut tables = Vec::new();
-        for table in table_names {
-            let path = source.join(format!("{table}.lance"));
-            let table_custody = evertrace_capture::ConfinedRoot::open_owned_private(&path)
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            tables.push((path, table_custody));
-        }
-        tables
-    };
     Ok(NativeUpgradePreparation::Prepared(Box::new(
         PreparedNativeUpgrade {
             lock,
             parent,
             source_root,
-            source_tables,
             data_dir: data_dir.to_owned(),
             source: source.to_owned(),
             canonical,
-            canonical_exists,
             candidate,
             custody,
             backup,
-            verification,
             prepared_manifest,
-            table_names,
-            migrated: table_names.len() == 2,
+            migrated: profile == "L0001",
         },
     )))
 }
@@ -393,15 +382,15 @@ fn flat_retained_tables(data_dir: &Path) -> Result<Vec<PathBuf>, RestoreError> {
     Ok(retained)
 }
 
-fn validate_upgrade_container_entries(native: &Path, tables: &[&str]) -> Result<(), RestoreError> {
+fn validate_v3_upgrade_container_entries(native: &Path) -> Result<(), RestoreError> {
+    let search_lance = format!("{}.lance", crate::SEARCH_TABLE);
     for entry in std::fs::read_dir(native)
         .map_err(|_| RestoreError::Io)?
-        .take(tables.len() + 1)
+        .take(5)
     {
         let name = entry.map_err(|_| RestoreError::Io)?.file_name();
-        if !tables
-            .iter()
-            .any(|table| name == std::ffi::OsStr::new(&format!("{table}.lance")))
+        if name != std::ffi::OsStr::new(crate::sqlite_state::SQLITE_FILE_NAME)
+            && name != std::ffi::OsStr::new(&search_lance)
         {
             return Err(StoreError::StoreCorrupt.into());
         }
@@ -409,9 +398,10 @@ fn validate_upgrade_container_entries(native: &Path, tables: &[&str]) -> Result<
     Ok(())
 }
 
-/// Full read-only validation of a current-format store: authoritative SQLite
-/// rows, the actual Lance search projection and its single FTS index. It never
-/// repairs and returns the live CAS references for the caller's own policy.
+/// Full read-only validation of a current-format v4 store: authoritative SQLite
+/// `USER_VERSION = 3` rows, `search_rows` + `search_fts` integrity, and optional
+/// `evertrace_search.zvec/` readability. It never repairs and returns the live
+/// CAS references for the caller's own policy.
 pub(crate) async fn verify_native_store_tables(
     native: &Path,
 ) -> Result<std::collections::BTreeSet<String>, RestoreError> {
@@ -425,7 +415,7 @@ pub(crate) async fn verify_native_store_tables(
             .is_none_or(|relations| relations.checkpoint != frontier || relations.version.is_some())
         || verified.states.search.as_ref().is_none_or(|search| {
             search.checkpoint != frontier
-                || search.version.is_none()
+                || search.version.is_some()
                 || !search
                     .projection_generation
                     .is_some_and(crate::search::supported_search_input_generation)
@@ -451,26 +441,6 @@ pub(crate) async fn verify_native_store_tables(
         || actual.search_hash()? != derived.search_hash()?
     {
         return Err(StoreError::Projection.into());
-    }
-    // The search projection must carry the real FTS index, not just rows.
-    evertrace_capture::ConfinedRoot::open_owned_private(native)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let connection = lancedb::connect(native.to_str().ok_or(StoreError::InvalidPath)?)
-        .session(crate::connection::native_session())
-        .execute()
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    let table = connection
-        .open_table(crate::SEARCH_TABLE)
-        .execute()
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    let indices = table
-        .list_indices()
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    if indices.len() != 1 || indices[0].columns != ["text"] {
-        return Err(StoreError::StoreCorrupt.into());
     }
     expected.live_cas_refs().map_err(Into::into)
 }
@@ -518,17 +488,13 @@ impl PreparedNativeUpgrade {
             lock,
             parent,
             source_root,
-            source_tables,
             data_dir,
             source,
             canonical,
-            canonical_exists,
             candidate,
             custody,
             backup,
-            verification,
             prepared_manifest,
-            table_names,
             migrated,
         } = self;
         let source = source.as_path();
@@ -556,21 +522,11 @@ impl PreparedNativeUpgrade {
                 cause: Box::new(StoreError::StoreCorrupt.into()),
             });
         }
-        // No semantic write resumes until publication, directory sync and
-        // validation have all succeeded. Old source tables are never moved or
-        // overwritten by a partial step.
-        let publish = if canonical_exists {
-            parent.exchange_directories(&custody, &source_root)
-        } else {
-            parent.publish_directory_noreplace(&custody, "store")
-        };
+        // Atomic RENAME_EXCHANGE between prepared v4 candidate and live v3 store/.
+        let publish = parent.exchange_directories(&custody, &source_root);
         if publish.is_err() {
             let source_unchanged = directory_identity(&candidate).ok() == Some(candidate_identity);
-            let target_unchanged = if canonical_exists {
-                directory_identity(&canonical).ok() == Some(previous_identity)
-            } else {
-                directory_identity(&canonical).ok() != Some(candidate_identity)
-            };
+            let target_unchanged = directory_identity(&canonical).ok() == Some(previous_identity);
             if source_unchanged
                 && target_unchanged
                 && parent.revalidate_stable().is_ok()
@@ -621,11 +577,9 @@ impl PreparedNativeUpgrade {
             }
         }
         if let Err(cause) = checked {
-            // Reverse exchange before any semantic write resumes. Two ordinary
-            // renames never pretend to be one atomic boundary.
+            // Reverse exchange before any semantic write resumes.
             if directory_identity(&canonical).ok() != Some(candidate_identity)
-                || (canonical_exists
-                    && directory_identity(&candidate).ok() != Some(previous_identity))
+                || directory_identity(&candidate).ok() != Some(previous_identity)
             {
                 return Err(RestoreError::NativePublicationUncertain {
                     active: canonical,
@@ -639,18 +593,8 @@ impl PreparedNativeUpgrade {
                         preserved: candidate.clone(),
                     }
                 })?;
-            let rollback = if canonical_exists {
-                evertrace_capture::ConfinedRoot::open_owned_private(&candidate)
-                    .and_then(|old| parent.exchange_directories(&active, &old))
-            } else {
-                parent.publish_directory_noreplace(
-                    &active,
-                    candidate
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .ok_or(RestoreError::Io)?,
-                )
-            };
+            let rollback = evertrace_capture::ConfinedRoot::open_owned_private(&candidate)
+                .and_then(|old| parent.exchange_directories(&active, &old));
             if rollback.is_err()
                 || std::fs::File::open(&data_dir)
                     .and_then(|file| file.sync_all())
@@ -680,61 +624,21 @@ impl PreparedNativeUpgrade {
             })?;
             return Err(cause);
         }
-        let retained_native = if canonical_exists {
-            if directory_identity(&candidate).ok() != Some(previous_identity) {
-                return Err(RestoreError::NativePublicationUncertain {
-                    active: canonical,
-                    preserved: candidate,
-                });
-            }
-            match validate_upgrade_container_entries(&candidate, table_names).and_then(|()| {
+        if directory_identity(&candidate).ok() != Some(previous_identity) {
+            return Err(RestoreError::NativePublicationUncertain {
+                active: canonical,
+                preserved: candidate,
+            });
+        }
+        let retained_native =
+            match validate_v3_upgrade_container_entries(&candidate).and_then(|()| {
                 let old = evertrace_capture::ConfinedRoot::open_owned_private(&candidate)
                     .map_err(|_| RestoreError::Io)?;
                 remove_owned_candidate_tree(&candidate, &old)
             }) {
                 Ok(()) => Vec::new(),
                 Err(_) => vec![candidate],
-            }
-        } else {
-            let mut retained = Vec::new();
-            for (path, custody) in source_tables {
-                let cleanup = (|| {
-                    custody
-                        .revalidate_stable()
-                        .map_err(|_| StoreError::StoreCorrupt)?;
-                    let prefix =
-                        Path::new("store").join(path.file_name().ok_or(StoreError::InvalidPath)?);
-                    let expected = verification
-                        .files()
-                        .iter()
-                        .filter_map(|entry| {
-                            let relative =
-                                Path::new(&entry.relative_path).strip_prefix(&prefix).ok()?;
-                            let mut entry = entry.clone();
-                            entry.relative_path = if relative.as_os_str().is_empty() {
-                                "store".to_owned()
-                            } else {
-                                Path::new("store").join(relative).to_str()?.to_owned()
-                            };
-                            Some(entry)
-                        })
-                        .collect::<Vec<_>>();
-                    if expected.is_empty()
-                        || crate::backup::native_upgrade_manifest(&path)? != expected
-                    {
-                        return Err(StoreError::StoreCorrupt.into());
-                    }
-                    custody
-                        .revalidate_stable()
-                        .map_err(|_| StoreError::StoreCorrupt)?;
-                    remove_owned_candidate_tree(&path, &custody)
-                })();
-                if cleanup.is_err() {
-                    retained.push(path);
-                }
-            }
-            retained
-        };
+            };
         Ok(NativeUpgradeOutcome::Published {
             backup,
             migrated,
@@ -798,36 +702,34 @@ pub async fn verify_package_resume(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => return Err(RestoreError::Io),
     };
-    if crate::JournalWriter::store_database_exists(data)? {
-        if !canonical_exists {
-            return Err(StoreError::StoreCorrupt.into());
-        }
-        closed_writer = Some(
-            close_live_native_for_verification(data, lock.take().ok_or(StoreError::Io)?).await?,
-        );
-        verify_package_native(&canonical, &data.join("cas")).await?;
+    let user_version = if canonical_exists {
+        crate::sqlite_state::inspect_sqlite_user_version(&canonical)?
     } else {
-        // canonical selection falls back to flat only when the canonical
-        // locator is actually absent, never on any open error.
-        let source = if canonical_exists {
-            canonical.as_path()
-        } else {
-            data
-        };
-        let legacy = crate::conversion_input::read_conversion_input(source)
-            .await?
-            .ok_or(StoreError::StoreCorrupt)?;
-        let refs = legacy.full_snapshot()?.live_cas_refs()?;
-        if !refs.is_empty() {
-            let cas = evertrace_capture::CasStore::open_existing(data.join("cas"))
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            for reference in refs {
-                let digest = evertrace_capture::CasStore::parse_digest(&reference)
+        None
+    };
+    match user_version {
+        Some(crate::sqlite_state::USER_VERSION) => {
+            closed_writer = Some(
+                close_live_native_for_verification(data, lock.take().ok_or(StoreError::Io)?)
+                    .await?,
+            );
+            verify_package_native(&canonical, &data.join("cas")).await?;
+        }
+        Some(crate::sqlite_state::LEGACY_V2_USER_VERSION) => {
+            let legacy = crate::sqlite_state::verify_legacy_v2_database(&canonical, true)?;
+            let refs = crate::projections::reduce_journal(&legacy.rows)?.live_cas_refs()?;
+            if !refs.is_empty() {
+                let cas = evertrace_capture::CasStore::open_existing(data.join("cas"))
                     .map_err(|_| StoreError::StoreCorrupt)?;
-                cas.verify_envelope(&digest)
-                    .map_err(|_| StoreError::StoreCorrupt)?;
+                for reference in refs {
+                    let digest = evertrace_capture::CasStore::parse_digest(&reference)
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                    cas.verify_envelope(&digest)
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                }
             }
         }
+        _ => return Err(StoreError::StoreCorrupt.into()),
     }
     original.revalidate_stable().map_err(|_| RestoreError::Io)?;
     drop((closed_writer, lock));
@@ -1354,7 +1256,7 @@ pub enum RestorePreparation {
 
 enum CurrentStoreFormat {
     Current,
-    Legacy(PathBuf),
+    LegacyV3(PathBuf),
     Empty,
 }
 
@@ -1372,21 +1274,26 @@ fn current_store_format(data_dir: &Path) -> Result<CurrentStoreFormat, RestoreEr
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => return Err(RestoreError::Io),
     };
-    if crate::JournalWriter::store_database_exists(data_dir)? {
-        if !canonical_exists {
-            return Err(StoreError::StoreCorrupt.into());
-        }
-        return Ok(CurrentStoreFormat::Current);
-    }
-    let source = if canonical_exists {
-        canonical.as_path()
+    let user_version = if canonical_exists {
+        crate::sqlite_state::inspect_sqlite_user_version(&canonical)?
     } else {
-        data_dir
+        None
     };
-    match crate::conversion_input::conversion_profile(source)? {
-        Some(_) => Ok(CurrentStoreFormat::Legacy(source.to_owned())),
-        None if canonical_exists => Err(StoreError::StoreCorrupt.into()),
-        None => Ok(CurrentStoreFormat::Empty),
+    match user_version {
+        Some(crate::sqlite_state::USER_VERSION) => Ok(CurrentStoreFormat::Current),
+        Some(crate::sqlite_state::LEGACY_V2_USER_VERSION) => {
+            Ok(CurrentStoreFormat::LegacyV3(canonical))
+        }
+        Some(_) => Err(StoreError::StoreCorrupt.into()),
+        None => {
+            if !flat_retained_tables(data_dir)?.is_empty() {
+                return Err(StoreError::UpgradeRequired.into());
+            }
+            if canonical_exists {
+                return Err(StoreError::StoreCorrupt.into());
+            }
+            Ok(CurrentStoreFormat::Empty)
+        }
     }
 }
 
@@ -1403,7 +1310,7 @@ pub async fn prepare(
     let lock = crate::SiblingWriterLock::acquire(data_dir)?;
     let current = current_store_format(data_dir)?;
     let source = crate::backup::prepare_verification_directory(backup, None)?;
-    let legacy_backup = source.manifest_version() == 2;
+    let legacy_v3_backup = source.manifest_version() == 3;
     let parent = data_dir.parent().ok_or(StoreError::InvalidPath)?;
     let name = data_dir
         .file_name()
@@ -1433,10 +1340,8 @@ pub async fn prepare(
         verify_hook(&path, &summary)?;
         // A historical copy keeps the verified original manifest and files;
         // only a candidate with current deletion authority is converted.
-        if legacy_backup && !matches!(&current, CurrentStoreFormat::Empty) {
-            let legacy = crate::conversion_input::read_conversion_input(&path.join("store"))
-                .await?
-                .ok_or(StoreError::StoreCorrupt)?;
+        if legacy_v3_backup && !matches!(&current, CurrentStoreFormat::Empty) {
+            let legacy = crate::sqlite_state::verify_legacy_v2_database(&path.join("store"), true)?;
             crate::writer::bootstrap_legacy_candidate(
                 &crate::writer::LegacyCandidate::StateRoot(path.clone()),
                 &custody,
@@ -1454,9 +1359,9 @@ pub async fn prepare(
                 crate::JournalWriter::open_with_lock(lock, crate::StoreReadHandle::open(data_dir))
                     .await?
             }
-            CurrentStoreFormat::Legacy(source_dir) => {
+            CurrentStoreFormat::LegacyV3(source_dir) => {
                 let lock_inode = lock.inode_identity()?;
-                let ledger = CurrentLedger::read_legacy(source_dir, lock_inode).await?;
+                let ledger = CurrentLedger::read_legacy_v3(source_dir, lock_inode)?;
                 let mut writer = crate::JournalWriter::open_at_with_lock(
                     lock,
                     &path,
@@ -1674,12 +1579,10 @@ impl CurrentLedger {
         Ok(result)
     }
 
-    /// The same validated-history ledger from a read-only retired layout. The
-    /// live store is never converted or reopened as a writer just to read it.
-    async fn read_legacy(dir: &Path, lock_inode: (u64, u64)) -> Result<Self, StoreError> {
-        let store = crate::conversion_input::read_conversion_input(dir)
-            .await?
-            .ok_or(StoreError::StoreCorrupt)?;
+    /// The same validated-history ledger from a read-only retired v3 layout.
+    /// The live store is never converted or reopened as a writer just to read it.
+    fn read_legacy_v3(dir: &Path, lock_inode: (u64, u64)) -> Result<Self, StoreError> {
+        let store = crate::sqlite_state::verify_legacy_v2_database(dir, true)?;
         let mut result = Self::from_rows(&store.rows, lock_inode)?;
         result.fill_scope_plans(&store.rows)?;
         Ok(result)

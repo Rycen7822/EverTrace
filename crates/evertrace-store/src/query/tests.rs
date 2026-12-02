@@ -16,21 +16,13 @@ mod tests {
         sqlite.lock().unwrap().relation_rows().unwrap()
     }
 
+    fn search_rows(sqlite: &SqliteHandle) -> Vec<SearchProjectionRow> {
+        sqlite.lock().unwrap().search_rows().unwrap()
+    }
+
     fn commit_current(sqlite: &SqliteHandle, rows: &[RelationProjectionRow]) {
         let current = relation_rows(sqlite);
         commit_relation_rows(sqlite, &current, rows).unwrap();
-    }
-
-    async fn open_search(root: &std::path::Path) -> lancedb::Table {
-        let connection = lancedb::connect(crate::connection::native_root(root).to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        connection
-            .open_table(crate::SEARCH_TABLE)
-            .execute()
-            .await
-            .unwrap()
     }
 
     #[tokio::test]
@@ -54,7 +46,6 @@ mod tests {
         writer.commit(&command, 1).await.unwrap();
 
         let sqlite = writer.projection_handle();
-        let search = open_search(&root).await;
         let (snapshot, _, delta) = ProjectionWorker::new(sqlite.clone())
             .catch_up_validated(None, None)
             .await
@@ -63,9 +54,9 @@ mod tests {
         let journal_epoch = sqlite.lock().unwrap().stamp().unwrap().journal_epoch;
         assert!(delta.clone().at_epoch(journal_epoch).is_some());
         assert!(delta.clone().at_epoch(journal_epoch + 1).is_none());
-        let worker = L0002ProjectionWorker::new(sqlite.clone(), search.clone());
+        let worker = L0002ProjectionWorker::new(sqlite.clone());
         let before_relations = checkpoint_relation(&relation_rows(&sqlite)).unwrap();
-        let before_search = checkpoint_search(&read_search_rows(&search).await.unwrap()).unwrap();
+        let before_search = checkpoint_search(&search_rows(&sqlite)).unwrap();
         assert!(delta.rows_after(before_relations).is_some());
         assert!(delta.rows_after(snapshot.frontier).is_none());
 
@@ -85,7 +76,7 @@ mod tests {
             before_relations
         );
         assert_eq!(
-            checkpoint_search(&read_search_rows(&search).await.unwrap()).unwrap(),
+            checkpoint_search(&search_rows(&sqlite)).unwrap(),
             before_search
         );
 
@@ -98,7 +89,7 @@ mod tests {
             snapshot.frontier
         );
         assert_eq!(
-            checkpoint_search(&read_search_rows(&search).await.unwrap()).unwrap(),
+            checkpoint_search(&search_rows(&sqlite)).unwrap(),
             before_search
         );
         assert_eq!(
@@ -120,22 +111,23 @@ mod tests {
             )],
         )
         .unwrap();
-        let relations_epoch = {
+        let (relations_epoch, search_epoch) = {
             let mut state = sqlite.lock().unwrap();
-            state.stamp().unwrap().relations_epoch
+            let stamp = state.stamp().unwrap();
+            (stamp.relations_epoch, stamp.search_epoch)
         };
-        let search_version = search.version().await.unwrap();
         writer.commit(&later, 2).await.unwrap();
         assert_eq!(
             worker.catch_up_validated_proof(&snapshot, Some(delta)).await,
             Err(StoreError::StoreCorrupt)
         );
-        let relations_epoch_after = {
+        let (relations_epoch_after, search_epoch_after) = {
             let mut state = sqlite.lock().unwrap();
-            state.stamp().unwrap().relations_epoch
+            let stamp = state.stamp().unwrap();
+            (stamp.relations_epoch, stamp.search_epoch)
         };
         assert_eq!(relations_epoch_after, relations_epoch);
-        assert_eq!(search.version().await.unwrap(), search_version);
+        assert_eq!(search_epoch_after, search_epoch);
         assert_eq!(writer.project().await.unwrap().frontier, snapshot.frontier + 1);
 
         // The closed capture delta path shares this persisted fault boundary:
@@ -190,10 +182,7 @@ mod tests {
             projection_generation: 1,
         };
         assert_eq!(checkpoint_relation(&relation_rows(&sqlite)).unwrap(), base);
-        assert_eq!(
-            checkpoint_search(&read_search_rows(&search).await.unwrap()).unwrap(),
-            base
-        );
+        assert_eq!(checkpoint_search(&search_rows(&sqlite)).unwrap(), base);
         assert!(matches!(
             worker
                 .catch_up_capture_delta_with_fault(
@@ -208,10 +197,7 @@ mod tests {
             Err(StoreError::Projection)
         ));
         assert_eq!(checkpoint_relation(&relation_rows(&sqlite)).unwrap(), base);
-        assert_eq!(
-            checkpoint_search(&read_search_rows(&search).await.unwrap()).unwrap(),
-            base
-        );
+        assert_eq!(checkpoint_search(&search_rows(&sqlite)).unwrap(), base);
         assert!(matches!(
             worker
                 .catch_up_capture_delta_with_fault(
@@ -229,10 +215,7 @@ mod tests {
             checkpoint_relation(&relation_rows(&sqlite)).unwrap(),
             frontier
         );
-        assert_eq!(
-            checkpoint_search(&read_search_rows(&search).await.unwrap()).unwrap(),
-            base
-        );
+        assert_eq!(checkpoint_search(&search_rows(&sqlite)).unwrap(), base);
         let objects = ProjectionWorker::new(sqlite.clone())
             .catch_up()
             .await
@@ -241,7 +224,7 @@ mod tests {
         worker.catch_up(&objects).await.unwrap();
         let expected = crate::query::derive_l0002_projections(&objects).unwrap();
         assert_eq!(relation_rows(&sqlite), expected.relations);
-        assert_eq!(read_search_rows(&search).await.unwrap(), expected.search);
+        assert_eq!(search_rows(&sqlite), expected.search);
         // Reopening must not repair or grow the persisted family frontiers.
         drop(writer);
         let reopened = crate::JournalWriter::open(&root).await.unwrap();
@@ -418,9 +401,8 @@ mod tests {
         .unwrap();
         writer.commit(&command, 1).await.unwrap();
         let sqlite = writer.projection_handle();
-        let search = open_search(&root).await;
         let snapshot = ProjectionWorker::new(sqlite.clone()).catch_up().await.unwrap();
-        let worker = L0002ProjectionWorker::new(sqlite.clone(), search.clone());
+        let worker = L0002ProjectionWorker::new(sqlite.clone());
 
         let mut rows = relation_rows(&sqlite);
         rows.iter_mut()
@@ -451,11 +433,11 @@ mod tests {
             .source_event_seq = snapshot.frontier;
         commit_current(&sqlite, &rows);
         worker.catch_up(&snapshot).await.unwrap();
-        let relation_epoch = {
+        let (relation_epoch, search_epoch) = {
             let mut state = sqlite.lock().unwrap();
-            state.stamp().unwrap().relations_epoch
+            let stamp = state.stamp().unwrap();
+            (stamp.relations_epoch, stamp.search_epoch)
         };
-        let search_version = search.version().await.unwrap();
         let mut derive_would_fail = snapshot.clone();
         derive_would_fail
             .rows
@@ -465,19 +447,18 @@ mod tests {
             .source_event_seq = 0;
         assert!(derive_l0002_projections(&derive_would_fail).is_err());
         worker.catch_up(&derive_would_fail).await.unwrap();
-        let relation_epoch_after = {
+        let (relation_epoch_after, search_epoch_after) = {
             let mut state = sqlite.lock().unwrap();
-            state.stamp().unwrap().relations_epoch
+            let stamp = state.stamp().unwrap();
+            (stamp.relations_epoch, stamp.search_epoch)
         };
         assert_eq!(relation_epoch_after, relation_epoch);
-        assert_eq!(search.version().await.unwrap(), search_version);
+        assert_eq!(search_epoch_after, search_epoch);
         let stable_relations = relation_rows(&sqlite)
             .into_iter()
             .filter(|row| row.row_id != crate::RELATIONS_CHECKPOINT_ID)
             .collect::<Vec<_>>();
-        let stable_search = read_search_rows(&search)
-            .await
-            .unwrap()
+        let stable_search = search_rows(&sqlite)
             .into_iter()
             .filter(|row| row.row_id != crate::SEARCH_CHECKPOINT_ID)
             .collect::<Vec<_>>();
@@ -504,16 +485,14 @@ mod tests {
             stable_relations
         );
         assert_eq!(
-            read_search_rows(&search)
-                .await
-                .unwrap()
+            search_rows(&sqlite)
                 .into_iter()
                 .filter(|row| row.row_id != crate::SEARCH_CHECKPOINT_ID)
                 .collect::<Vec<_>>(),
             stable_search
         );
-        let mut search_rows = read_search_rows(&search).await.unwrap();
-        search_rows.push(SearchProjectionRow {
+        let mut forged = search_rows(&sqlite);
+        forged.push(SearchProjectionRow {
             row_id: "search:object:forged".into(),
             row_variant: "object".into(),
             candidate_id: Some("stable-forged".into()),
@@ -541,15 +520,9 @@ mod tests {
             source_event_seq: snapshot.frontier,
             projection_generation: crate::SEARCH_PROJECTION_GENERATION,
         });
-        search_rows.sort();
+        forged.sort();
         assert_eq!(
-            commit_search_rows(
-                &search,
-                &read_search_rows(&search).await.unwrap(),
-                &search_rows,
-                false
-            )
-            .await,
+            commit_search_rows(&sqlite, &search_rows(&sqlite), &forged, false),
             Err(StoreError::StoreCorrupt)
         );
     }

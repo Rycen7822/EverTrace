@@ -9,16 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use arrow_array::{
-    Array, ArrayRef, Float32Array, Int64Array, RecordBatch, StringArray, UInt64Array,
-};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use lancedb::{
-    Table,
-    index::scalar::FullTextSearchQuery,
-    query::{ExecutableQuery, HasQuery, QueryBase, Select},
-};
-
 use crate::{StoreError, connection::StoreReadHandle};
 use serde::{Deserialize, Serialize};
 
@@ -37,13 +27,12 @@ pub struct SearchIndex {
 }
 
 pub struct SearchSnapshot {
-    table: Table,
     version: u64,
     frontier: u64,
     authoritative_frontier: u64,
     readers: StoreReadHandle,
     canonical_sources: Vec<SearchProjectionRow>,
-    // Declared last so the pinned table drops before the read fence and permit.
+    // Declared last so the read fence is released only after snapshot fields drop.
     _lease: crate::connection::StoreReadLease,
 }
 
@@ -110,19 +99,17 @@ pub struct SearchHardFilter {
 }
 
 impl SearchIndex {
-    /// Standalone read-only opener: validate the real on-disk store, attach a
-    /// native connection to the same binding and open the search table.
+    /// Standalone read-only opener: validate the real on-disk store and verify
+    /// that SQLite `search_rows` + `search_fts` are present and readable.
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
         let readers = StoreReadHandle::open_read_only(data_dir).await?;
-        let connection = crate::connection::connect_native(data_dir).await?;
-        readers.bind_read_only_search(connection)?;
         Self::from_read_handle(data_dir, readers, true)
             .await
             .map(|(index, _)| index)
     }
 
     /// Share the writer's validated binding. Each retrieval still pins the
-    /// latest version and validates the selected rows.
+    /// latest frontier and validates the selected rows.
     pub async fn open_with_read_handle(
         data_dir: &Path,
         readers: StoreReadHandle,
@@ -147,30 +134,25 @@ impl SearchIndex {
         standalone: bool,
     ) -> Result<(Self, u64), StoreError> {
         let lease = readers.search_lease().await?;
-        let table = lease
-            .lance()
-            .open_table(SEARCH_TABLE)
-            .execute()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        let frontier = if standalone {
-            read_search_rows(&table)
-                .await?
-                .iter()
-                .find(|row| row.row_variant == "checkpoint")
-                .ok_or(StoreError::StoreCorrupt)?
-                .source_event_seq
-        } else {
-            read_search_checkpoint(&table).await?
-        };
-        let indices = table
-            .list_indices()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        if indices.len() != 1 || indices[0].columns != ["text"] {
-            return Err(StoreError::StoreCorrupt);
-        }
-        drop(table);
+        let frontier = readers
+            .lease_read(&lease, move |connection, cancel| {
+                cancel.check()?;
+                if standalone {
+                    let rows = crate::sqlite_state::read_all_search_rows_ro(connection)?;
+                    if !crate::sqlite_state::search_fts_present_ro(connection)? {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    let marker = rows
+                        .iter()
+                        .find(|row| row.row_variant == "checkpoint")
+                        .ok_or(StoreError::StoreCorrupt)?;
+                    Ok(marker.source_event_seq)
+                } else {
+                    let (frontier, _) = crate::sqlite_state::read_search_checkpoint_ro(connection)?;
+                    Ok(frontier)
+                }
+            })
+            .await?;
         drop(lease);
         Ok((
             Self {
@@ -204,7 +186,13 @@ impl SearchIndex {
 
     pub async fn all(&self) -> Result<Vec<SearchProjectionRow>, StoreError> {
         let snapshot = self.snapshot().await?;
-        read_search_rows(&snapshot.table).await
+        snapshot
+            .readers
+            .lease_read(&snapshot._lease, |connection, cancel| {
+                cancel.check()?;
+                crate::sqlite_state::read_all_search_rows_ro(connection)
+            })
+            .await
     }
 
     pub async fn fts(&self, query: &str) -> Result<Vec<SearchProjectionRow>, StoreError> {
@@ -235,18 +223,17 @@ impl SearchIndex {
         validated_frontier: Option<u64>,
     ) -> Result<SearchSnapshot, StoreError> {
         for attempt in 0..2 {
-            // The snapshot holds the fence and Lance connection. SQL frontier
-            // reads take a permit only for their actual blocking lifetime.
+            // The snapshot holds the maintenance read fence. SQL reads take a
+            // permit only for their actual blocking lifetime.
             let lease = self.readers.search_lease().await?;
             let before = self.authoritative_frontier(&lease).await?;
-            let (table, version, frontier) = self.pinned_snapshot(&lease).await?;
+            let (version, frontier) = self.pinned_snapshot(&lease).await?;
             let after = self.authoritative_frontier(&lease).await?;
             if before == after || after == validated_frontier.unwrap_or(u64::MAX) || attempt == 1 {
                 if frontier > after {
                     return Err(StoreError::StoreCorrupt);
                 }
                 return Ok(SearchSnapshot {
-                    table,
                     version,
                     frontier,
                     authoritative_frontier: after,
@@ -262,47 +249,24 @@ impl SearchIndex {
     async fn pinned_snapshot(
         &self,
         lease: &crate::connection::StoreReadLease,
-    ) -> Result<(Table, u64, u64), StoreError> {
+    ) -> Result<(u64, u64), StoreError> {
         evertrace_capture::ConfinedRoot::open_owned_private(&crate::connection::native_root(
             &self.data_dir,
         ))
         .map_err(|_| StoreError::StoreCorrupt)?;
-        let table = lease
-            .lance()
-            .open_table(SEARCH_TABLE)
-            .execute()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        table
-            .checkout_latest()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        let version = table
-            .version()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        table
-            .checkout(version)
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        if table
-            .schema()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?
-            .as_ref()
-            != search_schema().as_ref()
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let checkpoints = query_rows(
-            &table,
-            Some(format!("row_id = '{}'", SEARCH_CHECKPOINT_ID)),
-            2,
-            None,
-        )
-        .await?;
-        let frontier = exact_checkpoint_frontier(&checkpoints)?;
-        Ok((table, version, frontier))
+        let frontier = self
+            .readers
+            .lease_read(lease, |connection, cancel| {
+                cancel.check()?;
+                let (frontier, _) = crate::sqlite_state::read_search_checkpoint_ro(connection)?;
+                Ok(frontier)
+            })
+            .await?;
+        let version = self
+            .readers
+            .writer_search_epoch(lease)?
+            .unwrap_or(frontier.max(1));
+        Ok((version, frontier))
     }
 
     async fn authoritative_frontier(
@@ -319,16 +283,6 @@ impl SearchIndex {
             })
             .await
     }
-}
-
-fn exact_checkpoint_frontier(rows: &[SearchProjectionRow]) -> Result<u64, StoreError> {
-    let [checkpoint] = rows else {
-        return Err(StoreError::StoreCorrupt);
-    };
-    if checkpoint.row_id != SEARCH_CHECKPOINT_ID || checkpoint.row_variant != "checkpoint" {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(checkpoint.source_event_seq)
 }
 
 impl SearchSnapshot {
@@ -429,7 +383,7 @@ impl SearchSnapshot {
             filter_sql(&scope),
             "epistemic = 'not_applicable' AND (authority = 'user_explicit' OR authority = 'project_policy')".into(),
         );
-        query_rows(&self.table, predicate, limit, None).await
+        self.query_rows(predicate, limit, None).await
     }
 
     /// Exact compiled Core for the resolved repository and global scope, at this search pin.
@@ -507,7 +461,7 @@ impl SearchSnapshot {
             lifecycle: Some("active".into()),
             ..Default::default()
         };
-        query_rows(&self.table, filter_sql(&filter), limit, None)
+        self.query_rows(filter_sql(&filter), limit, None)
             .await?
             .into_iter()
             .map(|row| row.candidate_id.ok_or(StoreError::StoreCorrupt))
@@ -687,13 +641,12 @@ impl SearchSnapshot {
             })
             .collect::<Vec<_>>()
             .join(" OR ");
-        let predicate = append_filter(filter_sql(filter), exact.clone());
-        let indexed = query_rows(&self.table, predicate, limit, None).await?;
+        let predicate = append_filter(filter_sql(filter), exact);
+        let indexed = self.query_rows(predicate.clone(), limit, None).await?;
         if self.canonical_sources.is_empty() && supplemental.is_empty() {
             return Ok(indexed);
         }
-        let predicate = append_filter(filter_sql_dialect(filter, FilterDialect::Sqlite), exact)
-            .ok_or(StoreError::InvalidInput)?;
+        let predicate = predicate.ok_or(StoreError::InvalidInput)?;
         let sources = self
             .canonical_sources
             .iter()
@@ -755,7 +708,7 @@ impl SearchSnapshot {
             return Err(StoreError::InvalidInput);
         }
         filter.condition_literals.push(literal.to_owned());
-        query_rows(&self.table, filter_sql(&filter), limit, None).await
+        self.query_rows(filter_sql(&filter), limit, None).await
     }
 
     pub async fn fts(
@@ -770,7 +723,8 @@ impl SearchSnapshot {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        query_rows(&self.table, filter_sql(filter), limit, Some(query)).await
+        self.query_rows(filter_sql(filter), limit, Some(query))
+            .await
     }
 
     /// The passive MCP read has no Work anchor: its typed, session-bound
@@ -803,7 +757,48 @@ impl SearchSnapshot {
             }),
             selected,
         );
-        query_rows(&self.table, filter, limit, Some(query)).await
+        self.query_rows(filter, limit, Some(query)).await
+    }
+
+    async fn query_rows(
+        &self,
+        filter: Option<String>,
+        limit: usize,
+        fts: Option<&str>,
+    ) -> Result<Vec<SearchProjectionRow>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let frontier = self.frontier;
+        if let Some(query) = fts {
+            let Some(match_expr) = crate::fts::build_match_query(query) else {
+                return Ok(Vec::new());
+            };
+            return self
+                .readers
+                .lease_read(&self._lease, move |connection, cancel| {
+                    crate::sqlite_state::query_search_fts_ro(
+                        connection,
+                        frontier,
+                        &match_expr,
+                        filter.as_deref(),
+                        limit,
+                        cancel,
+                    )
+                })
+                .await;
+        }
+        self.readers
+            .lease_read(&self._lease, move |connection, cancel| {
+                crate::sqlite_state::query_search_scalar_ro(
+                    connection,
+                    frontier,
+                    filter.as_deref(),
+                    limit,
+                    cancel,
+                )
+            })
+            .await
     }
 }
 
@@ -836,100 +831,6 @@ const SEARCH_COLUMNS: [&str; 26] = [
     "projection_generation",
 ];
 
-async fn query_rows(
-    table: &Table,
-    filter: Option<String>,
-    limit: usize,
-    fts: Option<&str>,
-) -> Result<Vec<SearchProjectionRow>, StoreError> {
-    if let Some(query) = fts {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let native_limit = i64::try_from(limit).map_err(|_| StoreError::InvalidInput)?;
-        let mut query = table
-            .query()
-            .full_text_search(FullTextSearchQuery::new(query.into()).limit(Some(native_limit)))
-            .select(Select::columns(&SEARCH_COLUMNS));
-        // The builder adds an outer limit of ten. Clear it: flat matches are
-        // not ordered, so truncation must follow selection, not precede it.
-        // The independent native limit still bounds indexed top-k work.
-        query.mut_query().limit = None;
-        if let Some(filter) = filter {
-            query = query.only_if(filter);
-        }
-        let mut stream = query
-            .execute()
-            .await
-            .map_err(|_| StoreError::SearchEngine)?;
-        let mut selected = Vec::with_capacity(limit);
-        while let Some(batch) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-            let batch = batch.map_err(|_| StoreError::SearchEngine)?;
-            select_fts_batch(&batch, &mut selected, limit).await?;
-        }
-        let rows = selected.into_iter().map(|(_, row)| row).collect::<Vec<_>>();
-        ensure_unique_row_ids(&rows)?;
-        return Ok(rows);
-    }
-    let mut query = table
-        .query()
-        .select(Select::columns(&SEARCH_COLUMNS))
-        .limit(limit);
-    if let Some(filter) = filter {
-        query = query.only_if(filter);
-    }
-    let batches = crate::collect_batches(&query)
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    let mut rows = rows_from_batches(batches, false)?;
-    rows.sort();
-    Ok(rows)
-}
-
-async fn select_fts_batch(
-    batch: &RecordBatch,
-    selected: &mut Vec<(f32, SearchProjectionRow)>,
-    limit: usize,
-) -> Result<(), StoreError> {
-    let ids = batch
-        .column_by_name("row_id")
-        .and_then(|array| array.as_any().downcast_ref::<StringArray>())
-        .ok_or(StoreError::StoreCorrupt)?;
-    let scores = batch
-        .column_by_name("_score")
-        .and_then(|array| array.as_any().downcast_ref::<Float32Array>())
-        .ok_or(StoreError::StoreCorrupt)?;
-    for index in 0..batch.num_rows() {
-        if ids.is_null(index) || scores.is_null(index) || !scores.value(index).is_finite() {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let score = scores.value(index);
-        let position = selected.partition_point(|(other_score, row)| {
-            other_score
-                .total_cmp(&score)
-                .reverse()
-                .then_with(|| row.row_id.as_str().cmp(ids.value(index)))
-                .is_le()
-        });
-        if position < limit {
-            // The existing decoder validates and owns only this contender's
-            // fields. Never retain slices backed by a losing batch's buffers.
-            let row = rows_from_batches(vec![batch.slice(index, 1)], false)?
-                .pop()
-                .ok_or(StoreError::StoreCorrupt)?;
-            if selected.len() == limit {
-                selected.pop();
-            }
-            selected.insert(position, (score, row));
-        }
-        if index % 256 == 255 {
-            tokio::task::yield_now().await;
-        }
-    }
-    tokio::task::yield_now().await;
-    Ok(())
-}
-
 fn ensure_unique_row_ids(rows: &[SearchProjectionRow]) -> Result<(), StoreError> {
     let mut ids = rows
         .iter()
@@ -942,22 +843,10 @@ fn ensure_unique_row_ids(rows: &[SearchProjectionRow]) -> Result<(), StoreError>
     Ok(())
 }
 
-enum FilterDialect {
-    Lance,
-    Sqlite,
-}
-
 fn filter_sql(filter: &SearchHardFilter) -> Option<String> {
-    filter_sql_dialect(filter, FilterDialect::Lance)
-}
-
-fn filter_sql_dialect(filter: &SearchHardFilter, dialect: FilterDialect) -> Option<String> {
     let contains = |value: &str| {
         let literal = sql_literal(value);
-        match dialect {
-            FilterDialect::Sqlite => format!("(instr(text, {literal}) > 0)"),
-            FilterDialect::Lance => format!("contains(text, {literal})"),
-        }
+        format!("(instr(text, {literal}) > 0)")
     };
     let mut clauses = vec!["row_variant != 'checkpoint'".to_owned()];
     if let Some(refs) = &filter.readable_refs {
@@ -1252,6 +1141,10 @@ impl SearchProjectionRow {
         self.validate_kind(false, SEARCH_PROJECTION_GENERATION)
     }
 
+    pub(crate) fn validate_at_generation(&self, generation: u64) -> Result<(), StoreError> {
+        self.validate_kind(false, generation)
+    }
+
     fn validate_canonical_source(&self) -> Result<(), StoreError> {
         if self.row_variant != "object"
             || !matches!(
@@ -1499,330 +1392,6 @@ fn valid_object_metadata(row: &SearchProjectionRow) -> bool {
     }
 }
 
-pub fn search_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("row_id", DataType::Utf8, false),
-        Field::new("row_variant", DataType::Utf8, false),
-        Field::new("candidate_id", DataType::Utf8, true),
-        Field::new("source_ref", DataType::Utf8, true),
-        Field::new("source_kind", DataType::Utf8, true),
-        Field::new("text", DataType::Utf8, false),
-        Field::new("source_role", DataType::Utf8, true),
-        Field::new("content_trust", DataType::Utf8, true),
-        Field::new("capture_completeness", DataType::Utf8, true),
-        Field::new("instruction_authority", DataType::Utf8, false),
-        Field::new("object_kind", DataType::Utf8, true),
-        Field::new("currentness", DataType::Utf8, true),
-        Field::new("lifecycle", DataType::Utf8, true),
-        Field::new("epistemic", DataType::Utf8, true),
-        Field::new("authority", DataType::Utf8, true),
-        Field::new("task_id", DataType::Utf8, true),
-        Field::new("repository_id", DataType::Utf8, true),
-        Field::new("worktree_id", DataType::Utf8, true),
-        Field::new("event_time_us", DataType::Int64, false),
-        Field::new("recorded_at_us", DataType::Int64, false),
-        Field::new("source_sequence", DataType::UInt64, false),
-        Field::new("time_domain", DataType::Utf8, false),
-        Field::new("retrieval_completeness", DataType::Utf8, false),
-        Field::new("suppression_ref_hash", DataType::Utf8, true),
-        Field::new("source_event_seq", DataType::UInt64, false),
-        Field::new("projection_generation", DataType::UInt64, false),
-    ]))
-}
-
-pub(crate) fn search_batch(rows: &[SearchProjectionRow]) -> Result<RecordBatch, StoreError> {
-    for row in rows {
-        row.validate()?;
-    }
-    let optional = |values: Vec<Option<&str>>| Arc::new(StringArray::from(values)) as ArrayRef;
-    RecordBatch::try_new(
-        search_schema(),
-        vec![
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|row| row.row_id.as_str()),
-            )),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|row| row.row_variant.as_str()),
-            )),
-            optional(rows.iter().map(|row| row.candidate_id.as_deref()).collect()),
-            optional(rows.iter().map(|row| row.source_ref.as_deref()).collect()),
-            optional(rows.iter().map(|row| row.source_kind.as_deref()).collect()),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|row| row.text.as_str()),
-            )),
-            optional(rows.iter().map(|row| row.source_role.as_deref()).collect()),
-            optional(
-                rows.iter()
-                    .map(|row| row.content_trust.as_deref())
-                    .collect(),
-            ),
-            optional(
-                rows.iter()
-                    .map(|row| row.capture_completeness.as_deref())
-                    .collect(),
-            ),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|row| row.instruction_authority.as_str()),
-            )),
-            optional(rows.iter().map(|row| row.object_kind.as_deref()).collect()),
-            optional(rows.iter().map(|row| row.currentness.as_deref()).collect()),
-            optional(rows.iter().map(|row| row.lifecycle.as_deref()).collect()),
-            optional(rows.iter().map(|row| row.epistemic.as_deref()).collect()),
-            optional(rows.iter().map(|row| row.authority.as_deref()).collect()),
-            optional(rows.iter().map(|row| row.task_id.as_deref()).collect()),
-            optional(
-                rows.iter()
-                    .map(|row| row.repository_id.as_deref())
-                    .collect(),
-            ),
-            optional(rows.iter().map(|row| row.worktree_id.as_deref()).collect()),
-            Arc::new(Int64Array::from_iter_values(
-                rows.iter().map(|row| row.event_time_us),
-            )),
-            Arc::new(Int64Array::from_iter_values(
-                rows.iter().map(|row| row.recorded_at_us),
-            )),
-            Arc::new(UInt64Array::from_iter_values(
-                rows.iter().map(|row| row.source_sequence),
-            )),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|row| row.time_domain.as_str()),
-            )),
-            Arc::new(StringArray::from_iter_values(
-                rows.iter().map(|row| row.retrieval_completeness.as_str()),
-            )),
-            optional(
-                rows.iter()
-                    .map(|row| row.suppression_ref_hash.as_deref())
-                    .collect(),
-            ),
-            Arc::new(UInt64Array::from_iter_values(
-                rows.iter().map(|row| row.source_event_seq),
-            )),
-            Arc::new(UInt64Array::from_iter_values(
-                rows.iter().map(|row| row.projection_generation),
-            )),
-        ],
-    )
-    .map_err(|_| StoreError::StoreCorrupt)
-}
-
-pub async fn read_search_rows(table: &Table) -> Result<Vec<SearchProjectionRow>, StoreError> {
-    read_search_input(table, false).await
-}
-
-/// The writer upgrade and frozen-artifact checks may read the known preceding
-/// compiler. Normal search queries require the current generation.
-pub(crate) async fn read_search_rows_for_rebuild(
-    table: &Table,
-) -> Result<Vec<SearchProjectionRow>, StoreError> {
-    read_search_input(table, true).await
-}
-
-async fn read_search_input(
-    table: &Table,
-    upgrade_input: bool,
-) -> Result<Vec<SearchProjectionRow>, StoreError> {
-    table
-        .checkout_latest()
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
-    if schema.as_ref() != search_schema().as_ref() {
-        return Err(StoreError::StoreCorrupt);
-    }
-    let batches = crate::collect_batches(&table.query())
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    decode_rows(batches, true, upgrade_input)
-}
-
-pub(crate) async fn read_search_checkpoint(table: &Table) -> Result<u64, StoreError> {
-    table
-        .checkout_latest()
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
-    if schema.as_ref() != search_schema().as_ref() {
-        return Err(StoreError::StoreCorrupt);
-    }
-    let rows = query_rows(
-        table,
-        Some(format!("row_id = '{SEARCH_CHECKPOINT_ID}'")),
-        2,
-        None,
-    )
-    .await?;
-    let [checkpoint] = rows.as_slice() else {
-        return Err(StoreError::StoreCorrupt);
-    };
-    if checkpoint.row_id != SEARCH_CHECKPOINT_ID {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(checkpoint.source_event_seq)
-}
-
-/// Read and validate only the exact `row_id` set touched by an incremental
-/// search commit, without scanning untouched documents.
-pub(crate) async fn read_search_rows_by_ids(
-    table: &Table,
-    row_ids: &[String],
-    limit: usize,
-) -> Result<Vec<SearchProjectionRow>, StoreError> {
-    table
-        .checkout_latest()
-        .await
-        .map_err(|_| StoreError::SearchEngine)?;
-    let schema = table.schema().await.map_err(|_| StoreError::SearchEngine)?;
-    if schema.as_ref() != search_schema().as_ref() {
-        return Err(StoreError::StoreCorrupt);
-    }
-    if row_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids = row_ids
-        .iter()
-        .map(|id| format!("'{}'", id.replace('\'', "''")))
-        .collect::<Vec<_>>();
-    query_rows(
-        table,
-        Some(format!("row_id IN ({})", ids.join(","))),
-        limit,
-        None,
-    )
-    .await
-}
-
-fn rows_from_batches(
-    batches: Vec<RecordBatch>,
-    require_checkpoint: bool,
-) -> Result<Vec<SearchProjectionRow>, StoreError> {
-    decode_rows(batches, require_checkpoint, false)
-}
-
-fn decode_rows(
-    batches: Vec<RecordBatch>,
-    require_checkpoint: bool,
-    upgrade_input: bool,
-) -> Result<Vec<SearchProjectionRow>, StoreError> {
-    let mut rows = Vec::new();
-    for batch in batches {
-        let string = |index| {
-            batch
-                .column(index)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or(StoreError::StoreCorrupt)
-        };
-        let ids = string(0)?;
-        let variants = string(1)?;
-        let candidates = string(2)?;
-        let refs = string(3)?;
-        let kinds = string(4)?;
-        let texts = string(5)?;
-        let roles = string(6)?;
-        let trust = string(7)?;
-        let capture = string(8)?;
-        let instruction = string(9)?;
-        let object_kinds = string(10)?;
-        let currentness = string(11)?;
-        let lifecycles = string(12)?;
-        let epistemics = string(13)?;
-        let authorities = string(14)?;
-        let tasks = string(15)?;
-        let repositories = string(16)?;
-        let worktrees = string(17)?;
-        let events = batch
-            .column(18)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .ok_or(StoreError::StoreCorrupt)?;
-        let recorded = batch
-            .column(19)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .ok_or(StoreError::StoreCorrupt)?;
-        let sequences = batch
-            .column(20)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or(StoreError::StoreCorrupt)?;
-        let time_domains = string(21)?;
-        let retrieval_completeness = string(22)?;
-        let suppression = string(23)?;
-        let frontiers = batch
-            .column(24)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or(StoreError::StoreCorrupt)?;
-        let generations = batch
-            .column(25)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or(StoreError::StoreCorrupt)?;
-        let value =
-            |array: &StringArray, index| (!array.is_null(index)).then(|| array.value(index).into());
-        for index in 0..batch.num_rows() {
-            let row = SearchProjectionRow {
-                row_id: ids.value(index).into(),
-                row_variant: variants.value(index).into(),
-                candidate_id: value(candidates, index),
-                source_ref: value(refs, index),
-                source_kind: value(kinds, index),
-                text: texts.value(index).into(),
-                source_role: value(roles, index),
-                content_trust: value(trust, index),
-                capture_completeness: value(capture, index),
-                instruction_authority: instruction.value(index).into(),
-                object_kind: value(object_kinds, index),
-                currentness: value(currentness, index),
-                lifecycle: value(lifecycles, index),
-                epistemic: value(epistemics, index),
-                authority: value(authorities, index),
-                task_id: value(tasks, index),
-                repository_id: value(repositories, index),
-                worktree_id: value(worktrees, index),
-                event_time_us: events.value(index),
-                recorded_at_us: recorded.value(index),
-                source_sequence: sequences.value(index),
-                time_domain: time_domains.value(index).into(),
-                retrieval_completeness: retrieval_completeness.value(index).into(),
-                suppression_ref_hash: value(suppression, index),
-                source_event_seq: frontiers.value(index),
-                projection_generation: generations.value(index),
-            };
-            rows.push(row);
-        }
-    }
-    let generation = if upgrade_input {
-        rows.iter()
-            .find(|row| row.row_id == SEARCH_CHECKPOINT_ID)
-            .map(|row| row.projection_generation)
-            .filter(|value| supported_search_input_generation(*value))
-            .ok_or(StoreError::StoreCorrupt)?
-    } else {
-        SEARCH_PROJECTION_GENERATION
-    };
-    for row in &rows {
-        row.validate_kind(false, generation)?;
-    }
-    if require_checkpoint {
-        rows.sort();
-        if rows
-            .iter()
-            .filter(|row| row.row_id == SEARCH_CHECKPOINT_ID)
-            .count()
-            != 1
-            || rows.windows(2).any(|pair| pair[0].row_id == pair[1].row_id)
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-    } else {
-        ensure_unique_row_ids(&rows)?;
-    }
-    Ok(rows)
-}
-
 pub fn build_evidence_surface(
     receipt: &SourceReceipt,
     observation: &SourceObservation,
@@ -1892,7 +1461,6 @@ mod tests {
     use std::str::FromStr;
 
     use evertrace_domain::ids::CommandId;
-    use lancedb::index::{Index, scalar::FtsIndexBuilder};
 
     use super::*;
     use crate::{DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft, JournalPayload};
@@ -1946,31 +1514,19 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_checkpoint_requires_exactly_one_row() {
-        let checkpoint = SearchProjectionRow::checkpoint(7);
-        assert_eq!(
-            exact_checkpoint_frontier(std::slice::from_ref(&checkpoint)),
-            Ok(7)
-        );
-        assert_eq!(
-            exact_checkpoint_frontier(&[checkpoint.clone(), checkpoint]),
-            Err(StoreError::StoreCorrupt)
-        );
+    fn unique_row_ids_rejects_nonadjacent_duplicates() {
         let row = object_row();
         let mut other = row.clone();
         other.row_id.push_str(":other");
         assert_eq!(
-            rows_from_batches(
-                vec![search_batch(&[row.clone(), other, row]).unwrap()],
-                false
-            ),
+            ensure_unique_row_ids(&[row.clone(), other, row]),
             Err(StoreError::StoreCorrupt),
-            "rank-preserving queries must still reject nonadjacent duplicate IDs"
+            "rank-preserving queries must reject nonadjacent duplicate IDs"
         );
     }
 
     #[tokio::test]
-    async fn real_fts_rank_order_survives_bounded_wrapper() {
+    async fn real_fts_rank_order_and_literal_substring_filters_hold() {
         const QUERY: &str = "needle";
         const STRONG_ID: &str = "01890f47-6a4a-7cc1-98b9-01890f476c11";
         let weak_ids = (0x00..=0x0a)
@@ -1978,243 +1534,87 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(weak_ids.iter().all(|weak| weak.as_str() < STRONG_ID));
 
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let writer = crate::JournalWriter::open(&data).await.unwrap();
+        let frontier = writer.frontier();
+
         let weak_text = format!("needle {}", "background ".repeat(24));
-        let mut rows = Vec::with_capacity(12);
+        let mut rows = Vec::with_capacity(14);
         for candidate_id in &weak_ids {
             let mut row = object_row();
             row.row_id = format!("search:object:{candidate_id}");
             row.candidate_id = Some(candidate_id.clone());
+            row.source_event_seq = frontier;
             row.text = weak_text.clone();
             rows.push(row);
         }
         let mut strong = object_row();
         strong.row_id = format!("search:object:{STRONG_ID}");
         strong.candidate_id = Some(STRONG_ID.into());
+        strong.source_event_seq = frontier;
         strong.text = "needle ".repeat(18);
         rows.push(strong);
 
-        let temp = tempfile::tempdir().unwrap();
-        let database = lancedb::connect(temp.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = database
-            .create_table(SEARCH_TABLE, search_batch(&rows).unwrap())
-            .execute()
-            .await
-            .unwrap();
-        table
-            .create_index(
-                &["text"],
-                Index::FTS(
-                    FtsIndexBuilder::default()
-                        .base_tokenizer("icu".into())
-                        .stem(false)
-                        .remove_stop_words(false)
-                        .ascii_folding(true)
-                        .with_position(false),
-                ),
-            )
-            .execute()
-            .await
+        let mut wildcard_row = object_row();
+        let wildcard_id = "01890f47-6a4a-7cc1-98b9-01890f476c20";
+        wildcard_row.row_id = format!("search:object:{wildcard_id}");
+        wildcard_row.candidate_id = Some(wildcard_id.into());
+        wildcard_row.source_event_seq = frontier;
+        wildcard_row.text = "exact literal 100%_a'b match".into();
+        rows.push(wildcard_row);
+
+        let mut decoy_row = object_row();
+        let decoy_id = "01890f47-6a4a-7cc1-98b9-01890f476c21";
+        decoy_row.row_id = format!("search:object:{decoy_id}");
+        decoy_row.candidate_id = Some(decoy_id.into());
+        decoy_row.source_event_seq = frontier;
+        decoy_row.text = "exact literal 100XYZab match".into();
+        rows.push(decoy_row);
+
+        let checkpoint = SearchProjectionRow::checkpoint(frontier);
+        rows.push(checkpoint.clone());
+        writer
+            .projection_handle()
+            .lock()
+            .unwrap()
+            .commit_search_rows(&rows, &[], &checkpoint)
             .unwrap();
 
-        let indices = table.list_indices().await.unwrap();
-        eprintln!("r529_fts_index_count={}", indices.len());
-        for index in &indices {
-            eprintln!("r529_fts_index_columns={:?}", index.columns);
-        }
-        assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].columns, vec!["text".to_owned()]);
-
+        let index = SearchIndex::open_with_read_handle(&data, writer.read_handle())
+            .await
+            .unwrap();
+        let snapshot = index.snapshot().await.unwrap();
         let filter = SearchHardFilter {
             lifecycle: Some("active".into()),
             object_only: true,
             current_only: true,
             ..SearchHardFilter::default()
         };
-        let filter = filter_sql(&filter).unwrap();
-        let native_query = table
-            .query()
-            .full_text_search(FullTextSearchQuery::new(QUERY.into()))
-            .select(Select::columns(&SEARCH_COLUMNS))
-            .limit(3)
-            .only_if(filter.clone());
-        let native_batches = crate::collect_batches(&native_query).await.unwrap();
-        let mut native_ids = Vec::new();
-        let mut native_scores = Vec::new();
-        for batch in native_batches {
-            let candidate_index = batch.schema().index_of("candidate_id").unwrap();
-            let candidates = batch
-                .column(candidate_index)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let scores = batch
-                .column_by_name("_score")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<arrow_array::Float32Array>()
-                .unwrap();
-            native_scores.extend(scores.values().iter().copied());
-            for row in 0..batch.num_rows() {
-                assert!(!candidates.is_null(row));
-                native_ids.push(candidates.value(row).to_owned());
-            }
-        }
-
-        let wrapper_ids = query_rows(&table, Some(filter.clone()), 3, Some(QUERY))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.candidate_id.unwrap())
-            .collect::<Vec<_>>();
-        eprintln!("r529_native_top_three_candidate_ids={native_ids:?}");
-        eprintln!("r529_native_scores={native_scores:?}");
-        eprintln!("r529_query_rows_top_three_candidate_ids={wrapper_ids:?}");
-        assert_eq!(native_ids.len(), 3, "native FTS must return top three");
-        assert_eq!(native_scores.len(), 3);
-        assert!(native_scores[0] > native_scores[1] && native_scores[0] > native_scores[2]);
+        let hits = snapshot.fts(QUERY, &filter, 3).await.unwrap();
+        assert_eq!(hits.len(), 3);
         assert_eq!(
-            native_ids[0], STRONG_ID,
-            "fixture precondition: designated strong row must lead native FTS; IDs={native_ids:?}, scores={native_scores:?}"
-        );
-        // Equal-score weak rows may tie differently between two native queries.
-        assert_eq!(wrapper_ids.len(), native_ids.len());
-        assert_eq!(
-            wrapper_ids[0], native_ids[0],
-            "query_rows must preserve the strictly strongest native FTS hit"
+            hits[0].candidate_id.as_deref(),
+            Some(STRONG_ID),
+            "SQLite FTS5 BM25 must rank the strongest hit first before LIMIT"
         );
 
-        // Updating text invalidates the index's covered text. Normal searches
-        // must rank these flat-evaluated matches before applying their limit too.
-        table
-            .update()
-            .column("text", "concat(text, ' ')")
-            .execute()
+        // Literal witness & exclusion must treat `%`, `_`, `'` as literal characters, never LIKE wildcards.
+        let witnesses = snapshot
+            .literal_witnesses("100%_a'b", filter.clone(), 2)
             .await
             .unwrap();
-        let ordered_query = table
-            .query()
-            .full_text_search(FullTextSearchQuery::new(QUERY.into()))
-            .select(Select::columns(&SEARCH_COLUMNS))
-            .only_if(filter.clone())
-            .limit(rows.len());
-        let mut scored = Vec::new();
-        for batch in crate::collect_batches(&ordered_query).await.unwrap() {
-            let ids = batch
-                .column_by_name("candidate_id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let scores = batch
-                .column_by_name("_score")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<arrow_array::Float32Array>()
-                .unwrap();
-            for index in 0..batch.num_rows() {
-                scored.push((scores.value(index), ids.value(index).to_owned()));
-            }
-        }
-        let strong_emission_index = scored.iter().position(|(_, id)| id == STRONG_ID);
-        assert!(
-            strong_emission_index.is_some_and(|index| index >= 10),
-            "fixture precondition: the strong row must be physically emitted at raw index >= 10; index={strong_emission_index:?}, emitted={scored:?}"
-        );
-        scored.sort_by(|left, right| right.0.total_cmp(&left.0));
-        assert_eq!(scored.len(), rows.len());
-        assert_eq!(scored[0].1, STRONG_ID);
-        assert!(scored[0].0 > scored[1].0);
-        let updated = query_rows(&table, Some(filter), 3, Some(QUERY))
-            .await
-            .unwrap();
-        assert_eq!(
-            updated[0].candidate_id.as_deref(),
-            Some(scored[0].1.as_str()),
-            "flat-evaluated text updates must retain the strongest result before the limit"
-        );
-    }
+        assert_eq!(witnesses.len(), 1);
+        assert_eq!(witnesses[0].candidate_id.as_deref(), Some(wildcard_id));
 
-    #[tokio::test]
-    async fn fts_selector_caps_orders_and_rejects_invalid_selected_rows() {
-        let with_scores = |batch: RecordBatch, scores: Vec<f32>| {
-            assert_eq!(batch.num_rows(), scores.len());
-            let mut fields = batch.schema().fields().iter().cloned().collect::<Vec<_>>();
-            fields.push(Arc::new(Field::new("_score", DataType::Float32, false)));
-            let mut columns = batch.columns().to_vec();
-            columns.push(Arc::new(Float32Array::from(scores)) as ArrayRef);
-            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
-        };
-        let id = |suffix: &str| format!("search:object:01890f47-6a4a-7cc1-98b9-01890f476{suffix}");
-        let row = |suffix: &str| {
-            let mut row = object_row();
-            row.row_id = id(suffix);
-            row.candidate_id = Some(row.row_id.trim_start_matches("search:object:").into());
-            row
-        };
-        let selected_ids = |selected: &[(f32, SearchProjectionRow)]| {
-            selected
-                .iter()
-                .map(|(_, row)| row.row_id.clone())
-                .collect::<Vec<_>>()
-        };
-        let mut selected = Vec::new();
-        let first = with_scores(
-            search_batch(&[row("c23"), row("c22")]).unwrap(),
-            vec![0.5, 0.5],
-        );
-        select_fts_batch(&first, &mut selected, 2).await.unwrap();
-        assert_eq!(selected.len(), 2);
-        assert_eq!(selected_ids(&selected), vec![id("c22"), id("c23")]);
-        let late = with_scores(
-            search_batch(&[row("c24"), row("c21")]).unwrap(),
-            vec![0.9, 0.5],
-        );
-        select_fts_batch(&late, &mut selected, 2).await.unwrap();
-        assert_eq!(selected.len(), 2);
-        assert_eq!(selected_ids(&selected), vec![id("c24"), id("c21")]);
-        let mut duplicates = Vec::new();
-        let duplicate = with_scores(search_batch(&[row("c30")]).unwrap(), vec![0.9]);
-        let separated = with_scores(
-            search_batch(&[row("c31"), row("c30")]).unwrap(),
-            vec![0.8, 0.7],
-        );
-        select_fts_batch(&duplicate, &mut duplicates, 3)
+        let mut excluded_filter = filter;
+        excluded_filter.excluded_identifiers.push("100%_a'b".into());
+        let after_exclusion = snapshot
+            .structured(&[wildcard_id.into(), decoy_id.into()], &excluded_filter, 4)
             .await
             .unwrap();
-        select_fts_batch(&separated, &mut duplicates, 3)
-            .await
-            .unwrap();
-        assert_eq!(
-            duplicates
-                .iter()
-                .filter(|(_, row)| row.row_id.ends_with("c30"))
-                .count(),
-            2
-        );
-        let retained: Vec<_> = duplicates.iter().map(|p| p.1.clone()).collect();
-        assert_eq!(
-            ensure_unique_row_ids(&retained),
-            Err(StoreError::StoreCorrupt)
-        );
-        let valid = search_batch(&[row("c32")]).unwrap();
-        let mut columns = valid.columns().to_vec();
-        columns[5] = Arc::new(StringArray::from(vec![""]));
-        let malformed = with_scores(
-            RecordBatch::try_new(valid.schema(), columns).unwrap(),
-            vec![0.7],
-        );
-        assert_eq!(
-            select_fts_batch(&malformed, &mut Vec::new(), 1).await,
-            Err(StoreError::StoreCorrupt)
-        );
-        let invalid_score = with_scores(search_batch(&[row("c33")]).unwrap(), vec![f32::NAN]);
-        assert_eq!(
-            select_fts_batch(&invalid_score, &mut Vec::new(), 1).await,
-            Err(StoreError::StoreCorrupt)
-        );
+        assert_eq!(after_exclusion.len(), 1);
+        assert_eq!(after_exclusion[0].candidate_id.as_deref(), Some(decoy_id));
     }
     #[tokio::test]
     async fn validated_frontier_snapshot_keeps_post_pin_authority_and_falls_back() {

@@ -1,10 +1,5 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
-use arrow_array::{
-    Array, FixedSizeBinaryArray, LargeStringArray, RecordBatch, StringArray,
-    TimestampMicrosecondArray, UInt16Array, UInt64Array,
-};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use evertrace_domain::ids::CommandId;
 
 use crate::command::{
@@ -71,55 +66,6 @@ impl JournalRow {
             payload: self.payload()?,
         })
     }
-}
-
-/// Closed logical journal field set. The physical SQLite column definition is
-/// the single storage shape; this schema keeps the logical contract and the
-/// future converter's read boundary explicit.
-pub fn journal_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("event_id", DataType::Utf8, false),
-        Field::new("command_id", DataType::Utf8, false),
-        Field::new("command_hash", DataType::FixedSizeBinary(32), false),
-        Field::new("ordinal", DataType::UInt16, false),
-        Field::new("command_event_count", DataType::UInt16, false),
-        Field::new("seq", DataType::UInt64, false),
-        Field::new("event_type", DataType::Utf8, false),
-        Field::new("record_class", DataType::Utf8, false),
-        Field::new("object_family", DataType::Utf8, true),
-        Field::new("object_id", DataType::Utf8, true),
-        Field::new("revision_id", DataType::Utf8, true),
-        Field::new("project_id", DataType::Utf8, true),
-        Field::new("repository_id", DataType::Utf8, true),
-        Field::new("worktree_id", DataType::Utf8, true),
-        Field::new("task_id", DataType::Utf8, true),
-        Field::new("workstream_id", DataType::Utf8, true),
-        Field::new("session_id", DataType::Utf8, true),
-        Field::new("execution_lane_id", DataType::Utf8, true),
-        Field::new(
-            "occurred_at_us",
-            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
-        Field::new(
-            "ingested_at_us",
-            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
-        Field::new("source_kind", DataType::Utf8, false),
-        Field::new("source_ref_json", DataType::LargeUtf8, true),
-        Field::new("payload_schema", DataType::UInt16, false),
-        Field::new("payload_json", DataType::LargeUtf8, false),
-        Field::new("content_hash", DataType::FixedSizeBinary(32), false),
-        Field::new("causation_id", DataType::Utf8, true),
-        Field::new("correlation_id", DataType::Utf8, true),
-        Field::new(
-            "effective_config_hash",
-            DataType::FixedSizeBinary(32),
-            false,
-        ),
-        Field::new("algorithm_revision", DataType::Utf8, false),
-    ]))
 }
 
 pub(crate) fn validate_journal_rows(rows: &[JournalRow]) -> Result<(), StoreError> {
@@ -228,112 +174,6 @@ pub(crate) fn replay_outcome(
             .collect(),
         replayed: true,
     }))
-}
-
-/// Decode one physical journal batch of the retired Lance layout. The
-/// offline converter is the only consumer; normal reads go through SQLite.
-pub(crate) fn rows_from_batch(batch: &RecordBatch) -> Result<Vec<JournalRow>, StoreError> {
-    if batch.schema().as_ref() != journal_schema().as_ref() {
-        return Err(StoreError::StoreCorrupt);
-    }
-    let event_ids = array::<StringArray>(batch, 0)?;
-    let command_ids = array::<StringArray>(batch, 1)?;
-    let command_hashes = array::<FixedSizeBinaryArray>(batch, 2)?;
-    let ordinals = array::<UInt16Array>(batch, 3)?;
-    let counts = array::<UInt16Array>(batch, 4)?;
-    let seqs = array::<UInt64Array>(batch, 5)?;
-    let event_types = array::<StringArray>(batch, 6)?;
-    let record_classes = array::<StringArray>(batch, 7)?;
-    let object_families = array::<StringArray>(batch, 8)?;
-    let object_ids = array::<StringArray>(batch, 9)?;
-    let revision_ids = array::<StringArray>(batch, 10)?;
-    let project_ids = array::<StringArray>(batch, 11)?;
-    let repository_ids = array::<StringArray>(batch, 12)?;
-    let worktree_ids = array::<StringArray>(batch, 13)?;
-    let task_ids = array::<StringArray>(batch, 14)?;
-    let workstream_ids = array::<StringArray>(batch, 15)?;
-    let session_ids = array::<StringArray>(batch, 16)?;
-    let lane_ids = array::<StringArray>(batch, 17)?;
-    let occurred = array::<TimestampMicrosecondArray>(batch, 18)?;
-    let ingested = array::<TimestampMicrosecondArray>(batch, 19)?;
-    let source_kinds = array::<StringArray>(batch, 20)?;
-    let source_refs = array::<LargeStringArray>(batch, 21)?;
-    let payload_schemas = array::<UInt16Array>(batch, 22)?;
-    let payload_json = array::<LargeStringArray>(batch, 23)?;
-    let content_hashes = array::<FixedSizeBinaryArray>(batch, 24)?;
-    let causation_ids = array::<StringArray>(batch, 25)?;
-    let correlation_ids = array::<StringArray>(batch, 26)?;
-    let config_hashes = array::<FixedSizeBinaryArray>(batch, 27)?;
-    let algorithms = array::<StringArray>(batch, 28)?;
-    let mut rows = Vec::with_capacity(batch.num_rows());
-    for index in 0..batch.num_rows() {
-        rows.push(JournalRow {
-            event_id: event_ids.value(index).into(),
-            command_id: command_ids
-                .value(index)
-                .parse()
-                .map_err(|_| StoreError::StoreCorrupt)?,
-            command_hash: fixed_hash(command_hashes, index)?,
-            ordinal: ordinals.value(index),
-            command_event_count: counts.value(index),
-            seq: seqs.value(index),
-            event_type: event_types.value(index).into(),
-            record_class: RecordClass::parse(record_classes.value(index))?,
-            object_family: optional_string(object_families, index)
-                .map(ObjectFamily::parse)
-                .transpose()?,
-            object_id: optional_owned(object_ids, index),
-            revision_id: optional_owned(revision_ids, index),
-            scope: EventScope {
-                project_id: optional_owned(project_ids, index),
-                repository_id: optional_owned(repository_ids, index),
-                worktree_id: optional_owned(worktree_ids, index),
-                task_id: optional_owned(task_ids, index),
-                workstream_id: optional_owned(workstream_ids, index),
-                session_id: optional_owned(session_ids, index),
-                execution_lane_id: optional_owned(lane_ids, index),
-            },
-            occurred_at_us: occurred.value(index),
-            ingested_at_us: ingested.value(index),
-            source_kind: SourceKind::parse(source_kinds.value(index))?,
-            source_ref_json: optional_large_owned(source_refs, index),
-            payload_schema: payload_schemas.value(index),
-            payload_json: payload_json.value(index).into(),
-            content_hash: fixed_hash(content_hashes, index)?,
-            causation_id: optional_owned(causation_ids, index),
-            correlation_id: optional_owned(correlation_ids, index),
-            effective_config_hash: fixed_hash(config_hashes, index)?,
-            algorithm_revision: algorithms.value(index).into(),
-        });
-    }
-    Ok(rows)
-}
-
-fn array<T: Array + 'static>(batch: &RecordBatch, index: usize) -> Result<&T, StoreError> {
-    batch
-        .column(index)
-        .as_any()
-        .downcast_ref::<T>()
-        .ok_or(StoreError::StoreCorrupt)
-}
-
-fn optional_string(array: &StringArray, index: usize) -> Option<&str> {
-    (!array.is_null(index)).then(|| array.value(index))
-}
-
-fn optional_owned(array: &StringArray, index: usize) -> Option<String> {
-    optional_string(array, index).map(str::to_owned)
-}
-
-fn optional_large_owned(array: &LargeStringArray, index: usize) -> Option<String> {
-    (!array.is_null(index)).then(|| array.value(index).to_owned())
-}
-
-fn fixed_hash(array: &FixedSizeBinaryArray, index: usize) -> Result<[u8; 32], StoreError> {
-    array
-        .value(index)
-        .try_into()
-        .map_err(|_| StoreError::StoreCorrupt)
 }
 
 pub(crate) fn rows_for_append(

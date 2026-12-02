@@ -26,7 +26,8 @@ pub const QUIESCED_BACKUP_CREATE_JOB_KIND: &str = "quiesced_backup_create_v1";
 pub const QUIESCED_BACKUP_VERIFY_JOB_KIND: &str = "quiesced_backup_verify_v1";
 pub const QUIESCED_BACKUP_ALGORITHM_REVISION: &str = "quiesced_backup_v1";
 const MANIFEST_NAME: &str = "manifest.json";
-const MANIFEST_VERSION: u16 = 3;
+const MANIFEST_VERSION: u16 = 4;
+const LEGACY_V3_MANIFEST_VERSION: u16 = 3;
 const MAX_BACKUP_FILES: usize = 100_000;
 const MAX_BACKUP_DEPTH: usize = 256;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
@@ -97,74 +98,83 @@ impl BackupTableStates {
                 table.version.is_none() && table.projection_generation.is_some()
             })
             && self.search.as_ref().is_none_or(|table| {
-                table.version.is_some() && table.projection_generation.is_some()
+                table.version.is_none() && table.projection_generation.is_some()
             })
     }
 
-    /// The physical store sources of this format, as names below `store/`.
-    fn store_files(&self) -> Result<Vec<(&'static str, BackupFileKind)>, BackupError> {
+    /// The physical store sources of the current v4 format below `store/`:
+    /// `evertrace.sqlite` plus optional lazy `evertrace_search.zvec/` when present.
+    fn store_files(
+        &self,
+        native_dir: &Path,
+    ) -> Result<Vec<(&'static str, BackupFileKind)>, BackupError> {
         if self.profile()? != "L0002" {
-            // The new physical layout always carries the derived families;
-            // an L0001-only backup belongs to the offline converter.
             return Err(BackupError::Corrupt);
         }
-        Ok(vec![
-            (
-                crate::sqlite_state::SQLITE_FILE_NAME,
-                BackupFileKind::Regular,
-            ),
-            ("evertrace_search.lance", BackupFileKind::Directory),
-        ])
+        let mut files = vec![(
+            crate::sqlite_state::SQLITE_FILE_NAME,
+            BackupFileKind::Regular,
+        )];
+        let zvec = native_dir.join(crate::vector_index::VECTOR_INDEX_DIR);
+        match fs::symlink_metadata(&zvec) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                files.push((
+                    crate::vector_index::VECTOR_INDEX_DIR,
+                    BackupFileKind::Directory,
+                ));
+            }
+            Ok(_) => return Err(BackupError::Corrupt),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(BackupError::Io),
+        }
+        Ok(files)
     }
 
-    /// The retired four-Lance closure, used by the one-shot converter and by
-    /// the pre-upgrade manifest version 2 snapshot.
-    fn legacy_store_files(&self) -> Result<Vec<(String, BackupFileKind)>, BackupError> {
-        let mut names = vec![
-            (
-                format!("{}.lance", crate::JOURNAL_TABLE),
-                BackupFileKind::Directory,
-            ),
-            (
-                format!("{}.lance", crate::OBJECTS_TABLE),
-                BackupFileKind::Directory,
-            ),
-        ];
-        if self.profile()? == "L0002" {
-            names.extend([
-                (
-                    format!("{}.lance", crate::RELATIONS_TABLE),
-                    BackupFileKind::Directory,
-                ),
-                (
+    /// Physical store sources of the pre-upgrade v3 layout (`evertrace.sqlite`
+    /// `USER_VERSION = 2` + optional `evertrace_search.lance/` directory).
+    fn legacy_v3_store_files(
+        &self,
+        native_dir: &Path,
+    ) -> Result<Vec<(String, BackupFileKind)>, BackupError> {
+        let mut files = vec![(
+            crate::sqlite_state::SQLITE_FILE_NAME.to_owned(),
+            BackupFileKind::Regular,
+        )];
+        let lance = native_dir.join(format!("{}.lance", crate::SEARCH_TABLE));
+        match fs::symlink_metadata(&lance) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                files.push((
                     format!("{}.lance", crate::SEARCH_TABLE),
                     BackupFileKind::Directory,
-                ),
-            ]);
+                ));
+            }
+            Ok(_) => return Err(BackupError::Corrupt),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(BackupError::Io),
         }
-        Ok(names)
+        Ok(files)
     }
 
-    /// Manifest version 2 carried real positive Lance table versions and no
-    /// projection generation. The objects family may legitimately lag the
-    /// journal; `compiler_watermark` records exactly where it stood.
-    pub(crate) fn validate_legacy(&self, frontier: u64, compiler_watermark: u64) -> bool {
+    /// Manifest version 3 carried SQLite v2 journal/objects/relations plus the
+    /// former Lance search directory. Search version may be `Some(_)` (from a
+    /// pre-migration backup) or `None` (from the zero-Lance offline converter).
+    pub(crate) fn validate_legacy_v3(&self, frontier: u64, compiler_watermark: u64) -> bool {
         self.profile().is_ok()
-            && self.journal.version.is_some_and(|version| version > 0)
+            && self.journal.version.is_none()
             && self.journal.checkpoint == frontier
             && self.journal.projection_generation.is_none()
-            && self.objects.version.is_some_and(|version| version > 0)
+            && self.objects.version.is_none()
             && self.objects.checkpoint == compiler_watermark
             && self.objects.checkpoint <= frontier
-            && self.objects.projection_generation.is_none()
-            && [&self.relations, &self.search]
-                .into_iter()
-                .flatten()
-                .all(|table| {
-                    table.version.is_some_and(|version| version > 0)
-                        && table.checkpoint <= frontier
-                        && table.projection_generation.is_none()
-                })
+            && self.objects.projection_generation.is_some()
+            && self.relations.as_ref().is_none_or(|table| {
+                table.version.is_none()
+                    && table.checkpoint <= frontier
+                    && table.projection_generation.is_some()
+            })
+            && self.search.as_ref().is_none_or(|table| {
+                table.checkpoint <= frontier && table.projection_generation.is_some()
+            })
     }
 }
 
@@ -315,11 +325,10 @@ pub enum BackupError {
 /// Which physical layout and manifest version one backup plan records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BackupShape {
-    /// Current one-SQLite + Lance search layout, manifest version 3.
+    /// Current SQLite v3 (with FTS5) + optional lazy Zvec layout, manifest version 4.
     Current,
-    /// Retired four-Lance layout, manifest version 2. `compiler_watermark`
-    /// preserves the actual old objects checkpoint, which may lag the journal.
-    Legacy {
+    /// Retired SQLite v2 + Lance search layout, manifest version 3.
+    LegacyV3 {
         compiler_watermark: u64,
         index_generation: u64,
     },
@@ -389,10 +398,6 @@ impl BackupVerification {
             .filter(|value| candidates.contains(*value))
             .cloned()
             .collect()
-    }
-
-    pub(crate) fn files(&self) -> &[BackupFileManifest] {
-        &self.manifest.files
     }
 
     pub(crate) fn manifest_version(&self) -> u16 {
@@ -478,9 +483,9 @@ pub(crate) fn prepare_backup(
         || snapshot.frontier == 0
         || match shape {
             BackupShape::Current => !table_states.validate(snapshot.frontier),
-            BackupShape::Legacy {
+            BackupShape::LegacyV3 {
                 compiler_watermark, ..
-            } => !table_states.validate_legacy(snapshot.frontier, compiler_watermark),
+            } => !table_states.validate_legacy_v3(snapshot.frontier, compiler_watermark),
         }
     {
         return Err(BackupError::InvalidInput);
@@ -496,11 +501,11 @@ pub(crate) fn prepare_backup(
     let mut sources = Vec::new();
     let native_files = match shape {
         BackupShape::Current => table_states
-            .store_files()?
+            .store_files(native_dir)?
             .into_iter()
             .map(|(name, kind)| (name.to_owned(), kind))
             .collect::<Vec<_>>(),
-        BackupShape::Legacy { .. } => table_states.legacy_store_files()?,
+        BackupShape::LegacyV3 { .. } => table_states.legacy_v3_store_files(native_dir)?,
     };
     for (name, kind) in native_files {
         let relative = PathBuf::from("store").join(&name);
@@ -679,7 +684,7 @@ pub(crate) fn prepare_backup(
             .as_ref()
             .and_then(|table| table.projection_generation)
             .unwrap_or(0),
-        BackupShape::Legacy {
+        BackupShape::LegacyV3 {
             index_generation, ..
         } => index_generation,
     };
@@ -734,7 +739,7 @@ pub(crate) fn prepare_backup(
         manifest: BackupManifest {
             manifest_version: match shape {
                 BackupShape::Current => MANIFEST_VERSION,
-                BackupShape::Legacy { .. } => 2,
+                BackupShape::LegacyV3 { .. } => LEGACY_V3_MANIFEST_VERSION,
             },
             backup_job_id,
             frontier: snapshot.frontier,
@@ -753,7 +758,7 @@ pub(crate) fn prepare_backup(
             index_generation,
             compiler_watermark: match shape {
                 BackupShape::Current => snapshot.frontier,
-                BackupShape::Legacy {
+                BackupShape::LegacyV3 {
                     compiler_watermark, ..
                 } => compiler_watermark,
             },
@@ -1520,42 +1525,35 @@ pub(crate) struct VerifiedStoreTables {
 pub(crate) async fn read_verified_store_tables(
     store_dir: &Path,
 ) -> Result<VerifiedStoreTables, BackupError> {
+    for table in [
+        crate::JOURNAL_TABLE,
+        crate::OBJECTS_TABLE,
+        crate::RELATIONS_TABLE,
+        crate::SEARCH_TABLE,
+    ] {
+        match fs::symlink_metadata(store_dir.join(format!("{table}.lance"))) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(BackupError::Corrupt),
+            Err(_) => return Err(BackupError::Io),
+        }
+    }
     let verified = crate::sqlite_state::verify_store_database(store_dir).map_err(map_store)?;
+    let zvec_path = store_dir.join(crate::vector_index::VECTOR_INDEX_DIR);
+    match fs::symlink_metadata(&zvec_path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
+                .map_err(|_| BackupError::Corrupt)?;
+            let index = crate::vector_index::ZvecVectorIndex::open_read_only(&zvec_path)
+                .map_err(map_store)?;
+            let _ = index.stats().map_err(map_store)?;
+            index.try_close().map_err(map_store)?;
+        }
+        Ok(_) => return Err(BackupError::Corrupt),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(BackupError::Io),
+    }
     let journal_checkpoint = verified.rows.last().map(|row| row.seq).unwrap_or(0);
     let (object_checkpoint, object_generation) = verified.object_checkpoint;
-    let connection = lancedb::connect(store_dir.to_str().ok_or(BackupError::Corrupt)?)
-        .session(crate::connection::native_session())
-        .execute()
-        .await
-        .map_err(|_| BackupError::Corrupt)?;
-    let mut names = connection
-        .table_names()
-        .execute()
-        .await
-        .map_err(|_| BackupError::Corrupt)?;
-    names.sort();
-    // The retired journal/objects/relations Lance tables must not exist in a
-    // verified copy; only the search projection is native state.
-    if names != vec![crate::SEARCH_TABLE.to_owned()] {
-        return Err(BackupError::Corrupt);
-    }
-    let search = connection
-        .open_table(crate::SEARCH_TABLE)
-        .execute()
-        .await
-        .map_err(|_| BackupError::Corrupt)?;
-    let search_rows = crate::search::read_search_rows_for_rebuild(&search)
-        .await
-        .map_err(map_store)?;
-    let marker = search_rows
-        .iter()
-        .find(|row| row.row_id == crate::SEARCH_CHECKPOINT_ID)
-        .ok_or(BackupError::Corrupt)?;
-    let search_state = BackupTableState {
-        version: Some(search.version().await.map_err(|_| BackupError::Corrupt)?),
-        checkpoint: marker.source_event_seq,
-        projection_generation: Some(marker.projection_generation),
-    };
     let actual = BackupTableStates {
         journal: BackupTableState {
             version: None,
@@ -1572,7 +1570,11 @@ pub(crate) async fn read_verified_store_tables(
             checkpoint: verified.relation_checkpoint.0,
             projection_generation: Some(verified.relation_checkpoint.1),
         }),
-        search: Some(search_state),
+        search: Some(BackupTableState {
+            version: None,
+            checkpoint: verified.search_checkpoint.0,
+            projection_generation: Some(verified.search_checkpoint.1),
+        }),
     };
     let profile = crate::writer::journal_profile(&verified.rows).map_err(map_store)?;
     if profile != Some(actual.profile()?) {
@@ -1587,7 +1589,7 @@ pub(crate) async fn read_verified_store_tables(
         projected: crate::L0002ProjectionSnapshot {
             frontier: journal_checkpoint,
             relations: verified.relations,
-            search: search_rows,
+            search: verified.search,
         },
         journal_rows: verified.rows,
     })
@@ -1597,8 +1599,8 @@ async fn verify_backup_tables(
     directory: &Path,
     manifest: &BackupManifest,
 ) -> Result<(), BackupError> {
-    if manifest.manifest_version == 2 {
-        return verify_legacy_backup_tables(directory, manifest).await;
+    if manifest.manifest_version == LEGACY_V3_MANIFEST_VERSION {
+        return verify_legacy_v3_backup_tables(directory, manifest);
     }
     let verified = read_verified_store_tables(&directory.join("store")).await?;
     let actual = verified.states;
@@ -1636,27 +1638,38 @@ async fn verify_backup_tables(
     Ok(())
 }
 
-/// Independent validation of a retired manifest version 2 snapshot. The
-/// backup is never rewritten; the decoder reads the copied Lance closure and
-/// the derived families are recomputed from the full verified journal.
-async fn verify_legacy_backup_tables(
+/// Independent zero-Lance validation of a retired manifest version 3 snapshot
+/// (`evertrace.sqlite` `USER_VERSION = 2` + opaque `evertrace_search.lance/`).
+/// Authoritative journal, objects, relations and CAS closure are validated from
+/// SQLite without opening LanceDB.
+fn verify_legacy_v3_backup_tables(
     directory: &Path,
     manifest: &BackupManifest,
 ) -> Result<(), BackupError> {
-    let legacy = crate::conversion_input::read_conversion_input(&directory.join("store"))
-        .await
-        .map_err(map_store)?
-        .ok_or(BackupError::Corrupt)?;
-    let actual = legacy.table_states();
-    if actual != manifest.table_states
-        || !actual.validate_legacy(manifest.frontier, manifest.compiler_watermark)
-        || legacy.frontier() != manifest.frontier
-        || manifest.schema_revision != legacy.profile
-        || manifest.index_generation != legacy.index_generation
+    let verified = crate::sqlite_state::verify_legacy_v2_database(&directory.join("store"), true)
+        .map_err(map_store)?;
+    let frontier = verified.rows.last().map(|row| row.seq).unwrap_or(0);
+    let profile = crate::writer::journal_profile(&verified.rows).map_err(map_store)?;
+    if frontier != manifest.frontier
+        || profile != Some(manifest.schema_revision.as_str())
+        || !manifest
+            .table_states
+            .validate_legacy_v3(manifest.frontier, manifest.compiler_watermark)
+        || manifest.table_states.journal.checkpoint != frontier
+        || manifest.table_states.objects.checkpoint != verified.object_checkpoint.0
+        || manifest.table_states.objects.projection_generation != Some(verified.object_checkpoint.1)
+        || manifest
+            .table_states
+            .relations
+            .as_ref()
+            .is_some_and(|relations| {
+                relations.checkpoint != verified.relation_checkpoint.0
+                    || relations.projection_generation != Some(verified.relation_checkpoint.1)
+            })
     {
         return Err(BackupError::Corrupt);
     }
-    let snapshot = legacy.full_snapshot().map_err(map_store)?;
+    let snapshot = crate::projections::reduce_journal(&verified.rows).map_err(map_store)?;
     let (committed_source_watermarks, runtime_outbox_watermark) = backup_watermarks(&snapshot)?;
     let object_deletions =
         ObjectDeletionCurrentView::from_snapshot(&snapshot).map_err(map_store)?;
@@ -1881,30 +1894,29 @@ fn valid_hook_pin_path(path: &str) -> bool {
 }
 
 fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
-    let legacy = manifest.manifest_version == 2;
-    if (manifest.manifest_version != MANIFEST_VERSION && !legacy)
+    let legacy_v3 = manifest.manifest_version == LEGACY_V3_MANIFEST_VERSION;
+    if (manifest.manifest_version != MANIFEST_VERSION && !legacy_v3)
         || manifest.frontier == 0
-        || if legacy {
+        || if legacy_v3 {
             !manifest
                 .table_states
-                .validate_legacy(manifest.frontier, manifest.compiler_watermark)
+                .validate_legacy_v3(manifest.frontier, manifest.compiler_watermark)
         } else {
             !manifest.table_states.validate(manifest.frontier)
         }
         || if manifest.schema_revision == "L0002" {
             !crate::search::supported_search_input_generation(manifest.index_generation)
-                || (!legacy
-                    && manifest
-                        .table_states
-                        .search
-                        .as_ref()
-                        .and_then(|table| table.projection_generation)
-                        != Some(manifest.index_generation))
+                || manifest
+                    .table_states
+                    .search
+                    .as_ref()
+                    .and_then(|table| table.projection_generation)
+                    != Some(manifest.index_generation)
         } else {
             manifest.index_generation != 0
         }
         || manifest.compiler_watermark == 0
-        || (!legacy && manifest.compiler_watermark != manifest.frontier)
+        || (!legacy_v3 && manifest.compiler_watermark != manifest.frontier)
         || manifest.effective_config_hash == [0; 32]
         || manifest.runtime_generation == 0
         || !valid_hook_manifest(manifest)
@@ -2044,40 +2056,9 @@ fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
             return Err(BackupError::Corrupt);
         }
     }
-    for (name, kind) in if legacy {
-        manifest.table_states.legacy_store_files()?
-    } else {
-        manifest
-            .table_states
-            .store_files()?
-            .into_iter()
-            .map(|(name, kind)| (name.to_owned(), kind))
-            .collect()
-    } {
-        let relative = format!("store/{name}");
-        let present = match kind {
-            BackupFileKind::Regular => manifest
-                .files
-                .iter()
-                .any(|item| item.relative_path == relative),
-            BackupFileKind::Directory => {
-                let prefix = format!("{relative}/");
-                manifest
-                    .files
-                    .iter()
-                    .any(|item| item.relative_path.starts_with(&prefix))
-            }
-        };
-        if !present {
-            return Err(BackupError::Corrupt);
-        }
-    }
-    if manifest.table_states.profile()? == "L0001"
-        && manifest.files.iter().any(|item| {
-            item.relative_path
-                .starts_with("store/evertrace_search.lance")
-        })
-    {
+    if !manifest.files.iter().any(|item| {
+        item.kind == BackupFileKind::Regular && item.relative_path == "store/evertrace.sqlite"
+    }) {
         return Err(BackupError::Corrupt);
     }
     let regular_paths = manifest
@@ -2086,15 +2067,10 @@ fn validate_manifest(manifest: &BackupManifest) -> Result<(), BackupError> {
         .filter(|item| item.kind == BackupFileKind::Regular)
         .map(|item| item.relative_path.as_str())
         .collect::<BTreeSet<_>>();
-    let allowed_store: &[&str] = if legacy {
-        &[
-            "store/evertrace_journal.lance/",
-            "store/evertrace_objects.lance/",
-            "store/evertrace_relations.lance/",
-            "store/evertrace_search.lance/",
-        ]
-    } else {
+    let allowed_store: &[&str] = if legacy_v3 {
         &["store/evertrace.sqlite", "store/evertrace_search.lance/"]
+    } else {
+        &["store/evertrace.sqlite", "store/evertrace_search.zvec/"]
     };
     if manifest.files.iter().any(|item| match item.kind {
         BackupFileKind::Regular => {

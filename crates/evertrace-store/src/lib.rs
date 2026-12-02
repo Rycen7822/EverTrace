@@ -6,7 +6,6 @@
 pub mod backup;
 pub mod command;
 pub mod connection;
-pub(crate) mod conversion_input;
 pub mod fts;
 pub mod journal;
 pub mod migrations;
@@ -35,12 +34,10 @@ pub use backup::{
     QUIESCED_BACKUP_VERIFY_JOB_KIND, verify_backup,
 };
 pub use command::*;
-pub use connection::{StoreReadHandle, collect_batches};
-pub use journal::{JOURNAL_TABLE, JournalRow, journal_schema};
+pub use connection::StoreReadHandle;
+pub use journal::{JOURNAL_TABLE, JournalRow};
 pub use migrations::MigrationOutcome;
-pub use objects::{
-    OBJECTS_CHECKPOINT_ID, OBJECTS_TABLE, ObjectRow, ObjectRowClass, ObjectRowKind, objects_schema,
-};
+pub use objects::{OBJECTS_CHECKPOINT_ID, OBJECTS_TABLE, ObjectRow, ObjectRowClass, ObjectRowKind};
 pub use projections::{
     AttemptCurrentView, AutoresearchCurrentView, CaptureCurrentContext, CaptureCurrentItem,
     CurrentFacts, EpisodeCurrentView, InventoryCurrentContext, MemoriesCurrentContext,
@@ -69,12 +66,10 @@ pub use query::{
     DefaultRetrievalSuppressionGeneration, L0002ProjectionSnapshot,
     default_retrieval_suppression_ref_hash, derive_l0002_projections, object_projection_hash,
 };
-pub use relations::{
-    RELATIONS_CHECKPOINT_ID, RELATIONS_TABLE, RelationProjectionRow, relations_schema,
-};
+pub use relations::{RELATIONS_CHECKPOINT_ID, RELATIONS_TABLE, RelationProjectionRow};
 pub use search::{
     SEARCH_CHECKPOINT_ID, SEARCH_PROJECTION_GENERATION, SEARCH_TABLE, SearchHardFilter,
-    SearchIndex, SearchProjectionRow, SearchSnapshot, read_search_rows, search_schema,
+    SearchIndex, SearchProjectionRow, SearchSnapshot,
 };
 pub use session_import::*;
 pub use writer::{

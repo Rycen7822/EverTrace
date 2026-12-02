@@ -24785,21 +24785,9 @@ mod tests {
         payloads
     }
 
-    async fn r105_search_table(root: &std::path::Path) -> lancedb::Table {
-        let connection = lancedb::connect(crate::connection::native_root(root).to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        connection
-            .open_table(crate::SEARCH_TABLE)
-            .execute()
-            .await
-            .unwrap()
-    }
-
     async fn r105_assert_projection_eq(
         writer: &JournalWriter,
-        root: &std::path::Path,
+        _root: &std::path::Path,
         frontier: u64,
     ) -> ProjectionSnapshot {
         let replayed = writer.full_projection().await.unwrap();
@@ -24813,9 +24801,7 @@ mod tests {
             expected.relations
         );
         assert_eq!(
-            crate::search::read_search_rows(&r105_search_table(root).await)
-                .await
-                .unwrap(),
+            sqlite.lock().unwrap().search_rows().unwrap(),
             expected.search
         );
         replayed

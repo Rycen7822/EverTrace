@@ -406,7 +406,8 @@ fn delete_and_report_inner(
 
 pub(crate) async fn conservative_prune(
     data_dir: &std::path::Path,
-    search: &lancedb::Table,
+    sqlite: &SqliteHandle,
+    vector_index: Option<&crate::vector_index::ZvecVectorIndex>,
     mut report: GcReport,
 ) -> Result<GcReport, StoreError> {
     let root = evertrace_capture::confined_read::ConfinedRoot::open_owned_private(
@@ -423,24 +424,16 @@ pub(crate) async fn conservative_prune(
         .collect();
     report.checksum = report.entries_checksum()?;
     publish_report(&root, &report, true)?;
-    // Only the real Lance search projection is physically pruned. The
-    // journal, objects and relations families are SQLite state with no Lance
-    // versions to prune; their logical rows stay exactly as delivered.
-    let stats = search
-        .optimize(lancedb::table::OptimizeAction::Prune {
-            older_than: Some(
-                lancedb::table::Duration::from_std(PRUNE_RETENTION)
-                    .map_err(|_| StoreError::InvalidInput)?,
-            ),
-            delete_unverified: Some(false),
-            error_if_tagged_old_versions: Some(true),
-        })
-        .await
-        .map_err(|_| StoreError::SearchEngine)?
-        .prune
-        .ok_or(StoreError::StoreCorrupt)?;
-    report.conservative_prune[0].bytes_removed = Some(stats.bytes_removed);
-    report.conservative_prune[0].old_versions = Some(stats.old_versions);
+    // SQLite query planner maintenance plus optional lazy Zvec compaction.
+    sqlite
+        .lock()
+        .map_err(|_| StoreError::StoreCorrupt)?
+        .optimize_database()?;
+    if let Some(index) = vector_index {
+        index.optimize()?;
+    }
+    report.conservative_prune[0].bytes_removed = Some(0);
+    report.conservative_prune[0].old_versions = Some(0);
     report.checksum = report.entries_checksum()?;
     publish_report(&root, &report, true)?;
     Ok(report)
@@ -619,28 +612,6 @@ mod tests {
         let writer = crate::JournalWriter::open(runtime.data_dir().unwrap())
             .await
             .unwrap();
-        let connection = lancedb::connect(
-            crate::connection::native_root(runtime.data_dir().unwrap())
-                .to_str()
-                .unwrap(),
-        )
-        .execute()
-        .await
-        .unwrap();
-        let search = connection
-            .open_table(crate::SEARCH_TABLE)
-            .execute()
-            .await
-            .unwrap();
-        let version = search.version().await.unwrap();
-        search
-            .tags()
-            .await
-            .unwrap()
-            .create("retention-test-pin", version)
-            .await
-            .unwrap();
-        let versions_before = search.list_versions().await.unwrap().len();
         let mut restarted = writer.mark_gc(&runtime, 0).await.unwrap();
         assert!(restarted.ready_at() > old_ready);
         assert!(
@@ -672,9 +643,6 @@ mod tests {
                 .iter()
                 .all(|result| result.old_versions == Some(0))
         );
-        assert_eq!(search.list_versions().await.unwrap().len(), versions_before);
-        search.checkout_tag("retention-test-pin").await.unwrap();
-        assert_eq!(search.version().await.unwrap(), version);
         assert_eq!(
             read_gc_report(runtime.data_dir().unwrap(), job).unwrap(),
             report

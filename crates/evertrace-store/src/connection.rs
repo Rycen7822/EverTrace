@@ -1,5 +1,4 @@
 use std::{
-    future::poll_fn,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
@@ -9,9 +8,7 @@ use std::{
     time::Duration,
 };
 
-use arrow_array::RecordBatch;
 use evertrace_domain::revision::RevisionId;
-use lancedb::{Connection, query::ExecutableQuery};
 use rusqlite::{Connection as SqliteConnection, OpenFlags};
 
 pub struct ProcedureUsageRefs {
@@ -24,20 +21,9 @@ pub fn native_root(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("store")
 }
 
-/// One shared budget for all tables opened through a native connection.
-/// The journal, objects/runtime and relations families no longer live here;
-/// this session now only serves the search projection.
-pub(crate) fn native_session() -> Arc<lancedb::Session> {
-    Arc::new(lancedb::Session::new(
-        64 * 1024 * 1024,
-        256 * 1024 * 1024,
-        Arc::new(lancedb::ObjectStoreRegistry::default()),
-    ))
-}
-
-/// Ensure the common `store/` container exists and reject the retired
-/// four-Lance physical layout before any write. A real old store is a job for
-/// the explicit offline converter, never an automatic in-place migration.
+/// Ensure the common `store/` container exists and reject any retired Lance
+/// physical layout before any write. A real old store is a job for the
+/// explicit offline converter, never an automatic in-place migration.
 pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreError> {
     use std::os::unix::fs::DirBuilderExt;
     let native = native_root(data_dir);
@@ -49,10 +35,16 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
                 crate::JOURNAL_TABLE,
                 crate::OBJECTS_TABLE,
                 crate::RELATIONS_TABLE,
+                crate::SEARCH_TABLE,
             ] {
                 match std::fs::symlink_metadata(native.join(format!("{table}.lance"))) {
                     Ok(metadata) => {
                         if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                            return Err(crate::StoreError::StoreCorrupt);
+                        }
+                        if table == crate::SEARCH_TABLE
+                            && !crate::JournalWriter::store_database_exists(data_dir)?
+                        {
                             return Err(crate::StoreError::StoreCorrupt);
                         }
                         return Err(crate::StoreError::UpgradeRequired);
@@ -61,14 +53,14 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
                     Err(_) => return Err(crate::StoreError::Io),
                 }
             }
-            if !crate::JournalWriter::store_database_exists(data_dir)? {
-                match std::fs::symlink_metadata(
-                    native.join(format!("{}.lance", crate::SEARCH_TABLE)),
-                ) {
-                    Ok(_) => return Err(crate::StoreError::StoreCorrupt),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(crate::StoreError::Io),
+            let zvec = native.join(crate::vector_index::VECTOR_INDEX_DIR);
+            match std::fs::symlink_metadata(&zvec) {
+                Ok(_) => {
+                    evertrace_capture::ConfinedRoot::open_owned_private(&zvec)
+                        .map_err(|_| crate::StoreError::StoreCorrupt)?;
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(crate::StoreError::Io),
             }
             false
         }
@@ -99,17 +91,6 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
             .map_err(|_| crate::StoreError::Io)?;
     }
     Ok(())
-}
-
-pub(crate) async fn connect_native(data_dir: &Path) -> Result<Connection, crate::StoreError> {
-    let native = native_root(data_dir);
-    evertrace_capture::ConfinedRoot::open_owned_private(&native)
-        .map_err(|_| crate::StoreError::StoreCorrupt)?;
-    lancedb::connect(native.to_str().ok_or(crate::StoreError::InvalidPath)?)
-        .session(native_session())
-        .execute()
-        .await
-        .map_err(|_| crate::StoreError::SearchEngine)
 }
 
 /// Open one short-lived read-only connection to the single physical store
@@ -144,7 +125,6 @@ fn open_read_connection(
 /// on-disk identity) may publish it; nothing grants read access from a path
 /// alone. Revocation on close/poison makes every later read fail closed.
 struct ReadBinding {
-    lance: Option<Connection>,
     sqlite: Option<Weak<Mutex<crate::sqlite_state::SqliteState>>>,
     incarnation: u64,
     data_version: i64,
@@ -280,7 +260,6 @@ impl StoreReadHandle {
         crate::journal::validate_journal_rows(&rows)?;
         drop(connection);
         handle.bind(ReadBinding {
-            lance: None,
             sqlite: None,
             incarnation: 0,
             data_version: 0,
@@ -303,7 +282,6 @@ impl StoreReadHandle {
     /// opened, migrated, validated and indexed this exact physical state.
     pub(crate) fn publish_writer_binding(
         &self,
-        lance: Connection,
         sqlite: &crate::sqlite_state::SqliteHandle,
     ) -> Result<(), crate::StoreError> {
         let (incarnation, data_version, file_identity) = {
@@ -312,31 +290,11 @@ impl StoreReadHandle {
             (stamp.incarnation, stamp.data_version, state.file_identity())
         };
         self.bind(ReadBinding {
-            lance: Some(lance),
             sqlite: Some(Arc::downgrade(sqlite)),
             incarnation,
             data_version,
             file_identity,
         });
-        Ok(())
-    }
-
-    /// Attach the native search connection to an already validated read-only
-    /// binding. The standalone SearchIndex opener uses this; a writer binding
-    /// already carries its own connection.
-    pub(crate) fn bind_read_only_search(&self, lance: Connection) -> Result<(), crate::StoreError> {
-        let mut binding = self
-            .inner
-            .binding
-            .lock()
-            .map_err(|_| crate::StoreError::StoreCorrupt)?;
-        let Some(binding) = binding.as_mut() else {
-            return Err(crate::StoreError::Io);
-        };
-        if binding.sqlite.is_some() {
-            return Err(crate::StoreError::StoreCorrupt);
-        }
-        binding.lance = Some(lance);
         Ok(())
     }
 
@@ -704,30 +662,40 @@ impl StoreReadHandle {
         .await
     }
 
-    /// A search lease: one pinned Lance connection held together with a read
-    /// fence, so maintenance cannot close the store while the query is done.
-    /// It deliberately holds no SQL permit: the permit belongs to each short
-    /// SQL read, so several pinned snapshots cannot starve each other.
+    /// A search lease: a read fence plus bound identity so maintenance cannot
+    /// close the store while a pinned snapshot is alive. It deliberately holds
+    /// no SQL permit: the permit belongs to each short SQL read, so several
+    /// pinned snapshots cannot starve each other.
     pub(crate) async fn search_lease(&self) -> Result<StoreReadLease, crate::StoreError> {
         let fence = Arc::clone(&self.inner.fence).read_owned().await;
         let identity = self.bound_identity()?;
         self.check_identity(&identity)?;
-        let lance = {
-            let binding = self
-                .inner
-                .binding
-                .lock()
-                .map_err(|_| crate::StoreError::StoreCorrupt)?;
-            let binding = binding.as_ref().ok_or(crate::StoreError::Io)?;
-            binding.lance.clone().ok_or(crate::StoreError::Io)?
-        };
         Ok(StoreReadLease {
             inner: Arc::new(LeaseInner {
-                lance,
                 identity,
                 _fence: fence,
             }),
         })
+    }
+
+    /// Current monotonic search commit epoch when bound to a live writer, or
+    /// `None` for a standalone read-only handle.
+    pub(crate) fn writer_search_epoch(
+        &self,
+        lease: &StoreReadLease,
+    ) -> Result<Option<u64>, crate::StoreError> {
+        let Some(weak) = lease.inner.identity.sqlite.as_ref() else {
+            return Ok(None);
+        };
+        let state = weak.upgrade().ok_or(crate::StoreError::Io)?;
+        let mut state = state.lock().map_err(|_| crate::StoreError::StoreCorrupt)?;
+        let stamp = state.stamp()?;
+        if stamp.incarnation != lease.inner.identity.incarnation
+            || stamp.data_version != lease.inner.identity.data_version
+        {
+            return Err(crate::StoreError::StoreCorrupt);
+        }
+        Ok(Some(stamp.search_epoch))
     }
 
     /// Run one short SQL read while already holding a lease. The lease owns
@@ -777,24 +745,16 @@ impl StoreReadHandle {
     }
 }
 
-/// A shared, cheaply cloneable pinned lease. The inner native connection is
-/// declared before the fence so it drops first: maintenance never observes the
-/// fence released while a pinned native table can still submit work.
+/// A shared, cheaply cloneable pinned lease holding the bound identity and the
+/// maintenance read fence.
 #[derive(Clone)]
 pub(crate) struct StoreReadLease {
     inner: Arc<LeaseInner>,
 }
 
 struct LeaseInner {
-    lance: Connection,
     identity: BoundIdentity,
     _fence: tokio::sync::OwnedRwLockReadGuard<()>,
-}
-
-impl StoreReadLease {
-    pub(crate) fn lance(&self) -> &Connection {
-        &self.inner.lance
-    }
 }
 
 impl std::fmt::Debug for StoreReadHandle {
@@ -805,20 +765,6 @@ impl std::fmt::Debug for StoreReadHandle {
             .field("incarnation", &self.incarnation())
             .finish()
     }
-}
-
-pub async fn collect_batches(
-    query: &impl ExecutableQuery,
-) -> Result<Vec<RecordBatch>, crate::StoreError> {
-    let mut stream = query
-        .execute()
-        .await
-        .map_err(|_| crate::StoreError::SearchEngine)?;
-    let mut batches = Vec::new();
-    while let Some(batch) = poll_fn(|context| stream.as_mut().poll_next(context)).await {
-        batches.push(batch.map_err(|_| crate::StoreError::SearchEngine)?);
-    }
-    Ok(batches)
 }
 
 /// The physical database path for one data root.
