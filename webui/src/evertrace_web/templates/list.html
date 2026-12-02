@@ -28,7 +28,7 @@
     <span class="badge">{{ item.epistemic|zh_enum }}</span>
     {% endif %}
   </div>
-  <h3>{% if preview and preview.state == 'ready' and preview.title %}{{ preview.title }}{% else %}
+  <h3>{% if preview and preview.state == 'ready' and preview.title %}{{ preview.title|wbr_snake }}{% else %}
     {{ kinds.get(item.object_kind, item.object_kind) }} · {{ (item.revision_ref or item.object_ref or item.stable_key)|short_ref }}
   {% endif %}</h3>
   {% if preview and preview.state == 'ready' %}

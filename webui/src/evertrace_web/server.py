@@ -5,11 +5,13 @@ from datetime import datetime
 import hmac
 import json
 from pathlib import Path
+import re
 import secrets
 import socket
 import time
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from markupsafe import Markup, escape
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 import uvicorn
@@ -115,6 +117,9 @@ class App:
         self.templates.filters["short_ref"] = _shorten_ref
         self.templates.filters["human_jsonl"] = _human_jsonl
         self.templates.filters["zh_enum"] = _translate_enum
+        self.templates.filters["human_prose"] = _format_human_prose
+        self.templates.filters["clean_search_hit"] = _clean_search_hit
+        self.templates.filters["wbr_snake"] = _wbr_snake
 
     def authenticated(self, request, touch=False):
         current = self.session
@@ -1294,7 +1299,42 @@ _ENUM_LABELS = {
     "stale_generation": "版本已过期", "source_unavailable": "来源不可用",
     "inventory_missing": "缺少库存快照", "historical_capture_unobserved": "历史未观测",
     "natural_execution_unobserved": "自然执行未观测",
+    "revision_proposal_revision": "待审提案修订", "semantic_digest": "会话摘要",
+    "procedure_revision": "正式方法", "atom_revision": "记忆条目",
+    "source_observation": "来源观察", "source_receipt": "来源回执",
+    "proposal": "方法提案", "none": "无",
 }
+
+_RE_BOLD = re.compile(r"\*\*([^\n*]+?)\*\*")
+_RE_CODE = re.compile(r"`([^`\n]+?)`")
+_RE_MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_RE_LEADING_REF = re.compile(r"^(?:proposal|sdig|proc|atom|obs|src):[0-9a-f-]{12,}\s*")
+
+
+def _format_human_prose(text):
+    if not isinstance(text, str):
+        return ""
+    escaped = str(escape(text))
+    escaped = _RE_MD_LINK.sub(r'<span class="prose-link">\1</span>', escaped)
+    escaped = _RE_CODE.sub(r'<code class="inline-code">\1</code>', escaped)
+    escaped = _RE_BOLD.sub(r"<strong>\1</strong>", escaped)
+    return Markup(escaped)
+
+
+def _wbr_snake(text):
+    return Markup(str(escape(text)).replace("_", "_<wbr>")) if isinstance(text, str) else text
+
+
+def _clean_search_hit(text):
+    if not isinstance(text, str):
+        return {"badge": "", "text": ""}
+    body = _RE_LEADING_REF.sub("", text.strip())
+    badge = ""
+    disclaimer = "Unaccepted method hypothesis; effectiveness unverified."
+    if body.startswith(disclaimer):
+        badge = "待审核假设"
+        body = body[len(disclaimer):].strip()
+    return {"badge": badge, "text": body}
 
 
 def _translate_enum(value):

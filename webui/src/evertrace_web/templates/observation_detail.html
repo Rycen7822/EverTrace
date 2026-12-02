@@ -5,19 +5,27 @@
 <div class="empty">没有找到这份记录，或当前无法读取。未用其它任务、当前修订或空正文代替。</div>
 {% else %}
 {% set item = items[0] %}
+{% set review_obj = item.get('proposal_review') %}
+{% set review_payload = review_obj.proposal.payload if review_obj and review_obj.get('proposal') else none %}
+{% set review_draft = review_payload.value.get('draft') if review_payload and review_payload.value is mapping else none %}
+{% set headline = review_draft.get('title') if review_draft and review_draft.get('title') else
+  (review_draft.value.get('subject') if review_draft and review_draft.get('value') is mapping
+    and review_draft.value.get('subject') else item.object_kind|zh_enum) %}
 <div class="detail-title">
   <div class="badges">
-    <span class="badge">只读观察</span>
-    <span class="badge">{{ item.category }}</span>
+    <span class="badge">{{ item.category|zh_enum }}</span>
+    <span class="badge">{{ item.object_kind|zh_enum }}</span>
   </div>
-  <h2>{{ item.object_kind }}</h2>
-  <p>{{ item.revision_ref or item.object_ref or item.stable_key }}</p>
+  <h2>{{ headline }}</h2>
+  <p class="muted" title="{{ item.revision_ref or item.object_ref or item.stable_key }}">
+    {{ (item.object_ref or item.revision_ref or item.stable_key)|short_ref }}
+  </p>
 </div>
 {% if surface == 'inbox' %}
-<p class="notice">
+<p class="notice detail-notice">
   只显示原生允许的审核操作；能见到元数据不代表正文可读、提案可接受或支持已恢复。
 </p>
-{% if item.proposal %}{% include 'proposal_review.html' %}{% endif %}
+{% if item.proposal %}{% with hide_proposal_heading=true %}{% include 'proposal_review.html' %}{% endwith %}{% endif %}
 {% for field, label in [
   ('negative_review', '负面证据审核'),
   ('support_detail', '支持状态'),

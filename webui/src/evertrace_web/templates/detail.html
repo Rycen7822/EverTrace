@@ -1,4 +1,4 @@
-<button class="button" type="button" data-nav-back hidden>返回上一条记录</button>
+<button class="button button-sm detail-back-btn" type="button" data-nav-back hidden>← 返回上一条记录</button>
 {% if items|length != 1 %}
 <p>这份记录已不存在或当前无法读取。</p>
 {% else %}
@@ -75,38 +75,16 @@
     </details>
   {% endif %}
 {% endif %}
-{% if suspend_request_id and item.object_kind == 'procedure_revision' and detail.state == 'ready' %}
-  <button type="button" class="button" data-submit-procedure-suspend data-revision="{{ item.revision_ref }}"
-    data-frontier="{{ suspend_frontier }}" data-request-id="{{ suspend_request_id }}">停用此 Procedure</button>
-{% endif %}
-{% if mark_new_request_id and item.object_kind == 'attempt' and detail.state == 'ready' %}
-  <button type="button" class="button" data-submit-mark-new-attempt data-revision="{{ item.revision_ref }}"
-    data-frontier="{{ mark_new_frontier }}" data-request-id="{{ mark_new_request_id }}">标为新尝试</button>
-{% endif %}
 {% if item.object_kind == 'procedure_revision' and detail and detail.state in ('ready', 'too_large') %}
 {{ procedure_usage_page(procedure_usage, frontier, usage_continuing, loaded=usage_loaded) }}
 {% endif %}
-{% if detail and detail.state in ('ready', 'too_large') and not research and item.object_kind != 'work_artifact' %}
-<div class="chunk-controls">
-  {% if item.object_kind == 'atom_revision' %}
-  <button class="button" type="button" data-content-open="text">分段读取完整正文</button>
-  {% endif %}
-  <button class="button" type="button" data-content-open="semantic_json">
-    {{ '分段读取账本快照结构' if item.object_kind == 'recall_need' else
-       '分段读取完整采集覆盖凭证' if item.object_kind in ('capture_receipt', 'capture_receipt_revision') else '分段读取完整语义结构' }}
-  </button>
-</div>
-{% endif %}
 {% if item.object_kind == 'recall_need' and detail and detail.state == 'ready' %}
-<label>request ID（可留空，读取此 Need 的账本）
-  <input id="recall-trace-request" type="text" maxlength="512" autocomplete="off" placeholder="原请求 ID，可留空">
-</label>
-<button class="button" type="button" data-content-open="recall_trace">读取原账本轨迹</button>
-{% endif %}
-{% if item.object_kind in ('task', 'workstream', 'work_episode') %}
-<button class="button" type="button" data-content-open="text">
-  {{ '读取目标与未解决事项文本' if item.object_kind == 'work_episode' else '分段读取完整目标文本' }}
-</button>
+<div class="recall-trace-bar">
+  <label class="inline-field">request ID（可选）
+    <input id="recall-trace-request" type="text" maxlength="512" autocomplete="off" placeholder="原请求 ID，可留空">
+  </label>
+  <button class="button" type="button" data-content-open="recall_trace">读取原账本轨迹</button>
+</div>
 {% endif %}
 {% if evidence %}
 <section class="source-reading">
@@ -120,7 +98,9 @@
   <p class="muted">{{ source_time(source_context) }} · 会话 {{ source_context.session|short_ref }}</p>
   {% endif %}
   {% if parsed and not parsed.is_raw and parsed.text %}
-  <div class="chat-bubble chat-role-{{ parsed.role }} memory-prose">{{ parsed.text }}</div>
+  <div class="chat-bubble chat-role-{{ parsed.role }} memory-prose">
+    {%- if parsed.role == 'tool' -%}{{ parsed.text }}{%- else -%}{{ parsed.text|human_prose }}{%- endif -%}
+  </div>
   {% endif %}
   {% if presentation and presentation.kind in ('inline', 'preview') %}
   <details class="compact-meta"{% if not parsed or parsed.is_raw %} open{% endif %}>
@@ -137,34 +117,62 @@
     <p class="muted">目录：{{ source_context.directory.path }}</p>
     {% endif %}
   </details>
-  <button class="button" type="button" data-content-open="source_text">分段读取完整归档</button>
 </section>
 {% elif item.object_kind in ('source_receipt', 'source_observation') %}
 <p>来源读取状态：{{ item.get('source_state', 'unavailable') }}。没有返回旧预览、目录提示或归档字节。</p>
 {% endif %}
-{% if item.object_kind in (
-  'atom_revision', 'procedure_revision', 'core_membership', 'revision_proposal_revision',
-  'semantic_digest', 'source_receipt', 'source_observation', 'work_episode', 'work_checkpoint',
-  'attempt', 'competing_attempt_group', 'operation_burst', 'operation', 'task', 'workstream', 'host_occurrence', 'scope_effect',
-  'execution_lane', 'capture_receipt',
-  'worktree', 'worktree_snapshot', 'work_binding', 'worktree_transition', 'integration_event',
-  'recovery_capture_request', 'recovery_bundle', 'recovery_application_revision', 'work_artifact',
-  'experiment_run', 'result_evidence', 'procedure_usage_revision', 'procedure_negative_evidence',
-  'procedure_negative_review', 'procedure_context_effect', 'global_support_contract', 'global_support_validation'
-) %}<button class="button" type="button" data-sources-open>查看来源与直接关联</button>{% endif %}
-{% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership', 'revision_proposal_revision', 'semantic_digest') %}
-<button class="button" type="button" data-compare-base>设为比较左侧</button>
-<button class="button" type="button" data-revisions-open>查看此对象的修订历史</button>
-{% endif %}
-{% if item.object_kind not in ('capture_receipt', 'capture_receipt_revision') %}
-<button class="button" type="button" data-export-add data-export-ref="{{ item.object_ref or item.stable_key }}"
-  data-export-rev="{{ item.revision_ref or '' }}">加入导出</button>
-{% endif %}
+<div class="detail-footer-actions">
+  {% if evidence %}
+  <button class="button" type="button" data-content-open="source_text">分段读取完整归档</button>
+  {% endif %}
+  {% if detail and detail.state in ('ready', 'too_large') and not research and item.object_kind != 'work_artifact' %}
+    {% if item.object_kind == 'atom_revision' %}
+    <button class="button" type="button" data-content-open="text">分段读取完整正文</button>
+    {% endif %}
+    <button class="button" type="button" data-content-open="semantic_json">
+      {{ '分段读取账本快照结构' if item.object_kind == 'recall_need' else
+         '分段读取完整采集覆盖凭证' if item.object_kind in ('capture_receipt', 'capture_receipt_revision') else '分段读取完整语义结构' }}
+    </button>
+  {% endif %}
+  {% if item.object_kind in ('task', 'workstream', 'work_episode') %}
+  <button class="button" type="button" data-content-open="text">
+    {{ '读取目标与未解决事项文本' if item.object_kind == 'work_episode' else '分段读取完整目标文本' }}
+  </button>
+  {% endif %}
+  {% if item.object_kind in (
+    'atom_revision', 'procedure_revision', 'core_membership', 'revision_proposal_revision',
+    'semantic_digest', 'source_receipt', 'source_observation', 'work_episode', 'work_checkpoint',
+    'attempt', 'competing_attempt_group', 'operation_burst', 'operation', 'task', 'workstream', 'host_occurrence', 'scope_effect',
+    'execution_lane', 'capture_receipt',
+    'worktree', 'worktree_snapshot', 'work_binding', 'worktree_transition', 'integration_event',
+    'recovery_capture_request', 'recovery_bundle', 'recovery_application_revision', 'work_artifact',
+    'experiment_run', 'result_evidence', 'procedure_usage_revision', 'procedure_negative_evidence',
+    'procedure_negative_review', 'procedure_context_effect', 'global_support_contract', 'global_support_validation'
+  ) %}<button class="button" type="button" data-sources-open>查看来源与直接关联</button>{% endif %}
+  {% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership', 'revision_proposal_revision', 'semantic_digest') %}
+  <button class="button" type="button" data-compare-base>设为比较左侧</button>
+  <button class="button" type="button" data-revisions-open>查看此对象的修订历史</button>
+  {% endif %}
+  {% if item.object_kind not in ('capture_receipt', 'capture_receipt_revision') %}
+  <button class="button" type="button" data-export-add data-export-ref="{{ item.object_ref or item.stable_key }}"
+    data-export-rev="{{ item.revision_ref or '' }}">加入导出</button>
+  {% endif %}
+  {% if mark_new_request_id and item.object_kind == 'attempt' and detail.state == 'ready' %}
+  <button type="button" class="button" data-submit-mark-new-attempt data-revision="{{ item.revision_ref }}"
+    data-frontier="{{ mark_new_frontier }}" data-request-id="{{ mark_new_request_id }}">标为新尝试</button>
+  {% endif %}
+  {% if suspend_request_id and item.object_kind == 'procedure_revision' and detail.state == 'ready' %}
+  <button type="button" class="button button-danger" data-submit-procedure-suspend data-revision="{{ item.revision_ref }}"
+    data-frontier="{{ suspend_frontier }}" data-request-id="{{ suspend_request_id }}">停用此 Procedure</button>
+  {% endif %}
+  {% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership') and item.object_ref %}
+  <button class="button button-danger" type="button" data-forget-preview
+    data-forget-kind="{{ 'atom' if item.object_kind == 'atom_revision'
+      else 'procedure' if item.object_kind == 'procedure_revision' else item.object_kind }}"
+    data-forget-id="{{ item.object_ref }}">预览遗忘</button>
+  {% endif %}
+</div>
 {% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership') and item.object_ref %}
-<button class="button" type="button" data-forget-preview
-  data-forget-kind="{{ 'atom' if item.object_kind == 'atom_revision'
-    else 'procedure' if item.object_kind == 'procedure_revision' else item.object_kind }}"
-  data-forget-id="{{ item.object_ref }}">预览遗忘</button>
 <div class="muted" data-forget-panel></div>
 {% endif %}
 {% endif %}

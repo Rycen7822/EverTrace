@@ -1,12 +1,14 @@
 {% from 'source_time.html' import source_time %}
 <div class="source-archive">
-<div class="detail-actions">
-  <button class="button" type="button" data-archive-up>返回上一页</button>
-  <button class="button" type="button" data-archive-first>本组首页</button>
+<div class="archive-topbar">
+  <div class="detail-actions">
+    <button class="button button-sm" type="button" data-archive-up>← 返回上一页</button>
+    <button class="button button-sm" type="button" data-archive-first>本组首页</button>
+  </div>
+  {% if page.matching_count is not none %}
+  <span class="badge">共 {{ page.matching_count }} 条已保留{{ '归档修订' if page.query.kind == 'revisions' else '归档记录' }}</span>
+  {% endif %}
 </div>
-{% if page.matching_count is not none %}
-<p class="muted">共 {{ page.matching_count }} 条已保留{{ '归档修订' if page.query.kind == 'revisions' else '归档记录' }}</p>
-{% endif %}
 {% if page.query.kind == 'revisions' %}
 <h2>已保留的归档修订</h2>
 {% for revision in page.entries.revisions %}
@@ -56,7 +58,9 @@
   <span class="badge">对象已遗忘，原证保留</span>
   {% endif %}
   {% if parsed and parsed.text %}
-  <div class="chat-turn-body memory-prose">{{ parsed.text }}</div>
+  <div class="chat-turn-body memory-prose">
+    {%- if parsed.role == 'tool' -%}{{ parsed.text }}{%- else -%}{{ parsed.text|human_prose }}{%- endif -%}
+  </div>
   {% elif record.presentation == 'non_text' %}<span class="muted">非文本记录</span>
   {% else %}<span class="muted">无预览文本，点击打开受保护归档</span>{% endif %}
 </button>

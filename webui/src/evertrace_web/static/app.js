@@ -154,6 +154,19 @@ function htmlFragment(html) {
 function fragmentInto(target, html) {
   target.replaceChildren(htmlFragment(html));
 }
+function renderEmpty(target, title, desc = "") {
+  const box = document.createElement("div");
+  box.className = "empty";
+  const h = document.createElement("h3");
+  h.textContent = title;
+  box.appendChild(h);
+  if (desc) {
+    const p = document.createElement("p");
+    p.textContent = desc;
+    box.appendChild(p);
+  }
+  target.replaceChildren(box);
+}
 function navigationControls() {
   for (const button of $("detail-body").querySelectorAll("[data-result-compare]"))
     button.disabled = state.compareBase?.kind !== "result_evidence";
@@ -1271,25 +1284,24 @@ $("work-record-lookup").onsubmit = (event) => {
     object: null, path: [] });
 };
 async function readWork(controller) {
-  const research = state.route === "research", usage = state.route === "usage";
+  const mode = state.route === "usage" ? "usage" : state.route === "research" ? "research" : "work";
+  const copy = {
+    usage: ["尚未选择使用证据", "查看召回、使用、负面证据与效果记录。", "所选使用记录",
+      "选择或查询使用证据", "在左侧展开精确 ID 查询，输入记录 ID 查看方法使用或召回账本。"],
+    research: ["尚未选择研究记录", "查看实验条件与结果，选择两份结果对照。", "所选研究记录",
+      "选择或查询研究记录", "在左侧展开精确 ID 查询，输入研究记录 ID 查看实验或结果。"],
+    work: ["尚未选择工作记录", "从任务进入工作线，逐项查看工作片段、策略和操作。", "所选工作记录",
+      "选择或查询工作记录", "可切换上方工作范围选择任务，或在左侧展开精确 ID 查询。"],
+  }[mode];
   const scroll = $("detail-body").scrollTop;
   clear();
-  if (!research && !usage && !state.selected && state.query.selection.kind === "task") {
+  if (mode === "work" && !state.selected && state.query.selection.kind === "task") {
     state.selected = { key: state.query.selection.task_id, kind: "task", revision: null, object: null, path: [] };
   }
-  $("memory-items").textContent = usage
-    ? "查看召回、使用、负面证据与效果记录。"
-    : research
-    ? "查看实验条件与结果，选择两份结果对照。"
-    : "从任务进入工作线，逐项查看工作片段、策略和操作。";
-  $("page-count").textContent = usage ? "所选使用记录"
-    : research ? "所选研究记录" : "所选工作记录";
+  renderEmpty($("memory-items"), copy[0], copy[1]);
+  $("page-count").textContent = copy[2];
   if (state.selected) await readSelection(state.selected, controller, scroll);
-  else $("detail-body").textContent = usage
-    ? "输入记录 ID 查看使用证据。"
-    : research
-    ? "输入研究记录 ID 查看实验或结果。"
-    : "请选择任务，或输入工作记录 ID。";
+  else renderEmpty($("detail-body"), copy[3], copy[4]);
   notice("");
 }
 function genUuidV7() {
@@ -1395,7 +1407,9 @@ async function readObservations(controller, health) {
     detailScroll = $("detail-body").scrollTop;
   clear();
   if (system) {
-    $("system-status").textContent = "daemon：" + health.mode + " · 配置：" + health.config_hash;
+    const hash = String(health.config_hash || "");
+    $("system-status").textContent = "daemon：" + health.mode + " · 配置摘要：" + (hash.slice(0, 12) || "无");
+    $("system-status").title = hash ? "完整配置指纹：" + hash : "";
     void loadSystemOverview(false);
   }
   if (page.conflict) {
@@ -1431,9 +1445,15 @@ async function readObservations(controller, health) {
     await readSelection(selected, controller, detailScroll);
   } else {
     state.selected = null;
-    $("detail-body").textContent = system
-      ? "选择任务查看原生状态与结果。"
-      : automatic ? "选择接受记录查看原始审计。" : "选择待处理条目查看原生详情。";
+    renderEmpty(
+      $("detail-body"),
+      system ? "选择一个后台任务" : automatic ? "选择一条自动接受记录" : "选择一条待审核提案",
+      system
+        ? "点击左侧任务即可查看原生运行状态、结果与耗时信息。"
+        : automatic
+          ? "点击左侧记录查看原始自动接受审计与来源。"
+          : "点击左侧待处理条目查看正文、证据与审核操作。",
+    );
   }
 }
 $("review-view").onchange = () => route("review");
@@ -1517,7 +1537,7 @@ async function readOverview(controller) {
     await readSelection(selected, controller, detailScroll);
   } else {
     state.selected = null;
-    $("detail-body").textContent = "选择一条记录查看原文。";
+    renderEmpty($("detail-body"), "选择一条记录", "点击左侧任意条目即可阅读正文、引用与关联证据。");
   }
 }
 function searchTarget(button) {
@@ -1566,7 +1586,11 @@ async function readSearch(controller, restore) {
   } else {
     state.selected = null;
     $("detail-ref").textContent = "";
-    $("detail-body").textContent = selected ? "原引用不再可读，请重新选择。" : "选择一条命中查看原记录。";
+    renderEmpty(
+      $("detail-body"),
+      selected ? "原引用不再可读" : "选择一条搜索命中",
+      selected ? "该记录可能已更新或权限变更，请重新选择。" : "点击左侧任意命中中的“查看详情”或“查看原对话”。",
+    );
   }
 }
 
@@ -1601,6 +1625,9 @@ if ($("nav-toggle")) {
 }
 if ($("sidebar-backdrop")) {
   $("sidebar-backdrop").onclick = () => setSidebarOpen(false);
+}
+if ($("nav-close")) {
+  $("nav-close").onclick = () => setSidebarOpen(false);
 }
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") setSidebarOpen(false);
@@ -1754,7 +1781,7 @@ async function refresh(restore = null) {
       state.revisions = null;
       state.links = null;
       state.comparison = null;
-      $("detail-body").textContent = "选择一条记忆查看正文。";
+      renderEmpty($("detail-body"), "选择一条记忆", "点击左侧列表中的摘要、正式方法或条目即可查看正文。");
     }
   } catch {
     if (state.controller === controller && !controller.signal.aborted) {
@@ -1820,10 +1847,16 @@ function route(name) {
   $("proposal-history-lookup").hidden = name !== "review";
   $("proposal-result-lookup").hidden = name !== "review";
   resetProposalLookup();
+  $("frame").className = "app-main route-" + name;
+  for (const d of document.querySelectorAll(".browser-list-head details[open]")) d.open = false;
   $("work-record-lookup").hidden = !["work", "research", "usage"].includes(name);
   $("work-record-label").textContent = name === "usage" ? "记录 ID（精确）"
     : name === "research" ? "研究记录 ID" : "工作记录 ID";
   $("work-record-id").setAttribute("aria-label", $("work-record-label").textContent);
+  $("work-record-kind").setAttribute(
+    "aria-label",
+    name === "usage" ? "使用证据记录类型" : name === "research" ? "研究记录类型" : "工作记录类型",
+  );
   $("work-record-submit").textContent = name === "usage" ? "读取使用证据"
     : name === "research" ? "读取研究记录" : "读取工作记录";
   for (const option of $("work-record-kind").options) {
@@ -1854,6 +1887,10 @@ function route(name) {
   const label = name === "search" ? "搜索" : document.querySelector('[data-route="' + name + '"]')?.textContent.trim() || name;
   $("breadcrumb").textContent = label;
   $("page-title").textContent = label;
+  document.title = label + " · EverTrace";
+  if (name === "search") {
+    renderEmpty($("detail-body"), "搜索记忆、工作与来源", "在左侧输入关键词、符号、路径或精确 ID，点击搜索即可查看命中与原记录。");
+  }
   readingControls();
   notice(
     name === "search" ? "输入查询；范围和筛选由后端执行。"

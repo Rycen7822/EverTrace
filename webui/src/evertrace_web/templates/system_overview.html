@@ -41,7 +41,10 @@
     <div class="system-row">
       <span><strong>{{ host.label }}</strong> · 接线：{{ '已核验' if host.wiring_verified else '未就绪' }}</span>
       <button type="button" class="button" data-run-host-check="{{ host.host_id }}"
-        {% if not host.wiring_verified %}disabled{% endif %}>运行宿主检查</button>
+        {% if not host.wiring_verified %}disabled title="当前宿主尚未完成本地接线核验"{% endif %}>运行宿主检查</button>
+      {% if not host.wiring_verified %}
+      <span class="muted">（需先完成宿主本地接线配置后方可运行检查）</span>
+      {% endif %}
     </div>
     {% endfor %}
     {% set diag_host = diagnostics.get('host') %}
@@ -64,7 +67,7 @@
         {% if repo.purged %} · 已清空{% endif %}
       </p>
       <div class="system-actions">
-        <label>目标工作树
+        <label class="inline-field">目标工作树
           <select data-repo-worktree aria-label="目标工作树">
             {% for wt in repo.worktrees %}
             <option value="{{ wt.worktree_id }}" {% if not wt.has_path %}disabled{% endif %}>
@@ -73,7 +76,7 @@
             {% endfor %}
           </select>
         </label>
-        <label>库存参考（可选）
+        <label class="inline-field">库存参考（可选）
           <select data-repo-inventory aria-label="Inventory 参考">
             <option value="">自动选择最新</option>
             {% for inv in repo.latest_inventory_refs %}
@@ -81,12 +84,13 @@
             {% endfor %}
           </select>
         </label>
-        <button type="button" class="button" data-repo-access="disable" {% if repo.purged %}disabled{% endif %}>禁用读取</button>
+        <button type="button" class="button button-danger" data-repo-access="disable"
+          {% if repo.purged %}disabled{% endif %}>禁用读取</button>
         <button type="button" class="button" data-repo-access="enable"
           {% if repo.purged or not repo.worktrees %}disabled{% endif %}>启用并扫描</button>
         <button type="button" class="button" data-repo-access="rescan"
           {% if repo.purged or not repo.worktrees %}disabled{% endif %}>重新扫描</button>
-        <button type="button" class="button" data-purge-preview="{{ repo.repository_id }}"
+        <button type="button" class="button button-danger" data-purge-preview="{{ repo.repository_id }}"
           data-purge-rev="{{ repo.repository_revision }}" {% if repo.purged %}disabled{% endif %}>清空预览</button>
       </div>
       <div class="muted" data-purge-box></div>
@@ -108,7 +112,7 @@
       data-file-hash="{{ config_doc.file_hash }}">{{ config_doc.source }}</textarea>
     <div class="system-actions">
       <button type="button" class="button" id="config-precheck">语法预检</button>
-      <button type="button" class="button" id="config-write">保存并热加载</button>
+      <button type="button" class="button button-primary" id="config-write">保存并热加载</button>
       <button type="button" class="button" id="config-reload">重新加载磁盘配置</button>
     </div>
     {% else %}
@@ -120,7 +124,7 @@
   <section class="system-card">
     <h3>备份、校验与垃圾回收</h3>
     <div class="system-actions">
-      <button type="button" class="button" id="maintenance-backup-create">创建静默备份</button>
+      <button type="button" class="button button-primary" id="maintenance-backup-create">创建静默备份</button>
       <button type="button" class="button" id="maintenance-gc-collect">运行孤儿回收</button>
       <input id="verify-backup-job-id" type="text" maxlength="36" placeholder="输入备份 Job ID" autocomplete="off" />
       <button type="button" class="button" id="maintenance-backup-verify">校验备份</button>
@@ -136,7 +140,7 @@
       <input id="export-manual-rev" type="text" maxlength="256" placeholder="修订 ID（可选）" autocomplete="off" />
       <button type="button" class="button" id="export-add-manual">加入列表</button>
       <button type="button" class="button" id="export-clear-list">清空列表</button>
-      <button type="button" class="button" id="export-submit">生成受保护导出</button>
+      <button type="button" class="button button-primary" id="export-submit">生成受保护导出</button>
     </div>
     <ul id="export-selection-list" class="system-list"></ul>
     <div id="export-result" class="muted" role="status"></div>

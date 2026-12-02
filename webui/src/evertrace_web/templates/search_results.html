@@ -2,7 +2,7 @@
 {% macro citation(ref, title) %}
   {% set link = citations.get(ref) %}
   {% if link %}
-    <button type="button" class="text-button search-citation" data-search-citation="{{ ref }}"
+    <button type="button" class="button button-sm search-citation" data-search-citation="{{ ref }}"
       data-object="{{ link.object }}" data-revision="{{ link.revision }}" data-kind="{{ link.kind }}"
       {% if link.projection %}data-projection="{{ link.projection }}"{% endif %}>{{ title }}</button>
   {% else %}<span class="muted">{{ title }}（不可定位）</span>{% endif %}
@@ -23,9 +23,11 @@
   {% set candidate = candidates.get(hit.candidate_id) %}
   {% set kind = hit.object_kind or 'evidence_surface' %}
   {% set parsed = candidate.text|human_jsonl if candidate and kind == 'evidence_surface' else none %}
+  {% set cleaned = candidate.text|clean_search_hit if candidate and kind != 'evidence_surface' else none %}
   <article class="search-hit" data-search-hit="{{ hit.candidate_id }}">
     <div class="item-topline">
       <span class="type-pill">{{ parsed.label if parsed and not parsed.is_raw else types.get(kind, kind) }}</span>
+      {% if cleaned and cleaned.badge %}<span class="badge">{{ cleaned.badge }}</span>{% endif %}
       {% if candidate and candidate.get('source_time') %}
       {% set st = candidate.source_time %}
       <span class="muted">
@@ -34,9 +36,11 @@
       {% endif %}
     </div>
     {% if candidate %}
-      <p class="memory-prose">{{ parsed.text if parsed and parsed.text else candidate.text }}</p>
+      <p class="search-snippet">
+        {{ parsed.text if parsed and parsed.text else (cleaned.text if cleaned else candidate.text) }}
+      </p>
     {% else %}
-      <p class="muted">此命中未附引文。</p>
+      <p class="muted">此命中未附引文，可点击下方按钮查看原记录。</p>
     {% endif %}
     <div class="search-hit-footer">
       {{ citation(hit.candidate_id, '查看原对话' if hit.row_variant == 'evidence_surface' else '查看详情') }}

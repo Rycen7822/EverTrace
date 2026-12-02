@@ -10,13 +10,14 @@
 </label>
 {% endmacro %}
 <form id="search-form" class="time-filter search-form" autocomplete="off" hidden>
-  <label class="search-wide">查询
-    <input name="text" maxlength="4096" placeholder="输入问题、错误、符号、路径或精确 ID" spellcheck="false" />
-  </label>
+  <div class="search-input-row search-wide">
+    <input name="text" maxlength="4096" placeholder="输入问题、错误、符号、路径或精确 ID"
+      aria-label="查询" spellcheck="false" />
+    <button class="button button-primary" type="submit">搜索</button>
+  </div>
   {{ choice('object_kind', '全部内容') }}
   {{ choice('answer_shape') }}
-  <button class="button" type="submit">搜索</button>
-  <details class="search-wide">
+  <details class="compact-filters search-wide">
     <summary>筛选与证据条件</summary>
     <div class="search-fields">
       {{ choice('source_boundary') }}
@@ -57,7 +58,7 @@
       <p class="search-wide muted">只有计数选择单位。时间区间与「截至」二选一；序号须选「同来源序号」并指定来源。</p>
     </div>
   </details>
-  <details class="search-wide">
+  <details class="compact-filters search-wide">
     <summary>适用性条件</summary>
     <p class="muted">每行一个字段=值，例如 phase_kind=verify。仅用于查询，不改变工作状态。</p>
     <div class="search-fields">

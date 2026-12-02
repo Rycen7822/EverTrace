@@ -93,7 +93,7 @@
   </details>
 {% elif content.kind in ('procedure', 'procedure_draft') %}
   {% set draft = value.draft %}
-  <h2>{{ draft.title }}</h2>
+  {% if not hide_proposal_heading|default(false) %}<h2>{{ draft.title }}</h2>{% endif %}
   <div class="memory-prose semantic-body">{{ draft.summary }}</div>
   <p class="muted">{{ '待审核方法' if content.kind == 'procedure_draft' else '正式方法' }} · {{ draft.kind|zh_enum }}</p>
   {{ text_list('步骤', draft.actions.stages, true) }}
@@ -115,7 +115,7 @@
     <div class="citation-row">{% for ref in draft.evidence_refs %}{{ ref_pill(ref) }}{% endfor %}</div>
   </section>
   {% endif %}
-  <details>
+  <details class="compact-meta">
     <summary>适用条件、范围与技术参数</summary>
     <p>适用阶段：{{ draft.when.stage }}</p>
     {{ text_list('目标', draft.when.goals) }}
@@ -354,7 +354,7 @@
   {% endif %}
   {% endfor %}
   {% if value.application.omissions %}
-  <details class="semantic-section">
+  <details class="compact-meta semantic-section">
     <summary>未包含或未核实的内容（{{ value.application.omissions|length }} 项）</summary>
     {% for omission in value.application.omissions %}
     <div class="semantic-delta">
@@ -367,10 +367,10 @@
     {% endfor %}
   </details>{% endif %}
   {% if value.application.candidates %}
-  <details><summary>摘要中的候选条目</summary>
+  <details class="compact-meta"><summary>摘要中的候选条目</summary>
     {% for candidate in value.application.candidates %}<pre>{{ candidate|pretty }}</pre>{% endfor %}
   </details>{% endif %}
-  <details><summary>生成信息与全部引用（{{ value.selected_direct_refs|length }} 条）</summary>
+  <details class="compact-meta"><summary>生成信息与全部引用（{{ value.selected_direct_refs|length }} 条）</summary>
     <p class="muted">模型：{{ value.model_id }} · 水位 {{ value.from_watermark }}–{{ value.to_watermark }} · 触发：{{ value.trigger }}</p>
     <div class="citation-row">{% for reference in value.selected_direct_refs %}{{ ref_pill(reference) }}{% endfor %}</div>
     {% if value.get('episode_id') and value.get('episode_revision_id') %}

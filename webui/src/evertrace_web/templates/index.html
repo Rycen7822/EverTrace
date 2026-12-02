@@ -18,19 +18,22 @@
   <body>
     <a class="skip-link" href="#main-content">跳至主要内容</a>
     <aside class="sidebar" aria-label="主导航">
-      <a class="brand" href="#memories" aria-label="EverTrace 记忆"
-        ><svg class="brand-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <path
-            d="M12 7h14M12 16h9M12 25h14"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-          />
-          <circle cx="6" cy="7" r="3" fill="currentColor" />
-          <circle cx="6" cy="16" r="3" fill="currentColor" />
-          <circle cx="6" cy="25" r="3" fill="currentColor" /></svg
-        ><span class="brand-copy">EverTrace<small>记忆与证据</small></span></a
-      >
+      <div class="sidebar-head">
+        <a class="brand" href="#memories" aria-label="EverTrace 记忆"
+          ><svg class="brand-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path
+              d="M12 7h14M12 16h9M12 25h14"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+            />
+            <circle cx="6" cy="7" r="3" fill="currentColor" />
+            <circle cx="6" cy="16" r="3" fill="currentColor" />
+            <circle cx="6" cy="25" r="3" fill="currentColor" /></svg
+          ><span class="brand-copy">EverTrace<small>记忆与证据</small></span></a
+        >
+        <button id="nav-close" class="button button-sm nav-close" type="button" aria-label="关闭导航菜单">✕</button>
+      </div>
       <div class="workspace">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
           <path d="m12 2 10 5-10 5L2 7l10-5ZM2 12l10 5 10-5M2 17l10 5 10-5" /></svg
@@ -60,7 +63,7 @@
             <span id="status-dot" class="status-dot gray"></span
             ><span id="connection-status">等待认证</span>
           </div>
-          <button id="logout" class="text-button">结束网页会话</button>
+          <button id="logout" class="button button-sm sidebar-logout">结束网页会话</button>
         </div>
         <div class="profile">
           <span class="avatar">ET</span
@@ -96,10 +99,10 @@
           </div>
           <div class="page-actions">
             <button id="scope-open" class="button" type="button">范围：全部元数据</button
-            ><label class="muted"
-              ><input id="include-global" type="checkbox" disabled /> 同时列 global</label
+            ><label class="global-toggle"
+              ><input id="include-global" type="checkbox" disabled /> <span>同时列 global</span></label
             ><button id="refresh" class="button">刷新</button>
-            <button id="atom-create-open" class="button" type="button" hidden>新建记忆提案</button>
+            <button id="atom-create-open" class="button button-primary" type="button" hidden>新建记忆提案</button>
           </div>
         </div>
         <div id="notice" class="notice" role="status">正在验证本机网页会话…</div>
@@ -314,8 +317,8 @@
             </div>
             <div id="memory-items" class="memory-items"></div>
             <div class="list-footer">
-              <button id="first-page" class="text-button">返回首页</button
-              ><button id="next-page" class="text-button" disabled>下一页</button>
+              <button id="first-page" class="button button-sm">返回首页</button
+              ><button id="next-page" class="button button-sm" disabled>下一页</button>
             </div>
           </div>
           <article class="memory-detail">
