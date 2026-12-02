@@ -14,7 +14,7 @@ pub struct RecallDetectionAnchor {
 async fn detect_current_context(
     context: &evertrace_store::RecallCurrentContext,
     index: &RecallTriggerIndex,
-    access: &crate::search::read_context::SearchReadAccess<'_>,
+    access: &crate::search::detail::SearchReadAccess<'_>,
     now_us: i64,
 ) -> Result<Option<RecallLedgerEvent>, StoreError> {
     let checkpoint = &context.checkpoint;

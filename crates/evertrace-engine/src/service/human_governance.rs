@@ -319,15 +319,6 @@ pub struct HumanGovernanceService {
     inventory_bindings: Option<crate::McpBindingAuthority>,
 }
 
-enum ActionRecordArchive<'a> {
-    WorkResult(&'a mut crate::search::read_context::RelationArchiveBudget),
-    CoreSources {
-        cas_dir: &'a std::path::Path,
-        budget: &'a mut crate::search::read_context::RelationArchiveBudget,
-        verified: &'a mut BTreeSet<String>,
-    },
-}
-
 impl HumanGovernanceService {
     pub fn acceptance(&self) -> crate::semantic::HumanAcceptanceService {
         crate::semantic::HumanAcceptanceService::new(
@@ -1939,13 +1930,11 @@ impl HumanGovernanceService {
             frontier,
         )
         .map_err(|_| HumanGovernanceError::Store)?;
-        let mut archive = crate::search::read_context::RelationArchiveBudget::default();
         if !self
             .competing_evidence_readable(
                 frontier,
                 &group.resolution_evidence_refs,
                 &objective_refs,
-                &mut archive,
                 deadline,
             )
             .await?
@@ -2029,15 +2018,8 @@ impl HumanGovernanceService {
         let Some(group) = current.group.filter(|_| !current.candidates.is_empty()) else {
             return Ok(None);
         };
-        let mut archive = crate::search::read_context::RelationArchiveBudget::default();
         if !self
-            .competing_evidence_readable(
-                frontier,
-                &group.resolution_evidence_refs,
-                &[],
-                &mut archive,
-                deadline,
-            )
+            .competing_evidence_readable(frontier, &group.resolution_evidence_refs, &[], deadline)
             .await?
         {
             return Ok(None);
@@ -2045,17 +2027,13 @@ impl HumanGovernanceService {
         let mut eligible_attempt_ids = Vec::new();
         for (id, refs) in current.candidates {
             if self
-                .competing_evidence_readable(frontier, &refs, &refs, &mut archive, deadline)
+                .competing_evidence_readable(frontier, &refs, &refs, deadline)
                 .await?
             {
                 eligible_attempt_ids.push(id);
             }
         }
-        if eligible_attempt_ids.is_empty()
-            || !self
-                .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &reference, deadline)
-                .await?
-        {
+        if eligible_attempt_ids.is_empty() {
             return Ok(None);
         }
         Ok(Some(HumanCompetingDetail {
@@ -2069,7 +2047,6 @@ impl HumanGovernanceService {
         frontier: u64,
         references: &[String],
         objective_refs: &[String],
-        archive: &mut crate::search::read_context::RelationArchiveBudget,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         for reference in references {
@@ -2083,15 +2060,8 @@ impl HumanGovernanceService {
             } else {
                 continue; // An inherited explanation is not an objective endpoint.
             };
-            let archive = (kind == "result_evidence").then_some(&mut *archive);
             if !self
-                .action_record_gate(
-                    frontier,
-                    kind,
-                    reference,
-                    archive.map(ActionRecordArchive::WorkResult),
-                    deadline,
-                )
+                .action_record_gate(frontier, kind, reference, None, deadline)
                 .await?
             {
                 return Ok(false);
@@ -2410,11 +2380,9 @@ impl HumanGovernanceService {
             RevisionId,
             SourceObservationId,
         ),
-        cas_dir: &std::path::Path,
+        _cas_dir: &std::path::Path,
         deadline: std::time::Instant,
     ) -> Result<Option<u16>, HumanGovernanceError> {
-        let mut budget = crate::search::read_context::RelationArchiveBudget::default();
-        // Verify each protected observation once across the exact authorized dependency closures.
         let mut verified = BTreeSet::new();
         for (kind, revision) in [
             ("revision_proposal_revision", proposal),
@@ -2422,17 +2390,12 @@ impl HumanGovernanceService {
             ("global_support_validation", validation),
             ("atom_revision", atom),
         ] {
-            let archive = ActionRecordArchive::CoreSources {
-                cas_dir,
-                budget: &mut budget,
-                verified: &mut verified,
-            };
             if !self
                 .action_record_gate(
                     frontier,
                     kind,
                     &revision.to_string(),
-                    Some(archive),
+                    Some(&mut verified),
                     deadline,
                 )
                 .await?
@@ -2464,7 +2427,7 @@ impl HumanGovernanceService {
         frontier: u64,
         kind: &str,
         reference: &str,
-        archive: Option<ActionRecordArchive<'_>>,
+        collect_sources: Option<&mut BTreeSet<String>>,
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         use evertrace_domain::query::{
@@ -2510,89 +2473,35 @@ impl HumanGovernanceService {
                 return Ok(false);
             }
             let report = self.session_report.clone().unwrap_or_default();
-            let authorized = || async {
-                match super::object_read::fields_access(&self.writer, &context, &report, deadline)
-                    .await
-                {
-                    Ok(()) => Ok(true),
-                    Err(evertrace_domain::error::ErrorCode::Untrusted) => Ok(false),
-                    Err(_) => Err(HumanGovernanceError::Store),
-                }
-            };
-            if !authorized().await? {
-                return Ok(false);
+            match super::object_read::fields_access(&self.writer, &context, &report, deadline).await
+            {
+                Ok(()) => {}
+                Err(evertrace_domain::error::ErrorCode::Untrusted) => return Ok(false),
+                Err(_) => return Err(HumanGovernanceError::Store),
             }
-            if let Some(archive) = archive {
-                use crate::search::read_context::{
-                    check_relation_archive, reparse_selected_result,
-                };
-                let intact = match archive {
-                    ActionRecordArchive::WorkResult(budget) => {
-                        let Some(runtime) = self.runtime_snapshot.as_ref() else {
-                            return Ok(false);
+            if let Some(verified) = collect_sources {
+                let mut sources = BTreeSet::new();
+                for row in &context.rows {
+                    if row.object_kind.as_deref() == Some("source_observation") {
+                        let Some(id) = row.object_id.as_ref() else {
+                            return Err(HumanGovernanceError::Store);
                         };
-                        reparse_selected_result(
-                            &self.writer,
-                            &context,
-                            &runtime.cas_dir,
-                            budget,
-                            deadline,
-                        )
-                        .await
+                        if id.parse::<SourceObservationId>().is_err() {
+                            return Err(HumanGovernanceError::Store);
+                        }
+                        if !verified.contains(id) {
+                            sources.insert(id.clone());
+                        }
                     }
-                    ActionRecordArchive::CoreSources {
-                        cas_dir,
-                        budget,
-                        verified,
-                    } => {
-                        let mut index = BTreeMap::<_, Vec<_>>::new();
-                        let mut sources = BTreeSet::new();
-                        for row in &context.rows {
-                            index.entry(row.row_id.as_str()).or_default().push(row);
-                            if row.object_kind.as_deref() == Some("source_observation") {
-                                let Some(id) = row.object_id.as_ref() else {
-                                    return Err(HumanGovernanceError::Store);
-                                };
-                                if id.parse::<SourceObservationId>().is_err() {
-                                    return Err(HumanGovernanceError::Store);
-                                }
-                                if !verified.contains(id) {
-                                    sources.insert(id.clone());
-                                }
-                            }
-                        }
-                        if sources.len() + verified.len()
-                            > usize::from(evertrace_domain::query::METADATA_READ_LIMIT)
-                        {
-                            return Ok(false);
-                        }
-                        let intact = sources.is_empty()
-                            || check_relation_archive(
-                                &sources,
-                                &self.writer,
-                                cas_dir,
-                                &index,
-                                budget,
-                                deadline,
-                            )
-                            .await;
-                        if intact {
-                            verified.extend(sources);
-                        }
-                        intact
-                    }
-                };
-                if !intact || !authorized().await? {
+                }
+                if sources.len() + verified.len()
+                    > usize::from(evertrace_domain::query::METADATA_READ_LIMIT)
+                {
                     return Ok(false);
                 }
+                verified.extend(sources);
             }
-            let state = self
-                .writer
-                .read_handle()
-                .state()
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
-            Ok(state == (frontier, context.state.data_identity))
+            Ok(true)
         };
         tokio::time::timeout_at(deadline.into(), read)
             .await

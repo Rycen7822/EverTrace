@@ -20,12 +20,12 @@ pub(crate) use proposal::{
     ProposalAcceptanceAudit, accepted_edited_proposal_successor, accepted_proposal_successor,
     accepted_proposal_successor_with_audit,
 };
+pub(crate) use resolver::normative_precondition;
 pub use resolver::{
     CurrentPolicyBinding, DescriptiveFactResolver, DescriptiveResolution,
     DescriptiveResolutionState, NormativeInstructionResolver, NormativeResolution,
     NormativeResolutionState, ResolverContext,
 };
-pub(crate) use resolver::{descriptive_applicable, normative_precondition, scope_applies};
 pub use scenario_core::{
     AcceptedCoreMembershipCommand, CoreMembershipAcceptanceContext, ScenarioCompiler,
     accept_core_membership, mark_support_pending, reconcile_support_on_startup,

@@ -61,9 +61,7 @@ struct McpRequestScope {
 struct NormalSearchScope {
     binding: McpResolvedScope,
     anchor: McpQueryAnchor,
-    client_cwd: String,
     deadline: std::time::Instant,
-    request: evertrace_store::ScopeCurrentRequest,
     context: evertrace_store::NormalSearchReadContext,
     target_anchors: Vec<String>,
     work_relation: Option<crate::search::WorkRelation>,
@@ -135,8 +133,6 @@ pub struct McpServiceResult {
     pub scope: String,
     pub freshness: String,
     pub completeness: String,
-    /// Alternate packaging for the matching verified evidence items; snippets remain the wire fallback.
-    pub grounded_view: Option<Box<evertrace_domain::query::GroundedEvidenceView>>,
     pub items: Vec<McpServiceItem>,
     pub warnings: Vec<String>,
     pub truncated: bool,
@@ -375,7 +371,7 @@ impl McpActionService {
             let request = normal_search_scope_request(&binding, &client_cwd);
             let context = self
                 .writer
-                .normal_search_current_context(request.clone())
+                .normal_search_current_context(request)
                 .await
                 .map_err(|_| McpServiceError::Store)?;
             // The existing complete-snapshot path starts its retrieval budget
@@ -422,9 +418,7 @@ impl McpActionService {
             let scope = NormalSearchScope {
                 binding,
                 anchor: anchor.expect("checked above"),
-                client_cwd,
                 deadline,
-                request,
                 context,
                 target_anchors,
                 work_relation,
@@ -999,7 +993,6 @@ fn empty_result<const N: usize>(
         freshness: "unknown".into(),
         completeness: completeness.into(),
         items: Vec::new(),
-        grounded_view: None,
         warnings: warnings.into_iter().map(str::to_owned).collect(),
         truncated: false,
         next_refs: Vec::new(),

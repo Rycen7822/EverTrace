@@ -228,7 +228,6 @@ impl McpActionService {
                 instruction_authority: InstructionAuthority::None,
                 text: Some(details),
             }],
-            grounded_view: None,
             warnings: vec!["no_atom_emitted".into()],
             truncated: false,
             next_refs: Vec::new(),
@@ -383,7 +382,6 @@ impl McpActionService {
                     freshness: "current".into(),
                     completeness: "no_delta".into(),
                     items: Vec::new(),
-                    grounded_view: None,
                     warnings: vec!["proposal_no_delta".into()],
                     truncated: false,
                     next_refs: Vec::new(),
@@ -486,7 +484,6 @@ impl McpActionService {
                 instruction_authority: InstructionAuthority::None,
                 text: Some(details),
             }],
-            grounded_view: None,
             warnings: vec!["manual_review_required".into()],
             truncated: false,
             next_refs: Vec::new(),
@@ -504,7 +501,7 @@ impl McpActionService {
     ) -> Result<Option<Vec<String>>, McpServiceError> {
         use crate::{
             repository::{RepositoryReadAuthority, repository_read_assessment},
-            search::read_context::SearchReadAccess,
+            search::detail::SearchReadAccess,
         };
         use evertrace_domain::semantic::{CoreScopeIdentity, UserAuthorizationMode};
         if scope.anchor.task_id.is_none() || scope.anchor.cwd_only {

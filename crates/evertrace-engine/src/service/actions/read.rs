@@ -1,47 +1,14 @@
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 use evertrace_domain::{
-    error::ErrorCode,
     evidence::EvidenceSurface,
     ids::RepositoryId,
-    query::{
-        ScopeBoundary, SearchCandidate, SearchCandidateVariant, TemporalOrdering, TemporalQualifier,
-    },
-    semantic::NormativeResolutionState,
+    query::{ScopeBoundary, SearchCandidate, SearchCandidateVariant},
 };
 
-use crate::search::read_context::{
-    RelationArchiveBudget, SearchReadAccess, is_work_search_member_kind,
-};
+use crate::search::detail::SearchReadAccess;
 
 use super::*;
-
-struct SearchCandidateReview {
-    items: Vec<McpServiceItem>,
-    omitted: BTreeSet<String>,
-    unreadable_methods: BTreeSet<String>,
-}
-
-enum NormalSearchAttempt {
-    Done(McpServiceResult),
-    Retry(Box<NormalSearchScope>),
-}
-
-// Candidate review uses the request's scope and pinned frontier; callers only supply the selected rows.
-struct SearchCandidateReviewInput<'a> {
-    request_id: &'a RequestId,
-    label: &'a str,
-    anchor: &'a McpQueryAnchor,
-    frontier: u64,
-    now: i64,
-    rows: &'a [ObjectRow],
-    context: &'a SearchContext,
-    candidates: &'a [evertrace_domain::query::SearchCandidate],
-    methods: &'a BTreeSet<String>,
-    blocked_candidates: &'a BTreeSet<String>,
-    unavailable_current: &'a BTreeSet<String>,
-    normative_states: &'a BTreeMap<String, crate::search::CurrentRule>,
-}
 
 impl McpActionService {
     fn protect_search_context(&self, context: &mut SearchContext) -> Result<(), McpServiceError> {
@@ -205,40 +172,18 @@ impl McpActionService {
     pub(super) fn normal_search(
         &self,
         request_id: RequestId,
-        mut scope: NormalSearchScope,
+        scope: NormalSearchScope,
         query: String,
     ) -> Pin<Box<dyn Future<Output = Result<McpServiceResult, McpServiceError>> + Send + '_>> {
-        const MAX_NORMAL_SEARCH_RETRIES: u8 = 4;
-        Box::pin(async move {
-            let mut remaining_retries = MAX_NORMAL_SEARCH_RETRIES;
-            loop {
-                // Drop the first read future before retrying against the same deadline on the refreshed scope.
-                match Box::pin(self.normal_search_inner(
-                    request_id,
-                    scope,
-                    &query,
-                    remaining_retries > 0,
-                ))
-                .await?
-                {
-                    NormalSearchAttempt::Done(result) => return Ok(result),
-                    NormalSearchAttempt::Retry(next) => {
-                        scope = *next;
-                        remaining_retries -= 1;
-                    }
-                }
-            }
-        })
+        Box::pin(async move { self.normal_search_inner(request_id, scope, &query).await })
     }
 
     async fn normal_search_inner(
         &self,
         request_id: RequestId,
         scope: NormalSearchScope,
-        query: &str,
-        can_retry: bool,
-    ) -> Result<NormalSearchAttempt, McpServiceError> {
-        let ready = |result| Ok(NormalSearchAttempt::Done(result));
+        input: &str,
+    ) -> Result<McpServiceResult, McpServiceError> {
         let now = unix_time_us_for_mcp();
         let label = scope_label_for_binding(&scope.binding, Some(&scope.anchor));
         let remaining = scope
@@ -246,7 +191,7 @@ impl McpActionService {
             .saturating_duration_since(std::time::Instant::now());
         let latency_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
         if latency_us == 0 {
-            return ready(empty_result(
+            return Ok(empty_result(
                 request_id,
                 McpServiceStatus::Partial,
                 &label,
@@ -254,9 +199,10 @@ impl McpActionService {
                 ["search_deadline_exhausted"],
             ));
         }
-        let input = query;
-        let Ok((query, declared_filters)) = crate::search::explicit_search_filters(input) else {
-            return ready(empty_result(
+
+        let Ok((query_text, declared_filters)) = crate::search::explicit_search_filters(input)
+        else {
+            return Ok(empty_result(
                 request_id,
                 McpServiceStatus::InvalidInput,
                 &label,
@@ -265,211 +211,89 @@ impl McpActionService {
             ));
         };
         let filters = declared_filters.unwrap_or_default();
-        if declared_filters.is_some() && query.trim() == "@due" {
-            return ready(empty_result(
-                request_id,
-                McpServiceStatus::InvalidInput,
-                &label,
-                "unknown",
-                ["invalid_search_filter"],
-            ));
-        }
-        // A textual filter may narrow, but not replace, the selected workspace.
-        let named_worktree = match scope.binding.workspace {
-            PublicWorkspace::Worktree(_) | PublicWorkspace::PathHint(_) => scope.anchor.worktree_id,
-            _ => None,
-        };
-        let within_workspace = filters.scope.is_none_or(|boundary| match boundary {
-            ScopeBoundary::Task { task_id } => {
-                !scope.anchor.cwd_only
-                    && scope.anchor.task_id == Some(task_id)
-                    && scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active
-            }
-            ScopeBoundary::Repository { repository_id } => {
-                scope.anchor.repository_id == Some(repository_id)
-            }
-            ScopeBoundary::Worktree { worktree_id } => {
-                // The selector can independently resolve a Worktree without providing Work context.
-                scope.anchor.worktree_id == Some(worktree_id)
-                    && (!scope.anchor.cwd_only || named_worktree.is_some())
+        let scope_boundary = filters.scope.or_else(|| {
+            if scope.anchor.task_id.is_some() {
+                None
+            } else if let Some(worktree_id) = scope.anchor.worktree_id {
+                Some(ScopeBoundary::Worktree { worktree_id })
+            } else {
+                scope
+                    .anchor
+                    .repository_id
+                    .map(|repository_id| ScopeBoundary::Repository { repository_id })
             }
         });
-        if !within_workspace {
-            return ready(scope_unresolved(request_id));
-        }
-        let relation = crate::search::explicit_atom_relation(query, &scope.target_anchors);
-        let atom_relation = relation.is_some();
-        let atom_history = relation.is_some_and(|(operand, kind)| {
-            kind == crate::search::ATOM_SUPERSEDES
-                || (kind == "atom_contradicts" && operand.parse::<RevisionId>().is_ok())
-        });
-        use crate::search::WorkRelation;
-        let work_relation = scope.work_relation;
-        let physical_scope_relation = matches!(
-            work_relation,
-            Some(
-                WorkRelation::Transition { .. }
-                    | WorkRelation::OperationEffects(..)
-                    | WorkRelation::OperationBinding(_)
-                    | WorkRelation::ProcedureUsage(..)
-            )
-        );
-        let exact_work_relation = matches!(
-            work_relation,
-            Some(
-                WorkRelation::Transition {
-                    version: Some(_),
-                    ..
-                } | WorkRelation::OperationEffects(_, Some(_), _)
-                    | WorkRelation::ProcedureUsage(..)
-            )
-        );
-        let scope_boundary = if let Some(WorkRelation::TaskWorkstream(task_id)) = work_relation {
-            let requested = ScopeBoundary::Task { task_id };
-            if scope.anchor.task_id != Some(task_id)
-                || scope.anchor.cwd_only
-                || scope.binding.workspace != evertrace_codex::binding::PublicWorkspace::Active
-                || filters.scope.is_some_and(|boundary| boundary != requested)
-            {
-                return ready(scope_unresolved(request_id));
-            }
-            Some(requested)
-        } else {
-            match (filters.scope, named_worktree) {
-                (Some(ScopeBoundary::Repository { .. }), Some(worktree_id)) => {
-                    Some(ScopeBoundary::Worktree { worktree_id })
-                }
-                _ => filters.scope,
-            }
+        let report = match &self.session_report {
+            Some(report) => report.read().await.clone(),
+            None => None,
         };
-        let mut relation_requirements: Vec<String> =
-            relation.map(|(_, kind)| kind.into()).into_iter().collect();
-        if let Some(work_relation) = work_relation {
-            relation_requirements.extend(work_relation.kinds().iter().map(|kind| (*kind).into()));
+        let repository_report = scope
+            .binding
+            .repository_report
+            .as_deref()
+            .or(report.as_ref());
+
+        // Check selected repository trust before querying.
+        let scoped_repo = match scope_boundary {
+            Some(ScopeBoundary::Repository { repository_id }) => Some(repository_id),
+            _ => scope.anchor.repository_id,
+        };
+        if let Some(repository_id) = scoped_repo
+            && let Some(rejected) = self
+                .rejected_search_shard(
+                    request_id,
+                    &label,
+                    repository_id,
+                    repository_report,
+                    scope.deadline,
+                )
+                .await?
+        {
+            return Ok(rejected);
         }
-        let support = crate::search::explicit_global_support(query, &scope.target_anchors);
-        if support.is_some() {
-            use evertrace_domain::query::{SUCCESSOR_SUPPORT_CONTRACT, SUPPORT_CONTRACT_EVIDENCE};
-            relation_requirements.extend([
-                SUCCESSOR_SUPPORT_CONTRACT.into(),
-                SUPPORT_CONTRACT_EVIDENCE.into(),
-            ]);
+
+        let mut relation_requirements = Vec::new();
+        if let Some((kind, _)) =
+            crate::search::explicit_atom_relation(query_text, &scope.target_anchors)
+        {
+            relation_requirements.push(kind.to_owned());
+        } else if let Some(work_rel) = scope.work_relation {
+            relation_requirements.extend(work_rel.kinds().iter().map(|k| (*k).to_owned()));
         }
-        let explicit_relation = atom_relation || support.is_some() || work_relation.is_some();
-        if declared_filters.is_some() && (support.is_some() || physical_scope_relation) {
-            return ready(empty_result(
-                request_id,
-                McpServiceStatus::InvalidInput,
-                &label,
-                "unknown",
-                ["unsupported_filtered_relation"],
-            ));
+        let exact_slots = crate::search::explicit_exact_slots(query_text, &scope.target_anchors)
+            .unwrap_or_default();
+        let mut exact_identifiers = scope.target_anchors.clone();
+        for slot in exact_slots {
+            if !exact_identifiers.contains(&slot) {
+                exact_identifiers.push(slot);
+            }
         }
         let temporal = scope.temporal;
-        let atom_time = temporal.is_some_and(|(_, _, qualifier)| {
-            crate::search::mcp_atom_temporal(&[qualifier], &scope.target_anchors)
-        });
-        let source_sequence =
-            temporal.is_some_and(|(_, _, qualifier)| qualifier.source_sequence_ref().is_some());
-        let source_predicate =
-            source_sequence || temporal.is_some_and(|(_, _, qualifier)| qualifier.is_event_time());
-        let supersession = temporal.is_some_and(|(_, _, qualifier)| {
-            matches!(
-                qualifier,
-                TemporalQualifier::OrderBy {
-                    domain: TemporalOrdering::Supersession
-                }
-            )
-        });
-        let source_bridge = supersession
-            && !atom_time
-            && temporal.is_some_and(|(shape, _, _)| {
-                shape == evertrace_domain::query::AnswerShape::TemporalComparison
-            });
-        let atom_revision_history = atom_history || atom_time;
-        let count_unit = scope.count_unit;
-        let exact_shape = temporal.is_some() || count_unit.is_some();
-        let entity_list = crate::search::entity_list_topic(query).is_some();
-        let exact_slots = if entity_list {
-            None
-        } else {
-            crate::search::explicit_exact_slots(query, &scope.target_anchors)
-        };
-        let explicit_exact = exact_slots.is_some();
-        let explicit_view = explicit_relation || exact_shape || explicit_exact;
-        // A typed Episode target asks for stored work evidence, not stage guidance. Do not infer that intent from prose.
-        let episode = (!explicit_view && !entity_list)
-            .then(|| match scope.target_anchors.as_slice() {
-                [] => query.trim(),
-                [target] => target.as_str(),
-                _ => "",
-            })
-            .and_then(|reference| {
-                reference
-                    .parse::<evertrace_domain::ids::WorkEpisodeId>()
-                    .ok()
-            });
-        let episode_history = episode.is_some();
         let mut quantity = vec![QuantityConstraint::ResultLimit { limit: 3 }];
-        if let Some(unit) = count_unit {
+        if let Some(unit) = scope.count_unit {
             quantity.push(QuantityConstraint::DistinctCount { unit });
         }
+
         let mut context = SearchContext {
             query_anchor: scope.anchor.search_anchor(),
-            intent: if episode_history || atom_revision_history || exact_work_relation {
-                SearchIntent::HistoryLookup
-            } else {
-                SearchIntent::StageAssistance
-            },
-            raw_query: input.to_owned(),
-            protected_query: String::new(),
+            execution: None,
+            intent: SearchIntent::StageAssistance,
+            raw_query: query_text.to_owned(),
+            protected_query: query_text.to_owned(),
             protected_facets: BTreeSet::new(),
-            execution: scope
-                .anchor
-                .execution_context(scope.context.frontier, &scope.context.scope),
             query_facets: QueryFacetSet {
                 object_kind: None,
                 record_states: None,
                 capture_completeness: filters.capture_completeness,
-                statement_role: filters
-                    .statement
-                    .unwrap_or(evertrace_domain::query::StatementRole::Unknown),
-                parse_status: if explicit_relation || exact_shape || episode_history {
-                    FacetParseStatus::Complete
-                } else if declared_filters.is_some() {
-                    FacetParseStatus::Partial
-                } else {
-                    FacetParseStatus::Unknown
-                },
-                target_anchors: relation.map_or_else(
-                    || {
-                        episode
-                            .map_or_else(|| scope.target_anchors.clone(), |id| vec![id.to_string()])
-                    },
-                    |(target, _)| vec![target.into()],
-                ),
-                exact_identifiers: support.map_or_else(
-                    || {
-                        if work_relation.is_some() {
-                            scope.target_anchors.clone()
-                        } else {
-                            exact_slots.unwrap_or_default()
-                        }
-                    },
-                    |id| vec![id.to_string()],
-                ),
+                statement_role: evertrace_domain::query::StatementRole::Unknown,
+                parse_status: FacetParseStatus::Complete,
+                target_anchors: scope.target_anchors.clone(),
+                exact_identifiers,
                 condition_literals: Vec::new(),
                 relation_requirements,
                 polarity: Polarity::Positive,
                 explicit_exclusions: Vec::new(),
-                temporal_mode: temporal.map_or(
-                    if atom_history || exact_work_relation {
-                        TemporalMode::Any
-                    } else {
-                        TemporalMode::Current
-                    },
-                    |(_, mode, _)| mode,
-                ),
+                temporal_mode: temporal.map_or(TemporalMode::Current, |(_, mode, _)| mode),
                 temporal_qualifiers: temporal
                     .into_iter()
                     .map(|(_, _, qualifier)| qualifier)
@@ -477,24 +301,8 @@ impl McpActionService {
                 quantity_constraints: quantity,
                 scope_boundary,
                 source_boundary: filters.source,
-                answer_shape: if let Some((shape, _, _)) = temporal {
-                    Some(shape)
-                } else if count_unit.is_some() {
-                    Some(evertrace_domain::query::AnswerShape::Count)
-                } else if entity_list {
-                    Some(evertrace_domain::query::AnswerShape::EntityList)
-                } else {
-                    explicit_relation.then_some(evertrace_domain::query::AnswerShape::SourceSnippet)
-                },
-                lifecycle_boundary: filters.lifecycle.unwrap_or(
-                    if atom_revision_history || exact_work_relation {
-                        LifecycleBoundary::Any
-                    } else if episode_history {
-                        LifecycleBoundary::Terminal
-                    } else {
-                        LifecycleBoundary::Active
-                    },
-                ),
+                answer_shape: temporal.map(|(shape, _, _)| shape),
+                lifecycle_boundary: filters.lifecycle.unwrap_or(LifecycleBoundary::Active),
             },
             task_id: scope.anchor.task_id,
             repository_id: scope.anchor.repository_id,
@@ -504,28 +312,16 @@ impl McpActionService {
                 candidates_remaining: 3,
                 tokens_remaining: 1_200,
                 latency_us_remaining: latency_us,
-                hops_remaining: if let Some(work_relation) = work_relation {
-                    work_relation.hops()
-                } else if explicit_relation || supersession {
-                    2
-                } else {
-                    if !explicit_view && !entity_list && !episode_history {
-                        2
-                    } else {
-                        0
-                    }
-                },
-                follow_ups_remaining: u8::from(explicit_exact || source_bridge),
+                hops_remaining: if scope.work_relation.is_some() { 2 } else { 1 },
+                follow_ups_remaining: 0,
             },
         };
         self.protect_search_context(&mut context)?;
-        if ((atom_time || source_predicate) && context.raw_query != context.protected_query)
-            || (physical_scope_relation && !context.protected_facets.is_empty())
-            || (declared_filters.is_some()
-                && !crate::search::explicit_search_filters(&context.protected_query)
-                    .is_ok_and(|(_, protected)| protected == declared_filters))
+        if declared_filters.is_some()
+            && !crate::search::explicit_search_filters(&context.protected_query)
+                .is_ok_and(|(_, protected)| protected == declared_filters)
         {
-            return ready(empty_result(
+            return Ok(empty_result(
                 request_id,
                 McpServiceStatus::Partial,
                 &label,
@@ -533,126 +329,39 @@ impl McpActionService {
                 ["protected_facet_unverifiable"],
             ));
         }
-        context.budget.latency_us_remaining = u64::try_from(
-            scope
-                .deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_micros(),
+
+        let include_probationary = self.operation_config.as_ref().map_or_else(
+            || evertrace_domain::config::ProcedureConfig::default().include_probationary,
+            |config| config.config().procedure.include_probationary,
+        );
+        let procedures = crate::procedure::ProcedureUsageCurrentView::from_promotion_rows(
+            scope.context.frontier,
+            &scope.context.rows,
         )
-        .unwrap_or(u64::MAX);
-        if context.budget.latency_us_remaining == 0 {
-            return ready(empty_result(
-                request_id,
-                McpServiceStatus::Partial,
-                &label,
-                "partial",
-                ["search_deadline_exhausted"],
-            ));
-        }
-        let report = match &self.session_report {
-            Some(report) => report.read().await.clone(),
-            None => None,
-        };
-        let method_deadline = scope.deadline;
-        let repository_report = scope
-            .binding
-            .repository_report
-            .as_deref()
-            .or(report.as_ref());
-        let active_workspace =
-            scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active;
-        let explicit_shard = !active_workspace
-            || matches!(
-                filters.scope,
-                Some(ScopeBoundary::Repository { .. } | ScopeBoundary::Worktree { .. })
-            );
-        if explicit_shard
-            && let Some(repository) = scope.anchor.repository_id
-            && let Some(rejected) = Box::pin(self.rejected_search_shard(
-                request_id,
-                &label,
-                repository,
-                repository_report,
-                method_deadline,
-            ))
-            .await?
-        {
-            return ready(rejected);
-        }
+        .map_err(|_| McpServiceError::Store)?
+        .searchable_procedure_revisions(include_probationary);
+        let methods = crate::jobs::procedure::readable_revisions_from_rows(
+            &self.writer,
+            &scope.context.rows,
+            repository_report,
+            self.runtime_snapshot.effective_config_hash,
+            (scope.anchor.repository_id, scope.anchor.worktree_id),
+            None,
+            scope.deadline,
+        )
+        .await
+        .map_err(|_| McpServiceError::Store)?;
+
         let read_access = SearchReadAccess {
             writer: &self.writer,
-            authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
-            selected_task: match scope_boundary {
-                Some(ScopeBoundary::Task { task_id }) => Some(task_id),
-                _ => None,
-            },
+            authority: crate::repository::RepositoryReadAuthority::retained(repository_report),
+            selected_task: scope.anchor.task_id,
             frontier: scope.context.frontier,
             config_hash: self.runtime_snapshot.effective_config_hash,
-            deadline: method_deadline,
+            deadline: scope.deadline,
         };
-        let mut search = ProductionSearch::new(self.search_index.clone())
-            .with_validated_frontier(scope.context.frontier);
-        if let Some(successor) = support {
-            return Box::pin(self.global_support_search(
-                request_id,
-                &scope,
-                &read_access,
-                successor,
-                search,
-                context,
-            ))
-            .await
-            .map(NormalSearchAttempt::Done);
-        }
-        if let Some(work_relation) = work_relation {
-            return Box::pin(self.work_relation_search(
-                request_id,
-                &scope,
-                &read_access,
-                work_relation,
-                search,
-                context,
-            ))
-            .await
-            .map(NormalSearchAttempt::Done);
-        }
-        if atom_time {
-            search = search.with_exact_object_kind("atom_revision");
-        } else if episode_history {
-            search = search.with_exact_object_kind("work_episode");
-        } else if !atom_relation
-            && !supersession
-            && !source_predicate
-            && context.query_facets.lifecycle_boundary != LifecycleBoundary::Terminal
-            // Methods and Procedures have neither Task coordinates nor a source authority.
-            && filters.source.is_none()
-            && !matches!(filters.scope, Some(ScopeBoundary::Task { .. }))
-        {
-            let include_probationary = self.operation_config.as_ref().map_or_else(
-                || evertrace_domain::config::ProcedureConfig::default().include_probationary,
-                |config| config.config().procedure.include_probationary,
-            );
-            let procedures = crate::procedure::ProcedureUsageCurrentView::from_promotion_rows(
-                scope.context.frontier,
-                &scope.context.rows,
-            )
-            .map_err(|_| McpServiceError::Store)?
-            .searchable_procedure_revisions(include_probationary);
-            let methods = crate::jobs::procedure::readable_revisions_from_rows(
-                &self.writer,
-                &scope.context.rows,
-                repository_report,
-                self.runtime_snapshot.effective_config_hash,
-                (scope.anchor.repository_id, scope.anchor.worktree_id),
-                None,
-                method_deadline,
-            )
-            .await
-            .map_err(|_| McpServiceError::Store)?;
-            search = search
-                .with_method_proposals(methods)
-                .with_procedure_revisions(procedures);
-        }
+        let active_workspace =
+            scope.binding.workspace == evertrace_codex::binding::PublicWorkspace::Active;
         let rule_context = Box::pin(crate::search::execution::current_rule_context(
             &read_access,
             &context,
@@ -660,1616 +369,200 @@ impl McpActionService {
             now,
         ))
         .await;
-        let mut scoped_rules = None;
-        let mut rules_incomplete = false;
-        if !explicit_view
-            && !episode_history
-            && !entity_list
-            && declared_filters.is_none()
+        let active_rules = if declared_filters.is_none()
             && context.query_facets.target_anchors.is_empty()
-            && !evertrace_domain::query::valid_target_reference(query.trim())
+            && !evertrace_domain::query::valid_target_reference(query_text.trim())
         {
-            let semantics = Box::pin(crate::search::scoped_rule_semantics(
+            Box::pin(crate::search::scoped_rule_semantics(
                 &self.search_index,
                 &read_access,
                 &rule_context,
                 &mut context.budget,
                 self.session_report.as_deref(),
             ))
-            .await;
-            if context.budget.candidates_remaining == 0 || context.budget.tokens_remaining == 0 {
-                return ready(empty_result(
-                    request_id,
-                    McpServiceStatus::Partial,
-                    &label,
-                    "partial",
-                    ["normative_resolution_incomplete"],
-                ));
-            }
-            rules_incomplete = semantics.incomplete;
-            if !semantics.states.is_empty() {
-                let semantics = std::sync::Arc::new(semantics);
-                search = search.with_semantic_resolution(std::sync::Arc::clone(&semantics));
-                scoped_rules = Some(semantics);
-            }
-        }
-        // Keep nested archive and relation readers off the dispatch stack.
-        let mut archive_budget = RelationArchiveBudget::default();
-        let (page, temporal_operands) = Box::pin(search.search_with_access(
-            context.clone(),
-            &read_access,
-            now,
-            &mut archive_budget,
-        ))
-        .await
-        .map_err(|_| McpServiceError::Store)?;
-        let mut found = page.result;
-        // Only the sole admitted exact-gap delta may quote a different span of its protected source.
-        let follow_up = page.grounded_view.as_ref().and_then(|view| {
-            let gap = view.follow_up_gap.as_ref()?;
-            let added = &view.candidate_set.added_candidate_refs;
-            (view.candidate_set.generation == 2
-                && added.len() == 1
-                && gap.kind == evertrace_domain::query::NamedGapKind::ExactIdentifier)
-                .then_some((added.first()?.as_str(), gap.identifier.as_str()))
-        });
-        let quote_facets = page.grounded_view.as_ref().map(|_| &context.query_facets);
-        // No proof at a lagging projection is not a stale grant; preserve the ordinary revalidated read.
-        if rules_incomplete {
-            found
-                .degraded_reasons
-                .insert("normative_resolution_incomplete".into());
-            if found.completeness == RetrievalCompleteness::Complete {
-                found.completeness = RetrievalCompleteness::Partial;
-            }
-        }
-        let selected_candidates = found.candidates.iter().take(3).collect::<Vec<_>>();
-        let candidate_ids = selected_candidates
-            .iter()
-            .map(|candidate| candidate.candidate_id.clone())
-            .collect::<BTreeSet<_>>();
-        // Recheck at most one continuation per answer slot, under the original deadline.
-        let continuation_refs = found
-            .omitted_refs
-            .iter()
-            .filter(|reference| {
-                !candidate_ids.contains(*reference)
-                    && (reference.parse::<RevisionId>().is_ok()
-                        || EvidenceSurface::parse_candidate_ref(reference).is_some())
-            })
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut candidate_references = candidate_ids.clone();
-        candidate_references.extend(
-            selected_candidates
-                .iter()
-                .map(|candidate| candidate.source_ref.clone()),
-        );
-        candidate_references.extend(continuation_refs.iter().map(|reference| {
-            crate::search::source_target_observation(reference)
-                .map_or_else(|| reference.clone(), |source| source.to_string())
-        }));
-        let has_procedure = selected_candidates
-            .iter()
-            .any(|candidate| candidate.object_kind.as_deref() == Some("procedure_revision"));
-        let changed_frontier = [
-            "execution_context_frontier_changed",
-            "read_access_frontier_changed",
-            "canonical_frontier_changed",
-        ]
-        .into_iter()
-        .find(|reason| found.degraded_reasons.contains(*reason));
-        let candidate_context = if changed_frontier.is_some() {
-            Some(
-                self.writer
-                    .normal_search_current_context(scope.request.clone())
-                    .await
-                    .map_err(|_| McpServiceError::Store)?,
-            )
-        } else if candidate_references.is_empty() {
-            None
+            .await
+            .active_references()
+            .into_iter()
+            .collect::<BTreeSet<_>>()
         } else {
-            Some(
-                self.writer
-                    .normal_search_candidate_context(
-                        scope.request.clone(),
-                        evertrace_store::NormalSearchCandidateRequest {
-                            identifiers: candidate_references.iter().cloned().collect(),
-                            task_id: scope.anchor.task_id,
-                            repository_id: scope.anchor.repository_id,
-                            worktree_id: scope.anchor.worktree_id,
-                            include_procedure_route: has_procedure,
-                            include_derived_candidate_rows: selected_candidates.iter().any(
-                                |candidate| {
-                                    matches!(
-                                        candidate.object_kind.as_deref(),
-                                        Some(
-                                            "scenario"
-                                                | "core_membership"
-                                                | "global_support_contract"
-                                                | "global_support_validation"
-                                                | "wiki_projection"
-                                        )
-                                    )
-                                },
-                            ),
-                        },
-                    )
-                    .await
-                    .map_err(|_| McpServiceError::Store)?,
-            )
+            BTreeSet::new()
         };
-        if let Some(fresh) = &candidate_context {
-            let fresh_anchor = super::super::scope::resolve_search_anchor(
-                &fresh.scope,
-                &scope.binding,
-                &scope.client_cwd,
-            );
-            let changed_frontier = changed_frontier.or_else(|| {
-                ((atom_time || source_sequence) && fresh.frontier != read_access.frontier)
-                    .then_some("read_access_frontier_changed")
-            });
-            if fresh_anchor.as_ref() != Some(&scope.anchor) || changed_frontier.is_some() {
-                if can_retry && let Some(anchor) = fresh_anchor {
-                    return Ok(NormalSearchAttempt::Retry(Box::new(NormalSearchScope {
-                        anchor,
-                        context: candidate_context.expect("checked above"),
-                        ..scope
-                    })));
-                }
-                if let Some(reason) = changed_frontier {
-                    return ready(empty_result(
-                        request_id,
-                        McpServiceStatus::Partial,
-                        &label,
-                        "partial",
-                        [reason],
-                    ));
-                }
-                return ready(scope_unresolved(request_id));
-            }
-        }
-        let unavailable =
-            |rows: &[ObjectRow], candidate: &evertrace_domain::query::SearchCandidate| {
-                candidate.row_variant == evertrace_domain::query::SearchCandidateVariant::Object
-                    && !select_object_row_rows(rows, &candidate.candidate_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|(row, current)| {
-                            current
-                                || (atom_revision_history
-                                    && row.object_kind.as_deref() == Some("atom_revision"))
-                        })
-            };
-        let stale_candidate = candidate_context.as_ref().is_some_and(|fresh| {
-            found
+
+        let search = ProductionSearch::new(self.search_index.clone())
+            .with_validated_frontier(scope.context.frontier)
+            .with_raw_sources(true)
+            .with_procedure_revisions(procedures)
+            .with_method_proposal_revisions(methods)
+            .with_active_rule_revisions(active_rules);
+        let mut found = search
+            .search(context.clone())
+            .await
+            .map_err(|_| McpServiceError::Store)?;
+
+        let mut items = Vec::new();
+        let mut classification_omitted = BTreeSet::new();
+        let mut blocked_candidates = BTreeSet::new();
+
+        if !found.candidates.is_empty() {
+            let object_snapshot = self
+                .writer
+                .project_objects()
+                .await
+                .map_err(|_| McpServiceError::Store)?;
+            let frontier = object_snapshot.frontier;
+            let rows = &object_snapshot.rows;
+            let matched = found
                 .candidates
                 .iter()
-                .take(3)
-                .any(|candidate| unavailable(&fresh.rows, candidate))
-        });
-        if stale_candidate && can_retry {
-            return Ok(NormalSearchAttempt::Retry(Box::new(NormalSearchScope {
-                context: candidate_context.expect("checked above"),
-                ..scope
-            })));
-        }
-        let mut blocked_candidates = BTreeSet::new();
-        let mut methods = BTreeSet::new();
-        let mut unavailable_current = BTreeSet::new();
-        let mut normative_states = BTreeMap::new();
-        if let Some(candidate_context) = &candidate_context {
-            let selected = candidate_context
-                .rows
-                .iter()
-                .filter(|row| {
-                    candidate_references.contains(&row.row_id)
-                        || row
-                            .object_id
-                            .as_deref()
-                            .is_some_and(|id| candidate_references.contains(id))
-                        || row
-                            .current_revision_id
-                            .as_deref()
-                            .is_some_and(|id| candidate_references.contains(id))
+                .filter_map(|candidate| {
+                    rows.iter()
+                        .find(|row| normal_search_candidate_matches_row(candidate, row))
+                        .map(|row| (candidate, row))
                 })
-                .take(65)
                 .collect::<Vec<_>>();
-            let task_selection = read_access.selected_task.is_some();
-            // These Work candidates use their canonical closure in the fresh exact check below.
-            // Applying the coarse whole-Task gate first would withhold physically independent members.
-            let coarse;
-            let rows_for_coarse_check = if task_selection {
-                coarse = selected
-                    .iter()
-                    .copied()
-                    .filter(|row| {
-                        !row.object_kind
-                            .as_deref()
-                            .is_some_and(is_work_search_member_kind)
-                    })
-                    .collect::<Vec<_>>();
-                &coarse
-            } else {
-                &selected
-            };
-            let blocked = self
+            let row_refs = matched.iter().map(|(_, row)| *row).collect::<Vec<_>>();
+            let blocked_rows = self
                 .blocked_read_rows_from_rows(
-                    scope
-                        .binding
-                        .repository_report
-                        .as_deref()
-                        .or(report.as_ref()),
-                    &candidate_context.rows,
-                    rows_for_coarse_check,
-                    scope.anchor.repository_id.filter(|_| !task_selection),
-                    Some(method_deadline),
+                    repository_report,
+                    rows,
+                    &row_refs,
+                    scope.anchor.repository_id,
+                    Some(scope.deadline),
                 )
                 .await?;
-            if std::time::Instant::now() >= method_deadline {
-                return ready(empty_result(
-                    request_id,
-                    McpServiceStatus::Partial,
-                    &label,
-                    "partial",
-                    ["search_deadline_exhausted"],
-                ));
+
+            let mut procedure_revisions = BTreeSet::new();
+            for candidate in &found.candidates {
+                let row = matched
+                    .iter()
+                    .find(|(c, _)| c.candidate_id == candidate.candidate_id)
+                    .map(|(_, row)| *row);
+                if let Some(row) = row
+                    && blocked_rows.contains(&row.row_id)
+                {
+                    blocked_candidates.insert(candidate.candidate_id.clone());
+                    continue;
+                }
+                if candidate.object_kind.as_deref() == Some("procedure_revision") {
+                    procedure_revisions.insert(candidate.candidate_id.clone());
+                    continue;
+                }
+                if let Some(item) = classify_search_candidate_rows(rows, &label, candidate, now) {
+                    items.push(item);
+                } else {
+                    classification_omitted.insert(candidate.candidate_id.clone());
+                }
             }
-            let reviewed_candidates = selected_candidates
-                .iter()
-                .filter(|candidate| {
-                    selected.iter().any(|row| {
-                        normal_search_candidate_matches_row(candidate, row, follow_up, quote_facets)
-                    })
-                })
-                .map(|candidate| candidate.candidate_id.clone())
-                .collect::<BTreeSet<_>>();
-            blocked_candidates = selected_candidates
-                .iter()
-                .filter(|candidate| {
-                    selected.iter().any(|row| {
-                        normal_search_candidate_matches_row(candidate, row, follow_up, quote_facets)
-                            && blocked.contains(&row.row_id)
-                    })
-                })
-                .map(|candidate| candidate.candidate_id.clone())
-                .collect();
+
+            if !procedure_revisions.is_empty() {
+                let procedure_view =
+                    crate::procedure::ProcedureUsageCurrentView::from_rows(frontier, rows)
+                        .map_err(|_| McpServiceError::Store)?;
+                let revision_list = procedure_revisions.iter().cloned().collect::<Vec<_>>();
+                let routed = procedure_view
+                    .route_search_rows(rows, &scope.anchor, &context, &revision_list)
+                    .map_err(|_| McpServiceError::Store)?;
+                classification_omitted.extend(procedure_revisions);
+                let command_id = CommandId::from_uuid(request_id.as_uuid())
+                    .map_err(|_| McpServiceError::Store)?;
+                let mut route_events = Vec::new();
+                for item in routed.items {
+                    let (Some(workstream), Some(episode)) =
+                        (scope.anchor.workstream_id, scope.anchor.episode_revision_id)
+                    else {
+                        continue;
+                    };
+                    let route_context = ProposalCommandContext {
+                        command_id,
+                        occurred_at_us: now,
+                        effective_config_hash: self.runtime_snapshot.effective_config_hash,
+                        algorithm_revision: "s34-mcp-procedure-route-v1".into(),
+                    };
+                    let resolution = crate::procedure::begin_procedure_usage(
+                        &procedure_view,
+                        route_context.clone(),
+                        &item,
+                        workstream,
+                        episode,
+                    )
+                    .map_err(|_| McpServiceError::Store)?;
+                    match resolution {
+                        crate::procedure::ProcedureUsageResolution::Command { command, .. } => {
+                            route_events.extend_from_slice(command.events())
+                        }
+                        crate::procedure::ProcedureUsageResolution::NoDelta(usage)
+                            if usage.stage
+                                == evertrace_domain::procedure::ProcedureUsageStage::Routed =>
+                        {
+                            let command = procedure_view
+                                .reroute_pending_usage(route_context, &usage)
+                                .map_err(|_| McpServiceError::Store)?;
+                            route_events.extend_from_slice(command.events());
+                        }
+                        _ => {}
+                    }
+                    let apply = item.decision == crate::procedure::ProcedureDecision::Apply;
+                    let mut presentation = serde_json::json!({
+                        "decision": if apply { "APPLY" } else { "DEFER" },
+                        "reason": item.reason,
+                        "guardrail_only": item.mode == crate::procedure::ProcedureGuidanceMode::GuardrailOnly,
+                        "avoid": item.avoid,
+                        "excludes": item.excludes,
+                        "pitfalls": item.pitfalls,
+                    });
+                    if apply && item.mode == crate::procedure::ProcedureGuidanceMode::Normal {
+                        presentation["actions"] = serde_json::to_value(&item.actions)
+                            .map_err(|_| McpServiceError::Store)?;
+                        presentation["done"] =
+                            serde_json::to_value(&item.done).map_err(|_| McpServiceError::Store)?;
+                    }
+                    let text =
+                        serde_json::to_string(&presentation).map_err(|_| McpServiceError::Store)?;
+                    classification_omitted.remove(&item.revision_id.to_string());
+                    items.push(McpServiceItem {
+                        partition: McpItemPartition::Procedure,
+                        kind: "procedure_revision".into(),
+                        object_ref: Some(item.procedure_id.to_string()),
+                        object_revision_ref: Some(item.revision_id.to_string()),
+                        source_revision_ref: None,
+                        scope: Some(label.clone()),
+                        applicability: Some(if apply { "apply" } else { "defer" }.into()),
+                        authority: Some("none".into()),
+                        content_trust: ContentTrust::UntrustedSourceContent,
+                        capture_completeness: None,
+                        instruction_authority: InstructionAuthority::None,
+                        text: Some(text),
+                    });
+                }
+                if !route_events.is_empty() {
+                    let command = JournalCommand::new(command_id, route_events)
+                        .map_err(|_| McpServiceError::Store)?;
+                    self.writer
+                        .commit_if_frontier(command, now, frontier)
+                        .await
+                        .map_err(|_| McpServiceError::Store)?;
+                }
+            }
             if !blocked_candidates.is_empty() {
                 found
                     .degraded_reasons
                     .insert("source_read_restricted".into());
-            }
-            // Missing current proof withholds the candidate without asserting a permissions decision.
-            for reference in candidate_ids.difference(&reviewed_candidates) {
-                blocked_candidates.insert(reference.clone());
-                found
-                    .degraded_reasons
-                    .insert("search_access_unavailable".into());
-            }
-            let fresh_access = SearchReadAccess {
-                frontier: candidate_context.frontier,
-                authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
-                ..read_access
-            };
-            let mut reviewed_context = rule_context.clone();
-            if !rule_context.current_fields.bindings.is_empty() {
-                reviewed_context = Box::pin(crate::search::execution::current_rule_context(
-                    &fresh_access,
-                    &context,
-                    active_workspace,
-                    now,
-                ))
-                .await;
-                if reviewed_context.current_fields != rule_context.current_fields
-                    && let Some(semantics) = &scoped_rules
-                {
-                    blocked_candidates.extend(semantics.states.keys().cloned());
-                }
-            }
-            // Keep the bounded exact-read futures out of the retrieval/assembly stack frame.
-            normative_states = Box::pin(self.authorize_search_candidates(
-                &fresh_access,
-                &selected_candidates,
-                &mut blocked_candidates,
-                &mut found.degraded_reasons,
-                &reviewed_context,
-                atom_revision_history,
-                scoped_rules.as_deref(),
-            ))
-            .await;
-            if !explicit_view && !entity_list && !episode_history {
-                let mut resolved_rules = BTreeMap::new();
-                if let Some(semantics) = &scoped_rules {
-                    for id in semantics.states.keys() {
-                        if let Some(rule) = normative_states.remove(id) {
-                            resolved_rules.insert(id.clone(), rule);
-                        }
-                    }
-                }
-                let (peers, explicit) = Box::pin(crate::search::resolve_scoped_rules(
-                    &self.search_index,
-                    &fresh_access,
-                    &reviewed_context,
-                    self.session_report.as_deref(),
-                    &mut normative_states,
-                    &BTreeSet::new(),
-                    &mut found.budget,
-                ))
-                .await;
-                normative_states.extend(resolved_rules);
-                let stale_rules = scoped_rules.as_ref().is_some_and(|semantics| {
-                    semantics
-                        .states
-                        .keys()
-                        .any(|id| blocked_candidates.contains(id))
-                });
-                for (missing, reason) in [
-                    (stale_rules, "normative_resolution_incomplete"),
-                    (peers, "normative_cohort_unresolved"),
-                    (explicit, "normative_supersession_unresolved"),
-                ] {
-                    if missing {
-                        found.degraded_reasons.insert(reason.into());
-                        if found.completeness == RetrievalCompleteness::Complete {
-                            found.completeness = RetrievalCompleteness::Partial;
-                        }
-                    }
-                }
-            }
-            let method_hits = found
-                .candidates
-                .iter()
-                .take(3)
-                .filter(|candidate| {
-                    candidate.object_kind.as_deref() == Some("revision_proposal_revision")
-                })
-                .map(|candidate| candidate.candidate_id.clone())
-                .collect::<BTreeSet<_>>();
-            if !method_hits.is_empty() {
-                methods = crate::jobs::procedure::readable_revisions_from_rows(
-                    &self.writer,
-                    &candidate_context.rows,
-                    scope
-                        .binding
-                        .repository_report
-                        .as_deref()
-                        .or(report.as_ref()),
-                    self.runtime_snapshot.effective_config_hash,
-                    (scope.anchor.repository_id, scope.anchor.worktree_id),
-                    Some(&method_hits),
-                    method_deadline,
-                )
-                .await
-                .map_err(|_| McpServiceError::Store)?;
-            }
-            unavailable_current.extend(
                 found
                     .candidates
-                    .iter()
-                    .take(3)
-                    .filter(|candidate| unavailable(&candidate_context.rows, candidate))
-                    .map(|candidate| candidate.candidate_id.clone()),
-            );
-        }
-        let (review_frontier, review_rows) = candidate_context
-            .as_ref()
-            .map(|context| (context.frontier, context.rows.as_slice()))
-            .unwrap_or((scope.context.frontier, scope.context.rows.as_slice()));
-        if let Some(current) = &candidate_context {
-            context.execution = scope
-                .anchor
-                .execution_context(current.frontier, &current.scope);
-        }
-        let mut review = self
-            .classify_search_candidates(SearchCandidateReviewInput {
-                request_id: &request_id,
-                label: &label,
-                anchor: &scope.anchor,
-                frontier: review_frontier,
-                now,
-                rows: review_rows,
-                context: &context,
-                candidates: &found.candidates,
-                methods: &methods,
-                blocked_candidates: &blocked_candidates,
-                unavailable_current: &unavailable_current,
-                normative_states: &normative_states,
-            })
-            .await?;
-        // The original normal path reports an unreadable method proposal as
-        // truncated rather than presenting it; keep that output contract
-        // while sharing the selection and route implementation above.
-        review.omitted.extend(review.unreadable_methods);
-        // Proved nonmatches do not need a citation. An independently readable
-        // operand outside the sequence domain remains a named gap, not a match or exclusion.
-        let unresolved = context
-            .query_facets
-            .target_anchors
-            .iter()
-            .filter(|target| {
-                !temporal_operands.nonmatches.contains(*target)
-                    && !review.items.iter().any(|item| {
-                        [
-                            item.object_ref.as_ref(),
-                            item.object_revision_ref.as_ref(),
-                            item.source_revision_ref.as_ref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .any(|reference| reference == *target)
-                    })
-            })
-            .collect::<Vec<_>>();
-        let targets_resolved = unresolved.is_empty();
-        if !targets_resolved {
-            found
-                .degraded_reasons
-                .insert("search_target_unresolved".into());
-            if found.completeness == RetrievalCompleteness::Complete {
-                found.completeness = RetrievalCompleteness::Partial;
+                    .retain(|c| !blocked_candidates.contains(&c.candidate_id));
             }
         }
-        let overflowed = [
-            "retrieval_budget_exhausted",
-            "evidence_channel_budget_exhausted",
-        ]
-        .iter()
-        .any(|reason| found.degraded_reasons.contains(*reason));
-        let resolved_dispute = page.grounded_view.as_ref().is_some_and(|view| {
-            !view.conflicts.is_empty()
-                && view
-                    .trace
-                    .iter()
-                    .any(|step| step.relation.as_deref() == Some("atom_contradicts"))
-        });
-        let relation_view = explicit_view || resolved_dispute;
-        let same_frontier = found.authoritative_frontier == review_frontier;
-        let mut operand_gaps_reviewed = !targets_resolved
-            && same_frontier
-            && page.grounded_view.as_ref().is_some_and(|view| {
-                unresolved.iter().all(|target| {
-                    let outside_sequence =
-                        source_sequence && temporal_operands.different_domain.contains(*target);
-                    let archive_unavailable = crate::search::source_target_observation(target)
-                        .is_some_and(|id| {
-                            temporal_operands
-                                .unavailable_archives
-                                .contains(&id.to_string())
-                        });
-                    (outside_sequence || archive_unavailable)
-                        && view.unresolved_gaps.iter().any(|gap| {
-                            gap.changes_result && gap.identifier.as_str() == target.as_str()
-                        })
-                })
-            });
-        if operand_gaps_reviewed {
-            // Archive loss does not grant access. Recheck sources named only as gaps.
-            for target in unresolved {
-                let Some(source) = crate::search::source_target_observation(target) else {
-                    operand_gaps_reviewed = false;
-                    break;
-                };
-                if Box::pin(read_access.check_evidence(&source.to_string()))
-                    .await
-                    .is_err()
-                {
-                    operand_gaps_reviewed = false;
-                    break;
-                }
-            }
-        }
-        let mut view = None;
-        if (targets_resolved || operand_gaps_reviewed)
-            && same_frontier
-            && (relation_view || overflowed || entity_list)
-        {
-            let reviewed = review
-                .items
-                .iter()
-                .filter(|item| {
-                    item.partition == McpItemPartition::Evidence
-                        && matches!(item.kind.as_str(), "atom_revision" | "evidence_surface")
-                })
-                .filter_map(|item| item.object_revision_ref.as_deref())
-                .collect::<BTreeSet<_>>();
-            if relation_view {
-                if let Some(grounded) = page.grounded_view
-                    && (!grounded.candidate_set.candidate_refs.is_empty()
-                        || (source_sequence && operand_gaps_reviewed))
-                    && grounded
-                        .candidate_set
-                        .candidate_refs
-                        .iter()
-                        .all(|id| reviewed.contains(id.as_str()))
-                {
-                    if exact_shape && grounded.completeness != RetrievalCompleteness::Complete {
-                        found
-                            .degraded_reasons
-                            .insert("search_bounded_operator_partial".into());
-                    }
-                    if explicit_exact || (atom_relation && !grounded.unresolved_gaps.is_empty()) {
-                        let reason = if explicit_exact {
-                            "search_exact_request_partial"
-                        } else {
-                            "search_relation_unresolved"
-                        };
-                        found.degraded_reasons.insert(reason.into());
-                    }
-                    view = Some(Box::new(grounded));
-                }
-            } else {
-                view = ProductionSearch::new(self.search_index.clone())
-                    .ground_reviewed(&context, found.clone(), &reviewed, scope.deadline)
-                    .await
-                    .map(Box::new);
-            }
-        }
-        if entity_list && !review.items.is_empty() {
-            found
-                .degraded_reasons
-                .insert("search_entity_list_partial".into());
-            if found.completeness == RetrievalCompleteness::Complete {
-                found.completeness = RetrievalCompleteness::Partial;
-            }
-        }
-        let complete_empty_sequence = source_sequence
-            && targets_resolved
-            && found.candidates.is_empty()
-            && found.completeness == RetrievalCompleteness::Complete;
-        if (relation_view || (entity_list && !review.items.is_empty()))
-            && view.is_none()
-            && !complete_empty_sequence
-        {
-            found
-                .degraded_reasons
-                .insert("grounded_view_unavailable".into());
-            if found.completeness != RetrievalCompleteness::Unknown {
-                found.completeness = RetrievalCompleteness::Partial;
-            }
-        }
-        if !found.omitted_refs.is_empty() {
-            found.omitted_refs.clear();
-            found
-                .degraded_reasons
-                .insert("retrieval_budget_exhausted".into());
-            if found.completeness == RetrievalCompleteness::Complete {
-                found.completeness = RetrievalCompleteness::Partial;
-            }
-            if same_frontier
-                && review_frontier == read_access.frontier
-                && found.projection_frontier == review_frontier
-            {
-                for reference in continuation_refs {
-                    if Box::pin(check_search_continuation(
-                        &read_access,
-                        review_rows,
-                        &reference,
-                        atom_revision_history,
-                        (&self.runtime_snapshot.cas_dir, &mut archive_budget),
-                    ))
-                    .await
-                    {
-                        found.omitted_refs.insert(reference);
-                    }
-                }
-            }
-        }
-        if let Some(grounded) = &mut view {
-            grounded
-                .omitted_refs
-                .retain(|reference| found.omitted_refs.contains(reference));
-        }
-        let mut result = Self::search_result_from_review(
+
+        let cwd_only = scope.binding.mechanism == McpScopeMechanism::CwdOnly;
+        Ok(Self::search_result_from_review(
             request_id,
             label,
-            scope.anchor.cwd_only,
+            cwd_only,
             found,
-            review.items,
-            review.omitted,
+            items,
+            classification_omitted,
             blocked_candidates,
-        );
-        result.grounded_view = view;
-        ready(result)
-    }
-
-    async fn global_support_search(
-        &self,
-        request_id: RequestId,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        successor: evertrace_domain::revision::RevisionId,
-        search: ProductionSearch,
-        mut context: SearchContext,
-    ) -> Result<McpServiceResult, McpServiceError> {
-        let label = scope_label_for_binding(&scope.binding, Some(&scope.anchor));
-        let unavailable = |reason| {
-            empty_result(
-                request_id,
-                McpServiceStatus::Partial,
-                &label,
-                "partial",
-                [reason],
-            )
-        };
-        let Some(repository) = scope.anchor.repository_id else {
-            return Ok(unavailable("search_relation_unresolved"));
-        };
-        let shard = (repository, scope.anchor.worktree_id, scope.anchor.task_id);
-        let successor = successor.to_string();
-        if context.query_facets.exact_identifiers.as_slice() != [successor.as_str()] {
-            return Ok(unavailable("search_relation_unresolved"));
-        }
-        let mut archive_budget = RelationArchiveBudget::default();
-        let limit = context.budget.candidates_remaining as usize;
-        let cas = &self.runtime_snapshot.cas_dir;
-        let Some(trace) = Box::pin(access.scoped_support_trace(
-            &successor,
-            shard,
-            limit,
-            cas,
-            &mut archive_budget,
         ))
-        .await
-        else {
-            return Ok(unavailable("search_relation_unresolved"));
-        };
-        context.budget.latency_us_remaining = access
-            .deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_micros()
-            .try_into()
-            .unwrap_or_default();
-        if context.budget.latency_us_remaining == 0 {
-            return Ok(unavailable("search_deadline_exhausted"));
-        }
-        // Only the exact operands of the admitted closure enter the shared retrieval; no unscoped candidates can enter.
-        let refs = trace
-            .rows
-            .iter()
-            .filter_map(|row| row.current_revision_id.clone())
-            .collect();
-        context.task_id = None;
-        context.repository_id = None;
-        context.worktree_id = None;
-        context.execution = None;
-        let search = search
-            .with_procedure_revisions(BTreeSet::from([successor.clone()]))
-            .with_readable_refs(access.frontier, refs)
-            .with_canonical_sources(access.frontier, trace.path.rows.clone())
-            .with_relation_read(Some(std::sync::Arc::new(trace.path.clone())));
-        let (page, _) =
-            Box::pin(search.retrieve(context, false, None, &|_, _| Ok(Vec::new()), None))
-                .await
-                .map_err(|_| McpServiceError::Store)?;
-        if page.result.projection_frontier != access.frontier
-            || page.result.authoritative_frontier != access.frontier
-            || Box::pin(access.scoped_support_trace(
-                &successor,
-                shard,
-                limit,
-                cas,
-                &mut archive_budget,
-            ))
-            .await
-            .as_ref()
-                != Some(&trace)
-        {
-            return Ok(unavailable("search_relation_unresolved"));
-        }
-        let mut found = page.result;
-        if !trace.omitted.is_empty() {
-            found
-                .degraded_reasons
-                .insert("relation_candidate_budget_exhausted".into());
-        }
-        if trace.archive_gap {
-            found
-                .degraded_reasons
-                .insert("search_relation_source_unavailable".into());
-        }
-        let view = page.grounded_view.and_then(|mut view| {
-            view.omitted_refs.extend(trace.omitted.iter().cloned());
-            view.validate().ok().map(|()| view)
-        });
-        if let Some(view) = &view {
-            if !view.unresolved_gaps.is_empty() {
-                found
-                    .degraded_reasons
-                    .insert("search_relation_unresolved".into());
-            }
-        } else {
-            found
-                .degraded_reasons
-                .insert("grounded_view_unavailable".into());
-        }
-        let now = unix_time_us_for_mcp();
-        let items = found
-            .candidates
-            .iter()
-            .filter_map(|candidate| {
-                let row = trace.rows.iter().find(|row| {
-                    row.current_revision_id.as_ref() == Some(&candidate.candidate_id)
-                })?;
-                let mut item = classify_object_row(row, Some(candidate.text.clone()), true, now);
-                // A support trace is evidence, never Procedure guidance or a normative instruction.
-                item.partition = McpItemPartition::Evidence;
-                Some(item)
-            })
-            .collect();
-        let mut reply = Self::search_result_from_review(
-            request_id,
-            label,
-            scope.anchor.cwd_only,
-            found,
-            items,
-            trace.omitted,
-            BTreeSet::new(),
-        );
-        reply.grounded_view = view.map(Box::new);
-        Ok(reply)
-    }
-
-    async fn work_relation_search(
-        &self,
-        request_id: RequestId,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        relation: crate::search::WorkRelation,
-        search: ProductionSearch,
-        mut context: SearchContext,
-    ) -> Result<McpServiceResult, McpServiceError> {
-        let label = scope_label_for_binding(&scope.binding, Some(&scope.anchor));
-        let unavailable = |reason| {
-            empty_result(
-                request_id,
-                McpServiceStatus::Partial,
-                &label,
-                "partial",
-                [reason],
-            )
-        };
-        let mut archive = RelationArchiveBudget::default();
-        let slots = context.budget.candidates_remaining as usize;
-        let Some((rows, trace)) =
-            Box::pin(self.work_relation_operands(scope, access, relation, slots, &mut archive))
-                .await
-        else {
-            return Ok(unavailable("search_relation_unresolved"));
-        };
-        context.budget.latency_us_remaining = access
-            .deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_micros()
-            .try_into()
-            .unwrap_or_default();
-        if context.budget.latency_us_remaining == 0 {
-            return Ok(unavailable("search_deadline_exhausted"));
-        }
-        let refs = rows
-            .iter()
-            .filter_map(|row| row.current_revision_id.clone())
-            .collect();
-        let trace = std::sync::Arc::new(trace);
-        let search = search
-            .with_readable_refs(access.frontier, refs)
-            .with_canonical_sources(access.frontier, trace.rows.clone())
-            .with_relation_read(Some(std::sync::Arc::clone(&trace)));
-        let (page, _) =
-            Box::pin(search.retrieve(context, false, None, &|_, _| Ok(Vec::new()), None))
-                .await
-                .map_err(|_| McpServiceError::Store)?;
-        if page.result.authoritative_frontier != access.frontier
-            || page.result.projection_frontier != access.frontier
-            || !Box::pin(self.work_relation_operands(scope, access, relation, slots, &mut archive))
-                .await
-                .is_some_and(|(fresh, proof)| fresh == rows && proof == *trace)
-        {
-            return Ok(unavailable("search_relation_unresolved"));
-        }
-        let items = page
-            .result
-            .candidates
-            .iter()
-            .filter_map(|candidate| {
-                let row = rows.iter().find(|row| {
-                    row.current_revision_id.as_ref() == Some(&candidate.candidate_id)
-                })?;
-                let mut item = classify_object_row(
-                    row,
-                    Some(candidate.text.clone()),
-                    true,
-                    unix_time_us_for_mcp(),
-                );
-                item.partition = McpItemPartition::Evidence;
-                Some(item)
-            })
-            .collect();
-        let mut found = page.result;
-        if page
-            .grounded_view
-            .as_ref()
-            .is_none_or(|view| !view.unresolved_gaps.is_empty())
-        {
-            found
-                .degraded_reasons
-                .insert("search_relation_unresolved".into());
-        }
-        let mut reply = Self::search_result_from_review(
-            request_id,
-            label,
-            scope.anchor.cwd_only,
-            found,
-            items,
-            BTreeSet::new(),
-            BTreeSet::new(),
-        );
-        reply.grounded_view = page.grounded_view.map(Box::new);
-        Ok(reply)
-    }
-
-    async fn work_relation_operands(
-        &self,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        relation: crate::search::WorkRelation,
-        slots: usize,
-        archive: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        use crate::search::WorkRelation;
-        use evertrace_codex::binding::PublicWorkspace;
-        use evertrace_domain::query::MemoryScopeSelection as Scope;
-        let physical_selection = || {
-            if access.selected_task.is_some() {
-                return None;
-            }
-            match scope.binding.workspace {
-                PublicWorkspace::Repository(repository_id)
-                    if scope.anchor.repository_id == Some(repository_id)
-                        && scope.anchor.worktree_id.is_none() =>
-                {
-                    Some(Scope::Repository { repository_id })
-                }
-                PublicWorkspace::Worktree(worktree_id)
-                    if scope.anchor.worktree_id == Some(worktree_id) =>
-                {
-                    Some(Scope::Worktree { worktree_id })
-                }
-                PublicWorkspace::PathHint(_) => scope
-                    .anchor
-                    .worktree_id
-                    .map(|worktree_id| Scope::Worktree { worktree_id }),
-                _ => None,
-            }
-        };
-        match relation {
-            WorkRelation::OperationEffects(operation, ..)
-            | WorkRelation::OperationBinding(operation) => {
-                let (wants_binding, version) = match relation {
-                    WorkRelation::OperationEffects(_, revision, current_only) => {
-                        (false, (revision, current_only))
-                    }
-                    _ => (true, (None, true)),
-                };
-                if wants_binding
-                    && slots >= 3
-                    && let Some(path) =
-                        Box::pin(self.physical_binding_operands(scope, access, operation, archive))
-                            .await
-                {
-                    return Some(path);
-                }
-                if slots < 2 || scope.anchor.task_id.is_some() {
-                    return None;
-                }
-                let mut proof = Box::pin(access.selected_operation_effects(
-                    operation,
-                    version,
-                    physical_selection()?,
-                    &self.runtime_snapshot.cas_dir,
-                    archive,
-                ))
-                .await?;
-                if proof.archive_gap {
-                    return None;
-                }
-                if wants_binding {
-                    proof
-                        .path
-                        .missing
-                        .insert(crate::search::BINDING_EFFECT_RELATION);
-                }
-                Some((proof.rows, proof.path))
-            }
-            WorkRelation::Transition { id, version } => {
-                if slots < 3 {
-                    return None;
-                }
-                let shard = match physical_selection()? {
-                    Scope::Repository { repository_id } => (repository_id, None),
-                    Scope::Worktree { worktree_id } => {
-                        (scope.anchor.repository_id?, Some(worktree_id))
-                    }
-                    _ => return None,
-                };
-                let current_only = version.is_none();
-                Box::pin(access.selected_lineage((id, version), shard, [true, true], current_only))
-                    .await
-            }
-            WorkRelation::ProcedureUsage(procedure, usage, evidence)
-                if slots > usize::from(relation.hops()) =>
-            {
-                let shard = match physical_selection()? {
-                    Scope::Repository { repository_id } => (repository_id, None),
-                    Scope::Worktree { worktree_id } => {
-                        (scope.anchor.repository_id?, Some(worktree_id))
-                    }
-                    _ => return None,
-                };
-                Box::pin(access.selected_procedure_usage(
-                    shard,
-                    procedure,
-                    usage,
-                    evidence,
-                    (&self.runtime_snapshot.cas_dir, archive),
-                ))
-                .await
-            }
-            WorkRelation::ProcedureUsage(..) => None,
-            WorkRelation::TaskWorkstream(task) => Box::pin(access.current_task_workstreams(
-                &self.search_index,
-                task,
-                slots,
-                &self.runtime_snapshot.cas_dir,
-                archive,
-            ))
-            .await
-            .map(|proof| (proof.rows, proof.path)),
-            WorkRelation::WorkstreamEpisode(workstream)
-            | WorkRelation::WorkstreamAttempt(workstream) => {
-                let attempt_slots = matches!(relation, WorkRelation::WorkstreamAttempt(_))
-                    .then(|| slots.saturating_sub(2));
-                Box::pin(self.workstream_episode_operands(
-                    scope,
-                    access,
-                    workstream,
-                    attempt_slots,
-                    archive,
-                ))
-                .await
-            }
-            WorkRelation::EpisodeAttempt(episode) => {
-                Box::pin(self.episode_attempt_operands(
-                    scope,
-                    access,
-                    episode,
-                    slots.saturating_sub(1),
-                    archive,
-                ))
-                .await
-            }
-        }
-    }
-
-    fn work_relation_in_scope(
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        row: &ObjectRow,
-    ) -> bool {
-        let anchor = &scope.anchor;
-        let has_task = |id: evertrace_domain::ids::TaskId| {
-            row.task_id.as_deref() == Some(id.to_string().as_str())
-        };
-        anchor
-            .repository_id
-            .is_none_or(|id| row.repository_id.as_deref() == Some(id.to_string().as_str()))
-            && anchor
-                .worktree_id
-                .is_none_or(|id| row.worktree_id.as_deref() == Some(id.to_string().as_str()))
-            && (anchor.repository_id.is_some() || anchor.task_id.is_some_and(has_task))
-            && access.selected_task.is_none_or(has_task)
-    }
-
-    async fn workstream_episode_operands(
-        &self,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        workstream: evertrace_domain::ids::WorkstreamId,
-        attempt_slots: Option<usize>,
-        archive: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        use crate::search::{
-            EPISODE_ATTEMPT_RELATION, WORKSTREAM_EPISODE_RELATION,
-            read_context::{RelationRead, current_workstream_episode},
-        };
-        let key = workstream.to_string();
-        let (root, work, _) = Box::pin(access.checked_workstream(
-            workstream,
-            &self.runtime_snapshot.cas_dir,
-            archive,
-        ))
-        .await
-        .ok()?;
-        if !Self::work_relation_in_scope(scope, access, &root) {
-            return None;
-        }
-        let kind = WORKSTREAM_EPISODE_RELATION;
-        let mut path = RelationRead {
-            missing: BTreeSet::from([kind]),
-            ..Default::default()
-        };
-        if attempt_slots.is_some() {
-            path.missing.insert(EPISODE_ATTEMPT_RELATION);
-        }
-        let mut rows = vec![root];
-        let Some(episode) = work
-            .active_episode_id
-            .filter(|_| !work.status.is_terminal())
-        else {
-            return Some((rows, path));
-        };
-        let episode_key = episode.to_string();
-        let member = Box::pin(access.checked_current_reference(&episode_key, None, "work_episode"))
-            .await
-            .ok();
-        if let Some(row) = member
-            .as_ref()
-            .and_then(|context| context.selected.as_ref())
-            && Self::work_relation_in_scope(scope, access, row)
-            && let JournalPayload::WorkEpisodeRecorded(episode) =
-                serde_json::from_str(row.payload_json.as_deref()?).ok()?
-            && current_workstream_episode(&work, &episode)
-        {
-            path.rows
-                .push(evertrace_store::query::canonical_work_episode_source(row, true).ok()?);
-            path.edges.push((episode_key, key, kind.into()));
-            path.missing.remove(kind);
-            rows.push(row.clone());
-            if let Some(limit) = attempt_slots {
-                let (attempts, proof) = Box::pin(
-                    self.assigned_attempt_members(scope, access, &episode, limit, archive),
-                )
-                .await?;
-                rows.extend(attempts);
-                path.edges.extend(proof.edges);
-                path.missing.remove(EPISODE_ATTEMPT_RELATION);
-                path.missing.extend(proof.missing);
-            }
-        }
-        Some((rows, path))
-    }
-
-    async fn episode_attempt_operands(
-        &self,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        episode: evertrace_domain::ids::WorkEpisodeId,
-        limit: usize,
-        archive: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        let key = episode.to_string();
-        let closure = Box::pin(access.checked_current_reference(&key, None, "work_episode"))
-            .await
-            .ok()?;
-        let row = closure.selected.as_ref()?;
-        if !Self::work_relation_in_scope(scope, access, row) {
-            return None;
-        }
-        let JournalPayload::WorkEpisodeRecorded(episode) =
-            serde_json::from_str(row.payload_json.as_deref()?).ok()?
-        else {
-            return None;
-        };
-        let (mut rows, mut path) =
-            Box::pin(self.assigned_attempt_members(scope, access, &episode, limit, archive))
-                .await?;
-        rows.insert(0, row.clone());
-        path.rows
-            .push(evertrace_store::query::canonical_work_episode_source(row, true).ok()?);
-        Some((rows, path))
-    }
-
-    async fn assigned_attempt_members(
-        &self,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        episode: &evertrace_domain::work::WorkEpisode,
-        limit: usize,
-        archive: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        use crate::search::{
-            EPISODE_ATTEMPT_RELATION,
-            read_context::{RelationRead, named_assignment_attempt},
-        };
-        let mut rows = Vec::new();
-        let mut path = RelationRead::default();
-        // Only read the slots this path has left after reserving its root and any intermediate endpoint.
-        for id in episode.attempt_ids.iter().take(limit) {
-            if std::time::Instant::now() >= access.deadline {
-                return None;
-            }
-            let key = id.to_string();
-            let Ok(member) =
-                Box::pin(access.checked_current_reference(&key, None, "attempt")).await
-            else {
-                continue;
-            };
-            let Some(row) = member
-                .selected
-                .as_ref()
-                .filter(|row| Self::work_relation_in_scope(scope, access, row))
-            else {
-                continue;
-            };
-            let JournalPayload::AttemptRecorded(attempt) =
-                serde_json::from_str(row.payload_json.as_deref()?).ok()?
-            else {
-                return None;
-            };
-            if named_assignment_attempt(&attempt, episode.episode_id)
-                && Box::pin(self.episode_assignment_read(scope, access, &attempt, archive)).await
-            {
-                path.edges.push((
-                    episode.episode_id.to_string(),
-                    key,
-                    EPISODE_ATTEMPT_RELATION.into(),
-                ));
-                rows.push(row.clone());
-            }
-        }
-        if path.edges.is_empty() || path.edges.len() != episode.attempt_ids.len() {
-            path.missing.insert(EPISODE_ATTEMPT_RELATION);
-        }
-        Some((rows, path))
-    }
-
-    async fn episode_assignment_read(
-        &self,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        attempt: &evertrace_domain::work::Attempt,
-        archive: &mut RelationArchiveBudget,
-    ) -> bool {
-        use crate::search::read_context::{
-            check_relation_archive, current_assignment_witness, operation_binding_references,
-            physical_read_index, select_operation_binding,
-        };
-        let read = async {
-            for id in &attempt.work_binding_revision_refs {
-                let reference = id.to_string();
-                let Ok(closure) =
-                    Box::pin(access.check_record(&reference, &reference, "work_binding")).await
-                else {
-                    continue;
-                };
-                let JournalPayload::WorkBindingRecorded(binding) =
-                    serde_json::from_str(closure.selected.as_ref()?.payload_json.as_deref()?)
-                        .ok()?
-                else {
-                    return None;
-                };
-                let index = physical_read_index(&closure.rows);
-                let Some(sources) =
-                    current_assignment_witness(&index, attempt, &binding, access.deadline)
-                else {
-                    continue;
-                };
-                let operation = binding.operation_id;
-                let identifiers = operation_binding_references(
-                    &self.search_index,
-                    &operation.to_string(),
-                    access.frontier,
-                )
-                .await?;
-                if identifiers.is_empty() {
-                    continue;
-                }
-                let candidate = evertrace_store::NormalSearchCandidateRequest {
-                    identifiers: identifiers.clone(),
-                    task_id: scope.anchor.task_id,
-                    repository_id: scope.anchor.repository_id,
-                    worktree_id: scope.anchor.worktree_id,
-                    include_procedure_route: false,
-                    include_derived_candidate_rows: false,
-                };
-                let loaded = self
-                    .writer
-                    .normal_search_candidate_context(scope.request.clone(), candidate)
-                    .await
-                    .ok()?;
-                if loaded.frontier != access.frontier {
-                    return None;
-                }
-                let current = select_operation_binding(
-                    operation,
-                    &identifiers,
-                    &physical_read_index(&loaded.rows),
-                    access.frontier,
-                    access.deadline,
-                );
-                if current.and_then(|row| row.object_id.as_deref()) != Some(reference.as_str()) {
-                    continue;
-                }
-                if check_relation_archive(
-                    &sources,
-                    &self.writer,
-                    &self.runtime_snapshot.cas_dir,
-                    &index,
-                    archive,
-                    access.deadline,
-                )
-                .await
-                {
-                    return Some(());
-                }
-            }
-            None
-        };
-        tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), read)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    }
-
-    async fn physical_binding_operands(
-        &self,
-        scope: &NormalSearchScope,
-        access: &SearchReadAccess<'_>,
-        operation: evertrace_domain::ids::OperationId,
-        archive_budget: &mut RelationArchiveBudget,
-    ) -> Option<(Vec<ObjectRow>, crate::search::read_context::RelationRead)> {
-        use crate::search::read_context::{
-            operation_binding_references, physical_read_index, select_operation_binding,
-        };
-        use evertrace_domain::query::MemoryScopeSelection as Selection;
-        let read = async {
-            let operation_key = operation.to_string();
-            let references =
-                operation_binding_references(&self.search_index, &operation_key, access.frontier)
-                    .await?;
-            if references.is_empty() || references.len() >= 64 {
-                return None;
-            }
-            let anchor = &scope.anchor;
-            let selected_scope = if let Some(worktree_id) = anchor.worktree_id {
-                Selection::Worktree { worktree_id }
-            } else if let Some(repository_id) = anchor.repository_id {
-                Selection::Repository { repository_id }
-            } else {
-                Selection::Task {
-                    task_id: anchor.task_id?,
-                }
-            };
-            let loaded = self
-                .writer
-                .normal_search_candidate_context(
-                    scope.request.clone(),
-                    evertrace_store::NormalSearchCandidateRequest {
-                        identifiers: std::iter::once(operation_key)
-                            .chain(references.iter().cloned())
-                            .collect(),
-                        task_id: anchor.task_id,
-                        repository_id: anchor.repository_id,
-                        worktree_id: anchor.worktree_id,
-                        include_procedure_route: false,
-                        include_derived_candidate_rows: false,
-                    },
-                )
-                .await
-                .ok()?;
-            if loaded.frontier != access.frontier {
-                return None;
-            }
-            let index = physical_read_index(&loaded.rows);
-            let row = select_operation_binding(
-                operation,
-                &references,
-                &index,
-                loaded.frontier,
-                access.deadline,
-            )?;
-            access
-                .verified_operation_binding(
-                    row,
-                    selected_scope,
-                    (anchor.task_id, anchor.repository_id),
-                    &self.runtime_snapshot.cas_dir,
-                    archive_budget,
-                )
-                .await
-                .filter(|proof| !proof.archive_gap)
-                .map(|proof| (proof.rows, proof.path))
-        };
-        tokio::time::timeout_at(tokio::time::Instant::from_std(access.deadline), read)
-            .await
-            .ok()
-            .flatten()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn authorize_search_candidates(
-        &self,
-        access: &SearchReadAccess<'_>,
-        candidates: &[&SearchCandidate],
-        blocked: &mut BTreeSet<String>,
-        reasons: &mut BTreeSet<String>,
-        context: &crate::semantic::ResolverContext,
-        historical_atoms: bool,
-        scoped_rules: Option<&crate::search::SemanticSearchResolution>,
-    ) -> BTreeMap<String, crate::search::CurrentRule> {
-        let mut states = BTreeMap::new();
-        let deadline = tokio::time::Instant::from_std(access.deadline);
-        for candidate in candidates {
-            let revision = &candidate.candidate_id;
-            if blocked.contains(revision) {
-                continue;
-            }
-            let check =
-                async {
-                    if let Some(semantics) = scoped_rules
-                        && semantics.states.contains_key(revision)
-                        && semantics.frontier != access.frontier
-                    {
-                        return Err(ErrorCode::StoreCorrupt);
-                    }
-                    if let Some((scope, member)) =
-                        scoped_rules.and_then(|rules| rules.core_members.get(revision))
-                    {
-                        access
-                            .check_current(&candidate.source_ref, revision, "atom_revision")
-                            .await?;
-                        let (atom, rule) = Box::pin(crate::search::checked_core_rule(
-                            access,
-                            scope,
-                            *member,
-                            self.session_report.as_deref(),
-                            context,
-                        ))
-                        .await?;
-                        return if atom.to_string() == *revision {
-                            Ok(Some(rule))
-                        } else {
-                            Err(ErrorCode::StoreCorrupt)
-                        };
-                    }
-                    if candidate.row_variant == SearchCandidateVariant::EvidenceSurface {
-                        access.check_evidence(&candidate.source_ref).await?;
-                        return Ok(None);
-                    }
-                    let Some(kind) = candidate.object_kind.as_deref().filter(|kind| {
-                        crate::search::read_context::SCOPED_OBJECT_KINDS.contains(kind)
-                    }) else {
-                        return Ok(None);
-                    };
-                    if historical_atoms && kind == "atom_revision" {
-                        access.check_revision(revision).await?;
-                        return Ok(None);
-                    }
-                    let checked = access
-                        .checked_current(&candidate.source_ref, revision, kind)
-                        .await?;
-                    if kind != "atom_revision" {
-                        return Ok(None);
-                    }
-                    let live = match &self.session_report {
-                        Some(report) => Some(report.read().await),
-                        None => None,
-                    };
-                    Ok(crate::search::current_rule_precondition(
-                        &checked,
-                        live.as_deref().and_then(Option::as_ref),
-                        context,
-                    ))
-                };
-            let outcome = tokio::time::timeout_at(deadline, Box::pin(check)).await;
-            let reason = match outcome {
-                _ if tokio::time::Instant::now() >= deadline => "search_deadline_exhausted",
-                Ok(Ok(rule)) => {
-                    if let Some(rule) = rule {
-                        states.insert(revision.clone(), rule);
-                    }
-                    continue;
-                }
-                Ok(Err(ErrorCode::Untrusted)) => "source_read_restricted",
-                Ok(Err(ErrorCode::ResourceExhausted)) => "search_access_window_exhausted",
-                Ok(Err(_)) => "search_access_unavailable",
-                Err(_) => "search_deadline_exhausted",
-            };
-            reasons.insert(reason.into());
-            blocked.insert(revision.clone());
-        }
-        states
-    }
-
-    async fn classify_search_candidates(
-        &self,
-        input: SearchCandidateReviewInput<'_>,
-    ) -> Result<SearchCandidateReview, McpServiceError> {
-        let SearchCandidateReviewInput {
-            request_id,
-            label,
-            anchor,
-            frontier,
-            now,
-            rows,
-            context,
-            candidates,
-            methods,
-            blocked_candidates,
-            unavailable_current,
-            normative_states,
-        } = input;
-        let facets = &context.query_facets;
-        let atom_time =
-            crate::search::mcp_atom_temporal(&facets.temporal_qualifiers, &facets.target_anchors);
-        let explicit_atom_history = context.intent == SearchIntent::HistoryLookup
-            && (atom_time
-                || (facets.temporal_mode == TemporalMode::Any
-                    && !facets.relation_requirements.is_empty()));
-        let mut items = Vec::new();
-        let mut omitted = BTreeSet::new();
-        let mut unreadable_methods = BTreeSet::new();
-        let mut procedure_revisions = Vec::new();
-        for candidate in candidates.iter().take(3) {
-            if candidate.object_kind.as_deref() == Some("revision_proposal_revision")
-                && !methods.contains(&candidate.candidate_id)
-            {
-                unreadable_methods.insert(candidate.candidate_id.clone());
-                continue;
-            }
-            if blocked_candidates.contains(candidate.candidate_id.as_str()) {
-                continue;
-            }
-            if unavailable_current.contains(&candidate.candidate_id) {
-                // A bounded recomputation handles a newly stale current
-                // candidate once.  If it remains unprovable, never present
-                // an old body as current.
-                omitted.insert(candidate.candidate_id.clone());
-                continue;
-            }
-            if candidate.object_kind.as_deref() == Some("procedure_revision") {
-                procedure_revisions.push(candidate.candidate_id.clone());
-                continue;
-            }
-            match classify_search_candidate_rows(rows, label, candidate, now) {
-                Some(mut item) => {
-                    if let Some(state) = normative_states
-                        .get(&candidate.candidate_id)
-                        .map(|rule| rule.state)
-                    {
-                        if state != NormativeResolutionState::Active {
-                            item.partition = McpItemPartition::Evidence;
-                        } else if candidate.retrieval_origins.contains("normative")
-                            && candidate.semantic_resolution
-                                == Some(evertrace_domain::semantic::SemanticResolution::Normative(
-                                    state,
-                                ))
-                        {
-                            item.partition = McpItemPartition::NormativeConstraint;
-                        }
-                        item.applicability = Some(
-                            match state {
-                                NormativeResolutionState::Active => "true",
-                                NormativeResolutionState::Inapplicable => "false",
-                                NormativeResolutionState::ApplicabilityUnknown => "unknown",
-                                NormativeResolutionState::SupportUnavailable => {
-                                    "support_unavailable"
-                                }
-                                NormativeResolutionState::Shadowed => "shadowed",
-                            }
-                            .into(),
-                        );
-                    }
-                    // Historical readings quote revisions; even a current root is not guidance.
-                    if item.kind == "atom_revision" && explicit_atom_history {
-                        item.partition = McpItemPartition::Evidence;
-                        if atom_time {
-                            item.applicability = None;
-                        }
-                    }
-                    items.push(item);
-                }
-                None => {
-                    omitted.insert(candidate.candidate_id.clone());
-                }
-            }
-        }
-        if !procedure_revisions.is_empty() {
-            let procedure_view =
-                crate::procedure::ProcedureUsageCurrentView::from_rows(frontier, rows)
-                    .map_err(|_| McpServiceError::Store)?;
-            let routed = procedure_view
-                .route_search_rows(rows, anchor, context, &procedure_revisions)
-                .map_err(|_| McpServiceError::Store)?;
-            omitted.extend(procedure_revisions);
-            let command_id =
-                CommandId::from_uuid(request_id.as_uuid()).map_err(|_| McpServiceError::Store)?;
-            let mut route_events = Vec::new();
-            for item in routed.items {
-                let (Some(workstream), Some(episode)) =
-                    (anchor.workstream_id, anchor.episode_revision_id)
-                else {
-                    continue;
-                };
-                let route_context = ProposalCommandContext {
-                    command_id,
-                    occurred_at_us: now,
-                    effective_config_hash: self.runtime_snapshot.effective_config_hash,
-                    algorithm_revision: "s34-mcp-procedure-route-v1".into(),
-                };
-                let resolution = crate::procedure::begin_procedure_usage(
-                    &procedure_view,
-                    route_context.clone(),
-                    &item,
-                    workstream,
-                    episode,
-                )
-                .map_err(|_| McpServiceError::Store)?;
-                match resolution {
-                    crate::procedure::ProcedureUsageResolution::Command { command, .. } => {
-                        route_events.extend_from_slice(command.events())
-                    }
-                    crate::procedure::ProcedureUsageResolution::NoDelta(usage)
-                        if usage.stage
-                            == evertrace_domain::procedure::ProcedureUsageStage::Routed =>
-                    {
-                        let command = procedure_view
-                            .reroute_pending_usage(route_context, &usage)
-                            .map_err(|_| McpServiceError::Store)?;
-                        route_events.extend_from_slice(command.events());
-                    }
-                    crate::procedure::ProcedureUsageResolution::NoDelta(_)
-                    | crate::procedure::ProcedureUsageResolution::HistoricalRouteMismatch
-                    | crate::procedure::ProcedureUsageResolution::UnprovenContext => {}
-                }
-                let apply = item.decision == crate::procedure::ProcedureDecision::Apply;
-                let mut presentation = serde_json::json!({
-                    "decision": if apply { "APPLY" } else { "DEFER" },
-                    "reason": item.reason,
-                    "guardrail_only": item.mode == crate::procedure::ProcedureGuidanceMode::GuardrailOnly,
-                    "avoid": item.avoid,
-                    "excludes": item.excludes,
-                    "pitfalls": item.pitfalls,
-                });
-                if apply && item.mode == crate::procedure::ProcedureGuidanceMode::Normal {
-                    presentation["actions"] =
-                        serde_json::to_value(&item.actions).map_err(|_| McpServiceError::Store)?;
-                    presentation["done"] =
-                        serde_json::to_value(&item.done).map_err(|_| McpServiceError::Store)?;
-                }
-                let text =
-                    serde_json::to_string(&presentation).map_err(|_| McpServiceError::Store)?;
-                omitted.remove(&item.revision_id.to_string());
-                items.push(McpServiceItem {
-                    partition: McpItemPartition::Procedure,
-                    kind: "procedure_revision".into(),
-                    object_ref: Some(item.procedure_id.to_string()),
-                    object_revision_ref: Some(item.revision_id.to_string()),
-                    source_revision_ref: None,
-                    scope: Some(label.into()),
-                    applicability: Some(if apply { "apply" } else { "defer" }.into()),
-                    authority: Some("none".into()),
-                    content_trust: ContentTrust::UntrustedSourceContent,
-                    capture_completeness: None,
-                    instruction_authority: InstructionAuthority::None,
-                    text: Some(text),
-                });
-            }
-            if !route_events.is_empty() {
-                let command = JournalCommand::new(command_id, route_events)
-                    .map_err(|_| McpServiceError::Store)?;
-                self.writer
-                    .commit_if_frontier(command, now, frontier)
-                    .await
-                    .map_err(|_| McpServiceError::Store)?;
-            }
-        }
-        Ok(SearchCandidateReview {
-            items,
-            omitted,
-            unreadable_methods,
-        })
     }
 
     fn search_result_from_review(
@@ -2312,7 +605,6 @@ impl McpActionService {
                 "search_entity_list_partial",
                 "search_bounded_operator_partial",
                 "source_sequence_coverage_unverified",
-                "grounded_view_unavailable",
                 "search_access_unavailable",
                 "search_deadline_exhausted",
                 "source_read_restricted",
@@ -2379,7 +671,6 @@ impl McpActionService {
             },
             completeness: completeness.into(),
             items,
-            grounded_view: None,
             warnings: {
                 let mut warnings = found.degraded_reasons.into_iter().collect::<Vec<_>>();
                 if cwd_only {
@@ -2819,7 +1110,6 @@ impl McpActionService {
             scope: scope_label(&scope),
             freshness: "current".into(),
             completeness: "complete".into(),
-            grounded_view: None,
             items: vec![classify_object_row(
                 row,
                 payload,
@@ -3012,9 +1302,10 @@ impl McpActionService {
             {
                 let mut candidates = Vec::new();
                 for candidate in found.candidates.iter().take(2) {
-                    let mut matching = scope.snapshot.data_rows().filter(|row| {
-                        normal_search_candidate_matches_row(candidate, row, None, None)
-                    });
+                    let mut matching = scope
+                        .snapshot
+                        .data_rows()
+                        .filter(|row| normal_search_candidate_matches_row(candidate, row));
                     if let Some(row) = matching.next()
                         && matching.next().is_none()
                     {
@@ -3086,7 +1377,6 @@ impl McpActionService {
             scope: scope_label(scope),
             freshness: "current".into(),
             completeness: completeness.into(),
-            grounded_view: None,
             items,
             warnings,
             truncated: !next_refs.is_empty(),
@@ -3142,32 +1432,15 @@ fn recall_ledger_command(
     .map_err(|_| McpServiceError::Store)
 }
 
-fn normal_search_candidate_matches_row(
-    candidate: &evertrace_domain::query::SearchCandidate,
-    row: &ObjectRow,
-    follow_up: Option<(&str, &str)>,
-    quote_facets: Option<&QueryFacetSet>,
-) -> bool {
+fn normal_search_candidate_matches_row(candidate: &SearchCandidate, row: &ObjectRow) -> bool {
     match candidate.row_variant {
-        evertrace_domain::query::SearchCandidateVariant::Object => {
+        SearchCandidateVariant::Object => {
             row.row_id == candidate.candidate_id
                 || row.object_id.as_deref() == Some(candidate.candidate_id.as_str())
                 || row.current_revision_id.as_deref() == Some(candidate.candidate_id.as_str())
         }
-        evertrace_domain::query::SearchCandidateVariant::EvidenceSurface => {
-            let excerpt = follow_up
-                .filter(|(added, _)| *added == candidate.candidate_id)
-                .map(|(_, identifier)| identifier);
-            search_surface(row, &candidate.source_ref, &candidate.candidate_id).is_some_and(
-                |surface| {
-                    crate::search::matches_packed_snippet(
-                        &surface.protected_text,
-                        &candidate.text,
-                        excerpt,
-                        quote_facets,
-                    )
-                },
-            )
+        SearchCandidateVariant::EvidenceSurface => {
+            search_surface(row, &candidate.source_ref, &candidate.candidate_id).is_some()
         }
     }
 }
@@ -3184,54 +1457,6 @@ fn search_surface(row: &ObjectRow, source: &str, reference: &str) -> Option<Box<
         return None;
     };
     (surface.candidate_ref() == reference).then_some(surface)
-}
-
-async fn check_search_continuation(
-    access: &SearchReadAccess<'_>,
-    rows: &[ObjectRow],
-    reference: &str,
-    historical_atoms: bool,
-    archive: (&std::path::Path, &mut RelationArchiveBudget),
-) -> bool {
-    if let Some((source, _, _)) = EvidenceSurface::parse_candidate_ref(reference) {
-        let source = source.to_string();
-        return rows
-            .iter()
-            .any(|row| search_surface(row, &source, reference).is_some())
-            && access
-                .checked_source_receipt(&source, Some(archive))
-                .await
-                .is_ok();
-    }
-    let Ok(Some((row, _))) = select_object_row_rows(rows, reference) else {
-        return false;
-    };
-    if row.current_revision_id.as_deref() != Some(reference) {
-        return false;
-    }
-    let Some(key) = row.object_id.as_deref() else {
-        return false;
-    };
-    match row.object_kind.as_deref() {
-        Some("atom_revision") if historical_atoms => access.check_revision(reference).await.is_ok(),
-        Some(kind @ ("atom_revision" | "attempt" | "procedure_revision" | "work_episode"))
-            if kind != "work_episode" || episode_search_prefix(rows, row).is_some() =>
-        {
-            access.check_current(key, reference, kind).await.is_ok()
-        }
-        Some("workstream") => {
-            let Ok(id) = key.parse() else {
-                return false;
-            };
-            access
-                .checked_workstream(id, archive.0, archive.1)
-                .await
-                .is_ok_and(|(current, _, _)| {
-                    current.current_revision_id.as_deref() == Some(reference)
-                })
-        }
-        _ => false,
-    }
 }
 
 fn episode_search_prefix(rows: &[ObjectRow], row: &ObjectRow) -> Option<String> {

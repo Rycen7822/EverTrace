@@ -13,7 +13,6 @@ pub use binding::*;
 pub use human_governance::*;
 pub use object_read::CompiledProjectionReader;
 pub use scope::McpQueryAnchor;
-pub(crate) use scope::active_worktree_repository;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeMode {

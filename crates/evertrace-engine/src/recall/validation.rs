@@ -20,23 +20,10 @@ pub(crate) fn terminal_need_event(
     })
 }
 
-pub(crate) fn revalidate_need(
-    snapshot: &ProjectionSnapshot,
-    need: &RecallNeed,
-    now_us: i64,
-) -> Result<RecallNeedValidity, StoreError> {
-    revalidate_indexed_need(
-        snapshot,
-        need,
-        &RecallTriggerIndex::from_snapshot(snapshot)?,
-        now_us,
-    )
-}
-
 pub(crate) async fn revalidate_need_for_delivery(
     snapshot: &ProjectionSnapshot,
     need: &RecallNeed,
-    access: &crate::search::read_context::SearchReadAccess<'_>,
+    access: &crate::search::detail::SearchReadAccess<'_>,
     now_us: i64,
 ) -> Result<RecallNeedValidity, StoreError> {
     let index = RecallTriggerIndex::from_snapshot(snapshot)?;

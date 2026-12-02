@@ -27,22 +27,6 @@ pub struct McpQueryAnchor {
 }
 
 impl McpQueryAnchor {
-    pub(crate) fn execution_context(
-        &self,
-        frontier: u64,
-        context: &evertrace_store::projections::ScopeCurrentContext,
-    ) -> Option<Box<evertrace_domain::query::QueryExecution>> {
-        crate::search::execution::from_facts(
-            frontier,
-            &context.facts,
-            &self.search_anchor(),
-            self.task_id,
-            context.capture_context.as_deref(),
-            &context.related_scope_shards,
-            &context.verification_sources,
-        )
-    }
-
     pub(crate) fn search_anchor(&self) -> evertrace_domain::query::QueryAnchor {
         use evertrace_domain::query::{QueryAnchor, QueryBindingStrength};
         QueryAnchor {
@@ -64,14 +48,6 @@ impl McpQueryAnchor {
             },
         }
     }
-}
-
-pub(crate) fn active_worktree_repository(
-    snapshot: &ProjectionSnapshot,
-    worktree_id: WorktreeId,
-) -> Option<RepositoryId> {
-    unique_worktree(&ScopeFacts::Snapshot(snapshot), worktree_id)
-        .map(|worktree| worktree.repository_instance_id)
 }
 
 pub fn resolve_query_anchor(

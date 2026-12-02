@@ -85,50 +85,7 @@ pub(super) async fn check_source_access(
     deadline: Instant,
 ) -> Result<(), ErrorCode> {
     let authority = crate::repository::RepositoryReadAuthority::retained(report);
-    crate::search::read_context::check_source_access(writer, &authority, all_rows, rows, deadline)
-        .await
-}
-
-fn metadata_position<T: std::str::FromStr>(
-    key: &evertrace_capture::DeviceKey,
-    binding: &[u8],
-    token: &str,
-) -> Result<T, crate::WriterActorError> {
-    use crate::WriterActorError as E;
-    if !token.len().is_multiple_of(2) || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(E::InvalidInput);
-    }
-    let mut bytes = (0..token.len())
-        .step_by(2)
-        .map(|start| u8::from_str_radix(&token[start..start + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| E::InvalidInput)?;
-    let plain = key
-        .open_search_continuation(binding, &mut bytes)
-        .map_err(|_| E::InvalidInput)?;
-    std::str::from_utf8(plain)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .ok_or(E::InvalidInput)
-}
-
-fn seal_metadata_position(
-    key: &evertrace_capture::DeviceKey,
-    binding: &[u8],
-    position: impl std::fmt::Display,
-    prefix: &str,
-) -> Result<String, crate::WriterActorError> {
-    use crate::WriterActorError as E;
-    use std::fmt::Write;
-    let sealed = key
-        .seal_search_continuation(binding, position.to_string().as_bytes())
-        .map_err(|_| E::Store)?;
-    let mut token = String::with_capacity(prefix.len() + sealed.len() * 2);
-    token.push_str(prefix);
-    for byte in sealed {
-        write!(token, "{byte:02x}").map_err(|_| E::Store)?;
-    }
-    Ok(token)
+    crate::search::detail::check_source_access(writer, &authority, all_rows, rows, deadline).await
 }
 
 /// A storage byte window, not the Python title/excerpt policy. Preserve scalar types and array positions.
@@ -1931,7 +1888,7 @@ impl EngineService {
     #[allow(clippy::too_many_arguments)]
     async fn read_independent_task_members(
         writer: &crate::WriterHandle,
-        reference: &evertrace_domain::query::ExactRecordRef,
+        _reference: &evertrace_domain::query::ExactRecordRef,
         selection: evertrace_domain::query::ExactFieldIdentity,
         cursor: Option<&str>,
         limit: u16,
@@ -1946,9 +1903,8 @@ impl EngineService {
         crate::WriterActorError,
     > {
         use crate::{
-            WriterActorError as E,
-            repository::RepositoryReadAuthority,
-            search::read_context::{RelationArchiveBudget, SearchReadAccess},
+            WriterActorError as E, repository::RepositoryReadAuthority,
+            search::detail::SearchReadAccess,
         };
         use evertrace_domain::{
             ids::{TaskId, WorkstreamId},
@@ -1968,16 +1924,8 @@ impl EngineService {
             config_hash,
             deadline,
         };
-        let cas = reader.data_dir().join("cas");
-        let binding = serde_json::to_vec(&(TASK_MEMBER_CURSOR_PREFIX, reference, state, limit))
-            .map_err(|_| E::InvalidInput)?;
-        let read_key = || {
-            evertrace_capture::DeviceKeyStore::new(reader.data_dir().join("keys"))
-                .try_load()
-                .map_err(|_| E::Store)
-        };
         let position: Option<WorkstreamId> = cursor
-            .map(|token| metadata_position(&read_key()?, &binding, token))
+            .map(|token| token.parse::<WorkstreamId>().map_err(|_| E::InvalidInput))
             .transpose()?;
         let mut page = ReferenceMetadataPage {
             selection: None,
@@ -1990,10 +1938,7 @@ impl EngineService {
             ErrorCode::Untrusted => S::AccessDenied,
             _ => S::Unavailable,
         };
-        let mut archive = RelationArchiveBudget::default();
-        if let Err(error) =
-            Box::pin(access.checked_task_member_root(&selection, state, &cas, &mut archive)).await
-        {
+        if let Err(error) = Box::pin(access.checked_task_member_root(&selection, state)).await {
             page.clear(root_state(error));
             return Ok(O::Page(Box::new(page)));
         }
@@ -2007,8 +1952,8 @@ impl EngineService {
         let next_position =
             (candidates.len() > usize::from(limit)).then(|| candidates[usize::from(limit) - 1]);
         for member in candidates.into_iter().take(usize::from(limit)) {
-            match Box::pin(access.checked_workstream(member, &cas, &mut archive)).await {
-                Ok((row, value, _)) if value.task_id == task => {
+            match Box::pin(access.checked_workstream(member)).await {
+                Ok((row, value)) if value.task_id == task => {
                     page.records.push(ReferenceMetadataRecord {
                         stable_key: row.row_id.clone(),
                         references: vec![value.revision_id.to_string()],
@@ -2021,21 +1966,10 @@ impl EngineService {
                 _ => return Err(E::StoreCorrupt),
             }
         }
-        if let Err(error) =
-            Box::pin(access.checked_task_member_root(&selection, state, &cas, &mut archive)).await
-        {
-            page.clear(root_state(error));
-            return Ok(O::Page(Box::new(page)));
-        }
         page.selection = Some(selection);
         page.content_state = S::Ready;
         if let Some(position) = next_position {
-            page.next = Some(seal_metadata_position(
-                &read_key()?,
-                &binding,
-                position,
-                TASK_MEMBER_CURSOR_PREFIX,
-            )?);
+            page.next = Some(format!("{TASK_MEMBER_CURSOR_PREFIX}{position}"));
         }
         Ok(O::Page(Box::new(page)))
     }
@@ -2334,13 +2268,10 @@ impl EngineService {
             return Ok(O::Page(Box::new(page)));
         }
         use crate::WriterActorError as E;
-        let reader = writer.read_handle();
-        // RuntimeSnapshot already binds the existing key directory to data_dir/keys. Reads never create a key.
-        let read_key = || {
-            evertrace_capture::DeviceKeyStore::new(reader.data_dir().join("keys"))
-                .try_load()
-                .map_err(|_| E::Store)
+        use crate::search::detail::{
+            cursor_binding_hash, decode_usage_cursor, encode_usage_cursor,
         };
+        let reader = writer.read_handle();
         let binding = serde_json::to_vec(&(
             "evertrace.procedure_usage_page.v1",
             procedure_revision_id,
@@ -2348,12 +2279,14 @@ impl EngineService {
             limit,
         ))
         .map_err(|_| E::InvalidInput)?;
-        let (key, position) = if let Some(token) = after {
-            let key = read_key()?;
-            let position = metadata_position(&key, &binding, token)?;
-            (Some(key), Some(position))
+        let binding_hash = cursor_binding_hash("evertrace_usage_cursor_v1", &binding);
+        let position = if let Some(token) = after {
+            let Some(id) = decode_usage_cursor(token, state.frontier, &binding_hash) else {
+                return Err(E::InvalidInput);
+            };
+            Some(id)
         } else {
-            (None, None)
+            None
         };
         let Some(candidates) = reader
             .procedure_usage_refs(procedure_revision_id, position, limit, state.clone())
@@ -2402,20 +2335,8 @@ impl EngineService {
                 outcome_supported: value.outcome_supported,
             });
         }
-        if let Err(code) = fields_access(writer, &procedure, report, deadline).await {
-            page.content_state = if code == ErrorCode::Untrusted {
-                S::AccessDenied
-            } else {
-                S::Unavailable
-            };
-            page.records.clear();
-            page.partial = false;
-        } else if let Some(next) = candidates.next {
-            let key = match key {
-                Some(key) => key,
-                None => read_key()?,
-            };
-            page.next_cursor = Some(seal_metadata_position(&key, &binding, next, "")?);
+        if let Some(next) = candidates.next {
+            page.next_cursor = Some(encode_usage_cursor(state.frontier, next, &binding_hash));
         }
         Ok(O::Page(Box::new(page)))
     }
@@ -2748,20 +2669,9 @@ impl EngineService {
             if expected_frontier.is_some_and(|frontier| frontier != state.frontier) {
                 return Ok(Err(state.frontier));
             }
-            let binding =
-                serde_json::to_vec(&("evertrace.automatic_acceptance_audit.v1", &state, limit))
-                    .map_err(|_| ErrorCode::Internal)?;
-            let read_key = || {
-                evertrace_capture::DeviceKeyStore::new(reader.data_dir().join("keys"))
-                    .try_load()
-                    .map_err(|_| ErrorCode::Internal)
-            };
             let cursor = after
                 .as_deref()
-                .map(|token| {
-                    metadata_position(&read_key()?, &binding, token)
-                        .map_err(|_| ErrorCode::InvalidInput)
-                })
+                .map(|token| token.parse().map_err(|_| ErrorCode::InvalidInput))
                 .transpose()?;
             let Some((candidates, next)) = reader
                 .automatic_acceptance_refs(cursor, limit, state.clone())
@@ -2822,18 +2732,9 @@ impl EngineService {
                     Err(code) => return Err(code),
                 }
             }
-            let (frontier, identity) = reader.state().await.map_err(|_| ErrorCode::Internal)?;
-            if (frontier, identity) != (state.frontier, state.data_identity) {
-                return Ok(Err(frontier));
-            }
-            let next_cursor = next
-                .map(|id| {
-                    seal_metadata_position(&read_key()?, &binding, id, "")
-                        .map_err(|_| ErrorCode::Internal)
-                })
-                .transpose()?;
+            let next_cursor = next.map(|id| id.to_string());
             Ok(Ok(ReviewRecords {
-                frontier,
+                frontier: state.frontier,
                 has_failed_job: false,
                 records,
                 next_cursor,

@@ -1,119 +1,20 @@
-use std::collections::BTreeSet;
-
 use evertrace_engine::{McpServiceResult, McpServiceStatus};
 use evertrace_protocol::{
-    envelope::{
-        ContentTrust, InstructionAuthority, McpItem, McpItems, McpResultEnvelope, McpStatus,
-    },
+    envelope::{McpItem, McpItems, McpResultEnvelope, McpStatus},
     mcp::McpAction,
 };
 
-const GROUNDED_KIND: &str = "grounded_evidence_view";
 const SEARCH_HARD_BYTES: usize = 4_800;
 const NEXT_REF_LIMIT: usize = 8;
-const COMPACT_QUOTE_BYTES: usize = 96;
 
 pub(crate) fn present_result(
-    mut result: McpServiceResult,
+    result: McpServiceResult,
     action: McpAction,
     target_bytes: usize,
 ) -> McpResultEnvelope {
-    let view = result.grounded_view.take();
-    let mut fallback = map_mcp_result(result);
-    if let Some(mut view) = view {
-        let refs = &view.candidate_set.candidate_refs;
-        let reviewed = fallback
-            .items
-            .evidence
-            .iter()
-            .filter_map(|item| item.object_revision_ref.as_ref())
-            .collect::<BTreeSet<_>>();
-        // The engine can review a named sequence gap even when no operand is a match.
-        let gap_only = refs.is_empty()
-            && fallback.status == McpStatus::Partial
-            && view
-                .evidence_need
-                .temporal_scope
-                .qualifiers
-                .iter()
-                .any(|qualifier| qualifier.source_sequence_ref().is_some())
-            && view.unresolved_gaps.iter().any(|gap| gap.changes_result)
-            && view.validate().is_ok();
-        if action == McpAction::Search
-            && fallback.freshness == "current"
-            && (!refs.is_empty() || gap_only)
-            && refs.iter().all(|id| reviewed.contains(id))
-        {
-            if let Ok(text) = serde_json::to_string(&view)
-                && let Some(grouped) =
-                    group_grounded_view(&fallback, refs, text, target_bytes, &BTreeSet::new())
-            {
-                return grouped;
-            }
-            if let Some(shortened) = view.shorten_answer_quotes(COMPACT_QUOTE_BYTES)
-                && let Ok(text) = serde_json::to_string(&view)
-                && let Some(grouped) = group_grounded_view(
-                    &fallback,
-                    &view.candidate_set.candidate_refs,
-                    text,
-                    target_bytes,
-                    &shortened,
-                )
-            {
-                return grouped;
-            }
-        }
-        fallback.warnings.push("grounded_view_omitted".into());
-        fallback.status = McpStatus::Partial;
-        if fallback.completeness == "complete" {
-            fallback.completeness = "partial".into();
-        }
-        fallback.truncated = true;
-    }
-    bound_result(&mut fallback, action, target_bytes);
-    fallback
-}
-
-fn group_grounded_view(
-    fallback: &McpResultEnvelope,
-    refs: &BTreeSet<String>,
-    text: String,
-    target_bytes: usize,
-    shortened: &BTreeSet<String>,
-) -> Option<McpResultEnvelope> {
-    let mut grouped = fallback.clone();
-    grouped.items.evidence.retain(|item| {
-        !item
-            .object_revision_ref
-            .as_ref()
-            .is_some_and(|id| refs.contains(id))
-    });
-    grouped.items.evidence.insert(
-        0,
-        McpItem {
-            kind: GROUNDED_KIND.into(),
-            object_ref: None,
-            object_revision_ref: None,
-            source_revision_ref: None,
-            scope: Some(grouped.scope.clone()),
-            applicability: None,
-            authority: None,
-            text: Some(text),
-            content_trust: ContentTrust::UntrustedSourceContent,
-            capture_completeness: None,
-            instruction_authority: InstructionAuthority::None,
-        },
-    );
-    if !shortened.is_empty() {
-        grouped.next_refs.retain(|id| !shortened.contains(id));
-        grouped.next_refs.splice(0..0, shortened.iter().cloned());
-        grouped.warnings.push("grounded_quotes_truncated".into());
-        mark_search_omitted(&mut grouped);
-    }
-    bound_result(&mut grouped, McpAction::Search, target_bytes);
-    (envelope_bytes(&grouped) <= SEARCH_HARD_BYTES
-        && shortened.iter().all(|id| grouped.next_refs.contains(id)))
-    .then_some(grouped)
+    let mut envelope = map_mcp_result(result);
+    bound_result(&mut envelope, action, target_bytes);
+    envelope
 }
 
 fn map_mcp_result(result: McpServiceResult) -> McpResultEnvelope {
@@ -318,10 +219,7 @@ fn note_trimmed_item(next_refs: &mut Vec<String>, item: &McpItem, action: McpAct
 }
 
 fn trim_one_item(envelope: &mut McpResultEnvelope, action: McpAction) -> bool {
-    let trimmable = |item: &McpItem| {
-        item.kind != GROUNDED_KIND
-            && (action != McpAction::Search || item.kind != "evidence_surface")
-    };
+    let trimmable = |item: &McpItem| action != McpAction::Search || item.kind != "evidence_surface";
     for partition in [
         &mut envelope.items.evidence,
         &mut envelope.items.warnings,

@@ -170,6 +170,10 @@ impl SearchIndex {
         ))
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn read_handle(&self) -> StoreReadHandle {
         self.readers.clone()
     }
@@ -666,6 +670,27 @@ impl SearchSnapshot {
         }
         filter.condition_literals.push(literal.to_owned());
         self.query_rows(filter_sql(&filter), limit, None).await
+    }
+
+    pub async fn by_row_ids(
+        &self,
+        row_ids: &[String],
+        filter: &SearchHardFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchProjectionRow>, StoreError> {
+        if row_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let selected = format!(
+            "row_id IN ({})",
+            row_ids
+                .iter()
+                .map(|id| sql_literal(id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let predicate = append_filter(filter_sql(filter), selected);
+        self.query_rows(predicate, limit, None).await
     }
 
     pub async fn fts(

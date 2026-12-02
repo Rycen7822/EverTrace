@@ -1,7 +1,4 @@
-use evertrace_domain::{
-    ids::{ProcedureNegativeEvidenceId, SourceObservationId},
-    revision::RevisionId,
-};
+use evertrace_domain::{ids::ProcedureNegativeEvidenceId, revision::RevisionId};
 use evertrace_store::{
     BackupError, BackupSummary, CommitOutcome, CommittedCommand, DurableJob, JobStatus,
     JournalCommand, JournalWriter, ObjectDeletionCurrentView, ProjectionSnapshot,
@@ -88,21 +85,6 @@ enum WriterRequest {
     NormalSearchCurrent {
         request: evertrace_store::ScopeCurrentRequest,
         reply: oneshot::Sender<Result<evertrace_store::NormalSearchReadContext, WriterActorError>>,
-    },
-    NormalSearchCandidates {
-        request: evertrace_store::ScopeCurrentRequest,
-        candidate: evertrace_store::NormalSearchCandidateRequest,
-        reply: oneshot::Sender<Result<evertrace_store::NormalSearchReadContext, WriterActorError>>,
-    },
-    SearchRevisionWitnessRefs {
-        frontier: u64,
-        source: evertrace_domain::evidence::SourceInstanceId,
-        revision: evertrace_domain::evidence::SourceRevision,
-        descriptor_seq: u64,
-        deadline: Instant,
-        reply: oneshot::Sender<
-            Result<Option<Vec<evertrace_domain::ids::SourceObservationId>>, WriterActorError>,
-        >,
     },
     PassiveSourceCurrent {
         selection: evertrace_store::PassiveSourceSelection,
@@ -255,11 +237,6 @@ enum WriterRequest {
         indexes: bool,
         reply: oneshot::Sender<Result<ProjectionSnapshot, WriterActorError>>,
     },
-    CurrentObjectsForRead {
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        deadline: Instant,
-        reply: oneshot::Sender<Result<Option<ProjectionSnapshot>, WriterActorError>>,
-    },
     ProjectCurrent {
         indexes: bool,
         reply:
@@ -335,14 +312,6 @@ enum WriterRequest {
         after: Option<String>,
         limit: usize,
         reply: oneshot::Sender<Result<SessionImportSelection, WriterActorError>>,
-    },
-    SearchSourcePrefixRoots {
-        frontier: u64,
-        anchor: SourceObservationId,
-        through: u64,
-        limit: usize,
-        deadline: Instant,
-        reply: oneshot::Sender<Result<Option<BTreeSet<SourceObservationId>>, WriterActorError>>,
     },
     SessionImportPrefixPage {
         request: SessionImportPrefixRequest,
@@ -672,29 +641,6 @@ impl WriterHandle {
         response.await.map_err(|_| WriterActorError::Stopped)?
     }
 
-    pub(crate) async fn search_source_prefix_roots(
-        &self,
-        frontier: u64,
-        anchor: SourceObservationId,
-        through: u64,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<Option<BTreeSet<SourceObservationId>>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SearchSourcePrefixRoots {
-                frontier,
-                anchor,
-                through,
-                limit,
-                deadline,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
     pub async fn session_import_prefix_page(
         &self,
         request: SessionImportPrefixRequest,
@@ -820,46 +766,6 @@ impl WriterHandle {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(WriterRequest::NormalSearchCurrent { request, reply })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn normal_search_candidate_context(
-        &self,
-        request: evertrace_store::ScopeCurrentRequest,
-        candidate: evertrace_store::NormalSearchCandidateRequest,
-    ) -> Result<evertrace_store::NormalSearchReadContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::NormalSearchCandidates {
-                request,
-                candidate,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn search_revision_witness_refs(
-        &self,
-        frontier: u64,
-        source: evertrace_domain::evidence::SourceInstanceId,
-        revision: evertrace_domain::evidence::SourceRevision,
-        descriptor_seq: u64,
-        deadline: Instant,
-    ) -> Result<Option<Vec<evertrace_domain::ids::SourceObservationId>>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SearchRevisionWitnessRefs {
-                frontier,
-                source,
-                revision,
-                descriptor_seq,
-                deadline,
-                reply,
-            })
             .await
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)?
@@ -1173,23 +1079,6 @@ impl WriterHandle {
         self.sender
             .send(WriterRequest::Project {
                 indexes: false,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn current_objects_for_read(
-        &self,
-        deadline: Instant,
-    ) -> Result<Option<ProjectionSnapshot>, WriterActorError> {
-        let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CurrentObjectsForRead {
-                cancelled,
-                deadline,
                 reply,
             })
             .await
@@ -1783,57 +1672,6 @@ async fn run_writer(
                         return Err(WriterActorError::Store);
                     }
                 }
-                WriterRequest::NormalSearchCandidates {
-                    request,
-                    candidate,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .normal_search_candidate_context(&request, &candidate)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::SearchRevisionWitnessRefs {
-                    frontier,
-                    source,
-                    revision,
-                    descriptor_seq,
-                    deadline,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = if Instant::now() >= deadline {
-                        Ok(None)
-                    } else {
-                        writer
-                            .as_ref()
-                            .ok_or(WriterActorError::Stopped)?
-                            .search_revision_witness_refs(
-                                frontier,
-                                &source,
-                                &revision,
-                                descriptor_seq,
-                            )
-                            .map_err(map_store_error)
-                    };
-                    let corrupt = matches!(result, Err(WriterActorError::StoreCorrupt));
-                    let _ = reply.send(result);
-                    if corrupt {
-                        return Err(WriterActorError::Store);
-                    }
-                }
                 WriterRequest::PassiveSourceCurrent { selection, reply } => {
                     if reply.is_closed() {
                         continue;
@@ -2139,20 +1977,6 @@ async fn run_writer(
                         return Err(WriterActorError::Store);
                     }
                 }
-                WriterRequest::CurrentObjectsForRead {
-                    cancelled,
-                    deadline,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = writer
-                        .current_objects_for_read(&cancelled, deadline)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
                 WriterRequest::ProjectCurrent { indexes, reply } => {
                     if reply.is_closed() {
                         continue;
@@ -2383,28 +2207,6 @@ async fn run_writer(
                         .ok_or(WriterActorError::Stopped)?
                         .session_import_contexts(after.as_deref(), limit)
                         .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::SearchSourcePrefixRoots {
-                    frontier,
-                    anchor,
-                    through,
-                    limit,
-                    deadline,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = if Instant::now() >= deadline {
-                        Ok(None)
-                    } else {
-                        writer
-                            .as_ref()
-                            .ok_or(WriterActorError::Stopped)?
-                            .search_source_prefix_roots(frontier, anchor, through, limit)
-                            .map_err(map_store_error)
-                    };
                     let _ = reply.send(result);
                 }
                 WriterRequest::SessionImportPrefixPage { request, reply } => {

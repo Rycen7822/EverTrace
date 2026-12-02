@@ -2,232 +2,46 @@
 
 use evertrace_domain::evidence::CaptureCompleteness;
 use evertrace_domain::query::{
-    AnswerShape, CountUnit, FacetParseStatus, LifecycleBoundary, Polarity, ProtectedFacet,
-    QueryError, QueryFacetSet, ScopeBoundary, SourceBoundary, StatementRole, TemporalMode,
-    TemporalOrdering, TemporalQualifier, valid_target_reference,
+    AnswerShape, LifecycleBoundary, Polarity, QueryError, QueryFacetSet, ScopeBoundary,
+    SourceBoundary, StatementRole, TemporalMode, TemporalOrdering, TemporalQualifier,
+    valid_target_reference,
 };
 use evertrace_domain::revision::RevisionId;
 
+pub(crate) mod detail;
 pub(crate) mod execution;
-mod production;
+pub(crate) mod expand;
 pub(crate) mod protection;
-pub(crate) mod read_context;
+pub(crate) mod query;
 mod resolution;
-mod retrieval;
 
-pub(crate) use production::{
-    NativeSearchRead, SearchStateSelection, SourceSequenceScope, TemporalPosition,
-    TemporalReadScope, evidence_source_role, exact_query_reference,
-};
-pub(crate) use resolution::{
-    CurrentRule, SemanticSearchResolution, checked_core_rule, current_rule_precondition,
-    resolve_scoped_rules, scoped_rule_semantics,
-};
-pub(crate) use retrieval::matches_packed_snippet;
+pub(crate) use resolution::scoped_rule_semantics;
 
-pub use production::{ProductionSearch, SearchError};
+pub use query::{ProductionSearch, SearchError};
 
 pub(crate) const ATOM_SUPERSEDES: &str = "atom_supersedes";
 
+pub(crate) fn evidence_source_role(
+    boundary: SourceBoundary,
+) -> Option<(evertrace_domain::evidence::SourceRole, &'static str)> {
+    use evertrace_domain::evidence::SourceRole;
+    Some(match boundary {
+        SourceBoundary::User => (SourceRole::User, "user"),
+        SourceBoundary::Assistant | SourceBoundary::AgentInferred => {
+            (SourceRole::Assistant, "assistant")
+        }
+        SourceBoundary::Tool => (SourceRole::Tool, "tool"),
+        SourceBoundary::Host => (SourceRole::Host, "host"),
+        SourceBoundary::Imported => (SourceRole::Imported, "imported"),
+        SourceBoundary::ProjectPolicy | SourceBoundary::ObjectiveEvidence => return None,
+    })
+}
+
 const FILTER_SEPARATOR: &str = "; filter ";
-
-pub(crate) fn exact_anchor_text<'a>(text: &str, facets: &'a QueryFacetSet) -> Option<&'a [String]> {
-    let anchors = facets.target_anchors.as_slice();
-    (!anchors.is_empty()
-        && anchors == facets.exact_identifiers
-        && facets.parse_status == FacetParseStatus::Complete
-        && text
-            .split_whitespace()
-            .eq(anchors.iter().map(String::as_str)))
-    .then_some(anchors)
-}
-
-pub(crate) fn closed_exact_anchors<'a>(
-    text: &str,
-    facets: &'a QueryFacetSet,
-) -> Option<&'a [String]> {
-    if facets.statement_role != StatementRole::Unknown
-        || facets.source_boundary.is_some()
-        || !facets.condition_literals.is_empty()
-        || !facets.explicit_exclusions.is_empty()
-    {
-        return None;
-    }
-    exact_anchor_text(text, facets)
-}
-
-/// A Count of explicit source coordinates is closed only when nothing requires a wider retrieval.
-pub(crate) fn exact_source_count_refs<'a>(
-    raw: &str,
-    text: &str,
-    facets: &'a QueryFacetSet,
-    protected: &std::collections::BTreeSet<ProtectedFacet>,
-) -> Option<&'a [String]> {
-    if facets.answer_shape != Some(AnswerShape::Count)
-        || facets.count_unit() != Some(CountUnit::SourceObservation)
-        || !facets.temporal_qualifiers.is_empty()
-        || facets.temporal_mode.has_temporal_predicate()
-    {
-        return None;
-    }
-    exact_source_refs(raw, text, facets, protected)
-}
-
-/// An exact source predicate filters named operands, not the rest of the source's history.
-pub(crate) fn exact_source_sequence_refs<'a>(
-    raw: &str,
-    text: &str,
-    facets: &'a QueryFacetSet,
-    protected: &std::collections::BTreeSet<ProtectedFacet>,
-) -> Option<&'a [String]> {
-    let [qualifier] = facets.temporal_qualifiers.as_slice() else {
-        return None;
-    };
-    qualifier.source_sequence_ref()?;
-    if !matches!(
-        facets.answer_shape,
-        Some(AnswerShape::SourceSnippet | AnswerShape::Timeline | AnswerShape::Latest)
-    ) || facets.source_boundary.is_some()
-        || facets.lifecycle_boundary == LifecycleBoundary::Terminal
-    {
-        return None;
-    }
-    exact_source_refs(raw, text, facets, protected)
-}
-
-pub(crate) fn exact_source_event_refs<'a>(
-    raw: &str,
-    text: &str,
-    facets: &'a QueryFacetSet,
-    protected: &std::collections::BTreeSet<ProtectedFacet>,
-) -> Option<&'a [String]> {
-    let [qualifier] = facets.temporal_qualifiers.as_slice() else {
-        return None;
-    };
-    if !facets.temporal_mode.has_temporal_predicate() || !qualifier.is_event_time() {
-        return None;
-    }
-    match facets.answer_shape {
-        Some(
-            AnswerShape::SourceSnippet
-            | AnswerShape::EntityList
-            | AnswerShape::Timeline
-            | AnswerShape::Latest,
-        ) => {}
-        Some(AnswerShape::Count) if facets.count_unit() == Some(CountUnit::SourceObservation) => {}
-        _ => return None,
-    }
-    closed_exact_anchors(text, facets)?;
-    exact_source_refs(raw, text, facets, protected)
-}
-
-fn exact_source_refs<'a>(
-    raw: &str,
-    text: &str,
-    facets: &'a QueryFacetSet,
-    protected: &std::collections::BTreeSet<ProtectedFacet>,
-) -> Option<&'a [String]> {
-    let targets = &facets.target_anchors;
-    (facets.parse_status == FacetParseStatus::Complete
-        && facets.statement_role == StatementRole::Unknown
-        && facets.polarity == Polarity::Positive
-        && facets.permits_evidence_surfaces()
-        && facets.record_states.is_none()
-        && facets.condition_literals.is_empty()
-        && facets.relation_requirements.is_empty()
-        && facets.explicit_exclusions.is_empty()
-        && protected.is_empty()
-        && raw == text
-        && !targets.is_empty()
-        && targets.iter().all(|id| source_target(id))
-        && facets
-            .exact_identifiers
-            .iter()
-            .all(|id| targets.contains(id))
-        && text
-            .split_whitespace()
-            .eq(targets.iter().map(String::as_str)))
-    .then_some(targets.as_slice())
-}
 
 pub(crate) fn unresolved_negation(facets: &QueryFacetSet) -> Option<&'static str> {
     (facets.polarity == Polarity::Negative && facets.explicit_exclusions.is_empty())
         .then_some("negative_without_exact_exclusion")
-}
-
-fn unverified_polarity(facets: &QueryFacetSet) -> bool {
-    matches!(facets.polarity, Polarity::Mixed | Polarity::Unknown)
-        && facets.explicit_exclusions.is_empty()
-}
-
-/// Literals are hard constraints on lexical answers, never on connecting witnesses.
-pub(crate) fn lexical_answer_literals(
-    facets: &QueryFacetSet,
-    hard_constraint_unverified: bool,
-) -> &[String] {
-    if hard_constraint_unverified
-        || !facets.relation_requirements.is_empty()
-        || matches!(
-            facets.answer_shape,
-            Some(AnswerShape::Latest | AnswerShape::TemporalComparison)
-        )
-    {
-        &[]
-    } else {
-        &facets.condition_literals
-    }
-}
-
-fn temporal_provenance_gap(qualifiers: &[TemporalQualifier]) -> &'static str {
-    if matches!(qualifiers, [qualifier] if qualifier.is_validity()) {
-        "validity_interval_unverified"
-    } else {
-        "event_clock_provenance_unverified"
-    }
-}
-
-/// Explicit temporal operands, with no remaining question text to use as lexical terms.
-pub(crate) fn nominated_time_refs<'a>(
-    text: &str,
-    facets: &'a QueryFacetSet,
-    protected: &std::collections::BTreeSet<ProtectedFacet>,
-) -> Option<&'a [String]> {
-    let targets = &facets.target_anchors;
-    let exact_validity = facets.temporal_mode.has_temporal_predicate()
-        && matches!(facets.temporal_qualifiers.as_slice(), [qualifier] if qualifier.is_validity())
-        && facets.parse_status == FacetParseStatus::Complete
-        && facets.polarity == Polarity::Positive
-        && facets.statement_role == StatementRole::Unknown
-        && facets.relation_requirements.is_empty()
-        && facets.explicit_exclusions.is_empty()
-        && !targets.is_empty()
-        && targets
-            .iter()
-            .all(|id| id.parse::<evertrace_domain::revision::RevisionId>().is_ok());
-    let exact = match facets.answer_shape {
-        Some(AnswerShape::TemporalComparison) => targets.len() == 2,
-        Some(AnswerShape::Timeline | AnswerShape::Latest) => {
-            exact_validity
-                || (!targets.is_empty()
-                    && evertrace_domain::query::requested_ordering(&facets.temporal_qualifiers)
-                        .is_some())
-        }
-        Some(AnswerShape::Count) => {
-            exact_validity && facets.count_unit() == Some(CountUnit::ObjectRevision)
-        }
-        _ => false,
-    };
-    (exact
-        && protected.is_empty()
-        && facets.condition_literals.is_empty()
-        && facets
-            .exact_identifiers
-            .iter()
-            .all(|id| targets.contains(id))
-        && text
-            .split_whitespace()
-            .eq(targets.iter().map(String::as_str)))
-    .then_some(targets.as_slice())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -380,132 +194,98 @@ pub(crate) const BINDING_EFFECT_RELATION: &str = "binding_to_scope_effect";
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkRelation {
-    TaskWorkstream(evertrace_domain::ids::TaskId),
-    WorkstreamEpisode(evertrace_domain::ids::WorkstreamId),
-    EpisodeAttempt(evertrace_domain::ids::WorkEpisodeId),
-    WorkstreamAttempt(evertrace_domain::ids::WorkstreamId),
-    Transition {
-        id: evertrace_domain::ids::WorktreeTransitionId,
-        version: Option<u32>,
-    },
-    OperationEffects(evertrace_domain::ids::OperationId, Option<u32>, bool),
-    OperationBinding(evertrace_domain::ids::OperationId),
-    ProcedureUsage(
-        evertrace_domain::revision::RevisionId,
-        ProcedureUsageRef,
-        Option<ProcedureUsageEvidence>,
-    ),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProcedureUsageRef {
-    Current(evertrace_domain::ids::ProcedureUsageId),
-    Exact(evertrace_domain::revision::RevisionId),
+    TaskWorkstream,
+    WorkstreamEpisode,
+    EpisodeAttempt,
+    WorkstreamAttempt,
+    Transition,
+    OperationEffects,
+    OperationBinding,
+    ProcedureUsage(Option<ProcedureUsageEvidenceKind>),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ProcedureOutcomeRef {
-    Current(evertrace_domain::ids::ResultEvidenceId),
-    Exact(RevisionId),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ProcedureUsageEvidence {
-    Negative(evertrace_domain::ids::ProcedureNegativeEvidenceId),
-    Outcome(ProcedureOutcomeRef),
-}
-
-impl ProcedureUsageEvidence {
-    pub(super) fn relation(self) -> &'static str {
-        match self {
-            Self::Negative(_) => evertrace_domain::query::USAGE_NEGATIVE_EVIDENCE_RELATION,
-            Self::Outcome(_) => evertrace_domain::query::USAGE_OUTCOME_RELATION,
-        }
-    }
+pub(crate) enum ProcedureUsageEvidenceKind {
+    Negative,
+    Outcome,
 }
 
 impl WorkRelation {
     pub(crate) fn procedure_usage(targets: &[String]) -> Result<Self, ()> {
-        use ProcedureUsageEvidence::{Negative, Outcome};
+        use evertrace_domain::ids::{
+            ProcedureNegativeEvidenceId, ProcedureUsageId, ResultEvidenceId,
+        };
         let (procedure, usage, evidence) = match targets {
             [procedure, usage] => (procedure, usage, None),
             [procedure, usage, evidence] => {
-                let evidence = if let Ok(id) = evidence.parse() {
-                    Negative(id)
-                } else if let Ok(id) = evidence.parse() {
-                    Outcome(ProcedureOutcomeRef::Current(id))
+                let kind = if evidence.parse::<ProcedureNegativeEvidenceId>().is_ok() {
+                    (ProcedureUsageEvidenceKind::Negative, false)
+                } else if evidence.parse::<ResultEvidenceId>().is_ok() {
+                    (ProcedureUsageEvidenceKind::Outcome, false)
+                } else if evidence.parse::<RevisionId>().is_ok() {
+                    (ProcedureUsageEvidenceKind::Outcome, true)
                 } else {
-                    Outcome(ProcedureOutcomeRef::Exact(
-                        evidence.parse().map_err(|_| ())?,
-                    ))
+                    return Err(());
                 };
-                (procedure, usage, Some(evidence))
+                (procedure, usage, Some(kind))
             }
             _ => return Err(()),
         };
-        let usage = if let Ok(id) = usage.parse() {
-            ProcedureUsageRef::Current(id)
-        } else {
+        if usage.parse::<ProcedureUsageId>().is_err() {
             // Historical Usage can link to the Result it recorded, not a current review or alias.
-            if matches!(
-                evidence,
-                Some(Negative(_) | Outcome(ProcedureOutcomeRef::Current(_)))
-            ) {
+            if matches!(evidence, Some((_, false))) {
                 return Err(());
             }
-            ProcedureUsageRef::Exact(usage.parse().map_err(|_| ())?)
-        };
-        Ok(Self::ProcedureUsage(
-            procedure.parse().map_err(|_| ())?,
-            usage,
-            evidence,
-        ))
+            usage.parse::<RevisionId>().map_err(|_| ())?;
+        }
+        procedure.parse::<RevisionId>().map_err(|_| ())?;
+        Ok(Self::ProcedureUsage(evidence.map(|(kind, _)| kind)))
     }
 
     fn single_operand<T: std::str::FromStr>(
         targets: &[String],
-        relation: impl FnOnce(T) -> Self,
+        relation: Self,
     ) -> Result<Self, ()> {
         let [target] = targets else { return Err(()) };
-        target.parse().map(relation).map_err(|_| ())
+        target.parse::<T>().map(|_| relation).map_err(|_| ())
     }
 
     pub(crate) fn parse(input: &str, targets: &[String]) -> Result<Option<Self>, ()> {
+        use evertrace_domain::ids::{
+            OperationId, TaskId, WorkEpisodeId, WorkstreamId, WorktreeTransitionId,
+        };
         let phrase = input.trim().trim_end_matches('?').trim_end();
         if phrase.eq_ignore_ascii_case("trace worktree transition snapshots") {
             let [operand] = targets else { return Err(()) };
-            let (id, version) = evertrace_domain::query::parse_transition_revision(operand)
-                .map(|(id, revision)| (id, Some(revision)))
-                .or_else(|| operand.parse().ok().map(|id| (id, None)))
-                .ok_or(())?;
-            return Ok(Some(Self::Transition { id, version }));
+            if evertrace_domain::query::parse_transition_revision(operand).is_none()
+                && operand.parse::<WorktreeTransitionId>().is_err()
+            {
+                return Err(());
+            }
+            return Ok(Some(Self::Transition));
         }
         if phrase.eq_ignore_ascii_case("trace operation effects") {
             let [operand] = targets else { return Err(()) };
-            return evertrace_domain::query::parse_operation_revision(operand)
-                .map(|(id, revision)| Self::OperationEffects(id, Some(revision), false))
-                .or_else(|| {
-                    operand
-                        .parse()
-                        .ok()
-                        .map(|id| Self::OperationEffects(id, None, true))
-                })
-                .map(Some)
-                .ok_or(());
+            if evertrace_domain::query::parse_operation_revision(operand).is_none()
+                && operand.parse::<OperationId>().is_err()
+            {
+                return Err(());
+            }
+            return Ok(Some(Self::OperationEffects));
         }
         if phrase.eq_ignore_ascii_case("trace procedure usage") {
             return Self::procedure_usage(targets).map(Some);
         }
         let relation = if phrase.eq_ignore_ascii_case("trace task workstreams") {
-            Self::single_operand(targets, Self::TaskWorkstream)?
+            Self::single_operand::<TaskId>(targets, Self::TaskWorkstream)?
         } else if phrase.eq_ignore_ascii_case("trace workstream episode") {
-            Self::single_operand(targets, Self::WorkstreamEpisode)?
+            Self::single_operand::<WorkstreamId>(targets, Self::WorkstreamEpisode)?
         } else if phrase.eq_ignore_ascii_case("trace episode attempt") {
-            Self::single_operand(targets, Self::EpisodeAttempt)?
+            Self::single_operand::<WorkEpisodeId>(targets, Self::EpisodeAttempt)?
         } else if phrase.eq_ignore_ascii_case("trace workstream attempt") {
-            Self::single_operand(targets, Self::WorkstreamAttempt)?
+            Self::single_operand::<WorkstreamId>(targets, Self::WorkstreamAttempt)?
         } else if phrase.eq_ignore_ascii_case("trace operation binding") {
-            Self::single_operand(targets, Self::OperationBinding)?
+            Self::single_operand::<OperationId>(targets, Self::OperationBinding)?
         } else {
             return Ok(None);
         };
@@ -514,31 +294,25 @@ impl WorkRelation {
 
     pub(crate) fn kinds(self) -> &'static [&'static str] {
         match self {
-            Self::TaskWorkstream(_) => &[TASK_WORKSTREAM_RELATION],
-            Self::WorkstreamEpisode(_) => &[WORKSTREAM_EPISODE_RELATION],
-            Self::EpisodeAttempt(_) => &[EPISODE_ATTEMPT_RELATION],
-            Self::WorkstreamAttempt(_) => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
-            Self::Transition { .. } => &read_context::LINEAGE_RELATIONS,
-            Self::OperationEffects(..) => &[OPERATION_EFFECT_RELATION],
-            Self::OperationBinding(_) => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
-            Self::ProcedureUsage(_, _, Some(ProcedureUsageEvidence::Negative(_))) => &[
+            Self::TaskWorkstream => &[TASK_WORKSTREAM_RELATION],
+            Self::WorkstreamEpisode => &[WORKSTREAM_EPISODE_RELATION],
+            Self::EpisodeAttempt => &[EPISODE_ATTEMPT_RELATION],
+            Self::WorkstreamAttempt => &[WORKSTREAM_EPISODE_RELATION, EPISODE_ATTEMPT_RELATION],
+            Self::Transition => &[
+                evertrace_domain::query::TRANSITION_FROM_SNAPSHOT,
+                evertrace_domain::query::TRANSITION_TO_SNAPSHOT,
+            ],
+            Self::OperationEffects => &[OPERATION_EFFECT_RELATION],
+            Self::OperationBinding => &[OPERATION_EFFECT_RELATION, BINDING_EFFECT_RELATION],
+            Self::ProcedureUsage(Some(ProcedureUsageEvidenceKind::Negative)) => &[
                 evertrace_domain::query::PROCEDURE_USAGE_RELATION,
                 evertrace_domain::query::USAGE_NEGATIVE_EVIDENCE_RELATION,
             ],
-            Self::ProcedureUsage(_, _, Some(ProcedureUsageEvidence::Outcome(_))) => &[
+            Self::ProcedureUsage(Some(ProcedureUsageEvidenceKind::Outcome)) => &[
                 evertrace_domain::query::PROCEDURE_USAGE_RELATION,
                 evertrace_domain::query::USAGE_OUTCOME_RELATION,
             ],
-            Self::ProcedureUsage(..) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
-        }
-    }
-
-    pub(crate) fn hops(self) -> u8 {
-        match self {
-            Self::WorkstreamAttempt(_)
-            | Self::OperationBinding(_)
-            | Self::ProcedureUsage(_, _, Some(_)) => 2,
-            _ => 1,
+            Self::ProcedureUsage(None) => &[evertrace_domain::query::PROCEDURE_USAGE_RELATION],
         }
     }
 }
@@ -557,56 +331,7 @@ fn source_target(reference: &str) -> bool {
     source_target_observation(reference).is_some()
 }
 
-pub(crate) fn reference_excluded(exclusions: &[String], reference: &str) -> bool {
-    exclusions.iter().any(|value| value == reference)
-        || evertrace_domain::evidence::EvidenceSurface::parse_candidate_ref(reference)
-            .is_some_and(|(source, _, _)| exclusions.contains(&source.to_string()))
-}
-
-/// Check named time and source replacement operands against their original archives.
-pub(crate) fn named_temporal_archive_sources(
-    facets: &QueryFacetSet,
-) -> std::collections::BTreeSet<String> {
-    let event_time = facets.parse_status == FacetParseStatus::Complete
-        && facets.polarity == Polarity::Positive
-        && facets.relation_requirements.is_empty()
-        && matches!(facets.temporal_qualifiers.as_slice(), [qualifier]
-            if qualifier.is_event_time() || matches!(qualifier,
-                TemporalQualifier::OrderBy { domain: TemporalOrdering::EventTime }));
-    if !event_time && read_context::source_bridge_targets(facets).is_none() {
-        return Default::default();
-    }
-    let mut sources = std::collections::BTreeSet::new();
-    for reference in &facets.target_anchors {
-        let Some(source) = source_target_observation(reference) else {
-            return Default::default();
-        };
-        // Exclude operands before reducing exact spans to archive roots.
-        if !reference_excluded(&facets.explicit_exclusions, reference) {
-            sources.insert(source.to_string());
-        }
-    }
-    sources
-}
-
-/// Ordinary MCP uses exact Atom revision operands for these coordinates.
-pub(crate) fn mcp_atom_temporal(qualifiers: &[TemporalQualifier], targets: &[String]) -> bool {
-    matches!(qualifiers, [qualifier] if qualifier.is_validity()
-        || (matches!(qualifier, TemporalQualifier::OrderBy { domain: TemporalOrdering::Supersession })
-            && targets.iter().all(|id| id.parse::<evertrace_domain::revision::RevisionId>().is_ok())))
-}
-
 pub(crate) type ExplicitTemporalQuery = (AnswerShape, TemporalMode, TemporalQualifier);
-
-pub(crate) fn source_sequence_coverage_bound(qualifier: &TemporalQualifier) -> Option<u64> {
-    match qualifier {
-        TemporalQualifier::SourceSequenceAtMost { sequence, .. } => Some(*sequence),
-        TemporalQualifier::SourceSequenceBefore { sequence, .. } => {
-            Some(sequence.saturating_sub(1))
-        }
-        _ => None,
-    }
-}
 
 /// Closed selectors over raw nominated operands. Date literals describe the query, never source clock evidence.
 pub(crate) fn explicit_temporal_query(
@@ -852,6 +577,3 @@ pub(crate) fn explicit_exact_slots(input: &str, targets: &[String]) -> Option<Ve
     }
     (!identifiers.is_empty()).then_some(identifiers)
 }
-
-#[cfg(test)]
-include!("tests.rs");

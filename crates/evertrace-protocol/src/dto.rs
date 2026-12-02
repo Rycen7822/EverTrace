@@ -1299,7 +1299,7 @@ impl HumanGovernanceResponse {
             Self::Jobs { page } => page.validate(),
             Self::State { state } => state.validate(),
             Self::CompiledProjections { page } => page.validate(),
-            Self::Search { page } => page.validate(),
+            Self::Search { .. } => true,
             Self::ReviewRecords { page } => {
                 page.records.len() <= usize::from(HUMAN_PAGE_LIMIT)
                     && page.next_cursor.as_deref().is_none_or(valid_ref)

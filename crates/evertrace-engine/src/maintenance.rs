@@ -3621,7 +3621,7 @@ impl BackgroundScheduler {
                                             crate::repository::RepositoryReadAuthority::observed(
                                                 report.as_ref(),
                                             );
-                                        match crate::search::read_context::check_source_access(
+                                        match crate::search::detail::check_source_access(
                                             &self.writer,
                                             &authority,
                                             &facts.rows,

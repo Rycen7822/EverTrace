@@ -1057,7 +1057,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     | HumanReadRequest::ReviewRecords { .. }
                                         => return Err(ErrorCode::Internal),
                                 HumanReadRequest::Search {query} => {
-                                    let page = human_governance.search(query).await.map_err(map_human_error)?;
+                                    let page = human_governance.search(*query).await.map_err(map_human_error)?;
                                     match page.cursor_conflict_frontier() {
                                         Some(current_frontier) => HumanGovernanceResponse::Conflict {
                                             current_frontier, current_revision_ref: None,

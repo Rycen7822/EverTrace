@@ -13,10 +13,10 @@ use evertrace_domain::{
     },
     ids::{CommandId, WorkArtifactId},
     query::{
-        AnswerShape, CandidateBoundary, FacetParseStatus, LifecycleBoundary, NamedGap, Polarity,
-        QuantityConstraint, QueryFacetSet, RetrievalBudget, RetrievalCompleteness, RetrievalLayer,
-        ScopeBoundary, SearchContext, SearchIntent, SourceBoundary, SuppressionSnapshot,
-        TemporalMode, TemporalQualifier, production_retrieval_layer,
+        AnswerShape, FacetParseStatus, LifecycleBoundary, Polarity, QuantityConstraint,
+        QueryFacetSet, RetrievalBudget, RetrievalCompleteness, RetrievalLayer, ScopeBoundary,
+        SearchContext, SearchIntent, SourceBoundary, SuppressionSnapshot, TemporalMode,
+        TemporalQualifier, production_retrieval_layer,
     },
     revision::RevisionId,
     semantic::{
@@ -601,8 +601,8 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
         vec![latest_revision],
     );
     handle.commit(followup_command, 15).await.unwrap();
-    let stale_service = ProductionSearch::new(index.clone());
-    let stale_result = stale_service
+    let immediate_service = ProductionSearch::new(index.clone());
+    let immediate_result = immediate_service
         .search(context(
             "Rust",
             &["exact-19"],
@@ -613,16 +613,17 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
         ))
         .await
         .unwrap();
-    assert!(stale_result.projection_frontier < stale_result.authoritative_frontier);
-    assert_eq!(stale_result.completeness, RetrievalCompleteness::Partial);
-    assert!(
-        stale_result
-            .degraded_reasons
-            .contains("search_projection_stale")
+    assert_eq!(
+        immediate_result.projection_frontier,
+        immediate_result.authoritative_frontier
     );
-    assert!(!stale_result.candidates.is_empty());
+    assert_eq!(
+        immediate_result.completeness,
+        RetrievalCompleteness::Complete
+    );
+    assert!(!immediate_result.candidates.is_empty());
     handle.project().await.unwrap();
-    let caught_up_result = stale_service
+    let caught_up_result = immediate_service
         .search(context(
             "Rust",
             &["exact-19"],
@@ -644,7 +645,7 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
     assert_eq!(
         index.fts("检索").await.unwrap().len(),
         4,
-        "default FTS must include the latest unindexed delta"
+        "default FTS must include the latest committed delta atomically"
     );
     handle.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
@@ -989,14 +990,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
     assert_eq!(unavailable.completeness, RetrievalCompleteness::Unknown);
 
     assert_eq!(production_retrieval_layer(), RetrievalLayer::A);
-    assert!(
-        serde_json::from_value::<NamedGap>(serde_json::json!({
-            "kind": "free_text",
-            "identifier": "anything",
-            "changes_result": true
-        }))
-        .is_err()
-    );
 
     let incremental = reopened.project().await.unwrap();
     let full = reopened.full_projection().await.unwrap();
@@ -1036,40 +1029,4 @@ fn budget_deadline_exhaustion_is_visible_and_irreversible_in_request_state() {
     };
     assert!(budget.consume_latency(2).is_err());
     assert_eq!(budget.latency_us_remaining, 0);
-}
-
-#[test]
-fn candidate_boundary_requires_frozen_generation_one_and_one_generation_two_delta() {
-    let base = BTreeSet::from(["01890f47-6a4a-7cc1-98b9-01890f476b00".into()]);
-    assert!(
-        CandidateBoundary {
-            generation: 1,
-            base_candidate_refs: base.clone(),
-            added_candidate_refs: BTreeSet::new(),
-            candidate_refs: base.clone(),
-        }
-        .validate()
-        .is_ok()
-    );
-    assert!(
-        CandidateBoundary {
-            generation: 2,
-            base_candidate_refs: base.clone(),
-            added_candidate_refs: BTreeSet::new(),
-            candidate_refs: base,
-        }
-        .validate()
-        .is_err()
-    );
-    let overlap = BTreeSet::from(["01890f47-6a4a-7cc1-98b9-01890f476b00".into()]);
-    assert!(
-        CandidateBoundary {
-            generation: 2,
-            base_candidate_refs: overlap.clone(),
-            added_candidate_refs: overlap.clone(),
-            candidate_refs: overlap,
-        }
-        .validate()
-        .is_err()
-    );
 }

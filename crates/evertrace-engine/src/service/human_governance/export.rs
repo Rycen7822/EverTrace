@@ -1,5 +1,4 @@
 use super::*;
-use crate::search::read_context::LiveEpisodeRead;
 use evertrace_capture::confined_read::ConfinedRoot;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -89,44 +88,6 @@ type ExportResult<T> = Result<T, Failure>;
 struct Selection {
     rows: Vec<ObjectRow>,
     dependencies: BTreeMap<String, Vec<ObjectRow>>,
-}
-
-pub(super) struct SearchReadIndex<'a> {
-    references: BTreeMap<&'a str, Vec<&'a ObjectRow>>,
-    pub(super) live_episode: Option<LiveEpisodeRead>,
-}
-
-impl<'a> std::ops::Deref for SearchReadIndex<'a> {
-    type Target = BTreeMap<&'a str, Vec<&'a ObjectRow>>;
-    fn deref(&self) -> &Self::Target {
-        &self.references
-    }
-}
-
-impl<'a> SearchReadIndex<'a> {
-    pub(super) fn new(
-        snapshot: &'a ProjectionSnapshot,
-        facets: &evertrace_domain::query::QueryFacetSet,
-        selection: evertrace_domain::query::MemoryScopeSelection,
-        deadline: Instant,
-    ) -> ExportResult<Self> {
-        let references = presentation_index(snapshot, deadline)?;
-        let live_episode =
-            LiveEpisodeRead::for_relation(snapshot, &references, facets, selection, deadline);
-        Ok(Self {
-            references,
-            live_episode,
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ReadUse<'a> {
-    Detail,
-    Search(
-        Option<&'a LiveEpisodeRead>,
-        Option<&'a BTreeMap<&'a str, bool>>,
-    ),
 }
 
 impl HumanGovernanceService {
@@ -400,7 +361,7 @@ impl HumanGovernanceService {
             Some(report) => report.read().await.clone(),
             None => None,
         };
-        crate::search::read_context::check_source_access_split(
+        crate::search::detail::check_source_access_split(
             &self.writer,
             &crate::repository::RepositoryReadAuthority::retained(report.as_ref()),
             all_rows,
@@ -438,79 +399,13 @@ impl HumanGovernanceService {
         index: &BTreeMap<&str, Vec<&ObjectRow>>,
         deadline: Instant,
     ) -> Result<(), Failure> {
-        self.readable_with_dependencies(snapshot, row, index, ReadUse::Detail, deadline)
-            .await
-    }
-
-    pub(super) async fn readable_search_row(
-        &self,
-        snapshot: &ProjectionSnapshot,
-        row: &ObjectRow,
-        index: &SearchReadIndex<'_>,
-        sources: Option<&BTreeMap<&str, bool>>,
-        deadline: Instant,
-    ) -> Result<(), Failure> {
-        let live = index
-            .live_episode
-            .as_ref()
-            .filter(|proof| proof.contains(row));
-        self.readable_with_dependencies(
-            snapshot,
-            row,
-            index,
-            ReadUse::Search(live, sources),
-            deadline,
-        )
-        .await
-    }
-
-    async fn readable_with_dependencies(
-        &self,
-        snapshot: &ProjectionSnapshot,
-        row: &ObjectRow,
-        index: &BTreeMap<&str, Vec<&ObjectRow>>,
-        purpose: ReadUse<'_>,
-        deadline: Instant,
-    ) -> Result<(), Failure> {
-        let for_search = matches!(purpose, ReadUse::Search(..));
-        let (live_episode, sources) = match purpose {
-            ReadUse::Search(live, sources) => (live, sources),
-            ReadUse::Detail => (None, None),
-        };
         let mut charged = BTreeSet::new();
         let mut remaining = MAX_METADATA_BYTES;
         charge_metadata(row, &mut charged, &mut remaining, deadline)?;
         let payload = decode(row)?;
-        let mut root = row.clone();
-        use crate::search::read_context::{
-            independent_search_member, structural_work_search_fact,
-            validate_search_workstream_links,
-        };
-        let member_task = if for_search
-            && (live_episode.is_some()
-                || independent_search_member(row, &payload, index).map_err(|_| Failure::Corrupt)?)
-        {
-            // Only authorization coordinates change; the original Task and all its roots stay in the closure.
-            root.task_id.take()
-        } else {
-            None
-        };
-        let references = |row: &ObjectRow, payload: &JournalPayload| {
-            if for_search && let JournalPayload::WorkstreamRecorded(work) = payload {
-                validate_search_workstream_links(work, index).map_err(|_| Failure::Denied)?;
-            }
-            review_dependencies(index, row, payload)
-        };
-        let mut pending = references(row, &payload)?;
-        if let Some(live) = live_episode {
-            pending.extend(
-                live.sources
-                    .as_ref()
-                    .ok_or(Failure::Denied)?
-                    .iter()
-                    .cloned(),
-            );
-        }
+        let references =
+            |row: &ObjectRow, payload: &JournalPayload| review_dependencies(index, row, payload);
+        let pending = references(row, &payload)?;
         let dependencies = collect_dependencies(
             index,
             pending,
@@ -518,25 +413,16 @@ impl HumanGovernanceService {
             &mut remaining,
             deadline,
             references,
-            |row, payload| {
-                member_task.as_deref().is_some_and(|task| {
-                    structural_work_search_fact(
-                        task,
-                        row,
-                        payload,
-                        live_episode.is_some_and(|live| row.row_id == live.workstream_row),
-                    )
-                })
-            },
+            |_, _| false,
         )?;
         self.selected_access(
             snapshot,
             &Selection {
-                rows: vec![root],
+                rows: vec![row.clone()],
                 dependencies,
             },
-            sources,
-            for_search.then_some(index),
+            None,
+            None,
             deadline,
         )
         .await

@@ -1,35 +1,26 @@
 //! Request-local interpretation of readable canonical semantic revisions.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Instant,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_codex::CodexCapabilities;
 use evertrace_domain::{
     error::ErrorCode,
-    ids::RepositoryId,
-    query::{RetrievalBudget, SearchContext},
+    query::RetrievalBudget,
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, CoreScopeIdentity, DescriptiveResolutionState, EpistemicStatus,
-        L3CoreProjection, NormativeKey, NormativeResolutionState, ProposalAcceptanceAuthority,
-        SemanticResolution,
+        Atom, AtomAuthority, CoreScopeIdentity, L3CoreProjection, NormativeKey,
+        NormativeResolutionState, ProposalAcceptanceAuthority, SemanticResolution,
     },
 };
 use evertrace_store::{
-    JournalPayload, ObjectRow, ProjectionSnapshot, SearchHardFilter, SearchIndex,
-    SemanticCurrentView, projections::StoredFieldsContext, search::RelationDirection,
+    JournalPayload, ObjectRow, SearchHardFilter, SearchIndex, projections::StoredFieldsContext,
+    search::RelationDirection,
 };
 
-use crate::semantic::{
-    CurrentPolicyBinding, DescriptiveFactResolver, NormativeInstructionResolver, ResolverContext,
-    descriptive_applicable, normative_precondition, scope_applies,
-};
+use crate::semantic::{CurrentPolicyBinding, ResolverContext, normative_precondition};
 
-use super::{ATOM_SUPERSEDES, SearchError, read_context::SearchReadAccess};
+use super::{ATOM_SUPERSEDES, SearchError, detail::SearchReadAccess};
 
 pub(crate) struct SemanticSearchResolution {
-    pub frontier: u64,
     pub states: BTreeMap<String, SemanticResolution>,
     pub(crate) inherited_global_constraints: BTreeSet<String>,
     pub(crate) core_members: BTreeMap<String, (CoreScopeIdentity, RevisionId)>,
@@ -37,140 +28,6 @@ pub(crate) struct SemanticSearchResolution {
 }
 
 impl SemanticSearchResolution {
-    #[allow(clippy::too_many_arguments)]
-    pub async fn for_human_read<F>(
-        snapshot: &ProjectionSnapshot,
-        readable: &BTreeSet<String>,
-        index: &BTreeMap<&str, Vec<&ObjectRow>>,
-        query: &SearchContext,
-        report: Option<&CodexCapabilities>,
-        now_us: i64,
-        deadline: Instant,
-        check_pruned_source: impl Fn(&str) -> F + Send,
-    ) -> Result<(Self, BTreeSet<String>, Option<RepositoryId>), SearchError>
-    where
-        F: Future<Output = bool> + Send,
-    {
-        let view = SemanticCurrentView::from_snapshot(snapshot)?;
-        let CoreReadState {
-            unavailable: unavailable_core_revisions,
-            global,
-            checks: mut dependencies,
-        } = core_read_state(snapshot, readable, index, deadline, check_pruned_source).await?;
-        // A human read has no managed execution binding. Unknown phase/verifier
-        // fields stay absent rather than borrowing another session's state.
-        let mut context = ResolverContext {
-            task_id: query.task_id,
-            repository_instance_id: query.repository_id.or_else(|| {
-                query
-                    .worktree_id
-                    .and_then(|id| crate::service::active_worktree_repository(snapshot, id))
-            }),
-            worktree_instance_id: query.worktree_id,
-            now_us,
-            globally_supported_revisions: snapshot
-                .data_rows()
-                .filter(|row| {
-                    row.object_kind.as_deref() == Some("atom_revision")
-                        && row.support_state.as_deref() == Some("valid")
-                })
-                .filter_map(|row| row.current_revision_id.as_deref()?.parse().ok())
-                .collect(),
-            unavailable_core_revisions,
-            ..ResolverContext::default()
-        };
-        let atoms = view
-            .atoms
-            .values()
-            .filter(|atom| readable.contains(&atom.revision_id.to_string()))
-            .cloned()
-            .collect::<Vec<_>>();
-        if let Some(report) = report
-            && let Some(evidence) = report.current_project_policy_evidence()
-        {
-            for atom in &atoms {
-                context
-                    .current_policy_bindings
-                    .extend(current_policy_binding(
-                        atom,
-                        report,
-                        &evidence,
-                        |reference| match index.get(reference)?.as_slice() {
-                            [row] => Some(*row),
-                            _ => None,
-                        },
-                    ));
-            }
-        }
-        // An unreturned rule can still shadow a returned one. Its source
-        // permission is part of this interpretation and must be rechecked too.
-        dependencies.extend(atoms.iter().map(|atom| atom.revision_id.to_string()));
-        let (normative_atoms, descriptive_atoms): (Vec<_>, Vec<_>) =
-            atoms.into_iter().partition(|atom| atom.kind.is_normative());
-        let normative = NormativeInstructionResolver.resolve(&normative_atoms, &context);
-        let descriptive = DescriptiveFactResolver.resolve(&descriptive_atoms, &context);
-        let mut states = BTreeMap::new();
-        let mut incomplete = false;
-        for resolution in normative {
-            if matches!(
-                resolution.state,
-                NormativeResolutionState::ApplicabilityUnknown
-                    | NormativeResolutionState::SupportUnavailable
-            ) && view
-                .atom_revisions
-                .get(&resolution.revision_id)
-                .is_some_and(|atom| scope_applies(&atom.scope, &context))
-            {
-                incomplete = true;
-            }
-            states.insert(
-                resolution.revision_id.to_string(),
-                SemanticResolution::Normative(resolution.state),
-            );
-        }
-        for resolution in descriptive {
-            states.insert(
-                resolution.revision_id.to_string(),
-                SemanticResolution::Descriptive(resolution.state),
-            );
-        }
-        // A readable predecessor is historical, never the current active rule.
-        for atom in view.atom_revisions.values() {
-            if !readable.contains(&atom.revision_id.to_string()) {
-                continue;
-            }
-            states
-                .entry(atom.revision_id.to_string())
-                .or_insert_with(|| {
-                    if atom.kind.is_normative() {
-                        SemanticResolution::Normative(NormativeResolutionState::Shadowed)
-                    } else {
-                        SemanticResolution::Descriptive(DescriptiveResolutionState::Underdetermined)
-                    }
-                });
-        }
-        let inherited_global_constraints = global
-            .into_iter()
-            .filter(|id| {
-                states.get(id)
-                    == Some(&SemanticResolution::Normative(
-                        NormativeResolutionState::Active,
-                    ))
-            })
-            .collect();
-        Ok((
-            Self {
-                frontier: snapshot.frontier,
-                states,
-                inherited_global_constraints,
-                core_members: BTreeMap::new(),
-                incomplete,
-            },
-            dependencies,
-            context.repository_instance_id,
-        ))
-    }
-
     pub fn active_references(&self) -> Vec<String> {
         self.states
             .iter()
@@ -180,102 +37,6 @@ impl SemanticSearchResolution {
             .map(|(reference, _)| reference.clone())
             .collect()
     }
-}
-
-#[derive(Default)]
-struct CoreReadState {
-    unavailable: BTreeSet<RevisionId>,
-    global: BTreeSet<String>,
-    checks: BTreeSet<String>,
-}
-
-async fn core_read_state<F>(
-    snapshot: &ProjectionSnapshot,
-    readable: &BTreeSet<String>,
-    index: &BTreeMap<&str, Vec<&ObjectRow>>,
-    deadline: Instant,
-    check_pruned_source: impl Fn(&str) -> F + Send,
-) -> Result<CoreReadState, SearchError>
-where
-    F: Future<Output = bool> + Send,
-{
-    let mut members = BTreeMap::new();
-    let mut state = CoreReadState::default();
-    for row in snapshot
-        .data_rows()
-        .filter(|row| row.object_kind.as_deref() == Some("core_membership"))
-    {
-        if Instant::now() >= deadline {
-            return Err(SearchError::Unsupported);
-        }
-        let JournalPayload::CoreMembershipRecorded(member) = decode(row)? else {
-            return Err(SearchError::Corrupt);
-        };
-        if readable.contains(&member.atom_revision_id.to_string()) {
-            state.unavailable.insert(member.atom_revision_id);
-            members.insert(member.membership_revision_id, member);
-        }
-    }
-    for row in snapshot
-        .data_rows()
-        .filter(|row| row.object_kind.as_deref() == Some("l3_core_projection"))
-    {
-        let projection =
-            evertrace_store::projections::l3_core_projection(row)?.ok_or(SearchError::Corrupt)?;
-        'candidates: for revision in projection.active_membership_revision_ids {
-            if Instant::now() >= deadline {
-                return Err(SearchError::Unsupported);
-            }
-            let Some(member) = members.get(&revision) else {
-                continue;
-            };
-            // The compiler chooses current, conflict-free memberships with valid support; the request
-            // still needs present and readable contract, authorization, and acknowledgement sources.
-            if !member.active
-                || member.scope_identity != projection.scope_identity
-                || projection
-                    .atom_revision_ids
-                    .binary_search(&member.atom_revision_id)
-                    .is_err()
-            {
-                return Err(SearchError::Corrupt);
-            }
-            let mut required = vec![
-                revision.to_string(),
-                member.support_contract_ref.to_string(),
-            ];
-            let mut sources = BTreeSet::new();
-            for authorization in &member.authorization_revision_refs {
-                let authorization = authorization.to_string();
-                let Some([row]) = index.get(authorization.as_str()).map(Vec::as_slice) else {
-                    continue 'candidates;
-                };
-                let JournalPayload::RevisionProposalRecorded(proposal) = decode(row)? else {
-                    return Err(SearchError::Corrupt);
-                };
-                let Some(acceptance) = proposal.acceptance else {
-                    continue 'candidates;
-                };
-                required.push(authorization);
-                sources.insert(acceptance_source(&acceptance.authority_basis).to_string());
-            }
-            if !required.iter().all(|id| readable.contains(id)) {
-                continue;
-            }
-            for source in &sources {
-                if !readable.contains(source) && !check_pruned_source(source).await {
-                    continue 'candidates;
-                }
-            }
-            state.unavailable.remove(&member.atom_revision_id);
-            state.checks.extend(required);
-            state.checks.extend(sources);
-            if member.scope_identity == CoreScopeIdentity::Global {
-                state.global.insert(member.atom_revision_id.to_string());
-            }
-        }
-    }
-    Ok(state)
 }
 
 pub(super) fn acceptance_source(
@@ -408,7 +169,6 @@ pub(crate) async fn scoped_rule_semantics(
     report: Option<&tokio::sync::RwLock<Option<CodexCapabilities>>>,
 ) -> SemanticSearchResolution {
     let mut semantics = SemanticSearchResolution {
-        frontier: access.frontier,
         states: BTreeMap::new(),
         inherited_global_constraints: BTreeSet::new(),
         core_members: BTreeMap::new(),
@@ -1022,42 +782,4 @@ async fn apply_explicit_rule_updates(
         }
     }
     incomplete
-}
-
-pub(super) fn supported_current_atom(
-    checked: &evertrace_store::projections::StoredFieldsContext,
-    query: &SearchContext,
-    now_us: i64,
-) -> bool {
-    let Some(row) = checked
-        .selected
-        .as_ref()
-        .filter(|row| row.epistemic.as_deref() == Some("supported"))
-    else {
-        return false;
-    };
-    let Ok(JournalPayload::AtomRecorded(atom)) = decode(row) else {
-        return false;
-    };
-    let mut context = ResolverContext {
-        task_id: query.task_id,
-        repository_instance_id: query.repository_id,
-        worktree_instance_id: query.worktree_id,
-        now_us,
-        ..ResolverContext::default()
-    };
-    if row.support_state.as_deref() == Some("valid") && checked.current_support_validation.is_some()
-    {
-        context
-            .globally_supported_revisions
-            .insert(atom.revision_id);
-    }
-    atom.epistemic_status == EpistemicStatus::Supported && descriptive_applicable(&atom, &context)
-}
-
-pub(super) fn active_rule(candidate: &evertrace_domain::query::SearchCandidate) -> bool {
-    candidate.semantic_resolution
-        == Some(SemanticResolution::Normative(
-            NormativeResolutionState::Active,
-        ))
 }
