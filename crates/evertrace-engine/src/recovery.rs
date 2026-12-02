@@ -6,45 +6,11 @@ use thiserror::Error;
 
 pub const RECOVERY_ALGORITHM_REVISION: &str = "s16_recovery_v1";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostCanaryDiagnostic {
-    pub status: HostCanaryStatus,
-    pub native_delivery_observed: bool,
-    pub mcp_claim_consumed: bool,
-    pub capture_receipt_observed: bool,
-}
+pub use evertrace_protocol::dto::{HostCanaryDiagnostic, HostCanaryStatus, RegisteredHostInfo};
 
-impl HostCanaryDiagnostic {
-    /// This proves only the observed delivery and binding mechanisms, never
-    /// CaptureComplete, unique execution lanes, recovery, policy or @due.
-    pub fn installed_path_observed(&self) -> bool {
-        self.status == HostCanaryStatus::Observed
-            && self.native_delivery_observed
-            && self.mcp_claim_consumed
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostCanaryStatus {
-    NotRun,
-    Running,
-    Unavailable,
-    BudgetExceeded,
-    EvidenceMissing,
-    TimedOut,
-    IdentityChanged,
-    Interrupted,
-    Observed,
-}
 pub struct HostCanaryRequest {
     pub host_executable: String,
     pub host_config: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RegisteredHostInfo {
-    pub host_id: String,
-    pub label: String,
-    pub wiring_verified: bool,
 }
 
 const REGISTERED_CODEX_HOST_ID: &str = "codex_installed";

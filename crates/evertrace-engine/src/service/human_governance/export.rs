@@ -19,47 +19,10 @@ use evertrace_store::projections::{
 const MAX_OUTPUT_BYTES: u64 = 160 * 1024 * 1024;
 const EXPORT_DEADLINE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug)]
-pub struct HumanExportSelection {
-    pub object_ref: String,
-    pub expected_revision_ref: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HumanExportStatus {
-    Published,
-    PublicationUncertain,
-    Conflict,
-    Denied,
-    Failed,
-}
-
-#[derive(Clone, Debug)]
-pub struct HumanExportResult {
-    pub status: HumanExportStatus,
-    pub path: Option<String>,
-    pub frontier: u64,
-    pub object_count: u16,
-    pub total_bytes: u64,
-    pub reason: Option<&'static str>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanExportFileEntry {
-    pub file_name: String,
-    pub size_bytes: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanExportDownloadResult {
-    pub export_id: String,
-    pub files: Vec<HumanExportFileEntry>,
-    pub file_name: Option<String>,
-    pub offset: u64,
-    pub total_bytes: u64,
-    pub bytes: Vec<u8>,
-    pub has_more: bool,
-}
+pub use evertrace_protocol::dto::{
+    HumanExportDownloadResult, HumanExportFileEntry, HumanExportResult, HumanExportSelection,
+    HumanExportStatus,
+};
 
 pub const EXPORT_DOWNLOAD_MAX_CHUNK: u32 = 262_144;
 
@@ -96,6 +59,7 @@ impl HumanGovernanceService {
         let mut result = HumanExportResult {
             status: HumanExportStatus::Failed,
             path: None,
+            export_id: None,
             frontier: 0,
             object_count: 0,
             total_bytes: 0,
@@ -108,13 +72,16 @@ impl HumanGovernanceService {
                 Failure::Denied => HumanExportStatus::Denied,
                 _ => HumanExportStatus::Failed,
             };
-            result.reason = Some(match failure {
-                Failure::Conflict => "selected_content_changed",
-                Failure::Denied => "content_read_denied",
-                Failure::Limit => "export_budget_exceeded",
-                Failure::Corrupt => "protected_content_unavailable_or_corrupt",
-                Failure::Io => "export_filesystem_failure",
-            });
+            result.reason = Some(
+                match failure {
+                    Failure::Conflict => "selected_content_changed",
+                    Failure::Denied => "content_read_denied",
+                    Failure::Limit => "export_budget_exceeded",
+                    Failure::Corrupt => "protected_content_unavailable_or_corrupt",
+                    Failure::Io => "export_filesystem_failure",
+                }
+                .into(),
+            );
         }
         result
     }
@@ -157,13 +124,17 @@ impl HumanGovernanceService {
         let publication = tokio::task::spawn_blocking(move || stage.publish(deadline))
             .await
             .map_err(|_| Failure::Io)??;
+        result.export_id = Path::new(&publication.0)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
         result.path = Some(publication.0);
         result.status = if publication.1 {
             HumanExportStatus::Published
         } else {
             HumanExportStatus::PublicationUncertain
         };
-        result.reason = (!publication.1).then_some("publication_durability_unconfirmed");
+        result.reason = (!publication.1).then(|| "publication_durability_unconfirmed".into());
         Ok(())
     }
 
@@ -219,7 +190,7 @@ impl HumanGovernanceService {
                     file_name: None,
                     offset: 0,
                     total_bytes: 0,
-                    bytes: Vec::new(),
+                    data_base64: String::new(),
                     has_more: false,
                 });
             };
@@ -247,7 +218,7 @@ impl HumanGovernanceService {
                     file_name: Some(name),
                     offset,
                     total_bytes,
-                    bytes: Vec::new(),
+                    data_base64: String::new(),
                     has_more: false,
                 });
             }
@@ -265,7 +236,7 @@ impl HumanGovernanceService {
                 file_name: Some(name),
                 offset,
                 total_bytes,
-                bytes: buffer,
+                data_base64: evertrace_protocol::dto::encode_base64(&buffer),
                 has_more: end < total_bytes,
             })
         })

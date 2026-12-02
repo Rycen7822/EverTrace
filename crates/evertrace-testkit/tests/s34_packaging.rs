@@ -3233,7 +3233,6 @@ async fn doctor_reads_current_state_and_only_cli_refresh_runs_the_selected_host(
             .any(|check| check.name == "fts_metadata"
                 && check.state == evertrace_protocol::dto::HumanDiagnosticState::Checked)
     );
-    assert!(system_response.validate());
     let encoded = evertrace_protocol::frame::canonical_json(&system_response).unwrap();
     assert!(encoded.len() < 16 * 1024);
     let mut small_frame = Vec::new();

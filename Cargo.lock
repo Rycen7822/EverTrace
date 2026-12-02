@@ -225,6 +225,7 @@ dependencies = [
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
+ "evertrace-protocol",
  "evertrace-store",
  "reqwest",
  "rustix",

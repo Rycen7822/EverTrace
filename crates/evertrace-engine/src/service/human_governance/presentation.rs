@@ -7,32 +7,7 @@ use crate::semantic::{
 };
 use evertrace_domain::semantic::{CoreMembershipProposalPayload, ProposalPayload};
 
-#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum HumanSemanticContent {
-    Digest(Box<evertrace_domain::semantic::SemanticDigest>),
-    Atom(Box<evertrace_domain::semantic::Atom>),
-    Procedure(Box<evertrace_domain::procedure::ProcedureRevision>),
-    CoreMembership(Box<evertrace_domain::semantic::CoreMembership>),
-}
-
-pub use evertrace_domain::query::HumanContentState;
-
-#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanSemanticDetail {
-    pub object_ref: Option<String>,
-    pub revision_ref: Option<String>,
-    pub state: HumanContentState,
-    pub preview: Option<String>,
-    pub original_bytes: u64,
-    pub content: Option<HumanSemanticContent>,
-}
+pub use evertrace_protocol::dto::{HumanContentState, HumanSemanticContent, HumanSemanticDetail};
 
 #[derive(Default)]
 pub struct WebProposalReview {

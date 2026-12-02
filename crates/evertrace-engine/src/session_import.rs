@@ -64,23 +64,8 @@ pub enum SessionCatalogError {
     Changed,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SessionImportAdminAction {
-    QueueImport,
-    RevokeAccess,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SessionImportAdminOutcome {
-    Queued,
-    Revoked,
-    NoDelta,
-    Partial {
-        changed: u32,
-        unavailable: u32,
-        remaining: u32,
-    },
-}
+pub use evertrace_protocol::command::SessionImportAdminAction;
+pub use evertrace_protocol::response::SessionImportAdminResponse as SessionImportAdminOutcome;
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SessionImportServiceError {

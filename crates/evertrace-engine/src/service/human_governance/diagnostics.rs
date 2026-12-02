@@ -8,45 +8,9 @@ use evertrace_capture::{ConfinedRoot, RuntimeSnapshot};
 use evertrace_domain::{config::EffectiveConfig, evidence::hex};
 use evertrace_store::{JobStatus, NativeDiagnostics, RuntimeSchedulerView};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HumanDiagnosticState {
-    Checked,
-    Unavailable,
-    Inconsistent,
-    NotChecked,
-    NotRun,
-    Disabled,
-    Exhausted,
-    Historical,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanDiagnosticCheck {
-    /// Closed, payload-free check name; never a filesystem name or user string.
-    pub name: &'static str,
-    pub state: HumanDiagnosticState,
-    pub count: Option<u64>,
-    pub limit: Option<u64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanTableDiagnostic {
-    pub schema_matches: Option<bool>,
-    pub version: Option<u64>,
-    pub checkpoint: Option<u64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanDiagnostics {
-    pub config_version: u32,
-    pub algorithm_revision: u32,
-    pub config_hash: String,
-    pub observed_at_us: i64,
-    /// journal, objects, relations, search, in that fixed order.
-    pub tables: Vec<HumanTableDiagnostic>,
-    pub checks: Vec<HumanDiagnosticCheck>,
-    pub host: Option<crate::HostCanaryDiagnostic>,
-}
+pub use evertrace_protocol::dto::{
+    HumanDiagnosticCheck, HumanDiagnosticState, HumanDiagnostics, HumanTableDiagnostic,
+};
 
 pub(super) fn compile(
     config: &EffectiveConfig,
@@ -61,9 +25,9 @@ pub(super) fn compile(
         .and_then(|value| i64::try_from(value.as_micros()).ok())
         .unwrap_or(0);
     let mut checks = Vec::new();
-    let mut add = |name, state, count, limit| {
+    let mut add = |name: &str, state, count, limit| {
         checks.push(HumanDiagnosticCheck {
-            name,
+            name: name.into(),
             state,
             count,
             limit,

@@ -7,9 +7,19 @@ pub use crate::semantic::human_acceptance::{HumanActionOutcome, HumanGovernanceE
 mod diagnostics;
 mod export;
 mod presentation;
+mod review;
 mod searching;
 pub use diagnostics::{
     HumanDiagnosticCheck, HumanDiagnosticState, HumanDiagnostics, HumanTableDiagnostic,
+};
+pub use evertrace_protocol::dto::{
+    DeletionPreviewStatus, HumanCompetingDetail, HumanForgetPreview, HumanJobState,
+    HumanJobTerminalReason, HumanProposalMetadata as HumanProposalSummary, HumanProposalReview,
+    HumanRepositoryPurgePreview, NegativeReviewDecision as HumanNegativeDecision,
+    NegativeReviewEvidence as HumanNegativeReviewEvidence, NegativeReviewEvidenceChoice,
+    RepositoryAccessAction as HumanRepositoryAccessAction, RepositoryAccessEntry,
+    RepositoryAccessWorktree, RepositoryInventoryRef, WebManagementOutcomeQuery,
+    WebManagementOutcomeResult,
 };
 pub use export::{
     EXPORT_DOWNLOAD_MAX_CHUNK, HumanExportDownloadFailure, HumanExportDownloadResult,
@@ -34,10 +44,10 @@ use evertrace_domain::{
         SourceObservationId, WorktreeId,
     },
     procedure::{
-        ProcedureNegativeReviewEvent, ProcedureNegativeReviewStatus, ProcedurePublicationState,
-        ProcedureStateEvent, ProcedureStateReason,
+        ProcedureNegativeReviewEvent, ProcedurePublicationState, ProcedureStateEvent,
+        ProcedureStateReason,
     },
-    purge::{ObjectDeletionTarget, ObjectReauthorizationRef, RepositoryPurgeBlocker},
+    purge::{ObjectDeletionTarget, ObjectReauthorizationRef},
     revision::RevisionId,
     semantic::{
         AtomProposalPayload, ProcedureProposalPayload, ProposalCreatedBy, ProposalEligibility,
@@ -89,114 +99,6 @@ const COMPETING_ACTION_UNAVAILABLE: HumanActionOutcome = HumanActionOutcome::Una
 };
 const COMPETING_GROUP_KIND: &str = "competing_attempt_group";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HumanJobState {
-    Queued,
-    Leased,
-    Succeeded,
-    Failed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HumanJobTerminalReason {
-    Completed,
-    StaleGeneration,
-    BudgetExhausted,
-    SourceUnavailable,
-    Unsupported,
-    SourceReplaced,
-    Revoked,
-    IntegrityFailure,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanNegativeReviewEvidence {
-    pub review_revision_id: RevisionId,
-    pub status: ProcedureNegativeReviewStatus,
-    pub choices: Vec<(HumanNegativeDecision, Vec<RevisionId>)>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanProposalSummary {
-    pub proposal_id: RevisionProposalId,
-    pub current_revision_id: RevisionId,
-    pub fingerprint: String,
-    pub target_kind: ProposalTargetKind,
-    pub target_id: Option<ProposalTargetId>,
-    pub operation: ProposalOperation,
-    pub base_revision_id: Option<RevisionId>,
-    pub source_cohort_refs: Vec<String>,
-    pub eligibility: ProposalEligibility,
-    pub status: ProposalStatus,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanProposalReview {
-    pub proposal: Box<RevisionProposal>,
-    pub plain_accept_eligible: bool,
-    pub merge_and_accept_eligible: bool,
-    pub reauthorization: Option<ObjectReauthorizationRef>,
-    pub capability_coverage: Option<evertrace_domain::inventory::CapabilityCoverageSummary>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanCompetingDetail {
-    pub expected_group_revision_id: RevisionId,
-    pub eligible_attempt_ids: Vec<AttemptId>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanForgetPreview {
-    pub target: ObjectDeletionTarget,
-    pub current_revision_id: RevisionId,
-    pub exact_revision_ids: Vec<RevisionId>,
-    pub deletion_generation: u64,
-    pub shared_source_count: u32,
-    pub suppressed_source_count: u32,
-    pub suppression_ref_count: u32,
-    pub downstream_support_revalidation_count: u32,
-    pub dependent_procedure_review_hold_count: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanRepositoryPurgePreview {
-    pub repository_id: RepositoryId,
-    pub repository_revision: u32,
-    pub deletion_generation: u64,
-    pub planned_exclusive_cas_count: u32,
-    pub shared_cas_retained_count: u32,
-    pub repository_derived_global_dependency_count: u32,
-    pub affected_session_count: u32,
-    pub affected_evidence_receipt_capture_count: u32,
-    pub affected_work_count: u32,
-    pub affected_atom_count: u32,
-    pub affected_procedure_count: u32,
-    pub affected_result_evidence_count: u32,
-    pub affected_artifact_count: u32,
-    pub affected_recovery_count: u32,
-    pub affected_recall_derived_count: u32,
-    pub relationship_only_count: u32,
-    pub estimated_reclaimable_bytes: Option<u64>,
-    pub blockers: Vec<RepositoryPurgeBlocker>,
-    pub downstream_support_revalidation_count: u32,
-    pub dependent_procedure_review_hold_count: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum HumanNegativeDecision {
-    ResolveAsIneffective,
-    DismissAttribution,
-    ConfirmHarm,
-    RequestRevision,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HumanRepositoryAccessAction {
-    Disable,
-    Enable,
-    Rescan,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HumanRepositoryAccess {
     pub repository_id: RepositoryId,
@@ -204,13 +106,6 @@ pub struct HumanRepositoryAccess {
     pub action: HumanRepositoryAccessAction,
     pub worktree_id: Option<WorktreeId>,
     pub inventory_ref: Option<JobId>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DeletionPreviewStatus {
-    Available,
-    NoDelta,
-    Unavailable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -222,90 +117,10 @@ pub struct HumanDeletionPreview<T> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RepositoryAccessWorktree {
-    pub worktree_id: WorktreeId,
-    pub worktree_revision: u32,
-    pub kind: evertrace_domain::repository::WorktreeKind,
-    pub label: Option<String>,
-    pub has_path: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RepositoryInventoryRef {
-    pub job_id: JobId,
-    pub worktree_id: WorktreeId,
-    pub repository_revision: u32,
-    pub recorded_at_us: i64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RepositoryAccessEntry {
-    pub repository_id: RepositoryId,
-    pub repository_revision: u32,
-    pub display_name: Option<String>,
-    pub user_disabled: bool,
-    pub trust_revoked: bool,
-    pub read_allowed: bool,
-    pub purged: bool,
-    pub revalidated_inventory_ref: Option<JobId>,
-    pub worktrees: Vec<RepositoryAccessWorktree>,
-    pub latest_inventory_refs: Vec<RepositoryInventoryRef>,
-    pub active_inventory_jobs: Vec<JobId>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RepositoryAccessOverview {
     pub frontier: u64,
     pub items: Vec<RepositoryAccessEntry>,
     pub next_cursor: Option<RepositoryId>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WebManagementOutcomeQuery {
-    SessionImport {
-        session_id: String,
-        action: String,
-    },
-    RepositoryAccess {
-        repository_id: RepositoryId,
-        expected_repository_revision: u32,
-        action: HumanRepositoryAccessAction,
-    },
-    ForgetObject {
-        target: ObjectDeletionTarget,
-        expected_deletion_generation: u64,
-    },
-    PurgeRepository {
-        repository_id: RepositoryId,
-        expected_repository_revision: u32,
-        expected_deletion_generation: u64,
-    },
-    MaintenanceJob {
-        kind: String,
-    },
-    Recovery {
-        recovery_bundle_id: evertrace_domain::ids::RecoveryBundleId,
-        target_worktree_instance_id: WorktreeId,
-    },
-    ConfigReload,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WebManagementOutcomeResult {
-    pub status: String,
-    pub current_revision_ref: Option<String>,
-    pub audit_event_ref: Option<String>,
-    pub reason: Option<String>,
-    pub job_id: Option<JobId>,
-    pub job_status: Option<HumanJobState>,
-    pub job_terminal_reason: Option<HumanJobTerminalReason>,
-    pub deletion_phase: Option<evertrace_domain::purge::ObjectDeletionPhase>,
-    pub purge_stage: Option<evertrace_domain::purge::ScopePurgeStage>,
-    pub recovery_application_id: Option<evertrace_domain::ids::RecoveryApplicationId>,
-    pub recovery_status: Option<evertrace_domain::repository::RecoveryApplicationStatus>,
-    pub config_outcome: Option<evertrace_store::ConfigReloadOutcome>,
-    pub config_source: Option<evertrace_store::ConfigReloadSource>,
-    pub config_hash: Option<String>,
 }
 
 #[derive(Clone)]
@@ -869,8 +684,8 @@ impl HumanGovernanceService {
                     );
                 }
             }
-            WebManagementOutcomeQuery::MaintenanceJob { kind } => {
-                let expected_kind = match kind.as_str() {
+            WebManagementOutcomeQuery::MaintenanceJob { job_kind } => {
+                let expected_kind = match job_kind.as_str() {
                     "create_backup" => QUIESCED_BACKUP_CREATE_JOB_KIND,
                     "verify_backup" => QUIESCED_BACKUP_VERIFY_JOB_KIND,
                     "collect_garbage" => evertrace_store::optimize::GC_ALGORITHM_REVISION,
@@ -951,8 +766,8 @@ impl HumanGovernanceService {
                     base.config_hash = Some(hex(&audit.effective_config_hash));
                     base.audit_event_ref = committed.event_ids.get(ordinal).cloned();
                     if let Some(detail) = &audit.reload {
-                        base.config_outcome = Some(detail.outcome);
-                        base.config_source = Some(detail.source);
+                        base.config_outcome = Some(map_config_reload_outcome(detail.outcome));
+                        base.config_source = Some(map_config_reload_source(detail.source));
                     }
                 }
             }
@@ -3345,7 +3160,10 @@ impl HumanGovernanceService {
                 }
             }
             if authorized {
-                choices.push((human_negative_decision(decision), refs));
+                choices.push(NegativeReviewEvidenceChoice {
+                    decision: human_negative_decision(decision),
+                    result_revisions: refs,
+                });
             }
         }
         if !readable(
@@ -3525,7 +3343,10 @@ impl HumanGovernanceService {
             .await?
             .is_some_and(|review| {
                 review.review_revision_id == expected_review_revision_id
-                    && review.choices.iter().any(|(choice, _)| *choice == decision)
+                    && review
+                        .choices
+                        .iter()
+                        .any(|choice| choice.decision == decision)
             });
         if permitted
             && let crate::procedure::ProcedureNegativeReviewProof::RequestRevision {
@@ -4001,6 +3822,44 @@ fn current_repository_purge_revision(
         .events
         .get(&repository_id)
         .map(scope_purge_revision_ref)
+}
+
+fn map_config_reload_outcome(
+    value: evertrace_store::ConfigReloadOutcome,
+) -> evertrace_protocol::dto::ConfigReloadOutcome {
+    match value {
+        evertrace_store::ConfigReloadOutcome::Prepared => {
+            evertrace_protocol::dto::ConfigReloadOutcome::Prepared
+        }
+        evertrace_store::ConfigReloadOutcome::Applied => {
+            evertrace_protocol::dto::ConfigReloadOutcome::Applied
+        }
+        evertrace_store::ConfigReloadOutcome::Rejected => {
+            evertrace_protocol::dto::ConfigReloadOutcome::Rejected
+        }
+        evertrace_store::ConfigReloadOutcome::RestartRequired => {
+            evertrace_protocol::dto::ConfigReloadOutcome::RestartRequired
+        }
+    }
+}
+
+fn map_config_reload_source(
+    value: evertrace_store::ConfigReloadSource,
+) -> evertrace_protocol::dto::ConfigReloadSource {
+    match value {
+        evertrace_store::ConfigReloadSource::Startup => {
+            evertrace_protocol::dto::ConfigReloadSource::Startup
+        }
+        evertrace_store::ConfigReloadSource::Watcher => {
+            evertrace_protocol::dto::ConfigReloadSource::Watcher
+        }
+        evertrace_store::ConfigReloadSource::Cli => {
+            evertrace_protocol::dto::ConfigReloadSource::Cli
+        }
+        evertrace_store::ConfigReloadSource::Web => {
+            evertrace_protocol::dto::ConfigReloadSource::Web
+        }
+    }
 }
 
 fn valid_ref(value: &str) -> bool {

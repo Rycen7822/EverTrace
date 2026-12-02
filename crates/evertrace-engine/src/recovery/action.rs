@@ -38,18 +38,7 @@ const ACTION_ALGORITHM_REVISION: &str = "s17_supervised_patch_v1";
 const OUTPUT_LIMIT: usize = 16 << 10;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecoveryUnsupportedReason {
-    UnsupportedApplicationKind,
-    AmbiguousPatchContent,
-    UnsupportedPatchShape,
-    RedactedContent,
-    IncompleteBundle,
-    TargetUnavailable,
-    PatchPreflightFailed,
-    PhysicalPreflightUnavailable,
-    PhysicalPreflightRaced,
-}
+pub use evertrace_protocol::response::RecoveryUnsupportedReason;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryRequest {
@@ -225,10 +214,6 @@ impl RecoveryActionService {
 
     pub fn resume_after_quiesce(&self) -> bool {
         self.custody.resume()
-    }
-
-    pub async fn reconcile_pending_on_startup(&self) -> Result<(), RecoveryError> {
-        Ok(())
     }
 
     async fn repository_allowed(

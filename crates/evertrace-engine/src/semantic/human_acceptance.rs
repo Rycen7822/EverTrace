@@ -71,6 +71,51 @@ pub enum HumanActionOutcome {
     Unknown,
 }
 
+impl HumanActionOutcome {
+    pub fn into_result(self) -> evertrace_protocol::dto::HumanActionResult {
+        use evertrace_protocol::dto::{HumanActionResult, HumanActionStatus};
+        match self {
+            Self::Applied {
+                current_revision_ref,
+                audit_event_ref,
+            } => HumanActionResult {
+                status: HumanActionStatus::Applied,
+                current_revision_ref: Some(current_revision_ref),
+                audit_event_ref: Some(audit_event_ref),
+                reason: None,
+            },
+            Self::NoDelta {
+                current_revision_ref,
+            } => HumanActionResult {
+                status: HumanActionStatus::NoDelta,
+                current_revision_ref: Some(current_revision_ref),
+                audit_event_ref: None,
+                reason: None,
+            },
+            Self::Conflict {
+                current_revision_ref,
+            } => HumanActionResult {
+                status: HumanActionStatus::Conflict,
+                current_revision_ref,
+                audit_event_ref: None,
+                reason: Some("optimistic_conflict".into()),
+            },
+            Self::Unknown => HumanActionResult {
+                status: HumanActionStatus::Unknown,
+                current_revision_ref: None,
+                audit_event_ref: None,
+                reason: None,
+            },
+            Self::Unavailable { reason } => HumanActionResult {
+                status: HumanActionStatus::Unavailable,
+                current_revision_ref: None,
+                audit_event_ref: None,
+                reason: Some(reason.into()),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum HumanGovernanceError {
     #[error("invalid human governance request")]

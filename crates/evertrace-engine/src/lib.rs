@@ -23,6 +23,9 @@ mod service;
 pub mod session_import;
 pub mod work;
 
+pub use evertrace_capture::RuntimeSnapshot;
+pub use evertrace_codex::CodexCapabilities;
+pub use evertrace_domain::config::EffectiveConfig;
 pub use ingest::{DrainProgress, EvidenceIngestor, IngestError};
 pub use jobs::{
     JobResultDisposition, RecoveryAction, SessionImportBudget, SessionImportError,

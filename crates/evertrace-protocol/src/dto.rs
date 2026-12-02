@@ -1,11 +1,10 @@
 use evertrace_domain::{
-    ids::{AtomId, AttemptId, JobId, ProcedureNegativeEvidenceId},
+    ids::{AttemptId, JobId, ProcedureNegativeEvidenceId},
     procedure::{ProcedureDraft, ProcedureNegativeReviewStatus},
     purge::{ObjectDeletionTarget, ObjectReauthorizationRef},
     semantic::{
-        AtomDraft, AtomProposalPayload, CoreMembershipProposalPayload, ProcedureProposalPayload,
-        ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus, ProposalTargetId,
-        ProposalTargetKind,
+        AtomDraft, AtomProposalPayload, ProposalEligibility, ProposalOperation, ProposalPayload,
+        ProposalStatus, ProposalTargetId, ProposalTargetKind,
     },
 };
 pub use evertrace_domain::{
@@ -107,54 +106,11 @@ pub enum HumanReadRequest {
         scope: HumanCreationScope,
         expected_frontier: u64,
     },
-    WebCreationOutcome {
-        request_id: RequestId,
-        scope: HumanCreationScope,
-    },
-    WebCorrectionOutcome {
-        request_id: RequestId,
-        atom_id: AtomId,
-        base_revision_id: RevisionId,
-    },
-    WebAcceptanceOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        review: ProposalConfirmation,
-    },
-    WebProposalDispositionOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        review: ProposalConfirmation,
-        decision: WebProposalDisposition,
-    },
     WebNegativeReviewEvidence {
         negative_evidence_id: ProcedureNegativeEvidenceId,
         expected_frontier: u64,
     },
-    WebNegativeRevisionOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        negative_evidence_id: ProcedureNegativeEvidenceId,
-        expected_review_revision_id: RevisionId,
-    },
-    WebNegativeReviewOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        negative_evidence_id: ProcedureNegativeEvidenceId,
-        expected_review_revision_id: RevisionId,
-        decision: NegativeReviewDecision,
-    },
-    WebProcedureSuspendOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        expected_revision_id: RevisionId,
-    },
     WebMarkNewAttemptAvailability {
-        expected_frontier: u64,
-        expected_attempt_revision_id: RevisionId,
-    },
-    WebMarkNewAttemptOutcome {
-        request_id: RequestId,
         expected_frontier: u64,
         expected_attempt_revision_id: RevisionId,
     },
@@ -162,26 +118,9 @@ pub enum HumanReadRequest {
         expected_frontier: u64,
         expected_group_revision_id: RevisionId,
     },
-    WebCompetingOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        expected_group_revision_id: RevisionId,
-        chosen_attempt_id: AttemptId,
-    },
     WebSupportActionEligibility {
         expected_validation_revision_id: RevisionId,
         expected_frontier: u64,
-    },
-    WebSupportReplacementOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        expected_validation_revision_id: RevisionId,
-        support_revisions: Vec<RevisionId>,
-    },
-    WebSupportDeprecationOutcome {
-        request_id: RequestId,
-        expected_frontier: u64,
-        expected_validation_revision_id: RevisionId,
     },
     Diagnostics,
     RepositoryAccessOverview {
@@ -521,16 +460,6 @@ pub struct HumanProposalReview {
 pub struct HumanCompetingDetail {
     pub expected_group_revision_id: RevisionId,
     pub eligible_attempt_ids: Vec<AttemptId>,
-}
-
-impl HumanCompetingDetail {
-    fn validate(&self) -> bool {
-        (1..=64).contains(&self.eligible_attempt_ids.len())
-            && self
-                .eligible_attempt_ids
-                .windows(2)
-                .all(|pair| pair[0] < pair[1])
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1020,51 +949,15 @@ impl HumanReadRequest {
             | Self::WebNegativeReviewEvidence {
                 expected_frontier, ..
             }
-            | Self::WebNegativeRevisionOutcome {
-                expected_frontier, ..
-            }
             | Self::WebSupportActionEligibility {
-                expected_frontier, ..
-            }
-            | Self::WebSupportDeprecationOutcome {
-                expected_frontier, ..
-            }
-            | Self::WebProcedureSuspendOutcome {
                 expected_frontier, ..
             }
             | Self::WebMarkNewAttemptAvailability {
                 expected_frontier, ..
             }
-            | Self::WebMarkNewAttemptOutcome {
-                expected_frontier, ..
-            }
             | Self::WebCompetingChoices {
                 expected_frontier, ..
-            }
-            | Self::WebCompetingOutcome {
-                expected_frontier, ..
             } => *expected_frontier != 0,
-            Self::WebNegativeReviewOutcome {
-                expected_frontier,
-                decision,
-                ..
-            } => *expected_frontier != 0 && *decision != NegativeReviewDecision::RequestRevision,
-            Self::WebSupportReplacementOutcome {
-                expected_frontier,
-                support_revisions,
-                ..
-            } => *expected_frontier != 0 && valid_web_support_revisions(support_revisions),
-            Self::WebCreationOutcome { .. } | Self::WebCorrectionOutcome { .. } => true,
-            Self::WebAcceptanceOutcome {
-                review,
-                expected_frontier,
-                ..
-            }
-            | Self::WebProposalDispositionOutcome {
-                review,
-                expected_frontier,
-                ..
-            } => *expected_frontier != 0 && valid_hex(&review.expected_digest),
             Self::ProposalReview {
                 expected_digest,
                 atom_edit,
@@ -1288,236 +1181,6 @@ impl HumanDiagnostics {
     }
 }
 
-impl HumanGovernanceResponse {
-    pub fn validate(&self) -> bool {
-        match self {
-            Self::RecordWindow { page } => page.validate(),
-            Self::SourceWindow { page } => page.validate(),
-            Self::StoredFields { page } => page.validate(),
-            Self::RevisionPair { page } => page.validate(),
-            Self::MetadataBatch { page } => page.validate(),
-            Self::Jobs { page } => page.validate(),
-            Self::State { state } => state.validate(),
-            Self::CompiledProjections { page } => page.validate(),
-            Self::Search { .. } => true,
-            Self::ReviewRecords { page } => {
-                page.records.len() <= usize::from(HUMAN_PAGE_LIMIT)
-                    && page.next_cursor.as_deref().is_none_or(valid_ref)
-                    && page.records.iter().all(|row| {
-                        valid_ref(&row.row_id)
-                            && valid_short(&row.object_kind)
-                            && row.object_id.as_deref().is_none_or(valid_ref)
-                            && row.current_revision_id.as_deref().is_none_or(valid_ref)
-                            && row.lifecycle.as_deref().is_none_or(valid_ref)
-                            && row.scope_ref.as_deref().is_none_or(valid_ref)
-                            && (row.pending_proposal.is_none()
-                                || row.object_kind == "revision_proposal_revision")
-                    })
-            }
-            Self::Export { result } => {
-                result.object_count <= 64
-                    && result
-                        .path
-                        .as_ref()
-                        .is_none_or(|path| path.len() <= 4096 && path.starts_with('/'))
-                    && result.export_id.as_deref().is_none_or(valid_export_id_ref)
-                    && result.reason.as_deref().is_none_or(valid_ref)
-                    && (!matches!(
-                        result.status,
-                        HumanExportStatus::Published | HumanExportStatus::PublicationUncertain
-                    ) || result.path.is_some()
-                        || result.export_id.is_some())
-            }
-            Self::ProposalReview {
-                frontier,
-                stable_key,
-                content_state,
-                restricted_proposal,
-                review,
-                proposal_base,
-                confirmation_digest,
-                web_accept_available: available,
-                web_support_repair: support_repair,
-                web_disposition_available: can_dispose,
-                web_edit_available: can_edit,
-                atom_edit_preview,
-                procedure_edit_preview,
-                core_anchor,
-            } => {
-                let Some(review) = review.as_deref() else {
-                    let selection = match (
-                        stable_key.as_deref(),
-                        restricted_proposal.as_deref(),
-                        content_state,
-                    ) {
-                        (None, None, HumanContentState::Missing) => true,
-                        (
-                            Some(key),
-                            Some(summary),
-                            HumanContentState::AccessDenied | HumanContentState::Unavailable,
-                        ) => valid_ref(key) && summary.validate(),
-                        _ => false,
-                    };
-                    return selection
-                        && proposal_base.is_none()
-                        && confirmation_digest.is_none()
-                        && core_anchor.is_none()
-                        && atom_edit_preview.is_none()
-                        && procedure_edit_preview.is_none()
-                        && !available
-                        && !support_repair
-                        && !can_dispose
-                        && !can_edit;
-                };
-                let proposal = &review.proposal;
-                let base = proposal_base.as_deref();
-                stable_key.as_deref().is_some_and(valid_ref)
-                    && *content_state == HumanContentState::Ready
-                    && restricted_proposal.is_none()
-                    && review.validate()
-                    && base.is_none_or(|value| {
-                        value.matches_proposal_base(proposal.base_revision_id, proposal.target_id)
-                    })
-                    && (!can_dispose || web_disposition_available(review, base))
-                    && (!support_repair
-                        || *available
-                            && !can_edit
-                            && (proposal.atom_support_replacement().is_some()
-                                || proposal.procedure_support_replacement().is_some()))
-                    && (!can_edit
-                        || review.plain_accept_eligible
-                            && review.reauthorization.is_none()
-                            && (WebAtomEdit::available(proposal)
-                                || WebProcedureEdit::draft(proposal).is_some()))
-                    && atom_edit_preview.as_deref().is_none_or(|draft| {
-                        let value = &draft.value;
-                        let edit = Box::new(WebAtomEdit {
-                            text: value.text.clone(),
-                            subject: value.subject.clone(),
-                            predicate: value.predicate.clone(),
-                            object: value.object.clone(),
-                        });
-                        *can_edit
-                            && !available
-                            && !can_dispose
-                            && edit.edited_draft(proposal).as_ref() == Some(draft)
-                            && WebAcceptanceIntent::for_atom_edit(proposal, *frontier, edit)
-                                .is_some_and(|intent| {
-                                    confirmation_digest.as_deref()
-                                        == Some(intent.digest_hex().as_str())
-                                })
-                    })
-                    && procedure_edit_preview.as_deref().is_none_or(|preview| {
-                        let edit = WebProcedureEdit::from_draft(&preview.draft);
-                        *can_edit
-                            && !available
-                            && !can_dispose
-                            && atom_edit_preview.is_none()
-                            && edit.edited_draft(proposal).as_ref() == Some(&preview.draft)
-                            && WebAcceptanceIntent::procedure_edit_digest(
-                                proposal,
-                                *frontier,
-                                &edit,
-                                &preview.coverage,
-                            )
-                            .is_some_and(|digest| {
-                                confirmation_digest.as_deref()
-                                    == Some(evertrace_domain::evidence::hex(&digest).as_str())
-                            })
-                    })
-                    && core_anchor
-                        .as_deref()
-                        .is_none_or(HumanSemanticDetail::validate)
-                    && (!available
-                        || confirmation_digest.as_deref().is_some_and(|digest| {
-                            (core_anchor_matches(review, core_anchor.as_deref())
-                                && review_intent(review, base, *frontier)
-                                    .is_some_and(|intent| intent.digest_hex() == digest))
-                                || WebAcceptanceIntent::core_conflict_digest(proposal, *frontier)
-                                    .is_some_and(|expected| {
-                                        evertrace_domain::evidence::hex(&expected) == digest
-                                    })
-                        }))
-                    && confirmation_digest.as_deref().is_none_or(valid_hex)
-                    && (confirmation_digest.is_some() == proposal.status.is_open())
-            }
-            Self::ProposalCreationScope { .. } | Self::MarkNewAttemptAvailability { .. } => true,
-            Self::NegativeReviewEvidence { review } => review.as_ref().is_none_or(|review| {
-                (review.status == ProcedureNegativeReviewStatus::Pending
-                    || review.choices.is_empty())
-                    && review
-                        .choices
-                        .windows(2)
-                        .all(|pair| pair[0].decision < pair[1].decision)
-                    && review.choices.iter().all(|choice| {
-                        (1..=64).contains(&choice.result_revisions.len())
-                            && choice
-                                .result_revisions
-                                .windows(2)
-                                .all(|pair| pair[0] < pair[1])
-                    })
-            }),
-            Self::CompetingChoices { selection } => selection
-                .as_ref()
-                .is_none_or(HumanCompetingDetail::validate),
-            Self::SupportActionEligibility { replace, deprecate } => !*deprecate || *replace,
-            Self::Action { result } => result.validate(),
-            Self::Diagnostics {
-                diagnostics,
-                registered_hosts,
-                ..
-            } => {
-                diagnostics.validate()
-                    && registered_hosts.len() <= 16
-                    && registered_hosts.iter().all(|host| {
-                        valid_ref(&host.host_id)
-                            && !host.label.is_empty()
-                            && host.label.len() <= 128
-                            && !host.label.chars().any(char::is_control)
-                    })
-            }
-            Self::RepositoryAccessOverview { items, .. } => {
-                items.len() <= usize::from(HUMAN_PAGE_LIMIT)
-                    && items.iter().all(|item| {
-                        item.repository_revision > 0
-                            && item.display_name.as_deref().is_none_or(valid_short_label)
-                            && item.worktrees.len() <= 64
-                            && item.worktrees.iter().all(|wt| {
-                                wt.worktree_revision > 0
-                                    && wt.label.as_deref().is_none_or(valid_short_label)
-                            })
-                            && item.latest_inventory_refs.len() <= 8
-                            && item.active_inventory_jobs.len() <= 64
-                    })
-            }
-            Self::ForgetPreview {
-                preview,
-                current_revision_ref,
-                ..
-            } => {
-                preview.as_deref().is_none_or(HumanForgetPreview::validate)
-                    && current_revision_ref.as_deref().is_none_or(valid_ref)
-            }
-            Self::RepositoryPurgePreview {
-                preview,
-                current_revision_ref,
-                ..
-            } => {
-                preview
-                    .as_deref()
-                    .is_none_or(HumanRepositoryPurgePreview::validate)
-                    && current_revision_ref.as_deref().is_none_or(valid_ref)
-            }
-            Self::ExportDownload { result } => result.validate(),
-            Self::WebManagementOutcome { result } => result.validate(),
-            Self::Conflict {
-                current_revision_ref,
-                ..
-            } => current_revision_ref.as_deref().is_none_or(valid_ref),
-        }
-    }
-}
-
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(
     tag = "kind",
@@ -1545,210 +1208,6 @@ pub struct HumanSemanticDetail {
     pub content: Option<HumanSemanticContent>,
 }
 
-impl HumanSemanticDetail {
-    fn validate(&self) -> bool {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|text| text.chars().count() > 160)
-            || self
-                .object_ref
-                .iter()
-                .chain(self.revision_ref.iter())
-                .any(|reference| reference.is_empty() || reference.len() > 4096)
-        {
-            return false;
-        }
-        let Some(content) = &self.content else {
-            return self.state != HumanContentState::Ready
-                && if self.state == HumanContentState::TooLarge {
-                    self.original_bytes > 32 * 1024
-                } else {
-                    self.preview.is_none() && self.original_bytes == 0
-                };
-        };
-        if self.state != HumanContentState::Ready {
-            return false;
-        }
-        let valid_identity = match content {
-            HumanSemanticContent::Digest(value) => {
-                value.validate().is_ok()
-                    && self.object_ref.as_deref()
-                        == Some(value.semantic_digest_id.to_string().as_str())
-                    && self.revision_ref == self.object_ref
-            }
-            HumanSemanticContent::Atom(value) => {
-                value.validate().is_ok()
-                    && self.object_ref.as_deref() == Some(value.atom_id.to_string().as_str())
-                    && self.revision_ref.as_deref() == Some(value.revision_id.to_string().as_str())
-            }
-            HumanSemanticContent::Procedure(value) => {
-                value.validate().is_ok()
-                    && self.object_ref.as_deref() == Some(value.procedure_id.to_string().as_str())
-                    && self.revision_ref.as_deref() == Some(value.revision_id.to_string().as_str())
-            }
-            HumanSemanticContent::CoreMembership(value) => {
-                value.validate().is_ok()
-                    && self.object_ref.as_deref()
-                        == Some(value.core_membership_id.to_string().as_str())
-                    && self.revision_ref.as_deref()
-                        == Some(value.membership_revision_id.to_string().as_str())
-            }
-        };
-        valid_identity
-            && serde_json::to_vec(content).is_ok_and(|bytes| {
-                bytes.len() <= 32 * 1024 && bytes.len() as u64 == self.original_bytes
-            })
-    }
-}
-
-impl HumanProposalMetadata {
-    fn validate(&self) -> bool {
-        valid_hex(&self.fingerprint)
-            && !self.source_cohort_refs.is_empty()
-            && self.source_cohort_refs.len() <= 256
-            && self
-                .source_cohort_refs
-                .windows(2)
-                .all(|pair| pair[0] < pair[1])
-            && self.source_cohort_refs.iter().all(|value| valid_ref(value))
-    }
-}
-
-impl HumanProposalReview {
-    fn validate(&self) -> bool {
-        let proposal = &self.proposal;
-        proposal.validate().is_ok()
-            && self.capability_coverage.as_ref().is_none_or(|coverage| {
-                coverage.validate() && matches!(proposal.payload, ProposalPayload::Procedure(_))
-            })
-            && (self.plain_accept_eligible
-                == (self.reauthorization.is_none() && plain_accept_eligible(proposal))
-                || self.plain_accept_eligible
-                    && self.reauthorization.is_none()
-                    && proposal.status.is_open()
-                    && proposal.core_member_base().is_some())
-            && (!self.merge_and_accept_eligible
-                || proposal.target_kind == ProposalTargetKind::Atom
-                    && proposal.operation == ProposalOperation::Merge
-                    && proposal.status.is_open()
-                    && proposal.eligibility != ProposalEligibility::AutoEligibleFull)
-            && self.reauthorization.as_ref().is_none_or(|reference| {
-                reference.deletion_generation > 0
-                    && valid_ref(&reference.purge_job_audit_ref)
-                    && !self.plain_accept_eligible
-                    && proposal.operation == ProposalOperation::Create
-                    && proposal.status.is_open()
-                    && proposal.eligibility == ProposalEligibility::ManualRequired
-            })
-    }
-}
-
-impl HumanSemanticDetail {
-    fn matches_proposal_base(
-        &self,
-        revision: Option<RevisionId>,
-        target: Option<ProposalTargetId>,
-    ) -> bool {
-        if !self.validate()
-            || !revision
-                .is_some_and(|id| self.revision_ref.as_deref() == Some(id.to_string().as_str()))
-        {
-            return false;
-        }
-        let Some(object) = &self.object_ref else {
-            return true;
-        };
-        match target {
-            Some(ProposalTargetId::Atom(id)) => {
-                object == &id.to_string()
-                    && self
-                        .content
-                        .as_ref()
-                        .is_none_or(|value| matches!(value, HumanSemanticContent::Atom(_)))
-            }
-            Some(ProposalTargetId::Procedure(id)) => {
-                object == &id.to_string()
-                    && self
-                        .content
-                        .as_ref()
-                        .is_none_or(|value| matches!(value, HumanSemanticContent::Procedure(_)))
-            }
-            Some(ProposalTargetId::CoreMembership(id)) => {
-                object == &id.to_string()
-                    && self.content.as_ref().is_none_or(|value| {
-                        matches!(value, HumanSemanticContent::CoreMembership(_))
-                    })
-            }
-            None => false,
-        }
-    }
-}
-
-fn plain_accept_eligible(proposal: &RevisionProposal) -> bool {
-    proposal.status.is_open()
-        && proposal.eligibility != ProposalEligibility::AutoEligibleFull
-        && match &proposal.payload {
-            ProposalPayload::Atom(payload) => matches!(
-                payload.as_ref(),
-                AtomProposalPayload::Create { .. }
-                    | AtomProposalPayload::Replace { .. }
-                    | AtomProposalPayload::Deprecate { .. }
-                    | AtomProposalPayload::Reclassify { .. }
-            ),
-            ProposalPayload::Procedure(payload) => matches!(
-                payload.as_ref(),
-                ProcedureProposalPayload::Create { .. } | ProcedureProposalPayload::Replace { .. }
-            ),
-            ProposalPayload::CoreMembership(payload) => matches!(
-                payload.as_ref(),
-                CoreMembershipProposalPayload::Create { .. }
-            ),
-            ProposalPayload::ReservedTarget { .. } => false,
-        }
-}
-
-impl HumanActionResult {
-    fn validate(&self) -> bool {
-        let refs_valid = [
-            self.current_revision_ref.as_deref(),
-            self.audit_event_ref.as_deref(),
-            self.reason.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .all(valid_ref);
-        refs_valid
-            && match self.status {
-                HumanActionStatus::Applied => {
-                    self.current_revision_ref.is_some()
-                        && self.audit_event_ref.is_some()
-                        && self.reason.is_none()
-                }
-                HumanActionStatus::NoDelta => {
-                    self.current_revision_ref.is_some()
-                        && self.audit_event_ref.is_none()
-                        && self.reason.is_none()
-                }
-                HumanActionStatus::Conflict => {
-                    self.audit_event_ref.is_none() && self.reason.is_some()
-                }
-                HumanActionStatus::Unavailable => {
-                    self.audit_event_ref.is_none() && self.reason.is_some()
-                }
-                HumanActionStatus::Unknown => {
-                    self.current_revision_ref.is_none()
-                        && self.audit_event_ref.is_none()
-                        && self.reason.is_none()
-                }
-            }
-    }
-}
-
-fn valid_short(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
-}
-
 fn valid_ref(value: &str) -> bool {
     !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
@@ -1758,10 +1217,6 @@ fn valid_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn valid_short_label(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
 fn valid_export_id_ref(value: &str) -> bool {
@@ -1781,34 +1236,6 @@ fn valid_export_file_ref(name: &str) -> bool {
         return false;
     };
     (1..=64).contains(&index) && matches!(&name[2..], "-object.md" | "-protected.bin")
-}
-
-impl HumanForgetPreview {
-    fn validate(&self) -> bool {
-        self.deletion_generation > 0
-            && !self.exact_revision_ids.is_empty()
-            && self.exact_revision_ids.len() <= 256
-            && self.exact_revision_ids.windows(2).all(|p| p[0] < p[1])
-    }
-}
-
-impl HumanRepositoryPurgePreview {
-    fn validate(&self) -> bool {
-        self.repository_revision > 0 && self.deletion_generation > 0
-    }
-}
-
-impl HumanExportDownloadResult {
-    fn validate(&self) -> bool {
-        valid_export_id_ref(&self.export_id)
-            && self.files.len() <= 128
-            && self
-                .files
-                .iter()
-                .all(|entry| valid_export_file_ref(&entry.file_name))
-            && self.file_name.as_deref().is_none_or(valid_export_file_ref)
-            && self.data_base64.len() <= 380_000
-    }
 }
 
 impl WebManagementOutcomeQuery {
@@ -1843,15 +1270,6 @@ impl WebManagementOutcomeQuery {
     }
 }
 
-impl WebManagementOutcomeResult {
-    fn validate(&self) -> bool {
-        matches!(self.status.as_str(), "applied" | "unknown")
-            && self.current_revision_ref.as_deref().is_none_or(valid_ref)
-            && self.audit_event_ref.as_deref().is_none_or(valid_ref)
-            && self.reason.as_deref().is_none_or(valid_ref)
-            && self.config_hash.as_deref().is_none_or(valid_hex)
-    }
-}
 /// Current process-local observation, never a capability grant or durable audit.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1877,6 +1295,14 @@ pub enum HostCanaryStatus {
 }
 
 impl HostCanaryDiagnostic {
+    /// Proves only the observed delivery and binding mechanisms, never
+    /// CaptureComplete, unique execution lanes, recovery, policy or @due.
+    pub fn installed_path_observed(&self) -> bool {
+        self.status == HostCanaryStatus::Observed
+            && self.native_delivery_observed
+            && self.mcp_claim_consumed
+    }
+
     pub fn validate(&self) -> bool {
         (!self.capture_receipt_observed || self.native_delivery_observed)
             && match self.status {
