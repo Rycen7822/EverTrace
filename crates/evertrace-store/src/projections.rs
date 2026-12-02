@@ -2645,9 +2645,9 @@ pub(crate) struct JournalAdmissionState {
     source_watermarks: BTreeMap<String, SourceWatermarks>,
     frontier: u64,
     source_ranges: BTreeMap<String, KnownSourceRange>,
-    // Live command admission clones the state before append. Capture commands
-    // still detach these maps at their existing mutation points, while small
-    // unrelated commands keep their verified source state shared.
+    // Live command admission mutates in place inside AdmissionTransaction
+    // with O(delta) rollback, keeping strong_count == 1 so Arc::make_mut
+    // updates these maps without cloning them.
     source_observations: Arc<SourceObservationFacts>,
     source_receipts: Arc<SourceReceiptFacts>,
     evidence_surfaces: Arc<EvidenceSurfaceFacts>,
@@ -2711,6 +2711,186 @@ pub(crate) struct JournalAdmissionState {
     jobs: BTreeMap<evertrace_domain::ids::JobId, DurableJob>,
     deletions: Box<ObjectDeletionState>,
     scope_purges: Box<ScopePurgeState>,
+}
+
+type AdmissionUndoFn = Box<dyn FnOnce(&mut JournalAdmissionState) + Send>;
+type MapMut<K, V> = fn(&mut JournalAdmissionState) -> &mut BTreeMap<K, V>;
+type MapPairMut<K1, V1, K2, V2> =
+    fn(&mut JournalAdmissionState) -> (&mut BTreeMap<K1, V1>, &mut BTreeMap<K2, V2>);
+type ArcEntryMap<K, V> = Arc<BTreeMap<K, (Arc<V>, u64)>>;
+
+#[derive(Default)]
+struct AdmissionUndo(Vec<AdmissionUndoFn>);
+
+impl AdmissionUndo {
+    fn push(&mut self, undo: impl FnOnce(&mut JournalAdmissionState) + Send + 'static) {
+        self.0.push(Box::new(undo));
+    }
+
+    fn save_entry<K, V>(
+        undo: &mut Option<&mut Self>,
+        map: &BTreeMap<K, V>,
+        key: K,
+        select: MapMut<K, V>,
+    ) where
+        K: Ord + Send + 'static,
+        V: Clone + Send + 'static,
+    {
+        if let Some(undo) = undo {
+            let prev = map.get(&key).cloned();
+            Self::record_entry(Some(undo), key, prev, select);
+        }
+    }
+
+    fn record_entry<K, V>(undo: Option<&mut Self>, key: K, prev: Option<V>, select: MapMut<K, V>)
+    where
+        K: Ord + Send + 'static,
+        V: Send + 'static,
+    {
+        if let Some(undo) = undo {
+            undo.push(move |state| {
+                restore_map_entry(select(state), key, prev);
+            });
+        }
+    }
+
+    fn insert_unique<K, V>(
+        undo: Option<&mut Self>,
+        map: &mut BTreeMap<K, V>,
+        key: K,
+        value: V,
+        select: MapMut<K, V>,
+    ) -> Result<(), StoreError>
+    where
+        K: Ord + Clone + Send + 'static,
+        V: 'static,
+    {
+        if map.contains_key(&key) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        if let Some(undo) = undo {
+            map.insert(key.clone(), value);
+            undo.push(move |state| {
+                select(state).remove(&key);
+            });
+        } else {
+            map.insert(key, value);
+        }
+        Ok(())
+    }
+
+    fn insert_arc_unique<K, V>(
+        undo: Option<&mut Self>,
+        map: &mut ArcEntryMap<K, V>,
+        key: K,
+        entry: (V, u64),
+        select: fn(&mut JournalAdmissionState) -> &mut ArcEntryMap<K, V>,
+    ) -> Result<(), StoreError>
+    where
+        K: Ord + Copy + Send + 'static,
+        V: 'static,
+    {
+        if map.contains_key(&key) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        Arc::make_mut(map).insert(key, (Arc::new(entry.0), entry.1));
+        if let Some(undo) = undo {
+            undo.push(move |state| {
+                Arc::make_mut(select(state)).remove(&key);
+            });
+        }
+        Ok(())
+    }
+
+    fn insert_revision_and_current<KR, KC, V>(
+        undo: Option<&mut Self>,
+        revisions: (&mut BTreeMap<KR, (V, u64)>, KR),
+        current: (&mut BTreeMap<KC, (V, u64)>, KC),
+        entry: (V, u64),
+        select: MapPairMut<KR, (V, u64), KC, (V, u64)>,
+    ) -> Result<(), StoreError>
+    where
+        KR: Ord + Copy + Send + 'static,
+        KC: Ord + Copy + Send + 'static,
+        V: Clone + Send + 'static,
+    {
+        if revisions.0.contains_key(&revisions.1) {
+            return Err(StoreError::StoreCorrupt);
+        }
+        revisions.0.insert(revisions.1, (entry.0.clone(), entry.1));
+        let prev = current.0.insert(current.1, entry);
+        if let Some(undo) = undo {
+            let (rev_key, cur_key) = (revisions.1, current.1);
+            undo.push(move |state| {
+                let (revisions, current) = select(state);
+                revisions.remove(&rev_key);
+                restore_map_entry(current, cur_key, prev);
+            });
+        }
+        Ok(())
+    }
+
+    fn rollback(mut self, state: &mut JournalAdmissionState) {
+        while let Some(undo) = self.0.pop() {
+            undo(state);
+        }
+    }
+}
+
+fn restore_map_entry<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, prev: Option<V>) {
+    match prev {
+        Some(value) => {
+            map.insert(key, value);
+        }
+        None => {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Provisional live-command admission mutation with automatic O(delta)
+/// rollback on drop unless `commit()` is called after durable append.
+pub(crate) struct AdmissionTransaction<'a> {
+    state: &'a mut JournalAdmissionState,
+    saved_frontier: u64,
+    undo: AdmissionUndo,
+    committed: bool,
+}
+
+impl<'a> AdmissionTransaction<'a> {
+    fn new(state: &'a mut JournalAdmissionState) -> Self {
+        let saved_frontier = state.frontier;
+        Self {
+            state,
+            saved_frontier,
+            undo: AdmissionUndo::default(),
+            committed: false,
+        }
+    }
+
+    pub(crate) fn apply_recall_retirements(
+        &mut self,
+        events: &[crate::JournalEventDraft],
+    ) -> Result<(), StoreError> {
+        self.state
+            .apply_recall_retirements(events, Some(&mut self.undo))
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        self.undo.0.clear();
+    }
+}
+
+impl Drop for AdmissionTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let undo = std::mem::take(&mut self.undo);
+            undo.rollback(self.state);
+            self.state.frontier = self.saved_frontier;
+            self.state.recall_conflicts.take();
+        }
+    }
 }
 
 pub(crate) struct SourceFactsRef<'facts> {
@@ -3265,51 +3445,109 @@ fn record_import_revision(
     watermarks: &mut BTreeMap<String, SourceWatermarks>,
     value: &SourceRevisionRecorded,
     seq: u64,
+    undo: Option<&mut AdmissionUndo>,
 ) {
     if value.mode != SourceRevisionMode::Replacement
         || !crate::session_import::is_session_import_source(value.source_instance_id.as_str())
     {
         return;
     }
+    let source_key = value.source_instance_id.as_str().to_owned();
+    let existed = watermarks.contains_key(&source_key);
+    let prev = watermarks.get(&source_key).and_then(|entry| {
+        entry
+            .revision_admissions
+            .get(&value.source_revision)
+            .copied()
+    });
     watermarks
-        .entry(value.source_instance_id.as_str().to_owned())
+        .entry(source_key.clone())
         .or_default()
         .revision_admissions
         .entry(value.source_revision.clone())
         .and_modify(|first| *first = (*first).min(seq))
         .or_insert(seq);
+    if let Some(undo) = undo {
+        let revision = value.source_revision.clone();
+        undo.push(move |state| {
+            if !existed {
+                state.source_watermarks.remove(&source_key);
+            } else if let Some(entry) = state.source_watermarks.get_mut(&source_key) {
+                restore_map_entry(&mut entry.revision_admissions, revision, prev);
+            }
+        });
+    }
 }
 
 fn record_source_watermark(
     watermarks: &mut BTreeMap<String, SourceWatermarks>,
     value: SourceIngestWatermark,
 ) {
+    record_source_watermark_with_undo(watermarks, value, None);
+}
+
+fn record_source_watermark_with_undo(
+    watermarks: &mut BTreeMap<String, SourceWatermarks>,
+    value: SourceIngestWatermark,
+    undo: Option<&mut AdmissionUndo>,
+) {
     if !crate::session_import::is_session_import_source(value.source_instance_id.as_str()) {
         return;
     }
-    watermarks
-        .entry(value.source_instance_id.as_str().to_owned())
+    let source_key = value.source_instance_id.as_str().to_owned();
+    let revision = value.source_revision.clone();
+    let existed = watermarks.contains_key(&source_key);
+    let prev = watermarks
+        .entry(source_key.clone())
         .or_default()
         .revisions
-        .insert(value.source_revision.clone(), value);
+        .insert(revision.clone(), value);
+    if let Some(undo) = undo {
+        undo.push(move |state| {
+            if !existed {
+                state.source_watermarks.remove(&source_key);
+            } else if let Some(entry) = state.source_watermarks.get_mut(&source_key) {
+                restore_map_entry(&mut entry.revisions, revision, prev);
+            }
+        });
+    }
 }
 
-fn record_import_job(index: &mut BTreeMap<String, BTreeSet<JobId>>, job: &DurableJob) {
+fn record_import_job(
+    index: &mut BTreeMap<String, BTreeSet<JobId>>,
+    job: &DurableJob,
+    undo: Option<&mut AdmissionUndo>,
+) {
     if job.kind != "session_import_v1" {
         return;
     }
     let Some(source) = job.idempotency_key.strip_prefix("session_import:") else {
         return;
     };
+    let job_id = job.job_id;
     if matches!(job.state, JobStatus::Queued | JobStatus::Leased) {
-        index
-            .entry(source.to_owned())
-            .or_default()
-            .insert(job.job_id);
+        let inserted = index.entry(source.to_owned()).or_default().insert(job_id);
+        if inserted && let Some(undo) = undo {
+            let source = source.to_owned();
+            undo.push(move |state| {
+                if let Some(jobs) = state.import_jobs.get_mut(&source) {
+                    jobs.remove(&job_id);
+                    if jobs.is_empty() {
+                        state.import_jobs.remove(&source);
+                    }
+                }
+            });
+        }
     } else if let Some(jobs) = index.get_mut(source) {
-        jobs.remove(&job.job_id);
+        let removed = jobs.remove(&job_id);
         if jobs.is_empty() {
             index.remove(source);
+        }
+        if removed && let Some(undo) = undo {
+            let source = source.to_owned();
+            undo.push(move |state| {
+                state.import_jobs.entry(source).or_default().insert(job_id);
+            });
         }
     }
 }
@@ -13253,11 +13491,38 @@ impl JournalAdmissionState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_command(
         &self,
         command: &JournalCommand,
         first_seq: u64,
     ) -> Result<Self, StoreError> {
+        let pending_repository_closure = self.validate_command_inputs(command)?;
+        let mut next = self.clone();
+        next.apply_command_events(command, first_seq, pending_repository_closure, None)?;
+        Ok(next)
+    }
+
+    pub(crate) fn begin_command(
+        &mut self,
+        command: &JournalCommand,
+        first_seq: u64,
+    ) -> Result<AdmissionTransaction<'_>, StoreError> {
+        let pending_repository_closure = self.validate_command_inputs(command)?;
+        let mut txn = AdmissionTransaction::new(self);
+        txn.state.apply_command_events(
+            command,
+            first_seq,
+            pending_repository_closure,
+            Some(&mut txn.undo),
+        )?;
+        Ok(txn)
+    }
+
+    fn validate_command_inputs(
+        &self,
+        command: &JournalCommand,
+    ) -> Result<Option<RepositoryClosureKeys>, StoreError> {
         self.inventory_admission().validate_procedure_coverage(
             command.events().iter().map(|event| &event.payload),
             true,
@@ -13423,23 +13688,33 @@ impl JournalAdmissionState {
         crate::repository::validate_repository_payloads(
             command.events().iter().map(|event| &event.payload),
         )?;
-        let mut next = self.clone();
+        Ok(pending_repository_closure)
+    }
+
+    fn apply_command_events(
+        &mut self,
+        command: &JournalCommand,
+        first_seq: u64,
+        pending_repository_closure: Option<RepositoryClosureKeys>,
+        mut undo: Option<&mut AdmissionUndo>,
+    ) -> Result<(), StoreError> {
         for (offset, event) in command.events().iter().enumerate() {
             let seq = first_seq
                 .checked_add(u64::try_from(offset).map_err(|_| StoreError::InvalidInput)?)
                 .ok_or(StoreError::InvalidInput)?;
-            next.apply_payload(event.payload.clone(), seq)
+            self.apply_payload_with_undo(event.payload.clone(), seq, undo.as_deref_mut())
                 .map_err(|_| StoreError::InvalidInput)?;
         }
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::InvalidInput)?;
-            next.procedure
-                .purge_deferred_support_holds(&closure.revision_ids);
-            next.repository_closures.insert(repository_id, closure);
+            self.procedure
+                .purge_deferred_support_holds(&closure.revision_ids, undo.as_deref_mut());
+            let prev = self.repository_closures.insert(repository_id, closure);
+            AdmissionUndo::record_entry(undo, repository_id, prev, |s| &mut s.repository_closures);
         }
-        next.validate_relations(Some(first_seq))
+        self.validate_relations(Some(first_seq))
             .map_err(|_| StoreError::InvalidInput)?;
-        Ok(next)
+        Ok(())
     }
 
     /// A new start needs a running carrier; later uncertainty does not undo an accepted start.
@@ -13736,11 +14011,11 @@ impl JournalAdmissionState {
             }
             next.apply_payload(payload, seq)?;
         }
-        next.apply_recall_retirements(&retirements)?;
+        next.apply_recall_retirements(&retirements, None)?;
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
             next.procedure
-                .purge_deferred_support_holds(&closure.revision_ids);
+                .purge_deferred_support_holds(&closure.revision_ids, None);
             next.repository_closures.insert(repository_id, closure);
         }
         next.validate_relations(None)?;
@@ -14887,61 +15162,97 @@ impl JournalAdmissionState {
     }
 
     fn apply_payload(&mut self, payload: JournalPayload, seq: u64) -> Result<(), StoreError> {
+        self.apply_payload_with_undo(payload, seq, None)
+    }
+
+    fn apply_payload_with_undo(
+        &mut self,
+        payload: JournalPayload,
+        seq: u64,
+        mut undo: Option<&mut AdmissionUndo>,
+    ) -> Result<(), StoreError> {
+        macro_rules! save_map {
+            ($field:ident, $key:expr) => {
+                AdmissionUndo::save_entry(&mut undo, &self.$field, $key, |s| &mut s.$field)
+            };
+            ($f1:ident, $k1:expr; $f2:ident, $k2:expr) => {{
+                AdmissionUndo::save_entry(&mut undo, &self.$f1, $k1, |s| &mut s.$f1);
+                AdmissionUndo::save_entry(&mut undo, &self.$f2, $k2, |s| &mut s.$f2);
+            }};
+        }
         match payload {
             JournalPayload::JobState(value) => {
-                record_import_job(&mut self.import_jobs, &value);
-                self.jobs.insert(value.job_id, value);
+                record_import_job(&mut self.import_jobs, &value, undo.as_deref_mut());
+                let job_id = value.job_id;
+                let prev = self.jobs.insert(job_id, value);
+                AdmissionUndo::record_entry(undo, job_id, prev, |s| &mut s.jobs);
             }
             JournalPayload::JobLease(value) => {
-                let job = self
-                    .jobs
-                    .get_mut(&value.job_id)
-                    .ok_or(StoreError::StoreCorrupt)?;
+                let job_id = value.job_id;
+                let job = self.jobs.get_mut(&job_id).ok_or(StoreError::StoreCorrupt)?;
+                let (prev_state, prev_attempt, prev_lease) =
+                    (job.state, job.attempt, job.lease_until_us);
                 job.state = JobStatus::Leased;
                 job.attempt = value.attempt;
                 job.lease_until_us = Some(value.lease_until_us);
+                if let Some(undo) = undo {
+                    undo.push(move |state| {
+                        if let Some(job) = state.jobs.get_mut(&job_id) {
+                            job.state = prev_state;
+                            job.attempt = prev_attempt;
+                            job.lease_until_us = prev_lease;
+                        }
+                    });
+                }
             }
             JournalPayload::SourceReceiptRecorded(value) => {
-                record_known_source(&mut self.source_ranges, &value)?;
-                if Arc::make_mut(&mut self.source_receipts)
-                    .insert(value.source_receipt_id, (Arc::new(*value), seq))
-                    .is_some()
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                record_known_source(&mut self.source_ranges, &value, undo.as_deref_mut())?;
+                let id = value.source_receipt_id;
+                AdmissionUndo::insert_arc_unique(
+                    undo,
+                    &mut self.source_receipts,
+                    id,
+                    (*value, seq),
+                    |s| &mut s.source_receipts,
+                )?;
             }
             JournalPayload::SourceRevisionRecorded(value) => {
-                record_import_revision(&mut self.source_watermarks, &value, seq);
+                record_import_revision(&mut self.source_watermarks, &value, seq, undo);
             }
             JournalPayload::SourceIngestWatermark(value) => {
-                record_source_watermark(&mut self.source_watermarks, value);
+                record_source_watermark_with_undo(&mut self.source_watermarks, value, undo);
             }
             JournalPayload::SourceObservationRecorded(value) => {
-                if Arc::make_mut(&mut self.source_observations)
-                    .insert(value.source_observation_id, (Arc::new(*value), seq))
-                    .is_some()
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                let id = value.source_observation_id;
+                AdmissionUndo::insert_arc_unique(
+                    undo,
+                    &mut self.source_observations,
+                    id,
+                    (*value, seq),
+                    |s| &mut s.source_observations,
+                )?;
             }
             JournalPayload::EvidenceSurfaceRecorded(value) => {
-                if Arc::make_mut(&mut self.evidence_surfaces)
-                    .insert(
-                        value.source_observation_revision_ref,
-                        (Arc::new(*value), seq),
-                    )
-                    .is_some()
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                let id = value.source_observation_revision_ref;
+                AdmissionUndo::insert_arc_unique(
+                    undo,
+                    &mut self.evidence_surfaces,
+                    id,
+                    (*value, seq),
+                    |s| &mut s.evidence_surfaces,
+                )?;
             }
             JournalPayload::HostOccurrenceNormalized(value) => {
                 let value = *value;
+                save_map!(host_occurrences, value.host_occurrence_id);
                 replace_occurrence(&mut self.host_occurrences, value.clone(), seq)?;
                 let key = (value.host_occurrence_id, value.normalization_revision);
                 match self.host_occurrence_revisions.entry(key) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert((value, seq));
+                        AdmissionUndo::record_entry(undo, key, None, |s| {
+                            &mut s.host_occurrence_revisions
+                        });
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
                         if entry.get().0 == value => {}
@@ -14952,11 +15263,15 @@ impl JournalAdmissionState {
             }
             JournalPayload::OperationDerived(value) => {
                 let value = *value;
+                save_map!(operations, value.operation_id);
                 replace_operation(&mut self.operations, value.clone(), seq)?;
                 let key = (value.operation_id, value.operation_revision);
                 match self.operation_revisions.entry(key) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert((value, seq));
+                        AdmissionUndo::record_entry(undo, key, None, |s| {
+                            &mut s.operation_revisions
+                        });
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
                         if entry.get().0 == value => {}
@@ -14971,21 +15286,28 @@ impl JournalAdmissionState {
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                self.scope_effects
-                    .insert(value.scope_effect_id, (*value, seq));
+                let id = value.scope_effect_id;
+                let prev = self.scope_effects.insert(id, (*value, seq));
+                AdmissionUndo::record_entry(undo, id, prev, |s| &mut s.scope_effects);
             }
             JournalPayload::ExecutionLaneRecorded(value) => {
                 let value = *value;
+                let rev_key = (value.execution_lane_id, value.lane_revision);
+                save_map!(execution_lanes, value.execution_lane_id);
                 replace_lane(&mut self.execution_lanes, value.clone(), seq)?;
-                if self
-                    .execution_lane_revisions
-                    .insert((value.execution_lane_id, value.lane_revision), (value, seq))
-                    .is_some()
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                AdmissionUndo::insert_unique(
+                    undo,
+                    &mut self.execution_lane_revisions,
+                    rev_key,
+                    (value, seq),
+                    |s| &mut s.execution_lane_revisions,
+                )?;
             }
             JournalPayload::CaptureReceiptRecorded(value) => {
+                save_map!(
+                    capture_receipts, value.execution_lane_id;
+                    capture_receipt_revisions, value.capture_receipt_revision_id
+                );
                 record_capture_receipt(
                     &mut self.capture_receipts,
                     &mut self.capture_receipt_revisions,
@@ -14994,113 +15316,171 @@ impl JournalAdmissionState {
                 )?;
             }
             JournalPayload::CaptureGapMarkerRecorded(value) => {
+                save_map!(capture_gaps, value.marker_id.clone());
                 replace_gap(&mut self.capture_gaps, *value, seq)?;
             }
             JournalPayload::CaptureOutageIntervalRecorded(value) => {
+                save_map!(capture_outages, value.capture_outage_interval_id);
                 replace_outage(&mut self.capture_outages, *value, seq)?;
             }
             JournalPayload::SourceCloseReconciliation(value) => {
-                if self
-                    .source_close_reconciliations
-                    .insert(value.reconciliation_ref.clone(), (value, seq))
-                    .is_some()
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                let key = value.reconciliation_ref.clone();
+                AdmissionUndo::insert_unique(
+                    undo,
+                    &mut self.source_close_reconciliations,
+                    key,
+                    (value, seq),
+                    |s| &mut s.source_close_reconciliations,
+                )?;
             }
             JournalPayload::RepositoryInstanceRecorded(value) => {
+                save_map!(repositories, value.repository_id);
                 crate::repository::replace_repository(&mut self.repositories, *value, seq)?;
             }
             JournalPayload::CapabilityInventoryRecorded(value) => {
-                self.inventory.record(*value, seq)?;
+                self.inventory.record(*value, seq, undo)?;
             }
             JournalPayload::WorktreeInstanceRecorded(value) => {
+                save_map!(worktrees, value.worktree_instance_id);
                 crate::repository::replace_worktree(&mut self.worktrees, *value, seq)?;
             }
             JournalPayload::WorktreeSnapshotRecorded(value) => {
+                save_map!(worktree_snapshots, value.worktree_snapshot_id);
                 crate::repository::replace_snapshot(&mut self.worktree_snapshots, *value, seq)?;
             }
             JournalPayload::WorktreeTransitionRecorded(value) => {
+                save_map!(worktree_transitions, value.worktree_transition_id);
                 crate::repository::replace_transition(&mut self.worktree_transitions, *value, seq)?;
             }
             JournalPayload::IntegrationEventRecorded(value) => {
+                save_map!(integration_events, value.integration_event_id);
                 crate::repository::replace_integration(&mut self.integration_events, *value, seq)?;
             }
             JournalPayload::TaskRecorded(value) => {
+                save_map!(tasks, value.task_id);
                 replace_task(&mut self.tasks, *value, seq)?;
             }
             JournalPayload::WorkstreamRecorded(value) => {
+                save_map!(workstreams, value.workstream_id);
                 replace_workstream(&mut self.workstreams, *value, seq)?;
             }
             JournalPayload::WorkBindingRecorded(value) => {
+                save_map!(work_bindings, value.work_binding_revision_id);
                 replace_work_binding(&mut self.work_bindings, *value, seq)?;
             }
             JournalPayload::AttemptRecorded(value) => {
+                save_map!(attempts, value.attempt_id; attempt_revisions, value.revision_id);
                 record_attempt(&mut self.attempts, &mut self.attempt_revisions, *value, seq)?
             }
-            JournalPayload::CompetingAttemptGroupRecorded(value) => record_competing_group(
-                &mut self.competing_groups,
-                &mut self.competing_group_revisions,
-                *value,
-                seq,
-            )?,
-            JournalPayload::OperationBurstRecorded(value) => record_operation_burst(
-                &mut self.operation_bursts,
-                &mut self.operation_burst_revisions,
-                *value,
-                seq,
-            )?,
+            JournalPayload::CompetingAttemptGroupRecorded(value) => {
+                save_map!(
+                    competing_groups, value.competing_group_id;
+                    competing_group_revisions, value.revision_id
+                );
+                record_competing_group(
+                    &mut self.competing_groups,
+                    &mut self.competing_group_revisions,
+                    *value,
+                    seq,
+                )?
+            }
+            JournalPayload::OperationBurstRecorded(value) => {
+                save_map!(
+                    operation_bursts, value.operation_burst_id;
+                    operation_burst_revisions, value.revision_id
+                );
+                record_operation_burst(
+                    &mut self.operation_bursts,
+                    &mut self.operation_burst_revisions,
+                    *value,
+                    seq,
+                )?
+            }
             JournalPayload::WorkEpisodeRecorded(value) => {
+                save_map!(episodes, value.episode_id; episode_revisions, value.revision_id);
                 record_episode(&mut self.episodes, &mut self.episode_revisions, *value, seq)?
             }
             JournalPayload::WorkCheckpointRecorded(value) => {
+                save_map!(checkpoints, value.stable_key());
                 record_checkpoint(&mut self.checkpoints, *value, seq)?;
             }
             JournalPayload::SegmentationCorrectionRecorded(value) => {
+                save_map!(corrections, value.correction_revision_id);
                 record_correction(&mut self.corrections, *value, seq)?;
             }
-            JournalPayload::RecoveryCaptureRequestRecorded(value) => recovery::record_request(
-                &mut self.recovery_requests,
-                &mut self.recovery_request_revisions,
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
-            JournalPayload::RecoveryBundleRecorded(value) => recovery::record_bundle(
-                &mut self.recovery_bundles,
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
-            JournalPayload::RecoveryApplicationRecorded(value) => recovery::record_application(
-                &mut self.recovery_applications,
-                &mut self.recovery_application_revisions,
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
-            JournalPayload::ExperimentRunRecorded(value) => record_run(
-                &mut self.experiment_runs,
-                Some(&mut self.experiment_run_revisions),
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
-            JournalPayload::ResultEvidenceRecorded(value) => record_result(
-                &mut self.result_evidence,
-                Some(&mut self.result_evidence_revisions),
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
-            JournalPayload::WorkArtifactRecorded(value) => record_artifact(
-                &mut self.work_artifacts,
-                Some(&mut self.artifact_revisions),
-                *value,
-                seq,
-                StoreError::StoreCorrupt,
-            )?,
+            JournalPayload::RecoveryCaptureRequestRecorded(value) => {
+                save_map!(
+                    recovery_requests, value.recovery_capture_request_id;
+                    recovery_request_revisions, value.request_revision_id
+                );
+                recovery::record_request(
+                    &mut self.recovery_requests,
+                    &mut self.recovery_request_revisions,
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?
+            }
+            JournalPayload::RecoveryBundleRecorded(value) => {
+                save_map!(recovery_bundles, value.recovery_bundle_id);
+                recovery::record_bundle(
+                    &mut self.recovery_bundles,
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?
+            }
+            JournalPayload::RecoveryApplicationRecorded(value) => {
+                save_map!(
+                    recovery_applications, value.recovery_application_id;
+                    recovery_application_revisions, value.revision_id
+                );
+                recovery::record_application(
+                    &mut self.recovery_applications,
+                    &mut self.recovery_application_revisions,
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?
+            }
+            JournalPayload::ExperimentRunRecorded(value) => {
+                save_map!(experiment_runs, value.run_id; experiment_run_revisions, value.revision_id);
+                record_run(
+                    &mut self.experiment_runs,
+                    Some(&mut self.experiment_run_revisions),
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?
+            }
+            JournalPayload::ResultEvidenceRecorded(value) => {
+                save_map!(
+                    result_evidence, value.result_evidence_id;
+                    result_evidence_revisions, value.revision_id
+                );
+                record_result(
+                    &mut self.result_evidence,
+                    Some(&mut self.result_evidence_revisions),
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?
+            }
+            JournalPayload::WorkArtifactRecorded(value) => {
+                save_map!(
+                    work_artifacts, value.work_artifact_id;
+                    artifact_revisions, value.revision.revision_id
+                );
+                record_artifact(
+                    &mut self.work_artifacts,
+                    Some(&mut self.artifact_revisions),
+                    *value,
+                    seq,
+                    StoreError::StoreCorrupt,
+                )?
+            }
             JournalPayload::AtomRecorded(value) => {
+                save_map!(atoms, value.atom_id; atom_revisions, value.revision_id);
                 semantic::record_atom_event(
                     &mut self.atoms,
                     &mut self.atom_revisions,
@@ -15112,6 +15492,7 @@ impl JournalAdmissionState {
                 self.recall_conflicts.take();
             }
             JournalPayload::RevisionProposalRecorded(value) => {
+                save_map!(proposals, value.proposal_id; proposal_revisions, value.proposal_revision_id);
                 if value.status == ProposalStatus::Accepted
                     && value.core_conflict_declaration().is_some()
                 {
@@ -15130,35 +15511,48 @@ impl JournalAdmissionState {
             | JournalPayload::ProcedureUsageRecorded(_)
             | JournalPayload::ProcedureNegativeEvidenceRecorded(_)
             | JournalPayload::ProcedureNegativeReviewRecorded(_)) => {
-                self.procedure.apply(payload, seq)?;
+                self.procedure.apply(payload, seq, undo)?;
             }
             JournalPayload::ScenarioRecorded(_) => {
-                self.scenario_core.apply(payload, seq)?;
+                self.scenario_core.apply(payload, seq, undo)?;
             }
             payload @ (JournalPayload::CoreMembershipRecorded(_)
             | JournalPayload::GlobalSupportContractRecorded(_)
             | JournalPayload::GlobalSupportValidationRecorded(_)) => {
-                self.scenario_core.apply(payload, seq)?;
+                self.scenario_core.apply(payload, seq, undo)?;
                 self.recall_conflicts.take();
             }
             payload @ (JournalPayload::SemanticDigestRecorded(_)
             | JournalPayload::SemanticDerivationRunRecorded(_)) => {
-                self.synthesis.apply(payload, seq)?;
+                self.synthesis.apply(payload, seq, undo)?;
             }
             JournalPayload::ObjectDeletionLedgerRecorded(value) => {
                 if let ObjectDeletionTarget::Procedure { procedure_id } = value.target {
-                    self.procedure.forget_deferred_support_hold(procedure_id);
+                    self.procedure
+                        .forget_deferred_support_hold(procedure_id, undo.as_deref_mut());
+                }
+                if let Some(undo) = undo {
+                    let prev = self.deletions.clone();
+                    undo.push(move |state| {
+                        state.deletions = prev;
+                    });
                 }
                 self.deletions
                     .apply(*value, seq, StoreError::StoreCorrupt)?;
                 self.recall_conflicts.take();
             }
             JournalPayload::ScopePurgeProgressRecorded(value) => {
+                if let Some(undo) = undo {
+                    let prev = self.scope_purges.clone();
+                    undo.push(move |state| {
+                        state.scope_purges = prev;
+                    });
+                }
                 self.scope_purges
                     .apply(*value, seq, StoreError::StoreCorrupt)?;
             }
             JournalPayload::RecallLedgerRecorded(value) => {
-                self.recall_ledger.apply(*value, seq)?;
+                self.recall_ledger.apply_with_undo(*value, seq, undo)?;
             }
             JournalPayload::SessionImportEventRecorded(value) => {
                 if let crate::SessionImportEventKind::MetadataObserved { metadata } = &value.event
@@ -15189,13 +15583,15 @@ impl JournalAdmissionState {
                         }
                     }
                 }
+                let source_key = value.source_key();
                 let next = crate::session_import::apply_session_event(
-                    self.session_imports.get(&value.source_key()),
+                    self.session_imports.get(&source_key),
                     &value,
                     seq,
                 )
                 .map_err(|_| StoreError::InvalidInput)?;
-                self.session_imports.insert(value.source_key(), next);
+                let prev = self.session_imports.insert(source_key.clone(), next);
+                AdmissionUndo::record_entry(undo, source_key, prev, |s| &mut s.session_imports);
             }
             _ => {}
         }
@@ -15491,10 +15887,14 @@ fn insert_unique_transition<K: Ord, V>(
 fn record_known_source(
     ranges: &mut BTreeMap<String, KnownSourceRange>,
     receipt: &SourceReceipt,
+    undo: Option<&mut AdmissionUndo>,
 ) -> Result<(), StoreError> {
     let source_ref = source_revision_ref(&receipt.source_instance_id, &receipt.source_revision);
+    let existed = ranges.contains_key(&source_ref);
+    let is_import =
+        crate::session_import::is_session_import_source(receipt.source_instance_id.as_str());
     let entry = ranges
-        .entry(source_ref)
+        .entry(source_ref.clone())
         .or_insert_with(|| KnownSourceRange {
             sequences: BTreeSet::new(),
             receipt_ids: BTreeMap::new(),
@@ -15502,13 +15902,42 @@ fn record_known_source(
             close_watermark: receipt.close_watermark,
             eligible_event_manifest_refs: BTreeSet::new(),
         });
-    entry.sequences.insert(receipt.source_sequence);
-    if crate::session_import::is_session_import_source(receipt.source_instance_id.as_str()) {
-        entry
+    let prev_origin = entry.sequence_origin;
+    let prev_close = entry.close_watermark;
+    let inserted_seq = entry.sequences.insert(receipt.source_sequence);
+    let inserted_receipt = is_import
+        && entry
             .receipt_ids
             .entry(receipt.source_sequence)
             .or_default()
             .insert(receipt.source_receipt_id);
+    let inserted_manifest = entry
+        .eligible_event_manifest_refs
+        .insert(receipt.eligible_event_manifest_ref.clone());
+    if let Some(undo) = undo {
+        let source_sequence = receipt.source_sequence;
+        let receipt_id = receipt.source_receipt_id;
+        let manifest_ref = inserted_manifest.then(|| receipt.eligible_event_manifest_ref.clone());
+        undo.push(move |state| {
+            if !existed {
+                state.source_ranges.remove(&source_ref);
+            } else if let Some(entry) = state.source_ranges.get_mut(&source_ref) {
+                if inserted_seq {
+                    entry.sequences.remove(&source_sequence);
+                }
+                if inserted_receipt && let Some(ids) = entry.receipt_ids.get_mut(&source_sequence) {
+                    ids.remove(&receipt_id);
+                    if ids.is_empty() {
+                        entry.receipt_ids.remove(&source_sequence);
+                    }
+                }
+                if let Some(manifest) = manifest_ref {
+                    entry.eligible_event_manifest_refs.remove(&manifest);
+                }
+                entry.sequence_origin = prev_origin;
+                entry.close_watermark = prev_close;
+            }
+        });
     }
     if let Some(origin) = receipt.source_sequence_origin {
         if entry
@@ -15519,9 +15948,6 @@ fn record_known_source(
         }
         entry.sequence_origin = Some(origin);
     }
-    entry
-        .eligible_event_manifest_refs
-        .insert(receipt.eligible_event_manifest_ref.clone());
     if let Some(close) = receipt.close_watermark {
         if entry.last_sequence().is_some_and(|last| close < last)
             || entry
@@ -15546,7 +15972,7 @@ fn current_source_ranges(
 ) -> Result<BTreeMap<String, KnownSourceRange>, StoreError> {
     let mut ranges = BTreeMap::new();
     for (receipt, _) in receipts.values() {
-        record_known_source(&mut ranges, receipt)?;
+        record_known_source(&mut ranges, receipt, None)?;
     }
     Ok(ranges)
 }
@@ -16088,7 +16514,7 @@ fn apply_event(
             crate::repository::replace_repository(&mut state.repositories, *value, row.seq)?;
         }
         JournalPayload::CapabilityInventoryRecorded(value) => {
-            state.inventory.record(*value, row.seq)?;
+            state.inventory.record(*value, row.seq, None)?;
         }
         JournalPayload::WorktreeInstanceRecorded(value) => {
             crate::repository::replace_worktree(&mut state.worktrees, *value, row.seq)?;
@@ -16206,17 +16632,17 @@ fn apply_event(
         | JournalPayload::ProcedureUsageRecorded(_)
         | JournalPayload::ProcedureNegativeEvidenceRecorded(_)
         | JournalPayload::ProcedureNegativeReviewRecorded(_)) => {
-            state.procedure.apply(payload, row.seq)?;
+            state.procedure.apply(payload, row.seq, None)?;
         }
         payload @ (JournalPayload::ScenarioRecorded(_)
         | JournalPayload::CoreMembershipRecorded(_)
         | JournalPayload::GlobalSupportContractRecorded(_)
         | JournalPayload::GlobalSupportValidationRecorded(_)) => {
-            state.scenario_core.apply(payload, row.seq)?;
+            state.scenario_core.apply(payload, row.seq, None)?;
         }
         payload @ (JournalPayload::SemanticDigestRecorded(_)
         | JournalPayload::SemanticDerivationRunRecorded(_)) => {
-            state.synthesis.apply(payload, row.seq)?;
+            state.synthesis.apply(payload, row.seq, None)?;
         }
         JournalPayload::ObjectDeletionLedgerRecorded(value) => {
             state
@@ -19831,11 +20257,11 @@ impl ReducerState {
     fn admission_state(&self, frontier: u64) -> Result<JournalAdmissionState, StoreError> {
         let mut import_jobs = BTreeMap::new();
         for (job, _) in self.jobs.values() {
-            record_import_job(&mut import_jobs, job);
+            record_import_job(&mut import_jobs, job, None);
         }
         let mut source_watermarks = BTreeMap::new();
         for (revision, seq) in self.source_revisions.values() {
-            record_import_revision(&mut source_watermarks, revision, *seq);
+            record_import_revision(&mut source_watermarks, revision, *seq, None);
         }
         for (watermark, _) in self.source_watermarks.values() {
             record_source_watermark(&mut source_watermarks, watermark.clone());
@@ -25314,5 +25740,93 @@ mod tests {
         );
         assert_eq!(projected.frontier, writer.frontier());
         assert_eq!(projected, writer.full_projection().await.unwrap());
+    }
+
+    #[test]
+    fn admission_transaction_rolls_back_on_error_and_drop_and_commits_in_place() {
+        let (repository, worktree) = r105_repository_and_worktree();
+        let (base_receipt, base_observation, base_surface) =
+            r105_capture("txn-base", 1, &repository, &worktree, true);
+        let base_cmd = r105_command(
+            1,
+            r105_capture_payloads(&base_receipt, &base_observation, base_surface.as_ref()),
+        );
+        let mut state = JournalAdmissionState::default();
+        state.begin_command(&base_cmd, 1).unwrap().commit();
+
+        let base_frontier = state.frontier;
+        let (receipts_ptr, obs_ptr, surf_ptr) = (
+            Arc::as_ptr(&state.source_receipts),
+            Arc::as_ptr(&state.source_observations),
+            Arc::as_ptr(&state.evidence_surfaces),
+        );
+        let range_key = source_revision_ref(
+            &base_receipt.source_instance_id,
+            &base_receipt.source_revision,
+        );
+        let base_sequences = state.source_ranges[&range_key].sequences.clone();
+        let base_manifests = state.source_ranges[&range_key]
+            .eligible_event_manifest_refs
+            .clone();
+
+        let (next_receipt, next_observation, next_surface) =
+            r105_capture("txn-base", 2, &repository, &worktree, true);
+        let next_cmd = r105_command(
+            2,
+            r105_capture_payloads(&next_receipt, &next_observation, next_surface.as_ref()),
+        );
+
+        // Uncommitted drop (simulating SQLite/lock failure) rolls back in place.
+        {
+            let _txn = state.begin_command(&next_cmd, base_frontier + 1).unwrap();
+        }
+        assert_eq!(state.frontier, base_frontier);
+        assert_eq!(state.source_receipts.len(), 1);
+        assert_eq!(state.source_observations.len(), 1);
+        assert_eq!(state.evidence_surfaces.len(), 1);
+        assert_eq!(state.source_ranges[&range_key].sequences, base_sequences);
+        assert_eq!(
+            state.source_ranges[&range_key].eligible_event_manifest_refs,
+            base_manifests
+        );
+
+        // Mid-command error after first event mutates state rolls back completely.
+        let bad_cmd = r105_command(
+            3,
+            vec![
+                JournalPayload::SourceReceiptRecorded(Box::new(next_receipt.clone())),
+                JournalPayload::SourceObservationRecorded(Box::new(base_observation.clone())),
+            ],
+        );
+        assert!(matches!(
+            state.begin_command(&bad_cmd, base_frontier + 1),
+            Err(StoreError::InvalidInput)
+        ));
+        assert_eq!(state.frontier, base_frontier);
+        assert_eq!(state.source_receipts.len(), 1);
+        assert_eq!(state.source_ranges[&range_key].sequences, base_sequences);
+
+        // Commit mutates in place (zero outer Arc map clone) and matches apply_command.
+        state
+            .begin_command(&next_cmd, base_frontier + 1)
+            .unwrap()
+            .commit();
+        assert_eq!(Arc::as_ptr(&state.source_receipts), receipts_ptr);
+        assert_eq!(Arc::as_ptr(&state.source_observations), obs_ptr);
+        assert_eq!(Arc::as_ptr(&state.evidence_surfaces), surf_ptr);
+
+        let expected = JournalAdmissionState::default()
+            .apply_command(&base_cmd, 1)
+            .unwrap()
+            .apply_command(&next_cmd, base_frontier + 1)
+            .unwrap();
+        assert_eq!(state.frontier, expected.frontier);
+        assert_eq!(state.source_receipts, expected.source_receipts);
+        assert_eq!(state.source_observations, expected.source_observations);
+        assert_eq!(state.evidence_surfaces, expected.evidence_surfaces);
+        assert_eq!(
+            state.source_ranges[&range_key].sequences,
+            expected.source_ranges[&range_key].sequences
+        );
     }
 }

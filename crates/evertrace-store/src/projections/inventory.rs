@@ -601,19 +601,33 @@ impl InventoryState {
         &mut self,
         value: CapabilityInventoryRecorded,
         seq: u64,
+        undo: Option<&mut super::AdmissionUndo>,
     ) -> Result<(), StoreError> {
         value.validate().map_err(|_| StoreError::StoreCorrupt)?;
         if self.completed.contains_key(&value.job_id) {
             return Err(StoreError::StoreCorrupt);
         }
-        if self.current.get(&value.context).is_none_or(|id| {
+        let job_id = value.job_id;
+        let updated_current = if self.current.get(&value.context).is_none_or(|id| {
             self.completed
                 .get(id)
                 .is_some_and(|(_, previous)| *previous < seq)
         }) {
-            self.current.insert(value.context.clone(), value.job_id);
+            let context = value.context.clone();
+            let prev = self.current.insert(context.clone(), job_id);
+            Some((context, prev))
+        } else {
+            None
+        };
+        self.completed.insert(job_id, (value, seq));
+        if let Some(undo) = undo {
+            undo.push(move |state| {
+                state.inventory.completed.remove(&job_id);
+                if let Some((context, prev)) = updated_current {
+                    super::restore_map_entry(&mut state.inventory.current, context, prev);
+                }
+            });
         }
-        self.completed.insert(value.job_id, (value, seq));
         Ok(())
     }
 
@@ -629,7 +643,7 @@ impl InventoryState {
             &value.job_id.to_string(),
             &value.job_id.to_string(),
         )?;
-        self.record(value, row.source_event_seq)
+        self.record(value, row.source_event_seq, None)
     }
 
     pub(super) fn rows(self) -> Result<Vec<ObjectRow>, StoreError> {

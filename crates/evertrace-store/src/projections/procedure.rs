@@ -498,15 +498,51 @@ impl ProcedureState {
         }
     }
 
-    pub(super) fn forget_deferred_support_hold(&mut self, procedure: ProcedureId) {
+    pub(super) fn forget_deferred_support_hold(
+        &mut self,
+        procedure: ProcedureId,
+        undo: Option<&mut super::AdmissionUndo>,
+    ) {
         if let Some((revision, _)) = self.procedures.get(&procedure) {
-            self.deferred_support_holds.remove(&revision.revision_id);
+            let revision_id = revision.revision_id;
+            if let Some(prev) = self.deferred_support_holds.remove(&revision_id)
+                && let Some(undo) = undo
+            {
+                undo.push(move |state| {
+                    state
+                        .procedure
+                        .deferred_support_holds
+                        .insert(revision_id, prev);
+                });
+            }
         }
     }
 
-    pub(super) fn purge_deferred_support_holds(&mut self, revisions: &BTreeSet<RevisionId>) {
-        self.deferred_support_holds
-            .retain(|id, _| !revisions.contains(id));
+    pub(super) fn purge_deferred_support_holds(
+        &mut self,
+        revisions: &BTreeSet<RevisionId>,
+        undo: Option<&mut super::AdmissionUndo>,
+    ) {
+        if let Some(undo) = undo {
+            let removed = revisions
+                .iter()
+                .filter_map(|id| {
+                    self.deferred_support_holds
+                        .remove(id)
+                        .map(|hold| (*id, hold))
+                })
+                .collect::<Vec<_>>();
+            if !removed.is_empty() {
+                undo.push(move |state| {
+                    for (id, hold) in removed {
+                        state.procedure.deferred_support_holds.insert(id, hold);
+                    }
+                });
+            }
+        } else {
+            self.deferred_support_holds
+                .retain(|id, _| !revisions.contains(id));
+        }
     }
 
     fn legacy_support_pending(&self, hold: &ProcedureStateEvent) -> Option<RevisionId> {
@@ -2031,7 +2067,12 @@ impl ProcedureState {
         refs
     }
 
-    pub(super) fn apply(&mut self, payload: JournalPayload, seq: u64) -> Result<bool, StoreError> {
+    pub(super) fn apply(
+        &mut self,
+        payload: JournalPayload,
+        seq: u64,
+        undo: Option<&mut super::AdmissionUndo>,
+    ) -> Result<bool, StoreError> {
         match payload {
             JournalPayload::ProcedureRevisionRecorded(value) => {
                 let value = *value;
@@ -2042,14 +2083,14 @@ impl ProcedureState {
                 } else if value.parent_revision_id.is_some() || value.revision_generation != 1 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                if self
-                    .revisions
-                    .insert(value.revision_id, (value.clone(), seq))
-                    .is_some()
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                self.procedures.insert(value.procedure_id, (value, seq));
+                let (revision_id, procedure_id) = (value.revision_id, value.procedure_id);
+                super::AdmissionUndo::insert_revision_and_current(
+                    undo,
+                    (&mut self.revisions, revision_id),
+                    (&mut self.procedures, procedure_id),
+                    (value, seq),
+                    |s| (&mut s.procedure.revisions, &mut s.procedure.procedures),
+                )?;
                 Ok(true)
             }
             JournalPayload::ProcedureStateRecorded(value) => {
@@ -2060,35 +2101,52 @@ impl ProcedureState {
                     &self.current_publication,
                     &value,
                 )?;
-                if self
-                    .events
-                    .insert(value.state_event_id, (value.clone(), seq))
-                    .is_some()
-                {
+                let event_id = value.state_event_id;
+                let procedure_revision_id = value.procedure_revision_id;
+                if self.events.contains_key(&event_id) {
                     return Err(StoreError::StoreCorrupt);
                 }
-                if self
+                self.events.insert(event_id, (value.clone(), seq));
+                let removed_hold = if self
                     .deferred_support_holds
-                    .get(&value.procedure_revision_id)
-                    .is_some_and(|proof| proof.hold != value.state_event_id)
+                    .get(&procedure_revision_id)
+                    .is_some_and(|proof| proof.hold != event_id)
                 {
-                    self.deferred_support_holds
-                        .remove(&value.procedure_revision_id);
+                    self.deferred_support_holds.remove(&procedure_revision_id)
+                } else {
+                    None
+                };
+                let prev = self
+                    .current_publication
+                    .insert(procedure_revision_id, (value, seq));
+                if let Some(undo) = undo {
+                    undo.push(move |state| {
+                        state.procedure.events.remove(&event_id);
+                        if let Some(hold) = removed_hold {
+                            state
+                                .procedure
+                                .deferred_support_holds
+                                .insert(procedure_revision_id, hold);
+                        }
+                        super::restore_map_entry(
+                            &mut state.procedure.current_publication,
+                            procedure_revision_id,
+                            prev,
+                        );
+                    });
                 }
-                self.current_publication
-                    .insert(value.procedure_revision_id, (value, seq));
                 Ok(true)
             }
             JournalPayload::ProcedureUsageRecorded(value) => {
                 let value = *value;
-                self.apply_usage(value, seq)
+                self.apply_usage(value, seq, undo)
             }
             JournalPayload::ProcedureNegativeEvidenceRecorded(value) => {
                 let value = *value;
                 if !value.validate()
                     || self
-                    .negative_evidence
-                    .contains_key(&value.negative_evidence_id)
+                        .negative_evidence
+                        .contains_key(&value.negative_evidence_id)
                     || !self.revisions.contains_key(&value.procedure_revision_id)
                     || self
                         .usages
@@ -2096,27 +2154,52 @@ impl ProcedureState {
                         .is_none_or(|(usage, _)| {
                             usage.procedure_revision_id != value.procedure_revision_id
                                 || usage.task_id != value.task_id
-                            || usage.action_aligned
-                                != evertrace_domain::procedure::ProcedureTruth::True
-                            || value.created_at_us < usage.created_at_us
-                            || value.attribution_basis
-                                == evertrace_domain::procedure::ProcedureAttributionBasis::ResolvedLocalized
-                                && value.local_context.as_ref() != Some(&usage.local_context)
-                    })
+                                || usage.action_aligned
+                                    != evertrace_domain::procedure::ProcedureTruth::True
+                                || value.created_at_us < usage.created_at_us
+                                || value.attribution_basis
+                                    == evertrace_domain::procedure::ProcedureAttributionBasis::ResolvedLocalized
+                                    && value.local_context.as_ref() != Some(&usage.local_context)
+                        })
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                self.negative_evidence_by_revision
-                    .entry(value.procedure_revision_id)
+                let procedure_revision_id = value.procedure_revision_id;
+                let negative_evidence_id = value.negative_evidence_id;
+                let inserted_index = self
+                    .negative_evidence_by_revision
+                    .entry(procedure_revision_id)
                     .or_default()
-                    .insert(value.negative_evidence_id);
+                    .insert(negative_evidence_id);
                 self.negative_evidence
-                    .insert(value.negative_evidence_id, (value, seq));
+                    .insert(negative_evidence_id, (value, seq));
+                if let Some(undo) = undo {
+                    undo.push(move |state| {
+                        state
+                            .procedure
+                            .negative_evidence
+                            .remove(&negative_evidence_id);
+                        if inserted_index
+                            && let Some(ids) = state
+                                .procedure
+                                .negative_evidence_by_revision
+                                .get_mut(&procedure_revision_id)
+                        {
+                            ids.remove(&negative_evidence_id);
+                            if ids.is_empty() {
+                                state
+                                    .procedure
+                                    .negative_evidence_by_revision
+                                    .remove(&procedure_revision_id);
+                            }
+                        }
+                    });
+                }
                 Ok(true)
             }
             JournalPayload::ProcedureNegativeReviewRecorded(value) => {
                 let value = *value;
-                self.apply_negative_review(value, seq)
+                self.apply_negative_review(value, seq, undo)
             }
             _ => Ok(false),
         }
@@ -2238,7 +2321,7 @@ impl ProcedureState {
         usage_revisions.sort_by_key(|(_, seq)| *seq);
         let stored_usage_revisions = std::mem::take(&mut self.usage_revisions);
         for (usage, seq) in usage_revisions {
-            self.apply_usage(usage, seq)?;
+            self.apply_usage(usage, seq, None)?;
         }
         if self.usage_revisions.len() != stored_usage_revisions.len() {
             return Err(StoreError::StoreCorrupt);
@@ -2248,7 +2331,7 @@ impl ProcedureState {
         reviews.sort_by_key(|(_, seq)| *seq);
         let stored_reviews = std::mem::take(&mut self.negative_reviews);
         for (review, seq) in reviews {
-            self.apply_negative_review(review, seq)?;
+            self.apply_negative_review(review, seq, None)?;
         }
         if self.negative_reviews.len() != stored_reviews.len()
             || self.negative_evidence.values().any(|(negative, _)| {
@@ -2276,7 +2359,12 @@ impl ProcedureState {
         Ok(())
     }
 
-    fn apply_usage(&mut self, value: ProcedureUsageRevision, seq: u64) -> Result<bool, StoreError> {
+    fn apply_usage(
+        &mut self,
+        value: ProcedureUsageRevision,
+        seq: u64,
+        undo: Option<&mut super::AdmissionUndo>,
+    ) -> Result<bool, StoreError> {
         if !value.validate() || !self.revisions.contains_key(&value.procedure_revision_id) {
             return Err(StoreError::StoreCorrupt);
         }
@@ -2287,14 +2375,14 @@ impl ProcedureState {
         } else if value.revision_generation != 1 || value.predecessor_revision_id.is_some() {
             return Err(StoreError::StoreCorrupt);
         }
-        if self
-            .usage_revisions
-            .insert(value.usage_revision_id, (value.clone(), seq))
-            .is_some()
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        self.usages.insert(value.procedure_usage_id, (value, seq));
+        let (usage_revision_id, usage_id) = (value.usage_revision_id, value.procedure_usage_id);
+        super::AdmissionUndo::insert_revision_and_current(
+            undo,
+            (&mut self.usage_revisions, usage_revision_id),
+            (&mut self.usages, usage_id),
+            (value, seq),
+            |s| (&mut s.procedure.usage_revisions, &mut s.procedure.usages),
+        )?;
         Ok(true)
     }
 
@@ -2302,6 +2390,7 @@ impl ProcedureState {
         &mut self,
         value: ProcedureNegativeReviewEvent,
         seq: u64,
+        undo: Option<&mut super::AdmissionUndo>,
     ) -> Result<bool, StoreError> {
         if !value.validate()
             || !self
@@ -2357,15 +2446,20 @@ impl ProcedureState {
                 return Err(StoreError::StoreCorrupt);
             }
         }
-        if self
-            .negative_reviews
-            .insert(value.review_event_id, (value.clone(), seq))
-            .is_some()
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        self.current_negative_reviews
-            .insert(value.negative_evidence_id, (value, seq));
+        let (review_event_id, negative_evidence_id) =
+            (value.review_event_id, value.negative_evidence_id);
+        super::AdmissionUndo::insert_revision_and_current(
+            undo,
+            (&mut self.negative_reviews, review_event_id),
+            (&mut self.current_negative_reviews, negative_evidence_id),
+            (value, seq),
+            |s| {
+                (
+                    &mut s.procedure.negative_reviews,
+                    &mut s.procedure.current_negative_reviews,
+                )
+            },
+        )?;
         Ok(true)
     }
 
@@ -2856,6 +2950,7 @@ mod tests {
             .apply(
                 JournalPayload::ProcedureRevisionRecorded(Box::new(root.clone())),
                 1,
+                None,
             )
             .unwrap();
         state
@@ -2868,6 +2963,7 @@ mod tests {
                     1,
                 ))),
                 2,
+                None,
             )
             .unwrap();
         (state, root)
@@ -3023,6 +3119,7 @@ mod tests {
                     2,
                 ))),
                 3,
+                None,
             )
             .unwrap();
         rollback
@@ -3035,6 +3132,7 @@ mod tests {
                     3,
                 ))),
                 4,
+                None,
             )
             .unwrap();
 
@@ -3049,6 +3147,7 @@ mod tests {
                     2,
                 ))),
                 3,
+                None,
             )
             .unwrap();
         restored
@@ -3061,6 +3160,7 @@ mod tests {
                     3,
                 ))),
                 4,
+                None,
             )
             .unwrap();
 
@@ -3075,6 +3175,7 @@ mod tests {
                     2,
                 ))),
                 3,
+                None,
             )
             .unwrap();
         assert!(
@@ -3088,6 +3189,7 @@ mod tests {
                         3,
                     ))),
                     4,
+                    None,
                 )
                 .is_err()
         );
@@ -3101,6 +3203,7 @@ mod tests {
                     4,
                 ))),
                 5,
+                None,
             )
             .unwrap();
         assert!(
@@ -3114,6 +3217,7 @@ mod tests {
                         5,
                     ))),
                     6,
+                    None,
                 )
                 .is_err()
         );

@@ -1619,12 +1619,11 @@ impl JournalWriter {
             }),
             None,
         )?;
-        let mut next_admission_state =
-            self.admission_state.apply_command(command, self.next_seq)?;
+        let mut admission_txn = self.admission_state.begin_command(command, self.next_seq)?;
         let prepared = if retirements.is_empty() {
             prepared
         } else {
-            next_admission_state
+            admission_txn
                 .apply_recall_retirements(&retirements)
                 .map_err(|_| StoreError::InvalidInput)?;
             let mut events = command.events().to_vec();
@@ -1655,11 +1654,11 @@ impl JournalWriter {
             })
             .map(|_| rows.clone());
         {
-            let mut state = self.lock_sqlite()?;
+            let mut state = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             state.append_command_rows(&rows)?;
         }
         self._lock.validate_held()?;
-        self.admission_state = next_admission_state;
+        admission_txn.commit();
         if let Some(mut input) = validated_input {
             if rows.iter().any(|row| {
                 matches!(

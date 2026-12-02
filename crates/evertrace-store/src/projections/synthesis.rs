@@ -756,32 +756,46 @@ impl SynthesisState {
         Ok(())
     }
 
-    pub(super) fn apply(&mut self, payload: JournalPayload, seq: u64) -> Result<bool, StoreError> {
+    pub(super) fn apply(
+        &mut self,
+        payload: JournalPayload,
+        seq: u64,
+        undo: Option<&mut super::AdmissionUndo>,
+    ) -> Result<bool, StoreError> {
         match payload {
             JournalPayload::SemanticDigestRecorded(value) => {
                 let value = *value;
-                if self
-                    .digests
-                    .insert(value.semantic_digest_id, (value, seq))
-                    .is_some()
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                let id = value.semantic_digest_id;
+                super::AdmissionUndo::insert_unique(
+                    undo,
+                    &mut self.digests,
+                    id,
+                    (value, seq),
+                    |s| &mut s.synthesis.digests,
+                )?;
                 Ok(true)
             }
             JournalPayload::SemanticDerivationRunRecorded(value) => {
                 let value = *value;
-                if value.status == DerivationRunStatus::Succeeded
-                    && self
-                        .successful_fingerprints
-                        .insert(value.job_fingerprint, value.derivation_run_id)
-                        .is_some()
-                    || self
-                        .runs
-                        .insert(value.derivation_run_id, (value, seq))
-                        .is_some()
+                let id = value.derivation_run_id;
+                let succeeded = value.status == DerivationRunStatus::Succeeded;
+                let fingerprint = value.job_fingerprint;
+                if (succeeded && self.successful_fingerprints.contains_key(&fingerprint))
+                    || self.runs.contains_key(&id)
                 {
                     return Err(StoreError::StoreCorrupt);
+                }
+                if succeeded {
+                    self.successful_fingerprints.insert(fingerprint, id);
+                }
+                self.runs.insert(id, (value, seq));
+                if let Some(undo) = undo {
+                    undo.push(move |state| {
+                        state.synthesis.runs.remove(&id);
+                        if succeeded {
+                            state.synthesis.successful_fingerprints.remove(&fingerprint);
+                        }
+                    });
                 }
                 Ok(true)
             }
@@ -790,7 +804,7 @@ impl SynthesisState {
     }
 
     pub(super) fn restore(&mut self, payload: JournalPayload, seq: u64) -> Result<(), StoreError> {
-        if !self.apply(payload, seq)? {
+        if !self.apply(payload, seq, None)? {
             return Err(StoreError::StoreCorrupt);
         }
         Ok(())
