@@ -321,13 +321,9 @@ fn map_config_reload(result: evertrace_engine::ConfigReloadResult) -> Response {
 
 fn map_config_reload_error(
     error: evertrace_engine::ConfigReloadError,
-    shutdown: &watch::Sender<bool>,
+    _shutdown: &watch::Sender<bool>,
 ) -> ErrorCode {
     match error {
-        evertrace_engine::ConfigReloadError::Stopped => {
-            let _ = shutdown.send(true);
-            ErrorCode::InvalidInput
-        }
         evertrace_engine::ConfigReloadError::Conflict => ErrorCode::Conflict,
         evertrace_engine::ConfigReloadError::Busy => ErrorCode::ResourceExhausted,
         evertrace_engine::ConfigReloadError::Invalid => ErrorCode::InvalidInput,

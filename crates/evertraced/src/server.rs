@@ -58,7 +58,6 @@ pub(crate) struct RuntimeHandles {
     pub maintenance_active: Arc<AtomicBool>,
     pub dispatch_gate: Arc<RwLock<()>>,
     pub session_import_wakeup_tx: watch::Sender<u64>,
-    pub shutdown_tx: watch::Sender<bool>,
     pub backup_request_rx: mpsc::Receiver<evertrace_engine::QuiescedBackupRequest>,
     pub ingest_task: Option<JoinHandle<Result<(), evertrace_engine::IngestError>>>,
     pub server_task: Option<JoinHandle<Result<(), evertrace_protocol::error::ProtocolError>>>,
@@ -217,14 +216,11 @@ where
                         }
                         notify_session_import(&handles.session_import_wakeup_tx);
                     }
-                    Err(evertrace_engine::ConfigReloadError::Stopped) => {
-                        tracing::error!(target: "evertrace_lifecycle", "configuration watch stopped: uncertain commit");
-                        let _ = handles.shutdown_tx.send(true);
-                    }
                     Err(error) => {
                         let kind = match error {
                             evertrace_engine::ConfigReloadError::Busy => "busy",
-                            _ => "invalid",
+                            evertrace_engine::ConfigReloadError::Conflict => "conflict",
+                            evertrace_engine::ConfigReloadError::Invalid => "invalid",
                         };
                         if last_watch_failure != Some(kind) {
                             tracing::warn!(target: "evertrace_lifecycle", reason = kind, "configuration watch failed");

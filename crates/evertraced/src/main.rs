@@ -338,7 +338,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         maintenance_active,
         dispatch_gate,
         session_import_wakeup_tx,
-        shutdown_tx: shutdown_tx.clone(),
         backup_request_rx,
         ingest_task,
         server_task,

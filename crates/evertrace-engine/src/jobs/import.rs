@@ -8,16 +8,15 @@ use std::{
 };
 
 use evertrace_capture::{
-    CaptureOutcome, CaptureRecordInput, CaptureRuntime, ConfinedEntryType, ConfinedFileIdentity,
-    ConfinedRoot, DeviceKey, DeviceKeyStore, DurableSpool, RuntimeSnapshot, protect,
+    CaptureRecordInput, CasStore, ConfinedEntryType, ConfinedFileIdentity, ConfinedRoot,
+    DeviceKeyStore, MaintenanceFence, RuntimeSnapshot, prepare_direct_record,
 };
 use evertrace_codex::{CodexCapabilities, SessionCatalogRootKind, qualify_requested_session_root};
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceByteRange,
         EvidenceSourceKind, HostCorrelationEvidence, IdentityStrength, ObservationRole,
-        SourceInstanceId, SourceRecordIdentity, SourceRevision, SourceRevisionMode, SourceRole,
-        UnsupportedRecordClassification, source_observation_id,
+        SourceRevision, SourceRevisionMode, SourceRole, UnsupportedRecordClassification,
     },
     ids::{CommandId, RequestId},
 };
@@ -25,7 +24,7 @@ use evertrace_store::{
     BodyStateReason, DurableJob, EventScope, JobLease, JobStatus, JobTerminalAudit,
     JobTerminalOutcome, JobTerminalReason, JournalCommand, JournalEventDraft, JournalPayload,
     SessionBodyState, SessionImportContext, SessionImportCurrent, SessionImportEvent,
-    SessionImportEventKind, SessionImportPrefixRequest, SourceIngestWatermark, SourceKind,
+    SessionImportEventKind, SourceIngestWatermark, SourceKind,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -80,12 +79,10 @@ pub struct SessionImportWorker {
     writer: WriterHandle,
     runtime: RuntimeSnapshot,
     report: Arc<RwLock<Option<CodexCapabilities>>>,
-    verified_prefix: Arc<Mutex<BTreeMap<String, VerifiedPrefix>>>,
+    next_body: Arc<Mutex<BTreeMap<String, ImportRangeKind>>>,
     next_session: Arc<Mutex<Option<String>>>,
     operation_config: Option<Arc<evertrace_domain::config::EffectiveConfig>>,
     config: Option<Arc<crate::ConfigReloadService>>,
-    #[cfg(test)]
-    claim_delay: Duration,
     #[cfg(test)]
     terminal_handoff_pause: Option<Arc<tokio::sync::Notify>>,
 }
@@ -96,38 +93,11 @@ struct ClaimedImportLease {
     deadline: Instant,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct VerifiedPrefix {
-    source_key: String,
-    source_revision: SourceRevision,
-    identity: ConfinedFileIdentity,
-    protection_key: DeviceKey,
-    config_hash: [u8; 32],
-    main: Option<VerifiedRangeProof>,
-    earlier: Option<VerifiedRangeProof>,
-    next_body: ImportRangeKind,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct VerifiedRangeProof {
-    chain_start: u64,
-    target_end: u64,
-    target_digest: String,
-    end: u64,
-    digest: Option<String>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ImportRangeKind {
     Whole,
     HistoricalPrefix,
     ProspectiveSuffix,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProofLeg {
-    Main,
-    Earlier,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,30 +106,6 @@ struct ImportRange {
     start: u64,
     end: u64,
     chain_start: u64,
-    committed_end: u64,
-    committed_digest: Option<String>,
-}
-
-fn proof_leg(kind: ImportRangeKind) -> ProofLeg {
-    if kind == ImportRangeKind::HistoricalPrefix {
-        ProofLeg::Earlier
-    } else {
-        ProofLeg::Main
-    }
-}
-
-fn verified_leg(slot: &VerifiedPrefix, leg: ProofLeg) -> &Option<VerifiedRangeProof> {
-    match leg {
-        ProofLeg::Main => &slot.main,
-        ProofLeg::Earlier => &slot.earlier,
-    }
-}
-
-fn verified_leg_mut(slot: &mut VerifiedPrefix, leg: ProofLeg) -> &mut Option<VerifiedRangeProof> {
-    match leg {
-        ProofLeg::Main => &mut slot.main,
-        ProofLeg::Earlier => &mut slot.earlier,
-    }
 }
 
 fn default_body_turn(current: &SessionImportCurrent) -> ImportRangeKind {
@@ -199,9 +145,7 @@ impl SessionImportWorker {
             writer,
             runtime,
             report,
-            verified_prefix: Arc::new(Mutex::new(BTreeMap::new())),
-            #[cfg(test)]
-            claim_delay: Duration::ZERO,
+            next_body: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             terminal_handoff_pause: None,
             next_session: Arc::new(Mutex::new(None)),
@@ -262,10 +206,9 @@ impl SessionImportWorker {
                 completed: false,
             });
         }
-        let proofs = required_import_proofs(&context)?;
         let pending_ranges = import_ranges(&context)?;
         let terminal = finished_import_state(&context)?;
-        if proofs.is_empty() && pending_ranges.is_empty() && terminal.is_none() {
+        if pending_ranges.is_empty() && terminal.is_none() {
             return Ok(SessionImportProgress {
                 records: 0,
                 bytes: 0,
@@ -288,42 +231,17 @@ impl SessionImportWorker {
                 return Err(SessionImportError::Changed);
             }
             Err(error) => {
-                self.verified_prefix.lock().await.remove(session_id);
+                self.next_body.lock().await.remove(session_id);
                 return Err(error);
             }
         };
         let key = DeviceKeyStore::new(self.runtime.device_key_dir.clone())
             .load()
             .map_err(|_| SessionImportError::Persistence)?;
-        for proof in &proofs {
-            let (ready, proof_bytes) = match self
-                .verify_confirmed_range(&context, (&root, &relative, identity), &key, budget, proof)
-                .await
-            {
-                Ok(value) => value,
-                Err(SessionImportError::Changed) => {
-                    self.mark_source_replaced(current, identity).await?;
-                    return Err(SessionImportError::Changed);
-                }
-                Err(error) => return Err(error),
-            };
-            // One proof page is one read-only quantum, even if it finishes the
-            // selected leg. The next call continues with the other saved leg.
-            if !ready || proof_bytes != 0 {
-                return Ok(SessionImportProgress {
-                    records: 0,
-                    bytes: proof_bytes,
-                    completed: false,
-                });
-            }
-        }
         let import_range = if pending_ranges.is_empty() {
             None
         } else {
-            Some(
-                self.choose_import_range(&context, identity, &key, &pending_ranges)
-                    .await?,
-            )
+            Some(self.choose_import_range(&context, &pending_ranges).await?)
         };
         let Some(import_range) = import_range else {
             let Some((body_state, reason)) = terminal else {
@@ -345,47 +263,23 @@ impl SessionImportWorker {
                     completed: true,
                 });
             }
-            let fresh = self.context(session_id).await?;
-            let fresh_report = self
-                .report
-                .read()
-                .await
-                .clone()
-                .ok_or(SessionImportError::Unavailable)?;
-            let (fresh_root, fresh_relative, fresh_identity) = self.authorized_source(
-                &fresh_report,
-                &fresh,
-                Instant::now() + SESSION_ROOT_PROBE_BUDGET,
-            )?;
-            let fresh_key = DeviceKeyStore::new(self.runtime.device_key_dir.clone())
-                .load()
-                .map_err(|_| SessionImportError::Persistence)?;
-            if fresh.current.metadata != current.metadata
-                || fresh.watermark != context.watermark
-                || fresh_identity != identity
-                || fresh_key != key
-                || !import_ranges(&fresh)?.is_empty()
-                || finished_import_state(&fresh)? != Some((body_state, reason))
-            {
-                return Err(SessionImportError::Budget);
-            }
-            let lease = self.claim_job(&fresh).await?;
+            let lease = self.claim_job(&context).await?;
             if matches!(
-                fresh.current.body_state,
+                current.body_state,
                 SessionBodyState::Queued | SessionBodyState::Partial
             ) {
                 self.advance(
-                    &fresh.current,
+                    current,
                     SessionBodyState::Importing,
                     BodyStateReason::Started,
                 )
                 .await?;
             }
             self.finish_import_handoff(
-                &fresh.current,
-                (&fresh_relative, fresh_identity),
+                current,
+                (&relative, identity),
                 ImportHandoffTarget {
-                    watermark: fresh.watermark.clone(),
+                    watermark: context.watermark.clone(),
                     body_state,
                     reason,
                     synced_frontier: None,
@@ -394,8 +288,7 @@ impl SessionImportWorker {
                 &lease,
             )
             .await?;
-            fresh_root
-                .revalidate_file(&fresh_relative, fresh_identity)
+            root.revalidate_file(&relative, identity)
                 .map_err(map_source_read)?;
             return Ok(SessionImportProgress {
                 records: 0,
@@ -403,42 +296,27 @@ impl SessionImportWorker {
                 completed: true,
             });
         };
-        // No report/cache lock crosses a quantum. Re-read all mutable authority
-        // and the exact claim frontier after the read-only proof.
-        let fresh = self.context(session_id).await?;
-        let report = self
-            .report
-            .read()
-            .await
-            .clone()
-            .ok_or(SessionImportError::Unavailable)?;
-        let (root, relative, fresh_identity) =
-            self.authorized_source(&report, &fresh, Instant::now() + SESSION_ROOT_PROBE_BUDGET)?;
-        let fresh_key = DeviceKeyStore::new(self.runtime.device_key_dir.clone())
-            .load()
-            .map_err(|_| SessionImportError::Persistence)?;
-        let fresh_pending = import_ranges(&fresh)?;
-        let fresh_range = if fresh_pending.is_empty() {
-            None
-        } else {
-            Some(
-                self.choose_import_range(&fresh, fresh_identity, &fresh_key, &fresh_pending)
-                    .await?,
-            )
-        };
-        if fresh.current.metadata != current.metadata
-            || fresh.watermark != context.watermark
-            || fresh_identity != identity
-            || fresh_key != key
-            || fresh_range.as_ref() != Some(&import_range)
-        {
-            self.verified_prefix.lock().await.remove(session_id);
-            return Err(SessionImportError::Budget);
-        }
-        let lease = self.claim_job(&fresh).await?;
-        let current = &fresh.current;
         let offset = import_range.start;
-        let previous_revision = fresh.previous_revision.clone();
+        // O(1) boundary check when resuming after a previously committed JSONL
+        // line: every committed record ended with `\n`, so a missing newline at
+        // `offset - 1` proves an in-place rewrite shifted byte offsets.
+        if offset > 0 {
+            let boundary = root
+                .read_range(
+                    &relative,
+                    identity,
+                    offset - 1,
+                    1,
+                    Instant::now() + budget.max_work_time,
+                )
+                .map_err(map_source_read)?;
+            if boundary.bytes.as_slice() != b"\n" {
+                self.mark_source_replaced(current, identity).await?;
+                return Err(SessionImportError::Changed);
+            }
+        }
+        let lease = self.claim_job(&context).await?;
+        let previous_revision = context.previous_revision.clone();
         if matches!(
             current.body_state,
             SessionBodyState::Queued | SessionBodyState::Partial
@@ -460,27 +338,30 @@ impl SessionImportWorker {
         if let Some(config) = &self.operation_config {
             ingestor = ingestor.with_operation_config(Arc::clone(config));
         }
-        let source_instance = SourceInstanceId::parse(current.source_instance())
-            .map_err(|_| SessionImportError::Unsupported)?;
+        let data_dir = self
+            .runtime
+            .data_dir()
+            .map_err(|_| SessionImportError::Persistence)?;
+        let fence =
+            MaintenanceFence::open(data_dir).map_err(|_| SessionImportError::Persistence)?;
+        let cas = CasStore::open(self.runtime.cas_dir.clone())
+            .map_err(|_| SessionImportError::Persistence)?;
+        let maintenance = fence
+            .shared()
+            .map_err(|_| SessionImportError::Persistence)?;
         let mut cursor = offset;
         let mut pending_start = offset;
         let mut pending = Vec::new();
         let mut consumed = 0_usize;
-        let mut observations = Vec::new();
+        let mut records = Vec::new();
         let mut eof = false;
         let deadline = Instant::now() + budget.max_work_time;
         // The body turn is consumed only after the fresh claim succeeds and
         // immediately before the first source-body read attempt.
-        self.consume_body_turn(
-            &fresh,
-            fresh_identity,
-            &fresh_key,
-            import_range.kind,
-            &fresh_pending,
-        )
-        .await;
+        self.consume_body_turn(&context, import_range.kind, &pending_ranges)
+            .await;
         while consumed < budget.max_bytes
-            && observations.len() < budget.max_records
+            && records.len() < budget.max_records
             && cursor < import_range.end
         {
             if Instant::now() >= deadline {
@@ -506,7 +387,7 @@ impl SessionImportWorker {
             pending.extend_from_slice(&chunk.bytes);
             cursor = chunk.next_offset;
             let mut used = 0_usize;
-            while observations.len() < budget.max_records {
+            while records.len() < budget.max_records {
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -528,42 +409,8 @@ impl SessionImportWorker {
                     )
                     .ok_or(SessionImportError::Budget)?;
                 let visibility = classify_record(line)?;
-                let record_identity =
-                    SourceRecordIdentity::parse(format!("bytes:{line_start}-{line_end}"))
-                        .map_err(|_| SessionImportError::Unsupported)?;
-                let observation_id = source_observation_id(
-                    &source_instance,
-                    &current.metadata.source_revision,
-                    &record_identity,
-                )
-                .map_err(|_| SessionImportError::Unsupported)?;
-                let spool_record_id = import_record_id(current, line_start, line_end);
-                let (spool, _) = DurableSpool::open(
-                    self.runtime.spool_dir.clone(),
-                    self.runtime
-                        .spool_limits()
-                        .map_err(|_| SessionImportError::Persistence)?,
-                )
-                .map_err(|_| SessionImportError::Persistence)?;
-                if spool
-                    .find_durable_record(
-                        &spool_record_id,
-                        usize::try_from(self.runtime.max_main_files)
-                            .map_err(|_| SessionImportError::Persistence)?,
-                        self.runtime
-                            .spool_limits()
-                            .map_err(|_| SessionImportError::Persistence)?
-                            .high_watermark_bytes,
-                    )
-                    .map_err(|_| SessionImportError::Persistence)?
-                    .is_some()
-                {
-                    observations.push(observation_id);
-                    used = end + 1;
-                    continue;
-                }
-                let mode = if fresh.watermark.is_none()
-                    && observations.is_empty()
+                let mode = if context.watermark.is_none()
+                    && records.is_empty()
                     && previous_revision.is_some()
                 {
                     SourceRevisionMode::Replacement
@@ -575,7 +422,7 @@ impl SessionImportWorker {
                     end: line_end,
                 };
                 let (repository_instance_id, worktree_instance_id) =
-                    import_scope_for_range(&fresh, &byte_range)?;
+                    import_scope_for_range(&context, &byte_range)?;
                 let mut input = capture_input(
                     current,
                     line,
@@ -587,14 +434,10 @@ impl SessionImportWorker {
                 );
                 input.repository_instance_id = repository_instance_id;
                 input.worktree_instance_id = worktree_instance_id;
-                let outcome = CaptureRuntime::open(self.runtime.clone())
-                    .map_err(|_| SessionImportError::Persistence)?
-                    .capture(input)
-                    .map_err(|_| SessionImportError::Persistence)?;
-                if !matches!(outcome, CaptureOutcome::Durable { .. }) {
-                    return Err(SessionImportError::Persistence);
-                }
-                observations.push(observation_id);
+                let record =
+                    prepare_direct_record(&self.runtime, &cas, &key, input, CommandId::new_v7())
+                        .map_err(|_| SessionImportError::Persistence)?;
+                records.push(record);
                 used = end + 1;
             }
             pending.drain(..used);
@@ -608,11 +451,12 @@ impl SessionImportWorker {
                 return Err(SessionImportError::Changed);
             }
             eof = cursor == import_range.end;
-            if eof || observations.len() == budget.max_records {
+            if eof || records.len() == budget.max_records {
                 break;
             }
         }
-        if observations.is_empty() {
+        if records.is_empty() {
+            drop(maintenance);
             if eof && pending.is_empty() {
                 let confirmed = self.context(session_id).await?;
                 let terminal = finished_import_state(&confirmed)?;
@@ -648,9 +492,10 @@ impl SessionImportWorker {
         }
         let background = self.writer.subscribe_background_frontier();
         let progress = ingestor
-            .drain_observations_once(&observations)
+            .ingest_direct_records(&records, &maintenance)
             .await
             .map_err(|_| SessionImportError::Persistence)?;
+        drop(maintenance);
         let confirmed = self.context(session_id).await?;
         let (confirmed_end, confirmed_digest) = imported_range_progress(&confirmed, &import_range)?;
         if confirmed_end != pending_start || confirmed_digest.is_none() {
@@ -695,18 +540,9 @@ impl SessionImportWorker {
             .await?;
             root.revalidate_file(&relative, identity)
                 .map_err(map_source_read)?;
-            self.remember_committed_range(
-                &confirmed,
-                identity,
-                &key,
-                &import_range,
-                confirmed_end,
-                confirmed_digest,
-            )
-            .await;
         }
         Ok(SessionImportProgress {
-            records: observations.len(),
+            records: records.len(),
             bytes: consumed,
             completed: terminal.is_some(),
         })
@@ -910,279 +746,27 @@ impl SessionImportWorker {
             .commit_if_frontier(command, occurred_at_us, checked.frontier)
             .await
             .map_err(|_| SessionImportError::Persistence)?;
-        self.verified_prefix
-            .lock()
-            .await
-            .remove(&expected.source_key());
+        self.next_body.lock().await.remove(&expected.source_key());
         root.revalidate_file(&fresh_relative, fresh_identity)
             .map_err(map_source_read)?;
         Ok(())
     }
 
-    async fn verify_confirmed_range(
-        &self,
-        context: &SessionImportContext,
-        source: (&ConfinedRoot, &std::path::Path, ConfinedFileIdentity),
-        key: &DeviceKey,
-        budget: SessionImportBudget,
-        range: &ImportRange,
-    ) -> Result<(bool, usize), SessionImportError> {
-        let current = &context.current;
-        let (root, relative, identity) = source;
-        let end = range.committed_end;
-        if end < range.chain_start || end > range.end {
-            return Err(SessionImportError::Changed);
-        }
-        if end == range.chain_start {
-            if range.committed_digest.is_some() {
-                return Err(SessionImportError::Changed);
-            }
-            return Ok((true, 0));
-        }
-        let target_digest = range
-            .committed_digest
-            .clone()
-            .ok_or(SessionImportError::Changed)?;
-        let source_key = current.source_key();
-        let slot = self.verified_slot(current, identity, key).await?;
-        let leg = proof_leg(range.kind);
-        let mut proof = verified_leg(&slot, leg).clone();
-        if proof
-            .as_ref()
-            .is_some_and(|proof| proof.chain_start != range.chain_start)
-        {
-            self.clear_verified_leg(current, identity, key, leg).await;
-            proof = None;
-        }
-        let mut cached = match proof {
-            Some(mut proof) => {
-                if proof.target_end > end {
-                    return Err(SessionImportError::Budget);
-                }
-                if proof.target_end == end && proof.target_digest != target_digest {
-                    return Err(SessionImportError::Changed);
-                }
-                proof.target_end = end;
-                proof.target_digest = target_digest;
-                proof
-            }
-            None => VerifiedRangeProof {
-                chain_start: range.chain_start,
-                target_end: end,
-                target_digest,
-                end: range.chain_start,
-                digest: None,
-            },
-        };
-        if cached.end == end {
-            return if cached.digest.as_ref() == Some(&cached.target_digest) {
-                Ok((true, 0))
-            } else {
-                Err(SessionImportError::Changed)
-            };
-        }
-        // Actor queue time is preparation, not file work. The returned page is
-        // bounded by the same item/byte caps as this single reading quantum.
-        let page = self
-            .writer
-            .session_import_prefix_page(SessionImportPrefixRequest {
-                source: source_key.clone(),
-                revision: current.metadata.source_revision.clone(),
-                after: cached.end,
-                end,
-                max_records: budget.max_records,
-                max_bytes: budget.max_bytes,
-            })
-            .await
-            .map_err(|_| SessionImportError::Persistence)?;
-        let deadline = Instant::now() + budget.max_work_time;
-        let mut bytes = 0;
-        for receipt in &page.records {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let length = receipt
-                .end
-                .checked_sub(receipt.start)
-                .ok_or(SessionImportError::Changed)?;
-            if receipt.start != cached.end
-                || receipt.end > end
-                || length == 0
-                || length > (MAX_RECORD_BYTES + 1) as u64
-            {
-                return Err(SessionImportError::Changed);
-            }
-            let range = match root
-                .read_range(
-                    relative,
-                    identity,
-                    receipt.start,
-                    usize::try_from(length).map_err(|_| SessionImportError::Budget)?,
-                    deadline,
-                )
-                .map_err(map_source_read)
-            {
-                Ok(range) => range,
-                Err(SessionImportError::Budget) => break,
-                Err(error) => return Err(error),
-            };
-            if range.bytes.len()
-                != usize::try_from(length).map_err(|_| SessionImportError::Budget)?
-                || range.bytes.last() != Some(&b'\n')
-            {
-                return Err(SessionImportError::Changed);
-            }
-            let protected = protect(&range.bytes[..range.bytes.len() - 1], key)
-                .map_err(|_| SessionImportError::Persistence)?;
-            if evertrace_capture::CasDigest::for_protected_bytes(protected.protected_bytes())
-                .as_hex()
-                != receipt.cas_ref
-            {
-                return Err(SessionImportError::Changed);
-            }
-            cached.digest = Some(
-                crate::ingest::confirmed_prefix_digest(
-                    &current.source_instance(),
-                    current.metadata.source_revision.as_str(),
-                    receipt.start,
-                    receipt.end,
-                    cached.digest.take(),
-                    &receipt.cas_ref,
-                )
-                .map_err(|_| SessionImportError::Persistence)?,
-            );
-            cached.end = receipt.end;
-            bytes += range.bytes.len();
-        }
-        if cached.end == end && cached.digest.as_ref() != Some(&cached.target_digest) {
-            return Err(SessionImportError::Changed);
-        }
-        if page.records.is_empty() && !page.has_more {
-            return Err(SessionImportError::Changed);
-        }
-        let ready = cached.end == end;
-        let accepted = self
-            .merge_verified_leg(current, identity, key, leg, cached)
-            .await;
-        if !accepted {
-            return Ok((false, bytes));
-        }
-        Ok((ready, bytes))
-    }
-
-    async fn verified_slot(
-        &self,
-        current: &SessionImportCurrent,
-        identity: ConfinedFileIdentity,
-        key: &DeviceKey,
-    ) -> Result<VerifiedPrefix, SessionImportError> {
-        let source_key = current.source_key();
-        if let Some(slot) = self.verified_prefix.lock().await.get(&source_key).cloned()
-            && slot.source_revision == current.metadata.source_revision
-            && slot.identity == identity
-            && slot.protection_key == *key
-            && slot.config_hash == self.runtime.effective_config_hash
-        {
-            return Ok(slot);
-        }
-        if !self.reserve_prefix_slot(&source_key).await? {
-            return Err(SessionImportError::Budget);
-        }
-        let mut cache = self.verified_prefix.lock().await;
-        if let Some(slot) = cache.get(&source_key)
-            && slot.source_revision == current.metadata.source_revision
-            && slot.identity == identity
-            && slot.protection_key == *key
-            && slot.config_hash == self.runtime.effective_config_hash
-        {
-            return Ok(slot.clone());
-        }
-        let next_body = cache
-            .get(&source_key)
-            .filter(|slot| slot.source_revision == current.metadata.source_revision)
-            .map_or_else(|| default_body_turn(current), |slot| slot.next_body);
-        let slot = VerifiedPrefix {
-            source_key: source_key.clone(),
-            source_revision: current.metadata.source_revision.clone(),
-            identity,
-            protection_key: key.clone(),
-            config_hash: self.runtime.effective_config_hash,
-            main: None,
-            earlier: None,
-            next_body,
-        };
-        cache.insert(source_key, slot.clone());
-        Ok(slot)
-    }
-
-    async fn merge_verified_leg(
-        &self,
-        current: &SessionImportCurrent,
-        identity: ConfinedFileIdentity,
-        key: &DeviceKey,
-        leg: ProofLeg,
-        mut proof: VerifiedRangeProof,
-    ) -> bool {
-        let mut cache = self.verified_prefix.lock().await;
-        let Some(slot) = cache.get_mut(&current.source_key()) else {
-            return false;
-        };
-        if slot.source_revision != current.metadata.source_revision
-            || slot.identity != identity
-            || slot.protection_key != *key
-            || slot.config_hash != self.runtime.effective_config_hash
-        {
-            return false;
-        }
-        let target = verified_leg_mut(slot, leg);
-        if let Some(old) = target {
-            if old.chain_start != proof.chain_start
-                || old.target_end > proof.target_end
-                || (old.target_end == proof.target_end && old.target_digest != proof.target_digest)
-            {
-                return false;
-            }
-            if old.end > proof.end {
-                if old.end > proof.target_end {
-                    return false;
-                }
-                proof.end = old.end;
-                proof.digest = old.digest.clone();
-            }
-        }
-        *target = Some(proof);
-        true
-    }
-
-    async fn clear_verified_leg(
-        &self,
-        current: &SessionImportCurrent,
-        identity: ConfinedFileIdentity,
-        key: &DeviceKey,
-        leg: ProofLeg,
-    ) {
-        let mut cache = self.verified_prefix.lock().await;
-        if let Some(slot) = cache.get_mut(&current.source_key())
-            && slot.source_revision == current.metadata.source_revision
-            && slot.identity == identity
-            && slot.protection_key == *key
-            && slot.config_hash == self.runtime.effective_config_hash
-        {
-            *verified_leg_mut(slot, leg) = None;
-        }
-    }
-
     async fn choose_import_range(
         &self,
         context: &SessionImportContext,
-        identity: ConfinedFileIdentity,
-        key: &DeviceKey,
         pending: &[ImportRange],
     ) -> Result<ImportRange, SessionImportError> {
-        let slot = self.verified_slot(&context.current, identity, key).await?;
+        let turn = self
+            .next_body
+            .lock()
+            .await
+            .get(&context.current.source_key())
+            .copied()
+            .unwrap_or_else(|| default_body_turn(&context.current));
         let preferred = pending
             .iter()
-            .find(|range| range.kind == slot.next_body)
+            .find(|range| range.kind == turn)
             .or_else(|| pending.first())
             .ok_or(SessionImportError::Unavailable)?;
         Ok(preferred.clone())
@@ -1191,8 +775,6 @@ impl SessionImportWorker {
     async fn consume_body_turn(
         &self,
         context: &SessionImportContext,
-        identity: ConfinedFileIdentity,
-        key: &DeviceKey,
         selected: ImportRangeKind,
         pending: &[ImportRange],
     ) {
@@ -1203,75 +785,13 @@ impl SessionImportWorker {
         else {
             return;
         };
-        let mut cache = self.verified_prefix.lock().await;
-        if let Some(slot) = cache.get_mut(&context.current.source_key())
-            && slot.source_revision == context.current.metadata.source_revision
-            && slot.identity == identity
-            && slot.protection_key == *key
-            && slot.config_hash == self.runtime.effective_config_hash
+        let mut turns = self.next_body.lock().await;
+        if turns.len() >= crate::maintenance::PER_LANE_LIMIT
+            && !turns.contains_key(&context.current.source_key())
         {
-            slot.next_body = other;
+            turns.clear();
         }
-    }
-
-    async fn remember_committed_range(
-        &self,
-        context: &SessionImportContext,
-        identity: ConfinedFileIdentity,
-        key: &DeviceKey,
-        range: &ImportRange,
-        end: u64,
-        digest: Option<String>,
-    ) {
-        if end <= range.chain_start || digest.is_none() {
-            return;
-        }
-        let leg = proof_leg(range.kind);
-        let proof = VerifiedRangeProof {
-            chain_start: range.chain_start,
-            target_end: end,
-            target_digest: digest.clone().unwrap_or_default(),
-            end,
-            digest,
-        };
-        let _ = self
-            .merge_verified_leg(&context.current, identity, key, leg, proof)
-            .await;
-    }
-
-    async fn reserve_prefix_slot(&self, source: &str) -> Result<bool, SessionImportError> {
-        let sources = {
-            let cache = self.verified_prefix.lock().await;
-            if cache.contains_key(source) || cache.len() < crate::maintenance::PER_LANE_LIMIT {
-                return Ok(true);
-            }
-            cache.keys().cloned().collect::<Vec<_>>()
-        };
-        // At most the existing lane capacity; never sweep all import history.
-        for source in sources {
-            let context = self
-                .writer
-                .session_import_context(&source)
-                .await
-                .map_err(|_| SessionImportError::Persistence)?;
-            if context.is_none_or(|context| {
-                context.repository_purged
-                    || context.current.access_decision
-                        == Some(evertrace_store::SessionAccessDecision::Revoked)
-                    || context.job.as_ref().is_none_or(|job| {
-                        matches!(job.state, JobStatus::Succeeded | JobStatus::Failed)
-                    })
-                    || !matches!(
-                        context.current.body_state,
-                        SessionBodyState::Queued
-                            | SessionBodyState::Importing
-                            | SessionBodyState::Partial
-                    )
-            }) {
-                self.verified_prefix.lock().await.remove(&source);
-            }
-        }
-        Ok(self.verified_prefix.lock().await.len() < crate::maintenance::PER_LANE_LIMIT)
+        turns.insert(context.current.source_key(), other);
     }
 
     async fn claim_job(
@@ -1330,8 +850,6 @@ impl SessionImportWorker {
             }],
         )
         .map_err(|_| SessionImportError::Persistence)?;
-        #[cfg(test)]
-        tokio::time::sleep(self.claim_delay).await;
         self.writer
             .commit_if_frontier(command, now, context.frontier)
             .await
@@ -1363,13 +881,10 @@ impl SessionImportWorker {
         if metadata.source_revision != current.metadata.source_revision {
             metadata.prospective_origin = None;
         } else if let Some(origin) = metadata.prospective_origin.as_mut() {
-            // If the physical identity contradicted the protected chain but
-            // yielded the same logical revision, fail closed instead of
-            // grafting a replacement origin onto that revision.
             origin.closed = true;
         }
-        let mut payloads = vec![JournalPayload::SessionImportEventRecorded(Box::new(
-            SessionImportEvent {
+        let mut payloads = vec![
+            JournalPayload::SessionImportEventRecorded(Box::new(SessionImportEvent {
                 source_instance_id: current.source_instance_id.clone(),
                 session_id: current.session_id.clone(),
                 revision: current.revision + 1,
@@ -1379,10 +894,8 @@ impl SessionImportWorker {
                     body_state: SessionBodyState::SourceReplaced,
                     reason: BodyStateReason::SourceReplaced,
                 },
-            },
-        ))];
-        payloads.push(JournalPayload::SessionImportEventRecorded(Box::new(
-            SessionImportEvent {
+            })),
+            JournalPayload::SessionImportEventRecorded(Box::new(SessionImportEvent {
                 source_instance_id: current.source_instance_id.clone(),
                 session_id: current.session_id.clone(),
                 revision: current.revision + 2,
@@ -1391,8 +904,8 @@ impl SessionImportWorker {
                 event: SessionImportEventKind::MetadataObserved {
                     metadata: Box::new(metadata),
                 },
-            },
-        )));
+            })),
+        ];
         if let Some(mut job) = self.context(&current.source_key()).await?.job {
             job.state = JobStatus::Failed;
             job.lease_until_us = None;
@@ -1425,10 +938,7 @@ impl SessionImportWorker {
             .commit(command, occurred_at_us)
             .await
             .map_err(|_| SessionImportError::Persistence)?;
-        self.verified_prefix
-            .lock()
-            .await
-            .remove(&current.source_key());
+        self.next_body.lock().await.remove(&current.source_key());
         Ok(())
     }
 
@@ -1462,10 +972,7 @@ impl SessionImportWorker {
             body_state,
             SessionBodyState::Queued | SessionBodyState::Importing | SessionBodyState::Partial
         ) {
-            self.verified_prefix
-                .lock()
-                .await
-                .remove(&current.source_key());
+            self.next_body.lock().await.remove(&current.source_key());
         }
         Ok(())
     }
@@ -1669,7 +1176,7 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
         {
             return Err(SessionImportError::Changed);
         }
-        let (suffix_end, suffix_digest, prefix_end, prefix_digest) = match watermark {
+        let (suffix_end, prefix_end) = match watermark {
             Some(value) => {
                 let prefix = value
                     .earlier_prefix
@@ -1686,14 +1193,9 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
                     }
                     fence
                 };
-                (
-                    suffix_end,
-                    value.confirmed_prefix_digest.clone(),
-                    prefix.through_byte,
-                    prefix.digest.clone(),
-                )
+                (suffix_end, prefix.through_byte)
             }
-            None => (fence, None, 0, None),
+            None => (fence, 0),
         };
         if suffix_end > current.metadata.file_size || prefix_end > fence {
             return Err(SessionImportError::Changed);
@@ -1705,8 +1207,6 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
                 start: suffix_end,
                 end: current.metadata.file_size,
                 chain_start: fence,
-                committed_end: suffix_end,
-                committed_digest: suffix_digest,
             });
         }
         if prefix_end < fence && prefix_accessible(current, fence) {
@@ -1715,8 +1215,6 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
                 start: prefix_end,
                 end: fence,
                 chain_start: 0,
-                committed_end: prefix_end,
-                committed_digest: prefix_digest,
             });
         }
         return Ok(ranges);
@@ -1736,74 +1234,7 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
         start: committed_end,
         end: current.metadata.file_size,
         chain_start: 0,
-        committed_end,
-        committed_digest: watermark.and_then(|value| value.confirmed_prefix_digest.clone()),
     }])
-}
-
-fn required_import_proofs(
-    context: &SessionImportContext,
-) -> Result<Vec<ImportRange>, SessionImportError> {
-    let current = &context.current;
-    let Some(watermark) = context.watermark.as_ref() else {
-        return Ok(Vec::new());
-    };
-    let Some(origin) = current.metadata.prospective_origin.as_ref() else {
-        if watermark.earlier_prefix.is_some() {
-            return Err(SessionImportError::Changed);
-        }
-        return Ok((watermark.source_sequence > 0)
-            .then(|| ImportRange {
-                kind: ImportRangeKind::Whole,
-                start: 0,
-                end: watermark.source_sequence,
-                chain_start: 0,
-                committed_end: watermark.source_sequence,
-                committed_digest: watermark.confirmed_prefix_digest.clone(),
-            })
-            .into_iter()
-            .collect());
-    };
-    let fence = origin.record_start.ok_or(SessionImportError::Unavailable)?;
-    let prefix = watermark
-        .earlier_prefix
-        .as_ref()
-        .ok_or(SessionImportError::Changed)?;
-    if prefix.fence_byte != fence {
-        return Err(SessionImportError::Changed);
-    }
-    let mut proofs = Vec::with_capacity(2);
-    // Fixed proof order is earlier-first. Do not read this range unless the
-    // original historical permission is currently available.
-    if prefix.through_byte > 0 && prefix_accessible(current, fence) {
-        proofs.push(ImportRange {
-            kind: ImportRangeKind::HistoricalPrefix,
-            start: 0,
-            end: prefix.through_byte,
-            chain_start: 0,
-            committed_end: prefix.through_byte,
-            committed_digest: prefix.digest.clone(),
-        });
-    }
-    let suffix_end = if watermark.confirmed_prefix_digest.is_some() {
-        watermark.source_sequence
-    } else {
-        fence
-    };
-    if suffix_end > fence
-        && (current.access_decision == Some(evertrace_store::SessionAccessDecision::Approved)
-            || (!origin.closed && origin.record_start.is_some()))
-    {
-        proofs.push(ImportRange {
-            kind: ImportRangeKind::ProspectiveSuffix,
-            start: fence,
-            end: suffix_end,
-            chain_start: fence,
-            committed_end: suffix_end,
-            committed_digest: watermark.confirmed_prefix_digest.clone(),
-        });
-    }
-    Ok(proofs)
 }
 
 fn prefix_accessible(current: &SessionImportCurrent, fence: u64) -> bool {
@@ -1945,6 +1376,418 @@ fn terminal_audit(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecordVisibility {
+    source_time: Option<evertrace_codex::source_time::ParsedSourceTimestamp>,
+    role: ObservationRole,
+    unsupported: Option<UnsupportedRecordClassification>,
+    surface_eligible: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordKind {
+    #[serde(rename = "ordinal")]
+    _ordinal: Option<u64>,
+    #[serde(rename = "type")]
+    record_type: String,
+    payload: serde_json::Value,
+    timestamp: Option<String>,
+    metadata: Option<ResponseMetadata>,
+}
+
+// Fixed history wire at 3d2ee51ca2d5db578f328aa75e20aa22c0197c9a:
+// history/src/{lib,rollout_payload}.rs. These fields are archive metadata only;
+// response items remain Other and cannot enter Message-only synthesis.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResponseMetadata {
+    #[serde(default, rename = "client_authored")]
+    _client_authored: bool,
+    #[serde(rename = "fallback_token_limit_override")]
+    _fallback_token_limit_override: Option<usize>,
+    // Observed native archive metadata never supplies binding or read authority.
+    #[serde(rename = "retained_source")]
+    _retained_source: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "user_input_order")]
+    _user_input_order: Option<u64>,
+    #[serde(rename = "mcp_attribution")]
+    _mcp_attribution: Option<serde::de::IgnoredAny>,
+}
+
+// Closed source shapes from protocol/src/{protocol,items,user_input}.rs. Completed
+// command records remain ImportedClaim evidence, not Host/Work or outcome authority.
+// Unknown/complex content stays Other; no item becomes a message by resemblance.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletedItemEvent {
+    #[serde(rename = "type")]
+    _event_type: String,
+    #[serde(rename = "thread_id")]
+    _thread_id: String,
+    #[serde(rename = "turn_id")]
+    _turn_id: String,
+    item: CompletedItem,
+    #[serde(rename = "started_at_ms")]
+    _started_at_ms: Option<i64>,
+    #[serde(default, rename = "completed_at_ms")]
+    _completed_at_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum CompletedItem {
+    UserMessage {
+        #[serde(rename = "id")]
+        _id: String,
+        #[serde(rename = "client_id")]
+        _client_id: Option<String>,
+        content: Vec<UserText>,
+    },
+    AgentMessage {
+        #[serde(rename = "id")]
+        _id: String,
+        content: Vec<AgentText>,
+        #[serde(rename = "phase")]
+        _phase: Option<MessagePhase>,
+        #[serde(rename = "memory_citation")]
+        _memory_citation: Option<MessageCitation>,
+        #[serde(rename = "delivery")]
+        _delivery: Option<MessageDelivery>,
+        #[serde(rename = "questions")]
+        _questions: Option<Vec<MessageQuestion>>,
+    },
+    CommandExecution {
+        #[serde(rename = "id")]
+        _id: String,
+        #[serde(rename = "process_id")]
+        _process_id: Option<String>,
+        #[serde(rename = "command")]
+        _command: Vec<String>,
+        #[serde(rename = "cwd")]
+        _cwd: String,
+        #[serde(rename = "parsed_cmd")]
+        _parsed_cmd: Vec<serde::de::IgnoredAny>,
+        #[serde(rename = "source")]
+        _source: CommandSource,
+        #[serde(rename = "status")]
+        _status: CommandStatus,
+        #[serde(rename = "aggregated_output")]
+        _aggregated_output: Option<String>,
+        #[serde(rename = "exit_code")]
+        _exit_code: Option<i32>,
+        #[serde(rename = "duration")]
+        _duration: Option<std::time::Duration>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CommandSource {
+    Agent,
+    UserShell,
+    UnifiedExecStartup,
+    UnifiedExecInteraction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CommandStatus {
+    Completed,
+    Failed,
+    Declined,
+}
+
+// Optional display fields are source content, never authority or adoption proof.
+// Shapes follow the same fixed protocol/src/{items,memory_citation}.rs wire.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageCitation {
+    #[serde(rename = "entries")]
+    _entries: Vec<MessageCitationEntry>,
+    #[serde(rename = "rolloutIds")]
+    _rollout_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageCitationEntry {
+    #[serde(rename = "path")]
+    _path: String,
+    #[serde(rename = "lineStart")]
+    _line_start: u32,
+    #[serde(rename = "lineEnd")]
+    _line_end: u32,
+    #[serde(rename = "note")]
+    _note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MessageDelivery {
+    Async,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageQuestion {
+    #[serde(rename = "title")]
+    _title: String,
+    #[serde(rename = "options")]
+    _options: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MessagePhase {
+    Commentary,
+    FinalAnswer,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum UserText {
+    Text {
+        text: String,
+        #[serde(default, rename = "text_elements")]
+        _text_elements: Vec<TextElement>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextElement {
+    #[serde(rename = "byte_range")]
+    _byte_range: TextByteRange,
+    #[serde(rename = "placeholder")]
+    _placeholder: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextByteRange {
+    #[serde(rename = "start")]
+    _start: usize,
+    #[serde(rename = "end")]
+    _end: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum AgentText {
+    Text { text: String },
+}
+
+fn completed_item_visibility(payload: &serde_json::Value) -> RecordVisibility {
+    let role = CompletedItemEvent::deserialize(payload)
+        .ok()
+        .and_then(|event| match event.item {
+            CompletedItem::UserMessage { content, .. } => content
+                .iter()
+                .any(|UserText::Text { text, .. }| !text.trim().is_empty())
+                .then_some(ObservationRole::Message),
+            CompletedItem::AgentMessage { content, .. } => content
+                .iter()
+                .any(|AgentText::Text { text }| !text.trim().is_empty())
+                .then_some(ObservationRole::Message),
+            CompletedItem::CommandExecution { .. } => Some(ObservationRole::Result),
+        });
+    let supported = role.is_some();
+    RecordVisibility {
+        source_time: None,
+        role: role.unwrap_or(ObservationRole::Other),
+        unsupported: (!supported).then_some(
+            if payload["item"]["type"].as_str() == Some("Reasoning") {
+                UnsupportedRecordClassification::Reasoning
+            } else {
+                UnsupportedRecordClassification::UnknownRecordType
+            },
+        ),
+        surface_eligible: supported,
+    }
+}
+
+fn classify_record(bytes: &[u8]) -> Result<RecordVisibility, SessionImportError> {
+    let record: RecordKind =
+        serde_json::from_slice(bytes).map_err(|_| SessionImportError::Unsupported)?;
+    let source_time = record
+        .timestamp
+        .as_deref()
+        .and_then(evertrace_codex::source_time::parse_source_timestamp);
+    if record.metadata.is_some() && record.record_type != "response_item" {
+        return Err(SessionImportError::Unsupported);
+    }
+    let mut visibility = match record.record_type.as_str() {
+        "session_meta" | "turn_context" => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::StateProbe,
+            unsupported: None,
+            surface_eligible: false,
+        },
+        "event_msg"
+            if matches!(
+                record.payload.get("type").and_then(|value| value.as_str()),
+                Some("user_message" | "agent_message")
+            ) =>
+        {
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Message,
+                unsupported: None,
+                surface_eligible: true,
+            }
+        }
+        "event_msg" if record.payload["type"].as_str() == Some("item_completed") => {
+            completed_item_visibility(&record.payload)
+        }
+        "event_msg" => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        },
+        "response_item"
+            if record.payload.get("type").and_then(|value| value.as_str()) == Some("reasoning") =>
+        {
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Other,
+                unsupported: Some(UnsupportedRecordClassification::Reasoning),
+                surface_eligible: false,
+            }
+        }
+        "response_item"
+            if matches!(
+                record.payload.get("type").and_then(|value| value.as_str()),
+                Some("message" | "function_call" | "function_call_output")
+            ) =>
+        {
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Other,
+                unsupported: None,
+                surface_eligible: true,
+            }
+        }
+        "response_item" => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        },
+        _ => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        },
+    };
+    visibility.source_time = source_time;
+    Ok(visibility)
+}
+
+fn import_record_id(current: &SessionImportCurrent, start: u64, end: u64) -> String {
+    if current.source_instance_id.is_some() {
+        format!(
+            "session-import-{}-{}-{start}-{end}",
+            current.source_instance(),
+            current.metadata.source_revision.as_str()
+        )
+    } else {
+        format!("session-import-{}-{start}-{end}", current.session_id)
+    }
+}
+
+fn capture_input(
+    current: &SessionImportCurrent,
+    line: &[u8],
+    start: u64,
+    end: u64,
+    mode: SourceRevisionMode,
+    previous: Option<&SourceRevision>,
+    visibility: RecordVisibility,
+) -> CaptureRecordInput {
+    CaptureRecordInput {
+        source_local_evidence: None,
+        spool_record_id: Some(import_record_id(current, start, end)),
+        source_observation_id_hint: None,
+        source_instance_id: current.source_instance(),
+        source_revision: current.metadata.source_revision.as_str().to_owned(),
+        source_record_identity: Some(format!("bytes:{start}-{end}")),
+        identity_strength: Some(IdentityStrength::StableSourceSequence),
+        source_kind: EvidenceSourceKind::CodexSessionJsonl,
+        identity_domain: "codex-session-jsonl-v1".into(),
+        source_ref: format!("session:{}", current.session_id),
+        session_ref: current.session_id.clone(),
+        turn_ref: None,
+        tool_ref: None,
+        source_sequence: end,
+        source_sequence_origin: Some(0),
+        task_id: None,
+        repository_instance_id: current
+            .metadata
+            .resolved_repository_instance_id
+            .map(|id| id.to_string()),
+        worktree_instance_id: current
+            .metadata
+            .resolved_worktree_instance_id
+            .map(|id| id.to_string()),
+        source_byte_range: Some(EvidenceByteRange { start, end }),
+        source_revision_mode: mode,
+        previous_source_revision: if mode == SourceRevisionMode::Replacement {
+            previous.map(|value| value.as_str().to_owned())
+        } else {
+            None
+        },
+        close_watermark: None,
+        observation_role: visibility.role,
+        correlation: HostCorrelationEvidence {
+            occurrence_schema_version: 1,
+            host_instance_id: None,
+            host_trace_lineage_id: None,
+            host_lane_key: None,
+            canonical_event_family: None,
+            native_request_id: None,
+            physical_execution_ordinal: None,
+            pairing_role: visibility.role,
+            field_provenance: Vec::new(),
+            adapter_manifest_ref: "codex-session-import-v1".into(),
+            adapter_revision: 1,
+            strong_gate_receipt_ref: None,
+            admission: CorrelationAdmission::Unavailable,
+            partial_correlation_ref: None,
+            possible_duplicate_group_id: None,
+        },
+        scope_effect_claims: Vec::new(),
+        lifecycle: None,
+        unsupported_record_classification: visibility.unsupported,
+        source_role: SourceRole::Imported,
+        content_trust: ContentTrust::ImportedClaim,
+        capture_completeness: if visibility.unsupported.is_some() {
+            CaptureCompleteness::Partial
+        } else {
+            CaptureCompleteness::Complete
+        },
+        surface_eligible: visibility.surface_eligible,
+        adapter_revision: 1,
+        adapter_manifest_ref: "codex-session-import-v1".into(),
+        eligible_event_manifest_ref: "codex-session-import-events-v1".into(),
+        parser_revision: 2,
+        canonicalization_revision: 1,
+        event_time_us: visibility.source_time.map(|time| time.timestamp_us),
+        event_time_provenance: visibility.source_time.map(|time| time.provenance),
+        raw_payload: line.to_vec(),
+    }
+}
+
+fn now_us() -> Result<i64, SessionImportError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|value| i64::try_from(value.as_micros()).ok())
+        .ok_or(SessionImportError::Persistence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1973,441 +1816,6 @@ mod tests {
             recall_cue_adapter_manifest_id: None,
             recall_cues: Vec::new(),
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cold_prefix_rotates_without_leases_and_claim_time_is_not_read_time() {
-        use crate::session_import::{
-            SessionCatalogService, SessionImportAdminAction, SessionImportAdminService,
-        };
-        use evertrace_capture::CasStore;
-        use std::{fs, os::unix::fs::PermissionsExt};
-        let temp =
-            std::env::temp_dir().join(format!("evertrace-import-work-{}", RequestId::new_v7()));
-        let adapter = temp.join("adapter");
-        let dated = adapter.join("sessions/2026/08/30");
-        fs::create_dir_all(&dated).unwrap();
-        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
-        let session = "019d0000-0000-7000-8000-000000000028";
-        let second = "019d0000-0000-7000-8000-000000000029";
-        let sources = [
-            format!("session-rollout:{session}:{session}"),
-            format!("session-rollout:{session}:{second}"),
-        ];
-        let first = dated.join(format!("rollout-2026-08-30T00-00-00-{session}.jsonl"));
-        let other = dated.join(format!(
-            "rollout-2026-08-30T00-00-00-{session}_{second}.jsonl"
-        ));
-        let header = serde_json::json!({
-            "timestamp":"2026-08-30T00:00:00Z", "type":"session_meta",
-            "payload":{"id":session,"session_id":session,"originator":"codex_cli_rs",
-                "model_provider":"openai","cwd":"/non-repository","git":null}
-        });
-        let line = serde_json::json!({
-            "type":"event_msg",
-            "payload":{"type":"item_completed","thread_id":session,"turn_id":"turn",
-                "item":{"type":"UserMessage","id":"message","content":[{"type":"text","text":"read quantum"}]}}
-        });
-        let content = format!("{header}\n{}", format!("{line}\n").repeat(6));
-        fs::write(&first, &content).unwrap();
-        fs::write(&other, &content).unwrap();
-        let report = crate::repository::observe_session_catalog_report(
-            first.to_str(),
-            session,
-            "import-work-test",
-            None,
-        )
-        .unwrap();
-        let (writer, task) =
-            crate::spawn_writer(crate::open_writer(&temp.join("data")).await.unwrap(), 16).unwrap();
-        SessionCatalogService::new(writer.clone(), [28; 32])
-            .refresh(&report)
-            .await
-            .unwrap();
-        let report = Arc::new(RwLock::new(Some(report)));
-        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
-        admin
-            .handle(
-                RequestId::new_v7(),
-                session,
-                SessionImportAdminAction::QueueImport,
-                10,
-            )
-            .await
-            .unwrap();
-        DeviceKeyStore::new(temp.join("keys"))
-            .load_or_create()
-            .unwrap();
-        // A prior importer has already made the first display record durable
-        // as Other, but has not ingested/ACKed it. Reopen must use that frame,
-        // not recapture the same identity with the new Message classification.
-        let current = writer
-            .session_import_context(&sources[0])
-            .await
-            .unwrap()
-            .unwrap()
-            .current;
-        let header = header.to_string();
-        let line = line.to_string();
-        let old_end = (header.len() + line.len() + 2) as u64;
-        {
-            let mut capture = CaptureRuntime::open(test_runtime(&temp)).unwrap();
-            capture
-                .capture(capture_input(
-                    &current,
-                    header.as_bytes(),
-                    0,
-                    header.len() as u64 + 1,
-                    SourceRevisionMode::Append,
-                    None,
-                    classify_record(header.as_bytes()).unwrap(),
-                ))
-                .unwrap();
-            let mut old = capture_input(
-                &current,
-                line.as_bytes(),
-                header.len() as u64 + 1,
-                old_end,
-                SourceRevisionMode::Append,
-                None,
-                RecordVisibility {
-                    source_time: None,
-                    role: ObservationRole::Other,
-                    unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
-                    surface_eligible: false,
-                },
-            );
-            old.parser_revision = 1;
-            old.capture_completeness = evertrace_domain::evidence::CaptureCompleteness::Complete;
-            capture.capture(old).unwrap();
-            capture.seal_active().unwrap();
-        }
-        drop(admin);
-        writer.shutdown().await.unwrap();
-        task.await.unwrap().unwrap();
-        let (writer, task) =
-            crate::spawn_writer(crate::open_writer(&temp.join("data")).await.unwrap(), 16).unwrap();
-        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
-        let mut worker =
-            SessionImportWorker::new(writer.clone(), test_runtime(&temp), Arc::clone(&report))
-                .unwrap();
-        worker.claim_delay = Duration::from_millis(350);
-        let budget = SessionImportBudget {
-            max_bytes: 64 * 1024,
-            max_records: 5,
-            max_work_time: Duration::from_millis(250),
-        };
-        for source in &sources {
-            // A successful 250 ms unit need not finish all five records.
-            // Prepare exactly five before testing the cold prefix's ten pages.
-            let mut prepared_records = 0;
-            for _ in 0..5 {
-                let remaining = 5 - prepared_records;
-                let start = Instant::now();
-                let progress = worker
-                    .process_checkpoint(
-                        source,
-                        SessionImportBudget {
-                            max_records: remaining,
-                            ..budget
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert!(start.elapsed() >= Duration::from_millis(350));
-                assert!(progress.records > 0 && progress.records <= remaining);
-                assert!(!progress.completed);
-                prepared_records += progress.records;
-                if prepared_records == 5 {
-                    break;
-                }
-            }
-            assert_eq!(prepared_records, 5);
-        }
-        let snapshot = writer.project().await.unwrap();
-        let recovered = snapshot
-            .data_rows()
-            .find_map(|row| {
-                let JournalPayload::SourceReceiptRecorded(receipt) =
-                    serde_json::from_str(row.payload_json.as_deref()?).ok()?
-                else {
-                    return None;
-                };
-                (receipt.source_instance_id.as_str() == sources[0]
-                    && receipt.source_sequence == old_end)
-                    .then_some(receipt)
-            })
-            .unwrap();
-        assert_eq!(recovered.observation_role, ObservationRole::Other);
-        assert_eq!(
-            recovered.unsupported_record_classification,
-            Some(UnsupportedRecordClassification::UnknownRecordType)
-        );
-        assert_eq!(
-            CasStore::open(test_runtime(&temp).cas_dir)
-                .unwrap()
-                .read(&CasStore::parse_digest(&recovered.cas_ref).unwrap())
-                .unwrap(),
-            line.as_bytes()
-        );
-        let worker =
-            SessionImportWorker::new(writer.clone(), test_runtime(&temp), Arc::clone(&report))
-                .unwrap();
-        let first_page = writer.session_import_contexts(None, 1).await.unwrap();
-        assert!(first_page.has_more);
-        assert_eq!(first_page.contexts[0].current.source_key(), sources[0]);
-        assert_eq!(
-            writer
-                .session_import_contexts(Some(sources[0].clone()), 1)
-                .await
-                .unwrap()
-                .contexts[0]
-                .current
-                .source_key(),
-            sources[1]
-        );
-        let before = writer
-            .session_import_contexts(None, 2)
-            .await
-            .unwrap()
-            .contexts;
-        let mut purged = before[0].clone();
-        purged.repository_purged = true;
-        assert!(matches!(
-            worker.authorized_source(
-                report.read().await.as_ref().unwrap(),
-                &purged,
-                Instant::now() + SESSION_ROOT_PROBE_BUDGET,
-            ),
-            Err(SessionImportError::Unavailable)
-        ));
-        assert_eq!(
-            worker
-                .process_checkpoint(
-                    &sources[0],
-                    SessionImportBudget {
-                        max_work_time: Duration::ZERO,
-                        ..budget
-                    }
-                )
-                .await,
-            Err(SessionImportError::Budget)
-        );
-        let prefix_budget = SessionImportBudget {
-            max_records: 1,
-            ..budget
-        };
-        for _ in 0..10 {
-            assert_eq!(
-                worker.process_queued_once(1, prefix_budget).await.unwrap(),
-                (1, true)
-            );
-            assert_eq!(
-                writer
-                    .session_import_contexts(None, 2)
-                    .await
-                    .unwrap()
-                    .contexts,
-                before
-            );
-        }
-        assert_eq!(worker.verified_prefix.lock().await.len(), 2);
-        let overflow_sessions = (0..7)
-            .map(|offset| format!("019d0000-0000-7000-8000-{:012x}", 0x2b + offset))
-            .collect::<Vec<_>>();
-        let overflow_sources = overflow_sessions
-            .iter()
-            .map(|id| format!("session-rollout:{id}:{id}"))
-            .collect::<Vec<_>>();
-        for (index, id) in overflow_sessions.iter().enumerate() {
-            let path = dated.join(format!("rollout-2026-08-30T00-00-00-{id}.jsonl"));
-            let overflow_header = serde_json::json!({
-                "timestamp":"2026-08-30T00:00:00Z",
-                "type":"session_meta",
-                "payload":{"id":id,"session_id":id,"originator":"codex_cli_rs","model_provider":"openai","cwd":"/non-repository","git":null}
-            });
-            let overflow_line = serde_json::json!({
-                "type":"event_msg",
-                "payload":{"type":"item_completed","thread_id":id,"turn_id":format!("turn-overflow-{index}"),
-                    "item":{"type":"UserMessage","id":format!("message-overflow-{index}"),
-                        "content":[{"type":"text","text":"slot-cap work"}]}}
-            });
-            let overflow_content = format!(
-                "{overflow_header}\n{}",
-                format!("{overflow_line}\n").repeat(6)
-            );
-            fs::write(path, overflow_content).unwrap();
-        }
-        let catalog_report = report.read().await.clone().unwrap();
-        SessionCatalogService::new(writer.clone(), [28; 32])
-            .refresh(&catalog_report)
-            .await
-            .unwrap();
-        for (index, id) in overflow_sessions.iter().enumerate() {
-            admin
-                .handle(
-                    RequestId::new_v7(),
-                    id,
-                    SessionImportAdminAction::QueueImport,
-                    19 + index as i64,
-                )
-                .await
-                .unwrap();
-            let queued = writer
-                .session_import_context(&overflow_sources[index])
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(queued.job.as_ref().unwrap().state, JobStatus::Queued);
-            assert_eq!(queued.watermark, None);
-        }
-        let preparation_worker =
-            SessionImportWorker::new(writer.clone(), test_runtime(&temp), Arc::clone(&report))
-                .unwrap();
-        for source in &overflow_sources {
-            let progress = preparation_worker
-                .process_checkpoint(
-                    source,
-                    SessionImportBudget {
-                        max_records: 1,
-                        ..budget
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(progress.records, 1);
-            assert!(!progress.completed);
-        }
-        let capacity_worker =
-            SessionImportWorker::new(writer.clone(), test_runtime(&temp), Arc::clone(&report))
-                .unwrap();
-        for source in sources.iter().chain(overflow_sources.iter().take(6)) {
-            let progress = capacity_worker
-                .process_checkpoint(source, budget)
-                .await
-                .unwrap();
-            assert!(!progress.completed);
-        }
-        assert_eq!(
-            capacity_worker.verified_prefix.lock().await.len(),
-            crate::maintenance::PER_LANE_LIMIT
-        );
-        let overflow_watermark = writer
-            .session_import_context(overflow_sources.last().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .watermark
-            .unwrap();
-        assert!(overflow_watermark.source_sequence > 0);
-        assert_eq!(
-            capacity_worker
-                .process_checkpoint(overflow_sources.last().unwrap(), budget)
-                .await,
-            Err(SessionImportError::Budget),
-            "the eighth active source slot must reject a ninth source"
-        );
-        assert_eq!(
-            capacity_worker.verified_prefix.lock().await.len(),
-            crate::maintenance::PER_LANE_LIMIT
-        );
-        let overflow_after = writer
-            .session_import_context(overflow_sources.last().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            overflow_after.job.as_ref().unwrap().state,
-            JobStatus::Queued
-        );
-        assert_eq!(overflow_after.watermark.as_ref(), Some(&overflow_watermark));
-        for source in &overflow_sources {
-            for _ in 0..5 {
-                let progress = preparation_worker
-                    .process_checkpoint(
-                        source,
-                        SessionImportBudget {
-                            max_records: 1,
-                            ..budget
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(progress.records, 1);
-                assert!(!progress.completed);
-            }
-            assert!(
-                preparation_worker
-                    .process_checkpoint(source, budget)
-                    .await
-                    .unwrap()
-                    .completed,
-                "the independent worker completes one source and releases its slot"
-            );
-        }
-        assert!(preparation_worker.verified_prefix.lock().await.is_empty());
-        // Revoke after the proof is complete but before a new body claim.
-        admin
-            .handle(
-                RequestId::new_v7(),
-                session,
-                SessionImportAdminAction::RevokeAccess,
-                30,
-            )
-            .await
-            .unwrap();
-        for (source, prior) in sources.iter().zip(&before) {
-            assert_eq!(
-                worker.process_checkpoint(source, budget).await,
-                Err(SessionImportError::Unavailable)
-            );
-            assert_eq!(
-                writer
-                    .session_import_context(source)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .watermark,
-                prior.watermark
-            );
-        }
-        assert!(worker.verified_prefix.lock().await.is_empty());
-        admin
-            .handle(
-                RequestId::new_v7(),
-                session,
-                SessionImportAdminAction::QueueImport,
-                31,
-            )
-            .await
-            .unwrap();
-        for _ in 0..10 {
-            assert_eq!(
-                worker.process_queued_once(1, prefix_budget).await.unwrap(),
-                (1, true)
-            );
-        }
-        for source in &sources {
-            let progress = worker.process_checkpoint(source, budget).await.unwrap();
-            assert!(progress.completed);
-            assert_eq!(progress.records, 2);
-            assert_eq!(
-                writer
-                    .session_import_context(source)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .watermark
-                    .unwrap()
-                    .source_sequence,
-                content.len() as u64
-            );
-        }
-        assert!(worker.verified_prefix.lock().await.is_empty());
-        writer.shutdown().await.unwrap();
-        task.await.unwrap().unwrap();
-        fs::remove_dir_all(&temp).unwrap();
-        fs::remove_file(temp.with_extension("maintenance.lock")).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2549,16 +1957,25 @@ mod tests {
         }
         let (writer, actor) =
             crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
-        let resumed_worker =
-            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
-                .unwrap();
+        let recovery_runtime = test_runtime(&root);
+        evertrace_capture::DurableSpool::open(
+            recovery_runtime.spool_dir.clone(),
+            recovery_runtime.spool_limits().unwrap(),
+        )
+        .unwrap();
+        let resumed_worker = SessionImportWorker::new(
+            writer.clone(),
+            recovery_runtime.clone(),
+            Arc::clone(&report),
+        )
+        .unwrap();
         let recovery_catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
         let recovery_scheduler = crate::BackgroundScheduler::new(
             writer.clone(),
             recovery_catalog,
             resumed_worker.clone(),
             Arc::clone(&report),
-            test_runtime(&root),
+            recovery_runtime,
             crate::SynthesisPlanner::new(evertrace_domain::config::LlmConfig {
                 enabled: false,
                 ..evertrace_domain::config::LlmConfig::default()
@@ -2991,16 +2408,25 @@ mod tests {
         }
         let (writer, actor) =
             crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
-        let resumed_worker =
-            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
-                .unwrap();
+        let recovery_runtime = test_runtime(&root);
+        evertrace_capture::DurableSpool::open(
+            recovery_runtime.spool_dir.clone(),
+            recovery_runtime.spool_limits().unwrap(),
+        )
+        .unwrap();
+        let resumed_worker = SessionImportWorker::new(
+            writer.clone(),
+            recovery_runtime.clone(),
+            Arc::clone(&report),
+        )
+        .unwrap();
         let recovery_catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
         let recovery_scheduler = crate::BackgroundScheduler::new(
             writer.clone(),
             recovery_catalog,
             resumed_worker,
             Arc::clone(&report),
-            test_runtime(&root),
+            recovery_runtime,
             crate::SynthesisPlanner::new(evertrace_domain::config::LlmConfig {
                 enabled: false,
                 ..evertrace_domain::config::LlmConfig::default()
@@ -3365,416 +2791,4 @@ mod tests {
             );
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct RecordVisibility {
-    source_time: Option<evertrace_codex::source_time::ParsedSourceTimestamp>,
-    role: ObservationRole,
-    unsupported: Option<UnsupportedRecordClassification>,
-    surface_eligible: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordKind {
-    #[serde(rename = "ordinal")]
-    _ordinal: Option<u64>,
-    #[serde(rename = "type")]
-    record_type: String,
-    payload: serde_json::Value,
-    timestamp: Option<String>,
-    metadata: Option<ResponseMetadata>,
-}
-
-// Fixed history wire at 3d2ee51ca2d5db578f328aa75e20aa22c0197c9a:
-// history/src/{lib,rollout_payload}.rs. These fields are archive metadata only;
-// response items remain Other and cannot enter Message-only synthesis.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResponseMetadata {
-    #[serde(default, rename = "client_authored")]
-    _client_authored: bool,
-    #[serde(rename = "fallback_token_limit_override")]
-    _fallback_token_limit_override: Option<usize>,
-    // Observed native archive metadata never supplies binding or read authority.
-    #[serde(rename = "retained_source")]
-    _retained_source: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "user_input_order")]
-    _user_input_order: Option<u64>,
-    #[serde(rename = "mcp_attribution")]
-    _mcp_attribution: Option<serde::de::IgnoredAny>,
-}
-
-// Closed source shapes from protocol/src/{protocol,items,user_input}.rs. Completed
-// command records remain ImportedClaim evidence, not Host/Work or outcome authority.
-// Unknown/complex content stays Other; no item becomes a message by resemblance.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompletedItemEvent {
-    #[serde(rename = "type")]
-    _event_type: String,
-    #[serde(rename = "thread_id")]
-    _thread_id: String,
-    #[serde(rename = "turn_id")]
-    _turn_id: String,
-    item: CompletedItem,
-    #[serde(rename = "started_at_ms")]
-    _started_at_ms: Option<i64>,
-    #[serde(default, rename = "completed_at_ms")]
-    _completed_at_ms: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum CompletedItem {
-    UserMessage {
-        #[serde(rename = "id")]
-        _id: String,
-        #[serde(rename = "client_id")]
-        _client_id: Option<String>,
-        content: Vec<UserText>,
-    },
-    AgentMessage {
-        #[serde(rename = "id")]
-        _id: String,
-        content: Vec<AgentText>,
-        #[serde(rename = "phase")]
-        _phase: Option<MessagePhase>,
-        #[serde(rename = "memory_citation")]
-        _memory_citation: Option<MessageCitation>,
-        #[serde(rename = "delivery")]
-        _delivery: Option<MessageDelivery>,
-        #[serde(rename = "questions")]
-        _questions: Option<Vec<MessageQuestion>>,
-    },
-    CommandExecution {
-        #[serde(rename = "id")]
-        _id: String,
-        #[serde(rename = "process_id")]
-        _process_id: Option<String>,
-        #[serde(rename = "command")]
-        _command: Vec<String>,
-        #[serde(rename = "cwd")]
-        _cwd: String,
-        #[serde(rename = "parsed_cmd")]
-        _parsed_cmd: Vec<serde::de::IgnoredAny>,
-        #[serde(rename = "source")]
-        _source: CommandSource,
-        #[serde(rename = "status")]
-        _status: CommandStatus,
-        #[serde(rename = "aggregated_output")]
-        _aggregated_output: Option<String>,
-        #[serde(rename = "exit_code")]
-        _exit_code: Option<i32>,
-        #[serde(rename = "duration")]
-        _duration: Option<std::time::Duration>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CommandSource {
-    Agent,
-    UserShell,
-    UnifiedExecStartup,
-    UnifiedExecInteraction,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CommandStatus {
-    Completed,
-    Failed,
-    Declined,
-}
-
-// Optional display fields are source content, never authority or adoption proof.
-// Shapes follow the same fixed protocol/src/{items,memory_citation}.rs wire.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MessageCitation {
-    #[serde(rename = "entries")]
-    _entries: Vec<MessageCitationEntry>,
-    #[serde(rename = "rolloutIds")]
-    _rollout_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MessageCitationEntry {
-    #[serde(rename = "path")]
-    _path: String,
-    #[serde(rename = "lineStart")]
-    _line_start: u32,
-    #[serde(rename = "lineEnd")]
-    _line_end: u32,
-    #[serde(rename = "note")]
-    _note: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum MessageDelivery {
-    Async,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MessageQuestion {
-    #[serde(rename = "title")]
-    _title: String,
-    #[serde(rename = "options")]
-    _options: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum MessagePhase {
-    Commentary,
-    FinalAnswer,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum UserText {
-    Text {
-        text: String,
-        #[serde(default, rename = "text_elements")]
-        _text_elements: Vec<TextElement>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextElement {
-    #[serde(rename = "byte_range")]
-    _byte_range: TextByteRange,
-    #[serde(rename = "placeholder")]
-    _placeholder: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextByteRange {
-    #[serde(rename = "start")]
-    _start: usize,
-    #[serde(rename = "end")]
-    _end: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum AgentText {
-    Text { text: String },
-}
-
-fn completed_item_visibility(payload: &serde_json::Value) -> RecordVisibility {
-    let role = CompletedItemEvent::deserialize(payload)
-        .ok()
-        .and_then(|event| match event.item {
-            CompletedItem::UserMessage { content, .. } => content
-                .iter()
-                .any(|UserText::Text { text, .. }| !text.trim().is_empty())
-                .then_some(ObservationRole::Message),
-            CompletedItem::AgentMessage { content, .. } => content
-                .iter()
-                .any(|AgentText::Text { text }| !text.trim().is_empty())
-                .then_some(ObservationRole::Message),
-            CompletedItem::CommandExecution { .. } => Some(ObservationRole::Result),
-        });
-    let supported = role.is_some();
-    RecordVisibility {
-        source_time: None,
-        role: role.unwrap_or(ObservationRole::Other),
-        unsupported: (!supported).then_some(
-            if payload["item"]["type"].as_str() == Some("Reasoning") {
-                UnsupportedRecordClassification::Reasoning
-            } else {
-                UnsupportedRecordClassification::UnknownRecordType
-            },
-        ),
-        surface_eligible: supported,
-    }
-}
-
-fn classify_record(bytes: &[u8]) -> Result<RecordVisibility, SessionImportError> {
-    let record: RecordKind =
-        serde_json::from_slice(bytes).map_err(|_| SessionImportError::Unsupported)?;
-    let source_time = record
-        .timestamp
-        .as_deref()
-        .and_then(evertrace_codex::source_time::parse_source_timestamp);
-    if record.metadata.is_some() && record.record_type != "response_item" {
-        return Err(SessionImportError::Unsupported);
-    }
-    let mut visibility = match record.record_type.as_str() {
-        "session_meta" | "turn_context" => RecordVisibility {
-            source_time: None,
-            role: ObservationRole::StateProbe,
-            unsupported: None,
-            surface_eligible: false,
-        },
-        "event_msg"
-            if matches!(
-                record.payload.get("type").and_then(|value| value.as_str()),
-                Some("user_message" | "agent_message")
-            ) =>
-        {
-            RecordVisibility {
-                source_time: None,
-                role: ObservationRole::Message,
-                unsupported: None,
-                surface_eligible: true,
-            }
-        }
-        "event_msg" if record.payload["type"].as_str() == Some("item_completed") => {
-            completed_item_visibility(&record.payload)
-        }
-        "event_msg" => RecordVisibility {
-            source_time: None,
-            role: ObservationRole::Other,
-            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
-            surface_eligible: false,
-        },
-        "response_item"
-            if record.payload.get("type").and_then(|value| value.as_str()) == Some("reasoning") =>
-        {
-            RecordVisibility {
-                source_time: None,
-                role: ObservationRole::Other,
-                unsupported: Some(UnsupportedRecordClassification::Reasoning),
-                surface_eligible: false,
-            }
-        }
-        "response_item"
-            if matches!(
-                record.payload.get("type").and_then(|value| value.as_str()),
-                Some("message" | "function_call" | "function_call_output")
-            ) =>
-        {
-            RecordVisibility {
-                source_time: None,
-                role: ObservationRole::Other,
-                unsupported: None,
-                surface_eligible: true,
-            }
-        }
-        "response_item" => RecordVisibility {
-            source_time: None,
-            role: ObservationRole::Other,
-            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
-            surface_eligible: false,
-        },
-        _ => RecordVisibility {
-            source_time: None,
-            role: ObservationRole::Other,
-            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
-            surface_eligible: false,
-        },
-    };
-    visibility.source_time = source_time;
-    Ok(visibility)
-}
-
-fn import_record_id(current: &SessionImportCurrent, start: u64, end: u64) -> String {
-    if current.source_instance_id.is_some() {
-        format!(
-            "session-import-{}-{}-{start}-{end}",
-            current.source_instance(),
-            current.metadata.source_revision.as_str()
-        )
-    } else {
-        format!("session-import-{}-{start}-{end}", current.session_id)
-    }
-}
-
-fn capture_input(
-    current: &SessionImportCurrent,
-    line: &[u8],
-    start: u64,
-    end: u64,
-    mode: SourceRevisionMode,
-    previous: Option<&SourceRevision>,
-    visibility: RecordVisibility,
-) -> CaptureRecordInput {
-    CaptureRecordInput {
-        source_local_evidence: None,
-        spool_record_id: Some(import_record_id(current, start, end)),
-        source_observation_id_hint: None,
-        source_instance_id: current.source_instance(),
-        source_revision: current.metadata.source_revision.as_str().to_owned(),
-        source_record_identity: Some(format!("bytes:{start}-{end}")),
-        identity_strength: Some(IdentityStrength::StableSourceSequence),
-        source_kind: EvidenceSourceKind::CodexSessionJsonl,
-        identity_domain: "codex-session-jsonl-v1".into(),
-        source_ref: format!("session:{}", current.session_id),
-        session_ref: current.session_id.clone(),
-        turn_ref: None,
-        tool_ref: None,
-        source_sequence: end,
-        source_sequence_origin: Some(0),
-        task_id: None,
-        repository_instance_id: current
-            .metadata
-            .resolved_repository_instance_id
-            .map(|id| id.to_string()),
-        worktree_instance_id: current
-            .metadata
-            .resolved_worktree_instance_id
-            .map(|id| id.to_string()),
-        source_byte_range: Some(EvidenceByteRange { start, end }),
-        source_revision_mode: mode,
-        previous_source_revision: if mode == SourceRevisionMode::Replacement {
-            previous.map(|value| value.as_str().to_owned())
-        } else {
-            None
-        },
-        close_watermark: None,
-        observation_role: visibility.role,
-        correlation: HostCorrelationEvidence {
-            occurrence_schema_version: 1,
-            host_instance_id: None,
-            host_trace_lineage_id: None,
-            host_lane_key: None,
-            canonical_event_family: None,
-            native_request_id: None,
-            physical_execution_ordinal: None,
-            pairing_role: visibility.role,
-            field_provenance: Vec::new(),
-            adapter_manifest_ref: "codex-session-import-v1".into(),
-            adapter_revision: 1,
-            strong_gate_receipt_ref: None,
-            admission: CorrelationAdmission::Unavailable,
-            partial_correlation_ref: None,
-            possible_duplicate_group_id: None,
-        },
-        scope_effect_claims: Vec::new(),
-        lifecycle: None,
-        unsupported_record_classification: visibility.unsupported,
-        source_role: SourceRole::Imported,
-        content_trust: ContentTrust::ImportedClaim,
-        capture_completeness: if visibility.unsupported.is_some() {
-            CaptureCompleteness::Partial
-        } else {
-            CaptureCompleteness::Complete
-        },
-        surface_eligible: visibility.surface_eligible,
-        adapter_revision: 1,
-        adapter_manifest_ref: "codex-session-import-v1".into(),
-        eligible_event_manifest_ref: "codex-session-import-events-v1".into(),
-        parser_revision: 2,
-        canonicalization_revision: 1,
-        event_time_us: visibility.source_time.map(|time| time.timestamp_us),
-        event_time_provenance: visibility.source_time.map(|time| time.provenance),
-        raw_payload: line.to_vec(),
-    }
-}
-
-fn now_us() -> Result<i64, SessionImportError> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|value| i64::try_from(value.as_micros()).ok())
-        .ok_or(SessionImportError::Persistence)
 }

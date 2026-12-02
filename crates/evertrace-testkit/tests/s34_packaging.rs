@@ -625,34 +625,10 @@ async fn strict_reload_keeps_last_good_and_withdraws_whole_pending_config() {
         ConfigReloadOutcome::Applied
     );
     assert_eq!(fs::read_to_string(&paths.config).unwrap(), edited);
-    let fence = evertrace_capture::MaintenanceFence::open(&paths.data_root).unwrap();
-    let operation = fence.shared().unwrap();
     fs::write(&paths.config, &source).unwrap();
-    assert!(matches!(
-        reload.reload(ConfigReloadSource::Cli).await,
-        Err(evertrace_engine::ConfigReloadError::Busy)
-    ));
-    let snapshot = handle.project().await.unwrap();
-    let current = snapshot
-        .rows
-        .iter()
-        .find(|row| row.row_id == "runtime:config:current")
-        .unwrap();
-    let JournalPayload::ConfigAudit(audit) =
-        serde_json::from_str(current.payload_json.as_ref().unwrap()).unwrap()
-    else {
-        panic!("config audit")
-    };
-    assert_eq!(
-        audit.effective_config_hash,
-        reload.admit().await.unwrap().hash()
-    );
-    assert_ne!(
-        audit.effective_config_hash,
-        initial.hash(),
-        "Prepared never advances current"
-    );
-    drop(operation);
+    let applied_restore = reload.reload(ConfigReloadSource::Cli).await.unwrap();
+    assert_eq!(applied_restore.outcome, ConfigReloadOutcome::Applied);
+    assert_eq!(reload.admit().await.unwrap().hash(), initial.hash());
     reload.reload(ConfigReloadSource::Cli).await.unwrap();
     let incremental = handle.project().await.unwrap();
     handle.shutdown().await.unwrap();

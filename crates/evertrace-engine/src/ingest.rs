@@ -20,7 +20,10 @@ use evertrace_store::{
 use thiserror::Error;
 use tokio::sync::watch;
 
-use crate::{WriterActorError, WriterHandle, capture::verify_capture_frame_presented};
+use crate::{
+    WriterActorError, WriterHandle,
+    capture::{verify_capture_frame_presented, verify_capture_record_presented},
+};
 
 const MAX_SEGMENTS_PER_DRAIN: usize = 16;
 const MAX_SELECTED_OBSERVATIONS: usize = 256;
@@ -477,6 +480,208 @@ impl EvidenceIngestor {
         Ok(())
     }
 
+    /// Ingest pre-protected direct records straight into SQLite without
+    /// writing to or reading from the durable spool.
+    ///
+    /// The caller must hold a shared [`evertrace_capture::MaintenanceGuard`]
+    /// spanning both CAS publication and this commit call.
+    pub(crate) async fn ingest_direct_records(
+        &self,
+        records: &[SpoolRecord],
+        _fence: &evertrace_capture::MaintenanceGuard,
+    ) -> Result<DrainProgress, IngestError> {
+        if records.is_empty() {
+            return Ok(DrainProgress::default());
+        }
+        let config = match self.config.as_ref() {
+            Some(config) => Some(config.admit().await.map_err(|_| IngestError::Snapshot)?),
+            None => self.operation_config.clone(),
+        };
+        let effective_config_hash = config
+            .as_ref()
+            .map_or(self.effective_config_hash, |config| config.hash());
+        let cas =
+            CasStore::open_existing(self.snapshot.cas_dir.clone()).map_err(|_| IngestError::Cas)?;
+        let repositories = records
+            .iter()
+            .map_while(|record| canonical_body(record).ok())
+            .filter_map(|body| body.repository_instance_id)
+            .collect();
+        let CapturePurgeScope {
+            repositories: purged,
+        } = self
+            .writer
+            .capture_purge_context(CapturePurgeScope { repositories })
+            .await
+            .map_err(map_writer_error)?;
+        let mut progress = DrainProgress::default();
+        let mut prefix_projection = None;
+        let mut prefix_states = BTreeMap::new();
+        let mut remaining = (u64::MAX, u64::MAX);
+        for record in records {
+            let body = canonical_body(record)?;
+            if capture_is_purged(&body, &purged) {
+                continue;
+            }
+            let verified = verify_capture_record_presented(
+                record,
+                &cas,
+                &mut remaining,
+                config.as_ref().map(|config| &config.config().capture),
+            )?;
+            let surface_count = usize::from(verified.surface.is_some());
+            let recorded_at_us = verified.body.recorded_at_us;
+            let (digest, watermark) = self
+                .resolve_session_import_prefix(
+                    &verified,
+                    &mut prefix_projection,
+                    &mut prefix_states,
+                )
+                .await?;
+            let command = JournalCommand::new(
+                verified.body.command_id,
+                capture_event_drafts_with_watermark(
+                    &verified,
+                    digest,
+                    effective_config_hash,
+                    &self.algorithm_revision,
+                    watermark,
+                )?,
+            )
+            .map_err(|_| IngestError::InvalidRecord)?;
+            let outcome = self
+                .writer
+                .commit(command, recorded_at_us)
+                .await
+                .map_err(map_writer_error)?;
+            progress.committed_frames += 1;
+            progress.replayed_frames += usize::from(outcome.replayed);
+            progress.projected_surfaces += surface_count;
+        }
+        if progress.committed_frames != 0 {
+            progress.synced_frontier = Some(
+                self.writer
+                    .sync_frontier()
+                    .await
+                    .map_err(map_writer_error)?,
+            );
+        }
+        Ok(progress)
+    }
+
+    async fn resolve_session_import_prefix(
+        &self,
+        verified: &crate::capture::VerifiedCapture,
+        prefix_projection: &mut Option<ProjectionSnapshot>,
+        prefix_states: &mut BTreeMap<(String, String), ConfirmedPrefixState>,
+    ) -> Result<(Option<String>, Option<SourceIngestWatermark>), IngestError> {
+        if !evertrace_store::session_import::is_session_import_source(
+            verified.body.source_instance_id.as_str(),
+        ) {
+            return Ok((None, None));
+        }
+        let range = verified
+            .receipt
+            .source_byte_range
+            .as_ref()
+            .ok_or(IngestError::InvalidRecord)?;
+        if range.end != verified.body.source_sequence || range.end <= range.start {
+            return Err(IngestError::InvalidRecord);
+        }
+        let key = (
+            verified.body.source_instance_id.as_str().to_owned(),
+            verified.body.source_revision.as_str().to_owned(),
+        );
+        if !prefix_states.contains_key(&key) {
+            if prefix_projection.is_none() {
+                *prefix_projection = Some(
+                    self.writer
+                        .project_objects()
+                        .await
+                        .map_err(map_writer_error)?,
+                );
+            }
+            let context = self
+                .writer
+                .session_import_context(&key.0)
+                .await
+                .map_err(map_writer_error)?;
+            let origin_fence = context
+                .filter(|context| context.current.metadata.source_revision.as_str() == key.1)
+                .and_then(|context| context.current.metadata.prospective_origin)
+                .and_then(|origin| origin.record_start);
+            let projected = projected_confirmed_prefix(
+                prefix_projection
+                    .as_ref()
+                    .ok_or(IngestError::StoreCorrupt)?,
+                &verified.body.source_instance_id,
+                &verified.body.source_revision,
+                origin_fence,
+            )?;
+            prefix_states.insert(key.clone(), projected);
+        }
+        let state = prefix_states.get(&key).ok_or(IngestError::StoreCorrupt)?;
+        let local_exact = state.local_exact.get(&range.end).cloned();
+        let is_committed = state.committed_watermark.as_ref().is_some_and(|value| {
+            match value.earlier_prefix.as_ref() {
+                Some(prefix) if range.end <= prefix.fence_byte => range.end <= prefix.through_byte,
+                Some(prefix) => {
+                    range.start >= prefix.fence_byte
+                        && value.confirmed_prefix_digest.is_some()
+                        && range.end <= value.source_sequence
+                }
+                None => range.end <= value.source_sequence,
+            }
+        });
+        if let Some(exact) = local_exact {
+            if exact.start != range.start
+                || exact.end != range.end
+                || exact.cas_ref != verified.receipt.cas_ref
+            {
+                return Err(IngestError::StoreCorrupt);
+            }
+            Ok((Some(exact.digest), None))
+        } else if is_committed {
+            if state.exact.is_none() {
+                let watermark = state
+                    .committed_watermark
+                    .as_ref()
+                    .ok_or(IngestError::StoreCorrupt)?;
+                let exact = projected_exact_prefixes(
+                    prefix_projection
+                        .as_ref()
+                        .ok_or(IngestError::StoreCorrupt)?,
+                    &key.0,
+                    &key.1,
+                    state.origin_fence,
+                    watermark,
+                )?;
+                prefix_states
+                    .get_mut(&key)
+                    .ok_or(IngestError::StoreCorrupt)?
+                    .exact = Some(exact);
+            }
+            let exact = prefix_states
+                .get(&key)
+                .and_then(|state| state.exact.as_ref())
+                .and_then(|exact| exact.get(&range.end))
+                .ok_or(IngestError::StoreCorrupt)?;
+            if exact.start != range.start
+                || exact.end != range.end
+                || exact.cas_ref != verified.receipt.cas_ref
+            {
+                return Err(IngestError::StoreCorrupt);
+            }
+            Ok((Some(exact.digest.clone()), None))
+        } else {
+            let state = prefix_states
+                .get_mut(&key)
+                .ok_or(IngestError::StoreCorrupt)?;
+            let next = state.advance(&verified.receipt)?;
+            Ok((next.confirmed_prefix_digest.clone(), Some(next)))
+        }
+    }
+
     async fn drain_segments(
         &self,
         spool: &DurableSpool,
@@ -603,118 +808,13 @@ impl EvidenceIngestor {
                 };
                 let surface_count = usize::from(verified.surface.is_some());
                 let recorded_at_us = verified.body.recorded_at_us;
-                let (digest, watermark) =
-                    if evertrace_store::session_import::is_session_import_source(
-                        verified.body.source_instance_id.as_str(),
-                    ) {
-                        let range = verified
-                            .receipt
-                            .source_byte_range
-                            .as_ref()
-                            .ok_or(IngestError::InvalidRecord)?;
-                        if range.end != verified.body.source_sequence || range.end <= range.start {
-                            return Err(IngestError::InvalidRecord);
-                        }
-                        let key = (
-                            verified.body.source_instance_id.as_str().to_owned(),
-                            verified.body.source_revision.as_str().to_owned(),
-                        );
-                        if !prefix_states.contains_key(&key) {
-                            if prefix_projection.is_none() {
-                                prefix_projection = Some(
-                                    self.writer
-                                        .project_objects()
-                                        .await
-                                        .map_err(map_writer_error)?,
-                                );
-                            }
-                            let context = self
-                                .writer
-                                .session_import_context(&key.0)
-                                .await
-                                .map_err(map_writer_error)?;
-                            let origin_fence = context
-                                .filter(|context| {
-                                    context.current.metadata.source_revision.as_str() == key.1
-                                })
-                                .and_then(|context| context.current.metadata.prospective_origin)
-                                .and_then(|origin| origin.record_start);
-                            let projected = projected_confirmed_prefix(
-                                prefix_projection
-                                    .as_ref()
-                                    .ok_or(IngestError::StoreCorrupt)?,
-                                &verified.body.source_instance_id,
-                                &verified.body.source_revision,
-                                origin_fence,
-                            )?;
-                            prefix_states.insert(key.clone(), projected);
-                        }
-                        let state = prefix_states.get(&key).ok_or(IngestError::StoreCorrupt)?;
-                        let local_exact = state.local_exact.get(&range.end).cloned();
-                        let is_committed =
-                            state.committed_watermark.as_ref().is_some_and(|value| {
-                                match value.earlier_prefix.as_ref() {
-                                    Some(prefix) if range.end <= prefix.fence_byte => {
-                                        range.end <= prefix.through_byte
-                                    }
-                                    Some(prefix) => {
-                                        range.start >= prefix.fence_byte
-                                            && value.confirmed_prefix_digest.is_some()
-                                            && range.end <= value.source_sequence
-                                    }
-                                    None => range.end <= value.source_sequence,
-                                }
-                            });
-                        if let Some(exact) = local_exact {
-                            if exact.start != range.start
-                                || exact.end != range.end
-                                || exact.cas_ref != verified.receipt.cas_ref
-                            {
-                                return Err(IngestError::StoreCorrupt);
-                            }
-                            (Some(exact.digest), None)
-                        } else if is_committed {
-                            if state.exact.is_none() {
-                                let watermark = state
-                                    .committed_watermark
-                                    .as_ref()
-                                    .ok_or(IngestError::StoreCorrupt)?;
-                                let exact = projected_exact_prefixes(
-                                    prefix_projection
-                                        .as_ref()
-                                        .ok_or(IngestError::StoreCorrupt)?,
-                                    &key.0,
-                                    &key.1,
-                                    state.origin_fence,
-                                    watermark,
-                                )?;
-                                prefix_states
-                                    .get_mut(&key)
-                                    .ok_or(IngestError::StoreCorrupt)?
-                                    .exact = Some(exact);
-                            }
-                            let exact = prefix_states
-                                .get(&key)
-                                .and_then(|state| state.exact.as_ref())
-                                .and_then(|exact| exact.get(&range.end))
-                                .ok_or(IngestError::StoreCorrupt)?;
-                            if exact.start != range.start
-                                || exact.end != range.end
-                                || exact.cas_ref != verified.receipt.cas_ref
-                            {
-                                return Err(IngestError::StoreCorrupt);
-                            }
-                            (Some(exact.digest.clone()), None)
-                        } else {
-                            let state = prefix_states
-                                .get_mut(&key)
-                                .ok_or(IngestError::StoreCorrupt)?;
-                            let next = state.advance(&verified.receipt)?;
-                            (next.confirmed_prefix_digest.clone(), Some(next))
-                        }
-                    } else {
-                        (None, None)
-                    };
+                let (digest, watermark) = self
+                    .resolve_session_import_prefix(
+                        &verified,
+                        &mut prefix_projection,
+                        &mut prefix_states,
+                    )
+                    .await?;
                 // The journal validates the original whole command before
                 // returning it. Preserve its first presentation across lost ack
                 // and reload; verify every payload against this same frame/CAS.

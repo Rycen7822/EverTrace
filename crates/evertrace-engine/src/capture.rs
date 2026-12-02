@@ -108,8 +108,45 @@ pub(crate) fn verify_capture_frame_presented(
     remaining: &mut (u64, u64),
     presentation: Option<&evertrace_domain::config::CaptureConfig>,
 ) -> Result<VerifiedCapture, IngestError> {
+    verify_capture_record_with_range(
+        &frame.record,
+        EvidenceByteRange {
+            start: frame.byte_start,
+            end: frame.byte_end,
+        },
+        cas,
+        remaining,
+        presentation,
+    )
+}
+
+pub(crate) fn verify_capture_record_presented(
+    record: &evertrace_capture::SpoolRecord,
+    cas: &CasStore,
+    remaining: &mut (u64, u64),
+    presentation: Option<&evertrace_domain::config::CaptureConfig>,
+) -> Result<VerifiedCapture, IngestError> {
+    verify_capture_record_with_range(
+        record,
+        EvidenceByteRange {
+            start: 0,
+            end: (record.record_body.len() as u64).max(1),
+        },
+        cas,
+        remaining,
+        presentation,
+    )
+}
+
+fn verify_capture_record_with_range(
+    record: &evertrace_capture::SpoolRecord,
+    spool_byte_range: EvidenceByteRange,
+    cas: &CasStore,
+    remaining: &mut (u64, u64),
+    presentation: Option<&evertrace_domain::config::CaptureConfig>,
+) -> Result<VerifiedCapture, IngestError> {
     let (body, observation_id) =
-        decode_validated_record_body(&frame.record).map_err(|error| match error {
+        decode_validated_record_body(record).map_err(|error| match error {
             evertrace_capture::SpoolFrameError::Corrupt => IngestError::IdentityMismatch,
             _ => IngestError::InvalidRecord,
         })?;
@@ -185,10 +222,7 @@ pub(crate) fn verify_capture_frame_presented(
         repository_instance_id: body.repository_instance_id,
         worktree_instance_id: body.worktree_instance_id,
         source_byte_range: body.source_byte_range.clone(),
-        spool_byte_range: EvidenceByteRange {
-            start: frame.byte_start,
-            end: frame.byte_end,
-        },
+        spool_byte_range,
         source_revision_mode: body.source_revision_mode,
         previous_source_revision: body.previous_source_revision.clone(),
         close_watermark: body.close_watermark,

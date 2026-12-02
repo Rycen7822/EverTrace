@@ -19,7 +19,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    CasStore, DeviceKeyStore,
+    CasStore, DeviceKey, DeviceKeyStore,
     frame::{CaptureRecordBody, RecoveryPreflightCandidate, SpoolRecord, encode_record_body},
     protect,
     runtime_snapshot::RuntimeSnapshot,
@@ -266,27 +266,11 @@ impl CaptureRuntime {
             .map_err(|_| CaptureError::InvalidInput)?;
         let source_revision = SourceRevision::parse(&input.source_revision)
             .map_err(|_| CaptureError::InvalidInput)?;
-        let (source_record_identity, identity_strength) = match (
+        let (source_record_identity, identity_strength) = resolve_record_identity(
             input.source_record_identity.as_deref(),
             input.identity_strength,
-        ) {
-            (
-                Some(identity),
-                Some(
-                    strength @ (IdentityStrength::StableNative
-                    | IdentityStrength::StableSourceSequence),
-                ),
-            ) => (
-                SourceRecordIdentity::parse(identity).map_err(|_| CaptureError::InvalidInput)?,
-                strength,
-            ),
-            (None, None | Some(IdentityStrength::SynthesizedBestEffort)) => (
-                SourceRecordIdentity::parse(&spool_record_id)
-                    .map_err(|_| CaptureError::InvalidInput)?,
-                IdentityStrength::SynthesizedBestEffort,
-            ),
-            _ => return Err(CaptureError::InvalidInput),
-        };
+            &spool_record_id,
+        )?;
         let observation_id = source_observation_id(
             &source_instance_id,
             &source_revision,
@@ -333,103 +317,22 @@ impl CaptureRuntime {
                 ));
             }
         };
-        let archive_mode = match protected.archive_mode() {
-            crate::ArchiveMode::Exact => SourceArchiveMode::Exact,
-            crate::ArchiveMode::Redacted => SourceArchiveMode::Redacted,
-        };
-        let protected_secret_digest = protected.protected_secret_digest().map(|value| hex(&value));
-        let redaction_spans = protected
-            .spans()
-            .iter()
-            .map(|span| EvidenceRedactionSpan {
-                start: span.start(),
-                end: span.end(),
-                kind: span.kind().as_str().to_owned(),
-            })
-            .collect();
-        let body = CaptureRecordBody {
-            source_local_evidence: input.source_local_evidence.clone(),
-            body_version: crate::frame::CAPTURE_RECORD_BODY_VERSION,
+        let record = build_spool_record(
+            self.snapshot.generation,
             command_id,
+            recorded_at_us,
+            spool_record_id.clone(),
             source_instance_id,
             source_revision,
             source_record_identity,
             identity_strength,
-            source_observation_id_hint: observation_hint,
-            source_kind: input.source_kind,
-            identity_domain: input.identity_domain.clone(),
-            source_ref: input.source_ref.clone(),
-            source_session_ref: input.session_ref.clone(),
-            source_sequence: input.source_sequence,
-            source_sequence_origin: input.source_sequence_origin,
-            task_id: input
-                .task_id
-                .as_deref()
-                .map(TaskId::from_str)
-                .transpose()
-                .map_err(|_| CaptureError::InvalidInput)?,
-            repository_instance_id: input
-                .repository_instance_id
-                .as_deref()
-                .map(RepositoryId::from_str)
-                .transpose()
-                .map_err(|_| CaptureError::InvalidInput)?,
-            worktree_instance_id: input
-                .worktree_instance_id
-                .as_deref()
-                .map(WorktreeId::from_str)
-                .transpose()
-                .map_err(|_| CaptureError::InvalidInput)?,
-            source_byte_range: input.source_byte_range.clone(),
-            source_revision_mode: input.source_revision_mode,
-            previous_source_revision: input
-                .previous_source_revision
-                .as_deref()
-                .map(SourceRevision::parse)
-                .transpose()
-                .map_err(|_| CaptureError::InvalidInput)?,
-            close_watermark: input.close_watermark,
-            observation_role: input.observation_role,
-            correlation: input.correlation.clone(),
-            scope_effect_claims: input.scope_effect_claims.clone(),
-            lifecycle: input.lifecycle.clone(),
-            unsupported_record_classification: input.unsupported_record_classification,
-            source_role: input.source_role,
-            content_trust: input.content_trust,
-            capture_completeness: input.capture_completeness,
-            surface_eligible: input.surface_eligible,
-            cas_ref: cas_digest.clone(),
-            archive_mode,
-            protected_length: u64::try_from(protected.protected_bytes().len())
-                .map_err(|_| CaptureError::Serialization)?,
-            original_length: protected.raw_length(),
-            protected_secret_digest,
-            redaction_spans,
-            adapter_revision: input.adapter_revision,
-            adapter_manifest_ref: input.adapter_manifest_ref.clone(),
-            eligible_event_manifest_ref: input.eligible_event_manifest_ref.clone(),
-            parser_revision: input.parser_revision,
-            canonicalization_revision: input.canonicalization_revision,
-            detector_revision: protected.detector_revision(),
-            redaction_revision: protected.redaction_revision(),
-            protection_key_generation: protected.key_generation(),
-            event_time_us: input.event_time_us.unwrap_or(recorded_at_us),
-            recorded_at_us,
-            event_time_provenance: if input.event_time_us.is_none() {
-                Some(evertrace_domain::evidence::EventTimeProvenance::RecordedAtFallback)
-            } else {
-                input.event_time_provenance
-            },
-            recovery_preflight: pending.clone(),
-        };
-        let body = encode_record_body(&body)?;
-        let record = SpoolRecord {
-            spool_generation: self.snapshot.generation,
-            spool_record_id: spool_record_id.clone(),
-            source_observation_id: observation_id.to_string(),
-            cas_refs: vec![cas_digest.clone()],
-            record_body: body,
-        };
+            observation_id,
+            observation_hint,
+            &input,
+            &protected,
+            cas_digest.clone(),
+            pending.clone(),
+        )?;
         if let Some((_, routing_hint)) = isolated {
             let segment = self
                 .spool
@@ -586,6 +489,208 @@ impl From<crate::frame::SpoolFrameError> for CaptureError {
     fn from(_: crate::frame::SpoolFrameError) -> Self {
         Self::Serialization
     }
+}
+
+/// Protect a payload, store it in CAS, and encode a canonical [`SpoolRecord`]
+/// directly without writing to or opening the durable spool.
+///
+/// Callers must hold a shared [`crate::MaintenanceFence`] guard covering both
+/// CAS publication and the subsequent journal commit.
+pub fn prepare_direct_record(
+    snapshot: &RuntimeSnapshot,
+    cas: &CasStore,
+    key: &DeviceKey,
+    input: CaptureRecordInput,
+    command_id: CommandId,
+) -> Result<SpoolRecord, CaptureError> {
+    validate_input(&input)?;
+    let recorded_at_us = now_us()?;
+    let spool_record_id = input
+        .spool_record_id
+        .clone()
+        .unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string());
+    let source_instance_id = SourceInstanceId::parse(&input.source_instance_id)
+        .map_err(|_| CaptureError::InvalidInput)?;
+    let source_revision =
+        SourceRevision::parse(&input.source_revision).map_err(|_| CaptureError::InvalidInput)?;
+    let (source_record_identity, identity_strength) = resolve_record_identity(
+        input.source_record_identity.as_deref(),
+        input.identity_strength,
+        &spool_record_id,
+    )?;
+    let observation_id = source_observation_id(
+        &source_instance_id,
+        &source_revision,
+        &source_record_identity,
+    )
+    .map_err(|_| CaptureError::InvalidInput)?;
+    let observation_hint = input
+        .source_observation_id_hint
+        .as_deref()
+        .map(SourceObservationId::from_str)
+        .transpose()
+        .map_err(|_| CaptureError::InvalidInput)?;
+    if observation_hint.is_some_and(|hint| hint != observation_id) {
+        return Err(CaptureError::InvalidInput);
+    }
+    let protected = protect(&input.raw_payload, key)?;
+    let cas_digest = cas.put(&protected).map_err(|_| CaptureError::Cas)?.as_hex();
+    build_spool_record(
+        snapshot.generation,
+        command_id,
+        recorded_at_us,
+        spool_record_id,
+        source_instance_id,
+        source_revision,
+        source_record_identity,
+        identity_strength,
+        observation_id,
+        observation_hint,
+        &input,
+        &protected,
+        cas_digest,
+        None,
+    )
+}
+
+fn resolve_record_identity(
+    identity: Option<&str>,
+    strength: Option<IdentityStrength>,
+    spool_record_id: &str,
+) -> Result<(SourceRecordIdentity, IdentityStrength), CaptureError> {
+    match (identity, strength) {
+        (
+            Some(identity),
+            Some(
+                strength
+                @ (IdentityStrength::StableNative | IdentityStrength::StableSourceSequence),
+            ),
+        ) => Ok((
+            SourceRecordIdentity::parse(identity).map_err(|_| CaptureError::InvalidInput)?,
+            strength,
+        )),
+        (None, None | Some(IdentityStrength::SynthesizedBestEffort)) => Ok((
+            SourceRecordIdentity::parse(spool_record_id).map_err(|_| CaptureError::InvalidInput)?,
+            IdentityStrength::SynthesizedBestEffort,
+        )),
+        _ => Err(CaptureError::InvalidInput),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_spool_record(
+    spool_generation: u64,
+    command_id: CommandId,
+    recorded_at_us: i64,
+    spool_record_id: String,
+    source_instance_id: SourceInstanceId,
+    source_revision: SourceRevision,
+    source_record_identity: SourceRecordIdentity,
+    identity_strength: IdentityStrength,
+    observation_id: SourceObservationId,
+    observation_hint: Option<SourceObservationId>,
+    input: &CaptureRecordInput,
+    protected: &crate::ProtectedPayload,
+    cas_digest: String,
+    pending: Option<RecoveryPreflightCandidate>,
+) -> Result<SpoolRecord, CaptureError> {
+    let archive_mode = match protected.archive_mode() {
+        crate::ArchiveMode::Exact => SourceArchiveMode::Exact,
+        crate::ArchiveMode::Redacted => SourceArchiveMode::Redacted,
+    };
+    let protected_secret_digest = protected.protected_secret_digest().map(|value| hex(&value));
+    let redaction_spans = protected
+        .spans()
+        .iter()
+        .map(|span| EvidenceRedactionSpan {
+            start: span.start(),
+            end: span.end(),
+            kind: span.kind().as_str().to_owned(),
+        })
+        .collect();
+    let body = CaptureRecordBody {
+        source_local_evidence: input.source_local_evidence.clone(),
+        body_version: crate::frame::CAPTURE_RECORD_BODY_VERSION,
+        command_id,
+        source_instance_id,
+        source_revision,
+        source_record_identity,
+        identity_strength,
+        source_observation_id_hint: observation_hint,
+        source_kind: input.source_kind,
+        identity_domain: input.identity_domain.clone(),
+        source_ref: input.source_ref.clone(),
+        source_session_ref: input.session_ref.clone(),
+        source_sequence: input.source_sequence,
+        source_sequence_origin: input.source_sequence_origin,
+        task_id: input
+            .task_id
+            .as_deref()
+            .map(TaskId::from_str)
+            .transpose()
+            .map_err(|_| CaptureError::InvalidInput)?,
+        repository_instance_id: input
+            .repository_instance_id
+            .as_deref()
+            .map(RepositoryId::from_str)
+            .transpose()
+            .map_err(|_| CaptureError::InvalidInput)?,
+        worktree_instance_id: input
+            .worktree_instance_id
+            .as_deref()
+            .map(WorktreeId::from_str)
+            .transpose()
+            .map_err(|_| CaptureError::InvalidInput)?,
+        source_byte_range: input.source_byte_range.clone(),
+        source_revision_mode: input.source_revision_mode,
+        previous_source_revision: input
+            .previous_source_revision
+            .as_deref()
+            .map(SourceRevision::parse)
+            .transpose()
+            .map_err(|_| CaptureError::InvalidInput)?,
+        close_watermark: input.close_watermark,
+        observation_role: input.observation_role,
+        correlation: input.correlation.clone(),
+        scope_effect_claims: input.scope_effect_claims.clone(),
+        lifecycle: input.lifecycle.clone(),
+        unsupported_record_classification: input.unsupported_record_classification,
+        source_role: input.source_role,
+        content_trust: input.content_trust,
+        capture_completeness: input.capture_completeness,
+        surface_eligible: input.surface_eligible,
+        cas_ref: cas_digest.clone(),
+        archive_mode,
+        protected_length: u64::try_from(protected.protected_bytes().len())
+            .map_err(|_| CaptureError::Serialization)?,
+        original_length: protected.raw_length(),
+        protected_secret_digest,
+        redaction_spans,
+        adapter_revision: input.adapter_revision,
+        adapter_manifest_ref: input.adapter_manifest_ref.clone(),
+        eligible_event_manifest_ref: input.eligible_event_manifest_ref.clone(),
+        parser_revision: input.parser_revision,
+        canonicalization_revision: input.canonicalization_revision,
+        detector_revision: protected.detector_revision(),
+        redaction_revision: protected.redaction_revision(),
+        protection_key_generation: protected.key_generation(),
+        event_time_us: input.event_time_us.unwrap_or(recorded_at_us),
+        recorded_at_us,
+        event_time_provenance: if input.event_time_us.is_none() {
+            Some(evertrace_domain::evidence::EventTimeProvenance::RecordedAtFallback)
+        } else {
+            input.event_time_provenance
+        },
+        recovery_preflight: pending,
+    };
+    let body = encode_record_body(&body)?;
+    Ok(SpoolRecord {
+        spool_generation,
+        spool_record_id,
+        source_observation_id: observation_id.to_string(),
+        cas_refs: vec![cas_digest],
+        record_body: body,
+    })
 }
 
 fn validate_input(input: &CaptureRecordInput) -> Result<(), CaptureError> {

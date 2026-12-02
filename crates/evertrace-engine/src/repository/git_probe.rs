@@ -140,19 +140,10 @@ impl GitOid {
 /// is the single argv construction point and is covered by an audit test.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GitProbeOp {
-    RevParseGitDir,
-    RevParseCommonDir,
-    RevParseShowToplevel,
-    RevParseIsInsideWorkTree,
-    RevParseShowObjectFormat,
-    RevParseVerifyHead,
-    RevParseTree {
-        commit: GitOid,
-    },
-    SymbolicRefHead,
+    RevParseIdentity,
+    RevParseAdminDirs,
+    StatusPorcelainV2Branch,
     StatusPorcelainV2,
-    WorktreeListPorcelain,
-    ForEachRefNull,
     MergeBase {
         previous: GitOid,
         current: GitOid,
@@ -180,7 +171,6 @@ pub enum GitProbeOp {
     LsFilesOthersIgnoredOnly,
     DiffBinary,
     DiffCachedBinary,
-    ConfigGetRemoteUrls,
 }
 
 impl GitProbeOp {
@@ -189,35 +179,33 @@ impl GitProbeOp {
     pub fn argv(&self) -> Vec<String> {
         let mut argv = vec!["--no-pager".to_owned()];
         match self {
-            Self::RevParseGitDir => argv.extend(["rev-parse", "--git-dir"].map(str::to_owned)),
-            Self::RevParseCommonDir => {
-                argv.extend(["rev-parse", "--git-common-dir"].map(str::to_owned))
+            Self::RevParseIdentity => argv.extend(
+                [
+                    "rev-parse",
+                    "--is-inside-work-tree",
+                    "--show-toplevel",
+                    "--git-dir",
+                    "--git-common-dir",
+                    "--show-object-format",
+                ]
+                .map(str::to_owned),
+            ),
+            Self::RevParseAdminDirs => {
+                argv.extend(["rev-parse", "--git-dir", "--git-common-dir"].map(str::to_owned))
             }
-            Self::RevParseShowToplevel => {
-                argv.extend(["rev-parse", "--show-toplevel"].map(str::to_owned))
-            }
-            Self::RevParseIsInsideWorkTree => {
-                argv.extend(["rev-parse", "--is-inside-work-tree"].map(str::to_owned))
-            }
-            Self::RevParseShowObjectFormat => {
-                argv.extend(["rev-parse", "--show-object-format"].map(str::to_owned))
-            }
-            Self::RevParseVerifyHead => {
-                argv.extend(["rev-parse", "--verify", "HEAD"].map(str::to_owned))
-            }
-            Self::RevParseTree { commit } => {
-                argv.extend(["rev-parse", "--verify"].map(str::to_owned));
-                argv.push(format!("{}^{{tree}}", commit.as_str()));
-            }
-            Self::SymbolicRefHead => argv.extend(["symbolic-ref", "HEAD"].map(str::to_owned)),
+            Self::StatusPorcelainV2Branch => argv.extend(
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--branch",
+                    "--untracked-files=all",
+                ]
+                .map(str::to_owned),
+            ),
             Self::StatusPorcelainV2 => argv.extend(
                 ["status", "--porcelain=v2", "-z", "--untracked-files=all"].map(str::to_owned),
             ),
-            Self::WorktreeListPorcelain => {
-                argv.extend(["worktree", "list", "--porcelain", "-z"].map(str::to_owned))
-            }
-            Self::ForEachRefNull => argv
-                .extend(["for-each-ref", "--format=%(refname)%00%(objectname)"].map(str::to_owned)),
             Self::MergeBase { previous, current } => {
                 argv.extend(["merge-base", previous.as_str(), current.as_str()].map(str::to_owned))
             }
@@ -276,9 +264,6 @@ impl GitProbeOp {
                     "--no-textconv",
                 ]
                 .map(str::to_owned),
-            ),
-            Self::ConfigGetRemoteUrls => argv.extend(
-                ["config", "--null", "--get-regexp", "^remote\\..*\\.url$"].map(str::to_owned),
             ),
         }
         argv
@@ -517,11 +502,15 @@ pub fn probe_affected_path_git_proof_pinned(
     validate_pinned_cwd(cwd, expected_identity)?;
     let path = ValidatedRelativeGitPath::parse(relative_path)?;
     let path_bytes = path.as_str().as_bytes().to_vec();
-    let Some(git_dir_raw) = required_probe_line(cwd, &GitProbeOp::RevParseGitDir, limits) else {
+    let Some(admin_out) = required_probe_output(cwd, &GitProbeOp::RevParseAdminDirs, limits) else {
         return Ok(None);
     };
-    let Some(common_dir_raw) = required_probe_line(cwd, &GitProbeOp::RevParseCommonDir, limits)
-    else {
+    let admin_text = String::from_utf8(admin_out).ok();
+    let mut admin_lines = admin_text.as_deref().map(str::lines);
+    let (Some(git_dir_raw), Some(common_dir_raw)) = (
+        admin_lines.as_mut().and_then(Iterator::next),
+        admin_lines.as_mut().and_then(Iterator::next),
+    ) else {
         return Ok(None);
     };
     let Some(index_output) = required_probe_output(
@@ -543,8 +532,8 @@ pub fn probe_affected_path_git_proof_pinned(
     let Some(head_entry) = exact_tree_entry(&tree_output, &path_bytes, limits.max_records) else {
         return Ok(None);
     };
-    let git_dir_path = pinned_absolutize(cwd, Some(cwd), &git_dir_raw);
-    let common_dir_path = pinned_absolutize(cwd, Some(cwd), &common_dir_raw);
+    let git_dir_path = pinned_absolutize(cwd, Some(cwd), git_dir_raw);
+    let common_dir_path = pinned_absolutize(cwd, Some(cwd), common_dir_raw);
     let Some(git_dir_identity) = admin_identity(&git_dir_path) else {
         return Ok(None);
     };
@@ -559,10 +548,6 @@ pub fn probe_affected_path_git_proof_pinned(
         common_dir: common_dir_path.to_string_lossy().into_owned(),
         common_dir_identity,
     }))
-}
-
-fn required_probe_line(cwd: &Path, op: &GitProbeOp, limits: &ProbeLimits) -> Option<String> {
-    first_line(&required_probe_output(cwd, op, limits)?)
 }
 
 fn required_probe_output(cwd: &Path, op: &GitProbeOp, limits: &ProbeLimits) -> Option<Vec<u8>> {
@@ -1522,22 +1507,37 @@ fn probe_repository_impl(
     let mut evidence =
         GitProbeEvidence::established(candidate.clone(), occurred_at_us, refs, admin_path_probes);
 
-    let inside = run_op(&command_cwd, &GitProbeOp::RevParseIsInsideWorkTree, limits);
-    match inside {
-        Ok(output) if output.code == Some(0) && output.stdout == b"true\n" => {}
+    // Core Command 1: single rev-parse gives inside-work-tree, toplevel, git-dir,
+    // git-common-dir, and object-format (replaces 5 separate git spawns).
+    let identity = run_op(&command_cwd, &GitProbeOp::RevParseIdentity, limits);
+    let identity_lines = match identity {
+        Ok(output) if output.code == Some(0) && !output.truncated && !output.timed_out => {
+            let text = match String::from_utf8(output.stdout) {
+                Ok(text) => text,
+                Err(_) => {
+                    evidence.unavailable_reason =
+                        Some(ProbeUnavailableReason::CorruptAdminMetadata);
+                    return Ok(evidence);
+                }
+            };
+            let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+            if lines.len() != 5 || lines[0] != "true" {
+                evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
+                return Ok(evidence);
+            }
+            lines
+        }
         Ok(output) if output.timed_out => {
             evidence.unavailable_reason = Some(ProbeUnavailableReason::Timeout);
             return Ok(evidence);
         }
         Ok(output) => {
-            // Git refused the directory. If admin metadata exists, Git
-            // rejected it: corrupt, not absent.
             evidence.unavailable_reason = Some(if output.truncated {
                 ProbeUnavailableReason::CorruptAdminMetadata
             } else {
                 match workspace_has_git_signs(
                     &command_cwd,
-                    Instant::now() + std::time::Duration::from_millis(limits.max_duration_ms),
+                    Instant::now() + Duration::from_millis(limits.max_duration_ms),
                 ) {
                     Ok(false) if output.code == Some(128) => ProbeUnavailableReason::NonGit,
                     Ok(_) => ProbeUnavailableReason::CorruptAdminMetadata,
@@ -1550,20 +1550,9 @@ fn probe_repository_impl(
             evidence.unavailable_reason = Some(reason);
             return Ok(evidence);
         }
-    }
+    };
 
-    // From here the path is a Git worktree; individual failures degrade the
-    // evidence to partial, and inconsistent admin metadata makes the whole
-    // probe unavailable.
-    match run_op(&command_cwd, &GitProbeOp::RevParseShowToplevel, limits) {
-        Ok(output) if output.code == Some(0) => {
-            evidence.worktree_root = Some(first_line(&output.stdout).unwrap_or_default());
-        }
-        _ => {
-            evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
-            return Ok(evidence);
-        }
-    }
+    evidence.worktree_root = Some(identity_lines[1].clone());
     if let Some(worktree_root) = evidence.worktree_root.as_deref() {
         evidence.worktree_root_filesystem = filesystem_identity(Path::new(worktree_root)).ok();
         if evidence.worktree_root_filesystem.is_none() {
@@ -1571,56 +1560,48 @@ fn probe_repository_impl(
             return Ok(evidence);
         }
     }
-    match run_op(&command_cwd, &GitProbeOp::RevParseGitDir, limits) {
-        Ok(output) if output.code == Some(0) => {
-            evidence.git_dir = first_line(&output.stdout).map(|value| {
-                pinned_absolutize(&command_cwd, pinned.map(|value| value.0), &value)
-                    .to_string_lossy()
-                    .into_owned()
-            });
+    let git_dir_path = pinned_absolutize(&command_cwd, pinned.map(|v| v.0), &identity_lines[2]);
+    let common_dir_path = pinned_absolutize(&command_cwd, pinned.map(|v| v.0), &identity_lines[3]);
+    let git_dir_canon = std::fs::canonicalize(&git_dir_path).unwrap_or(git_dir_path);
+    let common_dir_canon = std::fs::canonicalize(&common_dir_path).unwrap_or(common_dir_path);
+    evidence.git_dir = Some(git_dir_canon.to_string_lossy().into_owned());
+    evidence.common_dir = Some(common_dir_canon.to_string_lossy().into_owned());
+    evidence.object_format = GitObjectFormat::parse(&identity_lines[4]).ok();
+    if evidence.object_format.is_none() {
+        evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
+        return Ok(evidence);
+    }
+    match filesystem_identity(&common_dir_canon) {
+        Ok(identity) => evidence.common_dir_filesystem = Some(identity),
+        Err(reason) => evidence.omissions.push(ProbeOmission {
+            field: ProbeField::CommonDirFilesystem,
+            reason,
+        }),
+    }
+
+    // Zero-spawn admin metadata reads: refs, HEAD, remotes, worktrees, and operation markers.
+    let ref_map = read_refs_from_disk(&common_dir_canon, limits, &mut evidence);
+    match read_head_from_disk(&git_dir_canon, &ref_map) {
+        Ok(head) => {
+            evidence.head_oid = head.oid;
+            evidence.branch_ref = head.branch;
+            evidence.detached_head = Some(head.detached);
         }
-        _ => {
-            evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
+        Err(reason) => {
+            evidence.unavailable_reason = Some(reason);
             return Ok(evidence);
         }
     }
-    match run_op(&command_cwd, &GitProbeOp::RevParseCommonDir, limits) {
-        Ok(output) if output.code == Some(0) => {
-            evidence.common_dir = first_line(&output.stdout).map(|value| {
-                pinned_absolutize(&command_cwd, pinned.map(|value| value.0), &value)
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        }
-        _ => {
-            evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
-            return Ok(evidence);
-        }
-    }
-    match run_op(&command_cwd, &GitProbeOp::RevParseShowObjectFormat, limits) {
-        Ok(output) if output.code == Some(0) => {
-            evidence.object_format =
-                first_line(&output.stdout).and_then(|value| GitObjectFormat::parse(&value).ok());
-            if evidence.object_format.is_none() {
-                evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
-                return Ok(evidence);
-            }
-        }
-        _ => {
-            evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
-            return Ok(evidence);
-        }
-    }
-    if let Some(common_dir) = evidence.common_dir.clone() {
-        match filesystem_identity(Path::new(&common_dir)) {
-            Ok(identity) => evidence.common_dir_filesystem = Some(identity),
-            Err(reason) => evidence.omissions.push(ProbeOmission {
-                field: ProbeField::CommonDirFilesystem,
-                reason,
-            }),
-        }
-    }
-    probe_head(&command_cwd, limits, &mut evidence);
+    read_remotes_from_disk(&common_dir_canon, limits, &mut evidence);
+    read_worktrees_from_disk(
+        &common_dir_canon,
+        &git_dir_canon,
+        pinned.is_none(),
+        &ref_map,
+        limits,
+        &mut evidence,
+    );
+
     if identity_only {
         evidence.omissions.extend(
             [
@@ -1634,155 +1615,358 @@ fn probe_repository_impl(
             }),
         );
     } else {
-        probe_status(&command_cwd, limits, &mut evidence);
-        probe_index(&command_cwd, limits, &mut evidence);
-    }
-    probe_refs(&command_cwd, limits, &mut evidence);
-    probe_continuity(&command_cwd, limits, &mut evidence, known_head_oids);
-    probe_remotes(&command_cwd, limits, &mut evidence);
-    if !identity_only {
+        // Core Command 2: single porcelain-v2 status with --branch verifies HEAD
+        // consistency and computes tracked_diff, index, and untracked digests.
+        probe_status_and_verify_head(&command_cwd, limits, &mut evidence)?;
         probe_git_operation(&command_cwd, limits, &mut evidence);
     }
-    probe_worktree_entries(&command_cwd, pinned.is_none(), limits, &mut evidence);
-    // A newly observed HEAD would make the status and index reads ambiguous.
-    if evidence.unavailable_reason.is_none()
-        && let Some(detached) = evidence.detached_head
-        && let Some(entry) = evidence
-            .worktree_entries
-            .iter()
-            .find(|entry| Some(entry.path.as_str()) == evidence.worktree_root.as_deref())
-    {
-        // Git prints an all-zero HEAD for an unborn branch in this listing.
-        let head = entry
-            .head
-            .as_ref()
-            .filter(|oid| oid.as_str().bytes().any(|byte| byte != b'0'));
-        if head != evidence.head_oid.as_ref()
-            || entry.branch != evidence.branch_ref
-            || entry.detached != detached
-        {
-            return Err(RepositoryProbeError::HeadChanged);
-        }
-    }
+    probe_continuity(&command_cwd, limits, &mut evidence, known_head_oids);
     Ok(evidence)
 }
 
-fn probe_head(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
-    let verify = run_op(canonical, &GitProbeOp::RevParseVerifyHead, limits);
-    let symbolic = run_op(canonical, &GitProbeOp::SymbolicRefHead, limits);
-    match (verify, symbolic) {
-        (Ok(head), branch) if head.code == Some(0) => {
-            let Some(commit) =
-                first_line(&head.stdout).and_then(|value| GitOid::parse(&value).ok())
-            else {
-                evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
-                return;
-            };
-            evidence.head_oid = Some(commit.clone());
-            match branch {
-                Ok(branch) if branch.code == Some(0) => {
-                    evidence.branch_ref = first_line(&branch.stdout);
-                    evidence.detached_head = Some(false);
-                }
-                Ok(_) => {
-                    // HEAD resolves but is not a symbolic ref: detached. Git
-                    // exits 1 or 128 here depending on version.
-                    evidence.detached_head = Some(true);
-                }
-                Err(reason) => evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::BranchRef,
-                    reason,
-                }),
+struct ParsedHead {
+    oid: Option<GitOid>,
+    branch: Option<String>,
+    detached: bool,
+}
+
+fn read_head_from_disk(
+    git_dir: &Path,
+    ref_map: &std::collections::BTreeMap<String, GitOid>,
+) -> Result<ParsedHead, ProbeUnavailableReason> {
+    let raw = std::fs::read(git_dir.join("HEAD")).map_err(|error| map_fs_error(&error))?;
+    if raw.len() > 4096 {
+        return Err(ProbeUnavailableReason::CorruptAdminMetadata);
+    }
+    let text = String::from_utf8(raw).map_err(|_| ProbeUnavailableReason::CorruptAdminMetadata)?;
+    let line = text.trim_end_matches(['\r', '\n']);
+    if let Some(target) = line.strip_prefix("ref: ") {
+        if !target.starts_with("refs/") || target.chars().any(char::is_control) {
+            return Err(ProbeUnavailableReason::CorruptAdminMetadata);
+        }
+        return Ok(ParsedHead {
+            oid: ref_map.get(target).cloned(),
+            branch: Some(target.to_owned()),
+            detached: false,
+        });
+    }
+    let oid = GitOid::parse(line).map_err(|_| ProbeUnavailableReason::CorruptAdminMetadata)?;
+    Ok(ParsedHead {
+        oid: Some(oid),
+        branch: None,
+        detached: true,
+    })
+}
+
+fn read_refs_from_disk(
+    common_dir: &Path,
+    limits: &ProbeLimits,
+    evidence: &mut GitProbeEvidence,
+) -> std::collections::BTreeMap<String, GitOid> {
+    let mut map = std::collections::BTreeMap::<String, GitOid>::new();
+    let mut overflow = false;
+    // 1. packed-refs (lower precedence than loose refs)
+    let packed_path = common_dir.join("packed-refs");
+    if let Ok(meta) = std::fs::symlink_metadata(&packed_path)
+        && meta.file_type().is_file()
+        && meta.len() <= limits.max_stdout_bytes as u64
+        && let Ok(text) = std::fs::read_to_string(&packed_path)
+    {
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                continue;
             }
-            match run_op(canonical, &GitProbeOp::RevParseTree { commit }, limits) {
-                Ok(tree) if tree.code == Some(0) => {
-                    evidence.tree_oid =
-                        first_line(&tree.stdout).and_then(|value| GitOid::parse(&value).ok());
-                    if evidence.tree_oid.is_none() {
-                        evidence.omissions.push(ProbeOmission {
-                            field: ProbeField::TreeOid,
-                            reason: ProbeUnavailableReason::CorruptAdminMetadata,
-                        });
+            if let Some((oid_str, name)) = line.split_once(' ')
+                && !name.is_empty()
+                && let Ok(oid) = GitOid::parse(oid_str)
+            {
+                map.insert(name.to_owned(), oid);
+                if map.len() > limits.max_records {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+    }
+    // 2. loose refs under <common_dir>/refs/
+    let refs_root = common_dir.join("refs");
+    let mut stack = vec![(refs_root, "refs".to_owned(), 0usize)];
+    let mut symrefs = Vec::new();
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        if overflow || depth > 16 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let full_ref = format!("{prefix}/{name}");
+            if ft.is_dir() {
+                stack.push((path, full_ref, depth + 1));
+            } else if ft.is_file()
+                && let Ok(raw) = std::fs::read(&path)
+                && raw.len() <= 512
+                && let Ok(text) = std::str::from_utf8(&raw)
+            {
+                let val = text.trim_end_matches(['\r', '\n']);
+                if let Some(target) = val.strip_prefix("ref: ") {
+                    symrefs.push((full_ref, target.to_owned()));
+                } else if let Ok(oid) = GitOid::parse(val) {
+                    map.insert(full_ref, oid);
+                    if map.len() > limits.max_records {
+                        overflow = true;
+                        break;
                     }
                 }
-                _ => evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::TreeOid,
-                    reason: ProbeUnavailableReason::CorruptAdminMetadata,
-                }),
             }
         }
-        (Ok(_), Ok(branch)) if branch.code == Some(0) => {
-            // Unborn HEAD on a valid branch: not corruption.
-            evidence.branch_ref = first_line(&branch.stdout);
-            evidence.detached_head = Some(false);
+    }
+    for (name, target) in symrefs {
+        if let Some(oid) = map.get(&target).cloned() {
+            map.insert(name, oid);
         }
-        (Ok(_), _) => {
-            evidence.unavailable_reason = Some(ProbeUnavailableReason::CorruptAdminMetadata);
+    }
+    if overflow || map.len() > limits.max_records {
+        evidence.omissions.push(ProbeOmission {
+            field: ProbeField::RefTips,
+            reason: ProbeUnavailableReason::OutputLimitExceeded,
+        });
+        evidence.ref_tips = Vec::new();
+    } else {
+        evidence.ref_tips = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    }
+    map
+}
+
+fn read_remotes_from_disk(
+    common_dir: &Path,
+    limits: &ProbeLimits,
+    evidence: &mut GitProbeEvidence,
+) {
+    let config_path = common_dir.join("config");
+    let Ok(meta) = std::fs::symlink_metadata(&config_path) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.len() > limits.max_stdout_bytes as u64 {
+        evidence.omissions.push(ProbeOmission {
+            field: ProbeField::RemoteFingerprints,
+            reason: ProbeUnavailableReason::CorruptAdminMetadata,
+        });
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
+        evidence.omissions.push(ProbeOmission {
+            field: ProbeField::RemoteFingerprints,
+            reason: ProbeUnavailableReason::CorruptAdminMetadata,
+        });
+        return;
+    };
+    let mut in_remote = false;
+    let mut fingerprints = BTreeSet::new();
+    let mut dropped = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
         }
-        (Err(reason), _) => {
-            evidence.unavailable_reason = Some(reason);
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line[1..line.len() - 1].trim();
+            in_remote = header
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("remote "))
+                && header.contains('"');
+            continue;
         }
+        if !in_remote {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let trimmed = val.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            match remote_fingerprint(unquoted) {
+                Some(fp) => {
+                    fingerprints.insert(fp);
+                }
+                None => dropped = true,
+            }
+        }
+    }
+    evidence.remote_fingerprints = fingerprints.into_iter().collect();
+    if dropped {
+        evidence.omissions.push(ProbeOmission {
+            field: ProbeField::RemoteFingerprints,
+            reason: ProbeUnavailableReason::CorruptAdminMetadata,
+        });
     }
 }
 
-fn probe_status(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
-    match run_op(canonical, &GitProbeOp::StatusPorcelainV2, limits) {
-        Ok(output) if output.code == Some(0) && !output.truncated && !output.timed_out => {
-            let records = output
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|record| !record.is_empty())
-                .collect::<Vec<_>>();
-            if records.len() > limits.max_records {
-                evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::TrackedDiff,
-                    reason: ProbeUnavailableReason::OutputLimitExceeded,
-                });
-                evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::UntrackedManifest,
-                    reason: ProbeUnavailableReason::OutputLimitExceeded,
-                });
-                return;
+fn read_worktrees_from_disk(
+    common_dir: &Path,
+    active_git_dir: &Path,
+    include_entry_gitdirs: bool,
+    ref_map: &std::collections::BTreeMap<String, GitOid>,
+    limits: &ProbeLimits,
+    evidence: &mut GitProbeEvidence,
+) {
+    let mut entries = Vec::new();
+    if let Some(main_root) = common_dir.parent() {
+        let main_path = std::fs::canonicalize(main_root)
+            .unwrap_or_else(|_| main_root.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let main_head = read_head_from_disk(common_dir, ref_map).ok();
+        let main_gitdir = if include_entry_gitdirs || common_dir == active_git_dir {
+            Some(common_dir.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        entries.push(WorktreeAdminEntry {
+            path: main_path,
+            gitdir: main_gitdir,
+            head: main_head.as_ref().and_then(|h| h.oid.clone()),
+            branch: main_head.as_ref().and_then(|h| h.branch.clone()),
+            detached: main_head.as_ref().is_some_and(|h| h.detached),
+            locked: false,
+            prunable: false,
+        });
+    }
+    let worktrees_dir = common_dir.join("worktrees");
+    if let Ok(read_dir) = std::fs::read_dir(&worktrees_dir) {
+        for dir_entry in read_dir.flatten() {
+            let Ok(ft) = dir_entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
             }
-            let digest = sha256(
-                TRACKED_DIFF_DIGEST_TAG,
-                1,
-                &CanonicalValue::Bytes(output.stdout.clone()),
-            );
-            evidence.tracked_diff_digest = digest.ok().map(|value| hex(&value));
-            let mut invalid_untracked = false;
-            let untracked = records
-                .iter()
-                .filter_map(|record| match std::str::from_utf8(record) {
-                    Ok(record) => record.strip_prefix("? ").map(str::to_owned),
-                    Err(_) => {
-                        if record.starts_with(b"? ") {
-                            invalid_untracked = true;
-                        }
-                        None
-                    }
-                })
-                .collect::<BTreeSet<_>>();
-            if invalid_untracked {
-                evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::UntrackedManifest,
-                    reason: ProbeUnavailableReason::CorruptAdminMetadata,
-                });
-            }
-            if untracked.len() > limits.max_untracked_paths {
-                evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::UntrackedManifest,
-                    reason: ProbeUnavailableReason::OutputLimitExceeded,
-                });
+            let admin_dir = std::fs::canonicalize(dir_entry.path()).unwrap_or(dir_entry.path());
+            let Ok(gitdir_raw) = std::fs::read_to_string(admin_dir.join("gitdir")) else {
+                continue;
+            };
+            let dot_git = PathBuf::from(gitdir_raw.trim_end_matches(['\r', '\n']));
+            let resolved_dot_git = if dot_git.is_absolute() {
+                dot_git
             } else {
-                let manifest = CanonicalValue::Sequence(
-                    untracked.into_iter().map(CanonicalValue::String).collect(),
-                );
-                evidence.untracked_manifest_digest = sha256(UNTRACKED_DIGEST_TAG, 1, &manifest)
-                    .ok()
-                    .map(|value| hex(&value));
-            }
+                admin_dir.join(dot_git)
+            };
+            let Some(wt_root) = resolved_dot_git.parent() else {
+                continue;
+            };
+            let is_active = admin_dir == active_git_dir;
+            let (path_str, prunable) = if is_active {
+                (
+                    evidence
+                        .worktree_root
+                        .clone()
+                        .unwrap_or_else(|| wt_root.to_string_lossy().into_owned()),
+                    false,
+                )
+            } else if wt_root.exists() {
+                (
+                    std::fs::canonicalize(wt_root)
+                        .unwrap_or_else(|_| wt_root.to_path_buf())
+                        .to_string_lossy()
+                        .into_owned(),
+                    false,
+                )
+            } else {
+                (wt_root.to_string_lossy().into_owned(), true)
+            };
+            let locked = admin_dir.join("locked").exists();
+            let wt_head = read_head_from_disk(&admin_dir, ref_map).ok();
+            let gitdir = if is_active {
+                Some(admin_dir.to_string_lossy().into_owned())
+            } else if include_entry_gitdirs && !prunable {
+                read_worktree_gitdir_on_disk(Path::new(&path_str))
+            } else {
+                None
+            };
+            entries.push(WorktreeAdminEntry {
+                path: path_str,
+                gitdir,
+                head: wt_head.as_ref().and_then(|h| h.oid.clone()),
+                branch: wt_head.as_ref().and_then(|h| h.branch.clone()),
+                detached: wt_head.as_ref().is_some_and(|h| h.detached),
+                locked,
+                prunable,
+            });
         }
+    }
+    if entries.len() > limits.max_records {
+        evidence.worktree_list_complete = false;
+        evidence.omissions.push(ProbeOmission {
+            field: ProbeField::WorktreeList,
+            reason: ProbeUnavailableReason::OutputLimitExceeded,
+        });
+        evidence.worktree_entries = Vec::new();
+    } else {
+        evidence.worktree_list_complete = true;
+        evidence.worktree_entries = entries;
+    }
+}
+
+fn read_worktree_gitdir_on_disk(worktree_root: &Path) -> Option<String> {
+    let dot_git = worktree_root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(
+            std::fs::canonicalize(&dot_git)
+                .unwrap_or(dot_git)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if meta.is_file() && meta.len() <= 4096 {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let target = Path::new(raw);
+        let joined = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            worktree_root.join(target)
+        };
+        return Some(
+            std::fs::canonicalize(&joined)
+                .unwrap_or(joined)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    None
+}
+
+fn probe_status_and_verify_head(
+    canonical: &Path,
+    limits: &ProbeLimits,
+    evidence: &mut GitProbeEvidence,
+) -> Result<(), RepositoryProbeError> {
+    let push_all = |evidence: &mut GitProbeEvidence, reason: ProbeUnavailableReason| {
+        for field in [
+            ProbeField::TrackedDiff,
+            ProbeField::Index,
+            ProbeField::UntrackedManifest,
+        ] {
+            evidence.omissions.push(ProbeOmission { field, reason });
+        }
+    };
+    let output = match run_op(canonical, &GitProbeOp::StatusPorcelainV2Branch, limits) {
+        Ok(output) if output.code == Some(0) && !output.truncated && !output.timed_out => output,
         Ok(output) => {
             let reason = if output.timed_out {
                 ProbeUnavailableReason::Timeout
@@ -1791,97 +1975,113 @@ fn probe_status(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeE
             } else {
                 ProbeUnavailableReason::CorruptAdminMetadata
             };
-            evidence.omissions.push(ProbeOmission {
-                field: ProbeField::TrackedDiff,
-                reason,
-            });
-            evidence.omissions.push(ProbeOmission {
-                field: ProbeField::UntrackedManifest,
-                reason,
-            });
+            push_all(evidence, reason);
+            return Ok(());
         }
         Err(reason) => {
-            evidence.omissions.push(ProbeOmission {
-                field: ProbeField::TrackedDiff,
-                reason,
-            });
-            evidence.omissions.push(ProbeOmission {
-                field: ProbeField::UntrackedManifest,
-                reason,
-            });
+            push_all(evidence, reason);
+            return Ok(());
         }
-    }
-}
+    };
 
-fn probe_index(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
-    match run_op(canonical, &GitProbeOp::LsFilesStage, limits) {
-        Ok(output) if output.code == Some(0) && !output.truncated && !output.timed_out => {
-            evidence.index_digest =
-                sha256(INDEX_DIGEST_TAG, 1, &CanonicalValue::Bytes(output.stdout))
-                    .ok()
-                    .map(|value| hex(&value));
-        }
-        Ok(output) => evidence.omissions.push(ProbeOmission {
-            field: ProbeField::Index,
-            reason: if output.timed_out {
-                ProbeUnavailableReason::Timeout
-            } else if output.truncated {
-                ProbeUnavailableReason::OutputLimitExceeded
-            } else {
-                ProbeUnavailableReason::CorruptAdminMetadata
-            },
-        }),
-        Err(reason) => evidence.omissions.push(ProbeOmission {
-            field: ProbeField::Index,
-            reason,
-        }),
-    }
-}
-
-fn probe_refs(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
-    match run_op(canonical, &GitProbeOp::ForEachRefNull, limits) {
-        Ok(output) if output.code == Some(0) && !output.truncated && !output.timed_out => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut tips = Vec::new();
-            let mut failed = false;
-            for line in text.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                match line.split_once('\0') {
-                    Some((name, oid)) if !name.is_empty() => match GitOid::parse(oid) {
-                        Ok(oid) => tips.push((name.to_owned(), oid)),
-                        Err(_) => failed = true,
-                    },
-                    _ => failed = true,
+    let mut status_oid: Option<Option<GitOid>> = None;
+    let mut status_detached: Option<bool> = None;
+    let mut non_header: Vec<&[u8]> = Vec::new();
+    for record in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        if let Some(rest) = record.strip_prefix(b"# ") {
+            if let Ok(header) = std::str::from_utf8(rest) {
+                if let Some(oid_val) = header.strip_prefix("branch.oid ") {
+                    status_oid = Some(if oid_val == "(initial)" {
+                        None
+                    } else {
+                        GitOid::parse(oid_val).ok()
+                    });
+                } else if let Some(head_val) = header.strip_prefix("branch.head ") {
+                    status_detached = Some(head_val == "(detached)");
                 }
             }
-            if tips.len() > limits.max_records || failed {
-                evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::RefTips,
-                    reason: ProbeUnavailableReason::OutputLimitExceeded,
-                });
-                evidence.ref_tips = Vec::new();
-            } else {
-                tips.sort();
-                evidence.ref_tips = tips;
-            }
+        } else {
+            non_header.push(record);
         }
-        Ok(output) => evidence.omissions.push(ProbeOmission {
-            field: ProbeField::RefTips,
-            reason: if output.timed_out {
-                ProbeUnavailableReason::Timeout
-            } else if output.truncated {
-                ProbeUnavailableReason::OutputLimitExceeded
-            } else {
-                ProbeUnavailableReason::CorruptAdminMetadata
-            },
-        }),
-        Err(reason) => evidence.omissions.push(ProbeOmission {
-            field: ProbeField::RefTips,
-            reason,
-        }),
     }
+
+    // Verify HEAD did not race between reading <git_dir>/HEAD and status.
+    if let Some(oid) = status_oid
+        && oid != evidence.head_oid
+    {
+        return Err(RepositoryProbeError::HeadChanged);
+    }
+    if let Some(detached) = status_detached
+        && evidence.detached_head != Some(detached)
+    {
+        return Err(RepositoryProbeError::HeadChanged);
+    }
+
+    if non_header.len() > limits.max_records {
+        push_all(evidence, ProbeUnavailableReason::OutputLimitExceeded);
+        return Ok(());
+    }
+
+    let mut tracked_bytes = Vec::new();
+    let mut index_bytes = Vec::new();
+    if let Some(head) = evidence.head_oid.as_ref() {
+        index_bytes.extend_from_slice(head.as_str().as_bytes());
+        index_bytes.push(0);
+    }
+    let mut invalid_untracked = false;
+    let mut untracked = BTreeSet::new();
+    for record in &non_header {
+        tracked_bytes.extend_from_slice(record);
+        tracked_bytes.push(0);
+        if record.starts_with(b"? ") {
+            match std::str::from_utf8(&record[2..]) {
+                Ok(path) => {
+                    untracked.insert(path.to_owned());
+                }
+                Err(_) => invalid_untracked = true,
+            }
+        } else if (record.starts_with(b"1 ") || record.starts_with(b"2 "))
+            && record.get(2).copied() != Some(b'.')
+            || record.starts_with(b"u ")
+        {
+            index_bytes.extend_from_slice(record);
+            index_bytes.push(0);
+        }
+    }
+    evidence.tracked_diff_digest = sha256(
+        TRACKED_DIFF_DIGEST_TAG,
+        1,
+        &CanonicalValue::Bytes(tracked_bytes),
+    )
+    .ok()
+    .map(|value| hex(&value));
+    evidence.index_digest = sha256(INDEX_DIGEST_TAG, 1, &CanonicalValue::Bytes(index_bytes))
+        .ok()
+        .map(|value| hex(&value));
+
+    if invalid_untracked {
+        evidence.omissions.push(ProbeOmission {
+            field: ProbeField::UntrackedManifest,
+            reason: ProbeUnavailableReason::CorruptAdminMetadata,
+        });
+    }
+    if untracked.len() > limits.max_untracked_paths {
+        evidence.omissions.push(ProbeOmission {
+            field: ProbeField::UntrackedManifest,
+            reason: ProbeUnavailableReason::OutputLimitExceeded,
+        });
+    } else {
+        let manifest =
+            CanonicalValue::Sequence(untracked.into_iter().map(CanonicalValue::String).collect());
+        evidence.untracked_manifest_digest = sha256(UNTRACKED_DIGEST_TAG, 1, &manifest)
+            .ok()
+            .map(|value| hex(&value));
+    }
+    Ok(())
 }
 
 /// Machine-readable classification of one `cat-file --batch-check` response
@@ -2017,9 +2217,17 @@ fn probe_continuity(
         });
         known.truncate(limits.max_records);
     }
+    let head_verified_by_status = !evidence
+        .omissions
+        .iter()
+        .any(|o| matches!(o.field, ProbeField::TrackedDiff | ProbeField::Index));
     let mut ancestors = Vec::new();
     let mut descendants = Vec::new();
     for known_head in known {
+        if head_verified_by_status && known_head == head {
+            ancestors.push(known_head);
+            continue;
+        }
         let presence = run_op(
             canonical,
             &GitProbeOp::CatFileBatchCheck {
@@ -2072,44 +2280,6 @@ fn probe_continuity(
     }
     evidence.head_ancestors = ancestors;
     evidence.head_descendants = descendants;
-}
-
-fn probe_remotes(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
-    match run_op(canonical, &GitProbeOp::ConfigGetRemoteUrls, limits) {
-        Ok(output) if output.code == Some(0) && !output.truncated => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut fingerprints = BTreeSet::new();
-            let mut dropped = false;
-            for entry in text.split('\0') {
-                if entry.is_empty() {
-                    continue;
-                }
-                match entry.split_once('\n') {
-                    Some((key, value)) if key.starts_with("remote.") => {
-                        match remote_fingerprint(value) {
-                            Some(fingerprint) => {
-                                fingerprints.insert(fingerprint);
-                            }
-                            None => dropped = true,
-                        }
-                    }
-                    _ => dropped = true,
-                }
-            }
-            evidence.remote_fingerprints = fingerprints.into_iter().collect();
-            if dropped {
-                evidence.omissions.push(ProbeOmission {
-                    field: ProbeField::RemoteFingerprints,
-                    reason: ProbeUnavailableReason::CorruptAdminMetadata,
-                });
-            }
-        }
-        Ok(output) if output.code == Some(1) => {}
-        Ok(_) | Err(_) => evidence.omissions.push(ProbeOmission {
-            field: ProbeField::RemoteFingerprints,
-            reason: ProbeUnavailableReason::CorruptAdminMetadata,
-        }),
-    }
 }
 
 fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut GitProbeEvidence) {
@@ -2275,103 +2445,6 @@ fn commit_marker_state(
     Some(verified().unwrap_or(GitOperation::Other))
 }
 
-fn probe_worktree_entries(
-    canonical: &Path,
-    probe_entry_gitdirs: bool,
-    limits: &ProbeLimits,
-    evidence: &mut GitProbeEvidence,
-) {
-    let output = match run_op(canonical, &GitProbeOp::WorktreeListPorcelain, limits) {
-        Ok(output) if output.code == Some(0) && !output.truncated && !output.timed_out => output,
-        Ok(output) => {
-            evidence.worktree_list_complete = false;
-            evidence.omissions.push(ProbeOmission {
-                field: ProbeField::WorktreeList,
-                reason: if output.timed_out {
-                    ProbeUnavailableReason::Timeout
-                } else if output.truncated {
-                    ProbeUnavailableReason::OutputLimitExceeded
-                } else {
-                    ProbeUnavailableReason::CorruptAdminMetadata
-                },
-            });
-            return;
-        }
-        Err(reason) => {
-            evidence.worktree_list_complete = false;
-            evidence.omissions.push(ProbeOmission {
-                field: ProbeField::WorktreeList,
-                reason,
-            });
-            return;
-        }
-    };
-    let mut entries = Vec::new();
-    let mut current: Option<WorktreeAdminEntry> = None;
-    for token in output.stdout.split(|byte| *byte == 0) {
-        if token.is_empty() {
-            if let Some(entry) = current.take() {
-                entries.push(entry);
-            }
-            continue;
-        }
-        let token = String::from_utf8_lossy(token).into_owned();
-        if let Some(path) = token.strip_prefix("worktree ") {
-            if let Some(entry) = current.take() {
-                entries.push(entry);
-            }
-            current = Some(WorktreeAdminEntry {
-                path: path.to_owned(),
-                gitdir: None,
-                head: None,
-                branch: None,
-                detached: false,
-                locked: false,
-                prunable: false,
-            });
-        } else if let Some(entry) = current.as_mut() {
-            if let Some(head) = token.strip_prefix("HEAD ") {
-                entry.head = GitOid::parse(head).ok();
-            } else if let Some(branch) = token.strip_prefix("branch ") {
-                entry.branch = Some(branch.to_owned());
-            } else if token == "detached" {
-                entry.detached = true;
-            } else if token == "locked" || token.starts_with("locked ") {
-                entry.locked = true;
-            } else if token == "prunable" || token.starts_with("prunable ") {
-                entry.prunable = true;
-            }
-        }
-    }
-    if let Some(entry) = current.take() {
-        entries.push(entry);
-    }
-    if entries.len() > limits.max_records {
-        evidence.worktree_list_complete = false;
-        evidence.omissions.push(ProbeOmission {
-            field: ProbeField::WorktreeList,
-            reason: ProbeUnavailableReason::OutputLimitExceeded,
-        });
-        evidence.worktree_entries = Vec::new();
-        return;
-    }
-    for entry in &mut entries {
-        if !probe_entry_gitdirs || entry.prunable || std::fs::metadata(&entry.path).is_err() {
-            continue;
-        }
-        if let Ok(gitdir) = run_op(Path::new(&entry.path), &GitProbeOp::RevParseGitDir, limits)
-            && gitdir.code == Some(0)
-        {
-            entry.gitdir = first_line(&gitdir.stdout).map(|value| {
-                absolutize(Path::new(&entry.path), &value)
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        }
-    }
-    evidence.worktree_entries = entries;
-}
-
 /// Bounded ancestry evidence: `merge-base --is-ancestor`.
 pub fn probe_is_ancestor(
     repository_path: &Path,
@@ -2435,21 +2508,6 @@ pub fn probe_patch_equivalence(
         (Some(first), Some(second)) if first == second => Ok(Some(format!("patch:{first}"))),
         _ => Ok(None),
     }
-}
-
-fn first_line(output: &[u8]) -> Option<String> {
-    let text = String::from_utf8(output.to_vec()).ok()?;
-    text.lines().next().map(str::to_owned)
-}
-
-fn absolutize(cwd: &Path, value: &str) -> PathBuf {
-    let path = PathBuf::from(value);
-    let joined = if path.is_absolute() {
-        path
-    } else {
-        cwd.join(path)
-    };
-    std::fs::canonicalize(&joined).unwrap_or(joined)
 }
 
 fn pinned_absolutize(cwd: &Path, logical_root: Option<&Path>, value: &str) -> PathBuf {
@@ -2694,17 +2752,10 @@ mod tests {
 
     fn all_ops() -> Vec<GitProbeOp> {
         vec![
-            GitProbeOp::RevParseGitDir,
-            GitProbeOp::RevParseCommonDir,
-            GitProbeOp::RevParseShowToplevel,
-            GitProbeOp::RevParseIsInsideWorkTree,
-            GitProbeOp::RevParseShowObjectFormat,
-            GitProbeOp::RevParseVerifyHead,
-            GitProbeOp::RevParseTree { commit: oid('a') },
-            GitProbeOp::SymbolicRefHead,
+            GitProbeOp::RevParseIdentity,
+            GitProbeOp::RevParseAdminDirs,
+            GitProbeOp::StatusPorcelainV2Branch,
             GitProbeOp::StatusPorcelainV2,
-            GitProbeOp::WorktreeListPorcelain,
-            GitProbeOp::ForEachRefNull,
             GitProbeOp::MergeBase {
                 previous: oid('a'),
                 current: oid('b'),
@@ -2725,7 +2776,11 @@ mod tests {
             GitProbeOp::LsTreeHeadPath {
                 path: ValidatedRelativeGitPath::parse(Path::new("tracked.txt")).unwrap(),
             },
-            GitProbeOp::ConfigGetRemoteUrls,
+            GitProbeOp::LsFilesOthersStandard,
+            GitProbeOp::LsFilesOthersIncludingIgnored,
+            GitProbeOp::LsFilesOthersIgnoredOnly,
+            GitProbeOp::DiffBinary,
+            GitProbeOp::DiffCachedBinary,
         ]
     }
 
@@ -2733,16 +2788,12 @@ mod tests {
     fn argv_audit_proves_only_allowlisted_read_only_operations() {
         const ALLOWED_SUBCOMMANDS: &[&str] = &[
             "rev-parse",
-            "symbolic-ref",
             "status",
-            "worktree",
-            "for-each-ref",
             "merge-base",
             "cat-file",
             "diff",
             "ls-files",
             "ls-tree",
-            "config",
         ];
         const FORBIDDEN: &[&str] = &[
             "add",
@@ -2782,7 +2833,7 @@ mod tests {
             "config-set",
         ];
         let ops = all_ops();
-        assert_eq!(ops.len(), 19);
+        assert_eq!(ops.len(), 16);
         for op in &ops {
             let argv = op.argv();
             assert_eq!(argv[0], "--no-pager");
@@ -2793,10 +2844,10 @@ mod tests {
                 "{argv:?}"
             );
             match subcommand {
-                "worktree" => assert_eq!(argv[2], "list"),
-                "config" => assert_eq!(argv[2], "--null"),
                 "status" => assert!(argv.contains(&"--porcelain=v2".to_owned())),
-                "diff" => assert!(argv.contains(&"--raw".to_owned())),
+                "diff" => assert!(
+                    argv.contains(&"--raw".to_owned()) || argv.contains(&"--binary".to_owned())
+                ),
                 // The queried OID travels over stdin, never argv.
                 "cat-file" => assert_eq!(argv, &["--no-pager", "cat-file", "--batch-check"]),
                 _ => {}

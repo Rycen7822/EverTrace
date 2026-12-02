@@ -1933,47 +1933,6 @@ impl BackgroundScheduler {
                 retryable = true;
             }
         }
-        if optional_allowed
-            && selected
-                .iter()
-                .any(|selected| selected.lane == BackgroundLane::Import)
-        {
-            let Some(import_job) = selected
-                .iter()
-                .find(|selected| selected.lane == BackgroundLane::Import)
-            else {
-                return Err(BackgroundSchedulerError::Store);
-            };
-            let max_items = usize::try_from(import_job.job.budget.max_items)
-                .unwrap_or(usize::MAX)
-                .min(PER_LANE_LIMIT);
-            let max_bytes = import_job
-                .job
-                .budget
-                .max_bytes
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(256 * 1024)
-                .min(256 * 1024);
-            let wall_time_ms = import_job.job.budget.max_wall_time_ms.min(250);
-            match self
-                .import
-                .process_queued_once(
-                    max_items,
-                    SessionImportBudget {
-                        max_bytes,
-                        max_records: import_job.job.budget.max_items.min(16) as usize,
-                        max_work_time: Duration::from_millis(wall_time_ms),
-                    },
-                )
-                .await
-            {
-                Ok((processed, pending)) => {
-                    completed += processed;
-                    retryable |= pending;
-                }
-                Err(_) => retryable = true,
-            }
-        }
         if optional_allowed && self.dreaming.max_llm_tasks_per_run != 0 {
             let synthesis_started = std::time::Instant::now();
             for selected_job in selected
@@ -2158,6 +2117,50 @@ impl BackgroundScheduler {
                         completed += 1;
                     }
                 }
+            }
+        }
+        // Dispatch direct incremental session import after already-idle
+        // synthesis jobs so newly imported receipts in the same tick do not
+        // prematurely reset SynthesisIdle before an eligible synthesis claim.
+        if optional_allowed
+            && selected
+                .iter()
+                .any(|selected| selected.lane == BackgroundLane::Import)
+        {
+            let Some(import_job) = selected
+                .iter()
+                .find(|selected| selected.lane == BackgroundLane::Import)
+            else {
+                return Err(BackgroundSchedulerError::Store);
+            };
+            let max_items = usize::try_from(import_job.job.budget.max_items)
+                .unwrap_or(usize::MAX)
+                .min(PER_LANE_LIMIT);
+            let max_bytes = import_job
+                .job
+                .budget
+                .max_bytes
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(256 * 1024)
+                .min(256 * 1024);
+            let wall_time_ms = import_job.job.budget.max_wall_time_ms.min(250);
+            match self
+                .import
+                .process_queued_once(
+                    max_items,
+                    SessionImportBudget {
+                        max_bytes,
+                        max_records: import_job.job.budget.max_items.min(16) as usize,
+                        max_work_time: Duration::from_millis(wall_time_ms),
+                    },
+                )
+                .await
+            {
+                Ok((processed, pending)) => {
+                    completed += processed;
+                    retryable |= pending;
+                }
+                Err(_) => retryable = true,
             }
         }
         Ok(BackgroundProgress {
