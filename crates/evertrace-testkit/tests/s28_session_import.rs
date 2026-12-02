@@ -16,8 +16,8 @@ use evertrace_engine::{
     SessionImportBudget, SessionImportWorker, open_writer,
     repository::observe_session_catalog_report,
     session_import::{
-        FrozenMemoryExportMigrationService, SessionCatalogService, SessionImportAdminAction,
-        SessionImportAdminOutcome, SessionImportAdminService,
+        SessionCatalogService, SessionImportAdminAction, SessionImportAdminOutcome,
+        SessionImportAdminService,
     },
     spawn_writer,
 };
@@ -2057,94 +2057,6 @@ async fn imported_messages_scenario(
     writer.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
     }).await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn frozen_memory_export_maps_to_l0_pending_proposal_and_provenance() {
-    let temp = TempDir::new().unwrap();
-    DeviceKeyStore::new(temp.path().join("keys"))
-        .load_or_create()
-        .unwrap();
-    let data_dir = temp.path().join("data");
-    let writer = open_writer(&data_dir).await.unwrap();
-    let (handle, task) = spawn_writer(writer, 32).unwrap();
-    let service =
-        FrozenMemoryExportMigrationService::new(handle.clone(), runtime(temp.path())).unwrap();
-    let export = serde_json::to_vec(&serde_json::json!({
-        "version": "0.9.29",
-        "exportedAt": "2026-08-30T00:00:00Z",
-        "sessions": [{
-            "id": "session-a", "project": "project-a", "cwd": "/repo",
-            "startedAt": "2026-08-30T00:00:00Z", "endedAt": "2026-08-30T00:00:04Z",
-            "status": "completed", "observationCount": 1
-        }],
-        "observations": {"session-a": [{
-            "id": "observation-a", "sessionId": "session-a",
-            "timestamp": "2026-08-30T00:00:01Z", "type": "decision",
-            "title": "legacy decision", "facts": ["untrusted fact"],
-            "narrative": "legacy imported claim", "concepts": ["legacy"],
-            "files": [], "importance": 0.8
-        }]},
-        "memories": [
-            {
-                "id": "memory-a", "createdAt": "2026-08-30T00:00:02Z",
-                "updatedAt": "2026-08-30T00:00:03Z", "type": "fact",
-                "title": "legacy memory", "content": "review before accepting",
-                "concepts": ["legacy"], "files": [], "sessionIds": ["session-a"],
-                "strength": 0.7, "version": 1, "isLatest": true,
-                "sourceObservationIds": ["observation-a"]
-            },
-            {
-                "id": "memory-b", "createdAt": "2026-08-30T00:00:02Z",
-                "updatedAt": "2026-08-30T00:00:03Z", "type": "fact",
-                "title": "second legacy memory", "content": "also requires review",
-                "concepts": ["legacy"], "files": [], "sessionIds": ["session-a"],
-                "strength": 0.6, "version": 1, "isLatest": true,
-                "sourceObservationIds": ["observation-a"]
-            }
-        ],
-        "summaries": [],
-        "graphNodes": [{
-            "id": "node-a", "type": "concept", "name": "legacy",
-            "properties": {}, "sourceObservationIds": ["observation-a"],
-            "createdAt": "2026-08-30T00:00:04Z"
-        }],
-        "graphEdges": []
-    }))
-    .unwrap();
-    let first = service.import_export(&export, 28).await.unwrap();
-    assert_eq!(
-        (first.observations, first.memory_evidence, first.proposals),
-        (1, 2, 2)
-    );
-    assert_eq!(first.graph_provenance.len(), 1);
-    let projected = handle.project().await.unwrap();
-    let semantic = SemanticCurrentView::from_snapshot(&projected).unwrap();
-    assert_eq!(semantic.proposals.len(), 2);
-    assert!(
-        semantic
-            .proposals
-            .values()
-            .all(|proposal| proposal.status == ProposalStatus::Pending)
-    );
-    assert!(semantic.atoms.is_empty());
-    let second = service.import_export(&export, 29).await.unwrap();
-    assert_eq!(second.proposals, 0);
-    let replayed = handle.project().await.unwrap();
-    assert_eq!(
-        replayed
-            .data_rows()
-            .filter(|row| row.object_kind.as_deref() == Some("source_observation"))
-            .count(),
-        4
-    );
-    handle.shutdown().await.unwrap();
-    task.await.unwrap().unwrap();
-    let reopened = JournalWriter::open(&data_dir).await.unwrap();
-    assert_eq!(reopened.project().await.unwrap(), replayed);
-    reopened.full_projection().await.unwrap();
-    assert_eq!(reopened.project().await.unwrap(), replayed);
-    assert_eq!(reopened.table_names().await.unwrap(), ["evertrace_search"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

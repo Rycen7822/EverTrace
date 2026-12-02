@@ -303,32 +303,6 @@ pub fn link_attempt_to_episode(
     Ok(next)
 }
 
-pub fn link_binding_to_episode(
-    current: &WorkBindingRevision,
-    episode: &WorkEpisode,
-) -> Result<WorkBindingRevision, WorkIdentityError> {
-    if current.assignment_status != evertrace_domain::work::AssignmentStatus::Resolved
-        || current.primary_binding.episode_id.is_some()
-        || current.primary_binding.task_id != Some(episode.task_id)
-        || current.primary_binding.workstream_id != Some(episode.workstream_id)
-        || episode.lifecycle_status != EpisodeLifecycle::Open
-    {
-        return Err(WorkIdentityError::InvalidInput);
-    }
-    let mut next = current.clone();
-    next.work_binding_revision_id = evertrace_domain::ids::WorkBindingRevisionId::new_v7();
-    next.predecessor_revision_id = Some(current.work_binding_revision_id);
-    next.revision_generation = current
-        .revision_generation
-        .checked_add(1)
-        .ok_or(WorkIdentityError::InvalidInput)?;
-    next.primary_binding.episode_id = Some(episode.episode_id);
-    current
-        .validate_successor(&next)
-        .map_err(|_| WorkIdentityError::InvalidInput)?;
-    Ok(next)
-}
-
 pub fn record_episode_correction(
     context: WorkCommandContext,
     correction: evertrace_domain::work::SegmentationCorrection,

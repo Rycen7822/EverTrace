@@ -1509,4 +1509,6 @@ pub use application::{
     RecoveryApplicationTicketClaims, RecoveryTicketIssueRequest, RecoveryTicketService,
 };
 pub use barrier::{RecoveryBarrierLocator, RecoveryBarrierService, RecoveryTerminalAck};
-pub use bundle::{capture_recovery_bundle, pending_request_command, terminal_capture_command};
+pub use bundle::{
+    capture_recovery_bundle_until, pending_request_command, terminal_capture_command,
+};

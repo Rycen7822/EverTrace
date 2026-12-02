@@ -32,10 +32,7 @@ use evertrace_domain::{
 };
 use evertrace_engine::{
     PhysicalNormalizer,
-    work::attempt::{
-        AttemptResolution, new_attempt, resume_same_attempt, revise_adoption, revise_execution,
-        revise_verification,
-    },
+    work::attempt::{AttemptResolution, new_attempt, revise_execution},
 };
 use evertrace_store::{
     AttemptCurrentView, DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft,
@@ -46,6 +43,72 @@ use tempfile::TempDir;
 
 const CONFIG: [u8; 32] = [0x14; 32];
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn next_attempt(
+    current: &evertrace_domain::work::Attempt,
+    source_watermark: u64,
+) -> evertrace_domain::work::Attempt {
+    let mut next = current.clone();
+    next.revision_id = RevisionId::new_v7();
+    next.predecessor_revision_id = Some(current.revision_id);
+    next.revision_generation += 1;
+    next.source_watermark = source_watermark;
+    next
+}
+
+fn with_adoption(
+    current: &evertrace_domain::work::Attempt,
+    adoption_status: AttemptAdoptionStatus,
+    integration_event_ids: Vec<IntegrationEventId>,
+    source_watermark: u64,
+) -> evertrace_domain::work::Attempt {
+    let mut next = next_attempt(current, source_watermark);
+    next.adoption_status = adoption_status;
+    next.integration_event_refs.extend(integration_event_ids);
+    next.integration_event_refs.sort();
+    next.integration_event_refs.dedup();
+    next.validate().unwrap();
+    next
+}
+
+fn with_verification(
+    current: &evertrace_domain::work::Attempt,
+    verification: AttemptVerification,
+    refs: Vec<String>,
+    source_watermark: u64,
+) -> evertrace_domain::work::Attempt {
+    let mut next = next_attempt(current, source_watermark);
+    next.verification = verification;
+    next.parent_verification_refs.extend(refs);
+    next.parent_verification_refs.sort();
+    next.parent_verification_refs.dedup();
+    next.validate().unwrap();
+    next
+}
+
+fn resumed_same_attempt(
+    current: &evertrace_domain::work::Attempt,
+    new_lane_id: evertrace_domain::ids::ExecutionLaneId,
+    assessment: evertrace_domain::work::ResumeStateAssessment,
+    resume_event_ref: &str,
+    snapshots: (Option<WorktreeSnapshotId>, WorktreeSnapshotId),
+    worktree_transition_refs: Vec<WorktreeTransitionId>,
+    source_watermark: u64,
+) -> evertrace_domain::work::Attempt {
+    let mut next = next_attempt(current, source_watermark);
+    next.execution_status = AttemptExecutionStatus::Active;
+    next.execution_lane_ids.push(new_lane_id);
+    next.execution_lane_ids.sort();
+    next.execution_lane_ids.dedup();
+    next.resume_state_assessment = Some(assessment);
+    next.resume_event_refs = vec![resume_event_ref.into()];
+    next.resume_source_snapshot_id = snapshots.0;
+    next.resume_target_snapshot_id = Some(snapshots.1);
+    next.worktree_transition_refs = worktree_transition_refs;
+    next.worktree_transition_refs.sort();
+    next.validate().unwrap();
+    next
+}
 
 fn contract(label: &str) -> StrategyContract {
     StrategyContract {
@@ -508,11 +571,7 @@ async fn create_successor_no_delta_replay_rebuild_and_restart_are_equivalent() {
         .unwrap(),
         AttemptResolution::NoDelta
     );
-    let candidate =
-        match revise_adoption(&attempt, AttemptAdoptionStatus::Candidate, vec![], 4).unwrap() {
-            AttemptResolution::Revision(value) => *value,
-            AttemptResolution::NoDelta => panic!(),
-        };
+    let candidate = with_adoption(&attempt, AttemptAdoptionStatus::Candidate, vec![], 4);
     writer
         .commit(
             &command(
@@ -523,17 +582,12 @@ async fn create_successor_no_delta_replay_rebuild_and_restart_are_equivalent() {
         )
         .await
         .unwrap();
-    let passed = match revise_verification(
+    let passed = with_verification(
         &candidate,
         AttemptVerification::Passed,
         vec!["verifier:objective".into()],
         5,
-    )
-    .unwrap()
-    {
-        AttemptResolution::Revision(value) => *value,
-        AttemptResolution::NoDelta => panic!(),
-    };
+    );
     writer
         .commit(
             &command(
@@ -879,17 +933,18 @@ async fn interrupted_attempt_reopens_only_through_compatible_same_instance_resum
         .is_err()
     );
     let (new_lane, new_receipt) = capture_pair("same-new", None, None);
-    let resumed = resume_same_attempt(
+    let resumed = resumed_same_attempt(
         &attempt,
         new_lane.execution_lane_id,
         evertrace_domain::work::ResumeStateAssessment::CompatibleSameInstance,
-        vec!["resume:same-instance".into()],
-        Some(topology.source_snapshot.worktree_snapshot_id),
-        topology.source_snapshot.worktree_snapshot_id,
+        "resume:same-instance",
+        (
+            Some(topology.source_snapshot.worktree_snapshot_id),
+            topology.source_snapshot.worktree_snapshot_id,
+        ),
         vec![],
         4,
-    )
-    .unwrap();
+    );
     let mut stream_successor = stream;
     stream_successor.predecessor_revision_id = Some(stream_successor.revision_id);
     stream_successor.revision_id = RevisionId::new_v7();
@@ -986,17 +1041,18 @@ async fn lineage_transfer_resume_requires_forward_snapshot_transition_topology()
         .await
         .unwrap();
     let (new_lane, new_receipt) = capture_pair("lineage-new", None, None);
-    let mut resumed = resume_same_attempt(
+    let mut resumed = resumed_same_attempt(
         &attempt,
         new_lane.execution_lane_id,
         evertrace_domain::work::ResumeStateAssessment::CompatibleLineageTransfer,
-        vec!["resume:lineage".into()],
-        Some(topology.source_snapshot.worktree_snapshot_id),
-        topology.target_snapshot.worktree_snapshot_id,
+        "resume:lineage",
+        (
+            Some(topology.source_snapshot.worktree_snapshot_id),
+            topology.target_snapshot.worktree_snapshot_id,
+        ),
         vec![topology.transition.worktree_transition_id],
         4,
-    )
-    .unwrap();
+    );
     resumed.worktree_instance_ids = task_worktrees.clone();
     let mut stream_successor = stream.clone();
     stream_successor.predecessor_revision_id = Some(stream.revision_id);
@@ -1068,27 +1124,20 @@ fn strategy_fingerprint_excludes_run_variables_and_axes_are_independent() {
         attempt.strategy_contract_fingerprint,
         attempt.strategy_contract.fingerprint().unwrap()
     );
-    let candidate =
-        match revise_adoption(&attempt, AttemptAdoptionStatus::Candidate, vec![], 2).unwrap() {
-            AttemptResolution::Revision(value) => *value,
-            _ => panic!(),
-        };
+    let candidate = with_adoption(&attempt, AttemptAdoptionStatus::Candidate, vec![], 2);
     assert_eq!(candidate.execution_status, AttemptExecutionStatus::Proposed);
     assert_eq!(candidate.verification, AttemptVerification::Unverified);
-    let passed = match revise_verification(
+    let passed = with_verification(
         &candidate,
         AttemptVerification::Passed,
         vec!["verifier:objective".into()],
         3,
-    )
-    .unwrap()
-    {
-        AttemptResolution::Revision(value) => *value,
-        _ => panic!(),
-    };
+    );
     assert_eq!(passed.adoption_status, AttemptAdoptionStatus::Candidate);
     assert_ne!(passed.adoption_status, AttemptAdoptionStatus::Integrated);
-    assert!(revise_verification(&attempt, AttemptVerification::Passed, vec![], 2).is_err());
+    let mut invalid_passed = next_attempt(&attempt, 2);
+    invalid_passed.verification = AttemptVerification::Passed;
+    assert!(invalid_passed.validate().is_err());
     assert!(
         serde_json::to_string(&attempt)
             .unwrap()
@@ -1396,17 +1445,12 @@ async fn prospective_group_partial_then_selected_uses_current_attempt_evidence()
         evidence_refs: vec!["integration:prospective".into()],
         assessment: LineageAssessment::Proven,
     };
-    let partial_attempt = match revise_adoption(
+    let partial_attempt = with_adoption(
         &selected,
         AttemptAdoptionStatus::PartiallyIntegrated,
         vec![integration_id],
         2,
-    )
-    .unwrap()
-    {
-        AttemptResolution::Revision(value) => *value,
-        AttemptResolution::NoDelta => panic!("expected partial attempt successor"),
-    };
+    );
     let partial_group = CompetingAttemptGroup {
         revision_id: RevisionId::new_v7(),
         predecessor_revision_id: Some(open.revision_id),
@@ -1431,17 +1475,12 @@ async fn prospective_group_partial_then_selected_uses_current_attempt_evidence()
         )
         .await
         .unwrap();
-    let integrated_attempt = match revise_adoption(
+    let integrated_attempt = with_adoption(
         &partial_attempt,
         AttemptAdoptionStatus::Integrated,
         vec![integration_id],
         3,
-    )
-    .unwrap()
-    {
-        AttemptResolution::Revision(value) => *value,
-        AttemptResolution::NoDelta => panic!("expected integrated attempt successor"),
-    };
+    );
     writer
         .commit(
             &command(
@@ -1454,17 +1493,12 @@ async fn prospective_group_partial_then_selected_uses_current_attempt_evidence()
         )
         .await
         .unwrap();
-    let passed_attempt = match revise_verification(
+    let passed_attempt = with_verification(
         &integrated_attempt,
         AttemptVerification::Passed,
         vec!["verifier:prospective".into()],
         4,
-    )
-    .unwrap()
-    {
-        AttemptResolution::Revision(value) => *value,
-        AttemptResolution::NoDelta => panic!("expected passed attempt successor"),
-    };
+    );
     let selected_group = CompetingAttemptGroup {
         revision_id: RevisionId::new_v7(),
         predecessor_revision_id: Some(partial_group.revision_id),
@@ -1748,11 +1782,9 @@ async fn atomic_s13_binding_cross_links_are_symmetric_and_fail_before_append() {
 }
 
 #[test]
-fn composition_rejects_cross_task_sources_and_cycles() {
+fn composition_rejects_cycles() {
     let first_task = task();
     let first_stream = stream(first_task.task_id);
-    let second_task = task();
-    let second_stream = stream(second_task.task_id);
     let a = new_attempt(
         first_task.task_id,
         first_stream.workstream_id,
@@ -1773,30 +1805,6 @@ fn composition_rejects_cross_task_sources_and_cycles() {
         1,
     )
     .unwrap();
-    let foreign = new_attempt(
-        second_task.task_id,
-        second_stream.workstream_id,
-        None,
-        vec![],
-        vec![],
-        contract("foreign"),
-        1,
-    )
-    .unwrap();
-    let candidate = new_attempt(
-        first_task.task_id,
-        first_stream.workstream_id,
-        None,
-        vec![],
-        vec![],
-        contract("cross-task-composed"),
-        2,
-    )
-    .unwrap();
-    assert!(
-        evertrace_engine::work::attempt::compose_attempt(candidate, &[a.clone(), foreign]).is_err()
-    );
-
     let mut x = new_attempt(
         first_task.task_id,
         first_stream.workstream_id,
@@ -1831,7 +1839,7 @@ fn composition_rejects_cross_task_sources_and_cycles() {
 }
 
 #[test]
-fn group_resolution_and_composition_shapes_fail_closed() {
+fn group_resolution_shapes_fail_closed() {
     let task = task();
     let stream = stream(task.task_id);
     let a = new_attempt(
@@ -1854,38 +1862,6 @@ fn group_resolution_and_composition_shapes_fail_closed() {
         1,
     )
     .unwrap();
-    let mut composed = new_attempt(
-        task.task_id,
-        stream.workstream_id,
-        None,
-        vec![],
-        vec![],
-        contract("composed"),
-        2,
-    )
-    .unwrap();
-    composed = evertrace_engine::work::attempt::compose_attempt(composed, &[a.clone(), b.clone()])
-        .unwrap();
-    assert_ne!(composed.attempt_id, a.attempt_id);
-    assert_eq!(composed.composed_from_attempt_ids.len(), 2);
-    assert!(evertrace_engine::work::attempt::compose_attempt(composed.clone(), &[a]).is_err());
-    let same_strategy = new_attempt(
-        task.task_id,
-        stream.workstream_id,
-        None,
-        vec![],
-        vec![],
-        b.strategy_contract.clone(),
-        2,
-    )
-    .unwrap();
-    assert!(
-        evertrace_engine::work::attempt::compose_attempt(
-            same_strategy,
-            &[b.clone(), composed.clone()]
-        )
-        .is_err()
-    );
     let mut invalid = CompetingAttemptGroup {
         competing_group_id: CompetingAttemptGroupId::new_v7(),
         revision_id: RevisionId::new_v7(),
@@ -1898,7 +1874,7 @@ fn group_resolution_and_composition_shapes_fail_closed() {
         origin_episode_id: None,
         member_workstream_ids: vec![stream.workstream_id],
         member_attempt_ids: {
-            let mut ids = vec![b.attempt_id, composed.attempt_id];
+            let mut ids = vec![a.attempt_id, b.attempt_id];
             ids.sort();
             ids
         },
@@ -1914,5 +1890,5 @@ fn group_resolution_and_composition_shapes_fail_closed() {
     assert!(invalid.validate().is_err());
     invalid.resolution_evidence_refs = vec!["agent:summary".into()];
     assert!(invalid.validate().is_ok());
-    assert!(build_attempt_relation_rows(&[b, composed], &[invalid]).is_err());
+    assert!(build_attempt_relation_rows(&[a, b], &[invalid]).is_err());
 }

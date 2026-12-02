@@ -16,16 +16,7 @@ use evertrace_store::projections::RecoveryCurrentView;
 use evertrace_store::{EventScope, JournalCommand, JournalEventDraft, JournalPayload, SourceKind};
 use std::time::Instant;
 
-pub fn capture_recovery_bundle(
-    facts: RecoveryCaptureFacts,
-    budget: RecoveryBudget,
-    cas: &CasStore,
-    keys: &DeviceKeyStore,
-) -> Result<RecoveryBundle, RecoveryError> {
-    capture_recovery_bundle_until(facts, budget, cas, keys, None)
-}
-
-pub(super) fn capture_recovery_bundle_until(
+pub fn capture_recovery_bundle_until(
     facts: RecoveryCaptureFacts,
     budget: RecoveryBudget,
     cas: &CasStore,

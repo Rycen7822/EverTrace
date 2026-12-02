@@ -4,9 +4,8 @@ use std::str::FromStr;
 use evertrace_domain::{
     ids::{ExecutionLaneId, RecallNeedId, RepositoryId, TaskId, WorkstreamId, WorktreeId},
     recall::{
-        FutureCueContract, FutureCueDiagnostic, RecallAgentResponse, RecallDeliveryState,
-        RecallLedgerEvent, RecallNeed, RecallObligationState, RecallPlan, RecallTriggerState,
-        TriggerFamily, compile_atom_future_cue,
+        FutureCueContract, RecallAgentResponse, RecallDeliveryState, RecallLedgerEvent, RecallNeed,
+        RecallObligationState, RecallPlan, RecallTriggerState, TriggerFamily,
     },
     revision::RevisionId,
     semantic::{
@@ -17,9 +16,7 @@ use evertrace_domain::{
 };
 use evertrace_store::{
     JournalCommand, JournalEventDraft, JournalPayload, ObjectRowClass, StoreError,
-    projections::{
-        ProjectionSnapshot, RECALL_TRIGGER_INDEX_KIND, SemanticCurrentView, recall_trigger_contract,
-    },
+    projections::{ProjectionSnapshot, RECALL_TRIGGER_INDEX_KIND, recall_trigger_contract},
 };
 
 mod cue;
@@ -46,75 +43,6 @@ pub(crate) fn recall_read_access<'a>(
         frontier,
         config_hash,
         deadline: std::time::Instant::now() + std::time::Duration::from_millis(250),
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FutureCueCompilationDiagnostic {
-    pub source_revision_id: String,
-    pub diagnostic: FutureCueDiagnostic,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FutureCueCompilationReport {
-    pub frontier: u64,
-    pub contracts: Vec<FutureCueContract>,
-    pub diagnostics: Vec<FutureCueCompilationDiagnostic>,
-}
-
-pub struct FutureCueCompiler;
-
-impl FutureCueCompiler {
-    pub fn compile(
-        snapshot: &ProjectionSnapshot,
-    ) -> Result<FutureCueCompilationReport, StoreError> {
-        let current = SemanticCurrentView::from_snapshot(snapshot)?;
-        let indexed = RecallTriggerIndex::from_snapshot(snapshot)?;
-        let by_revision = indexed
-            .entries
-            .into_iter()
-            .map(|entry| (entry.contract.source_revision_id, entry.contract))
-            .collect::<BTreeMap<_, _>>();
-        let source_rows = snapshot
-            .data_rows()
-            .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))
-            .map(|row| {
-                let revision = row
-                    .current_revision_id
-                    .clone()
-                    .ok_or(StoreError::StoreCorrupt)?;
-                Ok((revision, row.source_event_seq))
-            })
-            .collect::<Result<BTreeMap<_, _>, StoreError>>()?;
-        let mut contracts = Vec::new();
-        let mut diagnostics = Vec::new();
-        for atom in current
-            .atoms
-            .values()
-            .filter(|atom| atom.kind.is_normative())
-        {
-            let source_revision_id = atom.revision_id.to_string();
-            if let Some(contract) = by_revision.get(&atom.revision_id) {
-                contracts.push(contract.clone());
-                continue;
-            }
-            let watermark = *source_rows
-                .get(&source_revision_id)
-                .ok_or(StoreError::StoreCorrupt)?;
-            if let Err(diagnostic) = compile_atom_future_cue(atom, true, None, watermark) {
-                diagnostics.push(FutureCueCompilationDiagnostic {
-                    source_revision_id,
-                    diagnostic,
-                });
-            }
-        }
-        contracts.sort_by_key(|contract| contract.future_cue_contract_id);
-        diagnostics.sort_by(|left, right| left.source_revision_id.cmp(&right.source_revision_id));
-        Ok(FutureCueCompilationReport {
-            frontier: snapshot.frontier,
-            contracts,
-            diagnostics,
-        })
     }
 }
 

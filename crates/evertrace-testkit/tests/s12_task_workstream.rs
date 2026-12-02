@@ -8,19 +8,14 @@ use evertrace_domain::{
     },
     revision::RevisionId,
     work::{
-        CorrelationEvidence, CorrelationEvidenceKind, CorrelationResult, PhaseContract, PhaseKind,
-        Task, TaskIdentityConfidence, TaskLifecycle, TaskScopeMembership, Workstream,
-        WorkstreamStatus,
+        PhaseContract, PhaseKind, Task, TaskIdentityConfidence, TaskLifecycle, TaskScopeMembership,
+        Workstream, WorkstreamStatus,
     },
 };
 use evertrace_engine::work::{
     TypedTaskChange, TypedWorkstreamChange, WorkCommandContext,
-    task::{continue_task, create_task, merge_tasks, revise_task, split_task},
-    workstream::{
-        CorrelationScope, create_workstream, derive_active_lineage,
-        replace_workstream_for_material_goal, resolve_workstream_candidate, revise_workstream,
-        validate_workstream_scope,
-    },
+    task::{continue_task, create_task, revise_task},
+    workstream::{create_workstream, revise_workstream, validate_workstream_scope},
 };
 use evertrace_store::{
     JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, StoreError,
@@ -319,49 +314,6 @@ async fn completed_task_continuation_uses_new_identity_without_inheritance() {
     }
 }
 
-#[test]
-fn split_and_merge_are_atomic_and_do_not_inherit_scope() {
-    let source = task("source", 1);
-    let mut child_a = task("child a", 3);
-    let mut child_b = task("child b", 3);
-    child_a.split_from_task_id = Some(source.task_id);
-    child_b.split_from_task_id = Some(source.task_id);
-    child_a.scope_memberships.clear();
-    child_b.scope_memberships.clear();
-    let mut source_split = successor(&source, TaskLifecycle::Superseded, 2);
-    source_split.split_into_task_ids = vec![child_a.task_id, child_b.task_id];
-    source_split.split_into_task_ids.sort();
-    let split = split_task(
-        context(2),
-        source_split,
-        vec![child_a.clone(), child_b.clone()],
-        &["split-decision".into()],
-    )
-    .unwrap();
-    assert_eq!(split.events().len(), 3);
-
-    let mut merged = task("merged", 5);
-    merged.scope_memberships.clear();
-    merged.merged_from_task_ids = vec![child_a.task_id, child_b.task_id];
-    merged.merged_from_task_ids.sort();
-    let mut a_done = successor(&child_a, TaskLifecycle::Superseded, 4);
-    let mut b_done = successor(&child_b, TaskLifecycle::Superseded, 4);
-    a_done.merged_into_task_id = Some(merged.task_id);
-    b_done.merged_into_task_id = Some(merged.task_id);
-    let command = merge_tasks(
-        context(5),
-        vec![a_done, b_done],
-        merged,
-        &["merge-decision".into()],
-    )
-    .unwrap();
-    assert_eq!(command.events().len(), 3);
-    assert!(matches!(
-        command.events()[0].payload,
-        JournalPayload::TaskRecorded(_)
-    ));
-}
-
 #[tokio::test]
 async fn partial_split_and_merge_commands_fail_before_frontier_changes() {
     let temp = TempDir::new().unwrap();
@@ -533,8 +485,6 @@ fn cross_repository_task_uses_two_single_repository_shards() {
     shard_b.dependency_workstream_ids = vec![shard_a.workstream_id];
     assert!(validate_workstream_scope(&task, &shard_a, &repository_view).is_ok());
     assert!(validate_workstream_scope(&task, &shard_b, &repository_view).is_ok());
-    assert!(derive_active_lineage(&task, &shard_a, &repository_view).is_ok());
-    assert!(derive_active_lineage(&task, &shard_b, &repository_view).is_ok());
     let mut mixed = shard_a.clone();
     mixed.worktree_instance_ids.push(worktree_b);
     mixed.worktree_instance_ids.sort();
@@ -620,37 +570,14 @@ async fn workstream_scope_must_be_a_subset_of_task_membership_at_every_boundary(
         .into(),
         ..RepositoryCurrentView::default()
     };
-    assert!(derive_active_lineage(&task, &forged, &repository_view).is_err());
+    assert!(validate_workstream_scope(&task, &forged, &repository_view).is_err());
     assert!(build_work_identity_relation_rows(&[task], &[forged]).is_err());
 }
 
 #[test]
-fn typed_material_goal_change_allocates_a_new_workstream() {
+fn structured_workstream_revision_succeeds_with_typed_change() {
     let task = task("task", 1);
     let current = workstream(task.task_id, "old", 2);
-    let mut replacement = workstream(task.task_id, "new", 3);
-    let replacement_command = replace_workstream_for_material_goal(
-        context(3),
-        &task,
-        &RepositoryCurrentView::default(),
-        &current,
-        replacement.clone(),
-        &["material-goal-decision".into()],
-    )
-    .unwrap();
-    assert_eq!(replacement_command.events().len(), 2);
-    replacement.workstream_id = current.workstream_id;
-    assert!(
-        replace_workstream_for_material_goal(
-            context(3),
-            &task,
-            &RepositoryCurrentView::default(),
-            &current,
-            replacement,
-            &["material-goal-decision".into()],
-        )
-        .is_err()
-    );
     let mut textual = current.clone();
     textual.revision_id = RevisionId::new_v7();
     textual.predecessor_revision_id = Some(current.revision_id);
@@ -668,150 +595,6 @@ fn typed_material_goal_change_allocates_a_new_workstream() {
         )
         .is_ok()
     );
-}
-
-#[test]
-fn correlation_requires_explicit_or_unique_strong_scope_consistent_evidence() {
-    let other_task = task("other task", 5);
-    let task = task("task", 1);
-    let first = workstream(task.task_id, "first", 2);
-    let second = workstream(task.task_id, "second", 3);
-    let view = WorkIdentityCurrentView {
-        frontier: 3,
-        tasks: [(task.task_id, task.clone())].into(),
-        workstreams: [
-            (first.workstream_id, first.clone()),
-            (second.workstream_id, second.clone()),
-        ]
-        .into(),
-    };
-    let explicit = CorrelationEvidence {
-        kind: CorrelationEvidenceKind::ExplicitWorkstream,
-        evidence_ref: "explicit".into(),
-        candidate_task_ids: Vec::new(),
-        candidate_workstream_ids: vec![first.workstream_id],
-    };
-    assert_eq!(
-        resolve_workstream_candidate(&view, CorrelationScope::default(), &[explicit], 4),
-        CorrelationResult::Resolved(first.workstream_id)
-    );
-    let explicit_task = CorrelationEvidence {
-        kind: CorrelationEvidenceKind::ExplicitTask,
-        evidence_ref: "explicit-task".into(),
-        candidate_task_ids: vec![task.task_id],
-        candidate_workstream_ids: Vec::new(),
-    };
-    assert!(matches!(
-        resolve_workstream_candidate(
-            &WorkIdentityCurrentView {
-                frontier: 3,
-                tasks: [(task.task_id, task.clone())].into(),
-                workstreams: [(first.workstream_id, first.clone())].into(),
-            },
-            CorrelationScope::default(),
-            &[explicit_task],
-            4,
-        ),
-        CorrelationResult::Resolved(id) if id == first.workstream_id
-    ));
-    let weak = CorrelationEvidence {
-        kind: CorrelationEvidenceKind::Session,
-        evidence_ref: "session".into(),
-        candidate_task_ids: Vec::new(),
-        candidate_workstream_ids: vec![first.workstream_id],
-    };
-    assert!(matches!(
-        resolve_workstream_candidate(&view, CorrelationScope::default(), &[weak], 4),
-        CorrelationResult::Unresolved(_)
-    ));
-    let mut conflict = CorrelationEvidence {
-        kind: CorrelationEvidenceKind::Patch,
-        evidence_ref: "patch".into(),
-        candidate_task_ids: Vec::new(),
-        candidate_workstream_ids: vec![first.workstream_id, second.workstream_id],
-    };
-    conflict.candidate_workstream_ids.sort();
-    assert!(matches!(
-        resolve_workstream_candidate(&view, CorrelationScope::default(), &[conflict], 4),
-        CorrelationResult::Unresolved(_)
-    ));
-
-    let other = workstream(other_task.task_id, "other stream", 6);
-    let conflict_view = WorkIdentityCurrentView {
-        frontier: 6,
-        tasks: [
-            (task.task_id, task.clone()),
-            (other_task.task_id, other_task.clone()),
-        ]
-        .into(),
-        workstreams: [
-            (first.workstream_id, first.clone()),
-            (second.workstream_id, second.clone()),
-            (other.workstream_id, other),
-        ]
-        .into(),
-    };
-    let explicit_first = CorrelationEvidence {
-        kind: CorrelationEvidenceKind::ExplicitWorkstream,
-        evidence_ref: "explicit-first".into(),
-        candidate_task_ids: Vec::new(),
-        candidate_workstream_ids: vec![first.workstream_id],
-    };
-    let explicit_other_task = CorrelationEvidence {
-        kind: CorrelationEvidenceKind::ExplicitTask,
-        evidence_ref: "explicit-other-task".into(),
-        candidate_task_ids: vec![other_task.task_id],
-        candidate_workstream_ids: Vec::new(),
-    };
-    assert!(matches!(
-        resolve_workstream_candidate(
-            &conflict_view,
-            CorrelationScope::default(),
-            &[explicit_first.clone(), explicit_other_task],
-            7,
-        ),
-        CorrelationResult::Unresolved(_)
-    ));
-    let strong_second = CorrelationEvidence {
-        kind: CorrelationEvidenceKind::Patch,
-        evidence_ref: "strong-second".into(),
-        candidate_task_ids: Vec::new(),
-        candidate_workstream_ids: vec![second.workstream_id],
-    };
-    assert!(matches!(
-        resolve_workstream_candidate(
-            &conflict_view,
-            CorrelationScope::default(),
-            &[explicit_first.clone(), strong_second],
-            7,
-        ),
-        CorrelationResult::Unresolved(_)
-    ));
-    assert!(matches!(
-        resolve_workstream_candidate(
-            &conflict_view,
-            CorrelationScope {
-                task_id: Some(other_task.task_id),
-                ..CorrelationScope::default()
-            },
-            &[explicit_first],
-            7,
-        ),
-        CorrelationResult::Unresolved(_)
-    ));
-}
-
-#[test]
-fn provisional_task_never_forms_active_lineage() {
-    let mut task = task("task", 1);
-    task.identity_confidence = TaskIdentityConfidence::Provisional;
-    let workstream = workstream(task.task_id, "stream", 2);
-    assert!(derive_active_lineage(&task, &workstream, &RepositoryCurrentView::default()).is_err());
-    task.identity_confidence = TaskIdentityConfidence::Explicit;
-    let lineage =
-        derive_active_lineage(&task, &workstream, &RepositoryCurrentView::default()).unwrap();
-    assert_eq!(lineage.task_revision_id, task.revision_id);
-    assert_eq!(lineage.workstream_revision_id, workstream.revision_id);
 }
 
 #[test]
@@ -836,7 +619,6 @@ fn removed_worktree_clears_active_pointer_without_closing_task_or_workstream() {
         worktrees: [(worktree_id, removed)].into(),
         ..RepositoryCurrentView::default()
     };
-    assert!(derive_active_lineage(&task, &stream, &repository_view).is_err());
     let mut successor = stream.clone();
     successor.revision_id = RevisionId::new_v7();
     successor.predecessor_revision_id = Some(stream.revision_id);

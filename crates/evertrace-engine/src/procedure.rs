@@ -1412,5 +1412,3 @@ pub(crate) mod alignment;
 pub use alignment::StageTrace;
 mod usage;
 pub use usage::*;
-mod effect;
-pub use effect::*;

@@ -14,10 +14,10 @@ use evertrace_domain::{
     ids::{CommandId, WorkArtifactId},
     query::{
         AnswerShape, CandidateBoundary, FacetParseStatus, GateStatus, LifecycleBoundary, NamedGap,
-        NamedGapKind, Polarity, QuantityConstraint, QueryFacetSet, RetrievalBudget,
-        RetrievalCompleteness, RetrievalLayer, ScopeBoundary, SearchContext, SearchIntent,
-        SourceBoundary, SuppressionSnapshot, TemporalMode, TemporalQualifier,
-        production_retrieval_layer, retrieval_gate,
+        Polarity, QuantityConstraint, QueryFacetSet, RetrievalBudget, RetrievalCompleteness,
+        RetrievalLayer, ScopeBoundary, SearchContext, SearchIntent, SourceBoundary,
+        SuppressionSnapshot, TemporalMode, TemporalQualifier, production_retrieval_layer,
+        retrieval_gate,
     },
     revision::RevisionId,
     semantic::{
@@ -31,7 +31,7 @@ use evertrace_domain::{
 };
 use evertrace_engine::{
     EvidenceIngestor, open_writer,
-    search::{DiagnosticFtsFailure, DiagnosticRetrieval, ProductionSearch},
+    search::ProductionSearch,
     semantic::{AtomAuthorityBasis, AtomMaterialization, materialize_atom},
     spawn_writer,
 };
@@ -653,7 +653,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
     task.await.unwrap().unwrap();
     drop(runtime);
     let reopened = JournalWriter::open(&store).await.unwrap();
-    let relation_rows = reopened.relation_rows().await.unwrap();
 
     let service = ProductionSearch::new(index.clone());
     let current = SuppressionSnapshot::Current {
@@ -887,20 +886,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
         .find(|row| row.row_variant == "object" && row.text.contains("exact-19"))
         .and_then(|row| row.candidate_id.clone())
         .unwrap();
-    let exact_fallback = service
-        .search_with_diagnostic_fts_failure(
-            context("(", &[exact_candidate.as_str()], current.clone()),
-            DiagnosticFtsFailure::for_characterization(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        exact_fallback
-            .candidates
-            .iter()
-            .any(|candidate| candidate.candidate_id == exact_candidate)
-    );
-    assert!(exact_fallback.degraded_reasons.contains("fts_unavailable"));
     let suppressed = rows
         .iter()
         .find(|row| row.row_variant == "object" && row.text.contains("exact-19"))
@@ -999,55 +984,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
     excluded_context.budget.tokens_remaining = 1;
     let excluded = service.search(excluded_context).await.unwrap();
     assert!(!excluded.omitted_refs.contains(&exact_candidate));
-    let diagnostic = DiagnosticRetrieval::for_characterization();
-    let mut user_surface_context = context("Rust memory retrieval", &[], current.clone());
-    user_surface_context.query_facets.source_boundary = Some(SourceBoundary::User);
-    let user_surface_a = service.search(user_surface_context.clone()).await.unwrap();
-    let mut user_session = diagnostic
-        .begin(user_surface_a, user_surface_context.clone())
-        .unwrap();
-    user_session.evidence_surface(&rows).unwrap();
-    let user_surface_b = user_session.result();
-    assert!(
-        user_surface_b
-            .candidates
-            .iter()
-            .any(|candidate| candidate.source_role.as_deref() == Some("user"))
-    );
-    let mut assistant_surface_context = user_surface_context.clone();
-    assistant_surface_context.query_facets.source_boundary = Some(SourceBoundary::Assistant);
-    let assistant_surface_a = service
-        .search(assistant_surface_context.clone())
-        .await
-        .unwrap();
-    let mut assistant_session = diagnostic
-        .begin(assistant_surface_a, assistant_surface_context.clone())
-        .unwrap();
-    assistant_session.evidence_surface(&rows).unwrap();
-    let assistant_surface_b = assistant_session.result();
-    assert!(
-        assistant_surface_b
-            .candidates
-            .iter()
-            .all(|candidate| candidate.source_role.as_deref() != Some("user"))
-    );
-    let denied_context = context(
-        "retrieval",
-        &["exact-19"],
-        SuppressionSnapshot::Current {
-            generation: 2,
-            ref_hashes: suppression_set,
-        },
-    );
-    let mut denied_session = diagnostic.begin(denied, denied_context).unwrap();
-    denied_session.evidence_surface(&rows).unwrap();
-    let denied_b = denied_session.result();
-    assert!(
-        denied_b
-            .candidates
-            .iter()
-            .all(|candidate| !candidate.text.contains("exact-19"))
-    );
     let unavailable = service
         .search(context("retrieval", &[], SuppressionSnapshot::Unavailable))
         .await
@@ -1065,71 +1001,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
     ] {
         assert_eq!(retrieval_gate(layer), GateStatus::NotCharacterized);
     }
-    let mut c_context = context("Rust", &[], current.clone());
-    c_context
-        .query_facets
-        .condition_literals
-        .push("no-such-condition".into());
-    let base = service.search(c_context.clone()).await.unwrap();
-    let mut c_session = diagnostic.begin(base, c_context).unwrap();
-    c_session.evidence_surface(&rows).unwrap();
-    let b_count = c_session.result().candidates.len();
-    assert_eq!(
-        b_count, 2,
-        "B adds only the query-relevant evidence surface"
-    );
-    c_session.facets().unwrap();
-    assert!(
-        c_session.result().candidates.len() < b_count,
-        "C must have a deterministic delta"
-    );
-
-    let d_context = context("chain-followup", &[], current);
-    let d_a = service.search(d_context.clone()).await.unwrap();
-    let mut d_session = diagnostic.begin(d_a, d_context.clone()).unwrap();
-    d_session.evidence_surface(&rows).unwrap();
-    d_session.facets().unwrap();
-    let before_expand = d_session.result().candidates.len();
-    d_session.expand(&relation_rows, &rows, 2).unwrap();
-    let d = d_session.result().clone();
-    assert!(d.candidates.len() >= before_expand + 2);
-    let fresh_a = service.search(d_context.clone()).await.unwrap();
-    let mut fresh_session = diagnostic.begin(fresh_a, d_context).unwrap();
-    fresh_session.evidence_surface(&rows).unwrap();
-    fresh_session.facets().unwrap();
-    assert!(fresh_session.expand(&relation_rows, &rows, 3).is_err());
-    let existing_refs = d
-        .candidates
-        .iter()
-        .map(|candidate| candidate.source_ref.as_str())
-        .collect::<BTreeSet<_>>();
-    let gap_id = rows
-        .iter()
-        .find(|row| {
-            row.row_variant == "object"
-                && row
-                    .source_ref
-                    .as_deref()
-                    .is_some_and(|reference| !existing_refs.contains(reference))
-        })
-        .and_then(|row| row.candidate_id.as_deref())
-        .unwrap();
-    let gap = NamedGap {
-        kind: NamedGapKind::ExactIdentifier,
-        identifier: gap_id.into(),
-        changes_result: true,
-    };
-    let no_delta_gap = NamedGap {
-        kind: NamedGapKind::StableObjectId,
-        identifier: d.candidates[0].source_ref.clone(),
-        changes_result: true,
-    };
-    assert!(d_session.named_gap(Some(&no_delta_gap), &rows).is_err());
-    assert!(
-        d_session
-            .named_gaps(&[gap.clone(), no_delta_gap], &rows)
-            .is_err()
-    );
     assert!(
         serde_json::from_value::<NamedGap>(serde_json::json!({
             "kind": "free_text",
@@ -1137,23 +1008,6 @@ async fn l0002_real_fts_latest_delta_deletion_first_and_diagnostic_gates() {
             "changes_result": true
         }))
         .is_err()
-    );
-    d_session.named_gap(Some(&gap), &rows).unwrap();
-    assert_eq!(d_session.result().layer, RetrievalLayer::E);
-    assert!(
-        d_session
-            .result()
-            .candidates
-            .iter()
-            .all(|candidate| candidate.instruction_authority == "none")
-    );
-    assert!(d_session.named_gap(Some(&gap), &rows).is_err());
-    let gev = d_session.grounded_view(Vec::new()).unwrap();
-    assert_eq!(gev.candidate_set.added_candidate_refs.len(), 1);
-    assert!(
-        gev.active_evidence
-            .iter()
-            .all(|statement| statement.instruction_authority == "none")
     );
 
     assert_eq!(reopened.migration_outcome(), MigrationOutcome::Noop);
@@ -1231,52 +1085,5 @@ fn candidate_boundary_requires_frozen_generation_one_and_one_generation_two_delt
         }
         .validate()
         .is_err()
-    );
-}
-
-#[test]
-fn relation_slot_gap_is_not_a_free_text_identifier() {
-    let gap = NamedGap {
-        kind: NamedGapKind::AllowlistedRelationSlot,
-        identifier: "ordinary-text".into(),
-        changes_result: true,
-    };
-    assert!(
-        gap.validate().is_ok(),
-        "syntax is closed but operator evidence decides eligibility"
-    );
-    let diagnostic = DiagnosticRetrieval::for_characterization();
-    let result = evertrace_domain::query::SearchResult {
-        layer: RetrievalLayer::D,
-        projection_frontier: 1,
-        authoritative_frontier: 1,
-        candidates: Vec::new(),
-        completeness: RetrievalCompleteness::Partial,
-        degraded_reasons: BTreeSet::new(),
-        omitted_refs: BTreeSet::new(),
-        budget: context(
-            "ordinary-text",
-            &[],
-            SuppressionSnapshot::Current {
-                generation: 0,
-                ref_hashes: BTreeSet::new(),
-            },
-        )
-        .budget,
-    };
-    assert!(
-        diagnostic
-            .begin(
-                result,
-                context(
-                    "ordinary-text",
-                    &[],
-                    SuppressionSnapshot::Current {
-                        generation: 0,
-                        ref_hashes: BTreeSet::new(),
-                    },
-                ),
-            )
-            .is_err()
     );
 }

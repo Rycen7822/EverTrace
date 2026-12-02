@@ -60,10 +60,6 @@ fn boundaries() -> Value {
         }).collect();
     assert!(!report.recovery_barrier_active());
     assert_eq!(production_retrieval_layer(), RetrievalLayer::A);
-    assert_eq!(
-        evertrace_engine::procedure::procedure_effect_gate(),
-        GateStatus::NotCharacterized
-    );
     assert_eq!(retrieval_gate(RetrievalLayer::A), GateStatus::Passed);
     for layer in [
         RetrievalLayer::B,

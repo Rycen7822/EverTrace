@@ -7,8 +7,7 @@ mod resolver;
 pub(crate) mod scenario_core;
 
 pub use emission::{
-    AtomAuthorityBasis, AtomEmissionDecision, AtomEmissionGate, AtomMaterialization,
-    SparseAtomSignal, SparseNoDeltaReason, VerifiedHumanAcceptance, exact_task_constraint_draft,
+    AtomAuthorityBasis, AtomMaterialization, VerifiedHumanAcceptance, exact_task_constraint_draft,
     materialize_atom,
 };
 pub use evertrace_domain::semantic::{HumanAtomAuthoring, HumanAuthoringTarget};

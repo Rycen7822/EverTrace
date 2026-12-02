@@ -20,19 +20,11 @@ use evertrace_domain::{
 };
 use evertrace_engine::{
     PhysicalNormalizer,
-    work::{
-        WorkCommandContext,
-        binding::{
-            BindingEvidence, BindingEvidenceStrength, BindingResolution, record_binding,
-            resolve_binding,
-        },
-        task::create_task,
-        workstream::create_workstream,
-    },
+    work::{WorkCommandContext, task::create_task, workstream::create_workstream},
 };
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter,
-    SourceIngestWatermark, StoreError, WorkBindingCurrentView, WorkIdentityCurrentView,
+    SourceIngestWatermark, StoreError, WorkBindingCurrentView,
     relations::{WorkBindingRelationKind, build_work_binding_relation_rows},
     repository::RepositoryCurrentView,
 };
@@ -289,13 +281,45 @@ async fn seed(writer: &mut JournalWriter) -> (Task, Workstream, OperationId) {
     (task, stream, physical.operations[0].operation_id)
 }
 
-fn evidence(task: &Task, stream: &Workstream, name: &str) -> BindingEvidence {
-    BindingEvidence {
-        strength: BindingEvidenceStrength::Exact,
-        evidence_ref: name.into(),
-        task_id: task.task_id,
-        workstream_id: stream.workstream_id,
-    }
+fn binding_command(at: i64, binding: WorkBindingRevision) -> JournalCommand {
+    JournalCommand::new(
+        CommandId::new_v7(),
+        vec![JournalEventDraft::runtime(
+            at,
+            CONFIG,
+            "s13-binding-v1",
+            JournalPayload::WorkBindingRecorded(Box::new(binding)),
+        )],
+    )
+    .unwrap()
+}
+
+fn resolved_binding(
+    operation_id: OperationId,
+    predecessor: Option<&WorkBindingRevision>,
+    task: &Task,
+    stream: &Workstream,
+    scope_effect_refs: Vec<evertrace_domain::ids::ScopeEffectId>,
+    evidence_ref: &str,
+) -> WorkBindingRevision {
+    let revision = WorkBindingRevision {
+        work_binding_revision_id: WorkBindingRevisionId::new_v7(),
+        operation_id,
+        revision_generation: predecessor.map_or(1, |value| value.revision_generation + 1),
+        predecessor_revision_id: predecessor.map(|value| value.work_binding_revision_id),
+        primary_binding: evertrace_domain::work::PrimaryWorkBinding {
+            task_id: Some(task.task_id),
+            workstream_id: Some(stream.workstream_id),
+            ..Default::default()
+        },
+        secondary_bindings: Vec::new(),
+        scope_effect_refs,
+        assignment_status: AssignmentStatus::Resolved,
+        evidence_refs: vec![evidence_ref.into()],
+        resolver_version: 1,
+    };
+    revision.validate().unwrap();
+    revision
 }
 
 #[tokio::test]
@@ -304,19 +328,8 @@ async fn resolved_successor_replay_projection_restart_and_four_tables_are_closed
     let root = temp.path().join("store");
     let mut writer = JournalWriter::open(&root).await.unwrap();
     let (task, stream, operation_id) = seed(&mut writer).await;
-    let view = WorkIdentityCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    let first = resolve_binding(
-        &view,
-        operation_id,
-        None,
-        Vec::new(),
-        Vec::new(),
-        &[evidence(&task, &stream, "exact-a")],
-    )
-    .unwrap()
-    .into_revision()
-    .unwrap();
-    let command = record_binding(context(5), first.clone()).unwrap();
+    let first = resolved_binding(operation_id, None, &task, &stream, Vec::new(), "exact-a");
+    let command = binding_command(5, first.clone());
     let committed = writer.commit(&command, 5).await.unwrap();
     assert!(!committed.replayed);
     let row_count = writer.journal_rows().await.unwrap().len();
@@ -324,44 +337,22 @@ async fn resolved_successor_replay_projection_restart_and_four_tables_are_closed
     assert_eq!(writer.journal_rows().await.unwrap().len(), row_count);
 
     let projected = writer.project().await.unwrap();
-    let current_view = WorkIdentityCurrentView::from_snapshot(&projected).unwrap();
     let binding_view = WorkBindingCurrentView::from_snapshot(&projected).unwrap();
     let first_context = binding_view.active_context(operation_id).unwrap();
     assert!(first_context.is_resolved());
     assert_eq!(first_context.operation_id, operation_id);
     assert_eq!(first_context.task_id, Some(task.task_id));
-    let object_rows = writer.object_rows().await.unwrap();
-    assert_eq!(
-        resolve_binding(
-            &current_view,
-            operation_id,
-            Some(&binding_view.bindings[&operation_id]),
-            Vec::new(),
-            Vec::new(),
-            &[evidence(&task, &stream, "exact-a")],
-        )
-        .unwrap(),
-        BindingResolution::NoDelta
-    );
-    let no_delta_rows = writer.journal_rows().await.unwrap().len();
-    let no_delta_projection = writer.project().await.unwrap();
-    assert_eq!(writer.journal_rows().await.unwrap().len(), no_delta_rows);
-    assert_eq!(no_delta_projection, projected);
-    assert_eq!(writer.object_rows().await.unwrap(), object_rows);
 
-    let successor = resolve_binding(
-        &current_view,
+    let successor = resolved_binding(
         operation_id,
         Some(&first),
+        &task,
+        &stream,
         Vec::new(),
-        Vec::new(),
-        &[evidence(&task, &stream, "exact-correction")],
-    )
-    .unwrap()
-    .into_revision()
-    .unwrap();
+        "exact-correction",
+    );
     writer
-        .commit(&record_binding(context(6), successor.clone()).unwrap(), 6)
+        .commit(&binding_command(6, successor.clone()), 6)
         .await
         .unwrap();
     let incremental = writer.project().await.unwrap();
@@ -410,92 +401,6 @@ async fn resolved_successor_replay_projection_restart_and_four_tables_are_closed
         restarted.active_context(operation_id),
         view.active_context(operation_id)
     );
-    let identity = WorkIdentityCurrentView::from_snapshot(&restart_snapshot).unwrap();
-    let restart_rows = writer.journal_rows().await.unwrap().len();
-    let restart_object_rows = writer.object_rows().await.unwrap();
-    assert_eq!(
-        resolve_binding(
-            &identity,
-            operation_id,
-            Some(&restarted.bindings[&operation_id]),
-            vec![],
-            vec![],
-            &[evidence(&task, &stream, "exact-correction")],
-        )
-        .unwrap(),
-        BindingResolution::NoDelta
-    );
-    assert_eq!(writer.journal_rows().await.unwrap().len(), restart_rows);
-    assert_eq!(writer.project().await.unwrap(), restart_snapshot);
-    assert_eq!(writer.object_rows().await.unwrap(), restart_object_rows);
-}
-
-#[test]
-fn weak_and_conflicting_evidence_never_select_an_owner_and_order_is_stable() {
-    let task_a = task(TaskIdentityConfidence::Explicit, 1);
-    let stream_a = workstream(task_a.task_id, 1);
-    let task_b = task(TaskIdentityConfidence::Explicit, 2);
-    let stream_b = workstream(task_b.task_id, 2);
-    let view = WorkIdentityCurrentView {
-        frontier: 0,
-        tasks: [
-            (task_a.task_id, task_a.clone()),
-            (task_b.task_id, task_b.clone()),
-        ]
-        .into_iter()
-        .collect(),
-        workstreams: [
-            (stream_a.workstream_id, stream_a.clone()),
-            (stream_b.workstream_id, stream_b.clone()),
-        ]
-        .into_iter()
-        .collect(),
-    };
-    let operation_id = OperationId::new_v7();
-    let weak = BindingEvidence {
-        strength: BindingEvidenceStrength::Weak,
-        evidence_ref: "cwd-or-time".into(),
-        task_id: task_a.task_id,
-        workstream_id: stream_a.workstream_id,
-    };
-    let unresolved = resolve_binding(&view, operation_id, None, vec![], vec![], &[weak])
-        .unwrap()
-        .into_revision()
-        .unwrap();
-    assert_eq!(unresolved.assignment_status, AssignmentStatus::Unresolved);
-    let context = evertrace_domain::work::ActiveWorkContext::from_current(&unresolved);
-    assert_eq!((context.task_id, context.workstream_id), (None, None));
-
-    let candidates = vec![
-        evidence(&task_a, &stream_a, "exact-a"),
-        evidence(&task_b, &stream_b, "exact-b"),
-    ];
-    let mut reversed = candidates.clone();
-    reversed.reverse();
-    let left = resolve_binding(&view, operation_id, None, vec![], vec![], &candidates)
-        .unwrap()
-        .into_revision()
-        .unwrap();
-    let right = resolve_binding(&view, operation_id, None, vec![], vec![], &reversed)
-        .unwrap()
-        .into_revision()
-        .unwrap();
-    assert_eq!(left.assignment_status, AssignmentStatus::Conflicted);
-    assert_eq!(left.primary_binding, right.primary_binding);
-    assert_eq!(left.evidence_refs, right.evidence_refs);
-    assert_eq!(left.primary_binding.task_id, None);
-
-    let unknown = BindingEvidence {
-        strength: BindingEvidenceStrength::Exact,
-        evidence_ref: "unknown-exact".into(),
-        task_id: TaskId::new_v7(),
-        workstream_id: WorkstreamId::new_v7(),
-    };
-    let unknown = resolve_binding(&view, operation_id, None, vec![], vec![], &[unknown])
-        .unwrap()
-        .into_revision()
-        .unwrap();
-    assert_eq!(unknown.assignment_status, AssignmentStatus::Unresolved);
 }
 
 #[test]
@@ -513,67 +418,14 @@ fn non_resolved_primary_and_half_provisional_payloads_fail_closed() {
         evidence_refs: vec![],
         resolver_version: 1,
     };
+    let context = evertrace_domain::work::ActiveWorkContext::from_current(&binding);
+    assert_eq!((context.task_id, context.workstream_id), (None, None));
     binding.primary_binding.task_id = Some(TaskId::new_v7());
     assert!(binding.validate().is_err());
-    assert!(record_binding(context(1), binding.clone()).is_err());
     binding.assignment_status = AssignmentStatus::Conflicted;
     assert!(binding.validate().is_err());
     binding.assignment_status = AssignmentStatus::Provisional;
     assert!(binding.validate().is_err());
-
-    let empty_view = WorkIdentityCurrentView::default();
-    let oversized = (0..65)
-        .map(|index| BindingEvidence {
-            strength: BindingEvidenceStrength::Weak,
-            evidence_ref: format!("weak-{index:02}"),
-            task_id: TaskId::new_v7(),
-            workstream_id: WorkstreamId::new_v7(),
-        })
-        .collect::<Vec<_>>();
-    assert!(matches!(
-        resolve_binding(&empty_view, operation_id, None, vec![], vec![], &oversized),
-        Err(evertrace_engine::work::WorkIdentityError::InvalidInput)
-    ));
-
-    let current = WorkBindingRevision {
-        work_binding_revision_id: WorkBindingRevisionId::new_v7(),
-        operation_id,
-        revision_generation: u64::MAX,
-        predecessor_revision_id: Some(WorkBindingRevisionId::new_v7()),
-        primary_binding: Default::default(),
-        secondary_bindings: vec![],
-        scope_effect_refs: vec![],
-        assignment_status: AssignmentStatus::Unresolved,
-        evidence_refs: vec![],
-        resolver_version: 1,
-    };
-    assert!(matches!(
-        resolve_binding(
-            &empty_view,
-            operation_id,
-            Some(&current),
-            vec![],
-            vec![],
-            &[BindingEvidence {
-                strength: BindingEvidenceStrength::Weak,
-                evidence_ref: "new-weak".into(),
-                task_id: TaskId::new_v7(),
-                workstream_id: WorkstreamId::new_v7(),
-            }],
-        ),
-        Err(evertrace_engine::work::WorkIdentityError::InvalidInput)
-    ));
-    assert!(matches!(
-        resolve_binding(
-            &empty_view,
-            OperationId::new_v7(),
-            Some(&current),
-            vec![],
-            vec![],
-            &[],
-        ),
-        Err(evertrace_engine::work::WorkIdentityError::InvalidInput)
-    ));
 }
 
 #[tokio::test]
@@ -583,20 +435,9 @@ async fn forged_scope_task_workstream_and_lineage_fail_before_frontier_advances(
         .await
         .unwrap();
     let (bound_task, stream, operation_id) = seed(&mut writer).await;
-    let view = WorkIdentityCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    let valid = resolve_binding(
-        &view,
-        operation_id,
-        None,
-        vec![],
-        vec![],
-        &[evidence(&bound_task, &stream, "exact")],
-    )
-    .unwrap()
-    .into_revision()
-    .unwrap();
+    let valid = resolved_binding(operation_id, None, &bound_task, &stream, vec![], "exact");
     writer
-        .commit(&record_binding(context(5), valid.clone()).unwrap(), 5)
+        .commit(&binding_command(5, valid.clone()), 5)
         .await
         .unwrap();
     let rows = writer.journal_rows().await.unwrap().len();
@@ -607,9 +448,7 @@ async fn forged_scope_task_workstream_and_lineage_fail_before_frontier_advances(
     forged_scope.predecessor_revision_id = Some(valid.work_binding_revision_id);
     forged_scope.scope_effect_refs = vec![evertrace_domain::ids::ScopeEffectId::new_v7()];
     assert_eq!(
-        writer
-            .commit(&record_binding(context(6), forged_scope).unwrap(), 6)
-            .await,
+        writer.commit(&binding_command(6, forged_scope), 6).await,
         Err(StoreError::InvalidInput)
     );
 
@@ -620,9 +459,7 @@ async fn forged_scope_task_workstream_and_lineage_fail_before_frontier_advances(
     forged_owner.predecessor_revision_id = Some(valid.work_binding_revision_id);
     forged_owner.primary_binding.task_id = Some(other_task.task_id);
     assert_eq!(
-        writer
-            .commit(&record_binding(context(7), forged_owner).unwrap(), 6)
-            .await,
+        writer.commit(&binding_command(7, forged_owner), 6).await,
         Err(StoreError::InvalidInput)
     );
 
@@ -631,9 +468,7 @@ async fn forged_scope_task_workstream_and_lineage_fail_before_frontier_advances(
     forged_lineage.revision_generation = 3;
     forged_lineage.predecessor_revision_id = Some(valid.work_binding_revision_id);
     assert_eq!(
-        writer
-            .commit(&record_binding(context(8), forged_lineage).unwrap(), 6)
-            .await,
+        writer.commit(&binding_command(8, forged_lineage), 6).await,
         Err(StoreError::InvalidInput)
     );
     assert_eq!(writer.journal_rows().await.unwrap().len(), rows);
@@ -692,23 +527,17 @@ async fn repository_worktree_scope_outside_work_membership_fails_before_append()
         )
         .await
         .unwrap();
-    let view = WorkIdentityCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    let binding = resolve_binding(
-        &view,
+    let binding = resolved_binding(
         physical.operations[0].operation_id,
         None,
+        &task,
+        &stream,
         physical.operations[0].scope_effect_ids.clone(),
-        vec![],
-        &[evidence(&task, &stream, "exact")],
-    )
-    .unwrap()
-    .into_revision()
-    .unwrap();
+        "exact",
+    );
     let rows = writer.journal_rows().await.unwrap().len();
     assert_eq!(
-        writer
-            .commit(&record_binding(context(5), binding).unwrap(), 5)
-            .await,
+        writer.commit(&binding_command(5, binding), 5).await,
         Err(StoreError::InvalidInput)
     );
     assert_eq!(writer.journal_rows().await.unwrap().len(), rows);

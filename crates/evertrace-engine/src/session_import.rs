@@ -1,12 +1,5 @@
 //! Bounded, host-probe-qualified session catalog reads.
 
-mod frozen_memory_export;
-
-pub use frozen_memory_export::{
-    FrozenMemoryExportImportError, FrozenMemoryExportImportOutcome,
-    FrozenMemoryExportMigrationService, FrozenMemoryExportProvenance,
-};
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},

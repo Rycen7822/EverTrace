@@ -23,7 +23,7 @@ use evertrace_domain::{
     work::{Task, TaskIdentityConfidence, TaskLifecycle, TaskScopeMembership},
 };
 use evertrace_engine::{
-    recall::{FutureCueCompiler, RecallTriggerIndex},
+    recall::RecallTriggerIndex,
     semantic::{
         AtomAcceptanceContext, ProposalCommandContext, ProposalResolution, RevisionProposalService,
         SubmitProposalRequest,
@@ -487,10 +487,9 @@ async fn structured_atom_compiles_and_rebuilds_future_cue_contract() {
     decoded_legacy_atom.validate().unwrap();
 
     let snapshot = writer.project().await.unwrap();
-    let report = FutureCueCompiler::compile(&snapshot).unwrap();
-    assert_eq!(report.contracts.len(), 1);
-    assert!(report.diagnostics.is_empty());
-    let contract = &report.contracts[0];
+    let index = RecallTriggerIndex::from_snapshot(&snapshot).unwrap();
+    assert_eq!(index.entries.len(), 1);
+    let contract = &index.entries[0].contract;
     let state = ConstraintState {
         bindings: vec![
             ConstraintBinding {
@@ -597,12 +596,8 @@ async fn structured_atom_compiles_and_rebuilds_future_cue_contract() {
         source_event_seq: snapshot.frontier,
         projection_generation: 1,
     });
-    let noisy_report = FutureCueCompiler::compile(&noisy).unwrap();
-    assert_eq!(noisy_report.contracts, report.contracts);
-    assert_eq!(noisy_report.diagnostics, report.diagnostics);
-    let index = RecallTriggerIndex::from_snapshot(&snapshot).unwrap();
-    assert_eq!(index.entries.len(), 1);
-    assert_eq!(index.entries[0].contract, report.contracts[0]);
+    let noisy_index = RecallTriggerIndex::from_snapshot(&noisy).unwrap();
+    assert_eq!(noisy_index.entries, index.entries);
     let rebuilt = writer.full_projection().await.unwrap();
     assert_eq!(snapshot, rebuilt);
     assert_eq!(index, RecallTriggerIndex::from_snapshot(&rebuilt).unwrap());

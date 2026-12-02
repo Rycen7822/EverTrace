@@ -47,8 +47,8 @@ use evertrace_domain::{
 };
 use evertrace_engine::{
     RecoveryBarrierService, RecoveryBudget, RecoveryCaptureFacts, RecoveryCaptureItem,
-    RecoveryItemKind, RecoveryTicketIssueRequest, RecoveryTicketService, capture_recovery_bundle,
-    pending_request_command, publish_recovery_runtime,
+    RecoveryItemKind, RecoveryTicketIssueRequest, RecoveryTicketService,
+    capture_recovery_bundle_until, pending_request_command, publish_recovery_runtime,
     repository::{ProbeLimits, probe_recovery_capture, probe_recovery_capture_scoped},
     spawn_writer, terminal_capture_command,
     work::attempt::new_attempt,
@@ -2076,7 +2076,7 @@ fn protected_bundle_is_bounded_secret_safe_and_race_downgrades() {
         }],
         ..facts.clone()
     };
-    let bundle = capture_recovery_bundle(
+    let bundle = capture_recovery_bundle_until(
         facts,
         RecoveryBudget {
             max_item_bytes: 24,
@@ -2085,6 +2085,7 @@ fn protected_bundle_is_bounded_secret_safe_and_race_downgrades() {
         },
         &cas,
         &keys,
+        None,
     )
     .unwrap();
     assert_eq!(bundle.capture_status, RecoveryCaptureStatus::Partial);
@@ -2129,7 +2130,7 @@ fn protected_bundle_is_bounded_secret_safe_and_race_downgrades() {
     empty_diff.tracked_diff_blob_refs[0].payload.redaction_spans = 0;
     assert!(empty_diff.validate().is_err());
 
-    let unavailable = capture_recovery_bundle(
+    let unavailable = capture_recovery_bundle_until(
         unavailable_facts,
         RecoveryBudget {
             max_item_bytes: 24,
@@ -2138,6 +2139,7 @@ fn protected_bundle_is_bounded_secret_safe_and_race_downgrades() {
         },
         &cas,
         &keys,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -2607,7 +2609,7 @@ async fn durable_complete_wins_over_late_timeout_proposal_without_a_revision_for
         .unwrap();
     let current = RecoveryCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
     let source_snapshot = snapshot(pending.worktree_instance_id);
-    let bundle = capture_recovery_bundle(
+    let bundle = capture_recovery_bundle_until(
         RecoveryCaptureFacts {
             snapshot: source_snapshot.clone(),
             request_id: pending.recovery_capture_request_id,
@@ -2637,6 +2639,7 @@ async fn durable_complete_wins_over_late_timeout_proposal_without_a_revision_for
         },
         &cas,
         &DeviceKeyStore::new(root.path().join("keys")),
+        None,
     )
     .unwrap();
     let complete = RecoveryCaptureRequest {

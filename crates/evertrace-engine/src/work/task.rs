@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use evertrace_domain::work::{Task, TaskLifecycle};
 use evertrace_store::{JournalCommand, JournalEventDraft, JournalPayload};
 
@@ -90,76 +88,4 @@ pub fn continue_task(
         return Err(WorkIdentityError::InvalidInput);
     }
     command(context, [continuation])
-}
-
-pub fn split_task(
-    context: WorkCommandContext,
-    source_successor: Task,
-    children: Vec<Task>,
-    evidence_refs: &[String],
-) -> Result<JournalCommand, WorkIdentityError> {
-    if evidence_refs.is_empty()
-        || children.len() < 2
-        || source_successor.lifecycle != TaskLifecycle::Superseded
-        || source_successor.predecessor_revision_id.is_none()
-    {
-        return Err(WorkIdentityError::InvalidInput);
-    }
-    let child_ids = children
-        .iter()
-        .map(|task| task.task_id)
-        .collect::<BTreeSet<_>>();
-    if child_ids.len() != children.len()
-        || source_successor
-            .split_into_task_ids
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            != child_ids
-        || children.iter().any(|child| {
-            child.validate().is_err()
-                || child.predecessor_revision_id.is_some()
-                || child.split_from_task_id != Some(source_successor.task_id)
-                || !child.scope_memberships.is_empty()
-        })
-    {
-        return Err(WorkIdentityError::InvalidInput);
-    }
-    command(context, std::iter::once(source_successor).chain(children))
-}
-
-pub fn merge_tasks(
-    context: WorkCommandContext,
-    source_successors: Vec<Task>,
-    merged: Task,
-    evidence_refs: &[String],
-) -> Result<JournalCommand, WorkIdentityError> {
-    if evidence_refs.is_empty()
-        || source_successors.len() < 2
-        || merged.predecessor_revision_id.is_some()
-        || !merged.scope_memberships.is_empty()
-    {
-        return Err(WorkIdentityError::InvalidInput);
-    }
-    let source_ids = source_successors
-        .iter()
-        .map(|task| task.task_id)
-        .collect::<BTreeSet<_>>();
-    if source_ids.len() != source_successors.len()
-        || merged
-            .merged_from_task_ids
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            != source_ids
-        || source_successors.iter().any(|source| {
-            source.validate().is_err()
-                || source.predecessor_revision_id.is_none()
-                || source.lifecycle != TaskLifecycle::Superseded
-                || source.merged_into_task_id != Some(merged.task_id)
-        })
-    {
-        return Err(WorkIdentityError::InvalidInput);
-    }
-    command(context, std::iter::once(merged).chain(source_successors))
 }

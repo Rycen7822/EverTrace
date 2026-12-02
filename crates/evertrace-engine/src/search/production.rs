@@ -873,7 +873,6 @@ impl ProductionSearch {
         let evidence = self.evidence_filter(&context, global_only, time_scope);
         let result = Box::pin(self.search_snapshot(
             context.clone(),
-            false,
             &snapshot,
             &deadline,
             global_only,
@@ -918,7 +917,7 @@ impl ProductionSearch {
     }
 
     pub async fn search(&self, context: SearchContext) -> Result<SearchResult, SearchError> {
-        self.search_inner(context, false).await
+        self.search_inner(context).await
     }
 
     /// Resolve the scoped lexical access window outside the native read lease.
@@ -1712,7 +1711,6 @@ impl ProductionSearch {
             let mut selected = self
                 .search_snapshot(
                     context.clone(),
-                    false,
                     &snapshot,
                     &deadline,
                     false,
@@ -1760,19 +1758,7 @@ impl ProductionSearch {
         page.validate().then_some(page)
     }
 
-    pub async fn search_with_diagnostic_fts_failure(
-        &self,
-        context: SearchContext,
-        _failure: DiagnosticFtsFailure,
-    ) -> Result<SearchResult, SearchError> {
-        self.search_inner(context, true).await
-    }
-
-    async fn search_inner(
-        &self,
-        context: SearchContext,
-        force_fts_failure: bool,
-    ) -> Result<SearchResult, SearchError> {
+    async fn search_inner(&self, context: SearchContext) -> Result<SearchResult, SearchError> {
         let started = Instant::now();
         context.validate()?;
         if matches!(context.suppression, SuppressionSnapshot::Unavailable) {
@@ -1829,21 +1815,12 @@ impl ProductionSearch {
             .and_then(|_| self.evidence_filter(&context, false, None));
         let Some(evidence) = evidence else {
             return self
-                .search_snapshot(
-                    context,
-                    force_fts_failure,
-                    &snapshot,
-                    &deadline,
-                    false,
-                    None,
-                    None,
-                )
+                .search_snapshot(context, &snapshot, &deadline, false, None, None)
                 .await;
         };
         let result = self
             .search_snapshot(
                 context.clone(),
-                force_fts_failure,
                 &snapshot,
                 &deadline,
                 false,
@@ -1913,7 +1890,6 @@ impl ProductionSearch {
     async fn search_snapshot(
         &self,
         mut context: SearchContext,
-        force_fts_failure: bool,
         snapshot: &evertrace_store::SearchSnapshot,
         deadline: &RequestDeadline,
         global_only: bool,
@@ -2233,8 +2209,6 @@ impl ProductionSearch {
                     .is_some())
         {
             Ok(Vec::new())
-        } else if force_fts_failure {
-            Err(StoreError::SearchEngine)
         } else {
             let lexical = human_window
                 .then(|| native_lexical_filter(&context, &filter))
@@ -2763,18 +2737,6 @@ fn deadline_result(
         degraded_reasons: BTreeSet::from([reason.into()]),
         omitted_refs: BTreeSet::new(),
         budget: context.budget,
-    }
-}
-
-pub struct DiagnosticFtsFailure {
-    _diagnostic_only: (),
-}
-
-impl DiagnosticFtsFailure {
-    pub const fn for_characterization() -> Self {
-        Self {
-            _diagnostic_only: (),
-        }
     }
 }
 

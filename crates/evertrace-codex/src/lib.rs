@@ -6,7 +6,6 @@
 pub mod adapter_manifest;
 pub mod binding;
 pub mod capability;
-pub mod frozen_memory_export;
 pub mod hook_input;
 pub mod install;
 pub mod inventory;

@@ -8,7 +8,6 @@ use evertrace_domain::query::{
 };
 use evertrace_domain::revision::RevisionId;
 
-mod diagnostic;
 pub(crate) mod execution;
 mod production;
 pub(crate) mod protection;
@@ -26,8 +25,7 @@ pub(crate) use resolution::{
 };
 pub(crate) use retrieval::matches_packed_snippet;
 
-pub use diagnostic::{DiagnosticRetrieval, DiagnosticSession};
-pub use production::{DiagnosticFtsFailure, ProductionSearch, SearchError};
+pub use production::{ProductionSearch, SearchError};
 
 pub(crate) const ATOM_SUPERSEDES: &str = "atom_supersedes";
 
