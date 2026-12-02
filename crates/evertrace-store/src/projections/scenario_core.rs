@@ -6,10 +6,10 @@ use evertrace_domain::{
     ids::{CoreMembershipId, ScenarioId},
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, AtomLifecycleStatus, AtomScope, CoreMembership, CoreScopeIdentity,
+        Atom, AtomLifecycleStatus, AtomScope, CoreMembership, CoreScopeIdentity,
         GlobalSuccessorSupportContract, GlobalSupportState, GlobalSupportValidationEvent,
         L3CoreProjection, ProposalAcceptanceAuthority, ProposalEligibility, ProposalStatus,
-        RevisionProposal, Scenario, SupportThresholdSnapshot, UserAuthorizationMode,
+        RevisionProposal, Scenario, SupportThresholdSnapshot,
     },
 };
 
@@ -1162,8 +1162,6 @@ impl ScenarioCoreState {
             {
                 return Err(StoreError::StoreCorrupt);
             }
-            // Legacy automatic membership reused the human authority variant. New records
-            // have already linked their independent audit in the semantic command boundary.
             if proposal.eligibility == ProposalEligibility::AutoEligibleFull
                 && !proposal.acceptance.as_ref().is_some_and(|value| {
                     matches!(
@@ -1172,32 +1170,7 @@ impl ScenarioCoreState {
                     )
                 })
             {
-                let authorization = atom
-                    .0
-                    .user_authorization_provenance
-                    .as_ref()
-                    .ok_or(StoreError::StoreCorrupt)?;
-                let acceptance = proposal
-                    .acceptance
-                    .as_ref()
-                    .ok_or(StoreError::StoreCorrupt)?;
-                if atom.0.authority != AtomAuthority::UserExplicit
-                    || atom.0.scope != AtomScope::Global
-                    || authorization.mode != UserAuthorizationMode::TuiAcceptance
-                    || !matches!(authorization.authorized_scope_ceiling, AtomScope::Global)
-                    || Some(&acceptance.acceptance_event_ref)
-                        != authorization.acceptance_event_ref.as_ref()
-                    || !matches!(
-                        acceptance.authority_basis,
-                        ProposalAcceptanceAuthority::TuiAcceptance {
-                            user_source_observation_ref,
-                            authorized_scope_ceiling: AtomScope::Global,
-                        } if user_source_observation_ref
-                            == authorization.user_source_observation_ref
-                    )
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                return Err(StoreError::StoreCorrupt);
             }
         }
         for (contract, _) in self.contracts.values() {

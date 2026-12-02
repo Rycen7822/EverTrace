@@ -1155,9 +1155,19 @@ mod tests {
                 atom_revision_id: revision_id,
                 structure_hash: atom.semantic_structure_hash().unwrap(),
             },
-            authority_basis: ProposalAcceptanceAuthority::TuiAcceptance {
+            authority_basis: ProposalAcceptanceAuthority::WebAcceptance {
                 user_source_observation_ref: SourceObservationId::from_digest([7; 32]),
                 authorized_scope_ceiling: atom.scope.clone(),
+                intent: evertrace_domain::semantic::WebAcceptanceIntent {
+                    reviewed_frontier: 1,
+                    review_digest: [9; 32],
+                    procedure_coverage: None,
+                    atom_edit: None,
+                    procedure_edit: None,
+                    reauthorization: None,
+                    keep_core_atom: None,
+                    deprecated_atom_scope: None,
+                },
             },
             accepted_at_us: 2,
         });

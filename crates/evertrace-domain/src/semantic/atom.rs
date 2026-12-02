@@ -358,7 +358,6 @@ pub enum AtomProvenance {
 pub enum UserAuthorizationMode {
     UserStatement,
     CurrentTaskExactMessage,
-    TuiAcceptance,
     WebAcceptance,
 }
 
@@ -719,14 +718,13 @@ impl Atom {
                             return Err(SemanticError::InvalidAtom);
                         }
                     }
-                    UserAuthorizationMode::TuiAcceptance | UserAuthorizationMode::WebAcceptance => {
-                        if user.mode == UserAuthorizationMode::WebAcceptance
-                            && (user.authorized_scope_ceiling != self.scope
-                                || match &self.scope {
-                                    AtomScope::Task { .. } | AtomScope::Repository { .. } => false,
-                                    AtomScope::Global => self.supports_revision_refs.is_empty(),
-                                    _ => true,
-                                })
+                    UserAuthorizationMode::WebAcceptance => {
+                        if user.authorized_scope_ceiling != self.scope
+                            || match &self.scope {
+                                AtomScope::Task { .. } | AtomScope::Repository { .. } => false,
+                                AtomScope::Global => self.supports_revision_refs.is_empty(),
+                                _ => true,
+                            }
                         {
                             return Err(SemanticError::InvalidAtom);
                         }
@@ -794,10 +792,8 @@ impl Atom {
                 .user_authorization_provenance
                 .as_ref()
                 .is_some_and(|value| {
-                    matches!(
-                        value.mode,
-                        UserAuthorizationMode::TuiAcceptance | UserAuthorizationMode::WebAcceptance
-                    ) && matches!(value.authorized_scope_ceiling, AtomScope::Global)
+                    value.mode == UserAuthorizationMode::WebAcceptance
+                        && matches!(value.authorized_scope_ceiling, AtomScope::Global)
                 })
         {
             return Err(SemanticError::InvalidAtom);
@@ -864,7 +860,6 @@ impl Atom {
                         matches!(
                             value.mode,
                             UserAuthorizationMode::CurrentTaskExactMessage
-                                | UserAuthorizationMode::TuiAcceptance
                                 | UserAuthorizationMode::WebAcceptance
                         )
                     }),
@@ -890,11 +885,8 @@ impl Atom {
                         .user_authorization_provenance
                         .as_ref()
                         .is_some_and(|value| {
-                            matches!(
-                                value.mode,
-                                UserAuthorizationMode::TuiAcceptance
-                                    | UserAuthorizationMode::WebAcceptance
-                            ) && value.authorized_scope_ceiling == AtomScope::Global
+                            value.mode == UserAuthorizationMode::WebAcceptance
+                                && value.authorized_scope_ceiling == AtomScope::Global
                         })))
             || !contains_all(
                 &next.contradicts_revision_refs,

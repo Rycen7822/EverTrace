@@ -285,10 +285,6 @@ pub(super) fn acceptance_source(
         ProposalAcceptanceAuthority::CurrentTaskExactMessage {
             user_source_observation_ref,
         }
-        | ProposalAcceptanceAuthority::TuiAcceptance {
-            user_source_observation_ref,
-            ..
-        }
         | ProposalAcceptanceAuthority::WebAcceptance {
             user_source_observation_ref,
             ..

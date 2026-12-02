@@ -31,11 +31,12 @@ use evertrace_domain::{
         CoreMembershipProposalPayload, CoreScopeIdentity, EpistemicStatus,
         ProcedureProposalPayload, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
         ProposalPayload, ProposalTargetKind, SemanticQualifier, ValidityInterval,
+        WebAcceptanceIntent,
     },
 };
 use evertrace_engine::{
-    HumanActionOutcome, HumanGovernanceService, HumanProposalDecision, McpActionService,
-    McpBindingAuthority, McpServiceAction, McpServiceRequest, McpServiceStatus, open_writer,
+    HumanActionOutcome, HumanGovernanceService, McpActionService, McpBindingAuthority,
+    McpServiceAction, McpServiceRequest, McpServiceStatus, open_writer,
     semantic::{
         DeletionAwareProposalResolution, ProposalCommandContext, ProposalResolution,
         RevisionProposalService, SubmitProposalRequest,
@@ -592,6 +593,16 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
         .await
         .unwrap();
     let proposals = RevisionProposalService;
+    let empty_coverage = evertrace_domain::inventory::CapabilityCoverageSummary {
+        inventory_refs: Vec::new(),
+        present_assets: 0,
+        unobserved_sources: 0,
+        unknown_contracts: 0,
+        equivalent_assets: Vec::new(),
+        incremental_base_revision: None,
+        omissions: Vec::new(),
+        likely_redundant: false,
+    };
     let service = HumanGovernanceService::with_acceptance(
         handle.clone(),
         CONFIG,
@@ -601,7 +612,8 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
             procedure: PromotionLevel::Manual,
             core_membership: PromotionLevel::Manual,
         },
-    );
+    )
+    .with_session_report(report.clone());
     let (atom_proposal, atom_submit) = submit(
         &proposals,
         &SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap(),
@@ -614,15 +626,16 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     handle.commit(atom_submit, 2).await.unwrap();
     let atom_frontier = handle.project().await.unwrap().frontier;
+    let atom_intent = WebAcceptanceIntent::for_review(&atom_proposal, atom_frontier, None).unwrap();
     assert!(matches!(
         service
-            .decide_proposal(
+            .acceptance()
+            .accept_reviewed_web(
+                &service,
                 RequestId::new_v7(),
-                atom_frontier,
                 atom_proposal.proposal_id,
                 atom_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&atom_proposal.fingerprint),
-                HumanProposalDecision::Accept,
+                atom_intent,
             )
             .await
             .unwrap(),
@@ -664,15 +677,17 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     handle.commit(target_submit, 3).await.unwrap();
     let target_frontier = handle.project().await.unwrap().frontier;
+    let target_intent =
+        WebAcceptanceIntent::for_review(&target_proposal, target_frontier, None).unwrap();
     assert!(matches!(
         service
-            .decide_proposal(
+            .acceptance()
+            .accept_reviewed_web(
+                &service,
                 RequestId::new_v7(),
-                target_frontier,
                 target_proposal.proposal_id,
                 target_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&target_proposal.fingerprint),
-                HumanProposalDecision::Accept,
+                target_intent,
             )
             .await
             .unwrap(),
@@ -722,6 +737,7 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
 
     let mut downstream_draft = atom_draft(&receipt, &observation, repository_id);
+    downstream_draft.value.text = "downstream global constraint".into();
     downstream_draft.scope = AtomScope::Global;
     downstream_draft.supports_revision_refs = vec![target_atom.revision_id];
     let (downstream_proposal, downstream_submit) = submit(
@@ -736,15 +752,17 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     handle.commit(downstream_submit, 4).await.unwrap();
     let downstream_frontier = handle.project().await.unwrap().frontier;
+    let downstream_intent =
+        WebAcceptanceIntent::for_review(&downstream_proposal, downstream_frontier, None).unwrap();
     assert!(matches!(
         service
-            .decide_proposal(
+            .acceptance()
+            .accept_reviewed_web(
+                &service,
                 RequestId::new_v7(),
-                downstream_frontier,
                 downstream_proposal.proposal_id,
                 downstream_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&downstream_proposal.fingerprint),
-                HumanProposalDecision::Accept,
+                downstream_intent,
             )
             .await
             .unwrap(),
@@ -773,15 +791,21 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     handle.commit(procedure_submit, 5).await.unwrap();
     let procedure_frontier = handle.project().await.unwrap().frontier;
+    let procedure_intent = WebAcceptanceIntent::for_review(
+        &procedure_proposal,
+        procedure_frontier,
+        Some(&empty_coverage),
+    )
+    .unwrap();
     assert!(matches!(
         service
-            .decide_proposal(
+            .acceptance()
+            .accept_reviewed_web(
+                &service,
                 RequestId::new_v7(),
-                procedure_frontier,
                 procedure_proposal.proposal_id,
                 procedure_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&procedure_proposal.fingerprint),
-                HumanProposalDecision::Accept,
+                procedure_intent,
             )
             .await
             .unwrap(),
@@ -817,15 +841,16 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     handle.commit(core_submit, 7).await.unwrap();
     let core_frontier = handle.project().await.unwrap().frontier;
+    let core_intent = WebAcceptanceIntent::for_review(&core_proposal, core_frontier, None).unwrap();
     assert!(matches!(
         service
-            .decide_proposal(
+            .acceptance()
+            .accept_reviewed_web(
+                &service,
                 RequestId::new_v7(),
-                core_frontier,
                 core_proposal.proposal_id,
                 core_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&core_proposal.fingerprint),
-                HumanProposalDecision::Accept,
+                core_intent,
             )
             .await
             .unwrap(),
@@ -1649,7 +1674,7 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
         denied.restricted.as_ref().unwrap().1,
         evertrace_engine::HumanContentState::AccessDenied
     );
-    let restarted_service = restarted_service.with_session_report(report);
+    let restarted_service = restarted_service.with_session_report(report.clone());
     let (_, detail) = restarted_service
         .web_proposal_review(
             reauthorization_proposal.proposal_id,
@@ -1676,34 +1701,44 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
         )
         .unwrap()
     );
+    let stale_reauth_intent = WebAcceptanceIntent::for_reauthorization(
+        &reauthorization_proposal,
+        reauthorization_frontier.saturating_sub(1),
+        &displayed_reauthorization,
+        None,
+    )
+    .unwrap();
     assert!(matches!(
         restarted_service
-            .decide_proposal(
+            .acceptance()
+            .accept_reviewed_web(
+                &restarted_service,
                 RequestId::new_v7(),
-                reauthorization_frontier.saturating_sub(1),
                 reauthorization_proposal.proposal_id,
                 reauthorization_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&reauthorization_proposal.fingerprint),
-                HumanProposalDecision::Reauthorize,
+                stale_reauth_intent,
             )
             .await
             .unwrap(),
         HumanActionOutcome::Conflict { .. }
     ));
+    let plain_intent =
+        WebAcceptanceIntent::for_review(&reauthorization_proposal, reauthorization_frontier, None)
+            .unwrap();
     assert!(matches!(
         restarted_service
-            .decide_proposal(
+            .acceptance()
+            .accept_reviewed_web(
+                &restarted_service,
                 RequestId::new_v7(),
-                reauthorization_frontier,
                 reauthorization_proposal.proposal_id,
                 reauthorization_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&reauthorization_proposal.fingerprint),
-                HumanProposalDecision::Accept,
+                plain_intent,
             )
             .await
             .unwrap(),
         HumanActionOutcome::Unavailable {
-            reason: "forgotten_object_requires_explicit_reauthorization"
+            reason: "web_acceptance_requires_reauthorization"
         }
     ));
     assert_eq!(
@@ -1711,14 +1746,22 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
         reauthorization_frontier
     );
     let reauthorization_request = RequestId::new_v7();
+    let reauth_intent = WebAcceptanceIntent::for_reauthorization(
+        &reauthorization_proposal,
+        reauthorization_frontier,
+        &displayed_reauthorization,
+        None,
+    )
+    .unwrap();
+    let reauth_digest = reauth_intent.digest_hex();
     let reauthorization_outcome = restarted_service
-        .decide_proposal(
+        .acceptance()
+        .accept_reviewed_web(
+            &restarted_service,
             reauthorization_request,
-            reauthorization_frontier,
             reauthorization_proposal.proposal_id,
             reauthorization_proposal.proposal_revision_id,
-            &evertrace_domain::evidence::hex(&reauthorization_proposal.fingerprint),
-            HumanProposalDecision::Reauthorize,
+            reauth_intent.clone(),
         )
         .await
         .unwrap();
@@ -1753,18 +1796,23 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     assert!(matches!(
         restarted_service
-            .decide_proposal(
+            .acceptance()
+            .reviewed_web_outcome(
+                &restarted_service,
                 reauthorization_request,
                 reauthorization_frontier,
-                reauthorization_proposal.proposal_id,
-                reauthorization_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&reauthorization_proposal.fingerprint),
-                HumanProposalDecision::Reauthorize,
+                (
+                    reauthorization_proposal.proposal_id,
+                    reauthorization_proposal.proposal_revision_id,
+                    &reauth_digest,
+                ),
+                Some((None, true, None)),
             )
             .await
             .unwrap(),
-        HumanActionOutcome::NoDelta {
-            current_revision_ref
+        HumanActionOutcome::Applied {
+            current_revision_ref,
+            ..
         } if current_revision_ref == reauthorized_proposal_revision
     ));
     assert_eq!(handle.project().await.unwrap(), after_reauthorization);
@@ -1878,7 +1926,8 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
             procedure: PromotionLevel::Manual,
             core_membership: PromotionLevel::Manual,
         },
-    );
+    )
+    .with_session_report(report);
     match reopened_service
         .forget_object(
             core_request,
@@ -1897,18 +1946,23 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     }
     assert!(matches!(
         reopened_service
-            .decide_proposal(
+            .acceptance()
+            .reviewed_web_outcome(
+                &reopened_service,
                 reauthorization_request,
                 reauthorization_frontier,
-                reauthorization_proposal.proposal_id,
-                reauthorization_proposal.proposal_revision_id,
-                &evertrace_domain::evidence::hex(&reauthorization_proposal.fingerprint),
-                HumanProposalDecision::Reauthorize,
+                (
+                    reauthorization_proposal.proposal_id,
+                    reauthorization_proposal.proposal_revision_id,
+                    &reauth_digest,
+                ),
+                Some((None, true, None)),
             )
             .await
             .unwrap(),
-        HumanActionOutcome::NoDelta {
-            current_revision_ref
+        HumanActionOutcome::Applied {
+            current_revision_ref,
+            ..
         } if current_revision_ref == reauthorized_proposal_revision
     ));
     assert_eq!(reopened_handle.project().await.unwrap(), expected);

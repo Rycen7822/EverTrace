@@ -15,8 +15,8 @@ use evertrace_domain::{
         GlobalSupportState, GlobalSupportValidationEvent, ProposalCreatedBy, ProposalEligibility,
         ProposalOperation, ProposalPayload, ProposalTargetKind, RevisionProposal, Scenario,
         ScenarioScope, ScenarioStatus, ScenarioWorkstream, SemanticQualifier,
-        SupportThresholdSnapshot, TUI_ACCEPTANCE_EVENT_MANIFEST_REF, ValidityInterval,
-        tui_acceptance_event_payload,
+        SupportThresholdSnapshot, ValidityInterval, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
+        WebAcceptanceIntent,
     },
     work::{PhaseKind, Task, TaskIdentityConfidence, TaskLifecycle},
 };
@@ -116,7 +116,7 @@ fn source(label: &str, payload: &str, at: i64) -> (SourceReceipt, SourceObservat
         redaction_spans: Vec::new(),
         adapter_revision: 1,
         adapter_manifest_ref: "adapter-s23".into(),
-        eligible_event_manifest_ref: TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into(),
+        eligible_event_manifest_ref: "eligible-s23".into(),
         parser_revision: 1,
         canonicalization_revision: 1,
         detector_revision: 1,
@@ -169,41 +169,41 @@ fn source(label: &str, payload: &str, at: i64) -> (SourceReceipt, SourceObservat
     (receipt, observation)
 }
 
-fn tui_source(
+fn web_source(
     proposal: &RevisionProposal,
-    payload: &str,
+    intent: &WebAcceptanceIntent,
     at: i64,
 ) -> (SourceReceipt, SourceObservation) {
+    let payload = intent.canonical(proposal).unwrap();
     let label = proposal.proposal_id.as_uuid().hyphenated().to_string();
-    let (mut receipt, mut observation) = source(&label, payload, at);
+    let (mut receipt, mut observation) = source(&label, &payload, at);
     let instance =
-        SourceInstanceId::parse(format!("tui-acceptance:{}", proposal.proposal_id)).unwrap();
+        SourceInstanceId::parse(format!("web-acceptance:{}", proposal.proposal_id)).unwrap();
     let revision = SourceRevision::parse(proposal.proposal_revision_id.to_string()).unwrap();
-    let record = SourceRecordIdentity::parse(format!(
-        "tui-accept-{}-{}",
-        proposal.proposal_id, proposal.proposal_revision_id
-    ))
-    .unwrap();
+    let record = SourceRecordIdentity::parse(intent.record_identity(proposal)).unwrap();
     let observation_id = source_observation_id(&instance, &revision, &record).unwrap();
     let receipt_id = source_receipt_id(&instance, &revision, &record).unwrap();
     receipt.source_receipt_id = receipt_id;
     receipt.source_observation_id = observation_id;
     receipt.source_instance_id = instance.clone();
     receipt.source_kind = EvidenceSourceKind::Other;
-    receipt.identity_domain = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.identity_domain = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
     receipt.source_ref = proposal.proposal_id.to_string();
     receipt.source_session_ref = "human-governance".into();
     receipt.source_revision = revision.clone();
     receipt.source_record_identity = record.clone();
     receipt.source_sequence_origin = Some(1);
     receipt.close_watermark = None;
-    receipt.adapter_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.eligible_event_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.cas_ref =
+        evertrace_capture::CasDigest::for_protected_bytes(payload.as_bytes()).to_string();
     observation.source_observation_id = observation_id;
     observation.source_instance_id = instance;
     observation.source_revision = revision;
     observation.source_record_identity = record;
     observation.source_receipt_ref = receipt_id;
-    observation.correlation.adapter_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    observation.correlation.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
     receipt.validate().unwrap();
     observation.validate().unwrap();
     (receipt, observation)
@@ -553,41 +553,10 @@ async fn global_atom_and_independent_core_membership_accept_as_atomic_cohorts() 
         panic!("unsupported proposal must remain auditable")
     };
     writer.commit(&submit_unsupported, 2).await.unwrap();
-    let unsupported_acceptance_payload = tui_acceptance_event_payload(
-        unsupported_proposal.proposal_id,
-        unsupported_proposal.proposal_revision_id,
-        &unsupported_proposal.fingerprint,
-    );
-    let (unsupported_receipt, unsupported_observation) =
-        tui_source(&unsupported_proposal, &unsupported_acceptance_payload, 2);
-    writer
-        .commit(
-            &event_command(
-                2,
-                source_payloads(unsupported_receipt.clone(), unsupported_observation.clone()),
-            ),
-            2,
-        )
-        .await
-        .unwrap();
-    let unsupported_view =
-        SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    let before_unsupported_accept = unsupported_view.frontier;
-    assert!(matches!(
-        service.accept(
-            &unsupported_view,
-            proposal_context(2),
-            unsupported_proposal.proposal_id,
-            AtomAcceptanceContext::GlobalTui {
-                observation: Box::new(unsupported_observation),
-                receipt: Box::new(unsupported_receipt),
-            },
-        ),
-        Err(evertrace_engine::semantic::SemanticServiceError::InvalidInput)
-    ));
-    assert_eq!(
-        writer.project().await.unwrap().frontier,
-        before_unsupported_accept
+    let unsupported_frontier = writer.project().await.unwrap().frontier;
+    assert!(
+        WebAcceptanceIntent::for_review(&unsupported_proposal, unsupported_frontier, None)
+            .is_none()
     );
     let stale_view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
     let mut stale_draft = draft.clone();
@@ -618,33 +587,22 @@ async fn global_atom_and_independent_core_membership_accept_as_atomic_cohorts() 
         panic!("stale support proposal must remain auditable")
     };
     writer.commit(&submit_stale, 2).await.unwrap();
-    let stale_acceptance_payload = tui_acceptance_event_payload(
-        stale_proposal.proposal_id,
-        stale_proposal.proposal_revision_id,
-        &stale_proposal.fingerprint,
-    );
-    let (stale_receipt, stale_observation) =
-        tui_source(&stale_proposal, &stale_acceptance_payload, 2);
-    writer
-        .commit(
-            &event_command(
-                2,
-                source_payloads(stale_receipt.clone(), stale_observation.clone()),
-            ),
-            2,
-        )
-        .await
-        .unwrap();
-    let stale_view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+    let stale_snapshot = writer.project().await.unwrap();
+    let stale_intent =
+        WebAcceptanceIntent::for_review(&stale_proposal, stale_snapshot.frontier, None).unwrap();
+    let (stale_receipt, stale_observation) = web_source(&stale_proposal, &stale_intent, 2);
+    let stale_view = SemanticCurrentView::from_snapshot(&stale_snapshot).unwrap();
     let before_stale_accept = stale_view.frontier;
     assert!(matches!(
         service.accept(
             &stale_view,
             proposal_context(2),
             stale_proposal.proposal_id,
-            AtomAcceptanceContext::GlobalTui {
+            AtomAcceptanceContext::Web {
                 observation: Box::new(stale_observation),
                 receipt: Box::new(stale_receipt),
+                authorized_scope_ceiling: AtomScope::Global,
+                intent: stale_intent,
             },
         ),
         Err(evertrace_engine::semantic::SemanticServiceError::InvalidInput)
@@ -678,38 +636,33 @@ async fn global_atom_and_independent_core_membership_accept_as_atomic_cohorts() 
         panic!("global atom proposal must persist")
     };
     writer.commit(&submit_atom, 2).await.unwrap();
-    let atom_acceptance_payload = tui_acceptance_event_payload(
-        atom_proposal.proposal_id,
-        atom_proposal.proposal_revision_id,
-        &atom_proposal.fingerprint,
-    );
+    let atom_submitted = writer.project().await.unwrap();
+    let atom_intent =
+        WebAcceptanceIntent::for_review(&atom_proposal, atom_submitted.frontier, None).unwrap();
     let (atom_acceptance_receipt, atom_acceptance_observation) =
-        tui_source(&atom_proposal, &atom_acceptance_payload, 3);
-    writer
-        .commit(
-            &event_command(
-                3,
-                source_payloads(
-                    atom_acceptance_receipt.clone(),
-                    atom_acceptance_observation.clone(),
-                ),
-            ),
-            3,
-        )
-        .await
-        .unwrap();
-    let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    let accepted_atom = service
+        web_source(&atom_proposal, &atom_intent, 3);
+    let view = SemanticCurrentView::from_snapshot(&atom_submitted).unwrap();
+    let mut accepted_atom = service
         .accept(
             &view,
             proposal_context(4),
             atom_proposal.proposal_id,
-            AtomAcceptanceContext::GlobalTui {
-                observation: Box::new(atom_acceptance_observation),
-                receipt: Box::new(atom_acceptance_receipt),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(atom_acceptance_observation.clone()),
+                receipt: Box::new(atom_acceptance_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Global,
+                intent: atom_intent,
             },
         )
         .unwrap();
+    let mut atom_events: Vec<_> =
+        source_payloads(atom_acceptance_receipt, atom_acceptance_observation)
+            .into_iter()
+            .map(|payload| JournalEventDraft::runtime(4, CONFIG, "s23-test-v1", payload))
+            .collect();
+    atom_events.extend(accepted_atom.command.events().iter().cloned());
+    accepted_atom.command =
+        JournalCommand::new(accepted_atom.command.command_id(), atom_events).unwrap();
     let global_contract = accepted_atom
         .command
         .events()
@@ -900,30 +853,20 @@ async fn global_atom_and_independent_core_membership_accept_as_atomic_cohorts() 
         panic!("core proposal must persist")
     };
     writer.commit(&submit_core, 6).await.unwrap();
-    let core_acceptance_payload = tui_acceptance_event_payload(
-        core_proposal.proposal_id,
-        core_proposal.proposal_revision_id,
-        &core_proposal.fingerprint,
-    );
-    let (core_receipt, core_observation) = tui_source(&core_proposal, &core_acceptance_payload, 7);
-    writer
-        .commit(
-            &event_command(
-                7,
-                source_payloads(core_receipt.clone(), core_observation.clone()),
-            ),
-            7,
-        )
-        .await
-        .unwrap();
-    let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    let membership = accept_core_membership(
+    let core_submitted = writer.project().await.unwrap();
+    let core_intent =
+        WebAcceptanceIntent::for_review(&core_proposal, core_submitted.frontier, None).unwrap();
+    let (core_receipt, core_observation) = web_source(&core_proposal, &core_intent, 7);
+    let view = SemanticCurrentView::from_snapshot(&core_submitted).unwrap();
+    let mut membership = accept_core_membership(
         &view,
         proposal_context(8),
         core_proposal.proposal_id,
-        CoreMembershipAcceptanceContext::Tui(AtomAcceptanceContext::GlobalTui {
+        CoreMembershipAcceptanceContext::Web(AtomAcceptanceContext::Web {
             observation: Box::new(core_observation.clone()),
             receipt: Box::new(core_receipt.clone()),
+            authorized_scope_ceiling: AtomScope::Global,
+            intent: core_intent.clone(),
         }),
         &accepted_atom.atom,
         CoreMembershipId::new_v7(),
@@ -933,6 +876,12 @@ async fn global_atom_and_independent_core_membership_accept_as_atomic_cohorts() 
         },
     )
     .unwrap();
+    let mut core_events: Vec<_> = source_payloads(core_receipt.clone(), core_observation.clone())
+        .into_iter()
+        .map(|payload| JournalEventDraft::runtime(8, CONFIG, "s23-test-v1", payload))
+        .collect();
+    core_events.extend(membership.command.events().iter().cloned());
+    membership.command = JournalCommand::new(membership.command.command_id(), core_events).unwrap();
     let membership_contract = membership
         .command
         .events()
@@ -1075,9 +1024,11 @@ async fn global_atom_and_independent_core_membership_accept_as_atomic_cohorts() 
             &conflict_view,
             proposal_context(12),
             value.proposal_id,
-            CoreMembershipAcceptanceContext::Tui(AtomAcceptanceContext::GlobalTui {
+            CoreMembershipAcceptanceContext::Web(AtomAcceptanceContext::Web {
                 observation: Box::new(core_observation),
                 receipt: Box::new(core_receipt),
+                authorized_scope_ceiling: AtomScope::Global,
+                intent: core_intent,
             }),
             &accepted_atom.atom,
             CoreMembershipId::new_v7(),

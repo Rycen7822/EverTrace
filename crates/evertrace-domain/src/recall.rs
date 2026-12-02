@@ -577,12 +577,7 @@ pub fn compile_atom_future_cue(
             if atom
                 .user_authorization_provenance
                 .as_ref()
-                .is_some_and(|proof| {
-                    matches!(
-                        proof.mode,
-                        UserAuthorizationMode::TuiAcceptance | UserAuthorizationMode::WebAcceptance
-                    )
-                }) => {}
+                .is_some_and(|proof| proof.mode == UserAuthorizationMode::WebAcceptance) => {}
         AtomAuthority::ProjectPolicy => {
             return Err(FutureCueDiagnostic::ProjectPolicyProofUnavailable);
         }
@@ -823,7 +818,7 @@ mod tests {
             },
             provenance: vec![AtomProvenance::AgentClaimed],
             user_authorization_provenance: Some(UserAuthorizationProvenance {
-                mode: UserAuthorizationMode::TuiAcceptance,
+                mode: UserAuthorizationMode::WebAcceptance,
                 user_source_observation_ref: observation,
                 source_message_hash: [1; 32],
                 exact_value_hash: value.exact_hash().unwrap(),
@@ -921,6 +916,7 @@ mod tests {
         );
         let mut global = source.clone();
         global.scope = AtomScope::Global;
+        global.supports_revision_refs = vec![RevisionId::new_v7()];
         global
             .user_authorization_provenance
             .as_mut()

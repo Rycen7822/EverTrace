@@ -68,15 +68,15 @@ pub(crate) struct SupportAtomAcceptance {
 #[derive(Clone, Debug)]
 pub(crate) enum SupportReplacementLookup {
     Available(Box<SupportReplacementSelection>),
-    Conflict { current_revision_id: RevisionId },
-    Unavailable { reason: &'static str },
+    Conflict,
+    Unavailable,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum SupportDeprecateLookup {
     Available(SupportDeprecateSelection),
-    Conflict { current_revision_id: RevisionId },
-    Unavailable { reason: &'static str },
+    Conflict,
+    Unavailable,
 }
 
 impl SupportReplacementLookup {
@@ -84,9 +84,7 @@ impl SupportReplacementLookup {
         match self {
             Self::Available(selection) => {
                 let ProposalTargetId::Atom(atom_id) = selection.target_id else {
-                    return SupportDeprecateLookup::Unavailable {
-                        reason: "support_deprecate_requires_global_atom",
-                    };
+                    return SupportDeprecateLookup::Unavailable;
                 };
                 SupportDeprecateLookup::Available(SupportDeprecateSelection {
                     validation_revision_id: selection.validation_revision_id,
@@ -94,12 +92,8 @@ impl SupportReplacementLookup {
                     base_revision_id: selection.base_revision_id,
                 })
             }
-            Self::Conflict {
-                current_revision_id,
-            } => SupportDeprecateLookup::Conflict {
-                current_revision_id: *current_revision_id,
-            },
-            Self::Unavailable { reason } => SupportDeprecateLookup::Unavailable { reason },
+            Self::Conflict => SupportDeprecateLookup::Conflict,
+            Self::Unavailable => SupportDeprecateLookup::Unavailable,
         }
     }
 }
@@ -118,9 +112,7 @@ pub(crate) fn select_support_replacement(
         .get(&validation.support_contract_ref)
         .ok_or(SemanticServiceError::InvalidInput)?;
     if current.validation_revision_id != expected_validation_revision_id {
-        return Ok(SupportReplacementLookup::Conflict {
-            current_revision_id: current.validation_revision_id,
-        });
+        return Ok(SupportReplacementLookup::Conflict);
     }
     let contract = support
         .contracts
@@ -130,9 +122,7 @@ pub(crate) fn select_support_replacement(
         return Err(SemanticServiceError::InvalidInput);
     }
     if validation.state == GlobalSupportState::Valid {
-        return Ok(SupportReplacementLookup::Unavailable {
-            reason: "support_replacement_requires_non_valid_support",
-        });
+        return Ok(SupportReplacementLookup::Unavailable);
     }
     let successor_revision_id = validation
         .successor_ref
@@ -170,9 +160,7 @@ pub(crate) fn select_support_replacement(
                 base_revision_id: procedure.revision_id,
             },
         ))),
-        (None, None) => Ok(SupportReplacementLookup::Unavailable {
-            reason: "support_replacement_target_unavailable",
-        }),
+        (None, None) => Ok(SupportReplacementLookup::Unavailable),
         (Some(_), Some(_)) => Err(SemanticServiceError::InvalidInput),
     }
 }
@@ -238,8 +226,7 @@ pub(crate) fn select_support_atom_acceptance(
         .map_err(|_| SemanticServiceError::InvalidInput)?;
     let selection = match select_support_replacement(snapshot, validation_revision_id)? {
         SupportReplacementLookup::Available(selection) => selection,
-        SupportReplacementLookup::Conflict { .. }
-        | SupportReplacementLookup::Unavailable { .. } => {
+        SupportReplacementLookup::Conflict | SupportReplacementLookup::Unavailable => {
             return Err(SemanticServiceError::BaseConflict);
         }
     };
@@ -542,16 +529,13 @@ pub(crate) fn global_atom_support_payloads(
             .user_authorization_provenance
             .as_ref()
             .is_none_or(|value| {
-                let authorized = match value.mode {
-                    UserAuthorizationMode::TuiAcceptance => true,
-                    UserAuthorizationMode::WebAcceptance => proposal.acceptance.as_ref().is_some_and(|audit| {
+                let authorized = value.mode == UserAuthorizationMode::WebAcceptance
+                    && proposal.acceptance.as_ref().is_some_and(|audit| {
                         matches!(&audit.authority_basis, ProposalAcceptanceAuthority::WebAcceptance { intent, .. }
                             if intent.reauthorization.is_some()
                                 || intent.is_plain_global_creation(proposal)
                                 || (intent.edit().is_none() && proposal.atom_support_replacement().is_some()))
-                    }),
-                    _ => false,
-                };
+                    });
                 !authorized || value.authorized_scope_ceiling != AtomScope::Global
             })
     {
@@ -1079,7 +1063,6 @@ pub struct AcceptedCoreMembershipCommand {
 
 #[derive(Clone, Debug)]
 pub enum CoreMembershipAcceptanceContext {
-    Tui(AtomAcceptanceContext),
     Web(AtomAcceptanceContext),
     Automatic(ProposalAcceptanceAuthority),
 }
@@ -1369,28 +1352,21 @@ fn compile_core_membership(
     };
     let accepted_revision_id = RevisionId::new_v7();
     let (accepted, mut payloads) = match acceptance_context {
-        CoreMembershipAcceptanceContext::Tui(value)
-        | CoreMembershipAcceptanceContext::Web(value) => {
+        CoreMembershipAcceptanceContext::Web(value) => {
             use evertrace_domain::semantic::ProposalAcceptanceAuthority;
-            let allowed = match value.authority_basis()? {
-                ProposalAcceptanceAuthority::TuiAcceptance {
-                    authorized_scope_ceiling,
-                    ..
-                } => authorized_scope_ceiling.contains(&atom.scope),
+            let allowed = matches!(
+                value.authority_basis()?,
                 ProposalAcceptanceAuthority::WebAcceptance {
                     authorized_scope_ceiling,
                     ..
-                } => {
-                    authorized_scope_ceiling == atom.scope
-                        && current_core_candidate(
-                            view,
-                            scope_identity,
-                            revision,
-                            context.occurred_at_us,
-                        ) == Some(atom)
-                }
-                _ => false,
-            };
+                } if authorized_scope_ceiling == atom.scope
+                    && current_core_candidate(
+                        view,
+                        scope_identity,
+                        revision,
+                        context.occurred_at_us,
+                    ) == Some(atom)
+            );
             if !allowed {
                 return Err(SemanticServiceError::InvalidInput);
             }

@@ -318,7 +318,6 @@ pub enum ConfigReloadSource {
     Startup,
     Watcher,
     Cli,
-    Tui,
     Web,
 }
 
@@ -1107,7 +1106,6 @@ impl JournalPayload {
                                     ConfigReloadSource::Startup => "startup",
                                     ConfigReloadSource::Watcher => "watcher",
                                     ConfigReloadSource::Cli => "cli",
-                                    ConfigReloadSource::Tui => "tui",
                                     ConfigReloadSource::Web => "web",
                                 }),
                             ),

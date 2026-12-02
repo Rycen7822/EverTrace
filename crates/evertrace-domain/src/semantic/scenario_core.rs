@@ -195,11 +195,8 @@ impl CoreScopeIdentity {
                         .user_authorization_provenance
                         .as_ref()
                         .is_some_and(|proof| {
-                            matches!(
-                                proof.mode,
-                                UserAuthorizationMode::WebAcceptance
-                                    | UserAuthorizationMode::TuiAcceptance
-                            ) && proof.authorized_scope_ceiling == atom.scope
+                            proof.mode == UserAuthorizationMode::WebAcceptance
+                                && proof.authorized_scope_ceiling == atom.scope
                         })
             })
     }

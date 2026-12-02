@@ -2,9 +2,7 @@ use crate::semantic::human_acceptance::{
     ALGORITHM_REVISION, command_context, core_membership_already_active, now_us,
     proposal_acceptance_eligibility,
 };
-pub use crate::semantic::human_acceptance::{
-    HumanActionOutcome, HumanGovernanceError, HumanProposalDecision,
-};
+pub use crate::semantic::human_acceptance::{HumanActionOutcome, HumanGovernanceError};
 
 mod diagnostics;
 mod export;
@@ -971,219 +969,6 @@ impl HumanGovernanceService {
         Ok(base)
     }
 
-    pub fn decide_proposal<'a>(
-        &'a self,
-        request_id: RequestId,
-        expected_frontier: u64,
-        proposal_id: RevisionProposalId,
-        expected_revision_id: RevisionId,
-        expected_fingerprint: &'a str,
-        decision: HumanProposalDecision,
-    ) -> impl std::future::Future<Output = Result<HumanActionOutcome, HumanGovernanceError>> + Send + 'a
-    {
-        let acceptance = self.acceptance();
-        // Keep the surface adapter pointer-sized instead of nesting the large transaction future.
-        Box::pin(async move {
-            acceptance
-                .decide_proposal(
-                    request_id,
-                    expected_frontier,
-                    proposal_id,
-                    expected_revision_id,
-                    expected_fingerprint,
-                    decision,
-                )
-                .await
-        })
-    }
-
-    pub async fn submit_support_replacement(
-        &self,
-        request_id: RequestId,
-        expected_frontier: u64,
-        expected_validation_revision_id: RevisionId,
-        edited_payload: ProposalPayload,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != expected_frontier {
-            let current_revision_ref =
-                match select_support_replacement(&snapshot, expected_validation_revision_id) {
-                    Ok(SupportReplacementLookup::Conflict {
-                        current_revision_id,
-                    }) => Some(current_revision_id.to_string()),
-                    Ok(
-                        SupportReplacementLookup::Available(_)
-                        | SupportReplacementLookup::Unavailable { .. },
-                    ) => Some(expected_validation_revision_id.to_string()),
-                    Err(_) => None,
-                };
-            return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref,
-            });
-        }
-        let selection = match select_support_replacement(&snapshot, expected_validation_revision_id)
-            .map_err(|error| match error {
-                crate::semantic::SemanticServiceError::InvalidInput => {
-                    HumanGovernanceError::InvalidInput
-                }
-                _ => HumanGovernanceError::Store,
-            })? {
-            SupportReplacementLookup::Available(selection) => selection,
-            SupportReplacementLookup::Conflict {
-                current_revision_id,
-            } => {
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: Some(current_revision_id.to_string()),
-                });
-            }
-            SupportReplacementLookup::Unavailable { reason } => {
-                return Ok(HumanActionOutcome::Unavailable { reason });
-            }
-        };
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if let Some(draft) = edited_payload.atom_support_replacement() {
-            draft
-                .validate_unprivileged()
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-            let base = view
-                .atom_revisions
-                .get(&selection.base_revision_id)
-                .ok_or(HumanGovernanceError::Store)?;
-            if draft.supports_revision_refs != base.supports_revision_refs
-                && !self
-                    .new_atom_supports_accessible(
-                        &snapshot,
-                        &view,
-                        expected_validation_revision_id,
-                        base,
-                        &draft.supports_revision_refs,
-                    )
-                    .await?
-            {
-                return Ok(HumanActionOutcome::Unavailable {
-                    reason: "replacement_support_unavailable",
-                });
-            }
-        }
-        if let (Some(base), Some(next)) = (
-            selection.initial_payload.procedure_support_replacement(),
-            edited_payload.procedure_support_replacement(),
-        ) && base.support_revision_refs != next.support_revision_refs
-            && !self
-                .new_procedure_supports_accessible(
-                    &snapshot,
-                    &view,
-                    expected_validation_revision_id,
-                    selection.base_revision_id,
-                    &next.support_revision_refs,
-                )
-                .await?
-        {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "replacement_support_unavailable",
-            });
-        }
-        let edited_for_retry = edited_payload.clone();
-        match compose_support_replacement(
-            &view,
-            command_context(request_id, self.effective_config_hash)?,
-            &selection,
-            edited_payload,
-        )
-        .map_err(|_| HumanGovernanceError::InvalidInput)?
-        {
-            ProposalResolution::NoDelta => {
-                let validation_ref = expected_validation_revision_id.to_string();
-                let mut matches = view.proposals.values().filter(|proposal| {
-                    proposal.target_kind == selection.target_kind
-                        && proposal.target_id == Some(selection.target_id)
-                        && proposal.base_revision_id == Some(selection.base_revision_id)
-                        && proposal.operation == ProposalOperation::Replace
-                        && proposal.payload == edited_for_retry
-                        && proposal.evidence_refs.len() == 1
-                        && proposal.evidence_refs[0] == validation_ref
-                        && proposal.source_cohort_refs == proposal.evidence_refs
-                        && proposal.eligibility == ProposalEligibility::ManualRequired
-                        && proposal.created_by == ProposalCreatedBy::User
-                });
-                let proposal = matches.next().ok_or(HumanGovernanceError::Store)?;
-                if matches.next().is_some() {
-                    return Err(HumanGovernanceError::Store);
-                }
-                Ok(HumanActionOutcome::NoDelta {
-                    current_revision_ref: proposal.proposal_revision_id.to_string(),
-                })
-            }
-            ProposalResolution::Revision { value, command } => {
-                let revision = value.proposal_revision_id.to_string();
-                let mut audit_ordinals =
-                    command
-                        .events()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(ordinal, event)| {
-                            matches!(
-                                &event.payload,
-                                JournalPayload::RevisionProposalRecorded(proposal)
-                                    if proposal.proposal_id == value.proposal_id
-                                        && proposal.proposal_revision_id
-                                            == value.proposal_revision_id
-                            )
-                            .then_some(ordinal)
-                        });
-                let audit_ordinal = audit_ordinals.next().ok_or(HumanGovernanceError::Store)?;
-                if audit_ordinals.next().is_some() {
-                    return Err(HumanGovernanceError::Store);
-                }
-                let outcome = match self
-                    .writer
-                    .commit_if_frontier(command, now_us()?, snapshot.frontier)
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(crate::WriterActorError::StaleFrontier) => {
-                        let latest = self
-                            .writer
-                            .project()
-                            .await
-                            .map_err(|_| HumanGovernanceError::Store)?;
-                        let current_revision_ref = match select_support_replacement(
-                            &latest,
-                            expected_validation_revision_id,
-                        ) {
-                            Ok(SupportReplacementLookup::Conflict {
-                                current_revision_id,
-                            }) => Some(current_revision_id.to_string()),
-                            Ok(
-                                SupportReplacementLookup::Available(_)
-                                | SupportReplacementLookup::Unavailable { .. },
-                            ) => Some(expected_validation_revision_id.to_string()),
-                            Err(_) => None,
-                        };
-                        return Ok(HumanActionOutcome::Conflict {
-                            current_revision_ref,
-                        });
-                    }
-                    Err(_) => return Err(HumanGovernanceError::Store),
-                };
-                let audit_event_ref = outcome
-                    .event_ids
-                    .get(audit_ordinal)
-                    .cloned()
-                    .ok_or(HumanGovernanceError::Store)?;
-                Ok(HumanActionOutcome::Applied {
-                    current_revision_ref: revision,
-                    audit_event_ref,
-                })
-            }
-        }
-    }
-
     pub async fn submit_web_support_replacement(
         &self,
         request_id: RequestId,
@@ -1214,7 +999,7 @@ impl HumanGovernanceService {
         }
         let selection = match select_support_replacement(&snapshot, validation) {
             Ok(SupportReplacementLookup::Available(selection)) => selection,
-            Ok(SupportReplacementLookup::Conflict { .. }) => return conflict_or_receipt().await,
+            Ok(SupportReplacementLookup::Conflict) => return conflict_or_receipt().await,
             Ok(_) | Err(crate::semantic::SemanticServiceError::InvalidInput) => {
                 return Ok(unavailable);
             }
@@ -1667,7 +1452,7 @@ impl HumanGovernanceService {
         validation: RevisionId,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         Ok(self
-            .support_deprecation_outcome(request_id, Some(frontier), validation, None)
+            .support_deprecation_outcome(request_id, frontier, validation, None)
             .await?
             .unwrap_or(HumanActionOutcome::Unknown))
     }
@@ -1675,7 +1460,7 @@ impl HumanGovernanceService {
     async fn support_deprecation_outcome(
         &self,
         request_id: RequestId,
-        web_frontier: Option<u64>,
+        web_frontier: u64,
         validation: RevisionId,
         reason: Option<&str>,
     ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
@@ -1689,7 +1474,7 @@ impl HumanGovernanceService {
         else {
             return Ok(None);
         };
-        let marker = web_frontier.map(support_deprecation_cause);
+        let marker = Some(support_deprecation_cause(web_frontier));
         let matched = match (
             committed.payloads.as_slice(),
             committed.event_ids.as_slice(),
@@ -1705,28 +1490,22 @@ impl HumanGovernanceService {
             _ => None,
         };
         let Some((proposal, audit)) = matched else {
-            return if web_frontier.is_some() {
-                Ok(Some(HumanActionOutcome::Unknown))
-            } else {
-                Err(HumanGovernanceError::Store)
-            };
+            return Ok(Some(HumanActionOutcome::Unknown));
         };
-        if web_frontier.is_some() {
-            let snapshot = self
-                .writer
-                .project_objects()
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let base = proposal
-                .base_revision_id
-                .ok_or(HumanGovernanceError::Store)?;
-            if !self
-                .support_revisions_readable(&snapshot, validation, ("atom_revision", base), &[])
-                .await?
-                || !self.proposal_accessible(&snapshot, proposal).await?
-            {
-                return Ok(Some(HumanActionOutcome::Unknown));
-            }
+        let snapshot = self
+            .writer
+            .project_objects()
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let base = proposal
+            .base_revision_id
+            .ok_or(HumanGovernanceError::Store)?;
+        if !self
+            .support_revisions_readable(&snapshot, validation, ("atom_revision", base), &[])
+            .await?
+            || !self.proposal_accessible(&snapshot, proposal).await?
+        {
+            return Ok(Some(HumanActionOutcome::Unknown));
         }
         Ok(Some(HumanActionOutcome::Applied {
             current_revision_ref: proposal.proposal_revision_id.to_string(),
@@ -1835,37 +1614,14 @@ impl HumanGovernanceService {
     pub async fn submit_web_support_deprecate(
         &self,
         request_id: RequestId,
-        frontier: u64,
-        validation: RevisionId,
-        reason: String,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        self.submit_support_deprecation(request_id, frontier, validation, reason, true)
-            .await
-    }
-
-    pub async fn submit_support_deprecate(
-        &self,
-        request_id: RequestId,
-        frontier: u64,
-        validation: RevisionId,
-        reason: String,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        self.submit_support_deprecation(request_id, frontier, validation, reason, false)
-            .await
-    }
-
-    async fn submit_support_deprecation(
-        &self,
-        request_id: RequestId,
         expected_frontier: u64,
         expected_validation_revision_id: RevisionId,
         reason: String,
-        web: bool,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let committed = || {
             self.support_deprecation_outcome(
                 request_id,
-                web.then_some(expected_frontier),
+                expected_frontier,
                 expected_validation_revision_id,
                 Some(&reason),
             )
@@ -1885,58 +1641,31 @@ impl HumanGovernanceService {
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
         if snapshot.frontier != expected_frontier {
-            if web {
-                return web_conflict().await;
-            }
-            let current_revision_ref =
-                match select_support_deprecate(&snapshot, expected_validation_revision_id) {
-                    Ok(SupportDeprecateLookup::Conflict {
-                        current_revision_id,
-                    }) => Some(current_revision_id.to_string()),
-                    Ok(
-                        SupportDeprecateLookup::Available(_)
-                        | SupportDeprecateLookup::Unavailable { .. },
-                    ) => Some(expected_validation_revision_id.to_string()),
-                    Err(_) => None,
-                };
-            return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref,
-            });
+            return web_conflict().await;
         }
         let selection = match select_support_deprecate(&snapshot, expected_validation_revision_id) {
             Ok(SupportDeprecateLookup::Available(selection)) => selection,
-            Ok(SupportDeprecateLookup::Conflict {
-                current_revision_id,
-            }) => {
+            Ok(SupportDeprecateLookup::Conflict) => {
                 return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: (!web).then(|| current_revision_id.to_string()),
+                    current_revision_ref: None,
                 });
             }
-            Ok(SupportDeprecateLookup::Unavailable { reason }) if !web => {
-                return Ok(HumanActionOutcome::Unavailable { reason });
-            }
-            Ok(SupportDeprecateLookup::Unavailable { .. })
-            | Err(crate::semantic::SemanticServiceError::InvalidInput)
-                if web =>
-            {
+            Ok(SupportDeprecateLookup::Unavailable)
+            | Err(crate::semantic::SemanticServiceError::InvalidInput) => {
                 return Ok(HumanActionOutcome::Unavailable {
                     reason: "support_deprecation_unavailable",
                 });
             }
-            Err(crate::semantic::SemanticServiceError::InvalidInput) => {
-                return Err(HumanGovernanceError::InvalidInput);
-            }
             _ => return Err(HumanGovernanceError::Store),
         };
-        if web
-            && !self
-                .support_revisions_readable(
-                    &snapshot,
-                    expected_validation_revision_id,
-                    ("atom_revision", selection.base_revision_id),
-                    &[],
-                )
-                .await?
+        if !self
+            .support_revisions_readable(
+                &snapshot,
+                expected_validation_revision_id,
+                ("atom_revision", selection.base_revision_id),
+                &[],
+            )
+            .await?
         {
             return Ok(HumanActionOutcome::Unavailable {
                 reason: "support_deprecation_unavailable",
@@ -1987,17 +1716,13 @@ impl HumanGovernanceService {
                 if audit_ordinals.next().is_some() {
                     return Err(HumanGovernanceError::Store);
                 }
-                let command = if web {
-                    let [event] = command.events() else {
-                        return Err(HumanGovernanceError::Store);
-                    };
-                    let mut event = event.clone();
-                    event.causation_id = Some(support_deprecation_cause(expected_frontier));
-                    JournalCommand::new(command.command_id(), vec![event])
-                        .map_err(|_| HumanGovernanceError::Store)?
-                } else {
-                    command
+                let [event] = command.events() else {
+                    return Err(HumanGovernanceError::Store);
                 };
+                let mut event = event.clone();
+                event.causation_id = Some(support_deprecation_cause(expected_frontier));
+                let command = JournalCommand::new(command.command_id(), vec![event])
+                    .map_err(|_| HumanGovernanceError::Store)?;
                 let outcome = match self
                     .writer
                     .commit_if_frontier(command, now_us()?, snapshot.frontier)
@@ -2007,30 +1732,7 @@ impl HumanGovernanceService {
                     Err(
                         crate::WriterActorError::StaleFrontier
                         | crate::WriterActorError::IdempotencyConflict,
-                    ) if web => return web_conflict().await,
-                    Err(crate::WriterActorError::StaleFrontier) => {
-                        let latest = self
-                            .writer
-                            .project()
-                            .await
-                            .map_err(|_| HumanGovernanceError::Store)?;
-                        let current_revision_ref = match select_support_deprecate(
-                            &latest,
-                            expected_validation_revision_id,
-                        ) {
-                            Ok(SupportDeprecateLookup::Conflict {
-                                current_revision_id,
-                            }) => Some(current_revision_id.to_string()),
-                            Ok(
-                                SupportDeprecateLookup::Available(_)
-                                | SupportDeprecateLookup::Unavailable { .. },
-                            ) => Some(expected_validation_revision_id.to_string()),
-                            Err(_) => None,
-                        };
-                        return Ok(HumanActionOutcome::Conflict {
-                            current_revision_ref,
-                        });
-                    }
+                    ) => return web_conflict().await,
                     Err(_) => return Err(HumanGovernanceError::Store),
                 };
                 Ok(HumanActionOutcome::Applied {
@@ -2045,23 +1747,6 @@ impl HumanGovernanceService {
         }
     }
 
-    pub async fn resolve_competing_selected(
-        &self,
-        request_id: RequestId,
-        expected_frontier: u64,
-        expected_group_revision_id: RevisionId,
-        chosen_attempt_id: AttemptId,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        self.resolve_competing_inner(
-            request_id,
-            expected_frontier,
-            expected_group_revision_id,
-            chosen_attempt_id,
-            None,
-        )
-        .await
-    }
-
     pub async fn submit_web_competing(
         &self,
         request_id: RequestId,
@@ -2070,7 +1755,7 @@ impl HumanGovernanceService {
         attempt: AttemptId,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let cause = web_competing_cause(frontier, revision, attempt);
-        self.resolve_competing_inner(request_id, frontier, revision, attempt, Some(&cause))
+        self.resolve_competing_inner(request_id, frontier, revision, attempt, &cause)
             .await
     }
 
@@ -2086,14 +1771,7 @@ impl HumanGovernanceService {
         let cause = web_competing_cause(frontier, revision, attempt);
         let deadline = std::time::Instant::now() + presentation::READ_DEADLINE;
         Ok(self
-            .competing_selection_receipt(
-                command_id,
-                frontier,
-                revision,
-                attempt,
-                Some(&cause),
-                deadline,
-            )
+            .competing_selection_receipt(command_id, revision, attempt, &cause, deadline)
             .await?
             .unwrap_or(HumanActionOutcome::Unknown))
     }
@@ -2104,7 +1782,7 @@ impl HumanGovernanceService {
         expected_frontier: u64,
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
-        cause: Option<&str>,
+        cause: &str,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let command_id = CommandId::from_uuid(request_id.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
@@ -2112,7 +1790,6 @@ impl HumanGovernanceService {
         let receipt = || {
             self.competing_selection_receipt(
                 command_id,
-                expected_frontier,
                 expected_group_revision_id,
                 chosen_attempt_id,
                 cause,
@@ -2145,10 +1822,9 @@ impl HumanGovernanceService {
     async fn competing_selection_receipt(
         &self,
         command_id: CommandId,
-        expected_frontier: u64,
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
-        cause: Option<&str>,
+        cause: &str,
         deadline: std::time::Instant,
     ) -> Result<Option<HumanActionOutcome>, HumanGovernanceError> {
         let Some(committed) = self
@@ -2159,7 +1835,7 @@ impl HumanGovernanceService {
         else {
             return Ok(None);
         };
-        if committed.first_causation_id.as_deref() != cause {
+        if committed.first_causation_id.as_deref() != Some(cause) {
             return Ok(Some(HumanActionOutcome::Unknown));
         }
         let (frontier, _) = self
@@ -2169,22 +1845,11 @@ impl HumanGovernanceService {
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
         let source = expected_group_revision_id.to_string();
-        let hidden = || {
-            if cause.is_some() {
-                HumanActionOutcome::Unknown
-            } else if expected_frontier != frontier {
-                HumanActionOutcome::Conflict {
-                    current_revision_ref: None,
-                }
-            } else {
-                COMPETING_ACTION_UNAVAILABLE
-            }
-        };
         if !self
             .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &source, deadline)
             .await?
         {
-            return Ok(Some(hidden()));
+            return Ok(Some(HumanActionOutcome::Unknown));
         }
         let ([JournalPayload::CompetingAttemptGroupRecorded(group)], [audit_event_ref]) = (
             committed.payloads.as_slice(),
@@ -2203,7 +1868,7 @@ impl HumanGovernanceService {
             .work_action_record_readable(frontier, COMPETING_GROUP_KIND, &revision, deadline)
             .await?
         {
-            return Ok(Some(hidden()));
+            return Ok(Some(HumanActionOutcome::Unknown));
         }
         Ok(Some(HumanActionOutcome::Applied {
             current_revision_ref: revision,
@@ -2217,7 +1882,7 @@ impl HumanGovernanceService {
         expected_frontier: u64,
         expected_group_revision_id: RevisionId,
         chosen_attempt_id: AttemptId,
-        cause: Option<&str>,
+        cause: &str,
         deadline: std::time::Instant,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let current = self
@@ -2264,11 +1929,7 @@ impl HumanGovernanceService {
             .into_iter()
             .find(|(id, _)| *id == chosen_attempt_id)
         else {
-            return if cause.is_some() {
-                Ok(COMPETING_ACTION_UNAVAILABLE)
-            } else {
-                Err(HumanGovernanceError::InvalidInput)
-            };
+            return Ok(COMPETING_ACTION_UNAVAILABLE);
         };
         let (group, command) = resolve_competing_selected(
             work_command_context(request_id, self.effective_config_hash)?,
@@ -2294,14 +1955,10 @@ impl HumanGovernanceService {
         let [event] = command.events() else {
             return Err(HumanGovernanceError::Store);
         };
-        let command = if let Some(cause) = cause {
-            let mut event = event.clone();
-            event.causation_id = Some(cause.to_owned());
-            JournalCommand::new(command.command_id(), vec![event])
-                .map_err(|_| HumanGovernanceError::Store)?
-        } else {
-            command
-        };
+        let mut event = event.clone();
+        event.causation_id = Some(cause.to_owned());
+        let command = JournalCommand::new(command.command_id(), vec![event])
+            .map_err(|_| HumanGovernanceError::Store)?;
         let outcome = match self
             .writer
             .commit_if_frontier(command, now_us()?, frontier)
@@ -2459,21 +2116,6 @@ impl HumanGovernanceService {
         Ok(HumanActionOutcome::Conflict {
             current_revision_ref,
         })
-    }
-
-    pub async fn mark_new_attempt(
-        &self,
-        request_id: RequestId,
-        expected_frontier: u64,
-        expected_attempt_revision_id: RevisionId,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        self.mark_new_attempt_inner(
-            request_id,
-            expected_frontier,
-            expected_attempt_revision_id,
-            None,
-        )
-        .await
     }
 
     pub async fn web_mark_new_attempt_available(
@@ -3911,7 +3553,7 @@ impl HumanGovernanceService {
             return Ok(outcome);
         }
         let outcome = self
-            .review_negative_inner(request, frontier, negative, review, decision, true)
+            .review_negative_inner(request, frontier, negative, review, decision)
             .await?;
         if matches!(outcome, HumanActionOutcome::Conflict { .. })
             && let Some(committed) = self
@@ -3923,25 +3565,6 @@ impl HumanGovernanceService {
         Ok(outcome)
     }
 
-    pub async fn review_negative(
-        &self,
-        request_id: RequestId,
-        expected_frontier: u64,
-        negative_evidence_id: ProcedureNegativeEvidenceId,
-        expected_review_revision_id: RevisionId,
-        decision: HumanNegativeDecision,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        self.review_negative_inner(
-            request_id,
-            expected_frontier,
-            negative_evidence_id,
-            expected_review_revision_id,
-            decision,
-            false,
-        )
-        .await
-    }
-
     async fn review_negative_inner(
         &self,
         request_id: RequestId,
@@ -3949,7 +3572,6 @@ impl HumanGovernanceService {
         negative_evidence_id: ProcedureNegativeEvidenceId,
         expected_review_revision_id: RevisionId,
         decision: HumanNegativeDecision,
-        web: bool,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
         let snapshot = self
             .writer
@@ -3958,15 +3580,13 @@ impl HumanGovernanceService {
             .map_err(|_| HumanGovernanceError::Store)?;
         if snapshot.frontier != expected_frontier {
             return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref: (!web)
-                    .then(|| current_negative_review_revision(&snapshot, negative_evidence_id))
-                    .flatten(),
+                current_revision_ref: None,
             });
         }
         let current_revision = current_negative_review_revision(&snapshot, negative_evidence_id);
         if current_revision.as_deref() != Some(&expected_review_revision_id.to_string()) {
             return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref: (!web).then_some(current_revision).flatten(),
+                current_revision_ref: None,
             });
         }
         let view = ProcedureUsageCurrentView::from_snapshot(&snapshot)
@@ -3991,45 +3611,43 @@ impl HumanGovernanceService {
                 reason: "negative_review_proof_unavailable",
             });
         };
-        if web {
-            let mut permitted = self
-                .web_negative_review_evidence(negative_evidence_id, expected_frontier)
-                .await?
-                .is_some_and(|review| {
-                    review.review_revision_id == expected_review_revision_id
-                        && review.choices.iter().any(|(choice, _)| *choice == decision)
-                });
-            if permitted
-                && let crate::procedure::ProcedureNegativeReviewProof::RequestRevision {
-                    procedure_revision_id,
-                } = &proof
-            {
-                permitted = self
-                    .work_action_record_readable(
-                        expected_frontier,
-                        "procedure_revision",
-                        &procedure_revision_id.to_string(),
-                        std::time::Instant::now() + presentation::READ_DEADLINE,
-                    )
-                    .await?;
-            }
-            if !permitted {
-                let (current, _) = self
-                    .writer
-                    .read_handle()
-                    .state()
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                return Ok(if current != expected_frontier {
-                    HumanActionOutcome::Conflict {
-                        current_revision_ref: None,
-                    }
-                } else {
-                    HumanActionOutcome::Unavailable {
-                        reason: "negative_review_source_unavailable",
-                    }
-                });
-            }
+        let mut permitted = self
+            .web_negative_review_evidence(negative_evidence_id, expected_frontier)
+            .await?
+            .is_some_and(|review| {
+                review.review_revision_id == expected_review_revision_id
+                    && review.choices.iter().any(|(choice, _)| *choice == decision)
+            });
+        if permitted
+            && let crate::procedure::ProcedureNegativeReviewProof::RequestRevision {
+                procedure_revision_id,
+            } = &proof
+        {
+            permitted = self
+                .work_action_record_readable(
+                    expected_frontier,
+                    "procedure_revision",
+                    &procedure_revision_id.to_string(),
+                    std::time::Instant::now() + presentation::READ_DEADLINE,
+                )
+                .await?;
+        }
+        if !permitted {
+            let (current, _) = self
+                .writer
+                .read_handle()
+                .state()
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?;
+            return Ok(if current != expected_frontier {
+                HumanActionOutcome::Conflict {
+                    current_revision_ref: None,
+                }
+            } else {
+                HumanActionOutcome::Unavailable {
+                    reason: "negative_review_source_unavailable",
+                }
+            });
         }
         if decision == HumanNegativeDecision::RequestRevision {
             let semantic_view = SemanticCurrentView::from_snapshot(&snapshot)
@@ -4045,15 +3663,14 @@ impl HumanGovernanceService {
             {
                 ProcedureRevisionRequestResolution::NoDelta { proposal } => {
                     let reference = proposal.proposal_revision_id.to_string();
-                    if web
-                        && !self
-                            .work_action_record_readable(
-                                expected_frontier,
-                                "revision_proposal_revision",
-                                &reference,
-                                std::time::Instant::now() + presentation::READ_DEADLINE,
-                            )
-                            .await?
+                    if !self
+                        .work_action_record_readable(
+                            expected_frontier,
+                            "revision_proposal_revision",
+                            &reference,
+                            std::time::Instant::now() + presentation::READ_DEADLINE,
+                        )
+                        .await?
                     {
                         return Ok(HumanActionOutcome::Unavailable {
                             reason: "negative_revision_source_unavailable",
@@ -4082,22 +3699,18 @@ impl HumanGovernanceService {
                     let [proposal_ordinal] = proposal_ordinals.as_slice() else {
                         return Err(HumanGovernanceError::Store);
                     };
-                    let command = if web {
-                        let [event] = command.events() else {
-                            return Err(HumanGovernanceError::Store);
-                        };
-                        let mut event = event.clone();
-                        event.causation_id = Some(web_negative_cause(
-                            expected_frontier,
-                            negative_evidence_id,
-                            expected_review_revision_id,
-                            decision,
-                        ));
-                        JournalCommand::new(command.command_id(), vec![event])
-                            .map_err(|_| HumanGovernanceError::Store)?
-                    } else {
-                        command
+                    let [event] = command.events() else {
+                        return Err(HumanGovernanceError::Store);
                     };
+                    let mut event = event.clone();
+                    event.causation_id = Some(web_negative_cause(
+                        expected_frontier,
+                        negative_evidence_id,
+                        expected_review_revision_id,
+                        decision,
+                    ));
+                    let command = JournalCommand::new(command.command_id(), vec![event])
+                        .map_err(|_| HumanGovernanceError::Store)?;
                     let outcome = match self
                         .writer
                         .commit_if_frontier(command, now_us()?, snapshot.frontier)
@@ -4107,23 +3720,10 @@ impl HumanGovernanceService {
                         Err(
                             crate::WriterActorError::StaleFrontier
                             | crate::WriterActorError::IdempotencyConflict,
-                        ) if web => {
+                        ) => {
                             // A concurrent retry can compile a different draft before the original commits.
                             return Ok(HumanActionOutcome::Conflict {
                                 current_revision_ref: None,
-                            });
-                        }
-                        Err(crate::WriterActorError::StaleFrontier) => {
-                            let latest = self
-                                .writer
-                                .project()
-                                .await
-                                .map_err(|_| HumanGovernanceError::Store)?;
-                            return Ok(HumanActionOutcome::Conflict {
-                                current_revision_ref: current_negative_review_revision(
-                                    &latest,
-                                    negative_evidence_id,
-                                ),
                             });
                         }
                         Err(_) => return Err(HumanGovernanceError::Store),
@@ -4170,22 +3770,9 @@ impl HumanGovernanceService {
                         .map_err(|_| HumanGovernanceError::Store)?;
                 }
                 Ok(None) => {}
-                Err(crate::WriterActorError::StaleFrontier) if web => {
+                Err(crate::WriterActorError::StaleFrontier) => {
                     return Ok(HumanActionOutcome::Conflict {
                         current_revision_ref: None,
-                    });
-                }
-                Err(crate::WriterActorError::StaleFrontier) => {
-                    let latest = self
-                        .writer
-                        .project()
-                        .await
-                        .map_err(|_| HumanGovernanceError::Store)?;
-                    return Ok(HumanActionOutcome::Conflict {
-                        current_revision_ref: current_negative_review_revision(
-                            &latest,
-                            negative_evidence_id,
-                        ),
                     });
                 }
                 _ => return Err(HumanGovernanceError::Store),
@@ -4199,17 +3786,15 @@ impl HumanGovernanceService {
             return Err(HumanGovernanceError::Store);
         };
         let revision = review.review_event_id.to_string();
-        if web {
-            let mut events = command.events().to_vec();
-            events[0].causation_id = Some(web_negative_cause(
-                expected_frontier,
-                negative_evidence_id,
-                expected_review_revision_id,
-                decision,
-            ));
-            command = JournalCommand::new(command.command_id(), events)
-                .map_err(|_| HumanGovernanceError::Store)?;
-        }
+        let mut events = command.events().to_vec();
+        events[0].causation_id = Some(web_negative_cause(
+            expected_frontier,
+            negative_evidence_id,
+            expected_review_revision_id,
+            decision,
+        ));
+        command = JournalCommand::new(command.command_id(), events)
+            .map_err(|_| HumanGovernanceError::Store)?;
         let outcome = match self
             .writer
             .commit_if_frontier(command, now_us()?, snapshot.frontier)
@@ -4219,22 +3804,9 @@ impl HumanGovernanceService {
             Err(
                 crate::WriterActorError::StaleFrontier
                 | crate::WriterActorError::IdempotencyConflict,
-            ) if web => {
+            ) => {
                 return Ok(HumanActionOutcome::Conflict {
                     current_revision_ref: None,
-                });
-            }
-            Err(crate::WriterActorError::StaleFrontier) => {
-                let latest = self
-                    .writer
-                    .project()
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: current_negative_review_revision(
-                        &latest,
-                        negative_evidence_id,
-                    ),
                 });
             }
             Err(_) => return Err(HumanGovernanceError::Store),

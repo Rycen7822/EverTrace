@@ -27,8 +27,8 @@ use evertrace_domain::{
         EpistemicStatus, PolicyAuthorityProvenance, PolicyHostScope, ProposalAcceptanceAuthority,
         ProposalCreatedBy, ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus,
         ProposalTargetId, ProposalTargetKind, ProposalWaitingOn, SemanticQualifier,
-        TUI_ACCEPTANCE_EVENT_MANIFEST_REF, UserAuthorizationMode, ValidityInterval,
-        tui_acceptance_event_payload,
+        UserAuthorizationMode, ValidityInterval, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
+        WebAcceptanceIntent,
     },
     work::{Task, TaskIdentityConfidence, TaskLifecycle, TaskScopeMembership},
 };
@@ -337,27 +337,56 @@ fn verified_policy_source(
     }
 }
 
-fn tui_acceptance_source(
-    label: &str,
+fn web_acceptance_source(
     proposal: &evertrace_domain::semantic::RevisionProposal,
+    intent: &WebAcceptanceIntent,
     scope: &ScopeFixture,
 ) -> (SourceReceipt, SourceObservation) {
-    let payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        proposal.proposal_revision_id,
-        &proposal.fingerprint,
-    );
-    let (mut receipt, observation) = user_source(
-        label,
+    let payload = intent.canonical(proposal).unwrap();
+    let label = proposal.proposal_id.as_uuid().hyphenated().to_string();
+    let (mut receipt, mut observation) = user_source(
+        &label,
         &payload,
         scope.task.task_id,
         scope.repository.repository_id,
         scope.worktree.worktree_instance_id,
     );
-    receipt.eligible_event_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    let reviewed_scope = intent.reviewed_scope(proposal).unwrap();
+    let instance =
+        SourceInstanceId::parse(format!("web-acceptance:{}", proposal.proposal_id)).unwrap();
+    let revision = SourceRevision::parse(proposal.proposal_revision_id.to_string()).unwrap();
+    let record = SourceRecordIdentity::parse(intent.record_identity(proposal)).unwrap();
+    let observation_id = source_observation_id(&instance, &revision, &record).unwrap();
+    let receipt_id = source_receipt_id(&instance, &revision, &record).unwrap();
+    receipt.source_receipt_id = receipt_id;
+    receipt.source_observation_id = observation_id;
+    receipt.source_instance_id = instance.clone();
+    receipt.source_kind = EvidenceSourceKind::Other;
+    receipt.identity_domain = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.source_ref = proposal.proposal_id.to_string();
+    receipt.source_session_ref = "human-governance".into();
+    receipt.source_revision = revision.clone();
+    receipt.source_record_identity = record.clone();
+    receipt.source_sequence_origin = Some(1);
+    receipt.task_id = reviewed_scope.task_id();
+    receipt.repository_instance_id = reviewed_scope.repository_id();
+    receipt.worktree_instance_id = None;
+    receipt.close_watermark = None;
+    receipt.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.eligible_event_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.cas_ref =
+        evertrace_capture::CasDigest::for_protected_bytes(payload.as_bytes()).to_string();
     let event_at_us = proposal.created_at_us.checked_add(1).unwrap();
     receipt.event_time_us = 0;
     receipt.recorded_at_us = event_at_us;
+    observation.source_observation_id = observation_id;
+    observation.source_instance_id = instance;
+    observation.source_revision = revision;
+    observation.source_record_identity = record;
+    observation.source_receipt_ref = receipt_id;
+    observation.correlation.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.validate().unwrap();
+    observation.validate().unwrap();
     (receipt, observation)
 }
 
@@ -505,6 +534,39 @@ async fn persist_source(
         )
         .await
         .unwrap();
+}
+
+fn atomic_web_accept_command(
+    at: i64,
+    receipt: SourceReceipt,
+    observation: SourceObservation,
+    accepted: &JournalCommand,
+) -> JournalCommand {
+    let mut payloads = vec![
+        JournalPayload::SourceReceiptRecorded(Box::new(receipt.clone())),
+        JournalPayload::SourceObservationRecorded(Box::new(observation.clone())),
+        JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+            source_instance_id: receipt.source_instance_id,
+            source_revision: receipt.source_revision,
+            source_sequence: receipt.source_sequence,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::EvidenceSurface,
+            target_id: observation.source_observation_id.to_string(),
+            algorithm_revision: "s18-semantic-v1".into(),
+            source_watermark: receipt.source_sequence,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: observation.source_observation_id.to_string(),
+            algorithm_revision: "s18-semantic-v1".into(),
+            source_watermark: receipt.source_sequence,
+        }),
+    ];
+    payloads.extend(accepted.events().iter().map(|e| e.payload.clone()));
+    command(at, payloads)
 }
 
 #[test]
@@ -1572,30 +1634,29 @@ fn proposal_submit_dedupes_and_terminal_or_stale_transitions_fail_closed() {
     else {
         panic!("defer must create a successor");
     };
-    view.proposals
+    let mut deferred_view = view.clone();
+    deferred_view
+        .proposals
         .insert(deferred.proposal_id, (*deferred).clone());
-    let ProposalResolution::Revision { value: resumed, .. } = service
-        .resume_deferred(
-            &view,
-            command_context(6),
-            deferred.proposal_id,
-            vec!["obs:1919191919191919191919191919191919191919191919191919191919191919".into()],
-            None,
-        )
-        .unwrap()
-    else {
-        panic!("changed evidence must resume by successor");
-    };
-    assert_eq!(resumed.status, ProposalStatus::Pending);
-    view.proposals
-        .insert(resumed.proposal_id, (*resumed).clone());
+    assert!(
+        service
+            .revise_status(
+                &deferred_view,
+                command_context(6),
+                deferred.proposal_id,
+                ProposalStatus::Rejected,
+                vec![],
+                Some("cannot reject directly from deferred".into()),
+            )
+            .is_err()
+    );
     let ProposalResolution::Revision {
         value: rejected, ..
     } = service
         .revise_status(
             &view,
             command_context(7),
-            resumed.proposal_id,
+            successor.proposal_id,
             ProposalStatus::Rejected,
             vec![],
             Some("not accepted".into()),
@@ -1647,7 +1708,7 @@ fn proposal_submit_dedupes_and_terminal_or_stale_transitions_fail_closed() {
         base_revision_id: Some(RevisionId::new_v7()),
         operation: ProposalOperation::Replace,
         payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Replace {
-            draft: match &resumed.payload {
+            draft: match &rejected.payload {
                 ProposalPayload::Atom(payload) => match payload.as_ref() {
                     AtomProposalPayload::Create { draft } => draft.clone(),
                     _ => unreachable!(),
@@ -1655,8 +1716,8 @@ fn proposal_submit_dedupes_and_terminal_or_stale_transitions_fail_closed() {
                 _ => unreachable!(),
             },
         })),
-        evidence_refs: resumed.evidence_refs.clone(),
-        source_cohort_refs: resumed.source_cohort_refs.clone(),
+        evidence_refs: rejected.evidence_refs.clone(),
+        source_cohort_refs: rejected.source_cohort_refs.clone(),
         eligibility: ProposalEligibility::ManualRequired,
         created_by: ProposalCreatedBy::Agent,
     };
@@ -1665,7 +1726,7 @@ fn proposal_submit_dedupes_and_terminal_or_stale_transitions_fail_closed() {
         Err(SemanticServiceError::BaseConflict)
     ));
 
-    let mut payload_json = serde_json::to_value(&resumed.payload).unwrap();
+    let mut payload_json = serde_json::to_value(&rejected.payload).unwrap();
     payload_json
         .as_object_mut()
         .unwrap()
@@ -1760,33 +1821,14 @@ async fn store_enforces_one_unfinished_proposal_per_fingerprint() {
             .unwrap(),
         ProposalResolution::NoDelta
     ));
-
-    let ProposalResolution::Revision {
-        value: resumed,
-        command: resume_command,
-    } = service
-        .resume_deferred(
-            &deferred_view,
-            command_context(5),
-            deferred.proposal_id,
-            vec![observation.source_observation_id.to_string()],
-            None,
-        )
-        .unwrap()
-    else {
-        panic!("new evidence must explicitly resume the same logical proposal");
-    };
-    assert_eq!(resumed.proposal_id, deferred.proposal_id);
+    assert_eq!(deferred_view.proposals.len(), 1);
     assert_eq!(
-        resumed.parent_proposal_revision_id,
-        Some(deferred.proposal_revision_id)
+        deferred_view.proposals[&first.proposal_id].status,
+        ProposalStatus::Deferred
     );
-    writer.commit(&resume_command, 5).await.unwrap();
-    let final_view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-    assert_eq!(final_view.proposals.len(), 1);
     assert_eq!(
-        final_view.proposals[&first.proposal_id].status,
-        ProposalStatus::Pending
+        deferred.parent_proposal_revision_id,
+        Some(first.proposal_revision_id)
     );
 }
 
@@ -2032,24 +2074,35 @@ async fn task_and_repository_acceptance_are_atomic_restart_safe_and_four_table_o
         panic!("repository proposal must persist");
     };
     writer.commit(&repository_submit, 4).await.unwrap();
-    let (tui_receipt, tui_observation) =
-        tui_acceptance_source("repository-tui", &repository_proposal, &scope);
-    persist_source(&mut writer, &tui_receipt, &tui_observation, 5).await;
     let repository_submitted = writer.project().await.unwrap();
+    let web_intent =
+        WebAcceptanceIntent::for_review(&repository_proposal, repository_submitted.frontier, None)
+            .unwrap();
+    let (web_receipt, web_observation) =
+        web_acceptance_source(&repository_proposal, &web_intent, &scope);
     let repository_accepted = service
         .accept(
             &SemanticCurrentView::from_snapshot(&repository_submitted).unwrap(),
             command_context(6),
             repository_proposal.proposal_id,
-            AtomAcceptanceContext::RepositoryTui {
-                observation: Box::new(tui_observation.clone()),
-                receipt: Box::new(tui_receipt.clone()),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(web_observation.clone()),
+                receipt: Box::new(web_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Repository {
+                    repository_instance_id: scope.repository.repository_id,
+                },
+                intent: web_intent.clone(),
             },
         )
         .unwrap();
-    let before_tui_forge = writer.journal_rows().await.unwrap().len();
-    let mut wrong_reviewed_revision = repository_accepted
-        .command
+    let atomic_accept = atomic_web_accept_command(
+        6,
+        web_receipt.clone(),
+        web_observation.clone(),
+        &repository_accepted.command,
+    );
+    let before_web_forge = writer.journal_rows().await.unwrap().len();
+    let mut wrong_reviewed_revision = atomic_accept
         .events()
         .iter()
         .map(|event| event.payload.clone())
@@ -2071,10 +2124,9 @@ async fn task_and_repository_acceptance_are_atomic_restart_safe_and_four_table_o
             .await
             .is_err()
     );
-    assert_eq!(writer.journal_rows().await.unwrap().len(), before_tui_forge);
+    assert_eq!(writer.journal_rows().await.unwrap().len(), before_web_forge);
 
-    let mut wrong_reviewed_fingerprint = repository_accepted
-        .command
+    let mut wrong_reviewed_fingerprint = atomic_accept
         .events()
         .iter()
         .map(|event| event.payload.clone())
@@ -2092,7 +2144,7 @@ async fn task_and_repository_acceptance_are_atomic_restart_safe_and_four_table_o
             .await
             .is_err()
     );
-    assert_eq!(writer.journal_rows().await.unwrap().len(), before_tui_forge);
+    assert_eq!(writer.journal_rows().await.unwrap().len(), before_web_forge);
 
     let mut ordinary_message_forge = repository_accepted
         .command
@@ -2105,7 +2157,7 @@ async fn task_and_repository_acceptance_are_atomic_restart_safe_and_four_table_o
     for payload in &mut ordinary_message_forge {
         if let JournalPayload::AtomRecorded(atom) = payload {
             atom.source_observation_refs
-                .retain(|id| *id != tui_observation.source_observation_id);
+                .retain(|id| *id != web_observation.source_observation_id);
             let user = atom.user_authorization_provenance.as_mut().unwrap();
             user.user_source_observation_ref = observation.source_observation_id;
             user.source_message_hash = ordinary_message_hash;
@@ -2121,11 +2173,12 @@ async fn task_and_repository_acceptance_are_atomic_restart_safe_and_four_table_o
             acceptance.acceptance_event_ref = observation.source_observation_id.to_string();
             acceptance.reviewer_identity =
                 format!("user_source:{}", observation.source_observation_id);
-            acceptance.authority_basis = ProposalAcceptanceAuthority::TuiAcceptance {
+            acceptance.authority_basis = ProposalAcceptanceAuthority::WebAcceptance {
                 user_source_observation_ref: observation.source_observation_id,
                 authorized_scope_ceiling: AtomScope::Repository {
                     repository_instance_id: scope.repository.repository_id,
                 },
+                intent: web_intent.clone(),
             };
             let evertrace_domain::semantic::AcceptedProposalTarget::Atom { structure_hash, .. } =
                 &mut acceptance.accepted_target
@@ -2141,11 +2194,8 @@ async fn task_and_repository_acceptance_are_atomic_restart_safe_and_four_table_o
             .await
             .is_err()
     );
-    assert_eq!(writer.journal_rows().await.unwrap().len(), before_tui_forge);
-    writer
-        .commit(&repository_accepted.command, 6)
-        .await
-        .unwrap();
+    assert_eq!(writer.journal_rows().await.unwrap().len(), before_web_forge);
+    writer.commit(&atomic_accept, 6).await.unwrap();
     let final_snapshot = writer.project().await.unwrap();
     assert_eq!(final_snapshot, writer.full_projection().await.unwrap());
     let before_no_delta = writer.journal_rows().await.unwrap().len();
@@ -2249,40 +2299,34 @@ async fn store_rejects_objective_authority_without_objective_evidence() {
         panic!("proposal must enter the durable inbox");
     };
     writer.commit(&submit, 2).await.unwrap();
-    let (tui_receipt, tui_observation) =
-        tui_acceptance_source("objective-forge-tui", &proposal, &scope);
-    persist_source(&mut writer, &tui_receipt, &tui_observation, 3).await;
+    let submitted_snapshot = writer.project().await.unwrap();
+    let intent =
+        WebAcceptanceIntent::for_review(&proposal, submitted_snapshot.frontier, None).unwrap();
+    let (web_receipt, web_observation) = web_acceptance_source(&proposal, &intent, &scope);
     let user_acceptance = service
         .accept(
-            &SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap(),
+            &SemanticCurrentView::from_snapshot(&submitted_snapshot).unwrap(),
             command_context(4),
             proposal.proposal_id,
-            AtomAcceptanceContext::TaskTui {
-                observation: Box::new(tui_observation.clone()),
-                receipt: Box::new(tui_receipt.clone()),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(web_observation.clone()),
+                receipt: Box::new(web_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent,
             },
         )
         .unwrap();
+    let atomic_user_acceptance =
+        atomic_web_accept_command(4, web_receipt, web_observation, &user_acceptance.command);
     let before = writer.journal_rows().await.unwrap().len();
-    assert!(writer.commit(&user_acceptance.command, 4).await.is_err());
-    assert_eq!(writer.journal_rows().await.unwrap().len(), before);
-    let acceptance = service
-        .accept(
-            &SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap(),
-            command_context(4),
-            proposal.proposal_id,
-            AtomAcceptanceContext::ObjectiveEvidence {
-                observation: Box::new(tui_observation),
-                receipt: Box::new(tui_receipt),
-            },
-        )
-        .unwrap();
-    assert!(writer.commit(&acceptance.command, 4).await.is_err());
+    assert!(writer.commit(&atomic_user_acceptance, 4).await.is_err());
     assert_eq!(writer.journal_rows().await.unwrap().len(), before);
 }
 
 #[test]
-fn tui_acceptance_adds_a_distinct_user_event_without_rewriting_candidate_provenance() {
+fn web_acceptance_adds_a_distinct_user_event_without_rewriting_candidate_provenance() {
     let temp = TempDir::new().unwrap();
     let scope = scope_fixture(temp.path());
     let (candidate_receipt, mut candidate_observation) = user_source(
@@ -2322,8 +2366,9 @@ fn tui_acceptance_adds_a_distinct_user_event_without_rewriting_candidate_provena
     else {
         panic!("candidate must enter the inbox");
     };
+    let intent = WebAcceptanceIntent::for_review(&value, 1, None).unwrap();
     let (acceptance_receipt, acceptance_observation) =
-        tui_acceptance_source("tui-acceptance", &value, &scope);
+        web_acceptance_source(&value, &intent, &scope);
     let mut view = SemanticCurrentView::default();
     view.proposals.insert(value.proposal_id, (*value).clone());
     let accepted = service
@@ -2331,9 +2376,13 @@ fn tui_acceptance_adds_a_distinct_user_event_without_rewriting_candidate_provena
             &view,
             command_context(2),
             value.proposal_id,
-            AtomAcceptanceContext::TaskTui {
+            AtomAcceptanceContext::Web {
                 observation: Box::new(acceptance_observation.clone()),
                 receipt: Box::new(acceptance_receipt),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent,
             },
         )
         .unwrap();
@@ -2352,11 +2401,11 @@ fn tui_acceptance_adds_a_distinct_user_event_without_rewriting_candidate_provena
 }
 
 #[test]
-fn tui_acceptance_is_bound_to_one_current_proposal_revision() {
+fn web_acceptance_is_bound_to_one_current_proposal_revision() {
     let temp = TempDir::new().unwrap();
     let scope = scope_fixture(temp.path());
     let (receipt, observation) = user_source(
-        "tui-binding-candidate",
+        "web-binding-candidate",
         "candidate evidence",
         scope.task.task_id,
         scope.repository.repository_id,
@@ -2415,6 +2464,7 @@ fn tui_acceptance_is_bound_to_one_current_proposal_revision() {
     let mut view = SemanticCurrentView::default();
     view.proposals.insert(first.proposal_id, (*first).clone());
     view.proposals.insert(second.proposal_id, (*second).clone());
+    let first_intent = WebAcceptanceIntent::for_review(&first, 1, None).unwrap();
 
     let (ordinary_receipt, ordinary_observation) = user_source(
         "ordinary-accept-message",
@@ -2428,25 +2478,33 @@ fn tui_acceptance_is_bound_to_one_current_proposal_revision() {
             &view,
             command_context(2),
             first.proposal_id,
-            AtomAcceptanceContext::TaskTui {
+            AtomAcceptanceContext::Web {
                 observation: Box::new(ordinary_observation),
                 receipt: Box::new(ordinary_receipt),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: first_intent.clone(),
             },
         ),
         Err(SemanticServiceError::InvalidInput)
     ));
 
     let (first_acceptance_receipt, first_acceptance_observation) =
-        tui_acceptance_source("first-tui-binding", &first, &scope);
+        web_acceptance_source(&first, &first_intent, &scope);
     assert!(
         service
             .accept(
                 &view,
                 command_context(2),
                 first.proposal_id,
-                AtomAcceptanceContext::TaskTui {
+                AtomAcceptanceContext::Web {
                     observation: Box::new(first_acceptance_observation.clone()),
                     receipt: Box::new(first_acceptance_receipt.clone()),
+                    authorized_scope_ceiling: AtomScope::Task {
+                        task_id: scope.task.task_id,
+                    },
+                    intent: first_intent.clone(),
                 },
             )
             .is_ok()
@@ -2458,9 +2516,13 @@ fn tui_acceptance_is_bound_to_one_current_proposal_revision() {
             &view,
             command_context(2),
             first.proposal_id,
-            AtomAcceptanceContext::TaskTui {
+            AtomAcceptanceContext::Web {
                 observation: Box::new(first_acceptance_observation.clone()),
                 receipt: Box::new(invalid_recorded_time),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: first_intent.clone(),
             },
         ),
         Err(SemanticServiceError::InvalidInput)
@@ -2470,9 +2532,13 @@ fn tui_acceptance_is_bound_to_one_current_proposal_revision() {
             &view,
             command_context(2),
             second.proposal_id,
-            AtomAcceptanceContext::TaskTui {
+            AtomAcceptanceContext::Web {
                 observation: Box::new(first_acceptance_observation.clone()),
                 receipt: Box::new(first_acceptance_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: first_intent.clone(),
             },
         ),
         Err(SemanticServiceError::InvalidInput)
@@ -2496,23 +2562,32 @@ fn tui_acceptance_is_bound_to_one_current_proposal_revision() {
             &view,
             command_context(4),
             revised.proposal_id,
-            AtomAcceptanceContext::TaskTui {
+            AtomAcceptanceContext::Web {
                 observation: Box::new(first_acceptance_observation),
                 receipt: Box::new(first_acceptance_receipt),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: first_intent,
             },
         ),
         Err(SemanticServiceError::InvalidInput)
     ));
+    let revised_intent = WebAcceptanceIntent::for_review(&revised, 1, None).unwrap();
     let (revised_receipt, revised_observation) =
-        tui_acceptance_source("revised-tui-binding", &revised, &scope);
+        web_acceptance_source(&revised, &revised_intent, &scope);
     let accepted = service
         .accept(
             &view,
             command_context(4),
             revised.proposal_id,
-            AtomAcceptanceContext::TaskTui {
+            AtomAcceptanceContext::Web {
                 observation: Box::new(revised_observation),
                 receipt: Box::new(revised_receipt),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: revised_intent,
             },
         )
         .unwrap();
@@ -2580,20 +2655,7 @@ fn worktree_and_global_atom_proposals_remain_manual_but_unacceptable_in_s18() {
         else {
             panic!("S18 must preserve the proposal for later owners");
         };
-        let mut view = SemanticCurrentView::default();
-        view.proposals.insert(value.proposal_id, (*value).clone());
-        assert!(matches!(
-            service.accept(
-                &view,
-                command_context(20 + index as i64),
-                value.proposal_id,
-                AtomAcceptanceContext::ObjectiveEvidence {
-                    observation: Box::new(observation.clone()),
-                    receipt: Box::new(receipt.clone()),
-                },
-            ),
-            Err(SemanticServiceError::UnsupportedTarget)
-        ));
+        assert!(WebAcceptanceIntent::for_review(&value, 1, None).is_none());
     }
 }
 

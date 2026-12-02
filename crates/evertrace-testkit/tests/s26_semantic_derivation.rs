@@ -29,8 +29,8 @@ use evertrace_domain::{
         ProposalTargetId, ProposalTargetKind, Scenario, ScenarioScope, ScenarioStatus,
         ScenarioWorkstream, SemanticCandidate, SemanticCompleteness, SemanticDerivationRun,
         SemanticDigest, SemanticDigestTrigger, SemanticJobTarget, SemanticQualifier,
-        SemanticSourceTarget, SemanticStructuredDelta, TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
-        ValidityInterval, WikiProjection, job_fingerprint, tui_acceptance_event_payload,
+        SemanticSourceTarget, SemanticStructuredDelta, ValidityInterval,
+        WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent, WikiProjection, job_fingerprint,
     },
     work::{
         BoundaryStatus, EpisodeLifecycle, PhaseContract, PhaseKind, Task, TaskIdentityConfidence,
@@ -596,26 +596,52 @@ fn atom_draft(seed: &Seed, text: &str, scope: AtomScope, at: i64) -> AtomDraft {
     }
 }
 
-fn tui_acceptance_source(
-    label: &str,
+fn web_acceptance_source(
     proposal: &evertrace_domain::semantic::RevisionProposal,
-    seed: &Seed,
+    intent: &WebAcceptanceIntent,
+    seed_task: TaskId,
+    seed_repo: RepositoryId,
+    seed_worktree: WorktreeId,
 ) -> (SourceReceipt, SourceObservation) {
-    let payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        proposal.proposal_revision_id,
-        &proposal.fingerprint,
-    );
-    let (mut receipt, observation) = source(
-        label,
-        &payload,
-        seed.task.task_id,
-        seed.repository.repository_id,
-        seed.worktree.worktree_instance_id,
-    );
-    receipt.eligible_event_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    let payload = intent.canonical(proposal).unwrap();
+    let label = proposal.proposal_id.as_uuid().hyphenated().to_string();
+    let (mut receipt, mut observation) =
+        source(&label, &payload, seed_task, seed_repo, seed_worktree);
+    let scope = intent.reviewed_scope(proposal).unwrap();
+    let instance =
+        SourceInstanceId::parse(format!("web-acceptance:{}", proposal.proposal_id)).unwrap();
+    let revision = SourceRevision::parse(proposal.proposal_revision_id.to_string()).unwrap();
+    let record = SourceRecordIdentity::parse(intent.record_identity(proposal)).unwrap();
+    let observation_id = source_observation_id(&instance, &revision, &record).unwrap();
+    let receipt_id = source_receipt_id(&instance, &revision, &record).unwrap();
+    receipt.source_receipt_id = receipt_id;
+    receipt.source_observation_id = observation_id;
+    receipt.source_instance_id = instance.clone();
+    receipt.source_kind = EvidenceSourceKind::Other;
+    receipt.identity_domain = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.source_ref = proposal.proposal_id.to_string();
+    receipt.source_session_ref = "human-governance".into();
+    receipt.source_revision = revision.clone();
+    receipt.source_record_identity = record.clone();
+    receipt.source_sequence_origin = Some(1);
+    receipt.task_id = scope.task_id();
+    receipt.repository_instance_id = scope.repository_id();
+    receipt.worktree_instance_id = None;
+    receipt.close_watermark = None;
+    receipt.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.eligible_event_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.cas_ref =
+        evertrace_capture::CasDigest::for_protected_bytes(payload.as_bytes()).to_string();
     receipt.event_time_us = 0;
     receipt.recorded_at_us = proposal.created_at_us.checked_add(1).unwrap();
+    observation.source_observation_id = observation_id;
+    observation.source_instance_id = instance;
+    observation.source_revision = revision;
+    observation.source_record_identity = record;
+    observation.source_receipt_ref = receipt_id;
+    observation.correlation.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.validate().unwrap();
+    observation.validate().unwrap();
     (receipt, observation)
 }
 
@@ -3685,29 +3711,61 @@ async fn accepted_repository_atom_builds_reopen_safe_wiki_lineage_and_deprecatio
         .commit_if_frontier(&repository_submit, 5, closed_snapshot.frontier)
         .await
         .unwrap();
-    let (acceptance_receipt, acceptance_observation) =
-        tui_acceptance_source("wiki-acceptance", &repository_proposal, &seed);
-    persist_source(
-        &mut seed.writer,
-        &acceptance_receipt,
-        &acceptance_observation,
-        6,
-    )
-    .await;
     let submitted = seed.writer.project().await.unwrap();
+    let acceptance_intent =
+        WebAcceptanceIntent::for_review(&repository_proposal, submitted.frontier, None).unwrap();
+    let (acceptance_receipt, acceptance_observation) = web_acceptance_source(
+        &repository_proposal,
+        &acceptance_intent,
+        seed.task.task_id,
+        seed.repository.repository_id,
+        seed.worktree.worktree_instance_id,
+    );
     let accepted = service
         .accept(
             &SemanticCurrentView::from_snapshot(&submitted).unwrap(),
             proposal_context(7),
             repository_proposal.proposal_id,
-            AtomAcceptanceContext::RepositoryTui {
-                observation: Box::new(acceptance_observation),
-                receipt: Box::new(acceptance_receipt),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(acceptance_observation.clone()),
+                receipt: Box::new(acceptance_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Repository {
+                    repository_instance_id: seed.repository.repository_id,
+                },
+                intent: acceptance_intent,
             },
         )
         .unwrap();
+    let mut accept_events = vec![
+        JournalPayload::SourceReceiptRecorded(Box::new(acceptance_receipt.clone())),
+        JournalPayload::SourceObservationRecorded(Box::new(acceptance_observation.clone())),
+        JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+            source_instance_id: acceptance_receipt.source_instance_id,
+            source_revision: acceptance_receipt.source_revision,
+            source_sequence: acceptance_receipt.source_sequence,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::EvidenceSurface,
+            target_id: acceptance_observation.source_observation_id.to_string(),
+            algorithm_revision: "s26-semantic-v1".into(),
+            source_watermark: acceptance_receipt.source_sequence,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: acceptance_observation.source_observation_id.to_string(),
+            algorithm_revision: "s26-semantic-v1".into(),
+            source_watermark: acceptance_receipt.source_sequence,
+        }),
+    ]
+    .into_iter()
+    .map(|payload| JournalEventDraft::runtime(7, CONFIG, "s26-test-v1", payload))
+    .collect::<Vec<_>>();
+    accept_events.extend(accepted.command.events().iter().cloned());
+    let atomic_accept = JournalCommand::new(accepted.command.command_id(), accept_events).unwrap();
     seed.writer
-        .commit_if_frontier(&accepted.command, 7, submitted.frontier)
+        .commit_if_frontier(&atomic_accept, 7, submitted.frontier)
         .await
         .unwrap();
 
@@ -3820,36 +3878,75 @@ async fn accepted_repository_atom_builds_reopen_safe_wiki_lineage_and_deprecatio
         .commit_if_frontier(&deprecate_submit, 8, reopened.frontier)
         .await
         .unwrap();
-    let deprecate_payload = tui_acceptance_event_payload(
-        deprecate_proposal.proposal_id,
-        deprecate_proposal.proposal_revision_id,
-        &deprecate_proposal.fingerprint,
-    );
-    let (mut deprecate_receipt, deprecate_observation) = source(
-        "wiki-deprecation",
-        &deprecate_payload,
+    let deprecate_submitted = writer.project().await.unwrap();
+    let deprecate_intent = WebAcceptanceIntent::for_atom_deprecation(
+        &deprecate_proposal,
+        deprecate_submitted.frontier,
+        AtomScope::Repository {
+            repository_instance_id: repository_id,
+        },
+    )
+    .unwrap();
+    let (deprecate_receipt, deprecate_observation) = web_acceptance_source(
+        &deprecate_proposal,
+        &deprecate_intent,
         task_id,
         repository_id,
         worktree_id,
     );
-    deprecate_receipt.eligible_event_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
-    deprecate_receipt.event_time_us = 0;
-    deprecate_receipt.recorded_at_us = deprecate_proposal.created_at_us + 1;
-    persist_source(&mut writer, &deprecate_receipt, &deprecate_observation, 9).await;
-    let deprecate_submitted = writer.project().await.unwrap();
     let deprecated = service
         .accept(
             &SemanticCurrentView::from_snapshot(&deprecate_submitted).unwrap(),
             proposal_context(10),
             deprecate_proposal.proposal_id,
-            AtomAcceptanceContext::RepositoryTui {
-                observation: Box::new(deprecate_observation),
-                receipt: Box::new(deprecate_receipt),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(deprecate_observation.clone()),
+                receipt: Box::new(deprecate_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Repository {
+                    repository_instance_id: repository_id,
+                },
+                intent: deprecate_intent,
             },
         )
         .unwrap();
+    let mut deprecate_events = vec![
+        JournalPayload::SourceReceiptRecorded(Box::new(deprecate_receipt.clone())),
+        JournalPayload::SourceObservationRecorded(Box::new(deprecate_observation.clone())),
+        JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+            source_instance_id: deprecate_receipt.source_instance_id,
+            source_revision: deprecate_receipt.source_revision,
+            source_sequence: deprecate_receipt.source_sequence,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::EvidenceSurface,
+            target_id: deprecate_observation.source_observation_id.to_string(),
+            algorithm_revision: "s26-semantic-v1".into(),
+            source_watermark: deprecate_receipt.source_sequence,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: deprecate_observation.source_observation_id.to_string(),
+            algorithm_revision: "s26-semantic-v1".into(),
+            source_watermark: deprecate_receipt.source_sequence,
+        }),
+    ]
+    .into_iter()
+    .map(|payload| JournalEventDraft::runtime(10, CONFIG, "s26-test-v1", payload))
+    .collect::<Vec<_>>();
+    for event in deprecated.command.events() {
+        let mut event = event.clone();
+        if matches!(event.payload, JournalPayload::AtomRecorded(_)) {
+            event.algorithm_revision =
+                evertrace_store::projections::WEB_ATOM_SUCCESSOR_SUPPORT_REVISION.into();
+        }
+        deprecate_events.push(event);
+    }
+    let atomic_deprecate =
+        JournalCommand::new(deprecated.command.command_id(), deprecate_events).unwrap();
     writer
-        .commit_if_frontier(&deprecated.command, 10, deprecate_submitted.frontier)
+        .commit_if_frontier(&atomic_deprecate, 10, deprecate_submitted.frontier)
         .await
         .unwrap();
     assert_eq!(

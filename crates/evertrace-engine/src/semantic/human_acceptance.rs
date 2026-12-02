@@ -12,26 +12,24 @@ use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
         HostCorrelationEvidence, IdentityStrength, ObservationRole, SourceRevisionMode, SourceRole,
-        hex, payload_fingerprint,
+        hex,
     },
     ids::{CommandId, CoreMembershipId, RequestId, RevisionProposalId, SourceObservationId},
     procedure::{ProcedurePublicationState, ProcedureScope},
-    purge::{ObjectDeletionLedgerEvent, ObjectReauthorizationIntent},
     revision::RevisionId,
     semantic::{
         AcceptedProposalTarget, Atom, AtomAuthority, AtomProposalPayload, AtomScope,
         CoreMembership, CoreMembershipProposalPayload, HumanAtomAuthoring,
         ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
         ProposalPayload, ProposalStatus, ProposalTargetId, ProposalWaitingOn, RevisionProposal,
-        SupportThresholdSnapshot, TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
-        WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent, WebProposalEdit,
-        is_human_authoring_manifest, tui_acceptance_capture_matches, tui_acceptance_event_payload,
+        SupportThresholdSnapshot, WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent,
+        WebProposalEdit, is_human_authoring_manifest,
     },
 };
 use evertrace_store::{
     JournalCommand, JournalPayload, ObjectDeletionCandidateAdmission,
     ObjectDeletionCandidateAdmissionView, ObjectDeletionCurrentView, ProjectionSnapshot,
-    RecoveryEvidenceCurrentView, SemanticCurrentView, SourceIngestWatermark,
+    SemanticCurrentView, SourceIngestWatermark,
 };
 use thiserror::Error;
 
@@ -46,24 +44,14 @@ use crate::{
     },
     semantic::{
         AtomAcceptanceContext, CoreMembershipAcceptanceContext, ProposalCommandContext,
-        ProposalResolution, RevisionProposalService, SubmitProposalRequest, SupportAtomAcceptance,
-        accept_core_membership, current_core_candidate, select_support_atom_acceptance,
+        ProposalResolution, RevisionProposalService, SubmitProposalRequest, accept_core_membership,
+        current_core_candidate, select_support_atom_acceptance,
     },
 };
 
 mod authoring;
 
 pub(crate) const ALGORITHM_REVISION: &str = "s31-human-governance-v1";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HumanProposalDecision {
-    Accept,
-    EditAndAccept(Box<ProposalPayload>),
-    Reauthorize,
-    MergeAndAccept,
-    Defer,
-    Reject,
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HumanActionOutcome {
@@ -89,60 +77,6 @@ pub enum HumanGovernanceError {
     InvalidInput,
     #[error("human governance store failure")]
     Store,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ProposalEditIntent {
-    original_proposal_id: RevisionProposalId,
-    original_proposal_revision_id: RevisionId,
-    original_fingerprint: [u8; 32],
-    new_proposal: RevisionProposal,
-}
-
-impl ProposalEditIntent {
-    fn new(original: &RevisionProposal, new_proposal: RevisionProposal) -> Self {
-        Self {
-            original_proposal_id: original.proposal_id,
-            original_proposal_revision_id: original.proposal_revision_id,
-            original_fingerprint: original.fingerprint,
-            new_proposal,
-        }
-    }
-
-    fn validate(&self, original: &RevisionProposal) -> Result<(), HumanGovernanceError> {
-        if self.original_proposal_id != original.proposal_id
-            || self.original_proposal_revision_id != original.proposal_revision_id
-            || self.original_fingerprint != original.fingerprint
-        {
-            return Err(HumanGovernanceError::InvalidInput);
-        }
-        original
-            .validate_edit_candidate(&self.new_proposal)
-            .map_err(|_| HumanGovernanceError::InvalidInput)
-    }
-
-    fn canonical_toml(&self, original: &RevisionProposal) -> Result<String, HumanGovernanceError> {
-        self.validate(original)?;
-        original
-            .edit_intent_toml(&self.new_proposal)
-            .map_err(|_| HumanGovernanceError::InvalidInput)
-    }
-
-    fn from_toml(value: &str) -> Result<Self, HumanGovernanceError> {
-        let (
-            original_proposal_id,
-            original_proposal_revision_id,
-            original_fingerprint,
-            new_proposal,
-        ) = RevisionProposal::parse_edit_intent_toml(value)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        Ok(Self {
-            original_proposal_id,
-            original_proposal_revision_id,
-            original_fingerprint,
-            new_proposal,
-        })
-    }
 }
 
 /// Protected human decisions and reserved capture recovery, independent of any management surface.
@@ -202,11 +136,9 @@ impl HumanAcceptanceService {
                     .map_err(|_| HumanGovernanceError::Store)?;
                 continue;
             }
-            let web = match verified.body.eligible_event_manifest_ref.as_str() {
-                TUI_ACCEPTANCE_EVENT_MANIFEST_REF => false,
-                WEB_ACCEPTANCE_EVENT_MANIFEST_REF => true,
-                _ => return Err(HumanGovernanceError::Store),
-            };
+            if verified.body.eligible_event_manifest_ref != WEB_ACCEPTANCE_EVENT_MANIFEST_REF {
+                return Err(HumanGovernanceError::Store);
+            }
             let proposal_id = RevisionProposalId::from_str(&verified.body.source_ref)
                 .map_err(|_| HumanGovernanceError::Store)?;
             let snapshot = self
@@ -223,160 +155,10 @@ impl HumanAcceptanceService {
                 .get(&reviewed_revision)
                 .filter(|value| value.proposal_id == proposal_id)
                 .ok_or(HumanGovernanceError::Store)?;
-            if web {
-                Box::pin(self.reconcile_web(&verified, &cas, &snapshot, &view, reviewed)).await?;
-                spool
-                    .acknowledge_segment(segment, 1)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                continue;
-            }
-            if let Some(reserved) =
-                try_read_reauthorization_intent(&verified, &cas, &snapshot, reviewed)?
-            {
-                let deletion = reserved.deletion;
-                let intent = reserved.intent;
-                let source = reviewed;
-                let canonical = intent
-                    .canonical_toml(&deletion, reviewed)
-                    .ok_or(HumanGovernanceError::Store)?;
-                validate_reauthorization_capture(&verified, source, &canonical)?;
-                if let Some(committed) = self
-                    .writer
-                    .committed_command(verified.body.command_id)
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?
-                {
-                    let accepted = verify_reauthorization_cohort(
-                        &committed.payloads,
-                        &verified,
-                        &deletion,
-                        reviewed,
-                    )?;
-                    if view.proposals.get(&accepted.proposal_id) != Some(&accepted) {
-                        return Err(HumanGovernanceError::Store);
-                    }
-                    spool
-                        .acknowledge_segment(segment, 1)
-                        .map_err(|_| HumanGovernanceError::Store)?;
-                    continue;
-                }
-                if view.proposals.get(&source.proposal_id) != Some(source) {
-                    continue;
-                }
-                let request_id = RequestId::from_uuid(verified.body.command_id.as_uuid())
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                drop(segment);
-                let _ = Box::pin(self.accept_reauthorization(request_id, &snapshot, &view, source))
-                    .await?;
-                continue;
-            }
-            if let Some(intent) = try_read_edit_intent(&verified, &cas, reviewed)? {
-                validate_edit_capture(&verified, reviewed, &intent)?;
-                if let Some(committed) = self
-                    .writer
-                    .committed_command(verified.body.command_id)
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?
-                {
-                    let (superseded, accepted) = verify_edit_acceptance_cohort(
-                        &committed.payloads,
-                        &verified,
-                        reviewed,
-                        &intent,
-                    )?;
-                    validate_current_edit_cohort(&snapshot, &view, &superseded, &accepted)?;
-                    spool
-                        .acknowledge_segment(segment, 1)
-                        .map_err(|_| HumanGovernanceError::Store)?;
-                    continue;
-                }
-                if view.proposals.get(&proposal_id) != Some(reviewed) {
-                    spool
-                        .acknowledge_segment(segment, 1)
-                        .map_err(|_| HumanGovernanceError::Store)?;
-                    continue;
-                }
-                let request_id = RequestId::from_uuid(verified.body.command_id.as_uuid())
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                drop(segment);
-                let _ = self
-                    .accept_edit(
-                        request_id,
-                        &snapshot,
-                        &view,
-                        reviewed,
-                        intent.new_proposal.payload,
-                    )
-                    .await?;
-                continue;
-            }
-            validate_acceptance_capture(&verified, reviewed)?;
-            if let Some(committed) = self
-                .writer
-                .committed_command(verified.body.command_id)
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?
-            {
-                let accepted = verify_acceptance_payload_cohort(
-                    &committed.payloads,
-                    &verified,
-                    reviewed,
-                    None,
-                )?;
-                if view.proposals.get(&proposal_id) != Some(&accepted) {
-                    return Err(HumanGovernanceError::Store);
-                }
-                spool
-                    .acknowledge_segment(segment, 1)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                continue;
-            }
-            let Some(proposal) = view.proposals.get(&proposal_id) else {
-                spool
-                    .acknowledge_segment(segment, 1)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                continue;
-            };
-            // A reservation is a record of intent, not permission to bypass a later deletion.
-            if proposal.proposal_revision_id.to_string() != verified.body.source_revision.as_str()
-                || !proposal.status.is_open()
-                || !matches!(
-                    deletion_admission(&snapshot, &view, proposal)?,
-                    ObjectDeletionCandidateAdmission::Clear
-                )
-            {
-                spool
-                    .acknowledge_segment(segment, 1)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                continue;
-            }
-            if !global_atom_creation_support_current(&snapshot, &view, proposal)?
-                || inactive_unchanged_procedure(&snapshot, proposal)?
-                || !self
-                    .replacement_supports_accessible(&snapshot, &view, proposal)
-                    .await?
-            {
-                spool
-                    .acknowledge_segment(segment, 1)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                continue;
-            }
-            if proposal.operation == ProposalOperation::Merge
-                && RevisionProposalService
-                    .validate_atom_merge(&view, proposal.proposal_id)
-                    .is_err()
-            {
-                spool
-                    .acknowledge_segment(segment, 1)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-                continue;
-            }
-            let request_id = RequestId::from_uuid(verified.body.command_id.as_uuid())
+            Box::pin(self.reconcile_web(&verified, &cas, &snapshot, &view, reviewed)).await?;
+            spool
+                .acknowledge_segment(segment, 1)
                 .map_err(|_| HumanGovernanceError::Store)?;
-            drop(segment);
-            let _ = self
-                .accept_plain(request_id, &snapshot, &view, proposal)
-                .await?;
         }
         Ok(())
     }
@@ -406,12 +188,7 @@ impl HumanAcceptanceService {
         {
             // A different already-committed use of this request ID cannot be overwritten.
             if web_acceptance_outcome(&committed, reviewed, |saved| saved == &intent).is_some() {
-                verify_acceptance_payload_cohort(
-                    &committed.payloads,
-                    verified,
-                    reviewed,
-                    Some(&intent),
-                )?;
+                verify_acceptance_payload_cohort(&committed.payloads, verified, reviewed, &intent)?;
             }
             return Ok(());
         }
@@ -444,7 +221,6 @@ impl HumanAcceptanceService {
                         .is_some()
             } else if reviewed.support_atom_validation().is_some()
                 || reviewed.procedure_support_replacement().is_some()
-                || reviewed.operation == ProposalOperation::Deprecate
             {
                 service
                     .web_support_proposal_current_at(snapshot, view, reviewed)
@@ -464,7 +240,9 @@ impl HumanAcceptanceService {
                     .web_core_anchor_at(snapshot, view, reviewed)
                     .await?
                     .is_none())
-            || ((reviewed.operation == ProposalOperation::Replace || intent.edit().is_some())
+            || ((reviewed.operation == ProposalOperation::Replace
+                || intent.deprecated_atom_scope.is_some()
+                || intent.edit().is_some())
                 && !service.web_base_accessible(snapshot, reviewed).await?)
             || !service.web_merge_accessible_at(snapshot, reviewed).await?
         {
@@ -486,7 +264,7 @@ impl HumanAcceptanceService {
             .await
             .map_err(|_| HumanGovernanceError::Store)?
             .ok_or(HumanGovernanceError::Store)?;
-        verify_acceptance_payload_cohort(&committed.payloads, verified, reviewed, Some(&intent))?;
+        verify_acceptance_payload_cohort(&committed.payloads, verified, reviewed, &intent)?;
         Ok(())
     }
 
@@ -537,7 +315,7 @@ impl HumanAcceptanceService {
                 None,
             )?;
             if !matches!(
-                deletion_admission(snapshot, view, &prepared.new_proposal)?,
+                deletion_admission(snapshot, view, &prepared)?,
                 ObjectDeletionCandidateAdmission::Clear
             ) {
                 return Err(HumanGovernanceError::InvalidInput);
@@ -546,14 +324,12 @@ impl HumanAcceptanceService {
                 snapshot,
                 view,
                 original: reviewed,
-                reviewed: &prepared.new_proposal,
+                reviewed: &prepared,
                 acceptance: authority,
                 command_context: context,
                 effective_config_hash: self.effective_config_hash,
                 global_promotion: &self.global_promotion,
-                support: None,
             })?
-            .events
         } else {
             self.web_plain_acceptance(snapshot, view, reviewed, context, authority)?
         };
@@ -844,13 +620,13 @@ impl HumanAcceptanceService {
             return Ok(conflict());
         };
         if ((proposal.support_atom_validation().is_some()
-            || proposal.procedure_support_replacement().is_some()
-            || proposal.operation == ProposalOperation::Deprecate
-                && proposal.core_withdrawal().is_none())
+            || proposal.procedure_support_replacement().is_some())
             && !service
                 .web_support_proposal_current_at(&snapshot, &view, proposal)
                 .await?)
-            || ((proposal.operation == ProposalOperation::Replace || intent.edit().is_some())
+            || ((proposal.operation == ProposalOperation::Replace
+                || intent.deprecated_atom_scope.is_some()
+                || intent.edit().is_some())
                 && !service.web_base_accessible(&snapshot, proposal).await?)
             || !Box::pin(authored_creation_scope_current(
                 service, &snapshot, proposal,
@@ -917,7 +693,7 @@ impl HumanAcceptanceService {
         let mut capture = CaptureRuntime::open_for_admission(runtime.clone())
             .map_err(|_| HumanGovernanceError::Store)?;
         let capture_record =
-            human_acceptance_capture_input(proposal, &canonical, &record_id, scope, true)?;
+            human_acceptance_capture_input(proposal, &canonical, &record_id, scope)?;
         // A repeated request ID cannot reserve a different confirmation. Different requests
         // for one proposal compete at the existing journal frontier check.
         let routing_hint = format!("web-{}", command.as_uuid().hyphenated());
@@ -959,7 +735,7 @@ impl HumanAcceptanceService {
             .await
             .map_err(|_| HumanGovernanceError::Store)?
             .ok_or(HumanGovernanceError::Store)?;
-        verify_acceptance_payload_cohort(&committed.payloads, &verified, proposal, Some(&intent))?;
+        verify_acceptance_payload_cohort(&committed.payloads, &verified, proposal, &intent)?;
         let outcome = web_acceptance_outcome(&committed, proposal, |saved| saved == &intent)
             .ok_or(HumanGovernanceError::Store)?;
         acknowledge_web_reservation(&spool, &segment).await?;
@@ -1142,995 +918,6 @@ impl HumanAcceptanceService {
         Ok(HumanActionOutcome::Applied {
             current_revision_ref: next.proposal_revision_id.to_string(),
             audit_event_ref: audit.clone(),
-        })
-    }
-
-    pub async fn decide_proposal(
-        &self,
-        request_id: RequestId,
-        expected_frontier: u64,
-        proposal_id: RevisionProposalId,
-        expected_revision_id: RevisionId,
-        expected_fingerprint: &str,
-        decision: HumanProposalDecision,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        if expected_fingerprint.len() != 64
-            || !expected_fingerprint
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(HumanGovernanceError::InvalidInput);
-        }
-        if matches!(
-            &decision,
-            HumanProposalDecision::Accept
-                | HumanProposalDecision::MergeAndAccept
-                | HumanProposalDecision::Reauthorize
-        ) {
-            Box::pin(self.reconcile_reserved_once()).await?;
-        }
-        let snapshot = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        if let HumanProposalDecision::EditAndAccept(edited_payload) = &decision
-            && let Some(original) =
-                view.proposal_revisions
-                    .get(&expected_revision_id)
-                    .filter(|value| {
-                        value.proposal_id == proposal_id
-                            && hex(&value.fingerprint) == expected_fingerprint
-                    })
-            && let Some(accepted) = accepted_edit_retry(&snapshot, &view, original, edited_payload)?
-        {
-            Box::pin(self.reconcile_reserved_once()).await?;
-            return Ok(HumanActionOutcome::NoDelta {
-                current_revision_ref: accepted.proposal_revision_id.to_string(),
-            });
-        }
-        if let HumanProposalDecision::Reauthorize = &decision
-            && let Some(original) =
-                view.proposal_revisions
-                    .get(&expected_revision_id)
-                    .filter(|value| {
-                        value.proposal_id == proposal_id
-                            && hex(&value.fingerprint) == expected_fingerprint
-                    })
-            && let Some(accepted) = accepted_reauthorization_retry(&snapshot, &view, original)?
-        {
-            Box::pin(self.reconcile_reserved_once()).await?;
-            return Ok(HumanActionOutcome::NoDelta {
-                current_revision_ref: accepted.proposal_revision_id.to_string(),
-            });
-        }
-        let Some(current) = view.proposals.get(&proposal_id) else {
-            return Err(HumanGovernanceError::InvalidInput);
-        };
-        if matches!(
-            &decision,
-            HumanProposalDecision::Accept | HumanProposalDecision::MergeAndAccept
-        ) && current.status == ProposalStatus::Accepted
-            && current.acceptance.as_ref().is_some_and(|acceptance| {
-                acceptance.reviewed_proposal_revision_id == expected_revision_id
-                    && hex(&acceptance.reviewed_fingerprint) == expected_fingerprint
-            })
-        {
-            return Ok(HumanActionOutcome::NoDelta {
-                current_revision_ref: current.proposal_revision_id.to_string(),
-            });
-        }
-        if snapshot.frontier != expected_frontier {
-            return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref: Some(current.proposal_revision_id.to_string()),
-            });
-        }
-        if current.proposal_revision_id != expected_revision_id
-            || hex(&current.fingerprint) != expected_fingerprint
-        {
-            return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref: Some(current.proposal_revision_id.to_string()),
-            });
-        }
-        let deletion_admission = deletion_admission(&snapshot, &view, current)?;
-        if matches!(
-            &decision,
-            HumanProposalDecision::Accept
-                | HumanProposalDecision::EditAndAccept(_)
-                | HumanProposalDecision::MergeAndAccept
-        ) && !matches!(deletion_admission, ObjectDeletionCandidateAdmission::Clear)
-        {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "forgotten_object_requires_explicit_reauthorization",
-            });
-        }
-        let next_status = match &decision {
-            HumanProposalDecision::Defer => ProposalStatus::Deferred,
-            HumanProposalDecision::Reject => ProposalStatus::Rejected,
-            HumanProposalDecision::Accept => {
-                let (plain_accept_eligible, _) = proposal_acceptance_eligibility(&view, current);
-                if !plain_accept_eligible {
-                    return Ok(HumanActionOutcome::Unavailable {
-                        reason: "atomic_plain_acceptance_unavailable",
-                    });
-                }
-                return self
-                    .accept_plain(request_id, &snapshot, &view, current)
-                    .await;
-            }
-            HumanProposalDecision::EditAndAccept(edited_payload) => {
-                if !proposal_edit_supported(&current.payload) {
-                    return Ok(HumanActionOutcome::Unavailable {
-                        reason: "atomic_edit_and_accept_unavailable",
-                    });
-                }
-                return self
-                    .accept_edit(
-                        request_id,
-                        &snapshot,
-                        &view,
-                        current,
-                        edited_payload.as_ref().clone(),
-                    )
-                    .await;
-            }
-            HumanProposalDecision::Reauthorize => {
-                if deletion_admission
-                    .representative_historical_deletion()
-                    .is_none()
-                    || current.operation != ProposalOperation::Create
-                {
-                    return Ok(HumanActionOutcome::Unavailable {
-                        reason: "object_reauthorization_unavailable",
-                    });
-                }
-                return Box::pin(
-                    self.accept_reauthorization(request_id, &snapshot, &view, current),
-                )
-                .await;
-            }
-            HumanProposalDecision::MergeAndAccept => {
-                let (_, merge_and_accept_eligible) =
-                    proposal_acceptance_eligibility(&view, current);
-                if !merge_and_accept_eligible {
-                    return Ok(HumanActionOutcome::Unavailable {
-                        reason: "atomic_merge_and_accept_unavailable",
-                    });
-                }
-                return self
-                    .accept_plain(request_id, &snapshot, &view, current)
-                    .await;
-            }
-        };
-        let context = command_context(request_id, self.effective_config_hash)?;
-        match RevisionProposalService
-            .revise_status(
-                &view,
-                context,
-                proposal_id,
-                next_status,
-                Vec::new(),
-                Some(
-                    match &decision {
-                        HumanProposalDecision::Defer => "human_deferred",
-                        HumanProposalDecision::Reject => "human_rejected",
-                        HumanProposalDecision::Reauthorize => unreachable!(),
-                        _ => unreachable!(),
-                    }
-                    .into(),
-                ),
-            )
-            .map_err(|_| HumanGovernanceError::InvalidInput)?
-        {
-            ProposalResolution::NoDelta => Ok(HumanActionOutcome::NoDelta {
-                current_revision_ref: current.proposal_revision_id.to_string(),
-            }),
-            ProposalResolution::Revision { value, command } => {
-                let revision = value.proposal_revision_id.to_string();
-                let outcome = match self
-                    .writer
-                    .commit_if_frontier(command, now_us()?, snapshot.frontier)
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(crate::WriterActorError::StaleFrontier) => {
-                        let latest = self
-                            .writer
-                            .project()
-                            .await
-                            .map_err(|_| HumanGovernanceError::Store)?;
-                        return Ok(HumanActionOutcome::Conflict {
-                            current_revision_ref: current_proposal_revision(&latest, proposal_id),
-                        });
-                    }
-                    Err(_) => return Err(HumanGovernanceError::Store),
-                };
-                let audit = outcome
-                    .event_ids
-                    .last()
-                    .cloned()
-                    .ok_or(HumanGovernanceError::Store)?;
-                Ok(HumanActionOutcome::Applied {
-                    current_revision_ref: revision,
-                    audit_event_ref: audit,
-                })
-            }
-        }
-    }
-
-    async fn accept_edit(
-        &self,
-        request_id: RequestId,
-        snapshot: &ProjectionSnapshot,
-        view: &SemanticCurrentView,
-        original: &RevisionProposal,
-        edited_payload: ProposalPayload,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let Some(runtime_snapshot) = self.runtime_snapshot.as_ref() else {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "atomic_tui_acceptance_source_unavailable",
-            });
-        };
-        if original.procedure_support_replacement().is_some()
-            || original
-                .atom_support_replacement()
-                .is_some_and(|(_, draft)| {
-                    original
-                        .base_revision_id
-                        .and_then(|id| view.atom_revisions.get(&id))
-                        .is_some_and(|base| {
-                            base.supports_revision_refs != draft.supports_revision_refs
-                        })
-                })
-        {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "support_replacement_requires_exact_acceptance",
-            });
-        }
-        let support = match support_atom_acceptance(snapshot, view, original) {
-            Ok(value) => value,
-            Err(crate::semantic::SemanticServiceError::Store(_)) => {
-                return Err(HumanGovernanceError::Store);
-            }
-            Err(_) => {
-                return Ok(HumanActionOutcome::Unavailable {
-                    reason: "support_linked_global_acceptance_unavailable",
-                });
-            }
-        };
-        let record_id = format!(
-            "tui-accept-{}-{}",
-            original.proposal_id, original.proposal_revision_id
-        );
-        let routing_hint = format!("tui-{}", original.proposal_id.as_uuid().hyphenated());
-        let max_segments = usize::try_from(runtime_snapshot.max_main_files)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let spool = DurableSpool::open_read_only(
-            runtime_snapshot.spool_dir.clone(),
-            runtime_snapshot
-                .spool_limits()
-                .map_err(|_| HumanGovernanceError::Store)?,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        let cas = CasStore::open(runtime_snapshot.cas_dir.clone())
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let mut claimed = claim_isolated_record(&spool, &record_id, max_segments)?;
-        if let Some(segment) = claimed.take() {
-            let frame = segment
-                .frames()
-                .first()
-                .filter(|_| segment.frames().len() == 1)
-                .ok_or(HumanGovernanceError::Store)?;
-            let verified =
-                verify_capture_frame(frame, &cas).map_err(|_| HumanGovernanceError::Store)?;
-            let stored = read_edit_intent(&verified, &cas, original)?;
-            validate_edit_capture(&verified, original, &stored)?;
-            if stored.new_proposal.payload == edited_payload {
-                claimed = Some(segment);
-            } else {
-                match self
-                    .writer
-                    .committed_command(verified.body.command_id)
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?
-                {
-                    None if view.proposals.get(&original.proposal_id) == Some(original) => {
-                        spool
-                            .acknowledge_segment(segment, 1)
-                            .map_err(|_| HumanGovernanceError::Store)?;
-                    }
-                    _ => return Err(HumanGovernanceError::Store),
-                }
-            }
-        }
-        if claimed.is_none() {
-            let command_id = CommandId::from_uuid(request_id.as_uuid())
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-            let created_at_us = now_us()?;
-            let (intent, _) = prepare_edit_candidate(
-                view,
-                original,
-                edited_payload.clone(),
-                command_id,
-                created_at_us,
-                self.effective_config_hash,
-                None,
-            )?;
-            let canonical = intent.canonical_toml(original)?;
-            let scope = acceptance_capture_scope(&intent.new_proposal, view)?;
-            let mut capture = CaptureRuntime::open(runtime_snapshot.clone())
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let isolated = capture
-                .capture_isolated(
-                    acceptance_capture_input(original, &canonical, &record_id, scope)?,
-                    command_id,
-                    &routing_hint,
-                )
-                .map_err(|_| HumanGovernanceError::Store)?;
-            if !matches!(isolated.outcome, CaptureOutcome::Durable { .. }) {
-                return Err(HumanGovernanceError::Store);
-            }
-            claimed = Some(isolated.segment);
-        }
-        let segment = claimed.ok_or(HumanGovernanceError::Store)?;
-        let frame = segment
-            .frames()
-            .first()
-            .filter(|_| segment.frames().len() == 1)
-            .ok_or(HumanGovernanceError::Store)?;
-        let verified =
-            verify_capture_frame(frame, &cas).map_err(|_| HumanGovernanceError::Store)?;
-        let intent = read_edit_intent(&verified, &cas, original)?;
-        validate_edit_capture(&verified, original, &intent)?;
-        if intent.new_proposal.payload != edited_payload {
-            return Err(HumanGovernanceError::Store);
-        }
-        let occurred_at_us = now_us()?;
-        let command_context = ProposalCommandContext {
-            command_id: verified.body.command_id,
-            occurred_at_us,
-            effective_config_hash: self.effective_config_hash,
-            algorithm_revision: ALGORITHM_REVISION.into(),
-        };
-        let mut edited_view = view.clone();
-        edited_view
-            .proposals
-            .insert(intent.new_proposal.proposal_id, intent.new_proposal.clone());
-        edited_view.proposal_revisions.insert(
-            intent.new_proposal.proposal_revision_id,
-            intent.new_proposal.clone(),
-        );
-        let context = acceptance_context(&intent.new_proposal, &edited_view, &verified)?;
-        let composed = compose_edited_acceptance(EditedAcceptanceInput {
-            snapshot,
-            view,
-            original,
-            reviewed: &intent.new_proposal,
-            acceptance: context,
-            command_context,
-            effective_config_hash: self.effective_config_hash,
-            global_promotion: &self.global_promotion,
-            support: support.as_ref(),
-        })?;
-        let accepted_revision = composed.accepted_revision;
-        let superseded = composed.superseded;
-        let mut events = capture_event_drafts(
-            &verified,
-            None,
-            self.effective_config_hash,
-            ALGORITHM_REVISION,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        events.extend(composed.events);
-        let audit_ordinal = events
-            .iter()
-            .position(|event| {
-                matches!(
-                    &event.payload,
-                    JournalPayload::RevisionProposalRecorded(value)
-                        if value.proposal_id == intent.new_proposal.proposal_id
-                            && value.status == ProposalStatus::Accepted
-                )
-            })
-            .ok_or(HumanGovernanceError::Store)?;
-        let command = acceptance_command(view, verified.body.command_id, events)
-            .map_err(|_| HumanGovernanceError::InvalidInput)?;
-        let outcome = match self
-            .writer
-            .commit_if_frontier(command, occurred_at_us, snapshot.frontier)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(crate::WriterActorError::StaleFrontier) => {
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: current_proposal_revision(
-                        &self
-                            .writer
-                            .project()
-                            .await
-                            .map_err(|_| HumanGovernanceError::Store)?,
-                        original.proposal_id,
-                    ),
-                });
-            }
-            Err(_) => return Err(HumanGovernanceError::Store),
-        };
-        let committed = self
-            .writer
-            .committed_command(verified.body.command_id)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
-            .ok_or(HumanGovernanceError::Store)?;
-        let (committed_superseded, committed_accepted) =
-            verify_edit_acceptance_cohort(&committed.payloads, &verified, original, &intent)?;
-        let fresh = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let fresh_view =
-            SemanticCurrentView::from_snapshot(&fresh).map_err(|_| HumanGovernanceError::Store)?;
-        validate_current_edit_cohort(
-            &fresh,
-            &fresh_view,
-            &committed_superseded,
-            &committed_accepted,
-        )?;
-        if committed_superseded.as_ref() != superseded.as_ref()
-            || committed_accepted.proposal_revision_id != accepted_revision
-        {
-            return Err(HumanGovernanceError::Store);
-        }
-        let audit_event_ref = outcome
-            .event_ids
-            .get(audit_ordinal)
-            .cloned()
-            .ok_or(HumanGovernanceError::Store)?;
-        spool
-            .acknowledge_segment(segment, 1)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        Ok(HumanActionOutcome::Applied {
-            current_revision_ref: accepted_revision.to_string(),
-            audit_event_ref,
-        })
-    }
-
-    async fn accept_reauthorization(
-        &self,
-        request_id: RequestId,
-        snapshot: &ProjectionSnapshot,
-        view: &SemanticCurrentView,
-        original: &RevisionProposal,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let Some(runtime_snapshot) = self.runtime_snapshot.as_ref() else {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "atomic_tui_acceptance_source_unavailable",
-            });
-        };
-        let admission = deletion_admission(snapshot, view, original)?;
-        let deletion = admission
-            .representative_historical_deletion()
-            .cloned()
-            .ok_or(HumanGovernanceError::InvalidInput)?;
-        let record_id = format!(
-            "tui-reauthorize-{}-{}",
-            original.proposal_id, original.proposal_revision_id
-        );
-        let routing_hint = format!("tui-{}", original.proposal_id.as_uuid().hyphenated());
-        let max_segments = usize::try_from(runtime_snapshot.max_main_files)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let spool = DurableSpool::open_read_only(
-            runtime_snapshot.spool_dir.clone(),
-            runtime_snapshot
-                .spool_limits()
-                .map_err(|_| HumanGovernanceError::Store)?,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        let cas = CasStore::open(runtime_snapshot.cas_dir.clone())
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let mut claimed = claim_isolated_record(&spool, &record_id, max_segments)?;
-        if claimed.is_none() {
-            let command_id = CommandId::from_uuid(request_id.as_uuid())
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-            let intent = ObjectReauthorizationIntent::new(&deletion, original)
-                .ok_or(HumanGovernanceError::InvalidInput)?;
-            let canonical = intent
-                .canonical_toml(&deletion, original)
-                .ok_or(HumanGovernanceError::InvalidInput)?;
-            let scope = acceptance_capture_scope(original, view)?;
-            let mut capture = CaptureRuntime::open(runtime_snapshot.clone())
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let isolated = capture
-                .capture_isolated(
-                    acceptance_capture_input(original, &canonical, &record_id, scope)?,
-                    command_id,
-                    &routing_hint,
-                )
-                .map_err(|_| HumanGovernanceError::Store)?;
-            if !matches!(isolated.outcome, CaptureOutcome::Durable { .. }) {
-                return Err(HumanGovernanceError::Store);
-            }
-            claimed = Some(isolated.segment);
-        }
-        let segment = claimed.ok_or(HumanGovernanceError::Store)?;
-        let frame = segment
-            .frames()
-            .first()
-            .filter(|_| segment.frames().len() == 1)
-            .ok_or(HumanGovernanceError::Store)?;
-        let verified =
-            verify_capture_frame(frame, &cas).map_err(|_| HumanGovernanceError::Store)?;
-        let intent = read_reauthorization_intent(&verified, &cas, &deletion, original)?;
-        let reviewed = original;
-        let canonical = intent
-            .canonical_toml(&deletion, reviewed)
-            .ok_or(HumanGovernanceError::Store)?;
-        validate_reauthorization_capture(&verified, reviewed, &canonical)?;
-        let occurred_at_us = now_us()?;
-        let command_context = ProposalCommandContext {
-            command_id: verified.body.command_id,
-            occurred_at_us,
-            effective_config_hash: self.effective_config_hash,
-            algorithm_revision: ALGORITHM_REVISION.into(),
-        };
-        let mut events = capture_event_drafts(
-            &verified,
-            None,
-            self.effective_config_hash,
-            ALGORITHM_REVISION,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        let acceptance = reauthorization_acceptance_context(reviewed, view, &verified, canonical)?;
-        let (accepted_revision, accepted_command) = match &reviewed.payload {
-            ProposalPayload::Atom(_) => {
-                let accepted = RevisionProposalService
-                    .accept(view, command_context, reviewed.proposal_id, acceptance)
-                    .map_err(|_| HumanGovernanceError::InvalidInput)?;
-                (accepted.proposal.proposal_revision_id, accepted.command)
-            }
-            ProposalPayload::Procedure(_) => {
-                let result = accept_procedure(
-                    view,
-                    command_context,
-                    reviewed.proposal_id,
-                    ProcedureAcceptanceContext::Manual(acceptance),
-                    None,
-                    None,
-                    &self.global_promotion,
-                )
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-                match result {
-                    ProcedureAcceptanceResolution::Command {
-                        proposal, command, ..
-                    } => (proposal.proposal_revision_id, command),
-                    ProcedureAcceptanceResolution::AcceptedExisting { .. }
-                    | ProcedureAcceptanceResolution::NoDelta => {
-                        return Err(HumanGovernanceError::Store);
-                    }
-                }
-            }
-            ProposalPayload::CoreMembership(payload) => {
-                let CoreMembershipProposalPayload::Create {
-                    atom_revision_id, ..
-                } = payload.as_ref()
-                else {
-                    return Err(HumanGovernanceError::InvalidInput);
-                };
-                let atom = view
-                    .atom_revisions
-                    .get(atom_revision_id)
-                    .ok_or(HumanGovernanceError::InvalidInput)?;
-                let membership = accept_core_membership(
-                    view,
-                    command_context,
-                    reviewed.proposal_id,
-                    CoreMembershipAcceptanceContext::Tui(acceptance),
-                    atom,
-                    CoreMembershipId::from_uuid(reviewed.proposal_id.as_uuid())
-                        .map_err(|_| HumanGovernanceError::InvalidInput)?,
-                    SupportThresholdSnapshot {
-                        minimum_surviving_support: 1,
-                        require_authorization: true,
-                    },
-                )
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-                (membership.proposal.proposal_revision_id, membership.command)
-            }
-            ProposalPayload::ReservedTarget { .. } => {
-                return Err(HumanGovernanceError::InvalidInput);
-            }
-        };
-        events.extend(accepted_command.events().iter().cloned());
-        let audit_ordinal = events
-            .iter()
-            .position(|event| {
-                matches!(
-                    &event.payload,
-                    JournalPayload::RevisionProposalRecorded(value)
-                        if value.proposal_id == reviewed.proposal_id
-                            && value.status == ProposalStatus::Accepted
-                )
-            })
-            .ok_or(HumanGovernanceError::Store)?;
-        let command = acceptance_command(view, verified.body.command_id, events)
-            .map_err(|_| HumanGovernanceError::InvalidInput)?;
-        let outcome = match self
-            .writer
-            .commit_if_frontier(command, occurred_at_us, snapshot.frontier)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(crate::WriterActorError::StaleFrontier) => {
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: current_proposal_revision(
-                        &self
-                            .writer
-                            .project()
-                            .await
-                            .map_err(|_| HumanGovernanceError::Store)?,
-                        original.proposal_id,
-                    ),
-                });
-            }
-            Err(_) => return Err(HumanGovernanceError::Store),
-        };
-        let committed = self
-            .writer
-            .committed_command(verified.body.command_id)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
-            .ok_or(HumanGovernanceError::Store)?;
-        let accepted =
-            verify_reauthorization_cohort(&committed.payloads, &verified, &deletion, reviewed)?;
-        if accepted.proposal_revision_id != accepted_revision {
-            return Err(HumanGovernanceError::Store);
-        }
-        let audit_event_ref = outcome
-            .event_ids
-            .get(audit_ordinal)
-            .cloned()
-            .ok_or(HumanGovernanceError::Store)?;
-        spool
-            .acknowledge_segment(segment, 1)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        Ok(HumanActionOutcome::Applied {
-            current_revision_ref: accepted_revision.to_string(),
-            audit_event_ref,
-        })
-    }
-
-    async fn replacement_supports_accessible(
-        &self,
-        snapshot: &ProjectionSnapshot,
-        view: &SemanticCurrentView,
-        proposal: &RevisionProposal,
-    ) -> Result<bool, HumanGovernanceError> {
-        if let Some((validation, draft)) = proposal.procedure_support_replacement() {
-            let base = match current_procedure(snapshot, proposal) {
-                Ok((Some(base), _)) => base,
-                Ok(_) | Err(HumanGovernanceError::InvalidInput) => return Ok(false),
-                Err(error) => return Err(error),
-            };
-            let service =
-                crate::HumanGovernanceService::new(self.writer.clone(), self.effective_config_hash);
-            return Ok(
-                draft.support_revision_refs != base.draft.support_revision_refs
-                    && service
-                        .new_procedure_supports_accessible(
-                            snapshot,
-                            view,
-                            validation,
-                            base.revision_id,
-                            &draft.support_revision_refs,
-                        )
-                        .await?
-                    && service.proposal_accessible(snapshot, proposal).await?,
-            );
-        }
-        let Some((validation, draft)) = proposal.atom_support_replacement() else {
-            return Ok(true);
-        };
-        let base = view
-            .atom_revisions
-            .get(
-                &proposal
-                    .base_revision_id
-                    .ok_or(HumanGovernanceError::Store)?,
-            )
-            .ok_or(HumanGovernanceError::Store)?;
-        if draft.supports_revision_refs == base.supports_revision_refs {
-            return Ok(true);
-        }
-        match select_support_atom_acceptance(snapshot, proposal) {
-            Ok(_) => (),
-            Err(crate::semantic::SemanticServiceError::Store(_)) => {
-                return Err(HumanGovernanceError::Store);
-            }
-            Err(_) => return Ok(false),
-        }
-        let service =
-            crate::HumanGovernanceService::new(self.writer.clone(), self.effective_config_hash);
-        service
-            .new_atom_supports_accessible(
-                snapshot,
-                view,
-                validation,
-                base,
-                &draft.supports_revision_refs,
-            )
-            .await
-    }
-
-    async fn accept_plain(
-        &self,
-        request_id: RequestId,
-        snapshot: &ProjectionSnapshot,
-        view: &SemanticCurrentView,
-        proposal: &RevisionProposal,
-    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        if core_membership_already_active(snapshot, proposal)? {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "core_membership_already_active",
-            });
-        }
-        let Some(runtime_snapshot) = self.runtime_snapshot.as_ref() else {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "atomic_tui_acceptance_source_unavailable",
-            });
-        };
-        if !global_atom_creation_support_current(snapshot, view, proposal)? {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "global_atom_creation_support_unavailable",
-            });
-        }
-        if inactive_unchanged_procedure(snapshot, proposal)? {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "existing_procedure_not_active",
-            });
-        }
-        if !self
-            .replacement_supports_accessible(snapshot, view, proposal)
-            .await?
-        {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "replacement_support_unavailable",
-            });
-        }
-        let support = match support_atom_acceptance(snapshot, view, proposal) {
-            Ok(value) => value,
-            Err(crate::semantic::SemanticServiceError::Store(_)) => {
-                return Err(HumanGovernanceError::Store);
-            }
-            Err(_) => {
-                return Ok(HumanActionOutcome::Unavailable {
-                    reason: "support_linked_global_acceptance_unavailable",
-                });
-            }
-        };
-        let payload = tui_acceptance_event_payload(
-            proposal.proposal_id,
-            proposal.proposal_revision_id,
-            &proposal.fingerprint,
-        );
-        let record_id = format!(
-            "tui-accept-{}-{}",
-            proposal.proposal_id, proposal.proposal_revision_id
-        );
-        let routing_hint = format!("tui-{}", proposal.proposal_id.as_uuid().hyphenated());
-        let max_segments = usize::try_from(runtime_snapshot.max_main_files)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let spool = DurableSpool::open_read_only(
-            runtime_snapshot.spool_dir.clone(),
-            runtime_snapshot
-                .spool_limits()
-                .map_err(|_| HumanGovernanceError::Store)?,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        let mut claimed = claim_isolated_record(&spool, &record_id, max_segments)?;
-        if claimed.is_none() {
-            let scope = acceptance_capture_scope(proposal, view)?;
-            let command_id = CommandId::from_uuid(request_id.as_uuid())
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-            let mut capture = CaptureRuntime::open(runtime_snapshot.clone())
-                .map_err(|_| HumanGovernanceError::Store)?;
-            let isolated = capture
-                .capture_isolated(
-                    acceptance_capture_input(proposal, &payload, &record_id, scope)?,
-                    command_id,
-                    &routing_hint,
-                )
-                .map_err(|_| HumanGovernanceError::Store)?;
-            if !matches!(isolated.outcome, CaptureOutcome::Durable { .. }) {
-                return Err(HumanGovernanceError::Store);
-            }
-            claimed = Some(isolated.segment);
-        }
-        let segment = claimed.ok_or(HumanGovernanceError::Store)?;
-        let frame = segment
-            .frames()
-            .first()
-            .filter(|_| segment.frames().len() == 1)
-            .ok_or(HumanGovernanceError::Store)?;
-        let cas = CasStore::open(runtime_snapshot.cas_dir.clone())
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let verified =
-            verify_capture_frame(frame, &cas).map_err(|_| HumanGovernanceError::Store)?;
-        validate_acceptance_capture_payload(&verified, proposal, &payload, "tui-accept")?;
-        let context = acceptance_context(proposal, view, &verified)?;
-        let occurred_at_us = now_us()?;
-        let command_context = ProposalCommandContext {
-            command_id: verified.body.command_id,
-            occurred_at_us,
-            effective_config_hash: self.effective_config_hash,
-            algorithm_revision: ALGORITHM_REVISION.into(),
-        };
-        let (accepted_revision, accepted_command) = match &proposal.payload {
-            ProposalPayload::Atom(_) => {
-                let accepted = if let Some(support) = &support {
-                    RevisionProposalService.accept_support_linked(
-                        view,
-                        command_context,
-                        proposal.proposal_id,
-                        context,
-                        support,
-                    )
-                } else {
-                    RevisionProposalService.accept(
-                        view,
-                        command_context,
-                        proposal.proposal_id,
-                        context,
-                    )
-                }
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-                (accepted.proposal.proposal_revision_id, accepted.command)
-            }
-            ProposalPayload::Procedure(_) => {
-                let (current, publication) = current_procedure(snapshot, proposal)?;
-                let result = if proposal.procedure_support_replacement().is_some() {
-                    accept_procedure_support_repair(
-                        view,
-                        command_context,
-                        proposal.proposal_id,
-                        context,
-                        current.as_ref().ok_or(HumanGovernanceError::InvalidInput)?,
-                        &self.global_promotion,
-                    )
-                } else {
-                    accept_procedure(
-                        view,
-                        command_context,
-                        proposal.proposal_id,
-                        ProcedureAcceptanceContext::Manual(context),
-                        current.as_ref(),
-                        publication,
-                        &self.global_promotion,
-                    )
-                }
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-                match result {
-                    ProcedureAcceptanceResolution::Command {
-                        proposal, command, ..
-                    }
-                    | ProcedureAcceptanceResolution::AcceptedExisting { proposal, command } => {
-                        (proposal.proposal_revision_id, command)
-                    }
-                    ProcedureAcceptanceResolution::NoDelta => {
-                        return Err(HumanGovernanceError::Store);
-                    }
-                }
-            }
-            ProposalPayload::CoreMembership(payload) => {
-                let CoreMembershipProposalPayload::Create {
-                    atom_revision_id, ..
-                } = payload.as_ref()
-                else {
-                    return Ok(HumanActionOutcome::Unavailable {
-                        reason: "atomic_core_conflict_acceptance_unavailable",
-                    });
-                };
-                let atom = view
-                    .atom_revisions
-                    .get(atom_revision_id)
-                    .ok_or(HumanGovernanceError::InvalidInput)?;
-                let membership = accept_core_membership(
-                    view,
-                    command_context,
-                    proposal.proposal_id,
-                    CoreMembershipAcceptanceContext::Tui(context),
-                    atom,
-                    evertrace_domain::ids::CoreMembershipId::from_uuid(
-                        proposal.proposal_id.as_uuid(),
-                    )
-                    .map_err(|_| HumanGovernanceError::InvalidInput)?,
-                    SupportThresholdSnapshot {
-                        minimum_surviving_support: 1,
-                        require_authorization: true,
-                    },
-                )
-                .map_err(|_| HumanGovernanceError::InvalidInput)?;
-                (membership.proposal.proposal_revision_id, membership.command)
-            }
-            ProposalPayload::ReservedTarget { .. } => {
-                return Ok(HumanActionOutcome::Unavailable {
-                    reason: "atomic_plain_acceptance_unavailable",
-                });
-            }
-        };
-        let mut events = capture_event_drafts(
-            &verified,
-            None,
-            self.effective_config_hash,
-            ALGORITHM_REVISION,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        events.extend(accepted_command.events().iter().cloned());
-        let audit_ordinal = events
-            .iter()
-            .position(|event| {
-                matches!(
-                    &event.payload,
-                    JournalPayload::RevisionProposalRecorded(value)
-                        if value.proposal_id == proposal.proposal_id
-                            && value.status == ProposalStatus::Accepted
-                )
-            })
-            .ok_or(HumanGovernanceError::Store)?;
-        let command = acceptance_command(view, verified.body.command_id, events)
-            .map_err(|_| HumanGovernanceError::InvalidInput)?;
-        let outcome = match self
-            .writer
-            .commit_if_frontier(command, occurred_at_us, snapshot.frontier)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(crate::WriterActorError::StaleFrontier) => {
-                return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: current_proposal_revision(
-                        &self
-                            .writer
-                            .project()
-                            .await
-                            .map_err(|_| HumanGovernanceError::Store)?,
-                        proposal.proposal_id,
-                    ),
-                });
-            }
-            Err(_) => return Err(HumanGovernanceError::Store),
-        };
-        let committed = self
-            .writer
-            .committed_command(verified.body.command_id)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
-            .ok_or(HumanGovernanceError::Store)?;
-        let accepted =
-            verify_acceptance_payload_cohort(&committed.payloads, &verified, proposal, None)?;
-        let fresh = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let fresh_view =
-            SemanticCurrentView::from_snapshot(&fresh).map_err(|_| HumanGovernanceError::Store)?;
-        if fresh_view.proposals.get(&proposal.proposal_id) != Some(&accepted)
-            || accepted.proposal_revision_id != accepted_revision
-        {
-            return Err(HumanGovernanceError::Store);
-        }
-        let audit_event_ref = outcome
-            .event_ids
-            .get(audit_ordinal)
-            .cloned()
-            .ok_or(HumanGovernanceError::Store)?;
-        spool
-            .acknowledge_segment(segment, 1)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        Ok(HumanActionOutcome::Applied {
-            current_revision_ref: accepted_revision.to_string(),
-            audit_event_ref,
         })
     }
 }
@@ -2395,35 +1182,6 @@ pub(crate) fn proposal_acceptance_eligibility(
     (plain, merge)
 }
 
-fn proposal_edit_supported(payload: &ProposalPayload) -> bool {
-    match payload {
-        ProposalPayload::Atom(payload) => matches!(
-            payload.as_ref(),
-            AtomProposalPayload::Create { .. }
-                | AtomProposalPayload::Replace { .. }
-                | AtomProposalPayload::Deprecate { .. }
-                | AtomProposalPayload::Reclassify { .. }
-        ),
-        ProposalPayload::Procedure(payload) => matches!(
-            payload.as_ref(),
-            evertrace_domain::semantic::ProcedureProposalPayload::Create { .. }
-                | evertrace_domain::semantic::ProcedureProposalPayload::Replace { .. }
-        ),
-        ProposalPayload::CoreMembership(_) | ProposalPayload::ReservedTarget { .. } => false,
-    }
-}
-
-fn current_proposal_revision(
-    snapshot: &ProjectionSnapshot,
-    proposal_id: RevisionProposalId,
-) -> Option<String> {
-    SemanticCurrentView::from_snapshot(snapshot)
-        .ok()?
-        .proposals
-        .get(&proposal_id)
-        .map(|proposal: &RevisionProposal| proposal.proposal_revision_id.to_string())
-}
-
 #[derive(Clone, Copy)]
 struct AcceptanceCaptureScope {
     task_id: Option<evertrace_domain::ids::TaskId>,
@@ -2481,29 +1239,6 @@ fn proposal_scope(
     }
 }
 
-fn support_atom_acceptance(
-    snapshot: &ProjectionSnapshot,
-    view: &SemanticCurrentView,
-    proposal: &RevisionProposal,
-) -> Result<Option<SupportAtomAcceptance>, crate::semantic::SemanticServiceError> {
-    let Some(ProposalTargetId::Atom(atom_id)) = proposal.target_id else {
-        return Ok(None);
-    };
-    let Some(base_revision_id) = proposal.base_revision_id else {
-        return Ok(None);
-    };
-    let Some(atom) = view.atoms.get(&atom_id) else {
-        return Err(crate::semantic::SemanticServiceError::BaseConflict);
-    };
-    if atom.revision_id != base_revision_id {
-        return Err(crate::semantic::SemanticServiceError::BaseConflict);
-    }
-    if atom.scope != AtomScope::Global {
-        return Ok(None);
-    }
-    select_support_atom_acceptance(snapshot, proposal).map(Some)
-}
-
 fn acceptance_capture_scope(
     proposal: &RevisionProposal,
     view: &SemanticCurrentView,
@@ -2551,33 +1286,18 @@ async fn authored_creation_scope_current(
     }
 }
 
-fn acceptance_capture_input(
-    proposal: &RevisionProposal,
-    payload: &str,
-    record_id: &str,
-    scope: AcceptanceCaptureScope,
-) -> Result<CaptureRecordInput, HumanGovernanceError> {
-    human_acceptance_capture_input(proposal, payload, record_id, scope, false)
-}
-
 fn human_acceptance_capture_input(
     proposal: &RevisionProposal,
     payload: &str,
     record_id: &str,
     scope: AcceptanceCaptureScope,
-    web: bool,
 ) -> Result<CaptureRecordInput, HumanGovernanceError> {
-    let (source, manifest) = if web {
-        ("web-acceptance", WEB_ACCEPTANCE_EVENT_MANIFEST_REF)
-    } else {
-        ("tui-acceptance", TUI_ACCEPTANCE_EVENT_MANIFEST_REF)
-    };
     human_capture_input(
         (proposal.proposal_id, proposal.proposal_revision_id),
         payload,
         record_id,
         scope,
-        (source, manifest),
+        ("web-acceptance", WEB_ACCEPTANCE_EVENT_MANIFEST_REF),
     )
 }
 
@@ -2647,78 +1367,6 @@ fn human_capture_input(
     })
 }
 
-fn acceptance_context(
-    proposal: &RevisionProposal,
-    view: &SemanticCurrentView,
-    verified: &crate::capture::VerifiedCapture,
-) -> Result<AtomAcceptanceContext, HumanGovernanceError> {
-    let observation = Box::new(verified.observation.clone());
-    let receipt = Box::new(verified.receipt.clone());
-    Ok(match proposal_scope(proposal, view)? {
-        AtomScope::Task { .. } => AtomAcceptanceContext::TaskTui {
-            observation,
-            receipt,
-        },
-        AtomScope::Repository { .. } | AtomScope::Worktree { .. } => {
-            AtomAcceptanceContext::RepositoryTui {
-                observation,
-                receipt,
-            }
-        }
-        AtomScope::Global => AtomAcceptanceContext::GlobalTui {
-            observation,
-            receipt,
-        },
-    })
-}
-
-fn reauthorization_acceptance_context(
-    proposal: &RevisionProposal,
-    view: &SemanticCurrentView,
-    verified: &crate::capture::VerifiedCapture,
-    canonical_payload: String,
-) -> Result<AtomAcceptanceContext, HumanGovernanceError> {
-    let scope = proposal_scope(proposal, view)?;
-    let authorized_scope_ceiling = match scope {
-        AtomScope::Task { task_id } => AtomScope::Task { task_id },
-        AtomScope::Repository {
-            repository_instance_id,
-        }
-        | AtomScope::Worktree {
-            repository_instance_id,
-            ..
-        } => AtomScope::Repository {
-            repository_instance_id,
-        },
-        AtomScope::Global => AtomScope::Global,
-    };
-    Ok(AtomAcceptanceContext::ReauthorizationTui {
-        observation: Box::new(verified.observation.clone()),
-        receipt: Box::new(verified.receipt.clone()),
-        authorized_scope_ceiling,
-        canonical_payload,
-    })
-}
-
-fn claim_isolated_record(
-    spool: &DurableSpool,
-    record_id: &str,
-    limit: usize,
-) -> Result<Option<evertrace_capture::SealedSegment>, HumanGovernanceError> {
-    let mut matching = spool
-        .isolated_segments(limit)
-        .map_err(|_| HumanGovernanceError::Store)?
-        .into_iter()
-        .filter(|segment| {
-            segment.frames().len() == 1 && segment.frames()[0].record.spool_record_id == record_id
-        });
-    let result = matching.next();
-    if matching.next().is_some() {
-        return Err(HumanGovernanceError::Store);
-    }
-    Ok(result)
-}
-
 fn current_procedure(
     snapshot: &ProjectionSnapshot,
     proposal: &RevisionProposal,
@@ -2768,32 +1416,6 @@ fn current_procedure(
         .ok_or(HumanGovernanceError::InvalidInput)
 }
 
-fn inactive_unchanged_procedure(
-    snapshot: &ProjectionSnapshot,
-    proposal: &RevisionProposal,
-) -> Result<bool, HumanGovernanceError> {
-    let ProposalPayload::Procedure(payload) = &proposal.payload else {
-        return Ok(false);
-    };
-    if !matches!(
-        payload.as_ref(),
-        evertrace_domain::semantic::ProcedureProposalPayload::Replace { .. }
-    ) {
-        return Ok(false);
-    }
-    let (current, publication) = current_procedure(snapshot, proposal)?;
-    Ok(current
-        .as_ref()
-        .is_some_and(|current| current.draft == *payload.draft())
-        && !matches!(
-            publication,
-            Some(
-                ProcedurePublicationState::ActiveProbationary
-                    | ProcedurePublicationState::ActiveStable
-            )
-        ))
-}
-
 fn prepare_edit_candidate(
     view: &SemanticCurrentView,
     original: &RevisionProposal,
@@ -2802,7 +1424,7 @@ fn prepare_edit_candidate(
     created_at_us: i64,
     effective_config_hash: [u8; 32],
     identity: Option<(RevisionProposalId, RevisionId)>,
-) -> Result<(ProposalEditIntent, JournalCommand), HumanGovernanceError> {
+) -> Result<(RevisionProposal, JournalCommand), HumanGovernanceError> {
     let (proposal_id, proposal_revision_id) =
         identity.unwrap_or_else(|| (RevisionProposalId::new_v7(), RevisionId::new_v7()));
     let request = SubmitProposalRequest {
@@ -2828,9 +1450,10 @@ fn prepare_edit_candidate(
     else {
         return Err(HumanGovernanceError::InvalidInput);
     };
-    let intent = ProposalEditIntent::new(original, *value);
-    intent.validate(original)?;
-    Ok((intent, command))
+    original
+        .validate_edit_candidate(&value)
+        .map_err(|_| HumanGovernanceError::InvalidInput)?;
+    Ok((*value, command))
 }
 
 struct EditedAcceptanceInput<'a> {
@@ -2842,21 +1465,13 @@ struct EditedAcceptanceInput<'a> {
     command_context: ProposalCommandContext,
     effective_config_hash: [u8; 32],
     global_promotion: &'a GlobalPromotionConfig,
-    support: Option<&'a crate::semantic::SupportAtomAcceptance>,
-}
-
-struct EditedAcceptanceCommand {
-    superseded: Box<RevisionProposal>,
-    accepted_revision: RevisionId,
-    events: Vec<evertrace_store::JournalEventDraft>,
 }
 
 fn compose_edited_acceptance(
     input: EditedAcceptanceInput<'_>,
-) -> Result<EditedAcceptanceCommand, HumanGovernanceError> {
+) -> Result<Vec<evertrace_store::JournalEventDraft>, HumanGovernanceError> {
     let ProposalResolution::Revision {
-        value: superseded,
-        command: supersede,
+        command: supersede, ..
     } = RevisionProposalService
         .revise_status(
             input.view,
@@ -2882,7 +1497,7 @@ fn compose_edited_acceptance(
             input.reviewed.proposal_revision_id,
         )),
     )?;
-    if rebuilt.new_proposal != *input.reviewed {
+    if rebuilt != *input.reviewed {
         return Err(HumanGovernanceError::Store);
     }
     let mut edited_view = input.view.clone();
@@ -2892,28 +1507,18 @@ fn compose_edited_acceptance(
     edited_view
         .proposal_revisions
         .insert(input.reviewed.proposal_revision_id, input.reviewed.clone());
-    let (accepted_revision, accepted) = match &input.reviewed.payload {
+    let accepted = match &input.reviewed.payload {
         ProposalPayload::Atom(_) => {
-            let accepted = if let Some(support) = input.support {
-                RevisionProposalService.accept_support_linked_edited(
-                    &edited_view,
-                    input.command_context,
-                    input.reviewed.proposal_id,
-                    input.acceptance,
-                    input.original,
-                    support,
-                )
-            } else {
-                RevisionProposalService.accept_edited(
+            RevisionProposalService
+                .accept_edited(
                     &edited_view,
                     input.command_context,
                     input.reviewed.proposal_id,
                     input.acceptance,
                     input.original,
                 )
-            }
-            .map_err(|_| HumanGovernanceError::InvalidInput)?;
-            (accepted.proposal.proposal_revision_id, accepted.command)
+                .map_err(|_| HumanGovernanceError::InvalidInput)?
+                .command
         }
         ProposalPayload::Procedure(_) => {
             let (current, publication) = current_procedure(input.snapshot, input.reviewed)?;
@@ -2931,12 +1536,8 @@ fn compose_edited_acceptance(
             )
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
             match accepted {
-                ProcedureAcceptanceResolution::Command {
-                    proposal, command, ..
-                }
-                | ProcedureAcceptanceResolution::AcceptedExisting { proposal, command } => {
-                    (proposal.proposal_revision_id, command)
-                }
+                ProcedureAcceptanceResolution::Command { command, .. }
+                | ProcedureAcceptanceResolution::AcceptedExisting { command, .. } => command,
                 ProcedureAcceptanceResolution::NoDelta => {
                     return Err(HumanGovernanceError::Store);
                 }
@@ -2949,488 +1550,7 @@ fn compose_edited_acceptance(
     let mut events = supersede.events().to_vec();
     events.extend(pending.events().iter().cloned());
     events.extend(accepted.events().iter().cloned());
-    Ok(EditedAcceptanceCommand {
-        superseded,
-        accepted_revision,
-        events,
-    })
-}
-
-fn read_edit_intent(
-    verified: &crate::capture::VerifiedCapture,
-    cas: &CasStore,
-    original: &RevisionProposal,
-) -> Result<ProposalEditIntent, HumanGovernanceError> {
-    try_read_edit_intent(verified, cas, original)?.ok_or(HumanGovernanceError::Store)
-}
-
-fn try_read_edit_intent(
-    verified: &crate::capture::VerifiedCapture,
-    cas: &CasStore,
-    original: &RevisionProposal,
-) -> Result<Option<ProposalEditIntent>, HumanGovernanceError> {
-    let digest =
-        CasDigest::from_str(&verified.body.cas_ref).map_err(|_| HumanGovernanceError::Store)?;
-    let bytes = cas.read(&digest).map_err(|_| HumanGovernanceError::Store)?;
-    let Ok(value) = std::str::from_utf8(&bytes) else {
-        return Ok(None);
-    };
-    let Ok(intent) = ProposalEditIntent::from_toml(value) else {
-        return Ok(None);
-    };
-    if intent.canonical_toml(original)?.as_bytes() != bytes.as_slice() {
-        return Err(HumanGovernanceError::Store);
-    }
-    Ok(Some(intent))
-}
-
-fn read_reauthorization_intent(
-    verified: &crate::capture::VerifiedCapture,
-    cas: &CasStore,
-    deletion: &ObjectDeletionLedgerEvent,
-    reviewed: &RevisionProposal,
-) -> Result<ObjectReauthorizationIntent, HumanGovernanceError> {
-    let digest =
-        CasDigest::from_str(&verified.body.cas_ref).map_err(|_| HumanGovernanceError::Store)?;
-    let bytes = cas.read(&digest).map_err(|_| HumanGovernanceError::Store)?;
-    let value = std::str::from_utf8(&bytes).map_err(|_| HumanGovernanceError::Store)?;
-    let intent =
-        ObjectReauthorizationIntent::from_toml(value).ok_or(HumanGovernanceError::Store)?;
-    let canonical = intent
-        .canonical_toml(deletion, reviewed)
-        .ok_or(HumanGovernanceError::Store)?;
-    if canonical.as_bytes() != bytes.as_slice() {
-        return Err(HumanGovernanceError::Store);
-    }
-    Ok(intent)
-}
-
-struct ReservedReauthorizationIntent {
-    deletion: ObjectDeletionLedgerEvent,
-    intent: ObjectReauthorizationIntent,
-}
-
-fn try_read_reauthorization_intent(
-    verified: &crate::capture::VerifiedCapture,
-    cas: &CasStore,
-    snapshot: &ProjectionSnapshot,
-    reviewed: &RevisionProposal,
-) -> Result<Option<ReservedReauthorizationIntent>, HumanGovernanceError> {
-    let digest =
-        CasDigest::from_str(&verified.body.cas_ref).map_err(|_| HumanGovernanceError::Store)?;
-    let bytes = cas.read(&digest).map_err(|_| HumanGovernanceError::Store)?;
-    let Ok(value) = std::str::from_utf8(&bytes) else {
-        return Ok(None);
-    };
-    let Some(intent) = ObjectReauthorizationIntent::from_toml(value) else {
-        return Ok(None);
-    };
-    let ledger = ObjectDeletionCurrentView::from_snapshot(snapshot)
-        .map_err(|_| HumanGovernanceError::Store)?;
-    let deletion = ledger
-        .events
-        .get(&intent.deletion.target)
-        .filter(|event| event.deletion_generation == intent.deletion.deletion_generation)
-        .cloned()
-        .ok_or(HumanGovernanceError::Store)?;
-    let canonical = intent
-        .canonical_toml(&deletion, reviewed)
-        .ok_or(HumanGovernanceError::Store)?;
-    if canonical.as_bytes() != bytes.as_slice() {
-        return Err(HumanGovernanceError::Store);
-    }
-    Ok(Some(ReservedReauthorizationIntent { deletion, intent }))
-}
-
-fn accepted_edit_retry<'a>(
-    snapshot: &ProjectionSnapshot,
-    view: &'a SemanticCurrentView,
-    original: &RevisionProposal,
-    edited_payload: &ProposalPayload,
-) -> Result<Option<&'a RevisionProposal>, HumanGovernanceError> {
-    let mut evidence = None;
-    for accepted in view.proposals.values() {
-        if accepted.status != ProposalStatus::Accepted {
-            continue;
-        }
-        let Some(acceptance) = accepted.acceptance.as_ref() else {
-            continue;
-        };
-        let Some(reviewed) = view
-            .proposal_revisions
-            .get(&acceptance.reviewed_proposal_revision_id)
-        else {
-            continue;
-        };
-        let intent = ProposalEditIntent::new(original, reviewed.clone());
-        if reviewed.payload != *edited_payload || intent.validate(original).is_err() {
-            continue;
-        }
-        let ProposalAcceptanceAuthority::TuiAcceptance {
-            user_source_observation_ref,
-            ..
-        } = &acceptance.authority_basis
-        else {
-            continue;
-        };
-        if acceptance.acceptance_event_ref != user_source_observation_ref.to_string() {
-            continue;
-        }
-        if evidence.is_none() {
-            evidence = Some(
-                RecoveryEvidenceCurrentView::from_snapshot(snapshot)
-                    .map_err(|_| HumanGovernanceError::Store)?,
-            );
-        }
-        let evidence = evidence.as_ref().ok_or(HumanGovernanceError::Store)?;
-        let observation = evidence
-            .observation(*user_source_observation_ref)
-            .ok_or(HumanGovernanceError::Store)?;
-        let receipt = evidence
-            .receipt_for_observation(*user_source_observation_ref)
-            .ok_or(HumanGovernanceError::Store)?;
-        if observation.source_observation_id == *user_source_observation_ref
-            && receipt.eligible_event_manifest_ref == TUI_ACCEPTANCE_EVENT_MANIFEST_REF
-            && receipt.source_ref == original.proposal_id.to_string()
-            && receipt.source_revision.as_str() == original.proposal_revision_id.to_string()
-        {
-            return Ok(Some(accepted));
-        }
-    }
-    Ok(None)
-}
-
-fn accepted_reauthorization_retry<'a>(
-    snapshot: &ProjectionSnapshot,
-    view: &'a SemanticCurrentView,
-    original: &RevisionProposal,
-) -> Result<Option<&'a RevisionProposal>, HumanGovernanceError> {
-    let deletion = deletion_admission(snapshot, view, original)?
-        .representative_historical_deletion()
-        .cloned();
-    let Some(deletion) = deletion else {
-        return Ok(None);
-    };
-    let mut evidence = None;
-    let mut matched = None;
-    for accepted in view.proposals.values() {
-        if accepted.status != ProposalStatus::Accepted {
-            continue;
-        }
-        let Some(acceptance) = accepted.acceptance.as_ref() else {
-            continue;
-        };
-        let Some(reviewed) = view
-            .proposal_revisions
-            .get(&acceptance.reviewed_proposal_revision_id)
-        else {
-            continue;
-        };
-        if reviewed != original {
-            continue;
-        }
-        let ProposalAcceptanceAuthority::TuiAcceptance {
-            user_source_observation_ref,
-            ..
-        } = &acceptance.authority_basis
-        else {
-            continue;
-        };
-        if acceptance.acceptance_event_ref != user_source_observation_ref.to_string() {
-            continue;
-        }
-        let intent = ObjectReauthorizationIntent::new(&deletion, reviewed)
-            .ok_or(HumanGovernanceError::Store)?;
-        let canonical = intent
-            .canonical_toml(&deletion, reviewed)
-            .ok_or(HumanGovernanceError::Store)?;
-        if evidence.is_none() {
-            evidence = Some(
-                RecoveryEvidenceCurrentView::from_snapshot(snapshot)
-                    .map_err(|_| HumanGovernanceError::Store)?,
-            );
-        }
-        let evidence = evidence.as_ref().ok_or(HumanGovernanceError::Store)?;
-        let observation = evidence
-            .observation(*user_source_observation_ref)
-            .ok_or(HumanGovernanceError::Store)?;
-        let receipt = evidence
-            .receipt_for_observation(*user_source_observation_ref)
-            .ok_or(HumanGovernanceError::Store)?;
-        let expected_fingerprint = hex(&payload_fingerprint(1, canonical.as_bytes(), None)
-            .map_err(|_| HumanGovernanceError::Store)?);
-        if observation.source_observation_id != *user_source_observation_ref
-            || observation.payload_fingerprint != expected_fingerprint
-            || receipt.eligible_event_manifest_ref != TUI_ACCEPTANCE_EVENT_MANIFEST_REF
-            || receipt.source_ref != reviewed.proposal_id.to_string()
-            || receipt.source_revision.as_str() != reviewed.proposal_revision_id.to_string()
-        {
-            continue;
-        }
-        if matched.replace(accepted).is_some() {
-            return Err(HumanGovernanceError::Store);
-        }
-    }
-    Ok(matched)
-}
-
-fn verify_edit_acceptance_cohort(
-    payloads: &[JournalPayload],
-    verified: &crate::capture::VerifiedCapture,
-    original: &RevisionProposal,
-    intent: &ProposalEditIntent,
-) -> Result<(Box<RevisionProposal>, Box<RevisionProposal>), HumanGovernanceError> {
-    validate_edit_capture(verified, original, intent)?;
-    let expected_watermark = SourceIngestWatermark {
-        source_instance_id: verified.body.source_instance_id.clone(),
-        source_revision: verified.body.source_revision.clone(),
-        source_sequence: 1,
-        confirmed_prefix_digest: None,
-        earlier_prefix: None,
-    };
-    if payloads
-        .iter()
-        .filter(|payload| matches!(payload, JournalPayload::SourceReceiptRecorded(value) if value.as_ref() == &verified.receipt))
-        .count()
-        != 1
-        || payloads
-            .iter()
-            .filter(|payload| matches!(payload, JournalPayload::SourceObservationRecorded(value) if value.as_ref() == &verified.observation))
-            .count()
-            != 1
-        || payloads
-            .iter()
-            .filter(|payload| matches!(payload, JournalPayload::SourceIngestWatermark(value) if value == &expected_watermark))
-            .count()
-            != 1
-        || payloads
-            .iter()
-            .filter(|payload| matches!(payload, JournalPayload::SourceReceiptRecorded(_)))
-            .count()
-            != 1
-        || payloads
-            .iter()
-            .filter(|payload| matches!(payload, JournalPayload::SourceObservationRecorded(_)))
-            .count()
-            != 1
-        || payloads
-            .iter()
-            .filter(|payload| matches!(payload, JournalPayload::SourceIngestWatermark(_)))
-            .count()
-            != 1
-    {
-        return Err(HumanGovernanceError::Store);
-    }
-    let proposal_events = payloads
-        .iter()
-        .enumerate()
-        .filter_map(|(index, payload)| match payload {
-            JournalPayload::RevisionProposalRecorded(value)
-                if value.proposal_id == original.proposal_id
-                    || value.proposal_id == intent.new_proposal.proposal_id =>
-            {
-                Some((index, value.as_ref()))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let superseded = proposal_events
-        .iter()
-        .filter(|(_, value)| {
-            value.proposal_id == original.proposal_id && value.status == ProposalStatus::Superseded
-        })
-        .collect::<Vec<_>>();
-    let pending = proposal_events
-        .iter()
-        .filter(|(_, value)| **value == intent.new_proposal)
-        .collect::<Vec<_>>();
-    let validating = proposal_events
-        .iter()
-        .filter(|(_, value)| {
-            value.proposal_id == intent.new_proposal.proposal_id
-                && value.status == ProposalStatus::Validating
-        })
-        .collect::<Vec<_>>();
-    let accepted = proposal_events
-        .iter()
-        .filter(|(_, value)| {
-            value.proposal_id == intent.new_proposal.proposal_id
-                && value.status == ProposalStatus::Accepted
-        })
-        .collect::<Vec<_>>();
-    let ([superseded], [pending], [validating], [accepted]) = (
-        superseded.as_slice(),
-        pending.as_slice(),
-        validating.as_slice(),
-        accepted.as_slice(),
-    ) else {
-        return Err(HumanGovernanceError::Store);
-    };
-    if proposal_events.len() != 4
-        || !(superseded.0 < pending.0 && pending.0 < validating.0 && validating.0 < accepted.0)
-        || original.validate_successor(superseded.1).is_err()
-        || intent
-            .new_proposal
-            .validate_successor(validating.1)
-            .is_err()
-        || validating.1.validate_successor(accepted.1).is_err()
-        || accepted.1.acceptance.as_ref().is_none_or(|acceptance| {
-            acceptance.reviewed_proposal_revision_id != intent.new_proposal.proposal_revision_id
-                || acceptance.reviewed_fingerprint != intent.new_proposal.fingerprint
-                || acceptance.acceptance_event_ref
-                    != verified.observation.source_observation_id.to_string()
-        })
-    {
-        return Err(HumanGovernanceError::Store);
-    }
-    let acceptance = accepted
-        .1
-        .acceptance
-        .as_ref()
-        .ok_or(HumanGovernanceError::Store)?;
-    match &acceptance.accepted_target {
-        AcceptedProposalTarget::Atom {
-            atom_id,
-            atom_revision_id,
-            ..
-        } => {
-            if payloads
-                .iter()
-                .filter(|payload| {
-                    matches!(payload, JournalPayload::AtomRecorded(atom)
-                    if atom.atom_id == *atom_id
-                        && atom.revision_id == *atom_revision_id
-                        && atom.accepted_proposal_id == Some(accepted.1.proposal_id)
-                        && atom.accepted_proposal_revision_id
-                            == Some(accepted.1.proposal_revision_id))
-                })
-                .count()
-                != 1
-            {
-                return Err(HumanGovernanceError::Store);
-            }
-        }
-        AcceptedProposalTarget::Procedure {
-            procedure_id,
-            procedure_revision_id,
-            auto_full_audit,
-        } => {
-            let ProposalPayload::Procedure(procedure_payload) = &accepted.1.payload else {
-                return Err(HumanGovernanceError::Store);
-            };
-            if auto_full_audit.is_some() {
-                return Err(HumanGovernanceError::Store);
-            }
-            let materialized = payloads
-                .iter()
-                .filter_map(|payload| match payload {
-                    JournalPayload::ProcedureRevisionRecorded(value)
-                        if value.procedure_id == *procedure_id
-                            && value.revision_id == *procedure_revision_id =>
-                    {
-                        Some(value.as_ref())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            match materialized.as_slice() {
-                [procedure]
-                    if procedure.draft == *procedure_payload.draft()
-                        && match accepted.1.operation {
-                            ProposalOperation::Create => {
-                                accepted.1.target_id.is_none()
-                                    && accepted.1.base_revision_id.is_none()
-                                    && procedure.parent_revision_id.is_none()
-                                    && procedure.revision_generation == 1
-                            }
-                            ProposalOperation::Replace => {
-                                accepted.1.target_id
-                                    == Some(ProposalTargetId::Procedure(*procedure_id))
-                                    && procedure.parent_revision_id == accepted.1.base_revision_id
-                            }
-                            _ => false,
-                        } => {}
-                [] if accepted.1.operation == ProposalOperation::Replace
-                    && accepted.1.target_id == Some(ProposalTargetId::Procedure(*procedure_id))
-                    && accepted.1.base_revision_id == Some(*procedure_revision_id) => {}
-                _ => return Err(HumanGovernanceError::Store),
-            }
-        }
-        AcceptedProposalTarget::CoreMembership { .. } | AcceptedProposalTarget::CoreConflict => {
-            return Err(HumanGovernanceError::Store);
-        }
-    }
-    Ok((Box::new(superseded.1.clone()), Box::new(accepted.1.clone())))
-}
-
-fn validate_current_edit_cohort(
-    snapshot: &ProjectionSnapshot,
-    view: &SemanticCurrentView,
-    superseded: &RevisionProposal,
-    accepted: &RevisionProposal,
-) -> Result<(), HumanGovernanceError> {
-    if view.proposals.get(&superseded.proposal_id) != Some(superseded)
-        || view.proposals.get(&accepted.proposal_id) != Some(accepted)
-    {
-        return Err(HumanGovernanceError::Store);
-    }
-    match &accepted
-        .acceptance
-        .as_ref()
-        .ok_or(HumanGovernanceError::Store)?
-        .accepted_target
-    {
-        AcceptedProposalTarget::Atom {
-            atom_id,
-            atom_revision_id,
-            ..
-        } if view
-            .atoms
-            .get(atom_id)
-            .is_some_and(|atom| atom.revision_id == *atom_revision_id)
-            && view.atom_revisions.get(atom_revision_id) == view.atoms.get(atom_id) =>
-        {
-            Ok(())
-        }
-        AcceptedProposalTarget::Procedure {
-            procedure_id,
-            procedure_revision_id,
-            auto_full_audit: None,
-        } => {
-            let ProposalPayload::Procedure(payload) = &accepted.payload else {
-                return Err(HumanGovernanceError::Store);
-            };
-            let rows = snapshot
-                .data_rows()
-                .filter(|row| {
-                    row.object_kind.as_deref() == Some("procedure_revision")
-                        && row.object_id.as_deref() == Some(&procedure_id.to_string())
-                        && row.current_revision_id.as_deref()
-                            == Some(&procedure_revision_id.to_string())
-                })
-                .collect::<Vec<_>>();
-            let [row] = rows.as_slice() else {
-                return Err(HumanGovernanceError::Store);
-            };
-            let JournalPayload::ProcedureRevisionRecorded(procedure) = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(HumanGovernanceError::Store)?,
-            )
-            .map_err(|_| HumanGovernanceError::Store)?
-            else {
-                return Err(HumanGovernanceError::Store);
-            };
-            if procedure.procedure_id != *procedure_id
-                || procedure.revision_id != *procedure_revision_id
-                || procedure.draft != *payload.draft()
-            {
-                return Err(HumanGovernanceError::Store);
-            }
-            Ok(())
-        }
-        _ => Err(HumanGovernanceError::Store),
-    }
+    Ok(events)
 }
 
 fn web_disposition_status(waiting_on: Option<ProposalWaitingOn>) -> (ProposalStatus, &'static str) {
@@ -3497,7 +1617,7 @@ fn verify_acceptance_payload_cohort(
     payloads: &[JournalPayload],
     verified: &crate::capture::VerifiedCapture,
     reviewed: &RevisionProposal,
-    expected_web_intent: Option<&WebAcceptanceIntent>,
+    expected_web_intent: &WebAcceptanceIntent,
 ) -> Result<RevisionProposal, HumanGovernanceError> {
     let mut receipt_count = 0;
     let mut observation_count = 0;
@@ -3561,30 +1681,15 @@ fn verify_acceptance_payload_cohort(
             {
                 return None;
             }
-            let matches = match (expected_web_intent, &audit.authority_basis) {
-                (
-                    Some(expected),
-                    ProposalAcceptanceAuthority::WebAcceptance {
-                        user_source_observation_ref,
-                        ..
-                    },
-                ) => {
+            let matches = match &audit.authority_basis {
+                ProposalAcceptanceAuthority::WebAcceptance {
+                    user_source_observation_ref,
+                    ..
+                } => {
                     *user_source_observation_ref == source
                         && valid_web_accepted_candidate(payloads, reviewed, value, |saved| {
-                            saved == expected
+                            saved == expected_web_intent
                         })
-                }
-                (
-                    None,
-                    ProposalAcceptanceAuthority::TuiAcceptance {
-                        user_source_observation_ref,
-                        ..
-                    },
-                ) => {
-                    *user_source_observation_ref == source
-                        && value.proposal_id == reviewed.proposal_id
-                        && audit.reviewed_proposal_revision_id == reviewed.proposal_revision_id
-                        && audit.reviewed_fingerprint == reviewed.fingerprint
                 }
                 _ => false,
             };
@@ -3595,69 +1700,6 @@ fn verify_acceptance_payload_cohort(
         return Err(HumanGovernanceError::Store);
     };
     Ok((*accepted).clone())
-}
-
-fn verify_reauthorization_cohort(
-    payloads: &[JournalPayload],
-    verified: &crate::capture::VerifiedCapture,
-    deletion: &ObjectDeletionLedgerEvent,
-    reviewed: &RevisionProposal,
-) -> Result<RevisionProposal, HumanGovernanceError> {
-    let intent =
-        ObjectReauthorizationIntent::new(deletion, reviewed).ok_or(HumanGovernanceError::Store)?;
-    let canonical = intent
-        .canonical_toml(deletion, reviewed)
-        .ok_or(HumanGovernanceError::Store)?;
-    validate_reauthorization_capture(verified, reviewed, &canonical)?;
-    verify_acceptance_payload_cohort(payloads, verified, reviewed, None)
-}
-
-fn validate_acceptance_capture(
-    verified: &crate::capture::VerifiedCapture,
-    reviewed: &RevisionProposal,
-) -> Result<(), HumanGovernanceError> {
-    let canonical = tui_acceptance_event_payload(
-        reviewed.proposal_id,
-        reviewed.proposal_revision_id,
-        &reviewed.fingerprint,
-    );
-    validate_acceptance_capture_payload(verified, reviewed, &canonical, "tui-accept")
-}
-
-fn validate_edit_capture(
-    verified: &crate::capture::VerifiedCapture,
-    original: &RevisionProposal,
-    intent: &ProposalEditIntent,
-) -> Result<(), HumanGovernanceError> {
-    intent.validate(original)?;
-    let canonical = intent.canonical_toml(original)?;
-    validate_acceptance_capture_payload(verified, original, &canonical, "tui-accept")
-}
-
-fn validate_reauthorization_capture(
-    verified: &crate::capture::VerifiedCapture,
-    source: &RevisionProposal,
-    canonical: &str,
-) -> Result<(), HumanGovernanceError> {
-    validate_acceptance_capture_payload(verified, source, canonical, "tui-reauthorize")
-}
-
-fn validate_acceptance_capture_payload(
-    verified: &crate::capture::VerifiedCapture,
-    source: &RevisionProposal,
-    canonical: &str,
-    record_prefix: &str,
-) -> Result<(), HumanGovernanceError> {
-    if !tui_acceptance_capture_matches(
-        source,
-        canonical,
-        record_prefix,
-        &verified.receipt,
-        &verified.observation,
-    ) {
-        return Err(HumanGovernanceError::Store);
-    }
-    Ok(())
 }
 
 pub(crate) fn command_context(

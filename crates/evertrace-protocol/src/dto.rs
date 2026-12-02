@@ -611,7 +611,6 @@ pub enum ConfigReloadSource {
     Startup,
     Watcher,
     Cli,
-    Tui,
     Web,
 }
 
@@ -820,6 +819,7 @@ fn review_intent(
     if review.plain_accept_eligible == merge || review.merge_and_accept_eligible != merge {
         return None;
     }
+    let mut deprecated_atom_scope = None;
     if let Some(revision) = review.proposal.base_revision_id {
         let base = base.filter(|base| base.state == HumanContentState::Ready)?;
         let matches_base = match base.content.as_ref() {
@@ -829,6 +829,11 @@ fn review_intent(
                         == Some(ProposalTargetId::Procedure(base.procedure_id))
             }
             Some(HumanSemanticContent::Atom(base)) => {
+                if review.proposal.operation == ProposalOperation::Deprecate
+                    && review.proposal.support_deprecation_validation().is_none()
+                {
+                    deprecated_atom_scope = Some(base.scope.clone());
+                }
                 base.revision_id == revision
                     && review.proposal.target_id == Some(ProposalTargetId::Atom(base.atom_id))
             }
@@ -847,6 +852,13 @@ fn review_intent(
         if !matches_base {
             return None;
         }
+    }
+    if let Some(scope) = deprecated_atom_scope {
+        return evertrace_domain::semantic::WebAcceptanceIntent::for_atom_deprecation(
+            &review.proposal,
+            frontier,
+            scope,
+        );
     }
     evertrace_domain::semantic::WebAcceptanceIntent::for_review(
         &review.proposal,

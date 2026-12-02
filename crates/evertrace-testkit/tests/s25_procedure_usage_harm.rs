@@ -42,8 +42,8 @@ use evertrace_domain::{
         EvidenceCompleteness, MetricValue, ParserFailureCode, ParserReceipt, ParserStatus,
         ProcedureProposalPayload, ProposalCreatedBy, ProposalEligibility, ProposalOperation,
         ProposalPayload, ProposalTargetId, ProposalTargetKind, ResultEvidence, ResultFailure,
-        ResultScope, TUI_ACCEPTANCE_EVENT_MANIFEST_REF, VerifierFailureCode, VerifierReceipt,
-        VerifierStatus, tui_acceptance_event_payload,
+        ResultScope, RevisionProposal, VerifierFailureCode, VerifierReceipt, VerifierStatus,
+        WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent,
     },
     work::{
         AssignmentStatus, Attempt, AttemptAdoptionStatus, AttemptOutcomeState, AttemptVerification,
@@ -209,7 +209,7 @@ fn source(
         redaction_spans: Vec::new(),
         adapter_revision: 1,
         adapter_manifest_ref: "adapter-s25".into(),
-        eligible_event_manifest_ref: TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into(),
+        eligible_event_manifest_ref: "eligible-s25".into(),
         parser_revision: 1,
         canonicalization_revision: 1,
         detector_revision: 1,
@@ -258,6 +258,60 @@ fn source(
         scope_effect_claims: Vec::new(),
     };
     (receipt, observation)
+}
+
+fn empty_coverage() -> evertrace_domain::inventory::CapabilityCoverageSummary {
+    evertrace_domain::inventory::CapabilityCoverageSummary {
+        inventory_refs: Vec::new(),
+        present_assets: 0,
+        unobserved_sources: 0,
+        unknown_contracts: 0,
+        equivalent_assets: Vec::new(),
+        incremental_base_revision: None,
+        omissions: Vec::new(),
+        likely_redundant: false,
+    }
+}
+
+fn web_procedure_source(
+    proposal: &RevisionProposal,
+    intent: &WebAcceptanceIntent,
+    at: i64,
+    repository_id: RepositoryId,
+) -> (String, SourceReceipt, SourceObservation) {
+    let payload = intent.canonical(proposal).unwrap();
+    let label = proposal.proposal_id.as_uuid().hyphenated().to_string();
+    let (mut receipt, mut observation) = source(&label, &payload, at, repository_id);
+    let instance =
+        SourceInstanceId::parse(format!("web-acceptance:{}", proposal.proposal_id)).unwrap();
+    let revision = SourceRevision::parse(proposal.proposal_revision_id.to_string()).unwrap();
+    let record = SourceRecordIdentity::parse(intent.record_identity(proposal)).unwrap();
+    let observation_id = source_observation_id(&instance, &revision, &record).unwrap();
+    let receipt_id = source_receipt_id(&instance, &revision, &record).unwrap();
+    receipt.source_receipt_id = receipt_id;
+    receipt.source_observation_id = observation_id;
+    receipt.source_instance_id = instance.clone();
+    receipt.source_kind = EvidenceSourceKind::Other;
+    receipt.identity_domain = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.source_ref = proposal.proposal_id.to_string();
+    receipt.source_session_ref = "human-governance".into();
+    receipt.source_revision = revision.clone();
+    receipt.source_record_identity = record.clone();
+    receipt.source_sequence_origin = Some(1);
+    receipt.close_watermark = None;
+    receipt.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.eligible_event_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.cas_ref =
+        evertrace_capture::CasDigest::for_protected_bytes(payload.as_bytes()).to_string();
+    observation.source_observation_id = observation_id;
+    observation.source_instance_id = instance;
+    observation.source_revision = revision;
+    observation.source_record_identity = record;
+    observation.source_receipt_ref = receipt_id;
+    observation.correlation.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.validate().unwrap();
+    observation.validate().unwrap();
+    (payload, receipt, observation)
 }
 
 fn source_payloads(receipt: SourceReceipt, observation: SourceObservation) -> Vec<JournalPayload> {
@@ -680,7 +734,7 @@ async fn active_procedure_fixture_with_draft(
     let snapshot_id = WorktreeSnapshotId::new_v7();
     let (mut worktree, worktree_snapshot) = worktree(repository_id, worktree_id, snapshot_id);
     let mut repository = repository(repository_id);
-    if label == "mcp" {
+    if label == "mcp" || label == "pre-stable-harm" {
         // Synthetic repository/Work foundation, with a real private source
         // root for the daemon's normal catalog and scope-admission checks.
         let workspace = temp.path().join("workspace");
@@ -758,33 +812,20 @@ async fn active_procedure_fixture_with_draft(
         panic!("proposal must be created")
     };
     writer.commit(&submitted, 2).await.unwrap();
-    let acceptance_payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        proposal.proposal_revision_id,
-        &proposal.fingerprint,
-    );
-    let (mut acceptance_receipt, acceptance_observation) = source(
-        &format!("{label}-acceptance"),
-        &acceptance_payload,
-        3,
-        repository_id,
-    );
-    acceptance_receipt.source_ref = proposal.proposal_id.to_string();
+    let submitted_snapshot = writer.project().await.unwrap();
+    let acceptance_intent = WebAcceptanceIntent::for_review(
+        &proposal,
+        submitted_snapshot.frontier,
+        Some(&empty_coverage()),
+    )
+    .unwrap();
+    let (acceptance_payload, mut acceptance_receipt, acceptance_observation) =
+        web_procedure_source(&proposal, &acceptance_intent, 3, repository_id);
     acceptance_receipt.cas_ref = cas
         .put(&evertrace_capture::protect::protect(acceptance_payload.as_bytes(), &key).unwrap())
         .unwrap()
         .as_hex();
-    writer
-        .commit(
-            &command(
-                3,
-                source_payloads(acceptance_receipt.clone(), acceptance_observation.clone()),
-            ),
-            3,
-        )
-        .await
-        .unwrap();
-    let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+    let view = SemanticCurrentView::from_snapshot(&submitted_snapshot).unwrap();
     let config = GlobalPromotionConfig {
         atom: PromotionLevel::Manual,
         procedure: PromotionLevel::Manual,
@@ -792,15 +833,19 @@ async fn active_procedure_fixture_with_draft(
     };
     let ProcedureAcceptanceResolution::Command {
         procedure,
-        command: accepted,
+        command: accepted_raw,
         ..
     } = accept_procedure(
         &view,
         proposal_context(4),
         proposal.proposal_id,
-        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::RepositoryTui {
-            observation: Box::new(acceptance_observation),
-            receipt: Box::new(acceptance_receipt),
+        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::Web {
+            observation: Box::new(acceptance_observation.clone()),
+            receipt: Box::new(acceptance_receipt.clone()),
+            authorized_scope_ceiling: evertrace_domain::semantic::AtomScope::Repository {
+                repository_instance_id: repository_id,
+            },
+            intent: acceptance_intent,
         }),
         None,
         None,
@@ -810,6 +855,12 @@ async fn active_procedure_fixture_with_draft(
     else {
         panic!("procedure acceptance must produce a command")
     };
+    let mut accepted_events: Vec<_> = source_payloads(acceptance_receipt, acceptance_observation)
+        .into_iter()
+        .map(|payload| JournalEventDraft::runtime(4, CONFIG, "s25-test-v1", payload))
+        .collect();
+    accepted_events.extend(accepted_raw.events().iter().cloned());
+    let accepted = JournalCommand::new(accepted_raw.command_id(), accepted_events).unwrap();
     writer.commit(&accepted, 4).await.unwrap();
     ActiveProcedureFixture {
         _temp: temp,
@@ -2702,7 +2753,84 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     );
     let expected_review_revision = selection.review_revision_id;
     let (handle, writer_task) = spawn_writer(writer, 8).unwrap();
-    let service = HumanGovernanceService::new(handle.clone(), CONFIG);
+    let web_runtime = evertrace_capture::RuntimeSnapshot {
+        snapshot_version: evertrace_capture::RUNTIME_SNAPSHOT_VERSION,
+        generation: 1,
+        device_key_dir: store_path.join("keys"),
+        cas_dir: store_path.join("cas"),
+        spool_dir: store_path.join("spool"),
+        main_high_watermark_bytes: 2 * 1024 * 1024,
+        main_low_watermark_bytes: 64 * 1024,
+        max_main_files: 16,
+        emergency_slots: 2,
+        recovery_gate: evertrace_capture::RecoveryGateMode::Disabled,
+        recovery_socket_path: store_path.join("runtime/evertraced-v1.sock"),
+        recovery_preflight_timeout_ms: 250,
+        effective_config_hash: CONFIG,
+        recovery_adapter_manifest_id: None,
+        recovery_classifier_revision: 1,
+        recovery_max_bundle_bytes: 4 << 20,
+        recovery_max_untracked_file_bytes: 1 << 20,
+        recovery_max_untracked_total_bytes: 2 << 20,
+        recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
+        recall_cue_adapter_manifest_id: None,
+        recall_cues: Vec::new(),
+    };
+    let workspace_path = _temp
+        .path()
+        .join("workspace")
+        .to_string_lossy()
+        .into_owned();
+    let adapter = _temp.path().join("adapter");
+    let dated = adapter.join("sessions/2026/09/09");
+    std::fs::create_dir_all(&dated).unwrap();
+    std::fs::set_permissions(
+        &adapter,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let session = "019d0000-0000-7000-8000-000000000025";
+    let transcript = dated.join(format!("rollout-2026-09-09T00-00-00-{session}.jsonl"));
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "ordinal":0,"timestamp":"2026-09-09T00:00:00Z","type":"session_meta",
+                "payload":{"id":session,"session_id":session,"cwd":workspace_path,
+                "originator":"codex_cli_rs","model_provider":"test","git":null}
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        adapter.join("config.toml"),
+        format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n",
+            serde_json::to_string(&workspace_path).unwrap()
+        ),
+    )
+    .unwrap();
+    let session_report = std::sync::Arc::new(tokio::sync::RwLock::new(Some(
+        evertrace_engine::repository::observe_session_catalog_report(
+            transcript.to_str(),
+            session,
+            "tool",
+            None,
+        )
+        .unwrap(),
+    )));
+    let service = HumanGovernanceService::with_acceptance(
+        handle.clone(),
+        CONFIG,
+        web_runtime,
+        GlobalPromotionConfig {
+            atom: PromotionLevel::Manual,
+            procedure: PromotionLevel::Manual,
+            core_membership: PromotionLevel::Manual,
+        },
+    )
+    .with_session_report(session_report);
     let pending =
         evertrace_engine::EngineService::read_pending_reviews(handle.clone(), None, None, 64)
             .await
@@ -2746,7 +2874,7 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     let request_id = RequestId::new_v7();
     assert!(matches!(
         service
-            .review_negative(
+            .submit_web_negative(
                 request_id,
                 replay_snapshot.frontier,
                 localized_id,
@@ -2856,7 +2984,7 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     assert_eq!(handle.project().await.unwrap().frontier, after_request);
     assert!(matches!(
         service
-            .review_negative(
+            .submit_web_negative(
                 RequestId::new_v7(),
                 after_request,
                 localized_id,
@@ -2870,7 +2998,7 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     assert_eq!(handle.project().await.unwrap().frontier, after_request);
     assert!(matches!(
         service
-            .review_negative(
+            .submit_web_negative(
                 RequestId::new_v7(),
                 after_request,
                 localized_id,
@@ -2885,7 +3013,7 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     let before_rejected = after_request;
     assert!(matches!(
         service
-            .review_negative(
+            .submit_web_negative(
                 RequestId::new_v7(),
                 before_rejected,
                 localized_id,
@@ -2899,7 +3027,7 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     assert_eq!(handle.project().await.unwrap().frontier, before_rejected);
     assert!(matches!(
         service
-            .review_negative(
+            .submit_web_negative(
                 RequestId::new_v7(),
                 before_rejected - 1,
                 localized_id,
@@ -2917,7 +3045,7 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
         audit_event_ref,
         current_revision_ref,
     } = service
-        .review_negative(
+        .submit_web_negative(
             request_id,
             current_frontier,
             localized_id,
@@ -4973,44 +5101,36 @@ async fn replace_after_confirmed_harm_stage(stage: HarmReviewedStage) {
         panic!("replacement proposal must persist")
     };
     writer.commit(&replacement_submitted, 31).await.unwrap();
-    let replacement_acceptance_payload = tui_acceptance_event_payload(
-        replacement_proposal.proposal_id,
-        replacement_proposal.proposal_revision_id,
-        &replacement_proposal.fingerprint,
-    );
-    let (mut replacement_acceptance_receipt, replacement_acceptance_observation) = source(
-        "replacement-acceptance",
-        &replacement_acceptance_payload,
-        32,
-        repository_id,
-    );
-    replacement_acceptance_receipt.source_ref = replacement_proposal.proposal_id.to_string();
-    writer
-        .commit(
-            &command(
-                32,
-                source_payloads(
-                    replacement_acceptance_receipt.clone(),
-                    replacement_acceptance_observation.clone(),
-                ),
-            ),
+    let replacement_snapshot = writer.project().await.unwrap();
+    let replacement_intent = WebAcceptanceIntent::for_review(
+        &replacement_proposal,
+        replacement_snapshot.frontier,
+        Some(&empty_coverage()),
+    )
+    .unwrap();
+    let (_, replacement_acceptance_receipt, replacement_acceptance_observation) =
+        web_procedure_source(
+            &replacement_proposal,
+            &replacement_intent,
             32,
-        )
-        .await
-        .unwrap();
-    let semantic_view =
-        SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+            repository_id,
+        );
+    let semantic_view = SemanticCurrentView::from_snapshot(&replacement_snapshot).unwrap();
     let ProcedureAcceptanceResolution::Command {
         procedure: replacement,
-        command: replacement_accepted,
+        command: replacement_accepted_raw,
         ..
     } = accept_procedure(
         &semantic_view,
         proposal_context(33),
         replacement_proposal.proposal_id,
-        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::RepositoryTui {
-            observation: Box::new(replacement_acceptance_observation),
-            receipt: Box::new(replacement_acceptance_receipt),
+        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::Web {
+            observation: Box::new(replacement_acceptance_observation.clone()),
+            receipt: Box::new(replacement_acceptance_receipt.clone()),
+            authorized_scope_ceiling: evertrace_domain::semantic::AtomScope::Repository {
+                repository_instance_id: repository_id,
+            },
+            intent: replacement_intent,
         }),
         Some(&procedure),
         Some(ProcedurePublicationState::Suspended),
@@ -5020,6 +5140,16 @@ async fn replace_after_confirmed_harm_stage(stage: HarmReviewedStage) {
     else {
         panic!("changed behavior revision must be accepted")
     };
+    let mut replacement_events: Vec<_> = source_payloads(
+        replacement_acceptance_receipt,
+        replacement_acceptance_observation,
+    )
+    .into_iter()
+    .map(|payload| JournalEventDraft::runtime(33, CONFIG, "s25-test-v1", payload))
+    .collect();
+    replacement_events.extend(replacement_accepted_raw.events().iter().cloned());
+    let replacement_accepted =
+        JournalCommand::new(replacement_accepted_raw.command_id(), replacement_events).unwrap();
     writer.commit(&replacement_accepted, 33).await.unwrap();
     let (replacement_success, replacement_success_command, replacement_result_id) =
         record_independent_success(
@@ -5588,18 +5718,12 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
         "proposal time {}",
         proposal.created_at_us
     );
-    let acceptance_payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        proposal.proposal_revision_id,
-        &proposal.fingerprint,
-    );
-    let (mut receipt, observation) = source(
-        "mapped-acceptance",
-        &acceptance_payload,
-        11,
-        fixture.repository_id,
-    );
-    receipt.source_ref = proposal.proposal_id.to_string();
+    let snapshot = handle.project().await.unwrap();
+    let acceptance_intent =
+        WebAcceptanceIntent::for_review(&proposal, snapshot.frontier, Some(&empty_coverage()))
+            .unwrap();
+    let (acceptance_payload, mut receipt, observation) =
+        web_procedure_source(&proposal, &acceptance_intent, 11, fixture.repository_id);
     let key = evertrace_capture::DeviceKeyStore::new(fixture.store_path.join("keys"))
         .load_or_create()
         .unwrap();
@@ -5608,26 +5732,22 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
         .put(&evertrace_capture::protect::protect(acceptance_payload.as_bytes(), &key).unwrap())
         .unwrap()
         .as_hex();
-    handle
-        .commit(
-            command(11, source_payloads(receipt.clone(), observation.clone())),
-            11,
-        )
-        .await
-        .unwrap();
-    let snapshot = handle.project().await.unwrap();
     let view = SemanticCurrentView::from_snapshot(&snapshot).unwrap();
     let ProcedureAcceptanceResolution::Command {
         procedure,
-        command: accepted,
+        command: accepted_raw,
         ..
     } = accept_procedure(
         &view,
         proposal_context(12),
         proposal.proposal_id,
-        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::RepositoryTui {
-            observation: Box::new(observation),
-            receipt: Box::new(receipt),
+        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::Web {
+            observation: Box::new(observation.clone()),
+            receipt: Box::new(receipt.clone()),
+            authorized_scope_ceiling: evertrace_domain::semantic::AtomScope::Repository {
+                repository_instance_id: fixture.repository_id,
+            },
+            intent: acceptance_intent,
         }),
         None,
         None,
@@ -5637,6 +5757,12 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
     else {
         panic!("accept generated declaration")
     };
+    let mut accepted_events: Vec<_> = source_payloads(receipt, observation)
+        .into_iter()
+        .map(|payload| JournalEventDraft::runtime(12, CONFIG, "s25-test-v1", payload))
+        .collect();
+    accepted_events.extend(accepted_raw.events().iter().cloned());
+    let accepted = JournalCommand::new(accepted_raw.command_id(), accepted_events).unwrap();
     handle.commit(accepted, 12).await.unwrap();
     fixture.procedure = procedure;
     let snapshot = handle.project().await.unwrap();

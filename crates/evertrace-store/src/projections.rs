@@ -8,7 +8,7 @@ use evertrace_domain::{
     evidence::{
         CaptureGapMarkerEvidence, CaptureOutageInterval, EvidenceSurface, HostOccurrence,
         Operation, ScopeEffect, SourceInstanceId, SourceObservation, SourceReceipt, SourceRevision,
-        SourceRevisionMode, hex, payload_fingerprint,
+        SourceRevisionMode, hex,
     },
     ids::{
         AtomId, AttemptId, CaptureOutageIntervalId, CasId, CompetingAttemptGroupId,
@@ -22,7 +22,7 @@ use evertrace_domain::{
     procedure::{ProcedureRevision, ProcedureScope, ProcedureUsageRevision},
     purge::{
         ObjectDeletionGuards, ObjectDeletionLedgerEvent, ObjectDeletionPhase, ObjectDeletionTarget,
-        ObjectReauthorizationIntent, ScopePurgeStage, ScopePurgeTarget,
+        ScopePurgeStage, ScopePurgeTarget,
     },
     repository::{
         IntegrationEvent, LineageAssessment, RecoveryApplication, RecoveryBundle,
@@ -35,8 +35,8 @@ use evertrace_domain::{
         CoreMembershipProposalPayload, EvidenceCompleteness, GlobalSuccessorSupportContract,
         GlobalSupportState, GlobalSupportValidationEvent, ParserStatus, ProcedureProposalPayload,
         ProposalAcceptanceAuthority, ProposalOperation, ProposalPayload, ProposalStatus,
-        ProposalTargetId, ResultEvidence, ResultScope, RevisionProposal,
-        TUI_ACCEPTANCE_EVENT_MANIFEST_REF, UserAuthorizationMode, VerifierStatus,
+        ProposalTargetId, ResultEvidence, ResultScope, RevisionProposal, UserAuthorizationMode,
+        VerifierStatus,
     },
     work::{
         AssignmentStatus, Attempt, AttemptAdoptionStatus, AttemptExecutionStatus,
@@ -4067,7 +4067,7 @@ fn atom_guard_source_refs(
             if atom
                 .user_authorization_provenance
                 .as_ref()
-                .is_some_and(|value| value.mode == UserAuthorizationMode::TuiAcceptance)
+                .is_some_and(|value| value.mode == UserAuthorizationMode::WebAcceptance)
             {
                 return Err(StoreError::StoreCorrupt);
             }
@@ -12151,10 +12151,6 @@ fn other_live_source_observations(
                 evertrace_domain::semantic::ProposalAcceptanceAuthority::CurrentTaskExactMessage {
                     user_source_observation_ref,
                 }
-                | evertrace_domain::semantic::ProposalAcceptanceAuthority::TuiAcceptance {
-                    user_source_observation_ref,
-                    ..
-                }
                 | evertrace_domain::semantic::ProposalAcceptanceAuthority::WebAcceptance { user_source_observation_ref, .. }
                 | evertrace_domain::semantic::ProposalAcceptanceAuthority::ObjectiveEvidence {
                     user_source_observation_ref,
@@ -14073,7 +14069,6 @@ impl JournalAdmissionState {
                 _ => {}
             }
         }
-        let mut reauthorized = 0usize;
         for proposal in payloads.iter().filter_map(|payload| match payload {
             JournalPayload::RevisionProposalRecorded(value) => Some(value.as_ref()),
             _ => None,
@@ -14142,26 +14137,15 @@ impl JournalAdmissionState {
             match admission {
                 ObjectDeletionCandidateAdmission::Clear => {}
                 ObjectDeletionCandidateAdmission::FixedSuppression => return Err(error),
-                admission @ ObjectDeletionCandidateAdmission::HistoricalConflict { .. } => {
+                ObjectDeletionCandidateAdmission::HistoricalConflict { .. } => {
                     if proposal.eligibility
                         != evertrace_domain::semantic::ProposalEligibility::ManualRequired
+                        || proposal.status == ProposalStatus::Accepted
                     {
                         return Err(error);
                     }
-                    if proposal.status == ProposalStatus::Accepted {
-                        let deletion = admission
-                            .representative_historical_deletion()
-                            .ok_or(error)?;
-                        self.validate_reauthorization_acceptance(
-                            payloads, proposal, deletion, error,
-                        )?;
-                        reauthorized = reauthorized.checked_add(1).ok_or(error)?;
-                    }
                 }
             }
-        }
-        if reauthorized > 1 {
-            return Err(error);
         }
         Ok(())
     }
@@ -14190,90 +14174,6 @@ impl JournalAdmissionState {
             source_derivation_refs,
         };
         self.classify_deletion_candidate(&candidate)
-    }
-
-    fn validate_reauthorization_acceptance(
-        &self,
-        payloads: &[&JournalPayload],
-        accepted: &RevisionProposal,
-        deletion: &ObjectDeletionLedgerEvent,
-        error: StoreError,
-    ) -> Result<(), StoreError> {
-        let acceptance = accepted.acceptance.as_ref().ok_or(error)?;
-        if !matches!(
-            acceptance.authority_basis,
-            ProposalAcceptanceAuthority::TuiAcceptance { .. }
-        ) {
-            return Err(error);
-        }
-        let reviewed = payloads
-            .iter()
-            .filter_map(|payload| match payload {
-                JournalPayload::RevisionProposalRecorded(value)
-                    if value.proposal_revision_id == acceptance.reviewed_proposal_revision_id =>
-                {
-                    Some(value.as_ref())
-                }
-                _ => None,
-            })
-            .next()
-            .or_else(|| {
-                self.proposal_revisions
-                    .get(&acceptance.reviewed_proposal_revision_id)
-                    .map(|(value, _)| value)
-            })
-            .filter(|value| {
-                value.proposal_id == accepted.proposal_id
-                    && value.fingerprint == acceptance.reviewed_fingerprint
-            })
-            .ok_or(error)?;
-        let observation_id = acceptance
-            .acceptance_event_ref
-            .parse::<SourceObservationId>()
-            .map_err(|_| error)?;
-        let observation = payloads
-            .iter()
-            .find_map(|payload| match payload {
-                JournalPayload::SourceObservationRecorded(value)
-                    if value.source_observation_id == observation_id =>
-                {
-                    Some(value.as_ref())
-                }
-                _ => None,
-            })
-            .ok_or(error)?;
-        let receipt = payloads
-            .iter()
-            .find_map(|payload| match payload {
-                JournalPayload::SourceReceiptRecorded(value)
-                    if value.source_receipt_id == observation.source_receipt_ref
-                        && value.source_observation_id == observation_id =>
-                {
-                    Some(value.as_ref())
-                }
-                _ => None,
-            })
-            .ok_or(error)?;
-        if receipt.source_ref != reviewed.proposal_id.to_string()
-            || receipt.source_revision.as_str() != reviewed.proposal_revision_id.to_string()
-        {
-            return Err(error);
-        }
-        let intent = ObjectReauthorizationIntent::new(deletion, reviewed).ok_or(error)?;
-        let canonical = intent.canonical_toml(deletion, reviewed).ok_or(error)?;
-        let expected = payload_fingerprint(
-            observation.canonicalization_revision,
-            canonical.as_bytes(),
-            None,
-        )
-        .map_err(|_| error)?;
-        if observation.payload_fingerprint != hex(&expected)
-            || receipt.eligible_event_manifest_ref != TUI_ACCEPTANCE_EVENT_MANIFEST_REF
-            || acceptance.accepted_at_us < receipt.recorded_at_us
-        {
-            return Err(error);
-        }
-        Ok(())
     }
 
     fn validate_job_command<'a>(
@@ -14950,7 +14850,6 @@ impl JournalAdmissionState {
             proposal_revisions: &self.proposal_revisions,
             source_observations: &self.source_observations,
             source_receipts: &self.source_receipts,
-            evidence_surfaces: &self.evidence_surfaces,
             tasks: &self.tasks,
             repositories: &self.repositories,
             worktrees: &self.worktrees,
@@ -19324,7 +19223,6 @@ impl ReducerState {
             proposal_revisions: &self.proposal_revisions,
             source_observations: &self.source_observations,
             source_receipts: &self.source_receipts,
-            evidence_surfaces: &self.evidence_surfaces,
             tasks: &self.tasks,
             repositories: &self.repositories,
             worktrees: &self.worktrees,
@@ -23546,7 +23444,11 @@ mod tests {
         let receipt_id =
             evertrace_domain::evidence::source_receipt_id(&instance, &revision, &record).unwrap();
         let protected = format!("r105 capture {label} sequence {sequence}");
-        let digest = hex(&payload_fingerprint(1, protected.as_bytes(), None).unwrap());
+        let digest =
+            hex(
+                &evertrace_domain::evidence::payload_fingerprint(1, protected.as_bytes(), None)
+                    .unwrap(),
+            );
         let receipt = SourceReceipt {
             protected_presentation: None,
             source_receipt_id: receipt_id,

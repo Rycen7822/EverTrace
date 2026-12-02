@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
-    evidence::{SourceObservation, SourceReceipt, hex, payload_fingerprint},
+    evidence::{SourceObservation, SourceReceipt},
     ids::{CommandId, RevisionProposalId},
     revision::RevisionId,
     semantic::{
         AcceptedProposalTarget, Atom, AtomLifecycleStatus, AtomProposalPayload, AtomScope,
         ProposalAcceptance, ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility,
         ProposalOperation, ProposalPayload, ProposalStatus, ProposalTargetId, ProposalTargetKind,
-        ProposalWaitingOn, RevisionProposal, TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
-        UserAuthorizationMode, WebAcceptanceIntent, tui_acceptance_event_payload,
+        ProposalWaitingOn, RevisionProposal, UserAuthorizationMode, WebAcceptanceIntent,
     },
 };
 use evertrace_store::{
@@ -72,46 +71,20 @@ pub enum AtomAcceptanceContext {
         receipt: Box<SourceReceipt>,
         canonical_message: String,
     },
-    RepositoryTui {
-        observation: Box<SourceObservation>,
-        receipt: Box<SourceReceipt>,
-    },
-    TaskTui {
-        observation: Box<SourceObservation>,
-        receipt: Box<SourceReceipt>,
-    },
-    GlobalTui {
-        observation: Box<SourceObservation>,
-        receipt: Box<SourceReceipt>,
-    },
     Web {
         observation: Box<SourceObservation>,
         receipt: Box<SourceReceipt>,
         authorized_scope_ceiling: AtomScope,
         intent: WebAcceptanceIntent,
     },
-    ReauthorizationTui {
-        observation: Box<SourceObservation>,
-        receipt: Box<SourceReceipt>,
-        authorized_scope_ceiling: AtomScope,
-        canonical_payload: String,
-    },
-    ObjectiveEvidence {
-        observation: Box<SourceObservation>,
-        receipt: Box<SourceReceipt>,
-    },
 }
 
 impl AtomAcceptanceContext {
     fn observation(&self) -> &SourceObservation {
         match self {
-            Self::CurrentTaskExactMessage { observation, .. }
-            | Self::RepositoryTui { observation, .. }
-            | Self::TaskTui { observation, .. }
-            | Self::GlobalTui { observation, .. }
-            | Self::ReauthorizationTui { observation, .. }
-            | Self::Web { observation, .. }
-            | Self::ObjectiveEvidence { observation, .. } => observation,
+            Self::CurrentTaskExactMessage { observation, .. } | Self::Web { observation, .. } => {
+                observation
+            }
         }
     }
 
@@ -139,22 +112,6 @@ impl AtomAcceptanceContext {
                     return Err(SemanticServiceError::InvalidInput);
                 }
             }
-            Self::RepositoryTui {
-                observation,
-                receipt,
-            }
-            | Self::TaskTui {
-                observation,
-                receipt,
-            }
-            | Self::GlobalTui {
-                observation,
-                receipt,
-            }
-            | Self::ObjectiveEvidence {
-                observation,
-                receipt,
-            } => require_tui_acceptance_source(observation, receipt, proposal, accepted_at_us)?,
             Self::Web {
                 observation,
                 receipt,
@@ -170,18 +127,6 @@ impl AtomAcceptanceContext {
                     return Err(SemanticServiceError::InvalidInput);
                 }
             }
-            Self::ReauthorizationTui {
-                observation,
-                receipt,
-                canonical_payload,
-                ..
-            } => require_tui_acceptance_source_payload(
-                observation,
-                receipt,
-                proposal,
-                accepted_at_us,
-                canonical_payload,
-            )?,
         }
         Ok(())
     }
@@ -195,32 +140,6 @@ impl AtomAcceptanceContext {
                     user_source_observation_ref: observation.source_observation_id,
                 }
             }
-            Self::RepositoryTui {
-                observation,
-                receipt,
-                ..
-            } => ProposalAcceptanceAuthority::TuiAcceptance {
-                user_source_observation_ref: observation.source_observation_id,
-                authorized_scope_ceiling: AtomScope::Repository {
-                    repository_instance_id: receipt
-                        .repository_instance_id
-                        .ok_or(SemanticServiceError::InvalidInput)?,
-                },
-            },
-            Self::TaskTui {
-                observation,
-                receipt,
-                ..
-            } => ProposalAcceptanceAuthority::TuiAcceptance {
-                user_source_observation_ref: observation.source_observation_id,
-                authorized_scope_ceiling: AtomScope::Task {
-                    task_id: receipt.task_id.ok_or(SemanticServiceError::InvalidInput)?,
-                },
-            },
-            Self::GlobalTui { observation, .. } => ProposalAcceptanceAuthority::TuiAcceptance {
-                user_source_observation_ref: observation.source_observation_id,
-                authorized_scope_ceiling: AtomScope::Global,
-            },
             Self::Web {
                 observation,
                 authorized_scope_ceiling,
@@ -231,19 +150,6 @@ impl AtomAcceptanceContext {
                 authorized_scope_ceiling: authorized_scope_ceiling.clone(),
                 intent: intent.clone(),
             },
-            Self::ReauthorizationTui {
-                observation,
-                authorized_scope_ceiling,
-                ..
-            } => ProposalAcceptanceAuthority::TuiAcceptance {
-                user_source_observation_ref: observation.source_observation_id,
-                authorized_scope_ceiling: authorized_scope_ceiling.clone(),
-            },
-            Self::ObjectiveEvidence { observation, .. } => {
-                ProposalAcceptanceAuthority::ObjectiveEvidence {
-                    user_source_observation_ref: observation.source_observation_id,
-                }
-            }
         })
     }
 
@@ -253,59 +159,22 @@ impl AtomAcceptanceContext {
         proposal: &RevisionProposal,
         accepted_at_us: i64,
     ) -> Result<(), SemanticServiceError> {
-        if let Self::Web {
+        let Self::Web {
             observation,
             receipt,
             authorized_scope_ceiling,
             intent,
         } = self
-        {
-            require_user_source(observation, receipt)?;
-            if intent.edit().is_none()
-                || intent.reviewed_scope(original).as_ref() != Some(authorized_scope_ceiling)
-                || !intent.matches_reviewed(original, proposal)
-                || !intent.capture_matches(original, receipt, observation)
-                || receipt.recorded_at_us != proposal.created_at_us
-                || receipt.recorded_at_us > accepted_at_us
-            {
-                return Err(SemanticServiceError::InvalidInput);
-            }
-            return Ok(());
-        }
-        let (observation, receipt) = match self {
-            Self::RepositoryTui {
-                observation,
-                receipt,
-            }
-            | Self::TaskTui {
-                observation,
-                receipt,
-            }
-            | Self::GlobalTui {
-                observation,
-                receipt,
-            } => (observation.as_ref(), receipt.as_ref()),
-            _ => return Err(SemanticServiceError::UnsupportedTarget),
+        else {
+            return Err(SemanticServiceError::UnsupportedTarget);
         };
         require_user_source(observation, receipt)?;
-        original
-            .validate_edit_candidate(proposal)
-            .map_err(|_| SemanticServiceError::InvalidInput)?;
-        let canonical = original
-            .edit_intent_toml(proposal)
-            .map_err(|_| SemanticServiceError::InvalidInput)?;
-        let expected = payload_fingerprint(
-            observation.canonicalization_revision,
-            canonical.as_bytes(),
-            None,
-        )
-        .map_err(|_| SemanticServiceError::InvalidInput)?;
-        if receipt.eligible_event_manifest_ref != TUI_ACCEPTANCE_EVENT_MANIFEST_REF
-            || receipt.source_ref != original.proposal_id.to_string()
-            || receipt.source_revision.as_str() != original.proposal_revision_id.to_string()
-            || observation.payload_fingerprint != hex(&expected)
-            || receipt.recorded_at_us < proposal.created_at_us
-            || accepted_at_us < receipt.recorded_at_us
+        if intent.edit().is_none()
+            || intent.reviewed_scope(original).as_ref() != Some(authorized_scope_ceiling)
+            || !intent.matches_reviewed(original, proposal)
+            || !intent.capture_matches(original, receipt, observation)
+            || receipt.recorded_at_us != proposal.created_at_us
+            || receipt.recorded_at_us > accepted_at_us
         {
             return Err(SemanticServiceError::InvalidInput);
         }
@@ -664,62 +533,6 @@ impl RevisionProposalService {
         })
     }
 
-    pub fn resume_deferred(
-        &self,
-        view: &SemanticCurrentView,
-        context: ProposalCommandContext,
-        proposal_id: RevisionProposalId,
-        mut new_evidence_refs: Vec<String>,
-        new_base_revision_id: Option<RevisionId>,
-    ) -> Result<ProposalResolution<RevisionProposal>, SemanticServiceError> {
-        let current = view
-            .proposals
-            .get(&proposal_id)
-            .ok_or(SemanticServiceError::InvalidInput)?;
-        if current.status != ProposalStatus::Deferred {
-            return Err(SemanticServiceError::ImmutableConflict);
-        }
-        match (current.target_id, current.operation, new_base_revision_id) {
-            (None, ProposalOperation::Create, None) => {}
-            (Some(ProposalTargetId::Atom(atom_id)), operation, Some(base_revision_id))
-                if operation != ProposalOperation::Create
-                    && view
-                        .atoms
-                        .get(&atom_id)
-                        .is_some_and(|atom| atom.revision_id == base_revision_id) => {}
-            _ => return Err(SemanticServiceError::BaseConflict),
-        }
-        new_evidence_refs.extend(current.evidence_refs.clone());
-        normalize_refs(&mut new_evidence_refs);
-        let mut next = current.clone();
-        next.proposal_revision_id = RevisionId::new_v7();
-        next.parent_proposal_revision_id = Some(current.proposal_revision_id);
-        next.base_revision_id = new_base_revision_id;
-        next.evidence_refs = new_evidence_refs;
-        next.status = ProposalStatus::Pending;
-        next.waiting_on.clear();
-        next.review_reason = None;
-        next.acceptance = None;
-        next.created_at_us = context.occurred_at_us;
-        next.reviewed_at_us = None;
-        next.fingerprint = next
-            .recompute_fingerprint()
-            .map_err(|_| SemanticServiceError::InvalidInput)?;
-        current
-            .validate_successor(&next)
-            .map_err(|_| SemanticServiceError::ImmutableConflict)?;
-        let command = payload_command(
-            context,
-            vec![JournalPayload::RevisionProposalRecorded(Box::new(
-                next.clone(),
-            ))],
-        )?;
-        Ok(ProposalResolution::Revision {
-            value: Box::new(next),
-            command,
-        })
-    }
-
     pub fn accept(
         &self,
         view: &SemanticCurrentView,
@@ -763,25 +576,6 @@ impl RevisionProposalService {
             acceptance_context,
             Some(original),
             None,
-        )
-    }
-
-    pub(crate) fn accept_support_linked_edited(
-        &self,
-        view: &SemanticCurrentView,
-        context: ProposalCommandContext,
-        proposal_id: RevisionProposalId,
-        acceptance_context: AtomAcceptanceContext,
-        original: &RevisionProposal,
-        support: &super::scenario_core::SupportAtomAcceptance,
-    ) -> Result<AcceptedProposalCommand, SemanticServiceError> {
-        self.accept_inner(
-            view,
-            context,
-            proposal_id,
-            acceptance_context,
-            Some(original),
-            Some(support),
         )
     }
 
@@ -847,14 +641,6 @@ impl RevisionProposalService {
                 return Err(SemanticServiceError::UnsupportedTarget);
             }
         };
-        let global_tui = matches!(acceptance_context, AtomAcceptanceContext::GlobalTui { .. })
-            || matches!(
-                &acceptance_context,
-                AtomAcceptanceContext::ReauthorizationTui {
-                    authorized_scope_ceiling: AtomScope::Global,
-                    ..
-                }
-            );
         let global_web_reauthorization = matches!(&acceptance_context, AtomAcceptanceContext::Web {
             authorized_scope_ceiling: AtomScope::Global, intent, ..
         } if intent.reauthorization.is_some());
@@ -873,10 +659,8 @@ impl RevisionProposalService {
         let global_web_creation = matches!(&acceptance_context, AtomAcceptanceContext::Web {
             authorized_scope_ceiling: AtomScope::Global, intent, ..
         } if intent.is_plain_global_creation(current));
-        let global_manual = global_tui
-            || global_web_reauthorization
-            || global_web_support_change
-            || global_web_creation;
+        let global_manual =
+            global_web_reauthorization || global_web_support_change || global_web_creation;
         if !matches!(
             requested_scope,
             AtomScope::Task { .. } | AtomScope::Repository { .. }
@@ -885,11 +669,11 @@ impl RevisionProposalService {
             return Err(SemanticServiceError::UnsupportedTarget);
         }
         if current.operation == ProposalOperation::Deprecate
+            && !global_web_support_change
             && !matches!(
-                &acceptance_context,
-                AtomAcceptanceContext::RepositoryTui { .. } | AtomAcceptanceContext::TaskTui { .. }
+                requested_scope,
+                AtomScope::Task { .. } | AtomScope::Repository { .. }
             )
-            && !(global_tui && support_linked_global || global_web_support_change)
         {
             return Err(SemanticServiceError::UnsupportedTarget);
         }
@@ -1043,45 +827,6 @@ fn current_target_atom<'a>(
     }
 }
 
-fn require_tui_acceptance_source(
-    observation: &SourceObservation,
-    receipt: &SourceReceipt,
-    proposal: &RevisionProposal,
-    accepted_at_us: i64,
-) -> Result<(), SemanticServiceError> {
-    require_user_source(observation, receipt)?;
-    let payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        proposal.proposal_revision_id,
-        &proposal.fingerprint,
-    );
-    require_tui_acceptance_source_payload(observation, receipt, proposal, accepted_at_us, &payload)
-}
-
-fn require_tui_acceptance_source_payload(
-    observation: &SourceObservation,
-    receipt: &SourceReceipt,
-    proposal: &RevisionProposal,
-    accepted_at_us: i64,
-    payload: &str,
-) -> Result<(), SemanticServiceError> {
-    require_user_source(observation, receipt)?;
-    let expected = payload_fingerprint(
-        observation.canonicalization_revision,
-        payload.as_bytes(),
-        None,
-    )
-    .map_err(|_| SemanticServiceError::InvalidInput)?;
-    if receipt.eligible_event_manifest_ref != TUI_ACCEPTANCE_EVENT_MANIFEST_REF
-        || observation.payload_fingerprint != hex(&expected)
-        || receipt.recorded_at_us < proposal.created_at_us
-        || accepted_at_us < receipt.recorded_at_us
-    {
-        return Err(SemanticServiceError::InvalidInput);
-    }
-    Ok(())
-}
-
 fn accepted_draft(
     proposal: &RevisionProposal,
 ) -> Result<evertrace_domain::semantic::AtomDraft, SemanticServiceError> {
@@ -1170,59 +915,6 @@ fn acceptance_basis(
             receipt: receipt.clone(),
             canonical_message: canonical_message.clone(),
         }),
-        AtomAcceptanceContext::RepositoryTui {
-            observation,
-            receipt,
-        } => {
-            let AtomScope::Repository {
-                repository_instance_id,
-            } = draft.scope
-            else {
-                return Err(SemanticServiceError::UnsupportedTarget);
-            };
-            Ok(AtomAuthorityBasis::HumanAcceptance(
-                VerifiedHumanAcceptance::new(
-                    UserAuthorizationMode::TuiAcceptance,
-                    observation.clone(),
-                    receipt.clone(),
-                    AtomScope::Repository {
-                        repository_instance_id,
-                    },
-                ),
-            ))
-        }
-        AtomAcceptanceContext::TaskTui {
-            observation,
-            receipt,
-        } => {
-            let AtomScope::Task { task_id } = draft.scope else {
-                return Err(SemanticServiceError::UnsupportedTarget);
-            };
-            Ok(AtomAuthorityBasis::HumanAcceptance(
-                VerifiedHumanAcceptance::new(
-                    UserAuthorizationMode::TuiAcceptance,
-                    observation.clone(),
-                    receipt.clone(),
-                    AtomScope::Task { task_id },
-                ),
-            ))
-        }
-        AtomAcceptanceContext::GlobalTui {
-            observation,
-            receipt,
-        } => {
-            if !matches!(draft.scope, AtomScope::Global) {
-                return Err(SemanticServiceError::UnsupportedTarget);
-            }
-            Ok(AtomAuthorityBasis::HumanAcceptance(
-                VerifiedHumanAcceptance::new(
-                    UserAuthorizationMode::TuiAcceptance,
-                    observation.clone(),
-                    receipt.clone(),
-                    AtomScope::Global,
-                ),
-            ))
-        }
         AtomAcceptanceContext::Web {
             observation,
             receipt,
@@ -1240,27 +932,6 @@ fn acceptance_basis(
                     authorized_scope_ceiling.clone(),
                 ),
             ))
-        }
-        AtomAcceptanceContext::ReauthorizationTui {
-            observation,
-            receipt,
-            authorized_scope_ceiling,
-            ..
-        } => {
-            if !authorized_scope_ceiling.contains(&draft.scope) {
-                return Err(SemanticServiceError::UnsupportedTarget);
-            }
-            Ok(AtomAuthorityBasis::HumanAcceptance(
-                VerifiedHumanAcceptance::new(
-                    UserAuthorizationMode::TuiAcceptance,
-                    observation.clone(),
-                    receipt.clone(),
-                    authorized_scope_ceiling.clone(),
-                ),
-            ))
-        }
-        AtomAcceptanceContext::ObjectiveEvidence { .. } => {
-            Ok(AtomAuthorityBasis::ObjectiveEvidence)
         }
     }
 }

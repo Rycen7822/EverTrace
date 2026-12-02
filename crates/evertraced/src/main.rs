@@ -2408,9 +2408,6 @@ fn map_config_reload_source(
         evertrace_engine::ConfigReloadSource::Cli => {
             evertrace_protocol::dto::ConfigReloadSource::Cli
         }
-        evertrace_engine::ConfigReloadSource::Tui => {
-            evertrace_protocol::dto::ConfigReloadSource::Tui
-        }
         evertrace_engine::ConfigReloadSource::Web => {
             evertrace_protocol::dto::ConfigReloadSource::Web
         }

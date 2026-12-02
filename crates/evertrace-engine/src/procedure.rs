@@ -1085,11 +1085,7 @@ fn require_manual_scope(
 ) -> Result<(), SemanticServiceError> {
     let authority = manual.authority_basis()?;
     match authority {
-        ProposalAcceptanceAuthority::TuiAcceptance {
-            authorized_scope_ceiling,
-            ..
-        }
-        | ProposalAcceptanceAuthority::WebAcceptance {
+        ProposalAcceptanceAuthority::WebAcceptance {
             authorized_scope_ceiling,
             ..
         } if authorized_scope_ceiling.contains(&scope.into()) => Ok(()),

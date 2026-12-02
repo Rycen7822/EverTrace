@@ -10,7 +10,7 @@ use evertrace_domain::{
         SourceObservationId, SourceReceiptId, TaskId, WorkArtifactId, WorktreeId,
     },
     procedure::{ProcedureRevision, ProcedureScope},
-    purge::{ObjectDeletionTarget, ObjectReauthorizationIntent},
+    purge::ObjectDeletionTarget,
     repository::{RepositoryInstance, WorktreeInstance},
     revision::RevisionId,
     semantic::{
@@ -19,19 +19,16 @@ use evertrace_domain::{
         HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAuthoringTarget, HumanCreationScope,
         ProcedureProposalPayload, ProposalAcceptance, ProposalAcceptanceAuthority,
         ProposalCreatedBy, ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus,
-        ProposalTargetId, ProposalTargetKind, RevisionProposal, TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
-        UserAuthorizationMode, VerifierStatus, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
-        WebAcceptanceIntent, is_human_authoring_manifest, tui_acceptance_capture_matches,
-        tui_acceptance_event_payload,
+        ProposalTargetId, ProposalTargetKind, RevisionProposal, UserAuthorizationMode,
+        VerifierStatus, WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent,
+        is_human_authoring_manifest,
     },
     work::{ArtifactPayloadStatus, Task, WorkArtifact},
 };
 
 use crate::{
     JournalPayload, ObjectRowClass, SourceIngestWatermark, StoreError,
-    projections::{
-        EvidenceSurfaceFacts, ProjectionSnapshot, SourceObservationFacts, SourceReceiptFacts,
-    },
+    projections::{ProjectionSnapshot, SourceObservationFacts, SourceReceiptFacts},
     purge::ObjectDeletionState,
 };
 
@@ -412,7 +409,6 @@ pub(crate) struct SemanticRelationInputs<'a> {
     pub proposal_revisions: &'a BTreeMap<RevisionId, (RevisionProposal, u64)>,
     pub source_observations: &'a SourceObservationFacts,
     pub source_receipts: &'a SourceReceiptFacts,
-    pub evidence_surfaces: &'a EvidenceSurfaceFacts,
     pub tasks: &'a BTreeMap<TaskId, (Task, u64)>,
     pub repositories: &'a BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
     pub worktrees: &'a BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
@@ -1905,13 +1901,12 @@ fn validate_accepted_edit_boundary(
     let Some(acceptance) = accepted.acceptance.as_ref() else {
         return Err(error);
     };
-    let web_edit = match &acceptance.authority_basis {
-        ProposalAcceptanceAuthority::TuiAcceptance { .. } => None,
+    let intent = match &acceptance.authority_basis {
         ProposalAcceptanceAuthority::WebAcceptance { intent, .. } if intent.edit().is_some() => {
             if expected_original_id.is_none() {
                 return Err(error);
             }
-            Some(intent)
+            intent
         }
         _ if expected_original_id.is_some() => return Err(error),
         _ => return Ok(None),
@@ -2002,13 +1997,8 @@ fn validate_accepted_edit_boundary(
     original
         .validate_edit_candidate(reviewed)
         .map_err(|_| error)?;
-    let capture_matches = if let Some(intent) = web_edit {
-        intent.matches_reviewed(original, reviewed)
-            && intent.capture_matches(original, receipt.1, observation.1)
-    } else {
-        let canonical = original.edit_intent_toml(reviewed).map_err(|_| error)?;
-        tui_acceptance_capture_matches(original, &canonical, "tui-accept", receipt.1, observation.1)
-    };
+    let capture_matches = intent.matches_reviewed(original, reviewed)
+        && intent.capture_matches(original, receipt.1, observation.1);
     if receipt.1.source_revision_mode != SourceRevisionMode::Append
         || receipt.1.previous_source_revision.is_some()
         || !capture_matches
@@ -2300,12 +2290,10 @@ fn validate_atom_relations(
                     return Err(StoreError::StoreCorrupt);
                 }
             }
-            UserAuthorizationMode::WebAcceptance
-                if receipt.eligible_event_manifest_ref != WEB_ACCEPTANCE_EVENT_MANIFEST_REF =>
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            UserAuthorizationMode::TuiAcceptance | UserAuthorizationMode::WebAcceptance => {
+            UserAuthorizationMode::WebAcceptance => {
+                if receipt.eligible_event_manifest_ref != WEB_ACCEPTANCE_EVENT_MANIFEST_REF {
+                    return Err(StoreError::StoreCorrupt);
+                }
                 match &atom.scope {
                     AtomScope::Task { task_id } if receipt.task_id == Some(*task_id) => {}
                     AtomScope::Repository {
@@ -2736,53 +2724,20 @@ fn validate_proposal_relations(
                 return Ok(());
             }
             let sources = validate_acceptance_sources(proposal, input)?;
-            if let ProposalAcceptanceAuthority::WebAcceptance {
+            let ProposalAcceptanceAuthority::WebAcceptance {
                 user_source_observation_ref,
                 authorized_scope_ceiling,
                 intent,
             } = &acceptance.authority_basis
-            {
-                if *user_source_observation_ref != sources.observation_id
-                    || intent.reviewed_scope(sources.reviewed).as_ref()
-                        != Some(authorized_scope_ceiling)
-                    || !intent.capture_matches(
-                        sources.reviewed,
-                        sources.receipt,
-                        sources.observation,
-                    )
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                return Ok(());
-            }
-            let ProposalAcceptanceAuthority::TuiAcceptance {
-                user_source_observation_ref,
-                authorized_scope_ceiling,
-            } = &acceptance.authority_basis
             else {
                 return Err(StoreError::StoreCorrupt);
             };
-            if *user_source_observation_ref != sources.observation_id {
+            if *user_source_observation_ref != sources.observation_id
+                || intent.reviewed_scope(sources.reviewed).as_ref()
+                    != Some(authorized_scope_ceiling)
+                || !intent.capture_matches(sources.reviewed, sources.receipt, sources.observation)
+            {
                 return Err(StoreError::StoreCorrupt);
-            }
-            match authorized_scope_ceiling {
-                AtomScope::Repository {
-                    repository_instance_id,
-                } if sources.receipt.repository_instance_id == Some(*repository_instance_id) => {}
-                AtomScope::Global => {}
-                _ => return Err(StoreError::StoreCorrupt),
-            }
-            match proposal.eligibility {
-                ProposalEligibility::ManualRequired => validate_tui_acceptance_event(
-                    proposal,
-                    acceptance,
-                    sources.reviewed,
-                    sources.observation,
-                    sources.receipt,
-                    input,
-                )?,
-                ProposalEligibility::AutoEligibleFull => {}
-                _ => return Err(StoreError::StoreCorrupt),
             }
         }
         return Ok(());
@@ -2814,28 +2769,6 @@ fn validate_proposal_relations(
                 return Err(StoreError::StoreCorrupt);
             };
             match &acceptance.authority_basis {
-                ProposalAcceptanceAuthority::TuiAcceptance {
-                    user_source_observation_ref,
-                    authorized_scope_ceiling,
-                } => {
-                    if auto_full_audit.is_some() {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    let sources = validate_acceptance_sources(proposal, input)?;
-                    if *user_source_observation_ref != sources.observation_id
-                        || !authorized_scope_ceiling.contains(&payload.draft().scope.into())
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    validate_tui_acceptance_event(
-                        proposal,
-                        acceptance,
-                        sources.reviewed,
-                        sources.observation,
-                        sources.receipt,
-                        input,
-                    )?;
-                }
                 ProposalAcceptanceAuthority::WebAcceptance {
                     user_source_observation_ref,
                     authorized_scope_ceiling,
@@ -2918,7 +2851,6 @@ fn validate_proposal_relations(
             .ok_or(StoreError::StoreCorrupt)?;
         let sources = validate_acceptance_sources(proposal, input)?;
         let acceptance_observation_id = sources.observation_id;
-        let acceptance_observation = sources.observation;
         let reviewed = sources.reviewed;
         let (_, accepted_atom_revision_id, _) =
             acceptance.accepted_atom().ok_or(StoreError::StoreCorrupt)?;
@@ -2944,34 +2876,6 @@ fn validate_proposal_relations(
                     return Err(StoreError::StoreCorrupt);
                 }
             }
-            ProposalAcceptanceAuthority::TuiAcceptance {
-                user_source_observation_ref,
-                authorized_scope_ceiling,
-            } => {
-                if *user_source_observation_ref != acceptance_observation_id
-                    || !authorized_scope_ceiling.contains(&atom.scope)
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                match authorized_scope_ceiling {
-                    AtomScope::Task { task_id } if acceptance_receipt.task_id == Some(*task_id) => {
-                    }
-                    AtomScope::Repository {
-                        repository_instance_id,
-                    } if acceptance_receipt.repository_instance_id
-                        == Some(*repository_instance_id) => {}
-                    AtomScope::Global if matches!(atom.scope, AtomScope::Global) => {}
-                    _ => return Err(StoreError::StoreCorrupt),
-                }
-                validate_tui_acceptance_event(
-                    proposal,
-                    acceptance,
-                    reviewed,
-                    acceptance_observation,
-                    acceptance_receipt,
-                    input,
-                )?;
-            }
             ProposalAcceptanceAuthority::WebAcceptance {
                 user_source_observation_ref,
                 authorized_scope_ceiling,
@@ -2985,23 +2889,9 @@ fn validate_proposal_relations(
                     return Err(StoreError::StoreCorrupt);
                 }
             }
-            ProposalAcceptanceAuthority::CoreAutomatic { .. } => {
+            ProposalAcceptanceAuthority::CoreAutomatic { .. }
+            | ProposalAcceptanceAuthority::ObjectiveEvidence { .. } => {
                 return Err(StoreError::StoreCorrupt);
-            }
-            ProposalAcceptanceAuthority::ObjectiveEvidence {
-                user_source_observation_ref,
-            } => {
-                if *user_source_observation_ref != acceptance_observation_id {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                validate_tui_acceptance_event(
-                    proposal,
-                    acceptance,
-                    reviewed,
-                    acceptance_observation,
-                    acceptance_receipt,
-                    input,
-                )?;
             }
         }
         let (accepted_atom_id, _, _) =
@@ -3123,7 +3013,11 @@ fn validate_proposal_relations(
                 if matches!(
                     &acceptance.authority_basis,
                     ProposalAcceptanceAuthority::WebAcceptance { .. }
-                ) && (!accepted_support_global
+                ) && (!(accepted_support_global
+                    || matches!(
+                        base.scope,
+                        AtomScope::Task { .. } | AtomScope::Repository { .. }
+                    ))
                     || *atom
                         != base.deprecation_successor(
                             atom.revision_id,
@@ -3326,12 +3220,21 @@ fn validate_accepted_authority(
 ) -> Result<(), StoreError> {
     if proposal.operation == ProposalOperation::Deprecate {
         return match &acceptance.authority_basis {
-            ProposalAcceptanceAuthority::TuiAcceptance { .. } => Ok(()),
             ProposalAcceptanceAuthority::WebAcceptance {
                 authorized_scope_ceiling: AtomScope::Global,
                 ..
             } if atom.scope == AtomScope::Global
                 && proposal.support_deprecation_validation().is_some() =>
+            {
+                Ok(())
+            }
+            ProposalAcceptanceAuthority::WebAcceptance {
+                authorized_scope_ceiling,
+                ..
+            } if matches!(
+                atom.scope,
+                AtomScope::Task { .. } | AtomScope::Repository { .. }
+            ) && *authorized_scope_ceiling == atom.scope =>
             {
                 Ok(())
             }
@@ -3354,29 +3257,17 @@ fn validate_accepted_authority(
                 return Err(StoreError::StoreCorrupt);
             }
         }
-        ProposalAcceptanceAuthority::TuiAcceptance {
-            user_source_observation_ref,
-            authorized_scope_ceiling,
-        }
-        | ProposalAcceptanceAuthority::WebAcceptance {
+        ProposalAcceptanceAuthority::WebAcceptance {
             user_source_observation_ref,
             authorized_scope_ceiling,
             ..
         } => {
-            let mode = if matches!(
-                &acceptance.authority_basis,
-                ProposalAcceptanceAuthority::WebAcceptance { .. }
-            ) {
-                UserAuthorizationMode::WebAcceptance
-            } else {
-                UserAuthorizationMode::TuiAcceptance
-            };
             let user = atom
                 .user_authorization_provenance
                 .as_ref()
                 .ok_or(StoreError::StoreCorrupt)?;
             if atom.authority != AtomAuthority::UserExplicit
-                || user.mode != mode
+                || user.mode != UserAuthorizationMode::WebAcceptance
                 || user.user_source_observation_ref != *user_source_observation_ref
                 || user.authorized_scope_ceiling != *authorized_scope_ceiling
                 || user.acceptance_event_ref.as_deref()
@@ -3397,108 +3288,6 @@ fn validate_accepted_authority(
         }
     }
     Ok(())
-}
-
-fn validate_tui_acceptance_event(
-    proposal: &RevisionProposal,
-    acceptance: &evertrace_domain::semantic::ProposalAcceptance,
-    reviewed: &RevisionProposal,
-    observation: &SourceObservation,
-    receipt: &SourceReceipt,
-    input: &SemanticRelationInputs<'_>,
-) -> Result<(), StoreError> {
-    let plain_payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        acceptance.reviewed_proposal_revision_id,
-        &acceptance.reviewed_fingerprint,
-    );
-    let plain_expected = payload_fingerprint(
-        observation.canonicalization_revision,
-        plain_payload.as_bytes(),
-        None,
-    )
-    .map_err(|_| StoreError::StoreCorrupt)?;
-    let expected = if observation.payload_fingerprint == hex(&plain_expected) {
-        plain_expected
-    } else {
-        edit_or_reauthorization_fingerprint(reviewed, observation, receipt, input)?
-    };
-    if receipt.eligible_event_manifest_ref != TUI_ACCEPTANCE_EVENT_MANIFEST_REF
-        || observation.payload_fingerprint != hex(&expected)
-        || receipt.recorded_at_us < reviewed.created_at_us
-        || acceptance.accepted_at_us < receipt.recorded_at_us
-    {
-        return Err(StoreError::StoreCorrupt);
-    }
-    Ok(())
-}
-
-fn edit_or_reauthorization_fingerprint(
-    reviewed: &RevisionProposal,
-    observation: &SourceObservation,
-    receipt: &SourceReceipt,
-    input: &SemanticRelationInputs<'_>,
-) -> Result<[u8; 32], StoreError> {
-    let source_id = receipt
-        .source_ref
-        .parse::<RevisionProposalId>()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let source_revision_id = receipt
-        .source_revision
-        .as_str()
-        .parse::<RevisionId>()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if source_id != reviewed.proposal_id || source_revision_id != reviewed.proposal_revision_id {
-        let original = &input
-            .proposal_revisions
-            .get(&source_revision_id)
-            .filter(|(value, _)| value.proposal_id == source_id)
-            .ok_or(StoreError::StoreCorrupt)?
-            .0;
-        original
-            .validate_edit_candidate(reviewed)
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        let edit_payload = original
-            .edit_intent_toml(reviewed)
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        let edit_fingerprint = payload_fingerprint(
-            observation.canonicalization_revision,
-            edit_payload.as_bytes(),
-            None,
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        return (observation.payload_fingerprint == hex(&edit_fingerprint))
-            .then_some(edit_fingerprint)
-            .ok_or(StoreError::StoreCorrupt);
-    }
-    let candidate =
-        super::deletion_candidate_from_proposal(reviewed)?.ok_or(StoreError::StoreCorrupt)?;
-    let admission = super::classify_deletion_candidate(
-        input.deletions.events(),
-        &candidate,
-        super::CandidateSourceLookup::Current {
-            observations: input.source_observations,
-            receipts: input.source_receipts,
-            surfaces: input.evidence_surfaces,
-        },
-    )?;
-    let deletion = admission
-        .representative_historical_deletion()
-        .ok_or(StoreError::StoreCorrupt)?;
-    let intent =
-        ObjectReauthorizationIntent::new(deletion, reviewed).ok_or(StoreError::StoreCorrupt)?;
-    let canonical = intent
-        .canonical_toml(deletion, reviewed)
-        .ok_or(StoreError::StoreCorrupt)?;
-    let expected = payload_fingerprint(
-        observation.canonicalization_revision,
-        canonical.as_bytes(),
-        None,
-    )
-    .map_err(|_| StoreError::StoreCorrupt)?;
-    (observation.payload_fingerprint == hex(&expected))
-        .then_some(expected)
-        .ok_or(StoreError::StoreCorrupt)
 }
 
 fn validate_scope(scope: &AtomScope, input: &SemanticRelationInputs<'_>) -> Result<(), StoreError> {

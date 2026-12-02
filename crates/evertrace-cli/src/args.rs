@@ -71,7 +71,6 @@ pub enum AdminSessionAction {
 pub enum ParseError {
     Usage,
     Rejected(&'static str),
-    Retired(String),
 }
 
 impl ParseError {
@@ -81,9 +80,6 @@ impl ParseError {
         match self {
             Self::Usage => usage().into(),
             Self::Rejected(message) => message.into(),
-            Self::Retired(mode) => {
-                format!("unsupported subcommand `{mode}`; use evertrace --{mode}")
-            }
         }
     }
 }
@@ -100,8 +96,6 @@ const BACKUP_REQUIRED: &str = "--backup requires create or verify BACKUP_JOB_ID"
 const HOST_REQUIRED: &str =
     "--install requires an absolute Host executable path; run --uninstall to remove wiring";
 const WEB_PORT_REQUIRED: &str = "--web --port requires a decimal port from 0 to 65535";
-const TUI_RETIRED: &str =
-    "unsupported mode `--tui`: interactive TUI has been retired; use evertrace --web";
 const MCP_LOCATOR_REQUIRED: &str = "--mcp host observation requires --host-executable ABSOLUTE_HOST_EXECUTABLE --host-config ABSOLUTE_CONFIG_PATH";
 
 impl Args {
@@ -124,7 +118,6 @@ impl Args {
             b"--daemon" => Command::Daemon {
                 maintenance: trailing_flag(&mut values, "--maintenance")?,
             },
-            b"--tui" | b"tui" => return Err(ParseError::Rejected(TUI_RETIRED)),
             b"--web" => Command::Web {
                 port: match values.next() {
                     None => 0,
@@ -202,17 +195,6 @@ impl Args {
                 host_locator: parse_host_locator(&mut values)?,
             },
             b"--admin" => parse_admin(&mut values)?,
-            b"config" => {
-                return Err(ParseError::Rejected(
-                    "unsupported subcommand `config`; use evertrace --config-check, evertrace --config-show or evertrace --config-reload",
-                ));
-            }
-            b"help" | b"doctor" | b"install" | b"uninstall" | b"upgrade" | b"backup"
-            | b"restore" | b"export" | b"mcp" | b"web" | b"admin" => {
-                return Err(ParseError::Retired(
-                    mode.to_str().ok_or(ParseError::Usage)?.into(),
-                ));
-            }
             _ => return Err(ParseError::Usage),
         };
         if values.next().is_some() {
@@ -505,16 +487,5 @@ mod tests {
                 .command,
             Command::Upgrade { commit: true, .. }
         ));
-    }
-
-    #[test]
-    fn retired_tui_flag_and_subcommand_direct_to_web() {
-        let parse = |args: &[&str]| Args::parse(args.iter().map(OsString::from));
-        for args in [vec!["--tui"], vec!["tui"]] {
-            let err = parse(&args).unwrap_err();
-            let msg = err.message();
-            assert!(msg.contains("--web") && msg.contains("retired"), "{msg}");
-        }
-        assert!(!usage().contains("--tui"));
     }
 }

@@ -26,7 +26,6 @@ const MAX_REFS: usize = 256;
 const MAX_SPLIT_OUTPUTS: usize = 16;
 const MAX_REVIEW_TEXT: usize = 2048;
 
-pub const TUI_ACCEPTANCE_EVENT_MANIFEST_REF: &str = "evertrace_tui_acceptance_v1";
 pub const WEB_ACCEPTANCE_EVENT_MANIFEST_REF: &str = "evertrace_web_acceptance_v1";
 pub const HUMAN_CORRECTION_MANIFEST: &str = "evertrace_human_atom_correction_v1";
 pub const HUMAN_CREATION_MANIFEST: &str = "evertrace_human_atom_creation_v1";
@@ -38,17 +37,6 @@ pub fn is_human_authoring_manifest(manifest: &str) -> bool {
     )
 }
 const PROPOSAL_EDIT_INTENT_SCHEMA_VERSION: u32 = 1;
-
-pub fn tui_acceptance_event_payload(
-    proposal_id: RevisionProposalId,
-    reviewed_proposal_revision_id: RevisionId,
-    reviewed_fingerprint: &[u8; 32],
-) -> String {
-    format!(
-        "{TUI_ACCEPTANCE_EVENT_MANIFEST_REF}|accept|{proposal_id}|{reviewed_proposal_revision_id}|{}",
-        hex(reviewed_fingerprint)
-    )
-}
 
 pub fn proposal_review_digest<Review: Serialize, Base: Serialize>(
     frontier: u64,
@@ -80,6 +68,8 @@ pub struct WebAcceptanceIntent {
     pub reauthorization: Option<Box<ObjectReauthorizationRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_core_atom: Option<RevisionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated_atom_scope: Option<AtomScope>,
 }
 
 /// Content-only edit; identity, authority, conditions and provenance stay with the reviewed proposal.
@@ -657,7 +647,8 @@ impl From<ProcedureScope> for AtomScope {
 impl WebAcceptanceIntent {
     pub fn scope(proposal: &RevisionProposal) -> Option<AtomScope> {
         if !proposal.status.is_open()
-            || proposal.eligibility == ProposalEligibility::AutoEligibleFull
+            || (proposal.eligibility == ProposalEligibility::AutoEligibleFull
+                && !matches!(proposal.payload, ProposalPayload::Procedure(_)))
         {
             return None;
         }
@@ -666,9 +657,10 @@ impl WebAcceptanceIntent {
                 AtomProposalPayload::Create { draft }
                     if proposal.operation == ProposalOperation::Create
                         && proposal.eligibility == ProposalEligibility::ManualRequired
-                        && (draft.scope.task_id().is_some()
-                            || HumanAtomAuthoring::creation_for_review(proposal).is_some()
-                            || proposal.web_global_creation_draft().is_some()) =>
+                        && (matches!(
+                            draft.scope,
+                            AtomScope::Task { .. } | AtomScope::Repository { .. }
+                        ) || proposal.web_global_creation_draft().is_some()) =>
                 {
                     Some(draft.scope.clone())
                 }
@@ -730,7 +722,51 @@ impl WebAcceptanceIntent {
             procedure_edit: None,
             reauthorization: None,
             keep_core_atom: None,
+            deprecated_atom_scope: None,
         })
+    }
+
+    pub fn for_atom_deprecation(
+        proposal: &RevisionProposal,
+        frontier: u64,
+        scope: AtomScope,
+    ) -> Option<Self> {
+        let review_digest = Self::atom_deprecation_digest(proposal, frontier, &scope)?;
+        Some(Self {
+            reviewed_frontier: frontier,
+            review_digest,
+            procedure_coverage: None,
+            atom_edit: None,
+            procedure_edit: None,
+            reauthorization: None,
+            keep_core_atom: None,
+            deprecated_atom_scope: Some(scope),
+        })
+    }
+
+    fn atom_deprecation_digest(
+        proposal: &RevisionProposal,
+        frontier: u64,
+        scope: &AtomScope,
+    ) -> Option<[u8; 32]> {
+        if frontier == 0
+            || !proposal.status.is_open()
+            || proposal.eligibility != ProposalEligibility::ManualRequired
+            || proposal.operation != ProposalOperation::Deprecate
+            || !matches!(scope, AtomScope::Task { .. } | AtomScope::Repository { .. })
+            || !matches!(
+                &proposal.payload,
+                ProposalPayload::Atom(payload)
+                    if matches!(payload.as_ref(), AtomProposalPayload::Deprecate { .. })
+            )
+        {
+            return None;
+        }
+        proposal_review_digest(
+            frontier,
+            ("deprecate", proposal, scope),
+            proposal.base_revision_id,
+        )
     }
 
     pub fn core_conflict_digest(proposal: &RevisionProposal, frontier: u64) -> Option<[u8; 32]> {
@@ -761,6 +797,7 @@ impl WebAcceptanceIntent {
             procedure_edit: None,
             reauthorization: None,
             keep_core_atom: Some(keep),
+            deprecated_atom_scope: None,
         };
         intent.core_conflict_loser(proposal)?;
         Some(intent)
@@ -792,6 +829,7 @@ impl WebAcceptanceIntent {
             procedure_edit: None,
             reauthorization: Some(Box::new(reference.clone())),
             keep_core_atom: None,
+            deprecated_atom_scope: None,
         };
         intent.review_digest = intent.reauthorization_digest(proposal, reference)?;
         Some(intent)
@@ -872,6 +910,7 @@ impl WebAcceptanceIntent {
             procedure_edit: None,
             reauthorization: None,
             keep_core_atom: None,
+            deprecated_atom_scope: None,
         })
     }
 
@@ -890,6 +929,7 @@ impl WebAcceptanceIntent {
             procedure_edit: Some(edit),
             reauthorization: None,
             keep_core_atom: None,
+            deprecated_atom_scope: None,
         })
     }
 
@@ -949,7 +989,10 @@ impl WebAcceptanceIntent {
     }
 
     pub fn reviewed_scope(&self, original: &RevisionProposal) -> Option<AtomScope> {
-        if self.keep_core_atom.is_some() {
+        if let Some(scope) = &self.deprecated_atom_scope {
+            Self::atom_deprecation_digest(original, self.reviewed_frontier, scope)?;
+            Some(scope.clone())
+        } else if self.keep_core_atom.is_some() {
             self.core_conflict_loser(original)?;
             original
                 .core_conflict()
@@ -1025,56 +1068,70 @@ impl WebAcceptanceIntent {
         if self.atom_edit.is_some() && self.procedure_edit.is_some() {
             return None;
         }
-        let (action, digest) = match (
-            self.keep_core_atom,
-            self.reauthorization.as_deref(),
-            self.edit(),
-        ) {
-            (Some(_), None, None) if self.procedure_coverage.is_none() => {
-                self.core_conflict_loser(proposal)?;
-                (
-                    "resolve_core_conflict",
-                    Self::core_conflict_digest(proposal, self.reviewed_frontier)?,
-                )
-            }
-            (Some(_), _, _) => return None,
-            (None, Some(reference), None) => (
-                "reauthorize",
-                self.reauthorization_digest(proposal, reference)?,
-            ),
-            (None, Some(_), Some(_)) => return None,
-            (None, None, Some(WebProposalEdit::Atom(edit)))
-                if self.procedure_coverage.is_none() =>
+        let (action, digest) = if let Some(scope) = &self.deprecated_atom_scope {
+            if self.keep_core_atom.is_some()
+                || self.reauthorization.is_some()
+                || self.edit().is_some()
+                || self.procedure_coverage.is_some()
             {
-                (
-                    "edit_and_accept",
-                    Self::edit_digest(proposal, self.reviewed_frontier, edit)?,
-                )
+                return None;
             }
-            (None, None, Some(WebProposalEdit::Atom(_))) => return None,
-            (None, None, Some(WebProposalEdit::Procedure(edit))) => (
-                "edit_and_accept",
-                Self::procedure_edit_digest(
-                    proposal,
-                    self.reviewed_frontier,
-                    edit,
-                    self.procedure_coverage.as_deref()?,
-                )?,
-            ),
-            (None, None, None) => (
-                if proposal.core_replacement_atom().is_some() {
-                    "replace_core"
-                } else if proposal.core_withdrawal().is_some() {
-                    "withdraw_core"
-                } else {
-                    "accept"
-                },
-                Self::digest(
-                    proposal,
-                    self.reviewed_frontier,
-                    self.procedure_coverage.as_deref(),
-                )?,
-            ),
+            (
+                "accept",
+                Self::atom_deprecation_digest(proposal, self.reviewed_frontier, scope)?,
+            )
+        } else {
+            match (
+                self.keep_core_atom,
+                self.reauthorization.as_deref(),
+                self.edit(),
+            ) {
+                (Some(_), None, None) if self.procedure_coverage.is_none() => {
+                    self.core_conflict_loser(proposal)?;
+                    (
+                        "resolve_core_conflict",
+                        Self::core_conflict_digest(proposal, self.reviewed_frontier)?,
+                    )
+                }
+                (Some(_), _, _) => return None,
+                (None, Some(reference), None) => (
+                    "reauthorize",
+                    self.reauthorization_digest(proposal, reference)?,
+                ),
+                (None, Some(_), Some(_)) => return None,
+                (None, None, Some(WebProposalEdit::Atom(edit)))
+                    if self.procedure_coverage.is_none() =>
+                {
+                    (
+                        "edit_and_accept",
+                        Self::edit_digest(proposal, self.reviewed_frontier, edit)?,
+                    )
+                }
+                (None, None, Some(WebProposalEdit::Atom(_))) => return None,
+                (None, None, Some(WebProposalEdit::Procedure(edit))) => (
+                    "edit_and_accept",
+                    Self::procedure_edit_digest(
+                        proposal,
+                        self.reviewed_frontier,
+                        edit,
+                        self.procedure_coverage.as_deref()?,
+                    )?,
+                ),
+                (None, None, None) => (
+                    if proposal.core_replacement_atom().is_some() {
+                        "replace_core"
+                    } else if proposal.core_withdrawal().is_some() {
+                        "withdraw_core"
+                    } else {
+                        "accept"
+                    },
+                    Self::digest(
+                        proposal,
+                        self.reviewed_frontier,
+                        self.procedure_coverage.as_deref(),
+                    )?,
+                ),
+            }
         };
         if digest != self.review_digest {
             return None;
@@ -1152,28 +1209,6 @@ impl WebAcceptanceIntent {
             )
         })
     }
-}
-
-/// Match the historical human-review capture envelope without re-encoding or granting authority.
-pub fn tui_acceptance_capture_matches(
-    source: &RevisionProposal,
-    canonical: &str,
-    record_prefix: &str,
-    receipt: &SourceReceipt,
-    observation: &SourceObservation,
-) -> bool {
-    human_capture_matches(
-        (source.proposal_id, source.proposal_revision_id),
-        canonical,
-        &format!(
-            "{record_prefix}-{}-{}",
-            source.proposal_id, source.proposal_revision_id
-        ),
-        "tui-acceptance",
-        TUI_ACCEPTANCE_EVENT_MANIFEST_REF,
-        receipt,
-        observation,
-    )
 }
 
 fn human_capture_matches(
@@ -1701,10 +1736,6 @@ pub enum ProposalAcceptanceAuthority {
     CurrentTaskExactMessage {
         user_source_observation_ref: crate::ids::SourceObservationId,
     },
-    TuiAcceptance {
-        user_source_observation_ref: crate::ids::SourceObservationId,
-        authorized_scope_ceiling: AtomScope,
-    },
     WebAcceptance {
         user_source_observation_ref: crate::ids::SourceObservationId,
         authorized_scope_ceiling: AtomScope,
@@ -1765,10 +1796,6 @@ impl ProposalAcceptance {
             return false;
         };
         let authorized = match &self.authority_basis {
-            ProposalAcceptanceAuthority::TuiAcceptance {
-                user_source_observation_ref,
-                authorized_scope_ceiling: AtomScope::Global,
-            } if user.mode == UserAuthorizationMode::TuiAcceptance => *user_source_observation_ref,
             ProposalAcceptanceAuthority::WebAcceptance {
                 user_source_observation_ref,
                 authorized_scope_ceiling: AtomScope::Global,
@@ -1900,14 +1927,6 @@ impl ClosedProposalEditIntent {
             return Err(SemanticError::InvalidProposal);
         }
         Ok(())
-    }
-
-    fn canonical_toml(&self) -> Result<String, SemanticError> {
-        toml::to_string(self).map_err(|_| SemanticError::InvalidProposal)
-    }
-
-    fn from_toml(value: &str) -> Result<Self, SemanticError> {
-        toml::from_str(value).map_err(|_| SemanticError::InvalidProposal)
     }
 }
 
@@ -2140,24 +2159,6 @@ impl RevisionProposal {
 
     pub fn validate_edit_candidate(&self, new_proposal: &Self) -> Result<(), SemanticError> {
         ClosedProposalEditIntent::new(self, new_proposal.clone()).validate(self)
-    }
-
-    pub fn edit_intent_toml(&self, new_proposal: &Self) -> Result<String, SemanticError> {
-        let intent = ClosedProposalEditIntent::new(self, new_proposal.clone());
-        intent.validate(self)?;
-        intent.canonical_toml()
-    }
-
-    pub fn parse_edit_intent_toml(
-        value: &str,
-    ) -> Result<(RevisionProposalId, RevisionId, [u8; 32], RevisionProposal), SemanticError> {
-        let intent = ClosedProposalEditIntent::from_toml(value)?;
-        Ok((
-            intent.original_proposal_id,
-            intent.original_proposal_revision_id,
-            intent.original_fingerprint,
-            intent.new_proposal,
-        ))
     }
 
     pub fn validate(&self) -> Result<(), SemanticError> {

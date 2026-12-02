@@ -2852,9 +2852,7 @@ pub(crate) fn read_automatic_acceptance_refs(
     limit: usize,
 ) -> Result<Option<AutomaticAcceptancePage>, StoreError> {
     use crate::{JournalPayload, projections::PROPOSAL_REVISION_PREFIX as PREFIX};
-    use evertrace_domain::semantic::{
-        ProposalAcceptanceAuthority, ProposalEligibility, ProposalStatus,
-    };
+    use evertrace_domain::semantic::{ProposalAcceptanceAuthority, ProposalStatus};
     const SCAN_LIMIT: usize = 64;
     let _transaction = connection
         .unchecked_transaction()
@@ -2906,20 +2904,13 @@ pub(crate) fn read_automatic_acceptance_refs(
         {
             return Err(StoreError::StoreCorrupt);
         }
-        if proposal
-            .acceptance
-            .as_ref()
-            .is_some_and(|audit| match audit.authority_basis {
+        if proposal.acceptance.as_ref().is_some_and(|audit| {
+            matches!(
+                audit.authority_basis,
                 ProposalAcceptanceAuthority::CoreAutomatic { .. }
-                | ProposalAcceptanceAuthority::ObjectiveEvidence { .. } => true,
-                // Historical Core automatic acceptance borrowed the original TUI authority variant.
-                ProposalAcceptanceAuthority::TuiAcceptance { .. } => {
-                    proposal.eligibility == ProposalEligibility::AutoEligibleFull
-                        && proposal.core_creation().is_some()
-                }
-                _ => false,
-            })
-        {
+                    | ProposalAcceptanceAuthority::ObjectiveEvidence { .. }
+            )
+        }) {
             refs.push(revision);
         }
     }

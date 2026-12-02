@@ -132,10 +132,10 @@ fn input(record: &str, payload: &[u8]) -> CaptureRecordInput {
 fn isolated_capture_never_mixes_with_the_hook_segment_and_requires_its_claimed_route() {
     let root = TempDir::new().unwrap();
     let (snapshot, mut runtime) = prepare(root.path());
-    let mut isolated = input("isolated", b"tui acceptance");
-    isolated.eligible_event_manifest_ref = "evertrace_tui_acceptance_v1".into();
+    let mut isolated = input("isolated", b"web acceptance");
+    isolated.eligible_event_manifest_ref = "evertrace_web_acceptance_v1".into();
     runtime
-        .capture_isolated(isolated, CommandId::new_v7(), "tui-test")
+        .capture_isolated(isolated, CommandId::new_v7(), "web-test")
         .unwrap();
     runtime.capture(input("ordinary", b"hook")).unwrap();
 

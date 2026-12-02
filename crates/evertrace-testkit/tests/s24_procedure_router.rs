@@ -22,8 +22,8 @@ use evertrace_domain::{
         ApplicabilityExpr, AtomDraft, AtomKind, AtomProvenance, AtomScope, AtomValue,
         ConstraintBinding, ConstraintExpr, ConstraintField, ConstraintState, ConstraintValue,
         EpistemicStatus, ProcedureProposalPayload, ProposalCreatedBy, ProposalEligibility,
-        ProposalOperation, ProposalPayload, ProposalTargetId, ProposalTargetKind,
-        TUI_ACCEPTANCE_EVENT_MANIFEST_REF, ValidityInterval, tui_acceptance_event_payload,
+        ProposalOperation, ProposalPayload, ProposalTargetId, ProposalTargetKind, RevisionProposal,
+        ValidityInterval, WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent,
     },
     work::{Task, TaskIdentityConfidence, TaskLifecycle},
 };
@@ -87,7 +87,7 @@ fn source(label: &str, payload: &str, at: i64) -> (SourceReceipt, SourceObservat
         redaction_spans: Vec::new(),
         adapter_revision: 1,
         adapter_manifest_ref: "adapter-s24".into(),
-        eligible_event_manifest_ref: TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into(),
+        eligible_event_manifest_ref: "eligible-s24".into(),
         parser_revision: 1,
         canonicalization_revision: 1,
         detector_revision: 1,
@@ -135,6 +135,46 @@ fn source(label: &str, payload: &str, at: i64) -> (SourceReceipt, SourceObservat
         },
         scope_effect_claims: Vec::new(),
     };
+    (receipt, observation)
+}
+
+fn web_procedure_source(
+    proposal: &RevisionProposal,
+    intent: &WebAcceptanceIntent,
+    at: i64,
+) -> (SourceReceipt, SourceObservation) {
+    let payload = intent.canonical(proposal).unwrap();
+    let label = proposal.proposal_id.as_uuid().hyphenated().to_string();
+    let (mut receipt, mut observation) = source(&label, &payload, at);
+    let instance =
+        SourceInstanceId::parse(format!("web-acceptance:{}", proposal.proposal_id)).unwrap();
+    let revision = SourceRevision::parse(proposal.proposal_revision_id.to_string()).unwrap();
+    let record = SourceRecordIdentity::parse(intent.record_identity(proposal)).unwrap();
+    let observation_id = source_observation_id(&instance, &revision, &record).unwrap();
+    let receipt_id = source_receipt_id(&instance, &revision, &record).unwrap();
+    receipt.source_receipt_id = receipt_id;
+    receipt.source_observation_id = observation_id;
+    receipt.source_instance_id = instance.clone();
+    receipt.source_kind = EvidenceSourceKind::Other;
+    receipt.identity_domain = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.source_ref = proposal.proposal_id.to_string();
+    receipt.source_session_ref = "human-governance".into();
+    receipt.source_revision = revision.clone();
+    receipt.source_record_identity = record.clone();
+    receipt.source_sequence_origin = Some(1);
+    receipt.close_watermark = None;
+    receipt.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.eligible_event_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.cas_ref =
+        evertrace_capture::CasDigest::for_protected_bytes(payload.as_bytes()).to_string();
+    observation.source_observation_id = observation_id;
+    observation.source_instance_id = instance;
+    observation.source_revision = revision;
+    observation.source_record_identity = record;
+    observation.source_receipt_ref = receipt_id;
+    observation.correlation.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.validate().unwrap();
+    observation.validate().unwrap();
     (receipt, observation)
 }
 
@@ -405,35 +445,39 @@ async fn missing_inventory_blocks_auto_full_but_manual_acceptance_is_atomic_and_
         )
         .is_err()
     );
-    let acceptance_payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        proposal.proposal_revision_id,
-        &proposal.fingerprint,
-    );
+    let web_coverage = evertrace_domain::inventory::CapabilityCoverageSummary {
+        inventory_refs: Vec::new(),
+        present_assets: 0,
+        unobserved_sources: 0,
+        unknown_contracts: 0,
+        equivalent_assets: Vec::new(),
+        incremental_base_revision: None,
+        omissions: Vec::new(),
+        likely_redundant: false,
+    };
+    let submitted_snapshot = writer.project().await.unwrap();
+    let acceptance_intent = WebAcceptanceIntent::for_review(
+        &proposal,
+        submitted_snapshot.frontier,
+        Some(&web_coverage),
+    )
+    .unwrap();
     let (acceptance_receipt, acceptance_observation) =
-        source("initial-manual-acceptance", &acceptance_payload, 3);
-    writer
-        .commit(
-            &command(
-                3,
-                source_payloads(acceptance_receipt.clone(), acceptance_observation.clone()),
-            ),
-            3,
-        )
-        .await
-        .unwrap();
-    let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+        web_procedure_source(&proposal, &acceptance_intent, 3);
+    let view = SemanticCurrentView::from_snapshot(&submitted_snapshot).unwrap();
     let ProcedureAcceptanceResolution::Command {
         procedure,
-        command: accepted,
+        command: accepted_raw,
         ..
     } = accept_procedure(
         &view,
         proposal_context(4),
         proposal.proposal_id,
-        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::GlobalTui {
-            observation: Box::new(acceptance_observation),
-            receipt: Box::new(acceptance_receipt),
+        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::Web {
+            observation: Box::new(acceptance_observation.clone()),
+            receipt: Box::new(acceptance_receipt.clone()),
+            authorized_scope_ceiling: AtomScope::Global,
+            intent: acceptance_intent,
         }),
         None,
         None,
@@ -443,6 +487,12 @@ async fn missing_inventory_blocks_auto_full_but_manual_acceptance_is_atomic_and_
     else {
         panic!("create is not no-delta")
     };
+    let mut accepted_events: Vec<_> = source_payloads(acceptance_receipt, acceptance_observation)
+        .into_iter()
+        .map(|payload| JournalEventDraft::runtime(4, CONFIG, "s24-test-v1", payload))
+        .collect();
+    accepted_events.extend(accepted_raw.events().iter().cloned());
+    let accepted = JournalCommand::new(accepted_raw.command_id(), accepted_events).unwrap();
     assert!(accepted.events().iter().any(|event| matches!(
         &event.payload,
         JournalPayload::ProcedureStateRecorded(value)
@@ -681,35 +731,29 @@ async fn missing_inventory_blocks_auto_full_but_manual_acceptance_is_atomic_and_
         panic!("replacement proposal must persist")
     };
     writer.commit(&replacement_submit, 6).await.unwrap();
-    let acceptance_payload = tui_acceptance_event_payload(
-        replacement_proposal.proposal_id,
-        replacement_proposal.proposal_revision_id,
-        &replacement_proposal.fingerprint,
-    );
+    let replacement_snapshot = writer.project().await.unwrap();
+    let replacement_intent = WebAcceptanceIntent::for_review(
+        &replacement_proposal,
+        replacement_snapshot.frontier,
+        Some(&web_coverage),
+    )
+    .unwrap();
     let (acceptance_receipt, acceptance_observation) =
-        source("manual-acceptance", &acceptance_payload, 7);
-    writer
-        .commit(
-            &command(
-                7,
-                source_payloads(acceptance_receipt.clone(), acceptance_observation.clone()),
-            ),
-            7,
-        )
-        .await
-        .unwrap();
-    let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+        web_procedure_source(&replacement_proposal, &replacement_intent, 7);
+    let view = SemanticCurrentView::from_snapshot(&replacement_snapshot).unwrap();
     let ProcedureAcceptanceResolution::Command {
         procedure: replacement,
-        command: replacement_accept,
+        command: replacement_accept_raw,
         ..
     } = accept_procedure(
         &view,
         proposal_context(8),
         replacement_proposal.proposal_id,
-        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::GlobalTui {
-            observation: Box::new(acceptance_observation),
-            receipt: Box::new(acceptance_receipt),
+        ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::Web {
+            observation: Box::new(acceptance_observation.clone()),
+            receipt: Box::new(acceptance_receipt.clone()),
+            authorized_scope_ceiling: AtomScope::Global,
+            intent: replacement_intent,
         }),
         Some(&procedure),
         Some(ProcedurePublicationState::ReviewHold),
@@ -719,6 +763,14 @@ async fn missing_inventory_blocks_auto_full_but_manual_acceptance_is_atomic_and_
     else {
         panic!("changed replacement cannot be no-delta")
     };
+    let mut replacement_events: Vec<_> =
+        source_payloads(acceptance_receipt, acceptance_observation)
+            .into_iter()
+            .map(|payload| JournalEventDraft::runtime(8, CONFIG, "s24-test-v1", payload))
+            .collect();
+    replacement_events.extend(replacement_accept_raw.events().iter().cloned());
+    let replacement_accept =
+        JournalCommand::new(replacement_accept_raw.command_id(), replacement_events).unwrap();
     assert!(replacement_accept.events().iter().any(|event| matches!(
         &event.payload,
         JournalPayload::ProcedureStateRecorded(value)
@@ -791,7 +843,7 @@ async fn missing_inventory_blocks_auto_full_but_manual_acceptance_is_atomic_and_
             .iter()
             .any(|row| {
                 row.object_kind.as_deref() == Some("procedure_revision")
-                    && row.text.contains("title:Recover deterministic")
+                    && row.text.contains("title Recover deterministic")
             })
     );
     assert!(

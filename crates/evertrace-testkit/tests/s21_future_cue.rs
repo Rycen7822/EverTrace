@@ -18,7 +18,7 @@ use evertrace_domain::{
         ConstraintTruth, ConstraintValue, EpistemicStatus, FutureCueLifecycleExprs,
         ProposalCreatedBy, ProposalEligibility, ProposalOperation, ProposalPayload,
         ProposalTargetId, ProposalTargetKind, RevisionProposal, SemanticQualifier,
-        TUI_ACCEPTANCE_EVENT_MANIFEST_REF, ValidityInterval, tui_acceptance_event_payload,
+        ValidityInterval, WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent,
     },
     work::{Task, TaskIdentityConfidence, TaskLifecycle, TaskScopeMembership},
 };
@@ -216,38 +216,40 @@ fn user_source(
     (receipt, observation)
 }
 
-fn tui_acceptance_source(
+fn web_acceptance_source(
     proposal: &RevisionProposal,
-    payload: &str,
+    intent: &WebAcceptanceIntent,
     scope: &ScopeFixture,
     recorded_at_us: i64,
 ) -> (SourceReceipt, SourceObservation) {
+    let payload = intent.canonical(proposal).unwrap();
     let label = proposal.proposal_id.as_uuid().hyphenated().to_string();
-    let (mut receipt, mut observation) = user_source(&label, payload, scope);
+    let (mut receipt, mut observation) = user_source(&label, &payload, scope);
+    let reviewed_scope = intent.reviewed_scope(proposal).unwrap();
     let instance =
-        SourceInstanceId::parse(format!("tui-acceptance:{}", proposal.proposal_id)).unwrap();
+        SourceInstanceId::parse(format!("web-acceptance:{}", proposal.proposal_id)).unwrap();
     let revision = SourceRevision::parse(proposal.proposal_revision_id.to_string()).unwrap();
-    let record = SourceRecordIdentity::parse(format!(
-        "tui-accept-{}-{}",
-        proposal.proposal_id, proposal.proposal_revision_id
-    ))
-    .unwrap();
+    let record = SourceRecordIdentity::parse(intent.record_identity(proposal)).unwrap();
     let observation_id = source_observation_id(&instance, &revision, &record).unwrap();
     let receipt_id = source_receipt_id(&instance, &revision, &record).unwrap();
     receipt.source_receipt_id = receipt_id;
     receipt.source_observation_id = observation_id;
     receipt.source_instance_id = instance.clone();
     receipt.source_kind = EvidenceSourceKind::Other;
-    receipt.identity_domain = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.identity_domain = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
     receipt.source_ref = proposal.proposal_id.to_string();
     receipt.source_session_ref = "human-governance".into();
     receipt.source_revision = revision.clone();
     receipt.source_record_identity = record.clone();
     receipt.source_sequence_origin = Some(1);
+    receipt.task_id = reviewed_scope.task_id();
+    receipt.repository_instance_id = reviewed_scope.repository_id();
     receipt.worktree_instance_id = None;
     receipt.close_watermark = None;
-    receipt.adapter_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
-    receipt.eligible_event_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.eligible_event_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    receipt.cas_ref =
+        evertrace_capture::CasDigest::for_protected_bytes(payload.as_bytes()).to_string();
     receipt.event_time_us = 0;
     receipt.recorded_at_us = recorded_at_us;
     observation.source_observation_id = observation_id;
@@ -255,7 +257,7 @@ fn tui_acceptance_source(
     observation.source_revision = revision;
     observation.source_record_identity = record;
     observation.source_receipt_ref = receipt_id;
-    observation.correlation.adapter_manifest_ref = TUI_ACCEPTANCE_EVENT_MANIFEST_REF.into();
+    observation.correlation.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
     receipt.validate().unwrap();
     observation.validate().unwrap();
     (receipt, observation)
@@ -423,60 +425,55 @@ async fn structured_atom_compiles_and_rebuilds_future_cue_contract() {
         panic!("proposal must persist")
     };
     writer.commit(&submit, 2).await.unwrap();
-    let acceptance_payload = tui_acceptance_event_payload(
-        proposal.proposal_id,
-        proposal.proposal_revision_id,
-        &proposal.fingerprint,
-    );
+    let submitted_snapshot = writer.project().await.unwrap();
+    let acceptance_intent =
+        WebAcceptanceIntent::for_review(&proposal, submitted_snapshot.frontier, None).unwrap();
     let (acceptance_receipt, acceptance_observation) =
-        tui_acceptance_source(&proposal, &acceptance_payload, &scope, 3);
-    writer
-        .commit(
-            &command(
-                3,
-                vec![
-                    JournalPayload::SourceReceiptRecorded(Box::new(acceptance_receipt.clone())),
-                    JournalPayload::SourceObservationRecorded(Box::new(
-                        acceptance_observation.clone(),
-                    )),
-                    JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
-                        source_instance_id: acceptance_receipt.source_instance_id.clone(),
-                        source_revision: acceptance_receipt.source_revision.clone(),
-                        source_sequence: 1,
-                        confirmed_prefix_digest: None,
-                        earlier_prefix: None,
-                    }),
-                    JournalPayload::DirtyTarget(DirtyTarget {
-                        target_kind: DirtyTargetKind::EvidenceSurface,
-                        target_id: acceptance_observation.source_observation_id.to_string(),
-                        algorithm_revision: "s21-v1".into(),
-                        source_watermark: 1,
-                    }),
-                    JournalPayload::DirtyTarget(DirtyTarget {
-                        target_kind: DirtyTargetKind::PhysicalNormalization,
-                        target_id: acceptance_observation.source_observation_id.to_string(),
-                        algorithm_revision: "s21-v1".into(),
-                        source_watermark: 1,
-                    }),
-                ],
-            ),
-            3,
-        )
-        .await
-        .unwrap();
-    let submitted = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+        web_acceptance_source(&proposal, &acceptance_intent, &scope, 3);
+    let submitted = SemanticCurrentView::from_snapshot(&submitted_snapshot).unwrap();
     let accepted = service
         .accept(
             &submitted,
             context(4),
             proposal.proposal_id,
-            AtomAcceptanceContext::TaskTui {
-                observation: Box::new(acceptance_observation),
-                receipt: Box::new(acceptance_receipt),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(acceptance_observation.clone()),
+                receipt: Box::new(acceptance_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: acceptance_intent,
             },
         )
         .unwrap();
-    writer.commit(&accepted.command, 4).await.unwrap();
+    let mut accept_payloads = vec![
+        JournalPayload::SourceReceiptRecorded(Box::new(acceptance_receipt.clone())),
+        JournalPayload::SourceObservationRecorded(Box::new(acceptance_observation.clone())),
+        JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+            source_instance_id: acceptance_receipt.source_instance_id.clone(),
+            source_revision: acceptance_receipt.source_revision.clone(),
+            source_sequence: 1,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::EvidenceSurface,
+            target_id: acceptance_observation.source_observation_id.to_string(),
+            algorithm_revision: "s21-v1".into(),
+            source_watermark: 1,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: acceptance_observation.source_observation_id.to_string(),
+            algorithm_revision: "s21-v1".into(),
+            source_watermark: 1,
+        }),
+    ];
+    accept_payloads.extend(accepted.command.events().iter().map(|e| e.payload.clone()));
+    writer
+        .commit(&command(4, accept_payloads), 4)
+        .await
+        .unwrap();
 
     let mut legacy_atom = (*accepted.atom).clone();
     legacy_atom.future_cue_lifecycle_exprs = None;
@@ -669,62 +666,68 @@ async fn structured_atom_compiles_and_rebuilds_future_cue_contract() {
         panic!("reschedule must enter review")
     };
     reopened.commit(&submit_reschedule, 5).await.unwrap();
-    let reschedule_payload = tui_acceptance_event_payload(
-        reschedule.proposal_id,
-        reschedule.proposal_revision_id,
-        &reschedule.fingerprint,
-    );
+    let reschedule_snapshot = reopened.project().await.unwrap();
+    let reschedule_intent =
+        WebAcceptanceIntent::for_review(&reschedule, reschedule_snapshot.frontier, None).unwrap();
     let (reschedule_receipt, reschedule_observation) =
-        tui_acceptance_source(&reschedule, &reschedule_payload, &scope, 6);
-    reopened
-        .commit(
-            &command(
-                6,
-                vec![
-                    JournalPayload::SourceReceiptRecorded(Box::new(reschedule_receipt.clone())),
-                    JournalPayload::SourceObservationRecorded(Box::new(
-                        reschedule_observation.clone(),
-                    )),
-                    JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
-                        source_instance_id: reschedule_receipt.source_instance_id.clone(),
-                        source_revision: reschedule_receipt.source_revision.clone(),
-                        source_sequence: 1,
-                        confirmed_prefix_digest: None,
-                        earlier_prefix: None,
-                    }),
-                    JournalPayload::DirtyTarget(DirtyTarget {
-                        target_kind: DirtyTargetKind::EvidenceSurface,
-                        target_id: reschedule_observation.source_observation_id.to_string(),
-                        algorithm_revision: "s21-v1".into(),
-                        source_watermark: 1,
-                    }),
-                    JournalPayload::DirtyTarget(DirtyTarget {
-                        target_kind: DirtyTargetKind::PhysicalNormalization,
-                        target_id: reschedule_observation.source_observation_id.to_string(),
-                        algorithm_revision: "s21-v1".into(),
-                        source_watermark: 1,
-                    }),
-                ],
-            ),
-            6,
-        )
-        .await
-        .unwrap();
-    let reschedule_view =
-        SemanticCurrentView::from_snapshot(&reopened.project().await.unwrap()).unwrap();
+        web_acceptance_source(&reschedule, &reschedule_intent, &scope, 6);
+    let reschedule_view = SemanticCurrentView::from_snapshot(&reschedule_snapshot).unwrap();
     let accepted_reschedule = service
         .accept(
             &reschedule_view,
             context(7),
             reschedule.proposal_id,
-            AtomAcceptanceContext::TaskTui {
-                observation: Box::new(reschedule_observation),
-                receipt: Box::new(reschedule_receipt),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(reschedule_observation.clone()),
+                receipt: Box::new(reschedule_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: reschedule_intent,
             },
         )
         .unwrap();
+    let reschedule_payloads = vec![
+        JournalPayload::SourceReceiptRecorded(Box::new(reschedule_receipt.clone())),
+        JournalPayload::SourceObservationRecorded(Box::new(reschedule_observation.clone())),
+        JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+            source_instance_id: reschedule_receipt.source_instance_id.clone(),
+            source_revision: reschedule_receipt.source_revision.clone(),
+            source_sequence: 1,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::EvidenceSurface,
+            target_id: reschedule_observation.source_observation_id.to_string(),
+            algorithm_revision: "s21-v1".into(),
+            source_watermark: 1,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: reschedule_observation.source_observation_id.to_string(),
+            algorithm_revision: "s21-v1".into(),
+            source_watermark: 1,
+        }),
+    ];
+    let mut reschedule_events: Vec<_> = reschedule_payloads
+        .into_iter()
+        .map(|payload| JournalEventDraft::runtime(7, [0x21; 32], "s21-v1", payload))
+        .collect();
+    for event in accepted_reschedule.command.events() {
+        let mut event = event.clone();
+        if matches!(event.payload, JournalPayload::AtomRecorded(_)) {
+            event.algorithm_revision =
+                evertrace_store::projections::WEB_ATOM_SUCCESSOR_SUPPORT_REVISION.into();
+        }
+        reschedule_events.push(event);
+    }
     reopened
-        .commit(&accepted_reschedule.command, 7)
+        .commit(
+            &JournalCommand::new(accepted_reschedule.command.command_id(), reschedule_events)
+                .unwrap(),
+            7,
+        )
         .await
         .unwrap();
     let rescheduled = reopened.project().await.unwrap();
@@ -763,62 +766,77 @@ async fn structured_atom_compiles_and_rebuilds_future_cue_contract() {
         panic!("deprecation must enter review")
     };
     reopened.commit(&submit_deprecation, 5).await.unwrap();
-    let deprecation_payload = tui_acceptance_event_payload(
-        deprecation.proposal_id,
-        deprecation.proposal_revision_id,
-        &deprecation.fingerprint,
-    );
+    let deprecation_snapshot = reopened.project().await.unwrap();
+    let deprecation_intent = WebAcceptanceIntent::for_atom_deprecation(
+        &deprecation,
+        deprecation_snapshot.frontier,
+        AtomScope::Task {
+            task_id: scope.task.task_id,
+        },
+    )
+    .unwrap();
     let (deprecation_receipt, deprecation_observation) =
-        tui_acceptance_source(&deprecation, &deprecation_payload, &scope, 9);
-    reopened
-        .commit(
-            &command(
-                9,
-                vec![
-                    JournalPayload::SourceReceiptRecorded(Box::new(deprecation_receipt.clone())),
-                    JournalPayload::SourceObservationRecorded(Box::new(
-                        deprecation_observation.clone(),
-                    )),
-                    JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
-                        source_instance_id: deprecation_receipt.source_instance_id.clone(),
-                        source_revision: deprecation_receipt.source_revision.clone(),
-                        source_sequence: 1,
-                        confirmed_prefix_digest: None,
-                        earlier_prefix: None,
-                    }),
-                    JournalPayload::DirtyTarget(DirtyTarget {
-                        target_kind: DirtyTargetKind::EvidenceSurface,
-                        target_id: deprecation_observation.source_observation_id.to_string(),
-                        algorithm_revision: "s21-v1".into(),
-                        source_watermark: 1,
-                    }),
-                    JournalPayload::DirtyTarget(DirtyTarget {
-                        target_kind: DirtyTargetKind::PhysicalNormalization,
-                        target_id: deprecation_observation.source_observation_id.to_string(),
-                        algorithm_revision: "s21-v1".into(),
-                        source_watermark: 1,
-                    }),
-                ],
-            ),
-            9,
-        )
-        .await
-        .unwrap();
-    let deprecation_view =
-        SemanticCurrentView::from_snapshot(&reopened.project().await.unwrap()).unwrap();
+        web_acceptance_source(&deprecation, &deprecation_intent, &scope, 9);
+    let deprecation_view = SemanticCurrentView::from_snapshot(&deprecation_snapshot).unwrap();
     let accepted_deprecation = service
         .accept(
             &deprecation_view,
             context(10),
             deprecation.proposal_id,
-            AtomAcceptanceContext::TaskTui {
-                observation: Box::new(deprecation_observation),
-                receipt: Box::new(deprecation_receipt),
+            AtomAcceptanceContext::Web {
+                observation: Box::new(deprecation_observation.clone()),
+                receipt: Box::new(deprecation_receipt.clone()),
+                authorized_scope_ceiling: AtomScope::Task {
+                    task_id: scope.task.task_id,
+                },
+                intent: deprecation_intent,
             },
         )
         .unwrap();
+    let deprecation_payloads = vec![
+        JournalPayload::SourceReceiptRecorded(Box::new(deprecation_receipt.clone())),
+        JournalPayload::SourceObservationRecorded(Box::new(deprecation_observation.clone())),
+        JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+            source_instance_id: deprecation_receipt.source_instance_id.clone(),
+            source_revision: deprecation_receipt.source_revision.clone(),
+            source_sequence: 1,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::EvidenceSurface,
+            target_id: deprecation_observation.source_observation_id.to_string(),
+            algorithm_revision: "s21-v1".into(),
+            source_watermark: 1,
+        }),
+        JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: deprecation_observation.source_observation_id.to_string(),
+            algorithm_revision: "s21-v1".into(),
+            source_watermark: 1,
+        }),
+    ];
+    let mut deprecation_events: Vec<_> = deprecation_payloads
+        .into_iter()
+        .map(|payload| JournalEventDraft::runtime(10, [0x21; 32], "s21-v1", payload))
+        .collect();
+    for event in accepted_deprecation.command.events() {
+        let mut event = event.clone();
+        if matches!(event.payload, JournalPayload::AtomRecorded(_)) {
+            event.algorithm_revision =
+                evertrace_store::projections::WEB_ATOM_SUCCESSOR_SUPPORT_REVISION.into();
+        }
+        deprecation_events.push(event);
+    }
     reopened
-        .commit(&accepted_deprecation.command, 10)
+        .commit(
+            &JournalCommand::new(
+                accepted_deprecation.command.command_id(),
+                deprecation_events,
+            )
+            .unwrap(),
+            10,
+        )
         .await
         .unwrap();
     let inactive = reopened.project().await.unwrap();
