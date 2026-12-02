@@ -1191,25 +1191,14 @@ async fn journal_projection_replay_relations_and_no_delta_are_closed() {
     writer.project().await.unwrap();
     assert_eq!(writer.object_rows().await.unwrap(), before);
 
-    let relations = build_physical_relation_rows(
-        &normalized.occurrences,
-        &normalized.operations,
-        &normalized.scope_effects,
-    )
-    .unwrap();
+    let relations =
+        build_physical_relation_rows(&normalized.operations, &normalized.scope_effects).unwrap();
     assert_eq!(
         relations
             .iter()
-            .filter(|row| row.kind == PhysicalRelationKind::SourceObservationToHostOccurrence)
+            .filter(|row| row.kind == PhysicalRelationKind::OperationToScopeEffect)
             .count(),
-        2
-    );
-    assert_eq!(
-        relations
-            .iter()
-            .filter(|row| row.kind == PhysicalRelationKind::HostOccurrenceToOperation)
-            .count(),
-        1
+        normalized.scope_effects.len()
     );
 
     let mut changed = normalized.clone();

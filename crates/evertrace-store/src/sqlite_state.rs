@@ -4397,7 +4397,8 @@ mod tests {
     #[test]
     fn relation_commit_changes_echo_and_deletes_only_removed() {
         let (_temp, _data_dir, mut state, _) = initialized_state();
-        let edge = RelationProjectionRow::edge("task_continues", 1, "a".into(), "b".into());
+        let edge =
+            RelationProjectionRow::edge("task_contains_workstream", 1, "a".into(), "b".into());
         state
             .commit_relation_rows(
                 std::slice::from_ref(&edge),

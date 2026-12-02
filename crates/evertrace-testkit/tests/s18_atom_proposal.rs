@@ -2151,7 +2151,7 @@ async fn task_and_repository_acceptance_are_atomic_restart_safe_and_four_table_o
     assert!(
         relation_rows
             .iter()
-            .any(|row| row.kind == SemanticRelationKind::ProposalReviewedRevision)
+            .any(|row| row.kind == SemanticRelationKind::AtomFromSourceObservation)
     );
 
     let journal_before_forge = writer.journal_rows().await.unwrap().len();

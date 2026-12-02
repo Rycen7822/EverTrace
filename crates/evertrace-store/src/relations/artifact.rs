@@ -15,10 +15,6 @@ use crate::StoreError;
 pub enum ArtifactRelationKind {
     ResultToRawArtifact,
     ArtifactProducedByOperation,
-    ArtifactProducedByEpisode,
-    ArtifactConsumedByOperation,
-    ArtifactConsumedByEpisode,
-    ArtifactRevisionSuccessor,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -65,49 +61,15 @@ pub fn build_artifact_relation_rows(
     }
     for artifact in artifacts {
         artifact.validate().map_err(|_| StoreError::InvalidInput)?;
-        if let Some(parent) = artifact.revision.parent_revision_id {
-            add(
-                &mut rows,
-                ArtifactRelationKind::ArtifactRevisionSuccessor,
-                artifact.revision.revision_id.to_string(),
-                parent.to_string(),
-            );
-        }
         for producer in &artifact.revision.produced_by_refs {
-            let (kind, target) = match producer {
-                ArtifactActor::Operation(id) => (
+            if let ArtifactActor::Operation(id) = producer {
+                add(
+                    &mut rows,
                     ArtifactRelationKind::ArtifactProducedByOperation,
+                    artifact.work_artifact_id.to_string(),
                     id.to_string(),
-                ),
-                ArtifactActor::WorkEpisode(id) => (
-                    ArtifactRelationKind::ArtifactProducedByEpisode,
-                    id.to_string(),
-                ),
-            };
-            add(
-                &mut rows,
-                kind,
-                artifact.work_artifact_id.to_string(),
-                target,
-            );
-        }
-        for consumer in &artifact.revision.consumed_by_refs {
-            let (kind, target) = match consumer {
-                ArtifactActor::Operation(id) => (
-                    ArtifactRelationKind::ArtifactConsumedByOperation,
-                    id.to_string(),
-                ),
-                ArtifactActor::WorkEpisode(id) => (
-                    ArtifactRelationKind::ArtifactConsumedByEpisode,
-                    id.to_string(),
-                ),
-            };
-            add(
-                &mut rows,
-                kind,
-                artifact.work_artifact_id.to_string(),
-                target,
-            );
+                );
+            }
         }
     }
     Ok(rows.into_iter().collect())

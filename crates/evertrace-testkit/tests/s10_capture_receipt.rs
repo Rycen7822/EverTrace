@@ -35,7 +35,6 @@ use evertrace_engine::{
 };
 use evertrace_store::{
     EventScope, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, SourceKind,
-    relations::{CaptureRelationKind, build_capture_relation_rows},
 };
 use tempfile::TempDir;
 
@@ -403,13 +402,6 @@ async fn current_projection_rebuild_no_delta_relations_and_table_boundary_hold()
     let rows_before = writer.object_rows().await.unwrap();
     assert_eq!(writer.project().await.unwrap(), incremental);
     assert_eq!(writer.object_rows().await.unwrap(), rows_before);
-
-    let relations = build_capture_relation_rows(&lane, &receipt).unwrap();
-    assert!(
-        relations
-            .iter()
-            .any(|row| { row.kind == CaptureRelationKind::ExecutionLaneToCaptureReceipt })
-    );
 }
 
 fn limits() -> SpoolLimits {

@@ -66,10 +66,6 @@ use evertrace_protocol::{
 use evertrace_store::{
     EventScope, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter, SourceKind,
     projections::{RecoveryCurrentState, RecoveryCurrentView},
-    relations::{
-        RecoveryRelationKind, build_recovery_application_relation_rows,
-        build_recovery_relation_rows,
-    },
 };
 use tempfile::TempDir;
 
@@ -948,17 +944,10 @@ async fn active_attempt_anchor_is_produced_only_from_a_real_single_path_patch_ca
             .unwrap(),
         b"tracked.txt"
     );
-    let terminal_requests = current.state.requests.values().cloned().collect::<Vec<_>>();
     let mut candidate_only = bundle.clone();
     candidate_only.captured_bytes -= claim.affected_relative_path.protected_length;
     candidate_only.attempt_anchor_claims.clear();
     candidate_only.validate().unwrap();
-    assert!(
-        build_recovery_relation_rows(&terminal_requests, &[candidate_only])
-            .unwrap()
-            .iter()
-            .all(|row| row.kind != RecoveryRelationKind::BundleToAttemptAnchor)
-    );
     let mut richer = bundle.clone();
     richer.config_and_run_refs = vec!["run:non-authoritative-extra".into()];
     assert!(richer.validate().is_err());
@@ -2220,12 +2209,6 @@ fn application_successors_and_lineage_transfer_are_fail_closed() {
     let mut candidate_only_application = current.clone();
     candidate_only_application.relevant_attempt_anchor_ids = vec![AttemptId::new_v7()];
     candidate_only_application.validate().unwrap();
-    assert!(
-        build_recovery_application_relation_rows(&[candidate_only_application])
-            .unwrap()
-            .iter()
-            .all(|row| row.kind != RecoveryRelationKind::ApplicationToAttemptAnchor)
-    );
     let no_evidence_progress = RecoveryApplication {
         revision_id: revision(),
         parent_revision_id: Some(current.revision_id),

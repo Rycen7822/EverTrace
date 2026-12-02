@@ -2981,27 +2981,16 @@ async fn one_operation_can_span_worktrees_and_ordinals_never_merge() {
     assert_eq!(pair.occurrences.len(), 2);
     assert_eq!(pair.operations.len(), 2);
 
-    // Relation DTOs stay consistent on both families.
-    let relations =
-        build_physical_relation_rows(&pair.occurrences, &pair.operations, &pair.scope_effects)
-            .unwrap();
+    let relations = build_physical_relation_rows(&pair.operations, &pair.scope_effects).unwrap();
     assert_eq!(
         relations
             .iter()
-            .filter(|row| row.kind == PhysicalRelationKind::HostOccurrenceToOperation)
+            .filter(|row| row.kind == PhysicalRelationKind::OperationToScopeEffect)
             .count(),
-        2
+        pair.scope_effects.len()
     );
     let view = harness.view().await;
-    let repository_relations = view.relation_rows().unwrap();
-    assert_eq!(
-        repository_relations
-            .iter()
-            .filter(|row| row.kind
-                == evertrace_store::relations::RepositoryRelationKind::RepositoryToWorktree)
-            .count(),
-        2
-    );
+    assert_eq!(view.worktrees.len(), 2);
 }
 
 // Journal/store closure

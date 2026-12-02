@@ -23886,30 +23886,13 @@ mod tests {
         let frontier = writer.sync_frontier().await.unwrap();
         assert_eq!(writer.capture_delta_selections(), 1);
         let replayed = r105_assert_projection_eq(&writer, &root, frontier).await;
-        // The new receipt nests the old repository/worktree ids, so the
-        // existing edge's causal sequence must advance to the highest
-        // changed row that carries those ids (the surface row).
-        let edge_id = crate::relations::RelationProjectionRow::edge(
-            "repository_to_worktree",
-            0,
-            repository.repository_id.to_string(),
-            worktree.worktree_instance_id.to_string(),
-        )
-        .row_id;
-        let expected = crate::query::derive_l0002_projections(&replayed).unwrap();
-        let edge = expected
-            .relations
-            .iter()
-            .find(|row| row.row_id == edge_id)
-            .unwrap();
         let surface_row = replayed
             .rows
             .iter()
             .find(|row| row.object_kind.as_deref() == Some("evidence_surface"))
             .unwrap();
-        assert_eq!(edge.source_event_seq, surface_row.source_event_seq);
-        assert!(edge.source_event_seq > seeded.frontier);
-        assert!(edge.source_event_seq < frontier);
+        assert!(surface_row.source_event_seq > seeded.frontier);
+        assert!(surface_row.source_event_seq < frontier);
         let runtime =
             crate::projections::RuntimeSchedulerView::from_rows(replayed.frontier, &replayed.rows)
                 .unwrap();

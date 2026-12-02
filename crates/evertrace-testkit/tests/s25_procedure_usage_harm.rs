@@ -4097,8 +4097,8 @@ async fn complete_real_router_usage_stage(stage: RealUsageStage) -> StableProced
     }));
     let relations = writer.relation_rows().await.unwrap();
     assert!(relations.iter().any(|row| {
-        row.relation_kind.as_deref() == Some("procedure_usage_to_action_operation")
-            && row.target_id.as_deref() == Some(post_operation_id.to_string().as_str())
+        row.relation_kind.as_deref() == Some("procedure_usage_to_revision")
+            && row.source_id.as_deref() == Some(outcome.usage_revision_id.to_string().as_str())
     }));
     let mut occurrence_successor = post_normalized.occurrences[0].clone();
     occurrence_successor.normalization_revision += 1;
@@ -5224,26 +5224,11 @@ async fn replace_after_confirmed_harm_stage(stage: HarmReviewedStage) {
     let final_projection = writer.project().await.unwrap();
     assert_eq!(final_projection, writer.full_projection().await.unwrap());
     let relation_rows = writer.relation_rows().await.unwrap();
-    for expected in [
-        "procedure_usage_to_revision",
-        "procedure_usage_to_task",
-        "procedure_usage_to_workstream",
-        "procedure_usage_to_exposure_episode",
-        "procedure_usage_to_attempt",
-        "procedure_usage_to_action_operation",
-        "procedure_usage_to_verification_operation",
-        "procedure_usage_to_binding_revision",
-        "procedure_negative_to_usage",
-        "procedure_negative_to_revision",
-        "procedure_negative_to_task",
-        "procedure_review_to_negative",
-    ] {
-        assert!(
-            relation_rows
-                .iter()
-                .any(|row| row.relation_kind.as_deref() == Some(expected))
-        );
-    }
+    assert!(
+        relation_rows
+            .iter()
+            .any(|row| row.relation_kind.as_deref() == Some("procedure_usage_to_revision"))
+    );
     drop(writer);
     let reopened = JournalWriter::open(&store_path).await.unwrap();
     assert_eq!(final_projection, reopened.project().await.unwrap());

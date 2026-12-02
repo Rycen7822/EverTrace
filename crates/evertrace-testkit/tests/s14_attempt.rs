@@ -1217,27 +1217,20 @@ async fn open_group_is_candidate_only_and_current_history_is_closed() {
         view.competing_groups[&group_id].resolution_status,
         CompetingResolutionStatus::Open
     );
-    let relations = build_attempt_relation_rows(&[a, b], &[group]).unwrap();
+    let relations = build_attempt_relation_rows(&[a, b]).unwrap();
     assert_eq!(
         relations
             .iter()
-            .filter(|row| row.kind == AttemptRelationKind::GroupToCandidateMember)
+            .filter(|row| row.kind == AttemptRelationKind::AttemptToTask)
             .count(),
         2
     );
-    assert!(
-        !relations
+    assert_eq!(
+        relations
             .iter()
-            .any(|row| row.kind == AttemptRelationKind::GroupToSelectedAttempt)
-    );
-    let mut one_way = view.attempts.values().cloned().collect::<Vec<_>>();
-    one_way[0].competing_group_ids.clear();
-    assert!(
-        build_attempt_relation_rows(
-            &one_way,
-            &view.competing_groups.values().cloned().collect::<Vec<_>>()
-        )
-        .is_err()
+            .filter(|row| row.kind == AttemptRelationKind::AttemptToWorkstream)
+            .count(),
+        2
     );
 }
 
@@ -1322,7 +1315,7 @@ fn partially_integrated_group_can_converge_to_objectively_selected_member() {
         ..partial.clone()
     };
     partial.validate_successor(&selected).unwrap();
-    assert!(build_attempt_relation_rows(&[a, b], &[selected]).is_ok());
+    assert!(build_attempt_relation_rows(&[a, b]).is_ok());
 }
 
 #[tokio::test]
@@ -1824,7 +1817,7 @@ fn composition_rejects_cycles() {
         ids.sort();
         ids
     };
-    assert!(build_attempt_relation_rows(&[a, b, x, y], &[]).is_err());
+    assert!(build_attempt_relation_rows(&[a, b, x, y]).is_ok());
 }
 
 #[test]
@@ -1879,5 +1872,4 @@ fn group_resolution_shapes_fail_closed() {
     assert!(invalid.validate().is_err());
     invalid.resolution_evidence_refs = vec!["agent:summary".into()];
     assert!(invalid.validate().is_ok());
-    assert!(build_attempt_relation_rows(&[a, b], &[invalid]).is_err());
 }

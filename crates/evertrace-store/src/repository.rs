@@ -17,7 +17,6 @@ use crate::{
     command::{JournalEventDraft, JournalPayload, StoreError},
     objects::{ObjectRow, ObjectRowClass, ObjectRowKind},
     projections::ProjectionSnapshot,
-    relations::{RepositoryRelationRow, build_repository_relation_rows},
 };
 
 pub const REPOSITORY_ROW_PREFIX: &str = "object:work:repository:";
@@ -129,17 +128,6 @@ impl RepositoryCurrentView {
                     .map(|path| path.path.clone())
             })
             .collect()
-    }
-
-    /// Pure relation DTO assembly; no relation table is opened before L0002.
-    pub fn relation_rows(&self) -> Result<Vec<RepositoryRelationRow>, StoreError> {
-        build_repository_relation_rows(
-            &self.repositories.values().cloned().collect::<Vec<_>>(),
-            &self.worktrees.values().cloned().collect::<Vec<_>>(),
-            &self.snapshots.values().cloned().collect::<Vec<_>>(),
-            &self.transitions.values().cloned().collect::<Vec<_>>(),
-            &self.integrations.values().cloned().collect::<Vec<_>>(),
-        )
     }
 }
 

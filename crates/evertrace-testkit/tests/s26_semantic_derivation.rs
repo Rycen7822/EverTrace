@@ -1316,16 +1316,6 @@ async fn planner_commits_one_atomic_digest_run_and_semantic_episode_successor() 
     assert!(search.fts("checkpoint").await.unwrap().iter().any(|row| {
         row.candidate_id.as_deref() == Some(&digest.semantic_digest_id.to_string())
     }));
-    let relation_kinds = writer
-        .relation_rows()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|row| row.relation_kind)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert!(relation_kinds.contains("semantic_digest_to_episode"));
-    assert!(relation_kinds.contains("semantic_digest_to_task"));
-    assert!(relation_kinds.contains("semantic_digest_to_direct_source"));
     let replay = writer.commit(&success_command, 3).await.unwrap();
     assert!(replay.replayed);
     drop(writer);
@@ -3799,23 +3789,6 @@ async fn accepted_repository_atom_builds_reopen_safe_wiki_lineage_and_deprecatio
                     && row.object_kind.as_deref() == Some("wiki_projection")
             })
     );
-    let wiki_relations = seed
-        .writer
-        .relation_rows()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|row| row.source_id.as_deref() == Some(page_id.as_str()))
-        .map(|row| (row.relation_kind.unwrap(), row.target_id.unwrap()))
-        .collect::<std::collections::BTreeSet<_>>();
-    assert!(wiki_relations.contains(&(
-        "wiki_to_source_atom".into(),
-        accepted_atom.atom_id.to_string()
-    )));
-    assert!(wiki_relations.contains(&(
-        "wiki_to_source_episode".into(),
-        semantic_episode.as_ref().unwrap().episode_id.to_string()
-    )));
 
     let mut missing_atom = accepted_snapshot.clone();
     missing_atom.rows.retain(|row| {

@@ -238,16 +238,16 @@ mod tests {
         let writer = crate::JournalWriter::open(&root).await.unwrap();
         let sqlite = writer.projection_handle();
         let keep = RelationProjectionRow::edge(
-            "repository_to_worktree",
+            "task_contains_workstream",
             1,
-            "repository-a".into(),
-            "worktree-a".into(),
+            "task-a".into(),
+            "workstream-a".into(),
         );
         let remove = RelationProjectionRow::edge(
-            "repository_to_worktree",
+            "task_contains_workstream",
             1,
-            "repository-a".into(),
-            "worktree-b".into(),
+            "task-a".into(),
+            "workstream-b".into(),
         );
         let mut initial = vec![RelationProjectionRow::checkpoint(1), keep.clone(), remove];
         initial.sort();

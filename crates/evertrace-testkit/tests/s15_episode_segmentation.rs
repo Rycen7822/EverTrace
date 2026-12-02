@@ -37,7 +37,6 @@ use evertrace_engine::{
         new_episode, record_episode_correction, save_checkpoint, save_segmentation_update,
     },
 };
-use evertrace_store::relations::{OperationBurstRelationKind, build_operation_burst_relation_rows};
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, EpisodeCurrentView, JournalCommand, JournalEventDraft,
     JournalPayload, JournalWriter, ObjectRow, ObjectRowKind, OperationBurstCurrentView,
@@ -738,13 +737,6 @@ fn incremental_segmenter_folds_ordered_members_and_exact_replay_is_no_delta() {
         &second_step,
         std::slice::from_ref(&second.receipt),
     );
-    assert!(
-        build_operation_burst_relation_rows(
-            std::slice::from_ref(&owner),
-            std::slice::from_ref(second_step.current_burst()),
-        )
-        .is_ok()
-    );
     let mut reversed = second_step.current_burst().clone();
     reversed.members.reverse();
     assert!(reversed.validate().is_err());
@@ -752,18 +744,6 @@ fn incremental_segmenter_folds_ordered_members_and_exact_replay_is_no_delta() {
     mismatched_primary.primary_binding.attempt_id =
         Some(evertrace_domain::ids::AttemptId::new_v7());
     assert!(mismatched_primary.validate().is_err());
-    let mut second_owner = owner.clone();
-    second_owner.episode_id = WorkEpisodeId::new_v7();
-    second_owner.revision_id = RevisionId::new_v7();
-    second_owner.predecessor_revision_id = None;
-    second_owner.revision_generation = 1;
-    assert!(
-        build_operation_burst_relation_rows(
-            &[owner.clone(), second_owner],
-            std::slice::from_ref(second_step.current_burst()),
-        )
-        .is_err()
-    );
     assert_eq!(
         IncrementalSegmenter::restore(
             &state_with_history(
@@ -930,16 +910,6 @@ fn fixed_member_capacity_rolls_burst_without_creating_an_episode_boundary() {
         })
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(binding_ids.len(), 65);
-    let relations =
-        build_operation_burst_relation_rows(std::slice::from_ref(&current), &current_bursts)
-            .unwrap();
-    assert_eq!(
-        relations
-            .iter()
-            .filter(|row| row.kind == OperationBurstRelationKind::BurstToBindingRevision)
-            .count(),
-        65
-    );
 }
 
 #[tokio::test]

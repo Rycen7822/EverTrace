@@ -6,10 +6,9 @@ use std::{
 use crate::{
     JournalPayload, StoreError,
     relations::{
-        ArtifactRelationKind, AttemptRelationKind, CaptureRelationKind, EpisodeRelationKind,
-        OperationBurstRelationKind, PhysicalRelationKind, RecoveryRelationKind,
-        RelationProjectionRow, RepositoryRelationKind, SegmentationCorrectionRelationKind,
-        SemanticRelationKind, WorkBindingRelationKind, WorkIdentityRelationKind,
+        ArtifactRelationKind, AttemptRelationKind, EpisodeRelationKind, PhysicalRelationKind,
+        RelationProjectionRow, SemanticRelationKind, WorkBindingRelationKind,
+        WorkIdentityRelationKind,
     },
 };
 
@@ -63,10 +62,6 @@ pub(super) fn add_physical(
 ) {
     for row in rows {
         let kind = match row.kind {
-            PhysicalRelationKind::SourceObservationToHostOccurrence => {
-                "source_observation_to_host_occurrence"
-            }
-            PhysicalRelationKind::HostOccurrenceToOperation => "host_occurrence_to_operation",
             PhysicalRelationKind::OperationToScopeEffect => "operation_to_scope_effect",
         };
         out.insert(RelationProjectionRow::edge(
@@ -77,30 +72,7 @@ pub(super) fn add_physical(
         ));
     }
 }
-pub(super) fn add_repository(
-    out: &mut BTreeSet<RelationProjectionRow>,
-    rows: Vec<crate::relations::RepositoryRelationRow>,
-    endpoint_seqs: &BTreeMap<String, u64>,
-) {
-    for row in rows {
-        let kind = match row.kind {
-            RepositoryRelationKind::RepositoryToWorktree => "repository_to_worktree",
-            RepositoryRelationKind::WorktreeToSnapshot => "worktree_to_snapshot",
-            RepositoryRelationKind::WorktreeTransitionFrom => "worktree_transition_from",
-            RepositoryRelationKind::WorktreeTransitionTo => "worktree_transition_to",
-            RepositoryRelationKind::IntegrationEventSource => "integration_event_source",
-            RepositoryRelationKind::IntegrationEventDestination => "integration_event_destination",
-            RepositoryRelationKind::RepositoryDerivedFrom => "repository_derived_from",
-            RepositoryRelationKind::WorktreeRecreatedFrom => "worktree_recreated_from",
-        };
-        out.insert(RelationProjectionRow::edge(
-            kind,
-            causal_seq(endpoint_seqs, &row.source_id, &row.target_id),
-            row.source_id,
-            row.target_id,
-        ));
-    }
-}
+
 pub(super) fn add_work_identity(
     out: &mut BTreeSet<RelationProjectionRow>,
     rows: Vec<crate::relations::WorkIdentityRelationRow>,
@@ -108,16 +80,9 @@ pub(super) fn add_work_identity(
 ) {
     for row in rows {
         let kind = match row.kind {
-            WorkIdentityRelationKind::TaskContinues => "task_continues",
-            WorkIdentityRelationKind::TaskSplitFrom => "task_split_from",
-            WorkIdentityRelationKind::TaskSplitInto => "task_split_into",
-            WorkIdentityRelationKind::TaskMergedFrom => "task_merged_from",
-            WorkIdentityRelationKind::TaskMergedInto => "task_merged_into",
             WorkIdentityRelationKind::TaskContainsWorkstream => "task_contains_workstream",
             WorkIdentityRelationKind::WorkstreamParent => "workstream_parent",
             WorkIdentityRelationKind::WorkstreamDependency => "workstream_dependency",
-            WorkIdentityRelationKind::WorkstreamRepository => "workstream_repository",
-            WorkIdentityRelationKind::WorkstreamWorktree => "workstream_worktree",
         };
         out.insert(RelationProjectionRow::edge(
             kind,
@@ -127,6 +92,7 @@ pub(super) fn add_work_identity(
         ));
     }
 }
+
 pub(super) fn add_attempt(
     out: &mut BTreeSet<RelationProjectionRow>,
     rows: Vec<crate::relations::AttemptRelationRow>,
@@ -137,21 +103,6 @@ pub(super) fn add_attempt(
             AttemptRelationKind::AttemptToTask => "attempt_to_task",
             AttemptRelationKind::AttemptToWorkstream => "attempt_to_workstream",
             AttemptRelationKind::AttemptToEpisode => "attempt_to_episode",
-            AttemptRelationKind::AttemptToExecutionLane => "attempt_to_execution_lane",
-            AttemptRelationKind::AttemptToBindingRevision => "attempt_to_binding_revision",
-            AttemptRelationKind::AttemptToIntegrationEvidence => "attempt_to_integration_evidence",
-            AttemptRelationKind::AttemptToOutcomeEvidence => "attempt_to_outcome_evidence",
-            AttemptRelationKind::AttemptToVerifierEvidence => "attempt_to_verifier_evidence",
-            AttemptRelationKind::AttemptResumesFromHistorical => "attempt_resumes_from_historical",
-            AttemptRelationKind::AttemptComposedFromHistorical => {
-                "attempt_composed_from_historical"
-            }
-            AttemptRelationKind::GroupToCandidateMember => "group_to_candidate_member",
-            AttemptRelationKind::GroupToComparisonSnapshot => "group_to_comparison_snapshot",
-            AttemptRelationKind::GroupToSelectedAttempt => "group_to_selected_attempt",
-            AttemptRelationKind::GroupToPartiallyIntegratedAttempt => {
-                "group_to_partially_integrated_attempt"
-            }
         };
         out.insert(RelationProjectionRow::edge(
             kind,
@@ -161,6 +112,7 @@ pub(super) fn add_attempt(
         ));
     }
 }
+
 pub(super) fn add_work_binding(
     out: &mut BTreeSet<RelationProjectionRow>,
     rows: Vec<crate::relations::WorkBindingRelationRow>,
@@ -172,12 +124,6 @@ pub(super) fn add_work_binding(
             WorkBindingRelationKind::BindingToScopeEffect => "binding_to_scope_effect",
             WorkBindingRelationKind::BindingToPrimaryTask => "binding_to_primary_task",
             WorkBindingRelationKind::BindingToPrimaryWorkstream => "binding_to_primary_workstream",
-            WorkBindingRelationKind::BindingToPrimaryEpisode => "binding_to_primary_episode",
-            WorkBindingRelationKind::BindingToCandidateTask => "binding_to_candidate_task",
-            WorkBindingRelationKind::BindingToCandidateWorkstream => {
-                "binding_to_candidate_workstream"
-            }
-            WorkBindingRelationKind::BindingToSecondaryTarget => "binding_to_secondary_target",
         };
         out.insert(RelationProjectionRow::edge(
             kind,
@@ -187,6 +133,7 @@ pub(super) fn add_work_binding(
         ));
     }
 }
+
 pub(super) fn add_episode(
     out: &mut BTreeSet<RelationProjectionRow>,
     rows: Vec<crate::relations::EpisodeRelationRow>,
@@ -197,8 +144,6 @@ pub(super) fn add_episode(
             EpisodeRelationKind::EpisodeToTask => "episode_to_task",
             EpisodeRelationKind::EpisodeToWorkstream => "episode_to_workstream",
             EpisodeRelationKind::EpisodeToAttempt => "episode_to_attempt",
-            EpisodeRelationKind::EpisodeToExecutionLane => "episode_to_execution_lane",
-            EpisodeRelationKind::EpisodeToCheckpoint => "episode_to_checkpoint",
         };
         out.insert(RelationProjectionRow::edge(
             kind,
@@ -208,113 +153,7 @@ pub(super) fn add_episode(
         ));
     }
 }
-pub(super) fn add_capture(
-    out: &mut BTreeSet<RelationProjectionRow>,
-    rows: Vec<crate::relations::CaptureRelationRow>,
-    endpoint_seqs: &BTreeMap<String, u64>,
-) {
-    for row in rows {
-        let kind = match row.kind {
-            CaptureRelationKind::ExecutionLaneToCaptureReceipt => {
-                "execution_lane_to_capture_receipt"
-            }
-            CaptureRelationKind::ExecutionLaneToOperation => "execution_lane_to_operation",
-            CaptureRelationKind::CaptureReceiptToSourceRevision => {
-                "capture_receipt_to_source_revision"
-            }
-            CaptureRelationKind::CaptureReceiptToGapEvidence => "capture_receipt_to_gap_evidence",
-            CaptureRelationKind::CaptureReceiptToOutageEvidence => {
-                "capture_receipt_to_outage_evidence"
-            }
-        };
-        out.insert(RelationProjectionRow::edge(
-            kind,
-            causal_seq(endpoint_seqs, &row.source_id, &row.target_id),
-            row.source_id,
-            row.target_id,
-        ));
-    }
-}
-pub(super) fn add_burst(
-    out: &mut BTreeSet<RelationProjectionRow>,
-    rows: Vec<crate::relations::OperationBurstRelationRow>,
-    endpoint_seqs: &BTreeMap<String, u64>,
-) {
-    for row in rows {
-        let kind = match row.kind {
-            OperationBurstRelationKind::EpisodeToBurst => "episode_to_burst",
-            OperationBurstRelationKind::BurstToOperation => "burst_to_operation",
-            OperationBurstRelationKind::BurstToHostOccurrence => "burst_to_host_occurrence",
-            OperationBurstRelationKind::BurstToSourceObservation => "burst_to_source_observation",
-            OperationBurstRelationKind::BurstToScopeEffect => "burst_to_scope_effect",
-            OperationBurstRelationKind::BurstToBindingRevision => "burst_to_binding_revision",
-            OperationBurstRelationKind::BurstToExecutionLane => "burst_to_execution_lane",
-            OperationBurstRelationKind::BurstToAttempt => "burst_to_attempt",
-        };
-        out.insert(RelationProjectionRow::edge(
-            kind,
-            causal_seq(endpoint_seqs, &row.source_id, &row.target_id),
-            row.source_id,
-            row.target_id,
-        ));
-    }
-}
-pub(super) fn add_correction(
-    out: &mut BTreeSet<RelationProjectionRow>,
-    rows: Vec<crate::relations::SegmentationCorrectionRelationRow>,
-    endpoint_seqs: &BTreeMap<String, u64>,
-) {
-    for row in rows {
-        let kind = match row.kind {
-            SegmentationCorrectionRelationKind::CorrectionFromEpisode => "correction_from_episode",
-            SegmentationCorrectionRelationKind::CorrectionToEpisode => "correction_to_episode",
-            SegmentationCorrectionRelationKind::CorrectionSuccessor => "correction_successor",
-        };
-        out.insert(RelationProjectionRow::edge(
-            kind,
-            causal_seq(endpoint_seqs, &row.source_id, &row.target_id),
-            row.source_id,
-            row.target_id,
-        ));
-    }
-}
-pub(super) fn add_recovery(
-    out: &mut BTreeSet<RelationProjectionRow>,
-    rows: Vec<crate::relations::RecoveryRelationRow>,
-    endpoint_seqs: &BTreeMap<String, u64>,
-) {
-    for row in rows {
-        let kind = match row.kind {
-            RecoveryRelationKind::RequestToWorktree => "request_to_worktree",
-            RecoveryRelationKind::RequestToSnapshot => "request_to_snapshot",
-            RecoveryRelationKind::RequestToBundle => "request_to_bundle",
-            RecoveryRelationKind::BundleToWorktree => "bundle_to_worktree",
-            RecoveryRelationKind::BundleToSnapshot => "bundle_to_snapshot",
-            RecoveryRelationKind::BundleToAttemptAnchor => "bundle_to_attempt_anchor",
-            RecoveryRelationKind::ApplicationToBundle => "application_to_bundle",
-            RecoveryRelationKind::ApplicationToWorktree => "application_to_worktree",
-            RecoveryRelationKind::ApplicationToPreSnapshot => "application_to_pre_snapshot",
-            RecoveryRelationKind::ApplicationToPostSnapshot => "application_to_post_snapshot",
-            RecoveryRelationKind::ApplicationToOperation => "application_to_operation",
-            RecoveryRelationKind::ApplicationToExecutionLane => "application_to_execution_lane",
-            RecoveryRelationKind::ApplicationToCaptureReceipt => "application_to_capture_receipt",
-            RecoveryRelationKind::ApplicationToScopeEffect => "application_to_scope_effect",
-            RecoveryRelationKind::ApplicationToInputObservation => {
-                "application_to_input_observation"
-            }
-            RecoveryRelationKind::ApplicationToResultObservation => {
-                "application_to_result_observation"
-            }
-            RecoveryRelationKind::ApplicationToAttemptAnchor => "application_to_attempt_anchor",
-        };
-        out.insert(RelationProjectionRow::edge(
-            kind,
-            causal_seq(endpoint_seqs, &row.source_id, &row.target_id),
-            row.source_id,
-            row.target_id,
-        ));
-    }
-}
+
 pub(super) fn add_artifact(
     out: &mut BTreeSet<RelationProjectionRow>,
     rows: Vec<crate::relations::ArtifactRelationRow>,
@@ -324,10 +163,6 @@ pub(super) fn add_artifact(
         let kind = match row.kind {
             ArtifactRelationKind::ResultToRawArtifact => "result_to_raw_artifact",
             ArtifactRelationKind::ArtifactProducedByOperation => "artifact_produced_by_operation",
-            ArtifactRelationKind::ArtifactProducedByEpisode => "artifact_produced_by_episode",
-            ArtifactRelationKind::ArtifactConsumedByOperation => "artifact_consumed_by_operation",
-            ArtifactRelationKind::ArtifactConsumedByEpisode => "artifact_consumed_by_episode",
-            ArtifactRelationKind::ArtifactRevisionSuccessor => "artifact_revision_successor",
         };
         out.insert(RelationProjectionRow::edge(
             kind,
@@ -337,6 +172,7 @@ pub(super) fn add_artifact(
         ));
     }
 }
+
 pub(super) fn add_semantic(
     out: &mut BTreeSet<RelationProjectionRow>,
     rows: Vec<crate::relations::SemanticRelationRow>,
@@ -344,55 +180,17 @@ pub(super) fn add_semantic(
 ) {
     for row in rows {
         let kind = match row.kind {
-            SemanticRelationKind::AtomRevisionSuccessor => "atom_revision_successor",
             SemanticRelationKind::AtomSupersedes => "atom_supersedes",
             SemanticRelationKind::AtomSupports => "atom_supports",
             SemanticRelationKind::AtomContradicts => "atom_contradicts",
             SemanticRelationKind::AtomFromSourceObservation => "atom_from_source_observation",
-            SemanticRelationKind::ProposalRevisionSuccessor => "proposal_revision_successor",
-            SemanticRelationKind::ProposalReviewedRevision => "proposal_reviewed_revision",
-            SemanticRelationKind::ProposalTargetsAtom => "proposal_targets_atom",
-            SemanticRelationKind::ProposalAcceptedAtomRevision => "proposal_accepted_atom_revision",
             SemanticRelationKind::CoreMembershipToAtomRevision => {
                 "core_membership_to_atom_revision"
             }
-            SemanticRelationKind::CoreMembershipSuccessor => "core_membership_successor",
             SemanticRelationKind::SupportContractSupportsRevision => {
                 "support_contract_supports_revision"
             }
-            SemanticRelationKind::SupportContractAuthorizesRevision => {
-                "support_contract_authorizes_revision"
-            }
-            SemanticRelationKind::ProcedureRevisionSuccessor => "procedure_revision_successor",
-            SemanticRelationKind::ProcedureSupportsRevision => "procedure_supports_revision",
             SemanticRelationKind::ProcedureUsageToRevision => "procedure_usage_to_revision",
-            SemanticRelationKind::ProcedureUsageToTask => "procedure_usage_to_task",
-            SemanticRelationKind::ProcedureUsageToWorkstream => "procedure_usage_to_workstream",
-            SemanticRelationKind::ProcedureUsageToExposureEpisode => {
-                "procedure_usage_to_exposure_episode"
-            }
-            SemanticRelationKind::ProcedureUsageToAttempt => "procedure_usage_to_attempt",
-            SemanticRelationKind::ProcedureUsageToActionOperation => {
-                "procedure_usage_to_action_operation"
-            }
-            SemanticRelationKind::ProcedureUsageToVerificationOperation => {
-                "procedure_usage_to_verification_operation"
-            }
-            SemanticRelationKind::ProcedureUsageToBindingRevision => {
-                "procedure_usage_to_binding_revision"
-            }
-            SemanticRelationKind::ProcedureUsageToScopeEffect => "procedure_usage_to_scope_effect",
-            SemanticRelationKind::ProcedureNegativeToUsage => "procedure_negative_to_usage",
-            SemanticRelationKind::ProcedureNegativeToRevision => "procedure_negative_to_revision",
-            SemanticRelationKind::ProcedureNegativeToTask => "procedure_negative_to_task",
-            SemanticRelationKind::ProcedureReviewToNegative => "procedure_review_to_negative",
-            SemanticRelationKind::WikiToSourceAtom => "wiki_to_source_atom",
-            SemanticRelationKind::WikiToSourceEpisode => "wiki_to_source_episode",
-            SemanticRelationKind::SemanticDigestToEpisode => "semantic_digest_to_episode",
-            SemanticRelationKind::SemanticDigestToTask => "semantic_digest_to_task",
-            SemanticRelationKind::SemanticDigestToDirectSource => {
-                "semantic_digest_to_direct_source"
-            }
         };
         out.insert(RelationProjectionRow::edge(
             kind,

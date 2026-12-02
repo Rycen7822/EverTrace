@@ -619,12 +619,6 @@ fn multi_scope_relation_dto_keeps_one_operation_and_typed_competing_target() {
             .count(),
         2
     );
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row.kind == WorkBindingRelationKind::BindingToSecondaryTarget)
-            .count(),
-        1
-    );
 
     let mut provisional_task = task.clone();
     provisional_task.identity_confidence = TaskIdentityConfidence::Provisional;
@@ -639,11 +633,6 @@ fn multi_scope_relation_dto_keeps_one_operation_and_typed_competing_target() {
         std::slice::from_ref(&stream),
     )
     .unwrap();
-    assert!(
-        candidate_rows
-            .iter()
-            .any(|row| { row.kind == WorkBindingRelationKind::BindingToCandidateTask })
-    );
     assert!(!candidate_rows.iter().any(|row| {
         matches!(
             row.kind,

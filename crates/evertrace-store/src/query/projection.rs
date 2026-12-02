@@ -16,13 +16,9 @@ use crate::{
     },
     relations::{
         RelationProjectionRow, build_artifact_relation_rows, build_attempt_relation_rows,
-        build_capture_relation_rows, build_core_support_relation_rows, build_episode_relation_rows,
-        build_operation_burst_relation_rows, build_physical_relation_rows,
-        build_procedure_usage_relation_rows, build_recovery_application_relation_rows,
-        build_recovery_relation_rows, build_repository_relation_rows,
-        build_segmentation_correction_relation_rows, build_semantic_digest_relation_rows,
-        build_wiki_relation_rows, build_work_binding_relation_rows,
-        build_work_identity_relation_rows, rebuild_procedure_relation_rows,
+        build_core_support_relation_rows, build_episode_relation_rows,
+        build_physical_relation_rows, build_procedure_usage_relation_rows,
+        build_work_binding_relation_rows, build_work_identity_relation_rows,
         rebuild_semantic_relation_rows,
     },
     search::SearchProjectionRow,
@@ -31,9 +27,8 @@ use crate::{
 
 use super::derive::{exact_identifier_row, surface_row, wiki_search_row};
 use super::relation_assembly::{
-    add_artifact, add_attempt, add_burst, add_capture, add_correction, add_episode, add_physical,
-    add_recovery, add_repository, add_semantic, add_work_binding, add_work_identity,
-    index_typed_ids, update_capture_relations,
+    add_artifact, add_attempt, add_episode, add_physical, add_semantic, add_work_binding,
+    add_work_identity, index_typed_ids, update_capture_relations,
 };
 
 #[derive(Clone, Copy)]
@@ -685,39 +680,20 @@ fn derive_l0002_projection_rows(
 
     let mut receipts = BTreeMap::new();
     let mut surfaces = BTreeMap::new();
-    let mut occurrences = BTreeMap::new();
     let mut operations = BTreeMap::new();
     let mut effects = BTreeMap::new();
-    let mut repositories = BTreeMap::new();
-    let mut worktrees = BTreeMap::new();
-    let mut snapshots = BTreeMap::new();
-    let mut transitions = BTreeMap::new();
-    let mut integrations = BTreeMap::new();
     let mut tasks = BTreeMap::new();
     let mut workstreams = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     let mut attempts = BTreeMap::new();
-    let mut groups = BTreeMap::new();
-    let mut lanes = BTreeMap::new();
-    let mut capture_receipts = BTreeMap::new();
-    let mut bursts = BTreeMap::new();
     let mut episodes = BTreeMap::new();
-    let mut checkpoints = BTreeMap::new();
-    let mut corrections = BTreeMap::new();
-    let mut recovery_requests = BTreeMap::new();
-    let mut recovery_bundles = BTreeMap::new();
-    let mut recovery_applications = BTreeMap::new();
     let mut results = BTreeMap::new();
     let mut artifacts = BTreeMap::new();
     let mut atoms = BTreeMap::new();
     let mut proposals = BTreeMap::new();
-    let mut procedures = BTreeMap::new();
     let mut procedure_usages = BTreeMap::new();
-    let mut procedure_negatives = BTreeMap::new();
-    let mut procedure_reviews = BTreeMap::new();
     let mut core_memberships = BTreeMap::new();
     let mut support_contracts = BTreeMap::new();
-    let mut wiki_projections = Vec::new();
     let mut semantic_digests = Vec::new();
     let mut exact_rows = BTreeMap::new();
     let mut endpoint_seqs = BTreeMap::<String, u64>::new();
@@ -830,7 +806,6 @@ fn derive_l0002_projection_rows(
                 wiki_search_row(&wiki, &source_text, &contradictions, row.source_event_seq);
             exact_rows.insert(candidate.row_id.clone(), candidate);
             endpoint_seqs.insert(wiki.page_id.to_string(), row.source_event_seq);
-            wiki_projections.push(wiki);
             continue;
         }
         for endpoint in [row.object_id.as_ref(), row.current_revision_id.as_ref()]
@@ -862,12 +837,6 @@ fn derive_l0002_projection_rows(
                 std::sync::Arc::new(*value),
                 row.source_event_seq,
             ),
-            JournalPayload::HostOccurrenceNormalized(value) => latest(
-                &mut occurrences,
-                value.host_occurrence_id,
-                *value,
-                row.source_event_seq,
-            ),
             JournalPayload::OperationDerived(value) => latest(
                 &mut operations,
                 value.operation_id,
@@ -877,36 +846,6 @@ fn derive_l0002_projection_rows(
             JournalPayload::ScopeEffectDerived(value) => latest(
                 &mut effects,
                 value.scope_effect_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::RepositoryInstanceRecorded(value) => latest(
-                &mut repositories,
-                value.repository_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::WorktreeInstanceRecorded(value) => latest(
-                &mut worktrees,
-                value.worktree_instance_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::WorktreeSnapshotRecorded(value) => latest(
-                &mut snapshots,
-                value.worktree_snapshot_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::WorktreeTransitionRecorded(value) => latest(
-                &mut transitions,
-                value.worktree_transition_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::IntegrationEventRecorded(value) => latest(
-                &mut integrations,
-                value.integration_event_id,
                 *value,
                 row.source_event_seq,
             ),
@@ -931,60 +870,9 @@ fn derive_l0002_projection_rows(
                 *value,
                 row.source_event_seq,
             ),
-            JournalPayload::CompetingAttemptGroupRecorded(value) => latest(
-                &mut groups,
-                value.competing_group_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::ExecutionLaneRecorded(value) => latest(
-                &mut lanes,
-                value.execution_lane_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::CaptureReceiptRecorded(value) => latest(
-                &mut capture_receipts,
-                value.execution_lane_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::OperationBurstRecorded(value) => latest(
-                &mut bursts,
-                value.operation_burst_id,
-                *value,
-                row.source_event_seq,
-            ),
             JournalPayload::WorkEpisodeRecorded(value) => latest(
                 &mut episodes,
                 value.episode_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::WorkCheckpointRecorded(value) => latest(
-                &mut checkpoints,
-                value.stable_key(),
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::SegmentationCorrectionRecorded(value) => {
-                corrections.insert(value.correction_revision_id, (*value, row.source_event_seq));
-            }
-            JournalPayload::RecoveryCaptureRequestRecorded(value) => latest(
-                &mut recovery_requests,
-                value.recovery_capture_request_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::RecoveryBundleRecorded(value) => latest(
-                &mut recovery_bundles,
-                value.recovery_bundle_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::RecoveryApplicationRecorded(value) => latest(
-                &mut recovery_applications,
-                value.recovery_application_id,
                 *value,
                 row.source_event_seq,
             ),
@@ -1006,24 +894,9 @@ fn derive_l0002_projection_rows(
             JournalPayload::RevisionProposalRecorded(value) => {
                 proposals.insert(value.proposal_revision_id, (*value, row.source_event_seq));
             }
-            JournalPayload::ProcedureRevisionRecorded(value) => {
-                procedures.insert(value.revision_id, (*value, row.source_event_seq));
-            }
             JournalPayload::ProcedureUsageRecorded(value) => latest(
                 &mut procedure_usages,
                 value.procedure_usage_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::ProcedureNegativeEvidenceRecorded(value) => latest(
-                &mut procedure_negatives,
-                value.negative_evidence_id,
-                *value,
-                row.source_event_seq,
-            ),
-            JournalPayload::ProcedureNegativeReviewRecorded(value) => latest(
-                &mut procedure_reviews,
-                value.negative_evidence_id,
                 *value,
                 row.source_event_seq,
             ),
@@ -1142,22 +1015,7 @@ fn derive_l0002_projection_rows(
     let mut relations = BTreeSet::new();
     add_physical(
         &mut relations,
-        build_physical_relation_rows(
-            &values(&occurrences),
-            &values(&operations),
-            &values(&effects),
-        )?,
-        &endpoint_seqs,
-    );
-    add_repository(
-        &mut relations,
-        build_repository_relation_rows(
-            &values(&repositories),
-            &values(&worktrees),
-            &values(&snapshots),
-            &values(&transitions),
-            &values(&integrations),
-        )?,
+        build_physical_relation_rows(&values(&operations), &values(&effects))?,
         &endpoint_seqs,
     );
     add_work_identity(
@@ -1167,7 +1025,7 @@ fn derive_l0002_projection_rows(
     );
     add_attempt(
         &mut relations,
-        build_attempt_relation_rows(&values(&attempts), &values(&groups))?,
+        build_attempt_relation_rows(&values(&attempts))?,
         &endpoint_seqs,
     );
     add_work_binding(
@@ -1183,37 +1041,7 @@ fn derive_l0002_projection_rows(
     );
     add_episode(
         &mut relations,
-        build_episode_relation_rows(&values(&episodes), &values(&checkpoints))?,
-        &endpoint_seqs,
-    );
-    for (lane_id, (lane, _)) in &lanes {
-        let receipt = capture_receipts
-            .get(lane_id)
-            .ok_or(StoreError::StoreCorrupt)?;
-        add_capture(
-            &mut relations,
-            build_capture_relation_rows(lane, &receipt.0)?,
-            &endpoint_seqs,
-        );
-    }
-    add_burst(
-        &mut relations,
-        build_operation_burst_relation_rows(&values(&episodes), &values(&bursts))?,
-        &endpoint_seqs,
-    );
-    add_correction(
-        &mut relations,
-        build_segmentation_correction_relation_rows(&all_values(&corrections), &values(&episodes))?,
-        &endpoint_seqs,
-    );
-    add_recovery(
-        &mut relations,
-        build_recovery_relation_rows(&values(&recovery_requests), &values(&recovery_bundles))?,
-        &endpoint_seqs,
-    );
-    add_recovery(
-        &mut relations,
-        build_recovery_application_relation_rows(&values(&recovery_applications))?,
+        build_episode_relation_rows(&values(&episodes))?,
         &endpoint_seqs,
     );
     add_artifact(
@@ -1228,26 +1056,7 @@ fn derive_l0002_projection_rows(
     );
     add_semantic(
         &mut relations,
-        build_wiki_relation_rows(&wiki_projections)?,
-        &endpoint_seqs,
-    );
-    add_semantic(
-        &mut relations,
-        build_semantic_digest_relation_rows(&semantic_digests)?,
-        &endpoint_seqs,
-    );
-    add_semantic(
-        &mut relations,
-        rebuild_procedure_relation_rows(&all_values(&procedures), &relation_atoms)?,
-        &endpoint_seqs,
-    );
-    add_semantic(
-        &mut relations,
-        build_procedure_usage_relation_rows(
-            &values(&procedure_usages),
-            &values(&procedure_negatives),
-            &values(&procedure_reviews),
-        )?,
+        build_procedure_usage_relation_rows(&values(&procedure_usages))?,
         &endpoint_seqs,
     );
     add_semantic(
