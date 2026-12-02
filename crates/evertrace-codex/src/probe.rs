@@ -89,6 +89,10 @@ pub struct InstallHostProbe {
     pub hooks_enabled: bool,
 }
 
+fn valid_cli_version(value: &str) -> bool {
+    value.starts_with("codex-cli ") && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
 /// The same closed executable runner, limited to a version query. No app-server,
 /// config interpretation, feature mutation, authentication or model request.
 pub fn inventory_profile_version(
@@ -101,7 +105,7 @@ pub fn inventory_profile_version(
         None,
         deadline,
     )
-    .is_ok_and(|(status, value)| status == 0 && value.trim() == "codex-cli 0.153.4")
+    .is_ok_and(|(status, value)| status == 0 && valid_cli_version(value.trim()))
 }
 
 /// Read-only executable probe. This permits wiring the documented shape, not
@@ -113,11 +117,7 @@ pub fn probe_install_host(
     use crate::install::{InstallError, bounded_install_command};
     let (status, version) = bounded_install_command(executable, &["--version"], Some(host_home))?;
     let version = version.trim();
-    if status != 0
-        || !version.starts_with("codex-cli ")
-        || version.len() > 128
-        || version.chars().any(char::is_control)
-    {
+    if status != 0 || !valid_cli_version(version) {
         return Err(InstallError::InvalidType);
     }
     let (status, features) =
@@ -1310,4 +1310,24 @@ fn receipt(
         evidence,
         protected_digest,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_cli_version;
+
+    #[test]
+    fn cli_version_check_accepts_future_versions_and_rejects_control_chars() {
+        assert!(valid_cli_version("codex-cli 0.153.4"));
+        assert!(valid_cli_version("codex-cli 0.154.0"));
+        assert!(valid_cli_version("codex-cli 1.0.0-rc.1"));
+        assert!(!valid_cli_version("codex-cli"));
+        assert!(!valid_cli_version("other-cli 1.0.0"));
+        assert!(!valid_cli_version("codex-cli 0.154.0\nextra"));
+        assert!(!valid_cli_version("codex-cli 0.154.0\x1b[31m"));
+        assert!(!valid_cli_version(&format!(
+            "codex-cli {}",
+            "1".repeat(120)
+        )));
+    }
 }

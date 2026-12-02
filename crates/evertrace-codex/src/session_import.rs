@@ -92,68 +92,20 @@ fn numeric_component(path: &Path, width: usize) -> bool {
 pub struct SessionMetadataError;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionMetaRecord {
-    #[serde(rename = "ordinal")]
-    pub _ordinal: Option<u64>,
-    #[serde(rename = "timestamp")]
-    pub _timestamp: String,
+    pub timestamp: String,
     #[serde(rename = "type")]
     pub record_type: String,
     pub payload: SessionMetaPayload,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionMetaPayload {
     pub id: String,
-    #[serde(rename = "session_id")]
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub originator: Option<String>,
-    #[serde(rename = "cli_version")]
-    pub _cli_version: Option<String>,
-    #[serde(rename = "source")]
-    pub _source: Option<serde::de::IgnoredAny>,
     pub model_provider: Option<String>,
-    #[serde(rename = "timestamp")]
-    pub _payload_timestamp: Option<String>,
-    #[serde(rename = "agent_nickname")]
-    pub _agent_nickname: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "agent_path")]
-    pub _agent_path: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "context_window")]
-    pub _context_window: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "runtime_workspace_roots")]
-    pub _runtime_workspace_roots: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "history_mode")]
-    pub _history_mode: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "multi_agent_version")]
-    pub _multi_agent_version: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "parent_thread_id")]
-    pub _parent_thread_id: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "thread_source")]
-    pub _thread_source: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "base_instructions")]
-    pub _base_instructions: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "instructions")]
-    pub _instructions: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "forked_from_id")]
-    pub _forked_from_id: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "forked_from_ordinal_exclusive")]
-    pub _forked_from_ordinal_exclusive: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "agent_role", alias = "agent_type")]
-    pub _agent_role: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "dynamic_tools")]
-    pub _dynamic_tools: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "selected_capability_roots")]
-    pub _selected_capability_roots: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "memory_mode")]
-    pub _memory_mode: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "history_base")]
-    pub _history_base: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "subagent_history_start_ordinal")]
-    pub _subagent_history_start_ordinal: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "deserialize_session_git")]
     pub git: SessionGit,
 }
@@ -167,7 +119,6 @@ pub enum SessionGit {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionGitObject {
     pub commit_hash: Option<String>,
     pub branch: Option<String>,
@@ -182,7 +133,7 @@ where
         .map(|value| value.map_or(SessionGit::Null, SessionGit::Object))
 }
 
-// Fixed rust-v0.153.4 rollout basename. The catalog key remains the thread,
+// Rollout basename format. The catalog key remains the thread,
 // not the optional distinct rollout suffix and not the shared Hook session.
 pub fn rollout_ids_from_name(name: &str) -> Result<(String, String), SessionMetadataError> {
     let core = name
@@ -282,6 +233,7 @@ mod tests {
         let parsed = parse_session_header(&name, &serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(parsed.payload.cwd.as_deref(), Some("/original-workspace"));
         value["payload"]["undeclared_native_field"] = serde_json::json!(true);
-        assert!(parse_session_header(&name, &serde_json::to_vec(&value).unwrap()).is_err());
+        let parsed = parse_session_header(&name, &serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(parsed.payload.cwd.as_deref(), Some("/original-workspace"));
     }
 }

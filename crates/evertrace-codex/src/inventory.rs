@@ -303,62 +303,9 @@ pub fn source_selection(
     })
 }
 
-// Validate the fixed legacy manifest's typed envelope, including duplicate
-// known fields. Other contribution bodies accept the Host's catch-all shapes;
-// this parser neither resolves nor executes those contributions.
 #[derive(Deserialize)]
 struct LocalPluginManifest {
-    #[serde(default, rename = "name")]
-    _name: String,
-    #[serde(rename = "version")]
-    _version: Option<String>,
-    #[serde(rename = "description")]
-    _description: Option<String>,
-    #[serde(default, rename = "keywords")]
-    _keywords: Vec<String>,
     skills: Option<serde_json::Value>,
-    #[serde(rename = "mcpServers")]
-    _mcp_servers: Option<serde_json::Value>,
-    #[serde(rename = "apps")]
-    _apps: Option<String>,
-    #[serde(rename = "hooks")]
-    _hooks: Option<serde_json::Value>,
-    #[serde(rename = "interface")]
-    _interface: Option<LocalPluginInterface>,
-}
-
-#[derive(Deserialize)]
-struct LocalPluginInterface {
-    #[serde(rename = "displayName")]
-    _display_name: Option<String>,
-    #[serde(rename = "shortDescription")]
-    _short_description: Option<String>,
-    #[serde(rename = "longDescription")]
-    _long_description: Option<String>,
-    #[serde(rename = "developerName")]
-    _developer_name: Option<String>,
-    #[serde(rename = "category")]
-    _category: Option<String>,
-    #[serde(default, rename = "capabilities")]
-    _capabilities: Vec<String>,
-    #[serde(rename = "websiteUrl", alias = "websiteURL")]
-    _website_url: Option<String>,
-    #[serde(rename = "privacyPolicyUrl", alias = "privacyPolicyURL")]
-    _privacy_policy_url: Option<String>,
-    #[serde(rename = "termsOfServiceUrl", alias = "termsOfServiceURL")]
-    _terms_of_service_url: Option<String>,
-    #[serde(rename = "defaultPrompt")]
-    _default_prompt: Option<serde_json::Value>,
-    #[serde(rename = "brandColor")]
-    _brand_color: Option<String>,
-    #[serde(rename = "composerIcon")]
-    _composer_icon: Option<String>,
-    #[serde(rename = "logo")]
-    _logo: Option<String>,
-    #[serde(rename = "logoDark")]
-    _logo_dark: Option<String>,
-    #[serde(default, rename = "screenshots")]
-    _screenshots: Vec<String>,
 }
 
 pub fn plugin_skill_paths(bytes: &[u8], root: &Path) -> Result<Vec<PathBuf>, InventoryAssetError> {
@@ -601,27 +548,20 @@ enabled = false
     #[test]
     fn finite_assets_require_host_load_validity_before_authored_fields() {
         assert_eq!(
-            plugin_skill_paths(br#"{"name":7}"#, Path::new("/plugin")),
+            plugin_skill_paths(b"{invalid", Path::new("/plugin")),
             Err(InventoryAssetError::Invalid)
         );
         assert_eq!(
-            plugin_skill_paths(br#"{"name":7,"name":"later"}"#, Path::new("/plugin")),
+            plugin_skill_paths(br#"[]"#, Path::new("/plugin")),
             Err(InventoryAssetError::Invalid)
         );
         assert_eq!(
-            plugin_skill_paths(br#"{"interface":{"displayName":7}}"#, Path::new("/plugin")),
-            Err(InventoryAssetError::Invalid)
-        );
-        assert!(
             plugin_skill_paths(
-                br#"{"interface":{"displayName":"local","defaultPrompt":["run"]}}"#,
+                br#"{"interface":{"displayName":"local","defaultPrompt":["run"]},"future":true}"#,
                 Path::new("/plugin")
             )
-            .is_ok()
-        );
-        assert_eq!(
-            plugin_skill_paths(br#"{"keywords":[7]}"#, Path::new("/plugin")),
-            Err(InventoryAssetError::Invalid)
+            .unwrap(),
+            [PathBuf::from("/plugin/skills")]
         );
         assert_eq!(
             plugin_skill_paths(br#"{}"#, Path::new("/plugin")).unwrap(),

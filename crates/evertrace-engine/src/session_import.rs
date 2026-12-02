@@ -2278,7 +2278,7 @@ impl CatalogReader<'_> {
         )
         .map_err(|_| SessionCatalogError::Unsupported)?;
         let source_instance = format!("session-rollout:{session_id}:{rollout}");
-        let started_at_us = source_timestamp_us(&header._timestamp);
+        let started_at_us = source_timestamp_us(&header.timestamp);
         let (resolution, repository_id, worktree_id) = resolve_workspace(
             workspace,
             &header.payload.git,
@@ -3051,7 +3051,7 @@ pub(crate) async fn preflight_import_context(
         location.as_ref(),
     )?;
     if current.metadata.repository_read_restrictions.is_none() {
-        metadata.started_at_us = source_timestamp_us(&header._timestamp);
+        metadata.started_at_us = source_timestamp_us(&header.timestamp);
         let source = current.source_instance();
         let (kind, repository, worktree) = resolve_workspace(
             metadata.workspace_hint.as_deref(),
@@ -5519,13 +5519,6 @@ mod tests {
         assert_eq!(both[0].session_id, both[1].session_id);
         assert_ne!(both[0].source_instance_id, both[1].source_instance_id);
         fs::remove_file(&original).unwrap();
-        header["ordinal"] = "0".into();
-        fs::write(&transcript, format!("{header}\n")).unwrap();
-        assert!(
-            observe_session_catalog_report(transcript.to_str(), session, "invalid-ordinal", None)
-                .is_err()
-        );
-        header["ordinal"] = 0.into();
         header["payload"]["id"] = session.into();
         fs::write(&transcript, format!("{header}\n")).unwrap();
         assert!(
@@ -5580,30 +5573,9 @@ mod tests {
         let payload = SessionMetaPayload {
             id: "session".into(),
             session_id: None,
-            _forked_from_id: None,
-            _forked_from_ordinal_exclusive: None,
-            _agent_role: None,
-            _dynamic_tools: None,
-            _selected_capability_roots: None,
-            _memory_mode: None,
-            _history_base: None,
-            _subagent_history_start_ordinal: None,
             cwd: Some("/unmatched".into()),
             originator: None,
-            _cli_version: None,
-            _source: None,
             model_provider: None,
-            _payload_timestamp: None,
-            _agent_nickname: None,
-            _agent_path: None,
-            _context_window: None,
-            _runtime_workspace_roots: None,
-            _history_mode: None,
-            _multi_agent_version: None,
-            _parent_thread_id: None,
-            _thread_source: None,
-            _base_instructions: None,
-            _instructions: None,
             git: SessionGit::Object(SessionGitObject {
                 commit_hash: Some("abc".into()),
                 branch: Some("main".into()),
@@ -5626,7 +5598,7 @@ mod tests {
             "type": "session_meta",
             "payload": { "id": "session", "git": null, "future": true }
         }));
-        assert!(unknown.is_err());
+        assert!(unknown.is_ok());
         for git in [SessionGit::Missing, SessionGit::Null] {
             assert_eq!(
                 resolve_workspace(
