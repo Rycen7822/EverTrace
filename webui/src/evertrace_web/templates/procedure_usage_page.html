@@ -86,7 +86,6 @@
         <div class="evidence-card">
           <div class="item-topline">
             <span class="type-pill">{{ row.stage }}</span>
-            {% if row.get('route_decision') %}<span class="badge">路由：{{ row.route_decision }}</span>{% endif %}
             <small class="muted" title="{{ row.revision_id }}">{{ row.usage_id|short_ref }}</small>
           </div>
           <dl class="observation-facts">
@@ -97,14 +96,6 @@
             </dd>
             <dt>动作 / 验证 / 结果</dt>
             <dd>action={{ row.action_aligned }} · verifier={{ row.verifier_aligned }} · outcome={{ row.outcome_supported }}</dd>
-            {% if row.get('local_context') and (row.local_context.get('phase') or row.local_context.get('failure_signature')) %}
-            <dt>本地上下文</dt>
-            <dd>{{ row.local_context.get('phase') or '-' }} · {{ row.local_context.get('failure_signature') or '-' }}</dd>
-            {% endif %}
-            {% if row.get('evidence_refs') %}
-            <dt>来源引用</dt>
-            <dd><div class="citation-row">{% for ref in row.evidence_refs %}{{ ref_pill(ref) }}{% endfor %}</div></dd>
-            {% endif %}
           </dl>
         </div>
         {% else %}

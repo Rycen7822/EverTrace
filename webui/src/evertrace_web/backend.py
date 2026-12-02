@@ -103,7 +103,6 @@ _NON_RETRYABLE_CODES = frozenset({
     "inactive_configuration",
 })
 _VALID_READ_KINDS = frozenset({
-    "state",
     "jobs",
     "metadata_batch",
     "stored_fields",
@@ -342,15 +341,6 @@ class Backend:
         if result["kind"] not in ("search", "conflict"):
             raise BackendError("invalid_read_response")
         return result
-
-    async def state(self):
-        result = await self._request({"kind": "state"})
-        state = result.get("state")
-        if not isinstance(state, dict):
-            raise BackendError("invalid_read_response")
-        if state.get("effective_config_hash") != self.config_hash:
-            raise BackendError("inactive_configuration")
-        return state
 
     @staticmethod
     def _jobs_query(query=None):
@@ -1158,28 +1148,32 @@ class Backend:
             raise BackendError("invalid_read_response")
         return result
 
+    async def _checked_health(self, *, force_fresh, raw_command):
+        for attempt in range(2):
+            reused = await self._ensure_connected()
+            try:
+                return await self._health_ok(force=force_fresh or not reused, raw_command=raw_command)
+            except BackendError as error:
+                if error.keep_channel:
+                    raise
+                self._close()
+                if not reused or attempt == 1:
+                    raise
+            except (OSError, asyncio.IncompleteReadError):
+                self._close()
+                if not reused or attempt == 1:
+                    raise
+            except BaseException:
+                self._close()
+                raise
+
     async def _request(self, read, *, write=False, action=None, request_id=None, raw_command=None, timeout=5.0):
         pure_health = read is None and action is None and raw_command is None
 
         async def run_once():
             async with self._lock:
-                reused = await self._ensure_connected()
                 # Check health (cached 2.0s for rapid reads; fresh for /api/status, writes, reconnects, config_reload).
-                try:
-                    health = await self._health_ok(force=pure_health or write or not reused, raw_command=raw_command)
-                except (BackendError, OSError, asyncio.IncompleteReadError) as error:
-                    if isinstance(error, BackendError) and error.keep_channel:
-                        raise
-                    if not reused:
-                        self._close()
-                        raise
-                    # Idle persistent socket went stale before sending any command; reconnect cleanly once.
-                    self._close()
-                    await self._ensure_connected()
-                    health = await self._health_ok(force=True, raw_command=raw_command)
-                except BaseException:
-                    self._close()
-                    raise
+                health = await self._checked_health(force_fresh=pure_health or write, raw_command=raw_command)
                 if pure_health:
                     return health
                 self._validate_health(health, raw_command=raw_command)

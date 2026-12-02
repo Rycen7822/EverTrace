@@ -1751,7 +1751,7 @@ $("detail-body").onclick = (event) => {
     const revs = JSON.parse(button.dataset.revisions);
     const generation = Number(button.dataset.generation);
     const panel = $("detail-body").querySelector("[data-forget-panel]");
-    if (!window.confirm(`确认提交遗忘？请求 ID=${reqId}，可在系统页跨会话回查。`)) return;
+    if (!window.confirm(`确认提交遗忘？请求 ID=${reqId}，原证将保留供审计。`)) return;
     void apiStatus("forget-object", {
       request_id: reqId, frontier, target, expected_revision_ids: revs, expected_deletion_generation: generation,
     }).then(({ data }) => {
