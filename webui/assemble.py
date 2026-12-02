@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,9 +34,6 @@ def main():
     prefix = directory.parent
     environment = prefix / "webui"
     project = ROOT / "webui"
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    if tomllib.loads((project / "pyproject.toml").read_text())["project"]["version"] != version:
-        parser.error("Rust and Python package versions do not match")
     for path in [prefix, directory]:
         info = path.lstat()
         if not path.is_dir() or info.st_uid != os.geteuid() or info.st_mode & 0o022:
@@ -46,9 +42,6 @@ def main():
         parser.error("Web environment already exists; do not overwrite a running or installed component")
     if not (directory / "evertrace").is_file():
         parser.error("assemble the native evertrace binary first")
-    native = run([str(directory / "evertraced"), "--version"], capture_output=True, text=True, env={}).stdout
-    if native != f"evertraced {version}\n":
-        parser.error("native daemon version does not match this source package")
     run([str(args.python), "-I", "-c", "import sys; assert sys.version_info >= (3,12), 'Python 3.12+ required'"])
     uv = shutil.which("uv")
     if uv is None:
@@ -59,9 +52,12 @@ def main():
             if len(names) != 1:
                 parser.error("wheel has no unique distribution metadata")
             metadata = BytesParser().parsebytes(wheel.read(names[0]))
-            if metadata["Name"] != "evertrace-web" or metadata["Version"] != version:
-                parser.error("wheel is not the matching EverTrace Web distribution")
-    requirements = run([uv, "export", "--project", str(project), "--locked", "--no-dev", "--no-emit-project", "--format", "requirements-txt"], capture_output=True).stdout
+            if metadata["Name"] != "evertrace-web":
+                parser.error("wheel is not the EverTrace Web distribution")
+    requirements = run(
+        [uv, "export", "--project", str(project), "--locked", "--no-dev", "--no-emit-project", "--format", "requirements-txt"],
+        capture_output=True,
+    ).stdout
     environment.mkdir(mode=0o700)
     try:
         run([uv, "venv", "--no-project", "--no-config", "--no-python-downloads", "--python", str(args.python), str(environment)])
@@ -76,9 +72,6 @@ def main():
         entry = environment / "bin/evertrace-web"
         entry.write_text("from evertrace_web.__main__ import main\n\nif __name__ == '__main__':\n    main()\n")
         entry.chmod(0o644)
-        result = run([str(python), "-I", "-B", str(entry), "--version"], capture_output=True, text=True, env={})
-        if result.stdout != f"evertrace-web {version}\n":
-            raise RuntimeError("assembled Web component version is not the native package version")
     except BaseException:
         # Only this invocation's freshly-created environment is ours to remove.
         shutil.rmtree(environment)

@@ -20,7 +20,7 @@ from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .backend import (
     Backend, BackendError, _decode, _request_id, _valid_uuid7 as _uuid7,
-    parse_frontier, valid_hex64, valid_procedure_usage_cursor, verify_peer,
+    parse_frontier, valid_hex64, valid_procedure_usage_cursor,
 )
 from .jobs import read_job, read_jobs
 from .review import core_review_atom_refs, draft_changes, read_base_comparison, read_core_review_pair, review_item
@@ -388,7 +388,7 @@ class App:
                     raise BackendError("invalid_input")
                 try:
                     data = await self.backend.web_negative_action(
-                        payload["request_id"], negative, review, frontier, decision=decision, lookup=False,
+                        payload["request_id"], negative, review, frontier, decision=decision,
                     )
                 except BackendError:
                     data = {"status": "unknown"}
@@ -400,7 +400,7 @@ class App:
                 frontier = parse_frontier(payload["frontier"], positive=True)
                 try:
                     data = await self.backend.web_procedure_suspend(
-                        payload["request_id"], payload["revision"], frontier, lookup=False,
+                        payload["request_id"], payload["revision"], frontier,
                     )
                 except BackendError:
                     data = {"status": "unknown"}
@@ -426,7 +426,7 @@ class App:
                 try:
                     data = await self.backend.web_proposal_action(
                         payload["request_id"], proposal, revision, frontier, digest,
-                        lookup=False, decision=decision, edit=edit, reauthorize=reauthorize, keep_core_atom=keep,
+                        decision=decision, edit=edit, reauthorize=reauthorize, keep_core_atom=keep,
                     )
                 except BackendError:
                     # No reply is not evidence of rollback, and must not trigger another write.
@@ -1232,15 +1232,13 @@ def valid_ref(value, optional=False):
     )
 
 
-async def serve(context, port, channel):
-    verify_peer(channel)
+async def serve(socket_path, config_hash, build_id, port):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    connection = None
-    backend = None
+    backend = Backend(socket_path, config_hash, build_id)
     try:
-        connection = await asyncio.open_unix_connection(sock=channel, limit=16_384)
-        backend = Backend(context["socket"], context["config_hash"], context["build_id"], connection)
-        await backend.health()
+        health = await backend.health()
+        if health.get("effective_config_hash") != config_hash:
+            raise BackendError("inactive_configuration")
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", port))
         listener.listen(16)
@@ -1265,11 +1263,8 @@ async def serve(context, port, channel):
         await uvicorn.Server(config).serve(sockets=[listener])
     finally:
         listener.close()
-        if backend is not None:
-            backend.close()
-        elif connection is not None:
-            connection[1].transport.abort()
+        backend.close()
 
 
-def run(context, port, channel):
-    asyncio.run(serve(context, port, channel))
+def run(socket_path, config_hash, build_id, port):
+    asyncio.run(serve(socket_path, config_hash, build_id, port))

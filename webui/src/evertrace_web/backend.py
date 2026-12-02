@@ -1,7 +1,7 @@
 """Closed kernel-read transport; data authority and page presentation are separate responsibilities."""
 
 import asyncio
-import contextlib
+from importlib.metadata import PackageNotFoundError, version as package_version
 import json
 import math
 import os
@@ -16,6 +16,13 @@ import uuid
 import orjson
 
 from . import BackendError
+
+
+def _default_build_id():
+    try:
+        return package_version("evertrace-web")
+    except PackageNotFoundError:
+        return "0.0.0"
 
 
 def verify_peer(peer):
@@ -84,9 +91,40 @@ def normalize_time_range(value):
 
 
 MAX_FRAME = 1_048_576
+HEALTH_CACHE_TTL = 2.0
+_NON_RETRYABLE_CODES = frozenset({
+    "version_mismatch",
+    "unsafe_namespace",
+    "unsafe_socket",
+    "socket_changed",
+    "peer_identity_unavailable",
+    "invalid_input",
+    "maintenance_mode",
+    "inactive_configuration",
+})
+_VALID_READ_KINDS = frozenset({
+    "state",
+    "jobs",
+    "metadata_batch",
+    "stored_fields",
+    "source_window",
+    "record_window",
+    "search",
+    "review_records",
+    "proposal_creation_scope",
+    "negative_review_evidence",
+    "proposal_review",
+    "source_archive",
+    "diagnostics",
+    "repository_access_overview",
+    "forget_preview",
+    "repository_purge_preview",
+    "export_download",
+    "conflict",
+})
 
 
-def _decode(raw, *, canonical=False):
+def _decode(raw):
     def pairs(values):
         result = {}
         for key, value in values:
@@ -104,12 +142,9 @@ def _decode(raw, *, canonical=False):
             raise BackendError("invalid_frame")
         return result
 
-    value = json.loads(
+    return json.loads(
         raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=nonfinite, parse_float=number
     )
-    if canonical and _encode(value) != raw:
-        raise BackendError("noncanonical_frame")
-    return value
 
 
 def _encode(value):
@@ -271,27 +306,33 @@ def normalize_archive_query(query):
 
 
 class Backend:
-    def __init__(self, socket_path, config_hash, build_id, confirmation_channel=None):
+    def __init__(self, socket_path, config_hash, build_id=None):
         self.path = Path(socket_path)
         self.config_hash = config_hash
-        self.build_id = build_id
-        self.confirmation_channel = confirmation_channel
-        self.confirmation_lock = asyncio.Lock() if confirmation_channel is not None else None
-        self._confirmation_max_frame = MAX_FRAME
+        self.build_id = _default_build_id() if build_id is None else build_id
+        self._lock = asyncio.Lock()
+        self._reader = None
+        self._writer = None
+        self._max_frame = MAX_FRAME
+        self._health_cache = None
+        self._health_at = 0.0
 
     @property
     def confirmation_available(self):
-        return self.confirmation_lock is not None
+        return True
 
-    def _drop_confirmation_channel(self):
-        channel = self.confirmation_channel
-        self.confirmation_channel = None
-        self._confirmation_max_frame = MAX_FRAME
-        if channel is not None:
-            channel[1].transport.abort()
+    def _close(self):
+        writer = self._writer
+        self._reader = None
+        self._writer = None
+        self._max_frame = MAX_FRAME
+        self._health_cache = None
+        self._health_at = 0.0
+        if writer is not None:
+            writer.transport.abort()
 
     def close(self):
-        self._drop_confirmation_channel()
+        self._close()
 
     async def health(self):
         return await self._request(None)
@@ -501,21 +542,6 @@ class Backend:
                     "after": after,
                     "limit": item.get("limit", 32),
                 }
-            elif kind == "recall_ledger":
-                if set(item) != {"kind", "reference", "after", "limit"} or len(items) != 1:
-                    raise BackendError("invalid_input")
-                reference, after = item["reference"], item["after"]
-                if not isinstance(reference, dict) or set(reference) != {"stable_key", "revision_ref"}:
-                    raise BackendError("invalid_input")
-                stable_key, revision = reference["stable_key"], reference["revision_ref"]
-                keys = (stable_key,) if revision is None else (stable_key, revision)
-                if any(not isinstance(key, str) or not 0 < len(key.encode()) <= 512
-                       or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in key) for key in keys):
-                    raise BackendError("invalid_input")
-                if after is not None and (type(after) is not int or not 0 <= after < 2**64
-                    or frontier is None or identity is None):
-                    raise BackendError("invalid_input")
-                value = item
             elif kind == "procedure_usages":
                 if (set(item) != {"kind", "procedure_revision_id", "after", "limit"} or len(items) != 1
                     or frontier is None or identity is None or type(item["limit"]) is not int or not 1 <= item["limit"] <= 8
@@ -633,34 +659,6 @@ class Backend:
             raise BackendError("inactive_configuration")
         return result
 
-    async def compiled(self, query, expected_frontier=None, after=None):
-        if not isinstance(query, dict) or query.get("kind") not in ("directory", "entries"):
-            raise BackendError("invalid_input")
-        include_global = query.get("include_global", False)
-        if type(include_global) is not bool:
-            raise BackendError("invalid_input")
-        kind = query["kind"]
-        field = "projection" if kind == "directory" else "reference"
-        if set(query) - {"kind", "selection", "include_global", field}:
-            raise BackendError("invalid_input")
-        value = query.get(field)
-        if kind == "directory" and value not in ("wiki", "core"):
-            raise BackendError("invalid_input")
-        if kind == "entries" and (not isinstance(value, str) or not 1 <= len(value) <= 256):
-            raise BackendError("invalid_input")
-        selection = normalize_scope(query.get("selection", {"kind": "all"}))
-        normalized = {"kind": kind}
-        if kind == "entries":
-            normalized["reference"] = value
-        normalized.update(selection=selection, include_global=include_global)
-        if kind == "directory":
-            normalized["projection"] = value
-        return await self._request({
-            "kind": "compiled_projections", "query": normalized,
-            "expected_frontier": expected_frontier, "after": after,
-            "limit": 32 if kind == "directory" else 4,
-        })
-
     @staticmethod
     def _overview_query(query):
         if not isinstance(query, dict) or set(query) - {
@@ -694,7 +692,7 @@ class Backend:
         }
         if edit is not None:
             request.update(edit)
-        result = await self._request(request, confirmation=expected_digest is not None)
+        result = await self._request(request)
         if result["kind"] not in ("conflict", "proposal_review"):
             raise BackendError("invalid_read_response")
         if result["kind"] == "proposal_review":
@@ -716,172 +714,63 @@ class Backend:
             raise BackendError("invalid_read_response")
         return result["available"]
 
-    async def web_atom_authoring(self, request_id, target, *, frontier=None, content=None, kind=None):
+    async def web_atom_authoring(self, request_id, target, *, frontier, content, kind=None):
         creation = "scope" in target
-        if content is None:
-            read = "web_creation_outcome" if creation else "web_correction_outcome"
-            reply = await self._request({"kind": read, "request_id": request_id, **target})
-        else:
-            intent = {**target, "kind": kind, "content": content} if creation else {**target, "content": content}
-            action = {"operation": "act", "expected_frontier": frontier,
-                      "action": {"kind": "web_create_atom" if creation else "web_correct_atom", "intent": intent}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+        intent = {**target, "kind": kind, "content": content} if creation else {**target, "content": content}
+        action = {
+            "operation": "act",
+            "expected_frontier": frontier,
+            "action": {"kind": "web_create_atom" if creation else "web_correct_atom", "intent": intent},
+        }
+        reply = await self._request(None, write=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
     async def web_negative_review_evidence(self, negative_evidence_id, frontier):
-        result = await self._request({"kind": "web_negative_review_evidence",
-            "negative_evidence_id": negative_evidence_id, "expected_frontier": frontier})
+        result = await self._request({
+            "kind": "web_negative_review_evidence",
+            "negative_evidence_id": negative_evidence_id,
+            "expected_frontier": frontier,
+        })
         if result.get("kind") != "negative_review_evidence":
             raise BackendError("invalid_read_response")
         return result["review"]
 
-    async def web_negative_action(self, request_id, negative, review, frontier, *, decision, lookup):
+    async def web_negative_action(self, request_id, negative, review, frontier, *, decision):
         target = {"negative_evidence_id": negative, "expected_review_revision_id": review}
         kind = "web_negative_revision" if decision is None else "web_negative_review"
         if decision is not None:
             target["decision"] = decision
-        if lookup:
-            reply = await self._request({"kind": kind + "_outcome", "request_id": request_id,
-                "expected_frontier": frontier, **target})
-        else:
-            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": kind, **target}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+        action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": kind, **target}}
+        reply = await self._request(None, write=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
-    async def web_support_actions(self, validation, frontier):
-        if not self.confirmation_available:
-            return {}
-        result = await self._request({"kind": "web_support_action_eligibility",
-            "expected_validation_revision_id": validation, "expected_frontier": frontier})
-        if (result.get("kind") != "support_action_eligibility"
-            or not all(type(result.get(action)) is bool for action in ("replace", "deprecate"))):
-            raise BackendError("invalid_read_response")
-        return {"replace": result["replace"], "deprecate": result["deprecate"]}
-
-    async def web_procedure_suspend(self, request_id, revision, frontier, *, lookup):
-        if lookup:
-            reply = await self._request({"kind": "web_procedure_suspend_outcome", "request_id": request_id,
-                "expected_frontier": frontier, "expected_revision_id": revision})
-        else:
-            action = {"operation": "act", "expected_frontier": frontier,
-                "action": {"kind": "web_procedure_suspend", "expected_revision_id": revision}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
-        return proposal_action_result(reply)
-
-    async def web_competing_choices(self, revision, frontier):
-        reply = await self._request({"kind": "web_competing_choices",
-            "expected_frontier": frontier, "expected_group_revision_id": revision})
-        if reply.get("kind") != "competing_choices":
-            raise BackendError("invalid_read_response")
-        selection = reply["selection"]
-        if selection is None:
-            return []
-        if selection["expected_group_revision_id"] != revision:
-            raise BackendError("invalid_read_response")
-        return selection["eligible_attempt_ids"]
-
-    async def web_competing(self, request_id, revision, attempt, frontier, *, lookup):
-        target = {"expected_group_revision_id": revision, "chosen_attempt_id": attempt}
-        if lookup:
-            reply = await self._request({"kind": "web_competing_outcome", "request_id": request_id,
-                "expected_frontier": frontier, **target})
-        else:
-            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": "web_resolve_competing", **target}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
-        return proposal_action_result(reply)
-
-    async def web_mark_new_attempt_available(self, revision, frontier):
-        reply = await self._request({"kind": "web_mark_new_attempt_availability",
-            "expected_frontier": frontier, "expected_attempt_revision_id": revision})
-        if reply.get("kind") != "mark_new_attempt_availability" or type(reply.get("available")) is not bool:
-            raise BackendError("invalid_read_response")
-        return reply["available"]
-
-    async def web_mark_new_attempt(self, request_id, revision, frontier, *, lookup):
-        target = {"expected_attempt_revision_id": revision}
-        if lookup:
-            reply = await self._request({"kind": "web_mark_new_attempt_outcome", "request_id": request_id,
-                "expected_frontier": frontier, **target})
-        else:
-            action = {"operation": "act", "expected_frontier": frontier,
-                "action": {"kind": "web_mark_new_attempt", **target}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
-        return proposal_action_result(reply)
-
-    async def web_support_deprecate(self, request_id, validation, frontier, *, reason=None):
-        if reason is None:
-            reply = await self._request({"kind": "web_support_deprecation_outcome", "request_id": request_id,
-                "expected_frontier": frontier, "expected_validation_revision_id": validation})
-        else:
-            action = {"operation": "act", "expected_frontier": frontier, "action": {
-                "kind": "web_support_deprecate", "expected_validation_revision_id": validation, "reason": reason}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
-        return proposal_action_result(reply)
-
-    async def web_support_replace(self, request_id, validation, frontier, support_revisions, *, lookup):
-        selection = {"expected_validation_revision_id": validation, "support_revisions": support_revisions}
-        if lookup:
-            reply = await self._request({"kind": "web_support_replacement_outcome", "request_id": request_id,
-                "expected_frontier": frontier, **selection})
-        else:
-            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": "web_support_replace", **selection}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+    async def web_procedure_suspend(self, request_id, revision, frontier):
+        action = {
+            "operation": "act",
+            "expected_frontier": frontier,
+            "action": {"kind": "web_procedure_suspend", "expected_revision_id": revision},
+        }
+        reply = await self._request(None, write=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
     async def web_proposal_action(
-        self, request_id, proposal, revision, frontier, digest, *, lookup, decision, edit=None, reauthorize=False,
+        self, request_id, proposal, revision, frontier, digest, *, decision, edit=None, reauthorize=False,
         keep_core_atom=None,
     ):
         review = {"proposal_id": proposal, "expected_revision_id": revision, "expected_digest": digest}
         fields = {"review": review}
         if decision is not None:
             fields["decision"] = decision
-        if not lookup:
-            if edit is not None:
-                fields.update(edit)
-            if reauthorize:
-                fields["reauthorize"] = True
-            if keep_core_atom is not None:
-                fields["keep_core_atom"] = keep_core_atom
-        if lookup:
-            kind = "web_acceptance_outcome" if decision is None else "web_proposal_disposition_outcome"
-            reply = await self._request({"kind": kind, "request_id": request_id, "expected_frontier": frontier, **fields})
-        else:
-            kind = "web_accept" if decision is None else "web_proposal_disposition"
-            action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": kind, **fields}}
-            reply = await self._request(None, confirmation=True, action=action, request_id=request_id)
+        if edit is not None:
+            fields.update(edit)
+        if reauthorize:
+            fields["reauthorize"] = True
+        if keep_core_atom is not None:
+            fields["keep_core_atom"] = keep_core_atom
+        kind = "web_accept" if decision is None else "web_proposal_disposition"
+        action = {"operation": "act", "expected_frontier": frontier, "action": {"kind": kind, **fields}}
+        reply = await self._request(None, write=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
-
-    @staticmethod
-    def _comparison_query(query):
-        if (
-            not isinstance(query, dict)
-            or set(query) != {"left", "right"}
-            or any(
-                not isinstance(ref, dict)
-                or set(ref) != {"stable_key", "revision_ref"}
-                or any(
-                    not isinstance(value, str) or not value or len(value.encode("utf-8")) > 512
-                    for value in ref.values()
-                )
-                for ref in query.values()
-            )
-        ):
-            raise BackendError("invalid_input")
-        return query
-
-    async def read_pair(self, query):
-        result = await self._request({"kind": "read_revision_pair", "query": self._comparison_query(query)})
-        if result["kind"] != "revision_pair":
-            raise BackendError("invalid_read_response")
-        page = result["page"]
-        if page["query"] != query:
-            raise BackendError("invalid_read_response")
-        if page["left"]["state"]["effective_config_hash"] != self.config_hash:
-            raise BackendError("inactive_configuration")
-        if page["right"]["state"] != page["left"]["state"]:
-            raise BackendError("invalid_read_response")
-        return page
 
     async def diagnostics(self):
         result = await self._request({"kind": "diagnostics"})
@@ -930,7 +819,7 @@ class Backend:
             raise BackendError("invalid_input")
         reply = await self._request(
             None,
-            confirmation=True,
+            write=True,
             raw_command={"session_import_admin": {"session_id": session_id, "action": action}},
             request_id=request_id,
         )
@@ -974,7 +863,7 @@ class Backend:
                 "inventory_ref": inventory_ref,
             },
         }
-        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        reply = await self._request(None, write=True, action=act, request_id=request_id)
         return proposal_action_result(reply)
 
     async def forget_object(
@@ -1001,7 +890,7 @@ class Backend:
                 "expected_deletion_generation": expected_deletion_generation,
             },
         }
-        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        reply = await self._request(None, write=True, action=act, request_id=request_id)
         return proposal_action_result(reply)
 
     async def purge_repository(
@@ -1036,7 +925,7 @@ class Backend:
                 "expected_deletion_generation": expected_deletion_generation,
             },
         }
-        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        reply = await self._request(None, write=True, action=act, request_id=request_id)
         return proposal_action_result(reply)
 
     async def maintenance_job(self, request_id, expected_frontier, kind, backup_job_id=None):
@@ -1056,33 +945,8 @@ class Backend:
                 raise BackendError("invalid_input")
             action_body = {"kind": kind}
         act = {"operation": "act", "expected_frontier": expected_frontier, "action": action_body}
-        reply = await self._request(None, confirmation=True, action=act, request_id=request_id)
+        reply = await self._request(None, write=True, action=act, request_id=request_id)
         return proposal_action_result(reply)
-
-    async def request_recovery(
-        self, request_id, recovery_bundle_id, target_worktree_instance_id, application_kind
-    ):
-        if (
-            not _valid_uuid7(request_id)
-            or not _valid_prefixed_id(recovery_bundle_id, "rec:")
-            or not _valid_prefixed_id(target_worktree_instance_id, "wt:")
-            or application_kind not in ("patch", "file_restore", "index_restore", "mixed")
-        ):
-            raise BackendError("invalid_input")
-        reply = await self._request(
-            None,
-            confirmation=True,
-            raw_command={
-                "request_recovery": {
-                    "recovery_bundle_id": recovery_bundle_id,
-                    "target_worktree_instance_id": target_worktree_instance_id,
-                    "application_kind": application_kind,
-                }
-            },
-            request_id=request_id,
-            timeout=35.0,
-        )
-        return reply["recovery_action"]
 
     async def config_read(self):
         reply = await self._request(None, raw_command="config_read")
@@ -1099,7 +963,7 @@ class Backend:
             raise BackendError("invalid_input")
         reply = await self._request(
             None,
-            confirmation=True,
+            write=True,
             raw_command={"config_write": {"source": source, "expected_file_hash": expected_file_hash}},
             request_id=request_id,
         )
@@ -1110,12 +974,14 @@ class Backend:
     async def config_reload(self, request_id):
         if not _valid_uuid7(request_id):
             raise BackendError("invalid_input")
-        reply = await self._request(None, confirmation=True, raw_command="config_reload", request_id=request_id)
+        reply = await self._request(None, write=True, raw_command="config_reload", request_id=request_id)
         result = reply["config_reload"]
         self._sync_applied_config(result)
         return result
 
     def _sync_applied_config(self, result):
+        self._health_cache = None
+        self._health_at = 0.0
         if result.get("outcome") in ("applied", "restart_required"):
             active = result.get("active_hash")
             if isinstance(active, (bytes, bytearray, list)) and len(active) == 32:
@@ -1135,7 +1001,7 @@ class Backend:
             clean.append({"object_ref": obj_ref, "expected_revision_ref": rev_ref})
         reply = await self._request(
             None,
-            confirmation=True,
+            write=True,
             action={"operation": "export", "selections": clean},
             timeout=35.0,
         )
@@ -1170,23 +1036,11 @@ class Backend:
             raise BackendError("invalid_input")
         reply = await self._request(
             None,
-            confirmation=True,
+            write=True,
             raw_command={"run_registered_host_canary": {"host_id": host_id}},
             timeout=35.0,
         )
         return reply["host_canary"]
-
-    async def web_management_outcome(self, request_id, query):
-        if not _valid_uuid7(request_id) or not isinstance(query, dict):
-            raise BackendError("invalid_input")
-        result = await self._request({
-            "kind": "web_management_outcome",
-            "request_id": request_id,
-            "query": query,
-        })
-        if result.get("kind") != "web_management_outcome":
-            raise BackendError("invalid_read_response")
-        return result["result"]
 
     @staticmethod
     async def _send_frame(writer, value, maximum):
@@ -1201,9 +1055,14 @@ class Backend:
         size = struct.unpack("!I", await reader.readexactly(4))[0]
         if not 0 < size <= maximum:
             raise BackendError("invalid_frame")
-        return _decode(await reader.readexactly(size), canonical=True)
+        return _decode(await reader.readexactly(size))
 
-    async def _open_connection(self):
+    async def _ensure_connected(self):
+        if self._writer is not None and self._reader is not None:
+            if self._reader.at_eof() or self._writer.is_closing():
+                self._close()
+            else:
+                return True
         before = _private_socket(self.path)
         reader, writer = await asyncio.open_unix_connection(str(self.path), limit=16_384)
         try:
@@ -1234,136 +1093,120 @@ class Backend:
                 or not 0 < body["max_frame"] <= maximum
             ):
                 raise BackendError("version_mismatch")
-            return reader, writer, body["max_frame"]
+            self._reader = reader
+            self._writer = writer
+            self._max_frame = body["max_frame"]
+            self._health_cache = None
+            self._health_at = 0.0
+            return False
         except BaseException:
             writer.transport.abort()
             raise
 
-    async def _ensure_confirmation_channel(self):
-        if self.confirmation_channel is not None:
-            reader, writer = self.confirmation_channel
-            if reader.at_eof() or writer.is_closing():
-                self._drop_confirmation_channel()
-        if self.confirmation_channel is None:
-            reader, writer, maximum = await self._open_connection()
-            self.confirmation_channel = (reader, writer)
-            self._confirmation_max_frame = maximum
-            return reader, writer, maximum, False
-        return self.confirmation_channel[0], self.confirmation_channel[1], self._confirmation_max_frame, True
+    async def _call(self, command, identity=None):
+        identity = _request_id() if identity is None else identity
+        await self._send_frame(
+            self._writer,
+            {"kind": "command", "body": {"request_id": identity, "command": command}},
+            self._max_frame,
+        )
+        for _ in range(32):
+            response = await self._receive_frame(self._reader, self._max_frame)
+            if response.get("kind") == "notification":
+                continue
+            body = response.get("body", {})
+            if body.get("request_id") != identity:
+                raise BackendError("response_mismatch")
+            if response.get("kind") == "error":
+                raise BackendError(body.get("code", "backend_rejected"), keep_channel=True)
+            if response.get("kind") != "response":
+                raise BackendError("invalid_frame")
+            return body["response"]
+        raise BackendError("notification_budget")
 
-    async def _request(self, read, *, confirmation=False, action=None, request_id=None, raw_command=None, timeout=5.0):
-        async def execute():
-            writer = None
-            try:
-                if confirmation:
-                    reader, writer, maximum, reused = await self._ensure_confirmation_channel()
-                else:
-                    reader, writer, maximum = await self._open_connection()
-                    reused = False
+    async def _health_ok(self, *, force=False, raw_command=None):
+        now = time.monotonic()
+        if (
+            not force
+            and raw_command != "config_reload"
+            and self._health_cache is not None
+            and (now - self._health_at) < HEALTH_CACHE_TTL
+        ):
+            return self._health_cache
+        health = (await self._call("health"))["health"]
+        self._health_cache = health
+        self._health_at = time.monotonic()
+        return health
 
-                async def call(command, identity=None):
-                    identity = _request_id() if identity is None else identity
-                    await self._send_frame(
-                        writer,
-                        {"kind": "command", "body": {"request_id": identity, "command": command}},
-                        maximum,
-                    )
-                    for _ in range(32):
-                        response = await self._receive_frame(reader, maximum)
-                        if response.get("kind") == "notification":
-                            continue
-                        body = response.get("body", {})
-                        if body.get("request_id") != identity:
-                            raise BackendError("response_mismatch")
-                        if response.get("kind") == "error":
-                            raise BackendError(body.get("code", "backend_rejected"), keep_channel=True)
-                        if response.get("kind") != "response":
-                            raise BackendError("invalid_frame")
-                        return body["response"]
-                    raise BackendError("notification_budget")
+    def _validate_health(self, health, raw_command=None):
+        if health.get("mode") == "maintenance":
+            raise BackendError("maintenance_mode", keep_channel=True)
+        if (
+            health.get("mode") != "normal"
+            or (raw_command != "config_reload" and health.get("effective_config_hash") != self.config_hash)
+        ):
+            raise BackendError("inactive_configuration", keep_channel=True)
 
+    async def _dispatch(self, read, *, action=None, request_id=None, raw_command=None):
+        if raw_command is not None:
+            return await self._call(raw_command, request_id)
+        if action is not None:
+            return (await self._call({"human_governance": action}, request_id))["human_governance"]
+        response = await self._call({"human_governance": {"operation": "read", "request": read}})
+        result = response["human_governance"]
+        if result.get("kind") not in _VALID_READ_KINDS:
+            raise BackendError("invalid_read_response")
+        return result
+
+    async def _request(self, read, *, write=False, action=None, request_id=None, raw_command=None, timeout=5.0):
+        pure_health = read is None and action is None and raw_command is None
+
+        async def run_once():
+            async with self._lock:
+                reused = await self._ensure_connected()
+                # Check health (cached 2.0s for rapid reads; fresh for /api/status, writes, reconnects, config_reload).
                 try:
-                    health = (await call("health"))["health"]
+                    health = await self._health_ok(force=pure_health or write or not reused, raw_command=raw_command)
                 except (BackendError, OSError, asyncio.IncompleteReadError) as error:
-                    if not confirmation or not reused or isinstance(error, BackendError) and error.keep_channel:
+                    if isinstance(error, BackendError) and error.keep_channel:
                         raise
-                    # No mutation has been sent yet; reconnect once if the idle channel went stale.
-                    self._drop_confirmation_channel()
-                    reader, writer, maximum, _ = await self._ensure_confirmation_channel()
-                    health = (await call("health"))["health"]
-                pure_health = read is None and action is None and raw_command is None
+                    if not reused:
+                        self._close()
+                        raise
+                    # Idle persistent socket went stale before sending any command; reconnect cleanly once.
+                    self._close()
+                    await self._ensure_connected()
+                    health = await self._health_ok(force=True, raw_command=raw_command)
+                except BaseException:
+                    self._close()
+                    raise
                 if pure_health:
                     return health
-                if health.get("mode") == "maintenance":
-                    raise BackendError("maintenance_mode", keep_channel=True)
-                if (
-                    health.get("mode") != "normal"
-                    or raw_command != "config_reload" and health.get("effective_config_hash") != self.config_hash
-                ):
-                    raise BackendError("inactive_configuration", keep_channel=True)
-                if raw_command is not None:
-                    return await call(raw_command, request_id)
-                if action is not None:
-                    return (await call({"human_governance": action}, request_id))["human_governance"]
-                response = await call({"human_governance": {"operation": "read", "request": read}})
-                result = response["human_governance"]
-                if read["kind"] in ("web_acceptance_outcome", "web_proposal_disposition_outcome",
-                                    "web_correction_outcome", "web_creation_outcome", "web_support_deprecation_outcome",
-                                    "web_support_replacement_outcome", "web_procedure_suspend_outcome",
-                                    "web_negative_revision_outcome", "web_negative_review_outcome",
-                                    "web_mark_new_attempt_outcome", "web_competing_outcome"):
-                    return result
-                if result.get("kind") not in (
-                    "state",
-                    "jobs",
-                    "metadata_batch",
-                    "stored_fields",
-                    "source_window",
-                    "record_window",
-                    "revision_pair",
-                    "search",
-                    "review_records",
-                    "compiled_projections",
-                    "proposal_creation_scope",
-                    "support_action_eligibility",
-                    "negative_review_evidence",
-                    "competing_choices",
-                    "mark_new_attempt_availability",
-                    "proposal_review",
-                    "source_archive",
-                    "diagnostics",
-                    "repository_access_overview",
-                    "forget_preview",
-                    "repository_purge_preview",
-                    "export_download",
-                    "web_management_outcome",
-                    "conflict",
-                ):
-                    raise BackendError("invalid_read_response")
-                return result
-            finally:
-                if writer is not None and not confirmation:
-                    writer.transport.abort()
-                    with contextlib.suppress(Exception):
-                        await writer.wait_closed()
-
-        async def confirm():
-            if self.confirmation_lock is None:
-                raise BackendError("confirmation_channel_unavailable")
-            async with self.confirmation_lock:
+                self._validate_health(health, raw_command=raw_command)
                 try:
-                    return await execute()
+                    return await self._dispatch(read, action=action, request_id=request_id, raw_command=raw_command)
                 except BackendError as error:
                     if not error.keep_channel:
-                        self._drop_confirmation_channel()
+                        self._close()
                     raise
-                except (Exception, asyncio.CancelledError):
-                    # Never reuse a channel whose request/response boundary may be lost.
-                    self._drop_confirmation_channel()
+                except BaseException:
+                    self._close()
                     raise
 
+        async def run_with_retry():
+            max_attempts = 1 if write else 2
+            for attempt in range(max_attempts):
+                try:
+                    return await run_once()
+                except BackendError as error:
+                    if error.keep_channel or error.code in _NON_RETRYABLE_CODES or attempt + 1 >= max_attempts:
+                        raise
+                except (OSError, asyncio.IncompleteReadError):
+                    if attempt + 1 >= max_attempts:
+                        raise
+
         try:
-            return await asyncio.wait_for(confirm() if confirmation else execute(), timeout)
+            return await asyncio.wait_for(run_with_retry(), timeout)
         except BackendError:
             raise
         except (
