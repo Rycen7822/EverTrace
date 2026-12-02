@@ -59,13 +59,13 @@ pub struct VectorSearchHit {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VectorIndexStats {
     pub doc_count: u64,
-    pub dimension: u32,
+    pub dimension: Option<u32>,
 }
 
 /// Safe, RAII handle to one `vec_only` Zvec collection.
 pub struct ZvecVectorIndex {
     collection: Collection,
-    dimension: u32,
+    dimension: Option<u32>,
 }
 
 impl ZvecVectorIndex {
@@ -84,10 +84,10 @@ impl ZvecVectorIndex {
             Collection::create_and_open(path_str, &schema, Some(&opts))
                 .map_err(|_| StoreError::SearchEngine)?
         };
-        validate_schema(&collection, Some(dimension))?;
+        validate_schema(&collection)?;
         Ok(Self {
             collection,
-            dimension,
+            dimension: Some(dimension),
         })
     }
 
@@ -99,14 +99,14 @@ impl ZvecVectorIndex {
         let opts = collection_options(true)?;
         let collection =
             Collection::open(path_str, Some(&opts)).map_err(|_| StoreError::SearchEngine)?;
-        let dimension = validate_schema(&collection, None)?;
+        validate_schema(&collection)?;
         Ok(Self {
             collection,
-            dimension,
+            dimension: None,
         })
     }
 
-    pub const fn dimension(&self) -> u32 {
+    pub const fn dimension(&self) -> Option<u32> {
         self.dimension
     }
 
@@ -126,7 +126,7 @@ impl ZvecVectorIndex {
         if entries.is_empty() {
             return Ok(());
         }
-        let expected_dim = self.dimension as usize;
+        let expected_dim = self.dimension.ok_or(StoreError::SearchEngine)? as usize;
         let mut docs = Vec::with_capacity(entries.len());
         for &(row_id, vector) in entries {
             if row_id.is_empty()
@@ -176,7 +176,12 @@ impl ZvecVectorIndex {
         if topk == 0 {
             return Ok(Vec::new());
         }
-        if vector.len() != self.dimension as usize || vector.iter().any(|v| !v.is_finite()) {
+        if vector.is_empty()
+            || self
+                .dimension
+                .is_some_and(|dim| vector.len() != dim as usize)
+            || vector.iter().any(|v| !v.is_finite())
+        {
             return Err(StoreError::InvalidInput);
         }
         let topk_i32 = i32::try_from(topk).map_err(|_| StoreError::InvalidInput)?;
@@ -263,7 +268,7 @@ fn build_schema(dimension: u32) -> Result<CollectionSchema, StoreError> {
         .map_err(|_| StoreError::SearchEngine)
 }
 
-fn validate_schema(collection: &Collection, expected_dim: Option<u32>) -> Result<u32, StoreError> {
+fn validate_schema(collection: &Collection) -> Result<(), StoreError> {
     let schema = collection.schema().map_err(|_| StoreError::StoreCorrupt)?;
     if schema.name() != COLLECTION_NAME
         || !schema.has_field(FIELD_ROW_ID)
@@ -272,10 +277,8 @@ fn validate_schema(collection: &Collection, expected_dim: Option<u32>) -> Result
     {
         return Err(StoreError::StoreCorrupt);
     }
-    // Verify dimension via a 0-result or stats check; when expected_dim is known,
-    // verify an empty-safe metadata invariant.
     let _ = collection.stats().map_err(|_| StoreError::StoreCorrupt)?;
-    Ok(expected_dim.unwrap_or(0))
+    Ok(())
 }
 
 #[cfg(test)]

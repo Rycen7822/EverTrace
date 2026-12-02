@@ -931,9 +931,9 @@ async fn separately_selected_pair_members_close_watermarks_without_new_objects()
             .is_empty()
     );
 
-    let search_dir = root.join("store/evertrace_search.lance");
-    let search_dir_aside = temp.path().join("evertrace_search.aside");
-    std::fs::rename(&search_dir, &search_dir_aside).unwrap();
+    let store_dir = root.join("store");
+    let store_dir_aside = temp.path().join("store.aside");
+    std::fs::rename(&store_dir, &store_dir_aside).unwrap();
     // The post-barrier failure may follow a durable normalization commit.
     let failed = reconcile_observations_once(input.clone(), &handle, &[unrelated_id]).await;
     assert!(failed.is_err());
@@ -943,7 +943,7 @@ async fn separately_selected_pair_members_close_watermarks_without_new_objects()
         .unwrap();
     assert!(actor_exit.is_err());
     drop(handle);
-    std::fs::rename(&search_dir_aside, &search_dir).unwrap();
+    std::fs::rename(&store_dir_aside, &store_dir).unwrap();
 
     let reopened = JournalWriter::open(&root).await.unwrap();
     let journal_rows = reopened.journal_rows().await.unwrap();

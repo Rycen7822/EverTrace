@@ -38,10 +38,9 @@ use evertrace_engine::{
         resolve_repository, resolve_repository_source_start,
     },
 };
-use evertrace_store::test_support::TestIndexStore;
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter,
-    SourceIngestWatermark, StoreError, objects_schema, reduce_journal,
+    SourceIngestWatermark, StoreError, reduce_journal,
     relations::{PhysicalRelationKind, build_physical_relation_rows},
     repository::RepositoryCurrentView,
 };
@@ -3141,18 +3140,28 @@ async fn production_tables_stay_at_the_four_l0002_tables() {
         vec!["evertrace_search"]
     );
 
-    // A wrong-schema partial L0002 table makes opening the store fail closed.
+    // A corrupt/foreign store database makes opening the store fail closed.
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("store");
-    let reader = TestIndexStore::connect_local(&evertrace_store::connection::native_root(&root))
-        .await
-        .unwrap();
-    reader
-        .connection()
-        .create_empty_table("evertrace_relations", objects_schema())
-        .execute()
-        .await
-        .unwrap();
+    let native = evertrace_store::connection::native_root(&root);
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::set_permissions(
+        &root,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &native,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let db = native.join("evertrace.sqlite");
+    std::fs::write(&db, b"not-a-valid-evertrace-sqlite-header").unwrap();
+    std::fs::set_permissions(
+        &db,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
     assert!(JournalWriter::open(&root).await.is_err());
 }
 

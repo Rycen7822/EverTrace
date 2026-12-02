@@ -2357,9 +2357,7 @@ fn open_immutable_connection(
             uri.push(char::from(HEX[usize::from(byte & 15)]));
         }
     }
-    if require_no_sidecars {
-        uri.push_str("?immutable=1");
-    }
+    uri.push_str("?immutable=1");
     let connection = Connection::open_with_flags(
         &uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY

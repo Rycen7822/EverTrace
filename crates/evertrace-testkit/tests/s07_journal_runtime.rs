@@ -516,6 +516,8 @@ fn hook_manifest_has_no_store_or_runtime_database_dependency() {
     for forbidden in [
         "evertrace-store",
         "lancedb",
+        "zvec-rust",
+        "rusqlite",
         "arrow-array",
         "arrow-schema",
         "tokio",

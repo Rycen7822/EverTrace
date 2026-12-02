@@ -58,6 +58,9 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
                 Ok(_) => {
                     evertrace_capture::ConfinedRoot::open_owned_private(&zvec)
                         .map_err(|_| crate::StoreError::StoreCorrupt)?;
+                    if !crate::JournalWriter::store_database_exists(data_dir)? {
+                        return Err(crate::StoreError::StoreCorrupt);
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err(crate::StoreError::Io),

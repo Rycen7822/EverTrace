@@ -4464,9 +4464,7 @@ async fn real_hook_capture_during_prepared_native_upgrade_is_durable_and_ingests
         .unwrap();
     assert!(!rows.is_empty());
     fs::remove_dir_all(paths.data_root.join("store")).unwrap();
-    evertrace_store::test_support::write_conversion_fixture(&paths.data_root, true, "L0002", &rows)
-        .await
-        .unwrap();
+    evertrace_store::test_support::write_v3_conversion_fixture(&paths.data_root, &rows).unwrap();
     CasStore::open(paths.data_root.join("cas")).unwrap();
     evertrace_capture::DeviceKeyStore::new(paths.data_root.join("keys"))
         .load_or_create()
@@ -4693,9 +4691,7 @@ fn tree_bytes(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-async fn retired_live_fixture(
-    canonical: bool,
-) -> (
+async fn retired_live_fixture() -> (
     TempDir,
     ManagedInstallPaths,
     EffectiveConfig,
@@ -4712,14 +4708,7 @@ async fn retired_live_fixture(
         .unwrap();
     assert!(!rows.is_empty());
     fs::remove_dir_all(paths.data_root.join("store")).unwrap();
-    evertrace_store::test_support::write_conversion_fixture(
-        &paths.data_root,
-        canonical,
-        "L0002",
-        &rows,
-    )
-    .await
-    .unwrap();
+    evertrace_store::test_support::write_v3_conversion_fixture(&paths.data_root, &rows).unwrap();
     evertrace_capture::CasStore::open(paths.data_root.join("cas")).unwrap();
     evertrace_capture::DeviceKeyStore::new(paths.data_root.join("keys"))
         .load_or_create()
@@ -4737,10 +4726,17 @@ fn next_package(root: &std::path::Path, paths: &ManagedInstallPaths) -> std::pat
     let package = root.join("next-package");
     fs::create_dir(&package).unwrap();
     fs::set_permissions(&package, fs::Permissions::from_mode(0o700)).unwrap();
+    let source_dir = paths.cli.parent().unwrap();
     for name in ["evertrace", "evertrace-mcp", "evertrace-hook", "evertraced"] {
         let destination = package.join(name);
-        fs::copy(paths.cli.parent().unwrap().join(name), &destination).unwrap();
+        fs::copy(source_dir.join(name), &destination).unwrap();
         fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let zvec_so = source_dir.join("libzvec_c_api.so");
+    if zvec_so.is_file() {
+        let destination = package.join("libzvec_c_api.so");
+        fs::copy(&zvec_so, &destination).unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
     }
     package
 }
@@ -4861,25 +4857,23 @@ async fn real_candidate_scope(
     Some((check_id, generation))
 }
 
-fn retired_table_bytes(data_root: &std::path::Path, canonical: bool) -> Vec<(String, Vec<u8>)> {
-    let root = if canonical {
-        data_root.join("store")
-    } else {
-        data_root.to_owned()
-    };
-    [
-        evertrace_store::JOURNAL_TABLE,
-        evertrace_store::OBJECTS_TABLE,
-        evertrace_store::RELATIONS_TABLE,
-        evertrace_store::SEARCH_TABLE,
-    ]
-    .iter()
-    .flat_map(|table| {
-        tree_bytes(&root.join(format!("{table}.lance")))
+fn retired_table_bytes(data_root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let store = data_root.join("store");
+    let mut entries = vec![(
+        "evertrace.sqlite".to_owned(),
+        fs::read(store.join("evertrace.sqlite")).unwrap(),
+    )];
+    entries.extend(
+        tree_bytes(&store.join(format!("{}.lance", evertrace_store::SEARCH_TABLE)))
             .into_iter()
-            .map(move |(relative, bytes)| (format!("{table}.lance/{relative}"), bytes))
-    })
-    .collect()
+            .map(|(relative, bytes)| {
+                (
+                    format!("{}.lance/{relative}", evertrace_store::SEARCH_TABLE),
+                    bytes,
+                )
+            }),
+    );
+    entries
 }
 
 fn upgrade_request(paths: &ManagedInstallPaths) -> evertrace_engine::HostCanaryRequest {
@@ -4891,9 +4885,9 @@ fn upgrade_request(paths: &ManagedInstallPaths) -> evertrace_engine::HostCanaryR
 
 #[tokio::test]
 async fn old_profile_package_check_validates_then_discards_without_publication() {
-    let (_root, paths, _config, rows) = retired_live_fixture(true).await;
+    let (_root, paths, _config, rows) = retired_live_fixture().await;
     let package = next_package(_root.path(), &paths);
-    let legacy_before = retired_table_bytes(&paths.data_root, true);
+    let legacy_before = retired_table_bytes(&paths.data_root);
     let host_before = fs::read(&paths.host_config).unwrap();
     let unit_before = fs::read(&paths.unit).unwrap();
     let checked = evertrace_engine::maintenance::check_package_upgrade(
@@ -4910,8 +4904,11 @@ async fn old_profile_package_check_validates_then_discards_without_publication()
     assert!(checked.native_prepared && checked.materials_validated);
     assert!(!checked.published && !checked.migrated);
     // Check-only disposal: no native publication, no residual candidate, no
-    // package material publication.
-    assert!(!paths.data_root.join("store/evertrace.sqlite").exists());
+    // package material publication; the untouched v3 store still requires upgrade.
+    assert!(matches!(
+        JournalWriter::open(&paths.data_root).await,
+        Err(evertrace_store::StoreError::UpgradeRequired)
+    ));
     assert!(!paths.data_root.join("hooks/generations/2").exists());
     assert!(!fs::read_dir(&paths.data_root).unwrap().any(|entry| {
         entry
@@ -4920,12 +4917,12 @@ async fn old_profile_package_check_validates_then_discards_without_publication()
             .to_string_lossy()
             .starts_with(".upgrade-")
     }));
-    assert_eq!(retired_table_bytes(&paths.data_root, true), legacy_before);
+    assert_eq!(retired_table_bytes(&paths.data_root), legacy_before);
     assert_eq!(fs::read(&paths.host_config).unwrap(), host_before);
     assert_eq!(fs::read(&paths.unit).unwrap(), unit_before);
     let manifest: evertrace_store::BackupManifest =
         serde_json::from_slice(&fs::read(checked.backup.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest.manifest_version, 2);
+    assert_eq!(manifest.manifest_version, 3);
     let verified = evertrace_store::verify_backup(&paths.data_root, manifest.backup_job_id)
         .await
         .unwrap();
@@ -4937,7 +4934,7 @@ async fn old_profile_package_publication_and_resume_are_real() {
     use evertrace_engine::maintenance::package_upgrade;
     // A legitimate publication through the real Prepared path.
     {
-        let (root, paths, _config, rows) = retired_live_fixture(true).await;
+        let (root, paths, _config, rows) = retired_live_fixture().await;
         let package = next_package(root.path(), &paths);
         active_systemctl(&paths, root.path());
         fast_failing_host(&paths);
@@ -5005,14 +5002,14 @@ async fn old_profile_package_publication_and_resume_are_real() {
         assert_eq!(registry["current_generation"], 2);
     }
 
-    // A failed quiesce on an old canonical root resumes only after
+    // A failed quiesce on an old v3 root resumes only after
     // verify_package_resume re-validates the untouched retired source under the
     // sibling lock; the engine reports that verified recovery as restored.
     {
-        let (root, paths, _config, _rows) = retired_live_fixture(true).await;
+        let (root, paths, _config, _rows) = retired_live_fixture().await;
         let package = next_package(root.path(), &paths);
         failing_disable_systemctl(&paths, root.path());
-        let legacy_before = retired_table_bytes(&paths.data_root, true);
+        let legacy_before = retired_table_bytes(&paths.data_root);
         let host_before = fs::read(&paths.host_config).unwrap();
         let error = package_upgrade(
             &paths.data_root,
@@ -5033,19 +5030,22 @@ async fn old_profile_package_publication_and_resume_are_real() {
         );
         let calls = fs::read_to_string(root.path().join("systemctl.log")).unwrap();
         assert!(calls.contains("--user start"), "{calls}");
-        assert!(!paths.data_root.join("store/evertrace.sqlite").exists());
-        assert_eq!(retired_table_bytes(&paths.data_root, true), legacy_before);
+        assert!(matches!(
+            JournalWriter::open(&paths.data_root).await,
+            Err(evertrace_store::StoreError::UpgradeRequired)
+        ));
+        assert_eq!(retired_table_bytes(&paths.data_root), legacy_before);
         assert_eq!(fs::read(&paths.host_config).unwrap(), host_before);
     }
 
-    // A flat retired root has no canonical locator for the old side, so the
-    // engine withholds resume; the flat decoder itself still verifies.
+    // An unknown residual `.upgrade-*` directory on a v3 root withholds resume
+    // until cleared, after which verify_package_resume validates the v3 root.
     {
-        let (root, paths, _config, _rows) = retired_live_fixture(false).await;
+        let (root, paths, _config, _rows) = retired_live_fixture().await;
         let package = next_package(root.path(), &paths);
         active_systemctl(&paths, root.path());
         fs::create_dir(paths.data_root.join(".upgrade-unknown")).unwrap();
-        let flat_before = retired_table_bytes(&paths.data_root, false);
+        let legacy_before = retired_table_bytes(&paths.data_root);
         let live_socket = paths.data_root.join("runtime/evertraced-v1.sock");
         let health = move |socket: std::path::PathBuf| {
             let live_socket = live_socket.clone();
@@ -5078,9 +5078,7 @@ async fn old_profile_package_publication_and_resume_are_real() {
                 .unwrap()
                 .contains("--user start")
         );
-        assert_eq!(retired_table_bytes(&paths.data_root, false), flat_before);
-        // The flat decoder itself is exercised directly: a flat-only container
-        // has no canonical old-side locator for the engine to hand over.
+        assert_eq!(retired_table_bytes(&paths.data_root), legacy_before);
         fs::remove_dir_all(paths.data_root.join(".upgrade-unknown")).unwrap();
         let original =
             evertrace_capture::ConfinedRoot::open_owned_private(&paths.data_root).unwrap();

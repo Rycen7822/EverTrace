@@ -402,7 +402,6 @@ impl L0002ProjectionWorker {
                 None => state.relation_rows()?,
             };
             let preloaded_search = startup
-                .as_deref_mut()
                 .filter(|base| {
                     base.stamp.is_some_and(|base_stamp| {
                         base_stamp.incarnation == stamp.incarnation

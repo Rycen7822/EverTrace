@@ -1484,12 +1484,10 @@ async fn old_live_ledger_merges_into_converted_candidate_without_resurrection() 
     actor.await.unwrap().unwrap();
     drop(capture);
 
-    // Mint the real pre-deletion v2 backup with the original publication
+    // Mint the real pre-deletion v3 backup with the original publication
     // algorithm, then leave the live root carrying the later deletion ledger.
     std::fs::remove_dir_all(data_root.join("store")).unwrap();
-    evertrace_store::test_support::write_conversion_fixture(&data_root, true, "L0002", &rows_t0)
-        .await
-        .unwrap();
+    evertrace_store::test_support::write_v3_conversion_fixture(&data_root, &rows_t0).unwrap();
     let prepared = evertrace_store::restore::prepare_native_upgrade(
         &data_root,
         &config_path,
@@ -1512,9 +1510,7 @@ async fn old_live_ledger_merges_into_converted_candidate_without_resurrection() 
     let backup = prepared.backup().to_owned();
     prepared.discard().unwrap();
     std::fs::remove_dir_all(data_root.join("store")).unwrap();
-    evertrace_store::test_support::write_conversion_fixture(&data_root, true, "L0002", &rows_t1)
-        .await
-        .unwrap();
+    evertrace_store::test_support::write_v3_conversion_fixture(&data_root, &rows_t1).unwrap();
 
     let prepared =
         evertrace_store::restore::prepare(&data_root, &backup, 50, CONFIG, |_, _| Ok(()))
@@ -4218,7 +4214,7 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
 
     let mut forged_table_manifest = canonical_manifest.clone();
     let forged_search = forged_table_manifest.table_states.search.as_mut().unwrap();
-    forged_search.version = forged_search.version.map(|version| version + 1);
+    forged_search.version = Some(forged_search.version.unwrap_or(0) + 1);
     std::fs::write(
         &manifest_path,
         serde_json::to_vec(&forged_table_manifest).unwrap(),

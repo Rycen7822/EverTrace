@@ -17,7 +17,7 @@ const MAX_QUERY_TERMS: usize = 64;
 /// Normalize document text for indexing into the SQLite FTS5 `text_fts` column.
 pub fn normalize_index_text(input: &str) -> String {
     let mut terms = Vec::new();
-    collect_terms(input, true, &mut terms);
+    collect_terms(input, true, false, &mut terms);
     terms.join(" ")
 }
 
@@ -25,7 +25,7 @@ pub fn normalize_index_text(input: &str) -> String {
 /// Returns `None` when the query contains no indexable terms.
 pub fn build_match_query(query: &str) -> Option<String> {
     let mut raw = Vec::new();
-    collect_terms(query, false, &mut raw);
+    collect_terms(query, false, true, &mut raw);
     let mut seen = BTreeSet::new();
     let mut clauses = Vec::new();
     for term in raw {
@@ -33,7 +33,7 @@ pub fn build_match_query(query: &str) -> Option<String> {
             break;
         }
         if seen.insert(term.clone()) {
-            // Double-quote each term so FTS5 treats keywords/punctuation literally.
+            // Double-quote each term/phrase so FTS5 treats keywords/punctuation literally.
             let escaped = term.replace('"', "\"\"");
             clauses.push(format!("\"{escaped}\""));
         }
@@ -41,7 +41,12 @@ pub fn build_match_query(query: &str) -> Option<String> {
     (!clauses.is_empty()).then(|| clauses.join(" OR "))
 }
 
-fn collect_terms(input: &str, include_cjk_unigrams: bool, out: &mut Vec<String>) {
+fn collect_terms(
+    input: &str,
+    include_cjk_unigrams: bool,
+    group_underscores: bool,
+    out: &mut Vec<String>,
+) {
     let mut word = String::new();
     let mut cjk = Vec::<char>::new();
 
@@ -54,6 +59,10 @@ fn collect_terms(input: &str, include_cjk_unigrams: bool, out: &mut Vec<String>)
             for folded in fold_char(ch) {
                 if folded.is_alphanumeric() {
                     word.push(folded);
+                } else if group_underscores && folded == '_' {
+                    if !word.is_empty() && !word.ends_with(' ') {
+                        word.push(' ');
+                    }
                 } else {
                     flush_word(&mut word, out);
                 }
@@ -65,9 +74,11 @@ fn collect_terms(input: &str, include_cjk_unigrams: bool, out: &mut Vec<String>)
 }
 
 fn flush_word(word: &mut String, out: &mut Vec<String>) {
-    if !word.is_empty() {
-        out.push(std::mem::take(word));
+    let trimmed = word.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
     }
+    word.clear();
 }
 
 fn flush_cjk(run: &mut Vec<char>, include_unigrams: bool, out: &mut Vec<String>) {
@@ -200,5 +211,12 @@ mod tests {
         assert_eq!(query("cafe")[0].0, "zh");
         assert_eq!(query("RETRIEVAL")[0].0, "zh");
         assert_eq!(query("检")[0].0, "zh");
+
+        insert("id", "S19_SECRET_CANARY_external_reference");
+        insert("other", "s19 unrelated note");
+        let canary_hits = query("S19_SECRET_CANARY_external_reference");
+        assert_eq!(canary_hits.len(), 1);
+        assert_eq!(canary_hits[0].0, "id");
+        assert!(query("S19_ABSENT_CANARY_token").is_empty());
     }
 }

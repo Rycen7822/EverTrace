@@ -1,9 +1,10 @@
 //! Physical-layout acceptance for the isolated store: one SQLite database is
-//! authoritative and Lance keeps only the search projection.
+//! authoritative (with FTS5 search) and Zvec is lazily created only when vectors exist.
 
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, JOURNAL_TABLE, JournalCommand, JournalEventDraft, JournalPayload,
     JournalWriter, OBJECTS_TABLE, OutboxEntry, RELATIONS_TABLE, SEARCH_TABLE, StoreError,
+    vector_index::{ZvecVectorIndex, vector_index_path},
 };
 use tempfile::TempDir;
 
@@ -38,7 +39,7 @@ fn command(seed: u8, target: &str) -> JournalCommand {
 }
 
 #[tokio::test]
-async fn fresh_store_uses_one_sqlite_database_and_search_only_lance() {
+async fn fresh_store_uses_one_sqlite_database_and_optional_lazy_zvec() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("store");
     let mut writer = JournalWriter::open(&root).await.unwrap();
@@ -50,8 +51,8 @@ async fn fresh_store_uses_one_sqlite_database_and_search_only_lance() {
 
     let native = evertrace_store::connection::native_root(&root);
     assert!(native.join("evertrace.sqlite").is_file());
-    assert!(native.join(format!("{SEARCH_TABLE}.lance")).is_dir());
-    for table in [JOURNAL_TABLE, OBJECTS_TABLE, RELATIONS_TABLE] {
+    assert!(!native.join(format!("{SEARCH_TABLE}.zvec")).exists());
+    for table in [JOURNAL_TABLE, OBJECTS_TABLE, RELATIONS_TABLE, SEARCH_TABLE] {
         assert!(!root.join(format!("{table}.lance")).exists());
         assert!(!native.join(format!("{table}.lance")).exists());
     }
@@ -69,8 +70,11 @@ async fn fresh_store_uses_one_sqlite_database_and_search_only_lance() {
     assert_eq!(reopened.object_rows().await.unwrap(), snapshot.rows);
     drop(reopened);
 
-    // Derived search is not authority for a new journal. A missing database
-    // must fail without creating a replacement beside the existing index.
+    // Derived vector index is not authority for a new journal. A missing database
+    // must fail without creating a replacement beside the existing vector directory.
+    let vector_dir = vector_index_path(&native);
+    let index = ZvecVectorIndex::create_or_open(&vector_dir, 4).unwrap();
+    index.try_close().unwrap();
     std::fs::remove_file(native.join("evertrace.sqlite")).unwrap();
     assert!(matches!(
         JournalWriter::open(&root).await,
