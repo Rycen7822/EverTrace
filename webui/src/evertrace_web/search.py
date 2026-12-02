@@ -11,10 +11,7 @@ OPTIONS = {
     "object_kind": ("内容类型", {
         "evidence_surface": "原始来源", "semantic_digest": "摘要", "atom_revision": "记忆",
         "procedure_revision": "方法", "revision_proposal_revision": "候选方法",
-        "wiki_projection": "Wiki", "core_membership": "Core 成员", "task": "任务", "workstream": "工作线",
-        "work_episode": "工作阶段", "attempt": "策略尝试", "operation": "操作", "scope_effect": "操作影响",
-        "experiment_run": "实验", "result_evidence": "实验结果", "work_artifact": "产物",
-        "global_support_contract": "支持合同", "global_support_validation": "支持校验",
+        "core_membership": "Core 成员", "work_episode": "工作阶段", "work_artifact": "产物",
     }),
     "answer_shape": ("结果形式", {
         "source_snippet": "片段", "entity_list": "实体列表", "count": "计数",
@@ -47,10 +44,6 @@ OPTIONS = {
         "agent_inferred": "助手推断", "imported_claim": "导入声明",
     }),
     "relation": ("追查关系", {
-        "task_contains_workstream": "任务与工作线", "episode_to_attempt": "阶段与尝试",
-        "run_to_attempt,result_produced_by_run": "尝试、实验与结果",
-        "operation_to_scope_effect,binding_to_scope_effect": "操作、影响与归属",
-        "worktree_transition_to_snapshot,snapshot_to_verification_result": "工作树变更与验证",
         "procedure_to_usage,usage_to_verified_result": "方法的使用与验证结果",
         "procedure_to_usage,usage_to_negative_evidence": "方法的使用与负面证据",
         "atom_supports": "支持", "atom_contradicts": "矛盾", "atom_supersedes": "替代",
@@ -229,8 +222,6 @@ def _link(hit):
     kind, source, revision = hit["object_kind"], hit["source_ref"], hit["candidate_id"]
     if hit["row_variant"] == "evidence_surface":
         return {"object": source, "revision": source, "kind": "source_observation", "projection": None}
-    if kind == "wiki_projection" and source.startswith("wiki:"):
-        return {"object": source, "revision": revision, "kind": kind, "projection": f"projection:wiki:{source}"}
     if kind in DETAIL_KINDS:
         return {"object": source, "revision": revision, "kind": kind, "projection": None}
     return None

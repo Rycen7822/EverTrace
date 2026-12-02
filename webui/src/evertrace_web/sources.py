@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 
 from .backend import BackendError, _decode, _read_boundary, normalize_source_query, normalize_archive_query
 from .memories import _metadata_card
-from .content import _decode_cursor
+from .content import OPENABLE_DETAIL_KINDS, _decode_cursor
 
 _REFERENCE_ALGORITHM = "source_revision_reference_metadata_v23"
 _ARCHIVE_ALGORITHM = "source_archive_metadata_v1"
@@ -257,28 +257,9 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
         if record["content_state"] == "ready":
             row = _metadata_card(record["metadata"])
             row["declared_references"] = record["references"]
-            row["phase_review"] = (selection is not None and selection["object_kind"] == "work_episode"
-                and row["object_kind"] == "work_artifact")
-            row["research_artifact_owner"] = (selection["object_kind"] if selection is not None
-                and selection["object_kind"] in ("experiment_run", "result_evidence") and row["object_kind"] == "work_artifact" else None)
-            row["run_attempt_at_commit"] = (selection is not None and selection["object_kind"] == "experiment_run"
-                and row["object_kind"] == "attempt" and record["references"] == [row["revision_ref"]])
-            row["attempt_result_at_commit"] = (owner == "attempt" and row["object_kind"] == "result_evidence"
-                and record["references"] == [row["revision_ref"]])
-            row["attempt_transition_at_commit"] = (owner == "attempt" and row["object_kind"] == "worktree_transition"
-                and record["references"] == [row["revision_ref"]])
-            row["lane_at_attempt"] = (owner == "attempt" and row["object_kind"] == "execution_lane"
-                and record["references"] == [row["revision_ref"]])
-            row["lane_at_receipt"] = owner == "capture_receipt" and row["object_kind"] == "execution_lane"
-            row["operation_at_lane"] = owner == "execution_lane" and row["object_kind"] == "operation"
-            row["occurrence_at_operation"] = (owner == "operation" and row["object_kind"] == "host_occurrence"
-                and record["references"] == [row["revision_ref"]])
             row["usage_at_negative"] = owner == "procedure_negative_evidence" and row["object_kind"] == "procedure_usage_revision"
             row["initial_negative_review"] = owner == "procedure_negative_evidence" and row["object_kind"] == "procedure_negative_review"
-            if selection is not None and selection["object_kind"] == "segmentation_correction" and row["object_kind"] == "work_episode":
-                row["correction_episode"] = "before" if row["source_event_seq"] < selection["source_event_seq"] else "after"
-            row["retry_parent"] = (selection is not None and selection["object_kind"] == row["object_kind"] == "experiment_run"
-                and selection["object_ref"] != row["object_ref"])
+            row["openable"] = bool(row["revision_ref"] and row["object_kind"] in OPENABLE_DETAIL_KINDS)
             items.append(row)
         else:
             unavailable.append({"references":record["references"], "state":record["content_state"]})
@@ -292,19 +273,6 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
         "unavailable":unavailable, "matching_count":page["matching_count"], "next_cursor":next_cursor,
         "count_basis":{"unit":"direct_reference_result", "accuracy":"exact" if page["matching_count"] is not None else "unknown",
                        "time_kind":"current", "range":{"reference":bound}}}
-
-
-async def read_attempt_verifiers(backend, detail):
-    frontier, identity = detail["read_boundary"]
-    item = detail["items"][0]
-    links = await read_source_links(backend, item["stable_key"], frontier, item["revision_ref"], data_identity=identity)
-    if links["kind"] == "conflict" or links["status"] == "access_denied":
-        return None
-    pins = set(item["semantic_detail"]["content"]["value"]["parent_verification_refs"])
-    return {
-        row["revision_ref"]: row["object_ref"] for row in links["items"]
-        if row["attempt_result_at_commit"] and row["revision_ref"] in pins
-    }
 
 
 def _archive_progress(query, facts):

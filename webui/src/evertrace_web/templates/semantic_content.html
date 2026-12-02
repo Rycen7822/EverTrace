@@ -36,34 +36,18 @@
 {% macro exact_work_link(kind, reference, object=none) %}
 {% if reference %}
 <button class="text-button" type="button" data-link-key="{{ reference }}"
-  data-object="{{ object or reference }}" data-revision="{{ reference }}" data-kind="{{ kind }}">读取 {{ reference }}</button>
+  data-object="{{ object or reference }}" data-revision="{{ reference }}" data-kind="{{ kind }}">读取 {{ reference|short_ref }}</button>
 {% else %}未记录{% endif %}
-{% endmacro %}
-{% macro phase_fields(title, phase, analysis_entry=none) %}
-<section class="semantic-section">
-  <h3>{{ title }}</h3>
-  <p>阶段：{{ phase.phase_kind }} · {{ phase.phase_label }}</p>
-  <div class="memory-prose">{{ phase.local_goal }}</div>
-  {{ text_list('主要对象', phase.primary_targets) }}
-  {% if analysis_entry %}
-  <h4>进入条件</h4>
-  <button class="text-button" type="button" data-link-key="{{ analysis_entry.stable_key }}"
-    data-object="{{ analysis_entry.stable_key }}" data-revision="{{ analysis_entry.revision_ref }}"
-    data-kind="result_evidence">读取触发分析的结果修订</button>
-  {% else %}{{ text_list('进入条件', phase.entry_conditions) }}{% endif %}
-  <h4>阶段验收边界</h4><div class="memory-prose">{{ phase.acceptance_boundary }}</div>
-  <h4>预期状态变化</h4><div class="memory-prose">{{ phase.expected_state_transition }}</div>
-</section>
 {% endmacro %}
 {% if content is defined %}
 {% set value = content.value %}
 <div class="semantic-content" data-semantic-kind="{{ content.kind }}">
-{% if content.kind == 'recall_need' %}
-  {% include 'recall_ledger.html' %}
-{% elif content.kind in ('support_contract', 'support_validation') %}
-{% include 'global_support.html' %}
-{% elif content.kind in ('procedure_usage', 'procedure_negative', 'procedure_negative_review', 'procedure_effect') %}
-  {% include 'usage_ledger.html' %}
+{% if content.kind == 'procedure_negative' %}
+  {% from 'procedure_usage_page.html' import negative_evidence_detail %}
+  {{ negative_evidence_detail(value, content, negative_requests|default({})) }}
+{% elif content.kind == 'procedure_negative_review' %}
+  {% from 'procedure_usage_page.html' import negative_review_detail %}
+  {{ negative_review_detail(value) }}
 {% elif content.kind in ('atom', 'atom_draft') %}
   <h2>{{ value.value.subject }}</h2>
   <p class="muted">类型：{{ value.kind }}</p>
@@ -141,202 +125,16 @@
     <h3>步骤对齐条件</h3><pre>{{ draft.stage_alignment|pretty }}</pre>{% endif %}
     {% if draft.support_revision_refs %}{{ text_list('支持修订', draft.support_revision_refs) }}{% endif %}
   </details>
-{% elif content.kind == 'task' %}
-  <h2>{{ value.canonical_goal }}</h2>
-  <p>身份：{{ value.identity_confidence }} · 状态：{{ value.lifecycle }} · 来源水位：{{ value.source_watermark }}</p>
-  {% if value.identity_confidence == 'provisional' %}
-  <p class="reading-note">此任务尚待确认。</p>
-  {% endif %}
-  <section class="semantic-section"><h3>记录的仓库范围</h3>
-    {% for scope in value.scope_memberships %}
-    <p>仓库：{{ scope.repository_instance_id or '无仓库归属' }}</p>
-    {{ text_list('工作树', scope.worktree_instance_ids) }}
-    {% else %}<p>未记录仓库成员关系。</p>{% endfor %}
-  </section>
-  {{ text_list('根目标来源', value.request_root_refs) }}
-  <details><summary>修订与任务谱系</summary>
-    <p>创建时间（微秒）：{{ value.created_at_us }} · 结束时间：{{ value.closed_at_us if value.closed_at_us is not none else '未结束' }}</p>
-    <p>前序修订：{{ value.predecessor_revision_id or '无' }}</p>
-    <p>续作自：{{ value.continuation_of_task_id or '无' }} · 拆分自：{{ value.split_from_task_id or '无' }}</p>
-    <p>合并到：{{ value.merged_into_task_id or '无' }}</p>
-    {{ text_list('拆出的任务', value.split_into_task_ids) }}
-    {{ text_list('合并来源', value.merged_from_task_ids) }}
-  </details>
-  <p class="reading-note">下方展示当前关联的工作线。</p>
-{% elif content.kind == 'workstream' %}
-  <h2>{{ value.workstream_goal }}</h2>
-  <p>状态：{{ value.status }} · 来源水位：{{ value.source_watermark }}</p>
-  <h3>该工作线保存的根目标</h3><div class="memory-prose">{{ value.root_goal }}</div>
-  <p>Task：{{ value.task_id }}</p>
-  <h3>对象与假设</h3>
-  <p class="memory-prose">对象族：{{ value.target_family }} · 假设／失败机制：{{ value.hypothesis_or_failure_family }}</p>
-  <h3>验收边界</h3><div class="memory-prose">{{ value.acceptance_boundary }}</div>
-  {{ phase_fields('记录的阶段', value.phase_contract) }}
-  <details><summary>范围、谱系与已记录的执行引用</summary>
-    <p>仓库：{{ value.repository_instance_id or '无仓库归属' }} · 活跃工作树：{{ value.active_worktree_instance_id or '未记录' }}</p>
-    <p>父工作线：{{ value.parent_workstream_id or '无' }} · 前序修订：{{ value.predecessor_revision_id or '无' }}</p>
-    {{ text_list('此修订记录的活跃片段（读取当前修订）', [value.active_episode_id] if value.active_episode_id else [],
-      record_kind='work_episode') }}
-    {{ text_list('关联工作树（读取当前记录）', value.worktree_instance_ids, record_kind='worktree') }}
-    {{ text_list('工作树谱系', value.worktree_lineage_refs) }}
-    {{ text_list('依赖工作线', value.dependency_workstream_ids) }}
-    {{ text_list('执行通道', value.execution_lane_ids, record_kind='execution_lane') }}
-  </details>
-  <p class="reading-note">下方可查看当前关联的工作片段。</p>
-{% elif content.kind == 'capture_receipt' %}
-  <h2>采集覆盖凭证</h2>
-  <p>下表为执行通道的采集状态。</p>
-  <section class="semantic-section">
-    <h3>各维度状态</h3>
-    <dl>
-      {% for label, field in [
-        ('观察覆盖', 'coverage_level'), ('来源完整性', 'source_coverage'),
-        ('配对完整性', 'pairing_integrity'), ('内容完整性', 'payload_integrity'),
-        ('顺序完整性', 'ordering_integrity'), ('准入失败可观察性', 'admission_failure_observability'),
-        ('身份强度', 'identity_strength')
-      ] %}<div><dt>{{ label }}</dt><dd>{{ value[field] }}</dd></div>{% endfor %}
-    </dl>
-    <p>可见 reasoning 类型：{{ value.reasoning_visibility|join('、') or '未记录任何类型' }}；此处不提供 reasoning/CoT 原文。</p>
-    <p>原生 exact-byte replay 标记：{{ value.exact_byte_replay }}；不单独据此宣称来源覆盖完整或提供字节重放。</p>
-  </section>
-  <section class="semantic-section">
-    <h3>结束与范围</h3>
-    <p>finalized：{{ value.finalized }} · 终止类型：{{ value.terminal_event_kind or '未记录' }}</p>
-    <p>delegation start：{{ value.delegation_start_seen }} · child session linked：{{ value.child_session_linked }}</p>
-    <p>parent session end：{{ value.parent_session_end_seen }} · lifecycle end：{{ value.lifecycle_end_seen }}</p>
-    <p>原序号范围：{{ value.first_sequence if value.first_sequence is not none else '未观测' }}
-      — {{ value.last_sequence if value.last_sequence is not none else '未观测' }}；来源水位：{{ value.import_watermark }}</p>
-    {% if value.finalization_reason %}<div class="memory-prose">{{ value.finalization_reason }}</div>{% endif %}
-    {% if value.sequence_gaps %}<h3>已记录序号缺口</h3><ul>{% for gap in value.sequence_gaps %}
-      <li>{{ gap.first_sequence }} — {{ gap.last_sequence }}</li>{% endfor %}</ul>{% endif %}
-  </section>
-  <details><summary>缺口、配对及内容处理的原始引用</summary>
-    <p>Gap／outage 引用会作为故障证据保留。不要仅凭引用是否存在重算完整性；各维度按这份凭证的原始判定显示。</p>
-    {{ text_list('捕获 gap marker', value.capture_gap_marker_refs) }}
-    {{ text_list('捕获 outage', value.capture_outage_interval_refs) }}
-    {{ text_list('未配对 tool call', value.unmatched_tool_call_ids) }}
-    {{ text_list('未配对 tool result', value.unmatched_tool_result_ids) }}
-    {{ text_list('截断', value.payload_truncations) }}
-    {{ text_list('脱敏', value.redaction_refs) }}
-    {{ text_list('损坏', value.corrupt_payload_refs) }}
-    {{ text_list('不支持的 record 类型', value.unsupported_record_types) }}
-  </details>
-  <details><summary>身份、manifest 与关闭证据</summary>
-    <p>所选凭证修订：{{ value.capture_receipt_revision_id }} · ExecutionLane：{{ value.execution_lane_id }}</p>
-    <button class="text-button" type="button" data-link-key="{{ value.execution_lane_id }}"
-      data-object="{{ value.execution_lane_id }}" data-kind="execution_lane">读取此通道当前修订</button>
-    <p>所选不可变凭证修订；不按时间、finalized 或本次打开详情就认定它是当前版本。后继判定不改写这份历史。</p>
-    <p>child session：{{ value.child_session_id or '未关联' }} · resolver version：{{ value.resolver_version }}</p>
-    {{ text_list('adapter manifest', value.adapter_manifest_ids) }}
-    {{ text_list('eligible event manifest', value.eligible_event_manifest_refs) }}
-    {{ text_list('来源修订', value.source_revision_refs) }}
-    {{ text_list('source-close watermark', value.source_close_watermark_refs) }}
-    {{ text_list('source-close reconciliation', value.source_close_reconciliation_refs) }}
-    {{ text_list('准入失败证据', value.admission_failure_evidence_refs) }}
-    {{ text_list('终止证据', value.termination_evidence_refs) }}
-    {{ text_list('来源关闭', value.source_closed_refs) }}
-    {{ text_list('liveness probe', value.liveness_probe_refs) }}
-  </details>
-  {% if value.predecessor_revision_id %}<button class="button" type="button"
-    data-link-key="{{ value.predecessor_revision_id }}" data-revision="{{ value.predecessor_revision_id }}"
-    data-object="{{ value.predecessor_revision_id }}" data-kind="capture_receipt">读取原前序凭证</button>{% endif %}
-{% elif content.kind in (
-  'execution_lane', 'attempt', 'competing_attempt_group', 'operation_burst', 'operation', 'host_occurrence', 'scope_effect',
-  'worktree', 'worktree_snapshot', 'work_artifact'
-) %}
-  {% include 'work_records.html' %}
-{% elif content.kind in ('experiment_run', 'result_evidence') %}
-  {% include 'research_records.html' %}
-{% elif content.kind in ('work_binding', 'worktree_transition', 'integration_event') %}
-  {% include 'work_lineage.html' %}
-{% elif content.kind == 'recovery_application' %}
-  {% include 'recovery_application.html' %}
-{% elif content.kind in ('recovery_capture_request', 'recovery_bundle') %}
-  {% include 'recovery_records.html' %}
-{% elif content.kind == 'segmentation_correction' %}
-  <h2>片段更正</h2>
-  <p>类型：{{ {
-    'split': '拆分', 'merge': '合并', 'retract': '撤回', 'relabel': '重新标注', 'capture_revision': '采集修订'
-  }.get(value.kind, value.kind) }}</p>
-  <p>更正修订：{{ value.correction_revision_id }} · 来源水位：{{ value.source_watermark }}</p>
-  {% if value.kind == 'capture_revision' %}
-  <p>片段保持原身份与关闭状态，只更新采集凭证；阶段、成员、采用和验证不变。</p>
-  {{ text_list('本次采集凭证', value.evidence_refs, record_kind='capture_receipt', exact_revision=true) }}
-  <button class="button" type="button" data-sources-open>读取此次更正前后的精确片段修订</button>
-  {% else %}
-  {{ text_list('更正证据引用', value.evidence_refs) }}
-  {{ text_list('来源片段（当前修订）', value.source_episode_ids, record_kind='work_episode') }}
-  {{ text_list('更正后的片段（当前修订）', value.replacement_episode_ids, record_kind='work_episode') }}
-  {% endif %}
-  {% if value.predecessor_revision_id %}
-  <button class="text-button" type="button" data-link-key="{{ value.predecessor_revision_id }}"
-    data-object="{{ value.predecessor_revision_id }}" data-revision="{{ value.predecessor_revision_id }}"
-    data-kind="segmentation_correction">读取前序更正</button>
-  {% endif %}
 {% elif content.kind == 'work_episode' %}
   <h2>工作片段</h2>
-  {{ phase_fields('片段目标', value.phase_contract, content.get('analysis_entry')) }}
-  {{ text_list('关联尝试（当前修订）', value.attempt_ids, record_kind='attempt') }}
-  {{ text_list('候选路线组（当前修订）', value.competing_attempt_group_ids, record_kind='competing_attempt_group') }}
-  {{ text_list('执行通道（当前修订）', value.execution_lane_ids, record_kind='execution_lane') }}
-  {{ text_list('操作片段（当前修订）', value.operation_burst_refs, record_kind='operation_burst') }}
+  <p class="muted">阶段：{{ value.phase_contract.phase_kind }} · {{ value.phase_contract.phase_label }}
+    · 生命周期：{{ value.lifecycle_status }} · 边界：{{ value.boundary_status }}</p>
+  <div class="memory-prose semantic-body">{{ value.phase_contract.local_goal }}</div>
   {{ text_list('未解决事项', value.open_loops) }}
-  <details><summary>原生状态、范围与水位</summary>
-    <p>生命周期：{{ value.lifecycle_status }} · 边界：{{ value.boundary_status }}</p>
-    <p>修订：{{ value.revision_id }} · 修订代数：{{ value.revision_generation }}</p>
-    <p>Task：{{ value.task_id }} · Workstream：{{ value.workstream_id }}</p>
-    <p>Repository：{{ value.repository_instance_id or '未归属' }} · Worktree：{{ value.worktree_instance_id or '未归属' }}</p>
-    {% for label, snapshot in [('进入快照', value.entry_worktree_snapshot_id), ('退出快照', value.exit_worktree_snapshot_id)] %}
-    <p>{{ label }}：{% if snapshot %}<button class="text-button" type="button" data-link-key="{{ snapshot }}"
-      data-object="{{ snapshot }}" data-revision="{{ snapshot }}" data-kind="worktree_snapshot">读取 {{ snapshot }}</button>
-      {% else %}未记录{% endif %}</p>
-    {% endfor %}
-    <p>来源水位：{{ value.source_watermark }} · 语义水位：{{ value.semantic_watermark }}
-      · 确认水位：{{ value.confirmation_watermark }} · 捕获水位：{{ value.capture_watermark }}</p>
-  </details>
-  <details><summary>结果、摘要和验证的原始引用</summary>
-    <p>这里只列已存引用；其内容与资格须在原记录中按权限查看。</p>
-    {{ text_list('语义摘要（确切修订）', value.semantic_digest_refs, record_kind='semantic_digest', exact_revision=true) }}
-    {{ text_list('采集覆盖凭证', value.capture_receipt_revision_ids, record_kind='capture_receipt', exact_revision=true) }}
-    {{ text_list('片段更正', value.segmentation_correction_refs, record_kind='segmentation_correction', exact_revision=true) }}
-    {{ text_list('已完成结果', value.completed_outcome_refs) }}
-    {{ text_list('已选结果', value.selected_outcome_refs) }}
-    {{ text_list('验证', value.verification_refs) }}
-    {{ text_list('失败', value.failure_refs) }}
-    {{ text_list('中断', value.interruption_refs) }}
-    {{ text_list('检查点（冻结记录）', value.checkpoint_refs, record_kind='work_checkpoint') }}
-  </details>
-{% elif content.kind == 'work_checkpoint' %}
-  <h2>工作检查点</h2>
-  <p>原因：{{ value.created_reason }} · 来源水位：{{ value.source_watermark }}</p>
-  <p>验证：{{ value.verifier_state }} · 待续接：{{ '是' if value.continuation_candidate else '否' }}</p>
-  <p>原片段：{{ value.episode_id }} · 冻结修订：{{ value.episode_revision_id }}</p>
-  <button class="text-button" type="button" data-link-key="{{ value.episode_id }}"
-    data-object="{{ value.episode_id }}" data-revision="{{ value.episode_revision_id }}" data-kind="work_episode">读取原片段修订</button>
-  {{ phase_fields('冻结的阶段合同', value.phase_contract) }}
-  {{ text_list('当时活跃的尝试（查看当前修订）', value.active_attempt_ids, record_kind='attempt') }}
-  <h3>冻结的尝试修订</h3>
-  <ul>{% for ref in value.attempt_revision_refs %}<li>
-    <button class="text-button" type="button" data-link-key="{{ ref.attempt_id }}"
-      data-object="{{ ref.attempt_id }}" data-revision="{{ ref.revision_id }}" data-kind="attempt">{{ ref.revision_id }}</button>
-  </li>{% endfor %}</ul>
-  {{ text_list('未解决事项', value.open_loops) }}
-  {{ text_list('验证引用', value.verifier_refs) }}
-  {% if value.current_worktree_snapshot_id %}
-    {{ text_list('冻结的工作树快照', [value.current_worktree_snapshot_id], record_kind='worktree_snapshot', exact_revision=true) }}
-  {% else %}<p>工作树快照：未记录</p>{% endif %}
-  <section class="semantic-section"><h3>检查点记录的待整理增量</h3>
-    <dl class="semantic-fields">
-      <dt>选中活动</dt><dd>{{ value.pending_delta_stats.selected_token_count }}</dd>
-      <dt>有效操作片段</dt><dd>{{ value.pending_delta_stats.meaningful_burst_count }}</dd>
-      <dt>高价值信号</dt><dd>{{ value.pending_delta_stats.high_value_signal_count }}</dd>
-    </dl>
-  </section>
-  {{ text_list('状态谱系', value.active_lineage_refs) }}
-  {{ text_list('采集凭证', value.capture_receipt_revision_ids, record_kind='capture_receipt', exact_revision=true) }}
-  {{ text_list('采集缺口', value.capture_gap_refs) }}
-  {{ text_list('采集中断', value.capture_outage_refs) }}
-  <p>算法版本：{{ value.algorithm_revision }}</p>
+  {{ text_list('主要对象', value.phase_contract.primary_targets) }}
+  {% if value.semantic_digest_refs %}
+  {{ text_list('语义摘要（确切修订）', value.semantic_digest_refs, record_kind='semantic_digest', exact_revision=true) }}
+  {% endif %}
 {% elif content.kind == 'digest' %}
   <h2>{{ '会话摘要' if value.get('source_target') else '工作摘要' }}</h2>
   <p class="muted">{{ {
@@ -396,22 +194,11 @@
     data-revision="{{ value.atom_revision_id }}" data-kind="atom_revision">读取原 Atom 正文</button>
   <details><summary>规则范围、支持与授权</summary>
     <h3>已存范围</h3><pre>{{ value.scope_identity|pretty }}</pre>
-    {{ text_list('支持合同', [value.support_contract_ref], record_kind='global_support_contract', exact_revision=true) }}
+    {% if value.support_contract_ref %}<p>支持合同：<code>{{ value.support_contract_ref|short_ref }}</code></p>{% endif %}
     {{ text_list('授权修订', value.authorization_revision_refs) }}
-    <p>产生此记录的接受审计：{{ exact_work_link('revision_proposal_revision', value.created_by_acceptance_ref) }}</p>
+    <p>产生此记录的接受审计：<code title="{{ value.created_by_acceptance_ref }}">{{ value.created_by_acceptance_ref|short_ref }}</code></p>
     {% if value.supersedes_membership_revision_id %}<p>替代的 membership：{{ value.supersedes_membership_revision_id }}</p>{% endif %}
   </details>
-{% endif %}
-{% if content.kind in ('task', 'workstream', 'work_episode', 'attempt', 'operation_burst', 'operation') %}
-{% set previous = value.predecessor_revision_id|default(none) %}
-{% if content.kind == 'operation' and value.previous_operation_revision is not none %}
-  {% set previous = value.operation_id ~ '@' ~ value.previous_operation_revision %}
-{% endif %}
-{% if previous %}
-<button class="button" type="button" data-work-previous data-link-key="{{ item.object_ref }}"
-  data-object="{{ item.object_ref }}" data-revision="{{ previous }}"
-  data-kind="{{ item.object_kind }}">读取前一修订</button>
-{% endif %}
 {% endif %}
 </div>
 {% endif %}

@@ -145,29 +145,4 @@
     <ul id="export-selection-list" class="system-list"></ul>
     <div id="export-result" class="muted" role="status"></div>
   </section>
-
-  <section class="system-card">
-    <details class="compact-meta">
-      <summary>按请求 ID 跨会话回查管理命令（高级）</summary>
-      <form id="mgmt-outcome-form" class="system-actions" autocomplete="off">
-        <input id="mgmt-request-id" type="text" maxlength="36" placeholder="原 request_id (UUIDv7)" required />
-        <select id="mgmt-kind" aria-label="回查操作类型">
-          <option value="create_backup">创建备份</option>
-          <option value="verify_backup">校验备份</option>
-          <option value="collect_garbage">孤儿 GC</option>
-          <option value="config_reload">配置写入/重载</option>
-          <option value="session_import">来源导入/撤权</option>
-          <option value="repository_access">仓库权限调整</option>
-          <option value="forget_object">遗忘对象</option>
-          <option value="purge_repository">仓库清空</option>
-          <option value="recovery">显式工作恢复</option>
-        </select>
-        <input id="mgmt-target-a" type="text" maxlength="512" placeholder="主参数" />
-        <input id="mgmt-target-b" type="text" maxlength="512" placeholder="辅助参数" />
-        <input id="mgmt-target-c" type="text" maxlength="128" placeholder="版本/代数" />
-        <button type="submit" class="button">只读回查</button>
-      </form>
-      <p id="mgmt-outcome-status" class="muted" role="status"></p>
-    </details>
-  </section>
 </div>

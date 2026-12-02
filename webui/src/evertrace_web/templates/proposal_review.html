@@ -53,7 +53,7 @@
       <p>范围为 Global。确认只会新建全局 Atom 和支持合同，不会改变来源 Atom 的范围或将其纳入 Core。</p>
     {% endif %}
     {% if support_repair %}
-      <p>按所选校验 {{ exact_work_link('global_support_validation', proposal.evidence_refs[0]) }} 换证。
+      <p>按所选校验 <code>{{ proposal.evidence_refs[0]|short_ref }}</code> 换证。
         {% if procedure_repair %}接受会在同一 Procedure 下发布新修订和新合同；原步骤和直接证据不改，新修订从试用起步。
         {% else %}接受会发布同一 Atom 的新修订和新支持合同，保留原正文与历史，并让直接依赖旧修订的合同重新校验。{% endif %}</p>
       {{ text_list('将采用的精确支持修订', change.draft.support_revision_refs if procedure_repair else change.draft.supports_revision_refs,
@@ -62,7 +62,7 @@
     {% if payload.kind == 'atom' and summary.operation == 'deprecate' %}
       <h4>弃用理由</h4><div class="memory-prose semantic-body">{{ change.reason }}</div>
       {% if acceptance_request_id %}
-        <p>依据所选支持校验：{{ exact_work_link('global_support_validation', proposal.evidence_refs[0]) }}。</p>
+        <p>依据所选支持校验：<code>{{ proposal.evidence_refs[0]|short_ref }}</code>。</p>
         <p>确认后目标只追加弃用后继；原正文和授权不改，依赖它的支持合同进入重新校验。</p>
       {% endif %}
     {% elif payload.kind == 'atom' %}

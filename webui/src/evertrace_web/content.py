@@ -102,32 +102,18 @@ async def read_source_content(backend, reference, frontier, revision, after=None
     return {"kind": "content", "content": content}
 
 
-DETAIL_KINDS = {"atom_revision": "atom", "procedure_revision": "procedure", "core_membership": "core_membership",
-                "semantic_digest": "digest", "revision_proposal_revision": "proposal",
-                "work_episode": "work_episode", "work_checkpoint": "work_checkpoint",
-                "execution_lane": "execution_lane", "capture_receipt": "capture_receipt",
-                "segmentation_correction": "segmentation_correction",
-                "task": "task", "workstream": "workstream", "competing_attempt_group": "competing_attempt_group",
-                "attempt": "attempt", "operation_burst": "operation_burst", "operation": "operation",
-                "host_occurrence": "host_occurrence", "scope_effect": "scope_effect",
-                "worktree": "worktree", "worktree_snapshot": "worktree_snapshot",
-                "work_binding": "work_binding", "worktree_transition": "worktree_transition", "integration_event": "integration_event",
-                "recovery_capture_request": "recovery_capture_request", "recovery_bundle": "recovery_bundle",
-                "recovery_application_revision": "recovery_application",
-                "work_artifact": "work_artifact", "experiment_run": "experiment_run", "result_evidence": "result_evidence",
-                "recall_need": "recall_need", "procedure_usage_revision": "procedure_usage",
-                "procedure_negative_evidence": "procedure_negative", "procedure_negative_review": "procedure_negative_review",
-                "procedure_context_effect": "procedure_effect", "global_support_contract": "support_contract",
-                "global_support_validation": "support_validation"}
-NATIVE_DETAIL_KINDS = {"task", "workstream", "work_episode", "work_checkpoint",
-                     "execution_lane", "capture_receipt", "segmentation_correction",
-                     "attempt", "competing_attempt_group", "operation_burst", "operation",
-                     "host_occurrence", "scope_effect", "worktree", "worktree_snapshot",
-                     "work_binding", "worktree_transition", "integration_event",
-                     "recovery_capture_request", "recovery_bundle", "recovery_application_revision",
-                     "work_artifact", "experiment_run", "result_evidence", "recall_need",
-                     "procedure_usage_revision", "procedure_negative_evidence", "procedure_negative_review", "procedure_context_effect",
-                     "global_support_contract", "global_support_validation"}
+DETAIL_KINDS = {
+    "atom_revision": "atom",
+    "procedure_revision": "procedure",
+    "core_membership": "core_membership",
+    "semantic_digest": "digest",
+    "revision_proposal_revision": "proposal",
+    "work_episode": "work_episode",
+    "procedure_negative_evidence": "procedure_negative",
+    "procedure_negative_review": "procedure_negative_review",
+}
+NATIVE_DETAIL_KINDS = {"work_episode", "procedure_negative_evidence", "procedure_negative_review"}
+OPENABLE_DETAIL_KINDS = set(DETAIL_KINDS) | {"source_receipt", "source_observation"}
 
 
 async def read_record_detail(backend, reference, frontier, revision, object_kind, *, data_identity=None):
@@ -140,9 +126,6 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
     meta = reply["page"]
     if meta["state"]["frontier"] < frontier:
         return {"kind": "conflict"}
-    marker = {"recall_need":"current_recall", "procedure_context_effect":"current_procedure_effect"}.get(object_kind)
-    if marker and meta["content_state"] == "ready" and (meta["info"] or {}).get("kind") != marker:
-        raise BackendError("invalid_read_response")
     row = meta["metadata"]
     if row is None:
         return {"kind": "detail", "items": []}
@@ -157,9 +140,6 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
             "procedure_revision": 128 * 1024,
             "revision_proposal_revision": 128 * 1024,
             "semantic_digest": 128 * 1024,
-            "recovery_bundle": 64 * 1024,
-            "recovery_application_revision": 64 * 1024,
-            "experiment_run": 512 * 1024,
         }.get(object_kind, _LIMIT)
         encoded = bytearray()
         try:
@@ -211,16 +191,6 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
         "object_ref": row["object_id"], "revision_ref": revision, "state": state,
         "preview": None, "original_bytes": total,
         "content": {"kind": DETAIL_KINDS[object_kind], "value": record} if record is not None else None}
-    if object_kind == "recall_need" and record is not None:
-        detail["content"].update({"ledger_event_seq": selection["source_event_seq"],
-            "need_hash": bytes(record["recall_need_hash"]).hex(), "plan_fingerprint": bytes(record["recall_plan_fingerprint"]).hex(),
-            "matched_contracts": [bytes(value).hex() for value in record["matched_contract_ids"]]})
-    if object_kind == "work_episode" and record is not None and final["info"].get("analysis_entry"):
-        detail["content"]["analysis_entry"] = final["info"]["analysis_entry"]
-    if object_kind == "procedure_context_effect" and record is not None:
-        detail["content"]["context_hash"] = bytes(record["context_fingerprint_hash"]).hex()
-    if object_kind == "work_artifact" and record is not None:
-        detail["payload_source"] = final["info"]["source"]
     item = {**row, "stable_key": row["row_id"], "object_ref": row["object_id"], "revision_ref": revision,
             "semantic_detail": detail, "proposal": None}
     return {"kind": "detail", "items": [item], "read_boundary": (final["state"]["frontier"], identity)}
@@ -349,14 +319,6 @@ async def read_record_content(backend, reference, frontier, revision, representa
         or current["state"]["data_identity"] != identity):
         return {"kind": "conflict"}
     content = _unavailable(current, reference, revision, representation)["content"]
-    if info["kind"] == "current_recall":
-        content.update({"recall_snapshot": True, "ledger_event_seq": selection["source_event_seq"]})
-    if info["kind"] == "current_procedure_effect":
-        content.update({"current_effect":True, "projection_watermark":selection["source_event_seq"]})
-    if representation == "text" and info["kind"] == "artifact":
-        content["artifact_payload"] = True
-        if info["source"] is not None:
-            content["source_ref"] = info["source"]["observation_ref"]
     content.update({"text": text, "total_bytes": total, "range_start": start, "range_end": end,
         "previous_cursor": _record_cursor(reference, revision, representation, identity, selection, start, True) if start else None,
         "next_cursor": _record_cursor(reference, revision, representation, identity, selection, end, False) if end < total else None})

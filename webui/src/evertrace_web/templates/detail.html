@@ -8,50 +8,27 @@
 {% from 'source_time.html' import source_time %}
 {% from 'procedure_usage_page.html' import procedure_usage_page %}
 {% set source_context = item.get('source_context') %}
-{% set research = item.object_kind in ('experiment_run', 'result_evidence') %}
-{% set typed_fact = item.object_kind in (
-  'procedure_context_effect', 'global_support_contract', 'global_support_validation', 'recovery_application_revision',
-  'work_binding', 'worktree_transition', 'integration_event', 'competing_attempt_group'
-) %}
 <div class="detail-title">
-  {% if not research and not typed_fact %}<div class="badges">
+  <div class="badges">
     {% for label, field in [
       ('真值', 'epistemic'), ('来源', 'authority'), ('状态', 'lifecycle'),
       ('发布', 'publication_state'), ('支持', 'support_state')
-    ] if item[field] %}<span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span>{% endfor %}
-  </div>{% endif %}
+    ] if item.get(field) %}<span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span>{% endfor %}
+  </div>
   <p class="muted" title="{{ item.revision_ref or item.object_ref }}">
     {{ item.object_kind|zh_enum }} · {{ (item.revision_ref or item.object_ref)|short_ref }}
   </p>
-  {% if item.object_kind in ('task', 'workstream') %}
-  <p class="reading-note">当前固定读取此修订。</p>
-  {% endif %}
 </div>
 {% if not detail %}
   {% if item.object_kind not in ('source_receipt', 'source_observation') %}
   <p>此类正文尚未展开；元数据可见不代表正文已获许可。</p>
   {% endif %}
-
 {% elif detail.state != 'ready' %}
   <p>正文状态：{{ detail.state }}。
-    {% if detail.state == 'too_large' and (research or item.object_kind == 'work_artifact') %}
-    这份记录超出展示预算，没有返回不完整结构或用其他修订代替。
-    {% elif detail.state == 'too_large' %}
-    {{ '凭证结构' if item.object_kind in ('capture_receipt', 'capture_receipt_revision') else '语义结构' }}共 {{ detail.original_bytes }} 字节，可按下方按钮分段读取。
+    {% if detail.state == 'too_large' %}
+    语义结构共 {{ detail.original_bytes }} 字节，可按下方按钮分段读取。
     {% else %}未用空正文或当前版本代替。{% endif %}
   </p>
-  {% if item.get('current_support_summary') %}
-    {% from 'semantic_content.html' import exact_work_link %}
-    {% set support = item.current_support_summary %}
-    <section data-current-contract>
-      <h3>此合同的当前校验</h3>
-      <p>事件 {{ support.validation_revision }} · generation {{ support.dependency_generation }} ·
-        状态 <strong data-support-current>valid</strong> ·
-        本合同来源{{ '已降级' if support.provenance_degraded else '未降级' }}。</p>
-      <p>下列是当前授权的存活支持；不展示已忘引用，也不替代不可读的原合同或事件正文。</p>
-      <ul>{% for ref in support.surviving_support_refs %}<li>{{ exact_work_link('atom_revision', ref) }}</li>{% endfor %}</ul>
-    </section>
-  {% endif %}
 {% else %}
   {% if detail.content.kind == 'proposal' %}
     {% with proposal=detail.content.value %}{% include 'proposal_history.html' %}{% endwith %}
@@ -64,8 +41,7 @@
     <details data-atom-correction>
       <summary>提出内容修正</summary>
       <p>基准 {{ atom.revision_id }}；沿用原范围与条件。提交只保存你的原文和待审提案，不会立即改写记忆。</p>
-      <label>修正正文 <textarea name="text" required rows="6">
-{{ atom.value.text }}</textarea></label>
+      <label>修正正文 <textarea name="text" required rows="6">{{ atom.value.text }}</textarea></label>
       <label>主体 <input name="subject" required value="{{ atom.value.subject }}"></label>
       <label>关系 <input name="predicate" required value="{{ atom.value.predicate }}"></label>
       <label>对象 <input name="object" value="{{ atom.value.object if atom.value.object is not none else '' }}"></label>
@@ -76,15 +52,9 @@
   {% endif %}
 {% endif %}
 {% if item.object_kind == 'procedure_revision' and detail and detail.state in ('ready', 'too_large') %}
-{{ procedure_usage_page(procedure_usage, frontier, usage_continuing, loaded=usage_loaded) }}
-{% endif %}
-{% if item.object_kind == 'recall_need' and detail and detail.state == 'ready' %}
-<div class="recall-trace-bar">
-  <label class="inline-field">request ID（可选）
-    <input id="recall-trace-request" type="text" maxlength="512" autocomplete="off" placeholder="原请求 ID，可留空">
-  </label>
-  <button class="button" type="button" data-content-open="recall_trace">读取原账本轨迹</button>
-</div>
+{{ procedure_usage_page(
+  procedure_usage, frontier, usage_continuing, loaded=usage_loaded, item=item, negatives=procedure_negatives
+) }}
 {% endif %}
 {% if evidence %}
 <section class="source-reading">
@@ -125,45 +95,23 @@
   {% if evidence %}
   <button class="button" type="button" data-content-open="source_text">分段读取完整归档</button>
   {% endif %}
-  {% if detail and detail.state in ('ready', 'too_large') and not research and item.object_kind != 'work_artifact' %}
+  {% if detail and detail.state in ('ready', 'too_large') %}
     {% if item.object_kind == 'atom_revision' %}
     <button class="button" type="button" data-content-open="text">分段读取完整正文</button>
+    {% elif item.object_kind == 'work_episode' %}
+    <button class="button" type="button" data-content-open="text">读取目标与未解决事项文本</button>
     {% endif %}
-    <button class="button" type="button" data-content-open="semantic_json">
-      {{ '分段读取账本快照结构' if item.object_kind == 'recall_need' else
-         '分段读取完整采集覆盖凭证' if item.object_kind in ('capture_receipt', 'capture_receipt_revision') else '分段读取完整语义结构' }}
-    </button>
+    <button class="button" type="button" data-content-open="semantic_json">分段读取完整语义结构</button>
   {% endif %}
-  {% if item.object_kind in ('task', 'workstream', 'work_episode') %}
-  <button class="button" type="button" data-content-open="text">
-    {{ '读取目标与未解决事项文本' if item.object_kind == 'work_episode' else '分段读取完整目标文本' }}
-  </button>
-  {% endif %}
-  {% if item.object_kind in (
-    'atom_revision', 'procedure_revision', 'core_membership', 'revision_proposal_revision',
-    'semantic_digest', 'source_receipt', 'source_observation', 'work_episode', 'work_checkpoint',
-    'attempt', 'competing_attempt_group', 'operation_burst', 'operation', 'task', 'workstream', 'host_occurrence', 'scope_effect',
-    'execution_lane', 'capture_receipt',
-    'worktree', 'worktree_snapshot', 'work_binding', 'worktree_transition', 'integration_event',
-    'recovery_capture_request', 'recovery_bundle', 'recovery_application_revision', 'work_artifact',
-    'experiment_run', 'result_evidence', 'procedure_usage_revision', 'procedure_negative_evidence',
-    'procedure_negative_review', 'procedure_context_effect', 'global_support_contract', 'global_support_validation'
-  ) %}<button class="button" type="button" data-sources-open>查看来源与直接关联</button>{% endif %}
+  <button class="button" type="button" data-sources-open>查看来源与直接关联</button>
   {% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership', 'revision_proposal_revision', 'semantic_digest') %}
-  <button class="button" type="button" data-compare-base>设为比较左侧</button>
   <button class="button" type="button" data-revisions-open>查看此对象的修订历史</button>
   {% endif %}
-  {% if item.object_kind not in ('capture_receipt', 'capture_receipt_revision') %}
   <button class="button" type="button" data-export-add data-export-ref="{{ item.object_ref or item.stable_key }}"
     data-export-rev="{{ item.revision_ref or '' }}">加入导出</button>
-  {% endif %}
-  {% if mark_new_request_id and item.object_kind == 'attempt' and detail.state == 'ready' %}
-  <button type="button" class="button" data-submit-mark-new-attempt data-revision="{{ item.revision_ref }}"
-    data-frontier="{{ mark_new_frontier }}" data-request-id="{{ mark_new_request_id }}">标为新尝试</button>
-  {% endif %}
   {% if suspend_request_id and item.object_kind == 'procedure_revision' and detail.state == 'ready' %}
   <button type="button" class="button button-danger" data-submit-procedure-suspend data-revision="{{ item.revision_ref }}"
-    data-frontier="{{ suspend_frontier }}" data-request-id="{{ suspend_request_id }}">停用此 Procedure</button>
+    data-frontier="{{ suspend_frontier }}" data-request-id="{{ suspend_request_id }}">停用此方法</button>
   {% endif %}
   {% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership') and item.object_ref %}
   <button class="button button-danger" type="button" data-forget-preview

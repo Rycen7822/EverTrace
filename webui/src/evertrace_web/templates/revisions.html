@@ -23,8 +23,6 @@
         · 支持：{{ (item.support_state|zh_enum) if item.support_state else '未提供' }}
       </p>
     </button>
-    <button class="button button-sm" type="button" data-compare-key="{{ item.stable_key }}"
-      data-revision="{{ item.revision_ref }}" disabled>与固定左侧比较</button>
   </div>
   {% else %}<p class="muted">这一页没有可列出的修订；没有用当前版本补位。</p>{% endfor %}
   <div class="chunk-controls">

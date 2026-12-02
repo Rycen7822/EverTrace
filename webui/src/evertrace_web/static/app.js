@@ -24,8 +24,6 @@ const state = {
   content: null,
   revisions: null,
   links: null,
-  comparison: null,
-  compareBase: null,
   acceptance: null,
   controller: null,
   exportSelections: [],
@@ -85,17 +83,12 @@ function closed(text, broadcast = false) {
   sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
   $("source-session").value = "";
   $("source-record-id").value = "";
-  $("work-record-id").value = "";
-  $("work-record-revision").value = "";
   $("source-unassigned").checked = false;
   cancel();
   clear();
-  state.comparison = null;
-  state.compareBase = null;
   state.links = null;
   state.acceptance = null;
   showAcceptanceReceipt();
-  resetProposalLookup();
   clearInterval(poller);
   poller = null;
   state.csrf = null;
@@ -211,135 +204,14 @@ function renderEmpty(target, title, desc = "") {
   target.replaceChildren(box);
 }
 function navigationControls() {
-  for (const button of $("detail-body").querySelectorAll("[data-result-compare]"))
-    button.disabled = state.compareBase?.kind !== "result_evidence";
   for (const button of $("detail-body").querySelectorAll("[data-nav-back]")) {
     const previous = state.selected?.path?.at(-1);
     button.hidden = !previous;
     if (previous?.search) button.textContent = "返回搜索结果";
   }
-  for (const button of $("detail-body").querySelectorAll("[data-compare-key]"))
-    button.disabled =
-      !state.compareBase ||
-      state.compareBase.object !== state.selected?.object ||
-      state.compareBase.kind !== state.selected?.kind;
-}
-async function readComparison(comparison, controller, scroll = 0) {
-  const frontier = comparison.after ? comparison.frontier : state.frontier;
-  const result = await api(
-    "read",
-    { kind: comparison.research ? "research_compare" : "compare", query: comparison.query, after: comparison.after, frontier },
-    controller.signal,
-  );
-  if (state.controller !== controller || document.hidden) return;
-  if (result.conflict) {
-    state.comparison = { query: comparison.query, after: null, frontier: null, research: comparison.research === true };
-    $("detail-ref").textContent = "";
-    fragmentInto(
-      $("detail-body"),
-      `<p>比较水位有更新；没有混入另一份结果。</p>
-      <button class="button" type="button" data-compare-first>从头读取对照</button>
-      <button class="button" type="button" data-nav-back hidden>返回上一页</button>`,
-    );
-    navigationControls();
-    return;
-  }
-  fragmentInto($("detail-body"), result.html);
-  navigationControls();
-  $("detail-body").scrollTop = scroll;
-  state.comparison = {
-    query: comparison.query,
-    after: comparison.after,
-    frontier: result.frontier,
-    next: result.next_cursor,
-    research: comparison.research === true,
-  };
-  const next = $("detail-body").querySelector("[data-compare-next]");
-  if (next) next.disabled = !result.next_cursor;
-  if (comparison.research) notice("");
-  $("detail-ref").textContent =
-    result.status === "ready"
-      ? comparison.query.left.revision_ref + " / " + comparison.query.right.revision_ref
-      : "";
-}
-async function openComparisonPage(after = null) {
-  if (!state.comparison || !state.active || document.hidden) return;
-  cancel();
-  const controller = new AbortController();
-  state.controller = controller;
-  const comparison = { ...state.comparison, after };
-  state.comparison = comparison;
-  $("detail-body").replaceChildren();
-  $("detail-ref").textContent = "";
-  try {
-    await readComparison(comparison, controller);
-  } catch {
-    if (state.controller === controller && !controller.signal.aborted) {
-      clear();
-      notice("比较读取失败，旧字段和计数已清除。");
-    }
-  } finally {
-    if (state.controller === controller) state.controller = null;
-  }
-}
-function compareResult(button, pin) {
-  const current = { key: button.dataset.resultBase || button.dataset.resultCompare,
-    revision: button.dataset.revision, object: button.dataset.object, kind: "result_evidence" };
-  if (pin) {
-    state.compareBase = current;
-    navigationControls();
-    notice("已固定左侧结果，请打开另一份结果对照。");
-    return;
-  }
-  const left = state.compareBase;
-  if (left?.kind !== "result_evidence") return;
-  const query = { left: { stable_key: left.key, revision_ref: left.revision },
-    right: { stable_key: current.key, revision_ref: current.revision } };
-  followRecord(current, { comparison: { query, after: null, frontier: state.frontier, research: true } });
-}
-function pinComparison() {
-  const item = state.selected;
-  if (!item?.revision) return;
-  state.compareBase = {
-    key: item.key,
-    revision: item.revision,
-    object: item.object,
-    kind: item.kind,
-  };
-  navigationControls();
-  notice("已固定左侧；请在此对象的历史中选择右侧修订。");
-}
-function compareRevision(button) {
-  const left = state.compareBase,
-    current = state.selected;
-  if (!left || !current || left.object !== current.object || left.kind !== current.kind) return;
-  const right = {
-    key: button.dataset.compareKey,
-    revision: button.dataset.revision,
-    object: current.object,
-    kind: current.kind,
-  };
-  const query = {
-    left: { stable_key: left.key, revision_ref: left.revision },
-    right: { stable_key: right.key, revision_ref: right.revision },
-  };
-  followRecord(right, { comparison: { query, after: null, frontier: state.frontier } });
-}
-function readComparisonSide(side) {
-  const reference = state.comparison?.query[side];
-  if (!reference) return;
-  followRecord(
-    {
-      key: reference.stable_key,
-      revision: reference.revision_ref,
-      object: state.selected.object,
-      kind: state.selected.kind,
-    },
-    { content: { representation: "semantic_json", after: null } },
-  );
 }
 
-const detailDraftForms = ["[data-atom-correction]", "[data-support-replacement]", "[data-support-deprecation]"];
+const detailDraftForms = ["[data-atom-correction]"];
 const openDetailDrafts = detailDraftForms.map((selector) => `${selector}[open]`).join(", ");
 const waitingCondition = "[data-proposal-waiting]";
 function renderDetailDraft(body, html) {
@@ -575,50 +447,38 @@ const reviewCoordinates = ["proposal_id", "revision", "frontier", "review_digest
 const proposalOperations = {
   acceptance: ["接受提案", reviewCoordinates], disposition: ["延期 / 拒绝", [...reviewCoordinates, "decision"]],
   creation: ["提交新建提案", ["scope"]], correction: ["提交修正提案", ["atom_id", "base_revision_id"]],
-  "support-replace": ["提交换证提案", ["validation_revision", "frontier", "support_revisions"]],
-  "support-deprecate": ["提交弃用提案", ["validation_revision", "frontier"]],
-  "procedure-suspend": ["停用 Procedure", ["revision", "frontier"]],
+  "procedure-suspend": ["停用方法", ["revision", "frontier"]],
   "negative-revision": ["请求修订", ["negative_evidence_id", "review_revision", "frontier"]],
   "negative-review": ["负面证据复核", ["negative_evidence_id", "review_revision", "frontier", "decision"]],
-  "mark-new-attempt": ["标为新尝试", ["revision", "frontier"]],
-  "resolve-competing": ["选择竞争路线", ["group_revision", "attempt_id", "frontier"]],
 };
 function proposalOperation(receipt) {
   if (receipt.operation) return receipt.operation;
   if (receipt.procedureSuspend) return "procedure-suspend";
-  return receipt.supportAction ? `support-${receipt.supportAction}`
-    : receipt.authoring || (receipt.input.decision ? "disposition" : "acceptance");
+  return receipt.authoring || (receipt.input.decision ? "disposition" : "acceptance");
 }
 function proposalActionPath(operation) {
-  if (["procedure-suspend", "negative-revision", "negative-review", "mark-new-attempt", "resolve-competing"].includes(operation))
+  if (["procedure-suspend", "negative-revision", "negative-review"].includes(operation))
     return operation;
   return `proposal-${operation === "acceptance" ? "accept" : operation}`;
-}
-function proposalResultPath(operation) {
-  return `${operation === "acceptance" ? "proposal-acceptance" : proposalActionPath(operation)}-result`;
 }
 function acceptanceResultText({ status, input, result, reauthorize }, operation) {
   const applied = {
     acceptance: reauthorize ? "已再授权为新记录，原删除不变。" : "已接受。",
     disposition: input.decision?.kind === "defer" ? "已延期。" : "已拒绝。",
     creation: "已提交新建提案；请前往审核。", correction: "已提交修正提案；请前往审核。",
-    "support-replace": "已提交替换提案；资产和支持状态未改。",
-    "support-deprecate": "已提交弃用提案；资产和支持状态未改。",
-    "procedure-suspend": "已停用此 Procedure 修订。正文、支持合同与历史不变。",
-    "negative-revision": "已提交待审修订提案。Procedure 和负面证据未改。",
+    "procedure-suspend": "已停用此方法修订。正文、支持合同与历史不变。",
+    "negative-revision": "已提交待审修订提案。方法与负面证据未改。",
     "negative-review": ({
       resolve_as_ineffective: "已确认这次使用未达到预期效果。", dismiss_attribution: "已驳回归因。",
-      confirm_harm: "已确认伤害并停用该 Procedure 修订。",
+      confirm_harm: "已确认伤害并停用该方法修订。",
     })[input.decision],
-    "mark-new-attempt": "已创建待执行的新尝试。原尝试未改。",
-    "resolve-competing": "已记录选定的路线，未执行合入或验收。",
   };
   return ({
-    pending: "正在核对审核结果…", applied: applied[operation], no_delta: "此请求已处理；没有再次写入。",
+    pending: "正在提交审核操作…", applied: applied[operation], no_delta: "此请求已处理；没有再次写入。",
     conflict: "目标或水位有变化；本请求未应用。",
     unavailable: "当前目标不具备此网页操作的条件；本请求未应用。",
-    unknown: "结果未知；不会自动重试。请只查原请求。",
-  }[status] || "结果未知；不会自动重试。") + " 请求：" + input.request_id
+    unknown: "结果未知；请刷新核对当前状态，不会自动重试。",
+  }[status] || "结果未知；请刷新核对当前状态。") + " 请求：" + input.request_id
     + (result?.current_revision_ref ? (operation === "procedure-suspend" ? " 状态事件：" : " 后继修订：")
         + result.current_revision_ref : "")
     + (result?.audit_event_ref ? " 审计事件：" + result.audit_event_ref : "");
@@ -626,21 +486,13 @@ function acceptanceResultText({ status, input, result, reauthorize }, operation)
 function showAcceptanceReceipt() {
   const receipt = state.acceptance;
   $("acceptance-receipt").hidden = !receipt;
-  $("acceptance-lookup").hidden = receipt?.status !== "unknown";
-  const coordinates = $("acceptance-coordinates");
   const operation = receipt && proposalOperation(receipt);
-  $("acceptance-open-competing").hidden = !(operation === "resolve-competing"
-    && receipt.status === "applied" && receipt.result?.current_revision_ref);
-  coordinates.hidden = !receipt || !["pending", "applied", "no_delta", "unknown"].includes(receipt.status);
-  if (coordinates.hidden) coordinates.open = false;
-  $("acceptance-operation").textContent = coordinates.hidden ? "" : proposalOperations[operation][0];
-  $("acceptance-query").value = coordinates.hidden ? "" : JSON.stringify(receipt.input);
   $("acceptance-status").textContent = receipt ? acceptanceResultText(receipt, operation) : "";
 }
-async function resolveAcceptance(receipt, lookup) {
+async function resolveAcceptance(receipt) {
   const input = receipt.input;
   const operation = proposalOperation(receipt);
-  const path = lookup ? proposalResultPath(operation) : proposalActionPath(operation);
+  const path = proposalActionPath(operation);
   const [, fields] = proposalOperations[operation];
   receipt.input = Object.fromEntries(["request_id", ...fields].map((key) => [key, input[key]]));
   receipt.status = "pending";
@@ -652,47 +504,9 @@ async function resolveAcceptance(receipt, lookup) {
     receipt.status = "unknown";
   } finally {
     if (state.acceptance === receipt) showAcceptanceReceipt();
+    if (state.active && ["applied", "no_delta"].includes(receipt.status)) void refresh();
   }
 }
-const proposalResultForm = $("proposal-result-form");
-for (const [operation, [label]] of Object.entries(proposalOperations)) {
-  proposalResultForm.elements.operation.add(new Option(label, operation));
-}
-function resetProposalLookup() {
-  proposalResultForm.reset();
-  $("proposal-result-status").textContent = "";
-  $("proposal-result-lookup").open = false;
-}
-proposalResultForm.onsubmit = async (event) => {
-  event.preventDefault();
-  if (!state.active || document.hidden || state.route !== "review") return;
-  const { operation, coordinates } = proposalResultForm.elements;
-  const kind = operation.value;
-  if (!Object.hasOwn(proposalOperations, kind)) return;
-  const output = $("proposal-result-status");
-  cancel();
-  output.textContent = "";
-  let input;
-  try {
-    input = JSON.parse(coordinates.value);
-    if (typeof input?.request_id !== "string") throw new Error("invalid request");
-  } catch {
-    output.textContent = "请粘贴原回执的完整回查坐标。";
-    return;
-  }
-  const controller = new AbortController();
-  state.controller = controller;
-  try {
-    const result = await api(proposalResultPath(kind), input, controller.signal, { keepSessionOnDisconnect: true });
-    if (state.controller === controller && !document.hidden) {
-      output.textContent = acceptanceResultText({ status: result.status, result, input }, kind);
-    }
-  } catch {
-    if (state.controller === controller && !document.hidden) output.textContent = "无法回查，请核对原操作和坐标；没有重提。";
-  } finally {
-    if (state.controller === controller) state.controller = null;
-  }
-};
 function actOnProposal(button) {
   const { proposalId, revision, frontier, reviewDigest, requestId, proposalDisposition } = button.dataset;
   if (document.hidden || !state.active || proposalId !== state.selected?.object || revision !== state.selected?.revision) return;
@@ -763,78 +577,25 @@ function submitProcedureSuspend(button) {
   const { revision, frontier, requestId } = button.dataset;
   if (!state.active || document.hidden || state.selected?.kind !== "procedure_revision" || state.selected.revision !== revision
       || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  if (!window.confirm(`停用 Procedure 修订 ${revision}？它将退出普通路由。正文、支持合同与历史保留。`)) return;
+  if (!window.confirm(`停用方法修订 ${revision}？它将退出普通路由。正文、支持合同与历史保留。`)) return;
   sendProposalAction({ procedureSuspend: true, input: { request_id: requestId, revision, frontier } });
 }
-function submitMarkNewAttempt(button) {
-  const { revision, frontier, requestId } = button.dataset;
-  if (!state.active || document.hidden || state.selected?.kind !== "attempt" || state.selected.revision !== revision
-      || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  if (!window.confirm("创建一个待执行的新尝试？原尝试及其中断记录会保留。")) return;
-  sendProposalAction({ operation: "mark-new-attempt", input: { request_id: requestId, revision, frontier } });
-}
-function submitCompeting(button) {
-  const { revision, frontier, requestId } = button.dataset;
-  if (!state.active || document.hidden || state.selected?.kind !== "competing_attempt_group"
-      || state.selected.revision !== revision || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  const choice = button.closest("[data-competing-selection]").querySelector("[data-competing-choice]");
-  if (!choice.value) {
-    choice.focus();
-    return;
-  }
-  if (!window.confirm("选定尝试 " + choice.value + "？此操作只记录路线选择。")) return;
-  sendProposalAction({ operation: "resolve-competing", input: {
-    request_id: requestId, group_revision: revision, attempt_id: choice.value, frontier,
-  } });
-}
-
 function reviewNegative(button) {
   const { negativeEvidenceId, reviewRevision, frontier, requestId, negativeDecision: decision } = button.dataset;
-  if (!state.active || document.hidden || state.selected?.kind !== "procedure_negative_evidence"
-      || state.selected.object !== negativeEvidenceId || ["pending", "unknown"].includes(state.acceptance?.status)) return;
+  const selectedKind = state.selected?.kind;
+  const allowed = selectedKind === "procedure_revision"
+    || (selectedKind === "procedure_negative_evidence" && state.selected.object === negativeEvidenceId);
+  if (!state.active || document.hidden || !allowed || ["pending", "unknown"].includes(state.acceptance?.status)) return;
   const prompts = {
     resolve_as_ineffective: "确认这次使用未达到预期效果并保留原记录？",
     dismiss_attribution: "驳回这条归因并保留原观察？",
-    confirm_harm: "确认伤害并停用该 Procedure 修订？",
-    request_revision: "为这条负面证据提交修订提案？不会直接改变 Procedure 或复核状态。",
+    confirm_harm: "确认伤害并停用该方法修订？",
+    request_revision: "为这条负面证据提交修订提案？不会直接改变方法或复核状态。",
   };
   if (!Object.hasOwn(prompts, decision) || !window.confirm(prompts[decision])) return;
   const input = { request_id: requestId, negative_evidence_id: negativeEvidenceId, review_revision: reviewRevision, frontier };
   if (decision !== "request_revision") input.decision = decision;
   sendProposalAction({ operation: decision === "request_revision" ? "negative-revision" : "negative-review", input });
-}
-function submitSupportDeprecation(button) {
-  const { validationRevision, frontier, requestId } = button.dataset;
-  if (!state.active || document.hidden || state.selected?.kind !== "global_support_validation"
-      || state.selected.revision !== validationRevision || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  const fields = button.closest("[data-support-deprecation]");
-  const input = fields.querySelector("[data-support-deprecation-reason]");
-  const reason = input.value;
-  if (!reason.trim() || new TextEncoder().encode(reason).length > 2048) {
-    fields.querySelector("[data-support-deprecation-status]").textContent = "请输入弃用理由（最多 2048 字节）。";
-    input.focus();
-    return;
-  }
-  if (!window.confirm("针对校验修订 " + validationRevision + " 提交弃用提案？不会立即弃用资产或修改支持状态。")) return;
-  sendProposalAction({ supportAction: "deprecate", input: { request_id: requestId, validation_revision: validationRevision, frontier, reason } });
-}
-function submitSupportReplacement(button) {
-  const { validationRevision, frontier, requestId } = button.dataset;
-  if (!state.active || document.hidden || state.selected?.kind !== "global_support_validation"
-      || state.selected.revision !== validationRevision || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  const fields = button.closest("[data-support-replacement]");
-  const input = fields.querySelector("[data-support-replacement-revisions]");
-  const refs = input.value.trim().split(/\s+/).sort();
-  const revision = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-  if (refs.length > 16 || new Set(refs).size !== refs.length || refs.some((id) => !revision.test(id))) {
-    fields.querySelector("[data-support-replacement-status]").textContent = "请输入 1–16 个不同的精确修订，每行一个。";
-    input.focus();
-    return;
-  }
-  if (!window.confirm(`为校验修订 ${validationRevision} 提交 ${refs.length} 个新支持的待审提案？`)) return;
-  sendProposalAction({ supportAction: "replace", input: {
-    request_id: requestId, validation_revision: validationRevision, frontier, support_revisions: refs,
-  } });
 }
 function atomCreationScope() {
   const { kind, task_id, repository_id } = state.query.selection;
@@ -886,20 +647,8 @@ function sendProposalAction(receipt) {
   $("detail-body").replaceChildren();
   $("detail-ref").textContent = "";
   state.acceptance = receipt;
-  void resolveAcceptance(receipt, false);
+  void resolveAcceptance(receipt);
 }
-$("acceptance-lookup").onclick = () => {
-  const receipt = state.acceptance;
-  if (state.active && receipt?.status === "unknown") void resolveAcceptance(receipt, true);
-};
-$("acceptance-open-competing").onclick = () => {
-  const receipt = state.acceptance;
-  if (!state.active || receipt?.operation !== "resolve-competing" || receipt.status !== "applied") return;
-  const revision = receipt.result?.current_revision_ref;
-  if (!revision) return;
-  if (state.route !== "work") route("work");
-  select({ key: revision, revision, kind: "competing_attempt_group", path: [] });
-};
 async function readSources(item, after, frontier, controller, scroll = 0) {
   const result = await api(
     "read",
@@ -934,7 +683,6 @@ async function openSources(after = null) {
   cancel();
   const controller = new AbortController();
   state.controller = controller;
-  state.comparison = null;
   state.content = null;
   state.revisions = null;
   state.links = { after, frontier, next: null };
@@ -968,23 +716,14 @@ function followRecord(item, restore = null) {
       surface: current.surface,
       direct: current.direct,
       usagePage: current.usagePage ? { ...current.usagePage } : null,
-      compiled: current.compiled ? { ...current.compiled } : null,
     },
     scroll: $("detail-body").scrollTop,
     content: state.content
-      ? { representation: state.content.representation, after: state.content.after, requestId: state.content.requestId }
+      ? { representation: state.content.representation, after: state.content.after }
       : null,
     links: state.links ? { after: state.links.after, frontier: state.links.frontier } : null,
     revisions: state.revisions
       ? { after: state.revisions.after, frontier: state.revisions.frontier }
-      : null,
-    comparison: state.comparison
-      ? {
-          query: state.comparison.query,
-          after: state.comparison.after,
-          frontier: state.comparison.frontier,
-          research: state.comparison.research === true,
-        }
       : null,
   };
   select({ ...item, direct: current.direct, path: [...path, parent] }, restore);
@@ -1006,7 +745,6 @@ function returnSource() {
     state.content = null;
     state.links = null;
     state.revisions = null;
-    state.comparison = null;
     cancel();
     $("detail-body").replaceChildren();
     $("detail-ref").textContent = "";
@@ -1018,7 +756,6 @@ function returnSource() {
     state.content = null;
     state.links = null;
     state.revisions = null;
-    state.comparison = null;
     archive = previous.archive;
     openArchive(archive.query, archive.after, archive.parent, previous.scroll, archive.frontier);
     return;
@@ -1059,7 +796,6 @@ async function openRevisions(after = null) {
   cancel();
   const controller = new AbortController();
   state.controller = controller;
-  state.comparison = null;
   state.links = null;
   state.content = null;
   state.revisions = { after, frontier, next: null };
@@ -1077,10 +813,9 @@ async function openRevisions(after = null) {
   }
 }
 async function readContent(item, representation, after, controller, scroll = 0) {
-  const query = representation === "recall_trace"
-    ? { kind: "recall_trace", reference: item.object, revision: item.revision,
-      request_id: state.content?.requestId || null, after }
-    : { kind: "content", reference: item.key, revision: item.revision, frontier: state.frontier, representation, after };
+  const query = {
+    kind: "content", reference: item.key, revision: item.revision, frontier: state.frontier, representation, after,
+  };
   const result = await api("read", query, controller.signal);
   if (state.controller !== controller || document.hidden) return;
   if (result.conflict) {
@@ -1103,7 +838,6 @@ async function readContent(item, representation, after, controller, scroll = 0) 
   state.content = {
     representation,
     after,
-    requestId: representation === "recall_trace" ? query.request_id : null,
     previous: result.previous_cursor,
     next: result.next_cursor,
   };
@@ -1112,16 +846,12 @@ async function readContent(item, representation, after, controller, scroll = 0) 
 async function openContent(representation, after = null) {
   const item = state.selected;
   if (!item?.revision || !state.active || document.hidden) return;
-  const requestInput = $("recall-trace-request");
-  const requestId = representation === "recall_trace"
-    ? (requestInput ? requestInput.value || null : state.content?.requestId || null) : null;
   cancel();
   const controller = new AbortController();
   state.controller = controller;
-  state.comparison = null;
   state.links = null;
   state.revisions = null;
-  state.content = { representation, after, requestId };
+  state.content = { representation, after };
   $("detail-body").replaceChildren();
   $("detail-ref").textContent = "";
   try {
@@ -1140,7 +870,6 @@ async function select(item, restore = null) {
   state.content = restore?.content || null;
   state.revisions = restore?.revisions || null;
   state.links = restore?.links || null;
-  state.comparison = restore?.comparison || null;
   cancel();
   const controller = new AbortController();
   state.controller = controller;
@@ -1163,10 +892,8 @@ async function select(item, restore = null) {
 async function readSelection(item, controller, scroll = 0) {
   // With no preceding list, an exact read has no minimum frontier. Continuations keep their pinned boundary.
   state.frontier ??= "0";
-  if (item.kind === "compiled_projection") await readCompiledEntries(item, controller, scroll);
-  else if (item.surface === "inbox" || item.surface === "system")
+  if (item.surface === "inbox" || item.surface === "system")
     await detail(item, state.frontier, controller, scroll);
-  else if (state.comparison) await readComparison(state.comparison, controller, scroll);
   else if (state.revisions)
     await readRevisions(
       item,
@@ -1308,7 +1035,6 @@ function changeSourceQuery(patch) {
   state.content = null;
   state.links = null;
   state.revisions = null;
-  state.comparison = null;
   sourceQuery = { ...sourceQuery, ...patch };
   state.after = null;
   state.frontier = null;
@@ -1337,33 +1063,6 @@ $("proposal-history-lookup").onsubmit = (event) => {
   if (!revision) return;
   select({ key: revision, kind: "revision_proposal_revision", revision, surface: "explorer", direct: true });
 };
-$("work-record-lookup").onsubmit = (event) => {
-  event.preventDefault();
-  const key = $("work-record-id").value.trim();
-  if (!key) return;
-  select({ key, kind: $("work-record-kind").value, revision: $("work-record-revision").value.trim() || null,
-    object: null, path: [] });
-};
-async function readWork(controller) {
-  const mode = state.route === "usage" ? "usage" : state.route === "research" ? "research" : "work";
-  const copy = {
-    usage: ["尚未选择使用证据", "查看召回、使用、负面证据与效果记录。", "所选使用记录",
-      "选择或查询使用证据", "在左侧展开精确 ID 查询，输入记录 ID 查看方法使用或召回账本。"],
-    research: ["尚未选择研究记录", "查看实验条件与结果，选择两份结果对照。", "所选研究记录",
-      "选择或查询研究记录", "在左侧展开精确 ID 查询，输入研究记录 ID 查看实验或结果。"],
-    work: ["尚未选择工作记录", "从任务进入工作线，逐项查看工作片段、策略和操作。", "所选工作记录",
-      "选择或查询工作记录", "可切换上方工作范围选择任务，或在左侧展开精确 ID 查询。"],
-  }[mode];
-  const scroll = $("detail-body").scrollTop;
-  if (mode === "work" && !state.selected && state.query.selection.kind === "task") {
-    state.selected = { key: state.query.selection.task_id, kind: "task", revision: null, object: null, path: [] };
-  }
-  renderEmpty($("memory-items"), copy[0], copy[1]);
-  $("page-count").textContent = copy[2];
-  if (state.selected) await readSelection(state.selected, controller, scroll);
-  else renderEmpty($("detail-body"), copy[3], copy[4]);
-  notice("");
-}
 function genUuidV7() {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -1462,7 +1161,7 @@ async function loadSystemOverview(force = false) {
     if (overviewController !== controller || !state.active || document.hidden || state.route !== "system") return;
     if (!force && (state.configDirty || isEditingSystemOverview(container))) return;
     const saved = [
-      "repo-access-status", "config-feedback", "maintenance-feedback", "mgmt-outcome-status",
+      "repo-access-status", "config-feedback", "maintenance-feedback",
     ].map((id) => [id, $(id)?.textContent || ""]);
     if (patchHtml(container, res.html)) {
       state.configDirty = false;
@@ -1629,15 +1328,11 @@ async function readOverview(controller) {
   }
 }
 function searchTarget(button) {
-  const { searchCitation: anchor, object, revision, kind, projection } = button.dataset;
-  const item = { key: object, object, revision, kind,
-    path: [{ search: true, anchor, scroll: $("memory-items").scrollTop }] };
-  if (projection) {
-    item.kind = "compiled_projection";
-    item.compiled = { query: { kind: "entries", reference: projection, selection: state.query.selection, include_global: false },
-      after: null, frontier: state.frontier, next: null };
-  }
-  return item;
+  const { searchCitation: anchor, object, revision, kind } = button.dataset;
+  return {
+    key: object, object, revision, kind,
+    path: [{ search: true, anchor, scroll: $("memory-items").scrollTop }],
+  };
 }
 
 async function readSearch(controller, restore) {
@@ -1689,36 +1384,11 @@ function showSearchPage(after = null) {
   state.content = null;
   state.links = null;
   state.revisions = null;
-  state.comparison = null;
   search = { query: search.query, after, stale: false };
   notice("正在搜索…");
   void refresh();
 }
 
-function setSidebarOpen(open) {
-  const sidebar = document.querySelector(".sidebar");
-  const backdrop = $("sidebar-backdrop");
-  const toggle = $("nav-toggle");
-  if (!sidebar || !backdrop || !toggle) return;
-  sidebar.classList.toggle("open", Boolean(open));
-  backdrop.hidden = !open;
-  toggle.setAttribute("aria-expanded", open ? "true" : "false");
-}
-if ($("nav-toggle")) {
-  $("nav-toggle").onclick = () => {
-    const sidebar = document.querySelector(".sidebar");
-    setSidebarOpen(!sidebar?.classList.contains("open"));
-  };
-}
-if ($("sidebar-backdrop")) {
-  $("sidebar-backdrop").onclick = () => setSidebarOpen(false);
-}
-if ($("nav-close")) {
-  $("nav-close").onclick = () => setSidebarOpen(false);
-}
-window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") setSidebarOpen(false);
-});
 $("search-open").onclick = () => {
   if (!state.active) return;
   route("search");
@@ -1786,10 +1456,6 @@ async function refresh(restore = null) {
       await readObservations(controller, health);
       return;
     }
-    if (["work", "research", "usage"].includes(state.route)) {
-      await readWork(controller);
-      return;
-    }
     if (state.route === "sources") {
       await readCatalogue(controller);
       return;
@@ -1799,10 +1465,6 @@ async function refresh(restore = null) {
       return;
     }
     if (state.route !== "memories") return;
-    if (isCompiledKind(state.query.kind)) {
-      await readCompiledDirectory(controller);
-      return;
-    }
     const page = await api(
       "read",
       {
@@ -1866,7 +1528,6 @@ async function refresh(restore = null) {
       state.content = null;
       state.revisions = null;
       state.links = null;
-      state.comparison = null;
       renderEmpty($("detail-body"), "选择一条记忆", "点击左侧列表中的摘要、正式方法或条目即可查看正文。");
     }
   } catch {
@@ -1897,8 +1558,6 @@ function route(name) {
   $("search-form").reset();
   cancel();
   clear();
-  state.comparison = null;
-  state.compareBase = null;
   state.links = null;
   state.route = name;
   state.after = null;
@@ -1914,7 +1573,7 @@ function route(name) {
     else button.removeAttribute("aria-current");
   }
   const reading = ["overview", "memories"].includes(name);
-  const connected = ["overview", "memories", "sources", "work", "research", "usage", "review", "system", "search"].includes(name);
+  const connected = ["overview", "memories", "sources", "review", "system", "search"].includes(name);
   $("reader").hidden = !state.active || !connected;
   $("system-panel").hidden = !state.active || name !== "system";
   if (name !== "system") {
@@ -1924,50 +1583,20 @@ function route(name) {
   $("job-lookup").hidden = name !== "system";
   $("job-id").value = "";
   $("records-title").textContent =
-    { overview: "范围总览", sources: "已登记来源", work: "所选工作", research: "研究记录", usage: "使用证据",
-      review: "待处理条目", system: "后台任务", search: "搜索结果" }[name] || "记忆记录";
+    { overview: "范围总览", sources: "已登记来源", review: "待处理条目", system: "后台任务", search: "搜索结果" }[name] || "记忆记录";
   $("search-form").hidden = name !== "search";
   $("source-filter").hidden = name !== "sources";
   $("source-record-lookup").hidden = name !== "sources";
   $("review-view-control").hidden = name !== "review";
   $("proposal-history-lookup").hidden = name !== "review";
-  $("proposal-result-lookup").hidden = name !== "review";
-  resetProposalLookup();
   $("frame").className = "app-main route-" + name;
   for (const d of document.querySelectorAll(".browser-list-head details[open]")) d.open = false;
-  $("work-record-lookup").hidden = !["work", "research", "usage"].includes(name);
-  $("work-record-label").textContent = name === "usage" ? "记录 ID（精确）"
-    : name === "research" ? "研究记录 ID" : "工作记录 ID";
-  $("work-record-id").setAttribute("aria-label", $("work-record-label").textContent);
-  $("work-record-kind").setAttribute(
-    "aria-label",
-    name === "usage" ? "使用证据记录类型" : name === "research" ? "研究记录类型" : "工作记录类型",
-  );
-  $("work-record-submit").textContent = name === "usage" ? "读取使用证据"
-    : name === "research" ? "读取研究记录" : "读取工作记录";
-  for (const option of $("work-record-kind").options) {
-    option.hidden = name === "usage" && !["recall_need", "procedure_usage_revision",
-      "procedure_negative_evidence", "procedure_negative_review", "procedure_context_effect",
-      "global_support_contract", "global_support_validation"].includes(option.value);
-    option.disabled = option.hidden;
-  }
-  $("work-record-help").textContent = name === "usage"
-    ? "当前工作区尚无已记录的方法使用或召回账本；也可展开下方按精确 ID 查询。"
-    : name === "research"
-    ? "当前工作区尚无已记录的实验或研究结果；也可展开下方按精确 ID 查询。"
-    : "当前工作区尚无已绑定的任务或工作线；也可展开下方按精确 ID 查询。";
-  if (["work", "research", "usage"].includes(name)) {
-    $("work-record-kind").value = name === "usage" ? "recall_need" : name === "research" ? "experiment_run" : "task";
-    $("work-record-id").value = "";
-    $("work-record-revision").value = "";
-  }
   $("search-open").hidden = name === "search";
-  setSidebarOpen(false);
   $("time-filter").hidden = !reading;
   $("overview-limit-control").hidden = name !== "overview";
-  $("first-page").parentElement.hidden = ["overview", "work", "research", "usage"].includes(name);
+  $("first-page").parentElement.hidden = name === "overview";
   document.querySelector(".browse-filters").hidden = name !== "memories";
-  $("scope-open").hidden = !reading && !["sources", "work", "search"].includes(name);
+  $("scope-open").hidden = !reading && !["sources", "search"].includes(name);
   $("include-global").parentElement.hidden = !reading;
   updateScopeControls();
   const label = name === "search" ? "搜索" : document.querySelector('[data-route="' + name + '"]')?.textContent.trim() || name;
@@ -1975,13 +1604,9 @@ function route(name) {
   $("page-title").textContent = label;
   document.title = label + " · EverTrace";
   if (name === "search") {
-    renderEmpty($("detail-body"), "搜索记忆、工作与来源", "在左侧输入关键词、符号、路径或精确 ID，点击搜索即可查看命中与原记录。");
+    renderEmpty($("detail-body"), "搜索记忆、方法与来源", "在左侧输入关键词、符号、路径或精确 ID，点击搜索即可查看命中与原记录。");
   }
-  readingControls();
-  notice(
-    name === "search" ? "输入查询；范围和筛选由后端执行。"
-      : connected ? "正在读取…" : "该页面尚未接入真实后端。",
-  );
+  notice(name === "search" ? "输入查询；范围和筛选由后端执行。" : connected ? "正在读取…" : "该页面尚未接入真实后端。");
   refresh();
 }
 $("detail-body").oninput = (event) => {
@@ -2009,30 +1634,10 @@ $("detail-body").onclick = (event) => {
     [data-content-nav], [data-revisions-open], [data-revisions-next], [data-detail-open],
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
-    [data-nav-back], [data-compare-base], [data-compare-key], [data-compare-side],
-    [data-result-base], [data-result-compare], [data-submit-atom-correction], [data-submit-support-deprecate],
-    [data-submit-support-replace], [data-submit-procedure-suspend], [data-negative-decision], [data-submit-mark-new-attempt],
-    [data-submit-competing], [data-export-add], [data-forget-preview], [data-forget-confirm],
-    [data-compare-first], [data-compare-next], [data-compiled-first], [data-compiled-next], [data-compiled-refresh]`,
+    [data-nav-back], [data-submit-atom-correction], [data-submit-procedure-suspend], [data-negative-decision],
+    [data-export-add], [data-forget-preview], [data-forget-confirm]`,
   );
   if (!button || button.disabled) return;
-  if (button.hasAttribute("data-compiled-refresh")) {
-    state.selected = null;
-    state.after = null;
-    state.frontier = null;
-    refresh();
-    return;
-  }
-  if (button.hasAttribute("data-compiled-first") || button.hasAttribute("data-compiled-next")) {
-    const item = state.selected;
-    if (item?.kind !== "compiled_projection" || !item.compiled) return;
-    const next = button.hasAttribute("data-compiled-next");
-    select({ ...item, compiled: { ...item.compiled,
-      after: next ? item.compiled.next : null,
-      frontier: next ? item.compiled.frontier : state.frontier,
-    } });
-    return;
-  }
   if (button.hasAttribute("data-archive-revisions")) {
     openArchive({ kind: "revisions", source_instance_id: button.dataset.archiveRevisions });
     return;
@@ -2085,11 +1690,7 @@ $("detail-body").onclick = (event) => {
   if (button.hasAttribute("data-proposal-confirm")) confirmProposal(button);
   if (button.matches("[data-atom-edit-preview], [data-procedure-edit-preview]")) previewProposalEdit(button);
   if (button.hasAttribute("data-submit-atom-correction")) submitAtomCorrection(button);
-  if (button.hasAttribute("data-submit-support-deprecate")) submitSupportDeprecation(button);
-  if (button.hasAttribute("data-submit-support-replace")) submitSupportReplacement(button);
   if (button.hasAttribute("data-submit-procedure-suspend")) submitProcedureSuspend(button);
-  if (button.hasAttribute("data-submit-mark-new-attempt")) submitMarkNewAttempt(button);
-  if (button.hasAttribute("data-submit-competing")) submitCompeting(button);
   if (button.hasAttribute("data-export-add")) {
     const objRef = button.dataset.exportRef;
     const revRef = button.dataset.exportRev || null;
@@ -2160,15 +1761,7 @@ $("detail-body").onclick = (event) => {
   }
   if (button.hasAttribute("data-negative-decision")) reviewNegative(button);
   if (button.matches("[data-proposal-accept], [data-proposal-disposition]")) actOnProposal(button);
-  else if (button.hasAttribute("data-result-base")) compareResult(button, true);
-  else if (button.hasAttribute("data-result-compare")) compareResult(button, false);
-  else if (button.hasAttribute("data-compare-base")) pinComparison();
-  else if (button.dataset.compareKey) compareRevision(button);
-  else if (button.dataset.compareSide) readComparisonSide(button.dataset.compareSide);
-  else if (button.hasAttribute("data-compare-first")) openComparisonPage();
-  else if (button.hasAttribute("data-compare-next")) {
-    if (state.comparison?.next) openComparisonPage(state.comparison.next);
-  } else if (button.hasAttribute("data-sources-open")) openSources();
+  else if (button.hasAttribute("data-sources-open")) openSources();
   else if (button.hasAttribute("data-sources-next")) {
     if (state.links?.next) openSources(state.links.next);
   } else if (button.hasAttribute("data-nav-back")) returnSource();
@@ -2216,14 +1809,6 @@ $("memory-items").onclick = (event) => {
     return;
   }
   const row = event.target.closest(".memory-item");
-  if (row?.dataset.projection) {
-    select({ key: row.dataset.key, kind: "compiled_projection", compiled: {
-      query: { kind: "entries", reference: row.dataset.projection,
-        selection: state.query.selection, include_global: state.query.include_global },
-      after: null, frontier: state.frontier, next: null,
-    } });
-    return;
-  }
   if (row)
     select({
       key: row.dataset.key,
@@ -2339,8 +1924,6 @@ function chooseScope(selection) {
   search = null;
   cancel();
   clear();
-  state.comparison = null;
-  state.compareBase = null;
   state.after = null;
   state.frontier = null;
   state.next = null;
@@ -2353,7 +1936,7 @@ function chooseScope(selection) {
   sourceQuery = { ...sourceQuery, source_instance_id: null };
   updateScopeControls();
   if (state.route === "search") {
-    renderEmpty($("detail-body"), "搜索记忆、工作与来源", "在左侧输入关键词、符号、路径或精确 ID，点击搜索即可查看命中与原记录。");
+    renderEmpty($("detail-body"), "搜索记忆、方法与来源", "在左侧输入关键词、符号、路径或精确 ID，点击搜索即可查看命中与原记录。");
     notice("已切换搜索范围，提交后搜索。");
   }
   $("scope-dialog").close();
@@ -2402,79 +1985,9 @@ for (const button of document.querySelectorAll("[data-scope-fixed]"))
   button.onclick = () => chooseScope({ kind: button.dataset.scopeFixed });
 $("include-global").onchange = () => changeQuery();
 $("overview-limit").onchange = () => changeQuery();
-function isCompiledKind(kind) {
-  return ["compiled_wiki", "compiled_core"].includes(kind);
-}
-function readingControls() {
-  const compiled = state.route === "memories" && isCompiledKind(state.query.kind);
-  $("browse-order").hidden = compiled;
-  $("browse-order").disabled = compiled;
-  const attrDetails = document.querySelector(".browse-filters > details");
-  if (attrDetails) attrDetails.hidden = compiled;
-  $("time-filter").hidden = !["overview", "memories"].includes(state.route) || compiled;
-}
-async function readCompiledDirectory(controller) {
-  const selected = state.selected;
-  const listScroll = $("memory-items").scrollTop;
-  const detailScroll = $("detail-body").scrollTop;
-  const page = await api("read", {
-    kind: "compiled", query: { kind: "directory", selection: state.query.selection,
-      include_global: state.query.include_global, projection: state.query.kind === "compiled_wiki" ? "wiki" : "core" },
-    expected_frontier: state.after ? state.frontier : null, after: state.after,
-  }, controller.signal);
-  if (state.controller !== controller || document.hidden) return;
-  if (page.conflict) {
-    clear();
-    state.after = null;
-    state.frontier = null;
-    state.selected = null;
-    notice("编译目录水位已变，请从头读取；没有拼接两次结果。");
-    return;
-  }
-  updateListHtml(page.html, listScroll);
-  state.frontier = page.frontier;
-  state.next = page.next_cursor;
-  $("next-page").disabled = !state.next;
-  $("page-count").textContent = page.matching_count === null ? "总数未完整计算" : page.matching_count + " 个编译视图";
-  const status = page.scope_available ? (page.complete ? "已读取当前发布的编译目录；打开后按原权限读取来源。" :
-    "目录读取不完整；未把未知数量当成零。") : "所选范围不可用，没有回退到全部范围。";
-  notice(status + "读取水位：" + page.frontier + "；目录按原生引用分页，不使用资产时间排序。");
-  if (selected && page.scope_available) {
-    const visible = [...$("memory-items").querySelectorAll(".memory-item")].some(row => row.dataset.key === selected.key);
-    if (visible || selected.direct) {
-      state.selected = selected;
-      await readSelection(selected, controller, detailScroll);
-      return;
-    }
-  }
-  state.selected = null;
-  const label = state.query.kind === "compiled_wiki" ? "Wiki 编译视图" : "Core 编译视图";
-  renderEmpty($("detail-body"), `选择一份 ${label}`, "点击左侧已发布的编译目录条目即可阅读对应内容与来源引用。");
-}
-async function readCompiledEntries(item, controller, scroll = 0) {
-  const view = item.compiled;
-  if (!view) throw new Error("missing compiled selection");
-  const page = await api("read", {
-    kind: "compiled", query: view.query, expected_frontier: view.frontier, after: view.after,
-  }, controller.signal);
-  if (state.controller !== controller || document.hidden) return;
-  $("detail-ref").textContent = item.key;
-  if (page.conflict) {
-    fragmentInto($("detail-body"), `<p>编译视图读取水位已变；未拼接旧来源。</p>
-      <button class="button" type="button" data-compiled-refresh>刷新目录后重新选择</button>
-      <button class="button" type="button" data-nav-back hidden>返回上一条记录</button>`);
-  } else {
-    fragmentInto($("detail-body"), page.html);
-    state.selected = { ...item, compiled: { ...view, frontier: page.frontier, next: page.next_cursor } };
-  }
-  navigationControls();
-  $("detail-body").scrollTop = scroll;
-}
 function changeQuery() {
   cancel();
   clear();
-  state.comparison = null;
-  state.compareBase = null;
   state.after = null;
   state.frontier = null;
   state.selected = null;
@@ -2494,13 +2007,8 @@ function changeQuery() {
     epistemic_status: $("epistemic-filter").value || null,
     authority: $("authority-filter").value || null,
     atom_lifecycle: $("lifecycle-filter").value || null,
-    time_range: isCompiledKind($("reading-kind").value) ? null : state.query.time_range,
+    time_range: state.query.time_range,
   };
-  if (isCompiledKind(state.query.kind)) {
-    $("time-from").value = "";
-    $("time-until").value = "";
-  }
-  readingControls();
   refresh();
 }
 function displayTime(value) {
@@ -2620,30 +2128,6 @@ $("next-page").onclick = () => {
   }
 };
 $("detail-body").onsubmit = (event) => {
-  if (event.target.matches("[data-recovery-apply-form]")) {
-    event.preventDefault();
-    const form = event.target;
-    const reqId = genUuidV7();
-    const bundleId = form.dataset.bundleId;
-    const worktreeId = form.elements.target_worktree_instance_id.value.trim();
-    const appKind = form.elements.application_kind.value;
-    const out = form.parentElement.querySelector("[data-recovery-apply-status]");
-    if (!window.confirm(`确认向工作树 ${worktreeId} 执行恢复 ${bundleId}？request_id=${reqId}`)) return;
-    out.textContent = "正在执行受管恢复…";
-    void apiStatus("recovery-apply", {
-      request_id: reqId,
-      recovery_bundle_id: bundleId,
-      target_worktree_instance_id: worktreeId,
-      application_kind: appKind,
-    }).then(({ ok, data }) => {
-      if (!ok) { out.textContent = `恢复请求失败：${data.error || "error"} · request_id=${reqId}`; return; }
-      out.textContent = data.unsupported_reason
-        ? `未执行（unsupported）：${data.unsupported_reason} · request_id=${reqId}`
-        : `恢复记录=${data.recovery_application_id || "-"} · 状态=${data.application_status || data.status}`
-          + ` · request_id=${reqId}`;
-    });
-    return;
-  }
   if (event.target.id !== "archive-range" || !archive) return;
   event.preventDefault();
   const from = $("archive-from").value || null,
@@ -2847,35 +2331,6 @@ $("system-overview").onclick = (event) => {
       URL.revokeObjectURL(url);
     });
   }
-};
-$("system-overview").onsubmit = (event) => {
-  if (event.target.id !== "mgmt-outcome-form") return;
-  event.preventDefault();
-  const reqId = $("mgmt-request-id").value.trim();
-  const kind = $("mgmt-kind").value;
-  const a = $("mgmt-target-a").value.trim();
-  const b = $("mgmt-target-b").value.trim();
-  const c = $("mgmt-target-c").value.trim();
-  let query = { kind: "config_reload" };
-  if (["create_backup", "verify_backup", "collect_garbage"].includes(kind)) {
-    query = { kind: "maintenance_job", job_kind: kind };
-  } else if (kind === "session_import") {
-    query = { kind, session_id: a, action: b || "queue_import" };
-  } else if (kind === "repository_access") {
-    query = { kind, repository_id: a, action: b || "disable", expected_repository_revision: Number(c) };
-  } else if (kind === "forget_object") {
-    const fk = { atom: "atom_id", procedure: "procedure_id", core_membership: "core_membership_id" }[b];
-    query = { kind, target: { kind: b, [fk]: a }, expected_deletion_generation: Number(c) };
-  } else if (kind === "purge_repository") {
-    query = { kind, repository_id: a, expected_repository_revision: Number(b), expected_deletion_generation: Number(c) };
-  } else if (kind === "recovery") {
-    query = { kind, recovery_bundle_id: a, target_worktree_instance_id: b };
-  }
-  void apiStatus("management-result", { request_id: reqId, query }).then(({ ok, data }) => {
-    $("mgmt-outcome-status").textContent = ok
-      ? JSON.stringify(data)
-      : `回查失败：${data.error || "error"}`;
-  });
 };
 $("logout").onclick = async () => {
   try {

@@ -1,37 +1,169 @@
-{% from 'semantic_content.html' import exact_work_link %}
-{% macro procedure_usage_page(usage, frontier, continuing, loaded=true, review=false) %}
-  {% set title = '精确基准的使用台账' if review else '所选 Procedure 修订的使用台账' %}
-  <section class="semantic-section" aria-label="{{ title }}" data-procedure-usage tabindex="-1">
-    {% if review %}<h4>{{ title }}</h4>{% else %}<h3>{{ title }}</h3>{% endif %}
-    {% if review %}<p>仅对应基准修订，不是候选稿的使用记录，也不是能力覆盖。</p>
-    {% else %}<p>仅对应所选修订，不代表当前效果，也不把返回当作阅读或采用。</p>{% endif %}
-    {% if not loaded %}
-      <button class="button" type="button" data-procedure-usage-page>读取此修订的使用台账</button>
-    {% elif usage and usage.content_state == 'ready' %}
-      {% if usage.partial %}<p>仅显示本次可核实的记录；其余未知，不给出总数。</p>{% endif %}
-      {% for row in usage.records %}
-      <section>
-        <p>{{ row.stage }} · {{ exact_work_link('procedure_usage_revision', row.revision_id, row.usage_id) }}</p>
-        <dl class="observation-facts">
-          <dt>eligible</dt><dd>{{ row.eligible }}</dd>
-          <dt>routed</dt><dd>{{ '未知' if row.routed is none else '是' if row.routed else '否' }}</dd>
-          <dt>exposed（已返回）</dt><dd>{{ '未知' if row.exposed is none else '是' if row.exposed else '否' }}</dd>
-          <dt>action_aligned</dt><dd>{{ row.action_aligned }}</dd>
-          <dt>verifier_aligned</dt><dd>{{ row.verifier_aligned }}</dd>
-          <dt>outcome_supported</dt><dd>{{ row.outcome_supported }}</dd>
-        </dl>
-      </section>
-      {% else %}
-      <p>{{ '本页没有可展示的记录。' if usage.partial or usage.next_cursor or continuing else
-        '该基准没有已记录的使用。' if review else '所选修订没有已记录的使用。' }}</p>
-      {% endfor %}
-      {% if usage.next_cursor %}
-      <button class="button" type="button" data-procedure-usage-page data-cursor="{{ usage.next_cursor }}"
-        data-frontier="{{ frontier }}">继续读取使用记录</button>
+{% from 'semantic_content.html' import exact_work_link, ref_pill %}
+{% set _NEG_LABELS = {
+  'resolve_as_ineffective': '判定无效',
+  'dismiss_attribution': '驳回归因',
+  'confirm_harm': '确认伤害',
+  'request_revision': '请求修订',
+} %}
+{% set _LEVEL_LABELS = {
+  'ineffective': '未达预期 (Ineffective)',
+  'suspected_harm': '疑似伤害 (SuspectedHarm)',
+  'confirmed_harm': '已确认伤害 (ConfirmedHarm)',
+} %}
+{% set _PUB_NOTES = {
+  'active_probationary': '试用期方法：正在累积真实使用与验证证据，达到门槛后可晋升稳定。',
+  'active_stable': '稳定生效方法：已通过试用期验证，可用于常规路由。',
+  'review_hold': '复核暂停：存在待复核负面证据或支持变动，暂停自动路由。',
+  'suspended': '已停用：已退出常规路由，正文与历史证据保留供审计。',
+  'rolled_back': '已回滚：该修订已回退。',
+  'superseded': '已被替代：存在更新修订。',
+} %}
+
+{% macro _negative_card(ev_id, level, observed, expected, attribution, confounders, local_ctx, review_status, review, frontier, requests) %}
+<article class="evidence-card" data-negative-evidence-card="{{ ev_id }}">
+  <div class="item-topline">
+    <span class="type-pill">{{ _LEVEL_LABELS.get(level, level or '负面证据') }}</span>
+    {% if review_status %}<span class="badge">复核：{{ review_status|zh_enum }}</span>{% endif %}
+    {% if review %}<span class="badge">原生状态：{{ review.status|zh_enum }}</span>{% endif %}
+    <small class="muted" title="{{ ev_id }}">{{ ev_id|short_ref }}</small>
+  </div>
+  <dl class="observation-facts">
+    <dt>实际观察</dt><dd class="memory-prose" data-negative-fact>{{ observed or '未记录' }}</dd>
+    <dt>预期效果</dt><dd class="memory-prose">{{ expected or '未记录' }}</dd>
+    <dt>归因依据</dt><dd>{{ attribution or '未记录' }}</dd>
+    {% if confounders %}<dt>干扰因素</dt><dd>{{ confounders|join('；') }}</dd>{% endif %}
+    {% if local_ctx and (local_ctx.get('phase') or local_ctx.get('failure_signature')) %}
+    <dt>上下文</dt><dd>{{ local_ctx.get('phase') or '-' }} · {{ local_ctx.get('failure_signature') or '-' }}</dd>
+    {% endif %}
+  </dl>
+  {% if review and review.get('choices') and requests %}
+  <div class="review-decision-bar">
+    {% for choice in review.choices %}
+      {% if requests.get(choice.decision) %}
+      <button type="button" class="button button-sm{% if choice.decision == 'confirm_harm' %} button-danger{% endif %}"
+        data-negative-decision="{{ choice.decision }}"
+        data-request-id="{{ requests[choice.decision] }}"
+        data-negative-evidence-id="{{ ev_id }}"
+        data-review-revision="{{ review.review_revision_id }}"
+        data-frontier="{{ frontier }}">{{ _NEG_LABELS.get(choice.decision, choice.decision) }}</button>
       {% endif %}
-    {% else %}<p>{{ '未取得此精确基准的使用台账；不是零次使用。' if review else '未取得所选修订的使用台账；不是零次使用。' }}</p>{% endif %}
-    {% if continuing or (loaded and (not usage or usage.content_state != 'ready')) %}
-    <button class="button" type="button" data-procedure-usage-page>从头读取台账</button>
+    {% endfor %}
+  </div>
+  {% elif review %}
+  <p class="muted">当前无待执行的复核裁决。</p>
+  {% endif %}
+</article>
+{% endmacro %}
+
+{% macro procedure_usage_page(usage, frontier, continuing, loaded=true, review=false, item=none, negatives=none) %}
+  {% set title = '精确基准的使用台账' if review else '方法生命周期与证据' %}
+  <section class="semantic-section procedure-evidence-panel" aria-label="{{ title }}" data-procedure-usage tabindex="-1">
+    {% if review %}<h4>{{ title }}</h4>{% else %}<h3>{{ title }}</h3>{% endif %}
+    {% if not review and item %}
+    <div class="probation-banner" data-probation-banner>
+      <div class="item-topline">
+        {% if item.get('publication_state') %}
+        <span class="type-pill">发布：{{ item.publication_state|zh_enum }}</span>
+        {% endif %}
+        {% if item.get('support_state') %}
+        <span class="badge">支持：{{ item.support_state|zh_enum }}</span>
+        {% endif %}
+      </div>
+      {% if item.get('publication_state') and _PUB_NOTES.get(item.publication_state) %}
+      <p class="muted">{{ _PUB_NOTES[item.publication_state] }}</p>
+      {% endif %}
+    </div>
+    {% endif %}
+    {% if review %}<p class="muted">仅对应基准修订，不是候选稿的使用记录，也不是能力覆盖。</p>
+    {% else %}<p class="muted">仅对应所选修订；返回不代表已采用，也不替代真实验证结论。</p>{% endif %}
+    <div class="usage-ledger-block">
+      {% if not review %}<h4>使用台账</h4>{% endif %}
+      {% if not loaded %}
+        <button class="button button-sm" type="button" data-procedure-usage-page>读取此修订的使用台账</button>
+      {% elif usage and usage.content_state == 'ready' %}
+        {% if usage.partial %}<p class="muted">仅显示本次可核实的记录；其余未知，不给出总数。</p>{% endif %}
+        {% for row in usage.records %}
+        <div class="evidence-card">
+          <div class="item-topline">
+            <span class="type-pill">{{ row.stage }}</span>
+            {% if row.get('route_decision') %}<span class="badge">路由：{{ row.route_decision }}</span>{% endif %}
+            <small class="muted" title="{{ row.revision_id }}">{{ row.usage_id|short_ref }}</small>
+          </div>
+          <dl class="observation-facts">
+            <dt>准入 / 路由 / 返回</dt>
+            <dd>
+              eligible={{ row.eligible }} · routed={{ '未知' if row.routed is none else '是' if row.routed else '否' }}
+              · exposed={{ '未知' if row.exposed is none else '是' if row.exposed else '否' }}
+            </dd>
+            <dt>动作 / 验证 / 结果</dt>
+            <dd>action={{ row.action_aligned }} · verifier={{ row.verifier_aligned }} · outcome={{ row.outcome_supported }}</dd>
+            {% if row.get('local_context') and (row.local_context.get('phase') or row.local_context.get('failure_signature')) %}
+            <dt>本地上下文</dt>
+            <dd>{{ row.local_context.get('phase') or '-' }} · {{ row.local_context.get('failure_signature') or '-' }}</dd>
+            {% endif %}
+            {% if row.get('evidence_refs') %}
+            <dt>来源引用</dt>
+            <dd><div class="citation-row">{% for ref in row.evidence_refs %}{{ ref_pill(ref) }}{% endfor %}</div></dd>
+            {% endif %}
+          </dl>
+        </div>
+        {% else %}
+        <p class="muted">{{ '本页没有可展示的记录。' if usage.partial or usage.next_cursor or continuing else
+          '该基准没有已记录的使用。' if review else '所选修订暂无已记录的使用。' }}</p>
+        {% endfor %}
+        <div class="chunk-controls">
+          {% if usage.next_cursor %}
+          <button class="button button-sm" type="button" data-procedure-usage-page data-cursor="{{ usage.next_cursor }}"
+            data-frontier="{{ frontier }}">继续读取使用记录</button>
+          {% endif %}
+          {% if continuing %}
+          <button class="button button-sm" type="button" data-procedure-usage-page>返回台账首页</button>
+          {% endif %}
+        </div>
+      {% else %}
+        <p class="muted">{{ '未取得此精确基准的使用台账；不是零次使用。' if review else '未取得所选修订的使用台账；不是零次使用。' }}</p>
+        <button class="button button-sm" type="button" data-procedure-usage-page>重试读取台账</button>
+      {% endif %}
+    </div>
+    {% if not review %}
+    <div class="harm-evidence-block" data-procedure-negatives>
+      <h4>伤害与负面证据复核</h4>
+      {% if negatives %}
+        {% for neg in negatives %}
+          {{ _negative_card(
+            neg.evidence_id, neg.level, neg.observed_effect, neg.expected_effect, neg.attribution_basis,
+            neg.confounders, neg.local_context, neg.current_review, neg.review_evidence, neg.frontier, neg.requests
+          ) }}
+        {% endfor %}
+      {% else %}
+        <p class="muted">当前修订暂无关联的负面或伤害证据。</p>
+      {% endif %}
+    </div>
     {% endif %}
   </section>
+{% endmacro %}
+
+{% macro negative_evidence_detail(value, content, negative_requests) %}
+  <h2>负面证据 · 伤害复核</h2>
+  {{ _negative_card(
+    value.negative_evidence_id, value.level, value.observed_effect, value.expected_effect, value.attribution_basis,
+    value.confounders, value.get('local_context'), content.get('current_review'), content.get('review_evidence'),
+    content.get('negative_review_frontier'), negative_requests
+  ) }}
+  {% if value.get('procedure_revision_id') %}
+  <p>关联方法修订：{{ exact_work_link('procedure_revision', value.procedure_revision_id) }}</p>
+  {% endif %}
+  {% if value.get('evidence_refs') %}
+  <div class="citation-row">{% for ref in value.evidence_refs %}{{ ref_pill(ref) }}{% endfor %}</div>
+  {% endif %}
+{% endmacro %}
+
+{% macro negative_review_detail(value) %}
+  <h2>负面复核事件</h2>
+  <dl class="observation-facts">
+    <dt>复核事件</dt><dd>{{ value.review_event_id }}</dd>
+    <dt>状态 / 原因</dt><dd>{{ value.status|zh_enum }} / {{ value.reason }}</dd>
+    <dt>关联负面证据</dt><dd>{{ exact_work_link('procedure_negative_evidence', value.negative_evidence_id) }}</dd>
+    <dt>记录时间</dt><dd>{{ value.created_at_us|local_time(true) }}</dd>
+  </dl>
 {% endmacro %}

@@ -14,25 +14,11 @@
 {% set primary_ref = item.object_ref or item.stable_key %}
 <button class="memory-item linked-record" type="button" data-link-key="{{ item.stable_key }}"
         data-revision="{{ item.revision_ref or '' }}" data-object="{{ item.object_ref or '' }}"
-        data-kind="{{ item.object_kind }}" {% if not item.revision_ref %}disabled{% endif %}>
+        data-kind="{{ item.object_kind }}" {% if not item.get('openable', item.revision_ref) %}disabled{% endif %}>
 <div class="item-topline">
-  <span class="type-pill">{% if item.retry_parent %}本次重试的前一次实验
-    {% elif item.research_artifact_owner == 'result_evidence' %}结果入账时的原始产物
-    {% elif item.research_artifact_owner == 'experiment_run' %}Run 入账时的产物
-    {% elif item.run_attempt_at_commit %}Run 入账时的 Attempt
-    {% elif item.attempt_result_at_commit %}Attempt 结果证据
-    {% elif item.attempt_transition_at_commit %}工作树谱系判断
-    {% elif item.lane_at_attempt %}执行通道修订
-    {% elif item.operation_at_lane %}操作修订
-    {% elif item.occurrence_at_operation %}物理归一化修订
-    {% elif item.lane_at_receipt %}引用凭证的原通道
-    {% elif item.usage_at_negative %}负面证据使用修订
-    {% elif item.initial_negative_review %}负面证据初审事件
-    {% elif item.object_kind == 'integration_event' %}已记录集成事件
-    {% elif item.get('correction_episode') == 'before' %}更正前片段
-    {% elif item.get('correction_episode') == 'after' %}更正后片段
-    {% elif item.get('phase_review') %}阶段判断
-    {% else %}{{ '采集覆盖凭证' if item.object_kind == 'capture_receipt' else item.object_kind|zh_enum }}{% endif %}</span>
+  <span class="type-pill">{% if item.get('usage_at_negative') %}负面证据使用修订
+    {% elif item.get('initial_negative_review') %}负面证据初审事件
+    {% else %}{{ item.object_kind|zh_enum }}{% endif %}</span>
   {% if item.lifecycle %}<span class="badge">{{ item.lifecycle|zh_enum }}</span>{% endif %}
   {% if item.authority and item.authority != 'none' %}<span class="badge">{{ item.authority|zh_enum }}</span>{% endif %}
 </div>

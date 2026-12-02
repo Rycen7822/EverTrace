@@ -23,25 +23,18 @@ from .backend import (
     parse_frontier, valid_hex64, valid_procedure_usage_cursor, verify_peer,
 )
 from .jobs import read_job, read_jobs
-from .comparison import read_comparison
-from .research import read_research_comparison
 from .review import core_review_atom_refs, draft_changes, read_base_comparison, read_core_review_pair, review_item
-from .compiled import read_compiled
-from .usage import (
-    SUPPORT_DETAIL_KINDS, USAGE_DETAIL_KINDS, read_procedure_detail, read_recall_trace, read_support_detail, read_usage_detail,
-)
+from .usage import USAGE_DETAIL_KINDS, read_procedure_detail, read_usage_detail
 from .content import DETAIL_KINDS, NATIVE_DETAIL_KINDS, read_record_content, read_record_detail, read_source_content
-from .sources import (
-    read_attempt_verifiers, read_revisions, read_source_archive, read_source_catalog, read_source_detail, read_source_links,
-)
+from .sources import read_revisions, read_source_archive, read_source_catalog, read_source_detail, read_source_links
 from .scopes import read_scopes
 from .memories import _body as _memory_preview_body, read_memories, read_overview
 from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
 from .system import read_system_overview, submit_host_check, submit_repository_access, submit_session_import_admin
 from .configuration import precheck_toml_draft, submit_config_reload, submit_config_write
 from .maintenance import (
-    lookup_management_outcome, read_forget_preview, read_purge_preview, submit_forget_object,
-    submit_maintenance_job, submit_purge_repository, submit_recovery_apply,
+    read_forget_preview, read_purge_preview, submit_forget_object,
+    submit_maintenance_job, submit_purge_repository,
 )
 from .exports import download_export_file, submit_export
 
@@ -63,16 +56,6 @@ STATIC = {
     "/app.js": ("app.js", "text/javascript"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
-for name in (
-    "IBMPlexSans-Regular.ttf",
-    "IBMPlexSans-Medium.ttf",
-    "IBMPlexSans-Semibold.ttf",
-    "IBMPlexMono-Regular.ttf",
-    "IBMPlexMono-Medium.ttf",
-):
-    STATIC[f"/assets/fonts/{name}"] = (f"assets/fonts/{name}", "font/ttf")
-for name in ("ibmplexsans-OFL.txt", "ibmplexmono-OFL.txt"):
-    STATIC[f"/assets/fonts/{name}"] = (f"assets/fonts/{name}", "text/plain")
 
 
 class BoundedHTTP(H11Protocol):
@@ -164,7 +147,7 @@ class App:
         messages = asyncio.Queue(maxsize=1)
         disconnected = asyncio.Event()
         loop = asyncio.get_running_loop()
-        slow_route = scope.get("path") in ("/api/export", "/api/export-download", "/api/recovery-apply", "/api/host-check")
+        slow_route = scope.get("path") in ("/api/export", "/api/export-download", "/api/host-check")
         deadline = loop.time() + (36 if slow_route else 5)
         started = False
 
@@ -267,40 +250,23 @@ class App:
             "/api/read": "POST",
             "/api/search": "POST",
             "/api/proposal-accept": "POST",
-            "/api/proposal-acceptance-result": "POST",
             "/api/proposal-disposition": "POST",
-            "/api/proposal-disposition-result": "POST",
-            "/api/proposal-support-replace": "POST",
-            "/api/proposal-support-replace-result": "POST",
-            "/api/proposal-support-deprecate": "POST",
-            "/api/proposal-support-deprecate-result": "POST",
             "/api/negative-revision": "POST",
-            "/api/negative-revision-result": "POST",
             "/api/negative-review": "POST",
-            "/api/negative-review-result": "POST",
             "/api/procedure-suspend": "POST",
-            "/api/procedure-suspend-result": "POST",
-            "/api/mark-new-attempt": "POST",
-            "/api/mark-new-attempt-result": "POST",
-            "/api/resolve-competing": "POST",
-            "/api/resolve-competing-result": "POST",
             "/api/proposal-correction": "POST",
-            "/api/proposal-correction-result": "POST",
             "/api/proposal-creation": "POST",
-            "/api/proposal-creation-result": "POST",
             "/api/session-import-admin": "POST",
             "/api/repository-access": "POST",
             "/api/forget-object": "POST",
             "/api/purge-repository": "POST",
             "/api/maintenance-job": "POST",
-            "/api/recovery-apply": "POST",
             "/api/config-precheck": "POST",
             "/api/config-write": "POST",
             "/api/config-reload": "POST",
             "/api/export": "POST",
             "/api/export-download": "POST",
             "/api/host-check": "POST",
-            "/api/management-result": "POST",
         }.get(path)
         if expected_method is None:
             return Response(status_code=404)
@@ -377,138 +343,90 @@ class App:
             response.delete_cookie(self.cookie, httponly=True, samesite="strict", path="/")
             return response
         try:
-            if path in ("/api/proposal-correction", "/api/proposal-correction-result",
-                        "/api/proposal-creation", "/api/proposal-creation-result"):
-                submit = not path.endswith("-result")
-                creation = path.startswith("/api/proposal-creation")
-                fields = {"request_id", "scope"} if creation else {"request_id", "atom_id", "base_revision_id"}
-                if submit:
-                    fields.update(("frontier", "content"))
-                    if creation:
-                        fields.add("kind")
+            if path in ("/api/proposal-correction", "/api/proposal-creation"):
+                creation = path == "/api/proposal-creation"
+                fields = {"request_id", "frontier", "content"} | (
+                    {"scope", "kind"} if creation else {"atom_id", "base_revision_id"}
+                )
                 if set(payload) != fields or not _uuid7(payload["request_id"]):
                     raise BackendError("invalid_input")
                 kind = payload.get("kind")
                 if creation:
                     _, scope = proposal_creation_scope(payload["scope"])
                     target = {"scope": scope}
-                    if submit and kind not in ("constraint", "claim"):
+                    if kind not in ("constraint", "claim"):
                         raise BackendError("invalid_input")
                 else:
                     atom, revision = payload["atom_id"], payload["base_revision_id"]
                     if not isinstance(atom, str) or not atom.startswith("atom:") or not _uuid7(atom[5:]) or not _uuid7(revision):
                         raise BackendError("invalid_input")
                     target = {"atom_id": atom, "base_revision_id": revision}
-                frontier = parse_frontier(payload["frontier"]) if submit else None
-                content = proposal_atom_edit(payload["content"]) if submit else None
-                if frontier == 0:
-                    raise BackendError("invalid_input")
+                frontier = parse_frontier(payload["frontier"], positive=True)
+                content = proposal_atom_edit(payload["content"])
                 try:
-                    data = await self.backend.web_atom_authoring(payload["request_id"], target, frontier=frontier, content=content, kind=kind)
+                    data = await self.backend.web_atom_authoring(
+                        payload["request_id"], target, frontier=frontier, content=content, kind=kind,
+                    )
                 except BackendError:
                     data = {"status": "unknown"}
-            elif path in ("/api/negative-revision", "/api/negative-revision-result",
-                          "/api/negative-review", "/api/negative-review-result"):
+            elif path in ("/api/negative-revision", "/api/negative-review"):
                 fields = {"request_id", "negative_evidence_id", "review_revision", "frontier"}
-                if path.startswith("/api/negative-review"):
+                if path == "/api/negative-review":
                     fields.add("decision")
                 if set(payload) != fields:
                     raise BackendError("invalid_input")
                 negative, review = payload["negative_evidence_id"], payload["review_revision"]
-                frontier, decision = parse_frontier(payload["frontier"]), payload.get("decision")
-                if (not frontier or not _uuid7(payload["request_id"]) or not _uuid7(review)
-                    or not isinstance(negative, str) or not negative.startswith("pneg:") or not _uuid7(negative[5:])
-                    or "decision" in fields and decision not in ("resolve_as_ineffective", "dismiss_attribution", "confirm_harm")):
+                frontier, decision = parse_frontier(payload["frontier"], positive=True), payload.get("decision")
+                if (
+                    not _uuid7(payload["request_id"])
+                    or not _uuid7(review)
+                    or not isinstance(negative, str)
+                    or not negative.startswith("pneg:")
+                    or not _uuid7(negative[5:])
+                    or ("decision" in fields and decision not in ("resolve_as_ineffective", "dismiss_attribution", "confirm_harm"))
+                ):
                     raise BackendError("invalid_input")
                 try:
-                    data = await self.backend.web_negative_action(payload["request_id"], negative, review, frontier,
-                        decision=decision, lookup=path.endswith("-result"))
+                    data = await self.backend.web_negative_action(
+                        payload["request_id"], negative, review, frontier, decision=decision, lookup=False,
+                    )
                 except BackendError:
                     data = {"status": "unknown"}
-            elif path in ("/api/resolve-competing", "/api/resolve-competing-result"):
-                if set(payload) != {"request_id", "group_revision", "attempt_id", "frontier"}:
-                    raise BackendError("invalid_input")
-                request_id, group = payload["request_id"], payload["group_revision"]
-                frontier, attempt = parse_frontier(payload["frontier"]), payload["attempt_id"]
-                if (not frontier or not _uuid7(request_id) or not _uuid7(group)
-                    or not isinstance(attempt, str) or not attempt.startswith("att:") or not _uuid7(attempt[4:])):
-                    raise BackendError("invalid_input")
-                try:
-                    data = await self.backend.web_competing(request_id, group, attempt, frontier, lookup=path.endswith("-result"))
-                except BackendError:
-                    data = {"status": "unknown"}
-            elif path in ("/api/procedure-suspend", "/api/procedure-suspend-result",
-                          "/api/mark-new-attempt", "/api/mark-new-attempt-result"):
+            elif path == "/api/procedure-suspend":
                 if set(payload) != {"request_id", "revision", "frontier"} or not all(
                     _uuid7(payload[key]) for key in ("request_id", "revision")
                 ):
                     raise BackendError("invalid_input")
-                frontier = parse_frontier(payload["frontier"])
-                if not frontier:
-                    raise BackendError("invalid_input")
-                action = (self.backend.web_mark_new_attempt if path.startswith("/api/mark-new-attempt")
-                          else self.backend.web_procedure_suspend)
+                frontier = parse_frontier(payload["frontier"], positive=True)
                 try:
-                    data = await action(payload["request_id"], payload["revision"], frontier, lookup=path.endswith("-result"))
-                except BackendError:
-                    data = {"status": "unknown"}
-            elif path in ("/api/proposal-support-replace", "/api/proposal-support-replace-result"):
-                if set(payload) != {"request_id", "validation_revision", "frontier", "support_revisions"}:
-                    raise BackendError("invalid_input")
-                validation, request_id = payload["validation_revision"], payload["request_id"]
-                frontier, refs = parse_frontier(payload["frontier"]), payload["support_revisions"]
-                if (not _uuid7(request_id) or not _uuid7(validation) or not frontier or not isinstance(refs, list)
-                    or not 1 <= len(refs) <= 16 or not all(_uuid7(ref) for ref in refs) or refs != sorted(set(refs))):
-                    raise BackendError("invalid_input")
-                try:
-                    data = await self.backend.web_support_replace(request_id, validation, frontier, refs,
-                        lookup=path.endswith("-result"))
-                except BackendError:
-                    data = {"status": "unknown"}
-            elif path in ("/api/proposal-support-deprecate", "/api/proposal-support-deprecate-result"):
-                fields = {"request_id", "validation_revision", "frontier"}
-                submit = path == "/api/proposal-support-deprecate"
-                if submit:
-                    fields.add("reason")
-                if set(payload) != fields or not _uuid7(payload["request_id"]) or not _uuid7(payload["validation_revision"]):
-                    raise BackendError("invalid_input")
-                frontier = parse_frontier(payload["frontier"])
-                reason = payload.get("reason")
-                if not frontier or submit and (not isinstance(reason, str) or not reason.strip()
-                                              or len(reason.encode("utf-8")) > 2048 or "\0" in reason):
-                    raise BackendError("invalid_input")
-                try:
-                    data = await self.backend.web_support_deprecate(
-                        payload["request_id"], payload["validation_revision"], frontier, reason=reason,
+                    data = await self.backend.web_procedure_suspend(
+                        payload["request_id"], payload["revision"], frontier, lookup=False,
                     )
                 except BackendError:
                     data = {"status": "unknown"}
-            elif path in ("/api/proposal-accept", "/api/proposal-acceptance-result",
-                        "/api/proposal-disposition", "/api/proposal-disposition-result"):
+            elif path in ("/api/proposal-accept", "/api/proposal-disposition"):
                 fields = {"request_id", "proposal_id", "revision", "frontier", "review_digest"}
-                disposition = path.startswith("/api/proposal-disposition")
+                disposition = path == "/api/proposal-disposition"
                 if disposition:
                     fields.add("decision")
-                edit_fields = payload.keys() & PROPOSAL_EDIT_FIELDS.keys() if path == "/api/proposal-accept" else set()
-                reauthorize = path == "/api/proposal-accept" and payload.get("reauthorize") is True
+                edit_fields = payload.keys() & PROPOSAL_EDIT_FIELDS.keys() if not disposition else set()
+                reauthorize = not disposition and payload.get("reauthorize") is True
                 if reauthorize and not edit_fields:
                     fields.add("reauthorize")
                 keep = payload.get("keep_core_atom")
-                if path == "/api/proposal-accept" and not edit_fields and not reauthorize and _uuid7(keep):
+                if not disposition and not edit_fields and not reauthorize and _uuid7(keep):
                     fields.add("keep_core_atom")
                 if len(edit_fields) > 1 or set(payload) != fields | edit_fields or not _uuid7(payload["request_id"]):
                     raise BackendError("invalid_input")
                 proposal, revision = proposal_coordinates(payload["proposal_id"], payload["revision"])
-                frontier = parse_frontier(payload["frontier"])
+                frontier = parse_frontier(payload["frontier"], positive=True)
                 digest = proposal_digest(payload["review_digest"])
                 decision = proposal_disposition(payload["decision"]) if disposition else None
                 edit = {key: PROPOSAL_EDIT_FIELDS[key](payload[key]) for key in edit_fields}
-                if frontier == 0:
-                    raise BackendError("invalid_input")
                 try:
                     data = await self.backend.web_proposal_action(
                         payload["request_id"], proposal, revision, frontier, digest,
-                        lookup=path.endswith("-result"), decision=decision, edit=edit, reauthorize=reauthorize, keep_core_atom=keep,
+                        lookup=False, decision=decision, edit=edit, reauthorize=reauthorize, keep_core_atom=keep,
                     )
                 except BackendError:
                     # No reply is not evidence of rollback, and must not trigger another write.
@@ -538,10 +456,6 @@ class App:
                 data = await _run_uncertain_on_transport(
                     submit_maintenance_job(self.backend, payload), payload.get("request_id")
                 )
-            elif path == "/api/recovery-apply":
-                data = await _run_uncertain_on_transport(
-                    submit_recovery_apply(self.backend, payload), payload.get("request_id")
-                )
             elif path == "/api/config-precheck":
                 data = precheck_toml_draft(payload)
             elif path == "/api/config-write":
@@ -567,8 +481,6 @@ class App:
                 )
             elif path == "/api/host-check":
                 data = await submit_host_check(self.backend, payload)
-            elif path == "/api/management-result":
-                data = await lookup_management_outcome(self.backend, payload)
             elif path != "/api/read":
                 return JSONResponse({"error": "read_unavailable"}, status_code=400)
             elif payload.get("kind") == "list" and not (
@@ -607,26 +519,6 @@ class App:
                         "scope_available": result["scope_available"],
                         "counts_complete": result["counts_complete"],
                         "unresolved_scope_count": str(result["unresolved_scope_count"]),
-                    }
-            elif payload.get("kind") == "compiled" and not (
-                set(payload) - {"kind", "query", "expected_frontier", "after"}
-            ):
-                frontier = parse_frontier(payload.get("expected_frontier"), optional=True)
-                after = payload.get("after")
-                if not valid_ref(after, optional=True):
-                    return JSONResponse({"error": "invalid_read"}, 400)
-                result = await read_compiled(self.backend, payload.get("query"), frontier, after)
-                if result["kind"] == "conflict":
-                    data = {"conflict": True}
-                else:
-                    page = result["page"]
-                    template = "compiled_list.html" if page["kind"] == "directory" else "compiled_entries.html"
-                    data = {
-                        "kind": page["kind"], "html": self.templates.get_template(template).render(page=page),
-                        "frontier": str(page["frontier"]), "query": page["query"],
-                        "scope_available": page["scope_available"], "complete": page["complete"],
-                        "matching_count": str(page["matching_count"]) if page["matching_count"] is not None else None,
-                        "next_cursor": page["next_cursor"],
                     }
             elif payload.get("kind") == "overview" and not (
                 set(payload) - {"kind", "query", "expected_frontier"}
@@ -777,52 +669,6 @@ class App:
                         "matching_count": str(page["matching_count"]) if page["matching_count"] is not None else None,
                         "count_basis": page["count_basis"],
                     }
-            elif payload.get("kind") == "research_compare" and set(payload) == {"kind", "query", "frontier", "after"}:
-                if payload["after"] is not None:
-                    return JSONResponse({"error": "invalid_read"}, 400)
-                result = await read_research_comparison(self.backend, payload["query"], parse_frontier(payload["frontier"]))
-                if result["kind"] == "conflict":
-                    data = {"conflict": True}
-                else:
-                    page = result["comparison"]
-                    data = {"html": self.templates.get_template("research_comparison.html").render(comparison=page),
-                        "frontier": str(page["frontier"]), "next_cursor": None, "status": "ready"}
-            elif payload.get("kind") == "compare" and set(payload) == {
-                "kind",
-                "query",
-                "frontier",
-                "after",
-            }:
-                frontier = parse_frontier(payload["frontier"])
-                if not valid_ref(payload["after"], optional=True):
-                    return JSONResponse({"error": "invalid_read"}, 400)
-                result = await read_comparison(self.backend, payload["query"], frontier, payload["after"])
-                if result["kind"] == "conflict":
-                    data = {"conflict": True}
-                else:
-                    comparison = result["comparison"]
-                    data = {
-                        "html": self.templates.get_template("comparison.html").render(
-                            comparison=comparison
-                        ),
-                        "frontier": str(comparison["frontier"]),
-                        "next_cursor": comparison["next_cursor"],
-                        "status": comparison["status"],
-                    }
-            elif payload.get("kind") == "recall_trace" and set(payload) == {
-                "kind", "reference", "revision", "request_id", "after"
-            }:
-                if not valid_ref(payload["reference"]) or not valid_ref(payload["revision"]):
-                    return JSONResponse({"error":"invalid_read"}, 400)
-                result = await read_recall_trace(self.backend, payload["reference"], payload["revision"],
-                                                 payload["request_id"], payload["after"])
-                if result["kind"] == "conflict":
-                    data = {"conflict":True}
-                else:
-                    page = result["page"]
-                    data = {"html":self.templates.get_template("recall_trace.html").render(page=page),
-                            "state":page["state"], "history_state":page["history_state"],
-                            "next_cursor":page["next_cursor"], "previous_cursor":None, "text":""}
             elif payload.get("kind") == "content" and set(payload) == {
                 "kind",
                 "reference",
@@ -988,40 +834,17 @@ class App:
                 elif surface == "inbox" and payload["object_kind"] == "revision_proposal_revision":
                     proposal_id, revision = proposal_coordinates(payload["reference"], payload["revision"])
                     result = await read_review_detail(self.backend, proposal_id, revision, frontier, usage_after)
-                elif with_usage:
-                    result = await read_procedure_detail(self.backend, payload["reference"], frontier, payload["revision"], usage_after)
+                elif surface == "explorer" and payload["object_kind"] == "procedure_revision":
+                    result = await read_procedure_detail(
+                        self.backend, payload["reference"], frontier, payload["revision"], usage_after,
+                    )
                 elif payload["object_kind"] in DETAIL_KINDS and (
                     surface == "explorer" or payload["object_kind"] in NATIVE_DETAIL_KINDS
                 ):
-                    reader = read_record_detail
-                    if payload["object_kind"] in USAGE_DETAIL_KINDS:
-                        reader = read_usage_detail
-                    elif payload["object_kind"] in SUPPORT_DETAIL_KINDS:
-                        reader = read_support_detail
-                    result = await reader(self.backend, payload["reference"], frontier,
-                        payload["revision"], payload["object_kind"])
-                    if (kind == "competing_attempt_group" and result.get("items")
-                        and self.backend.confirmation_available):
-                        item = result["items"][0]
-                        group = item["semantic_detail"]["content"]
-                        if group and group["value"]["resolution_status"] in ("open", "unresolved"):
-                            body_frontier, _ = result["read_boundary"]
-                            choices = await self.backend.web_competing_choices(item["revision_ref"], body_frontier)
-                            if choices:
-                                result["competing_selection"] = {"frontier": str(body_frontier), "choices": choices}
-                    if kind == "attempt" and result.get("items"):
-                        item = result["items"][0]
-                        attempt = item["semantic_detail"]["content"]
-                        if attempt and any(_uuid7(pin) for pin in attempt["value"]["parent_verification_refs"]):
-                            verifiers = await read_attempt_verifiers(self.backend, result)
-                            if verifiers is None:
-                                result = {"kind": "conflict"}
-                            else:
-                                attempt["verifier_results"] = verifiers
-                        if result.get("items") and attempt and self.backend.confirmation_available:
-                            body_frontier, _ = result["read_boundary"]
-                            if await self.backend.web_mark_new_attempt_available(item["revision_ref"], body_frontier):
-                                result["mark_new_frontier"] = body_frontier
+                    reader = read_usage_detail if payload["object_kind"] in USAGE_DETAIL_KINDS else read_record_detail
+                    result = await reader(
+                        self.backend, payload["reference"], frontier, payload["revision"], payload["object_kind"],
+                    )
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")
@@ -1221,28 +1044,25 @@ def present_detail(templates, result, surface):
     )
     correction_frontier = result.get("correction_frontier")
     suspend_frontier = result.get("suspend_frontier")
-    mark_new_frontier = result.get("mark_new_frontier")
-    competing_selection = result.get("competing_selection")
     negative_requests = (
         {choice["decision"]: _request_id() for choice in content["review_evidence"]["choices"]}
         if content and content.get("negative_review_frontier") else {}
     )
     return {
-        "html": templates.get_template(template).render(items=result["items"], surface=surface,
+        "html": templates.get_template(template).render(
+            items=result["items"], surface=surface,
             frontier=result.get("frontier"), confirmation_digest=result.get("confirmation_digest"),
             core_anchor=result.get("core_anchor"), core_review_pair=result.get("core_review_pair"),
             base_comparison=result.get("base_comparison"), usage_continuing=result.get("usage_continuing", False),
             usage_loaded="procedure_usage" in result, procedure_usage=result.get("procedure_usage"),
+            procedure_negatives=result.get("procedure_negatives"),
             acceptance_request_id=_request_id() if result.get("web_accept_available") else None,
             disposition_request_id=_request_id() if result.get("web_disposition_available") else None,
             web_edit_available=result.get("web_edit_available", False), web_support_repair=result.get("web_support_repair", False),
             correction_frontier=correction_frontier, correction_request_id=_request_id() if correction_frontier else None,
             suspend_frontier=suspend_frontier, suspend_request_id=_request_id() if suspend_frontier else None,
-            mark_new_frontier=mark_new_frontier, mark_new_request_id=_request_id() if mark_new_frontier else None,
-            competing_selection=competing_selection, competing_request_id=_request_id() if competing_selection else None,
             negative_requests=negative_requests,
-            support_replace_request_id=_request_id() if result.get("support_actions", {}).get("replace") else None,
-            support_deprecate_request_id=_request_id() if result.get("support_actions", {}).get("deprecate") else None),
+        ),
         "source_preview": preview,
         "semantic_text": semantic_text,
         "selection": selection,
@@ -1361,31 +1181,6 @@ def _shorten_ref(value):
     return value
 
 
-def _extract_json_string_field(raw, field):
-    needle = f'"{field}": "'
-    idx = raw.find(needle)
-    if idx < 0:
-        needle = f'"{field}":"'
-        idx = raw.find(needle)
-    if idx < 0:
-        return None
-    pos = idx + len(needle)
-    chars, escaped = [], False
-    while pos < len(raw) and len(chars) < 1200:
-        ch = raw[pos]
-        pos += 1
-        if escaped:
-            chars.append({"n": "\n", "t": "\t", "r": "", '"': '"', "\\": "\\"}.get(ch, ch))
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == '"':
-            break
-        else:
-            chars.append(ch)
-    return "".join(chars).strip() or None
-
-
 def _human_jsonl(text):
     if not isinstance(text, str) or not text.strip():
         return {"role": "raw", "label": "原文", "text": "", "timestamp": None, "is_raw": True}
@@ -1395,21 +1190,7 @@ def _human_jsonl(text):
     try:
         obj = json.loads(stripped)
     except ValueError:
-        role, label = "raw", "原始片段"
-        if '"user_message"' in stripped or '"role": "user"' in stripped:
-            role, label = "user", "用户"
-        elif '"agent_message"' in stripped or '"role": "assistant"' in stripped:
-            role, label = "assistant", "助手"
-        elif '"function_call"' in stripped or '"function_call_output"' in stripped:
-            role, label = "tool", "工具"
-        body = (
-            _extract_json_string_field(stripped, "message")
-            or _extract_json_string_field(stripped, "text")
-            or _extract_json_string_field(stripped, "output")
-            or _extract_json_string_field(stripped, "arguments")
-            or stripped
-        )
-        return {"role": role, "label": label, "text": body, "timestamp": None, "is_raw": body == stripped}
+        return {"role": "raw", "label": "原始片段", "text": stripped, "timestamp": None, "is_raw": True}
     if not isinstance(obj, dict):
         return {"role": "raw", "label": "原文", "text": stripped, "timestamp": None, "is_raw": True}
     ts = obj.get("timestamp")

@@ -49,7 +49,7 @@
         <dt>验证任务 ID</dt><dd><code>{{ basis.validator_job_id }}</code>（可在系统页精确回查）</dd>
         <dt>原待审提案</dt><dd>{{ exact_work_link('revision_proposal_revision', audit.reviewed_proposal_revision_id) }}</dd>
         <dt>原 Atom 授权</dt><dd>{{ exact_work_link('revision_proposal_revision', basis.atom_acceptance_revision_id) }}</dd>
-        <dt>接受时的支持验证</dt><dd>{{ exact_work_link('global_support_validation', basis.support_validation_revision_id) }}</dd>
+        <dt>接受时的支持验证</dt><dd><code>{{ basis.support_validation_revision_id|short_ref }}</code></dd>
         <dt>已发布成员</dt><dd>
           {{ exact_work_link('core_membership', audit.accepted_target.membership_revision_id, audit.accepted_target.core_membership_id) }}
         </dd>
