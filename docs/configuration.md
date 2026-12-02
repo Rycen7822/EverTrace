@@ -35,12 +35,12 @@ See the [full example](../config/evertrace.example.toml) for fields/defaults and
 
 | 配置段 / Section | 作用和注意事项 / Purpose and cautions |
 |---|---|
-| `runtime` | 数据目录、日志级别、后台 worker；目录和 worker 数变更需重启。 / Data location, log level and background workers; location/worker changes require restart. |
+| `runtime` | 数据目录与日志级别；数据目录变更需重启。 / Data location and log level; changing the data location requires restart. |
 | `dreaming` | 空闲维护与复核预算；不是每个周期必然生成新记忆。 / Idle maintenance/review budgets, not a promise of new memory every cycle. |
-| `procedure` | 方法候选与晋升设置；`auto_publish_full=true` 不代表完整 AutoFull 已可运行。 / Proposal/promotion settings; the flag does not make full AutoFull operational. |
+| `procedure` | 方法候选与晋升设置；完整 AutoFull 尚未可运行。 / Proposal and promotion settings; complete AutoFull is not yet operational. |
 | `global_promotion` | 各资产进入全局范围的策略；仓库来源不自动变成全局权限。 / Global promotion policy; repository evidence is not global authority. |
 | `search` | search/get 的输出预算；不是模型质量分数。 / Search/get output budgets, not quality scores. |
-| `session_import` | 历史元数据回填、正文导入并发和每轮大小；元数据存在不代表正文已获准导入。 / Metadata backfill and body-import limits; metadata is not body permission. |
+| `session_import` | 历史元数据回填与正文导入大小限制；元数据不代表正文许可。 / Metadata backfill and body-import size limits; metadata is not body permission. |
 | `capture` | 预览、inline payload 大小；有界采集可能产生明确的部分状态。 / Preview and inline size limits; bounded capture can be partial. |
 | `recovery` | 捕获超时和恢复包大小；不是任意文件/命令都可完整恢复的保证。 / Capture timeouts and bundle limits, not universal recovery guarantees. |
 | `llm` | 提供方、模型、凭据变量、并发、日预算与语义丰富策略。 / Provider, model, credential variable, concurrency, daily budgets and enrichment. |
@@ -127,9 +127,13 @@ evertrace --config /absolute/config.toml --config-reload
 evertrace --config /absolute/config.toml --doctor
 ```
 
-daemon 会监测配置文件，也提供显式 reload；关注 `Applied`、`Rejected`、`RestartRequired` 及 active/pending 信息，而不仅是进程退出码。无效配置不会替换最后可用配置。`runtime.data_dir`、`runtime.background_workers` 需要重启；**改数据目录不是数据迁移**。环境变量值改变也需要让 daemon 获取新的进程环境，通常需重启。
+daemon 会监测配置文件，也提供显式 reload；关注 `Applied`、`Rejected`、`RestartRequired` 及 active/pending 信息，而不仅是进程退出码。
+无效配置不会替换最后可用配置。`runtime.data_dir` 变更需要重启；**改数据目录不是数据迁移**。环境变量值改变也需要让 daemon 获取新的进程环境，通常需重启。
 
-The daemon watches the file and supports explicit reload. Inspect `Applied`, `Rejected`, `RestartRequired` and active/pending values, not just exit status. Invalid configuration does not replace last-good state. `runtime.data_dir` and `runtime.background_workers` require restart; **changing the directory does not migrate data**. Changed environment values must also reach the process, usually through restart.
+The daemon watches the file and supports explicit reload.
+Inspect `Applied`, `Rejected`, `RestartRequired` and active/pending values, not just exit status.
+Invalid configuration does not replace last-good state. `runtime.data_dir` requires restart; **changing the directory does not migrate data**.
+Changed environment values must also reach the process, usually through restart.
 
 如果编辑了 data_dir 导致 CLI 找错 socket，可用 `--config-reload --socket /absolute/old-data-root/runtime/evertraced-v1.sock` 联系原 daemon。不要删除原 socket 或锁文件强行启动新 writer。详见[运维](operations.md)。
 

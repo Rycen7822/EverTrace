@@ -133,11 +133,11 @@ Select 1–64 actual current objects. Inspect publication status and paths. Expo
 
 ## 工作区恢复与卸载 / Worktree recovery and uninstall
 
-RecoveryBundle 用于选定工作区的恢复。先核 bundle、目标和当前状态；Web 恢复写动作尚未接入，旧终端入口仍在迁移中。
+RecoveryBundle 用于选定工作区的恢复。先核对 bundle、目标和当前状态，再通过本机 WebUI 执行受管恢复。
 
 普通 Post Hook 看到命令结束不能证明恢复成功；`unknown` 或 `partially_applied` 不能当成 `applied`，不要强制改状态或重复应用。
 
-A RecoveryBundle restores a selected worktree. Check the bundle, target and current state first. Web recovery writes are pending; the old terminal entry remains during migration.
+A RecoveryBundle restores a selected worktree. Check the bundle, target and current state before applying managed recovery in the local WebUI.
 
 A Post Hook observing command completion does not prove success. Do not treat `unknown`/`partially_applied` as `applied`, edit state or blindly reapply.
 

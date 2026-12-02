@@ -46,7 +46,6 @@ cc --version
 c++ --version
 cmake --version
 pkg-config --version
-protoc --version
 rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
 rustc +1.97.1 --version
 ```
@@ -183,9 +182,9 @@ Without user systemd, use the manual daemon command printed by the installer. Fo
 
 **费用与副作用：** live canary 使用宿主正常的配置、认证、模型和信任设置，可能产生模型费用；现有第三方 Hook、notify 或 MCP 的副作用不能保证不存在。探测成功也不等于五项能力门全部通过，必须阅读每项结果。`--install ... --live-canary` 具有同类影响。
 
-**Cost and side effects:** qualified runtime events may propose and accept an evidenced method through the native scheduler, using the configured provider.
-
-A later session reuses the persisted version without relabeling an accepted draft. The read itself does not create a Task, Workstream or Episode.
+**Cost and side effects:** a live canary uses the host's normal configuration, authentication, model and trust settings and may incur model charges;
+side effects from existing third-party hooks, notifications or MCP servers cannot be ruled out.
+A successful probe does not mean all five capability gates passed; inspect each gate's result. `--install ... --live-canary` has the same impact.
 
 ## 7. 验证第一条记忆 / Verify one real memory
 

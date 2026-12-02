@@ -194,11 +194,11 @@ The browser does not persist bodies in localStorage, IndexedDB or offline caches
 
 ## CLI 与 MCP 的区别 / CLI versus MCP
 
-`evertrace --help` 是当前 CLI 参数真源。CLI 以互斥的 `--xxx` 模式提供配置、诊断、安装、管理、备份和 TUI 等入口；旧顶层子命令已停止接受。无参数只显示帮助，不启动服务。**没有 `evertrace search` 或 `evertrace get` 子命令**。search/get 是 MCP 工具的 action。
+`evertrace --help` 是当前 CLI 参数真源。CLI 以互斥的 `--xxx` 模式提供配置、诊断、安装、管理、备份和 Web 等入口；旧顶层子命令已停止接受。无参数只显示帮助，不启动服务。**没有 `evertrace search` 或 `evertrace get` 子命令**。search/get 是 MCP 工具的 action。
 
 Use `evertrace --help` for CLI arguments.
 
-Mutually exclusive `--xxx` modes handle configuration, diagnostics, installation, administration, backup and TUI.
+Mutually exclusive `--xxx` modes handle configuration, diagnostics, installation, administration, backup and Web.
 
 Retired top-level subcommands are rejected; no arguments prints help without starting a service. **There are no `evertrace search` or `evertrace get` CLI subcommands**; these are actions on the MCP tool.
 
@@ -211,13 +211,13 @@ evertrace --config /absolute/config.toml --config-check
 evertrace --config /absolute/config.toml --config-show
 ```
 
-新安装器生成的接线使用独立的 `evertrace-mcp --config PATH --mcp ...`；通用入口 `evertrace --config PATH --mcp ...` 仍存在，旧接线由安装/升级流程验证处理。独立程序只接受 `--mcp` 模式，不能用它运行 `--doctor`、`--tui` 等通用 CLI 操作；命令帮助仍查看 `evertrace --help`。当前安装包需要四个同版本程序，见 [README 的程序清单](../README.md#installation-package)，不要沿用只复制三个程序的旧示例。
+新安装器生成的接线使用独立的 `evertrace-mcp --config PATH --mcp ...`；通用入口 `evertrace --config PATH --mcp ...` 仍存在，旧接线由安装/升级流程验证处理。独立程序只接受 `--mcp` 模式，不能用它运行 `--doctor`、`--web` 等通用 CLI 操作；命令帮助仍查看 `evertrace --help`。当前安装包需要四个同版本程序，见 [README 的程序清单](../README.md#installation-package)，不要沿用只复制三个程序的旧示例。
 
 New installer-managed wiring uses `evertrace-mcp --config PATH --mcp ...`.
 
 The general `evertrace --config PATH --mcp ...` entry point remains; installation/upgrade validates existing wiring.
 
-The dedicated program accepts only the `--mcp` mode and does not provide general CLI operations such as `--doctor` or `--tui`; use `evertrace --help` for command help.
+The dedicated program accepts only the `--mcp` mode and does not provide general CLI operations such as `--doctor` or `--web`; use `evertrace --help` for command help.
 
 Current packages require four matching programs; see the [README package list](../README.md#installation-package), not older three-program copy examples.
 
@@ -278,69 +278,6 @@ Without a reliable current binding, use an actual repository/worktree ID or an e
 | 正式方法 / Accepted procedure | 仍有适用范围、版本、状态和使用条件；返回不证明使用成功。 / Still constrained by scope, version, state and use conditions; returned does not mean successfully used. |
 | 规范性约束 / Normative constraint | 需要独立策略来源和权限验证；普通文本不能自授此身份。 / Requires separately verified policy source and authority. |
 | Warning/partial/unavailable | 阅读警告和来源缺项；不把缺证当成反证，也不忽略降级继续执行危险操作。 / Inspect missing evidence and warnings; absence is not proof, and degraded results are not permission for risky actions. |
-
-## 旧终端入口（待退役） / Terminal entry pending retirement
-
-管理入口正在统一到 `--web`。下列 TUI 功能仍有旧消费者，供迁移期间查阅；新功能不再往 TUI 扩展。
-
-Management is moving to `--web`. The following terminal functions remain during migration; new management work belongs in Web.
-
-```sh
-evertrace --config /absolute/config.toml --tui
-```
-
-三个主要页面：Inbox 查看待治理的提议；Explorer 浏览来源和对象、详情与关联；System 查看 daemon、配置、后台 job、备份和诊断。显示为空时先刷新，再检查来源许可和任务状态，不猜造对象。
-
-The three main pages are Inbox (proposals), Explorer (sources, objects, details and relations), and System (daemon/configuration/jobs/backups/diagnostics). Refresh and check access/job state before interpreting an empty view.
-
-当前可见页按上次读取结束时间判断自动刷新：System 至少间隔 15 秒，Inbox/Explorer 至少 5 秒。只有已连接、没有读取/待处理请求、编辑/确认弹窗或筛选输入时才会自动刷新；不是固定周期轮询。空闲时可按 `r` 请求手动刷新，不能用它绕过正在处理的操作。
-
-Auto-refresh is measured from the previous read's completion: at least 15 seconds for the visible System page, five seconds for Inbox/Explorer.
-
-It requires a connection and no read, pending request, edit/confirmation dialog or filter input; it is not a fixed-rate poll.
-
-Press `r` when idle to request a manual refresh, not to bypass an operation already in progress.
-
-这些间隔不是后台采集、摘要或 job 完成的期限。完整诊断可能比普通列表慢；读取失败或耗时较长时，界面可能保留上次数据，应看状态提示，不能把旧数据显示成“任务已经完成”。
-
-These intervals are not capture, summary or job-completion deadlines. Full diagnostics can be slower than list reads. Slow or failed reads may leave the previous data visible; inspect the status rather than treating retained data as proof of completion.
-
-| 按键 / Key | 操作 / Action |
-|---|---|
-| `1` / `2` / `3` | Inbox / Explorer / System |
-| `j` / `k` | 下一项 / 上一项；next / previous |
-| `Enter` | 打开所选详情；open selected detail |
-| `?` / `:` | 帮助 / 当前命令；help / current commands |
-| `/` | 筛选当前页，不是 MCP 全局检索；filter the current page, not a global MCP search |
-| `o` | 打开支持的来源/依赖关联；open supported source/dependency relations |
-| `Esc` | 取消当前编辑或确认；cancel the current editor/confirmation |
-| `r` | 刷新；refresh |
-| `n` / `b` | 下一页 / 首页；next / first page |
-| `q` | 退出 TUI；quit TUI |
-| System 中 `C` | 编辑配置；edit configuration |
-| System 中 `B` / `V` | 创建备份 / 验证所选备份；create / verify selected backup |
-
-以页面底部提示和当前对象支持的操作为准；编辑/确认模式下按键含义可能不同。写操作依赖当前 revision/frontier，发生冲突应刷新并重新判断，不循环提交旧版本。Recovery/Forget/Accept 等动作必须先看详情和确认提示。
-
-Use the footer and actions supported by the selected object; keys differ in edit/confirmation modes. Writes depend on current revisions/frontiers. On conflict, refresh and reassess instead of repeatedly submitting stale state. Inspect details before Recovery, Forget or Accept actions.
-
-### 提议与支持详情 / Proposal and support details
-
-`E` 的含义取决于详情：符合条件的待治理提议可进入“编辑并接受”；已验证资产的 support 详情只有在提供替换草稿时才允许“提交替换”。替换草稿必须有实际修改，提交产生 Pending 提议，不直接替换已生效资产，也不自动满足后续接受/资格条件。
-
-`E` depends on the detail: an eligible proposal may offer edit-and-accept; a validated asset's support detail offers submit-replacement only when a replacement draft is available.
-
-The draft must actually change.
-
-Submitting it creates a Pending proposal, not an immediate replacement of the active asset or automatic acceptance/qualification.
-
-`D` 仅在 support 详情允许全局 Atom 弃用时打开原因编辑，必须填写合法原因；它提交 Pending 弃用提议，不直接删除资产。操作不可用或发生冲突时，查看当前条件并刷新，不手造 revision、权限或提议载荷来绕过限制。
-
-`D` opens a reason editor only when the support detail permits global Atom deprecation.
-
-A valid reason is required; this submits a Pending deprecation proposal, not direct deletion.
-
-If unavailable or conflicting, inspect the current conditions and refresh; do not invent revisions, permissions or payloads to bypass them.
 
 ## 会话导入和范围管理 / Import and scope administration
 

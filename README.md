@@ -119,7 +119,7 @@ Background summaries are useful memory in their own right. Method proposals are 
 - Ordinary source-backed reads do not require modifying host source code. Trust and source access still apply.
 - Without a read request, proactive delivery is not guaranteed.
 - Capture completeness, recovery qualification, active recall, strong cross-source normalization and project-policy authority have independent host gates. Installation or one successful probe does not enable all of them.
-- **Complete AutoFull qualification and initial automatic acceptance are not delivered.** `procedure.auto_publish_full = true` is configuration intent, not a working full-auto guarantee.
+- **Complete AutoFull qualification and initial automatic acceptance are not delivered.** Full-auto procedure publication is not yet operational.
 - General experiment-result verification has service-level implementation, not a verified autonomous path for every normal tool result.
 - Real authenticated-host acceptance, model quality, natural method effectiveness and advanced retrieval-quality evaluation are not established by the local test suite.
 
@@ -130,8 +130,6 @@ Use a non-sensitive test project first. Do not treat recovery bundles as your on
 `crates/` contains the Rust workspace; `config/` contains the full configuration example; `packaging/` contains managed integration templates; `fixtures/` contains test inputs; `docs/` contains public user and contributor guides.
 
 Local design archives under `docs/baseline/`, orchestration records under `.work/`, and agent instruction/state files are intentionally ignored. They are not prerequisites for following these public guides. Do not force-add private notes, model credentials or runtime data.
-
-Local architecture maintenance uses `document_set_version = 73` and `tools/release_architecture_baseline.py` for validated, atomic updates of the private design archive; this is not the product release version.
 
 See [Development](docs/development.md) for checks and resource limits. Report reproducible failures with the commit, platform, command and sanitized error; never attach raw session archives or credentials.
 

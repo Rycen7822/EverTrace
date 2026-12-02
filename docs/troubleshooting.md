@@ -38,8 +38,8 @@ Effective-config output reads disk; doctor health/current diagnostics come from 
 | shell 可用但服务缺密钥 / Service missing key | shell export 不等于服务环境；按配置指南设置 private env file/drop-in 并重启服务。 / Provision the service environment and restart. |
 | queued 后看不到结果 / Queued without result | 在 System 查该 job 的最终状态；不要将 exit 0 当完成或立刻重复提交。 / Inspect the actual job; queued/exit 0 is not completion. |
 | 检索为空 / Empty search | 检查实际 source、scope、删除/撤销、当前版本和任务；全新实例为空正常。 / Check sources, scope, deletion/revocation, current revision and jobs; new instances are empty. |
-| TUI revision/frontier 冲突 | `r` 刷新，重新选对象并核对操作；不反复提交旧 revision。 / Refresh, reselect and reassess; do not loop stale writes. |
-| `RestartRequired` | data_dir/worker 数需重启；改变 data_dir 不会搬迁原数据。 / Restart for location/worker changes; a new path does not migrate data. |
+| WebUI revision/frontier 冲突 | 刷新页面，重新选对象并核对操作；不反复提交旧 revision。 / Refresh, reselect and reassess; do not loop stale writes. |
+| `RestartRequired` | `runtime.data_dir` 变更需重启；改变 `data_dir` 不会搬迁原数据。 / Restart when `runtime.data_dir` changes; a new path does not migrate data. |
 | restore 返回 `historical_only` | 未满足当前激活/删除账本边界；保留历史结果，不冒充已恢复。 / Activation/deletion-ledger requirements are unmet; historical data is not an activated restore. |
 
 ## 编译、内存与磁盘 / Builds, RAM and disk

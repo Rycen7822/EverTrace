@@ -44,10 +44,9 @@ Protocol differences do not enter domain objects, storage schemas, Hook or MCP a
 | `evertrace-store` | SQLite 权威 journal/current/runtime/relations 与 FTS5 检索、Zvec 懒加载向量索引、CAS 与持久化维护。 / Authoritative SQLite state and FTS5 search, lazy Zvec vector index, CAS and persistence maintenance. |
 | `evertrace-engine` | 业务编排、摄入/归一、后台合成与复核、权限、检索、恢复及治理服务。 / Runtime orchestration, ingestion, background synthesis/review, authorization and services. |
 | `evertrace-protocol` | 本地协议 framing、握手、请求/响应、MCP schema 和 DTO。 / Local transport, handshake, envelopes, MCP schema and DTOs. |
-| `evertrace-tui` | 迁移期保留的旧终端消费者，不是管理功能的目标入口。 / Retained terminal consumer during migration, not the target management UI. |
 | `evertrace-hook` | 同步 Hook 可执行程序。 / Synchronous capture executable. |
 | `evertraced` | daemon 入口、信号与服务接线。 / Daemon entry point, signals and service wiring. |
-| `evertrace-cli` | CLI、MCP stdio 和显式 `--web` 分派；旧 TUI 入口待退役。 / CLI, MCP stdio and explicit Web dispatch; the old TUI entry remains pending retirement. |
+| `evertrace-cli` | CLI、MCP stdio 和显式 `--web` 分派。 / CLI, MCP stdio and explicit Web dispatch. |
 | `webui/`（Python 包） | 按需管理应用后端、页面读模型、HTTP/会话、模板与静态资源。 / On-demand management backend, page read models, HTTP/sessions, templates and assets. |
 | `evertrace-testkit` | 集成测试及必要的测试支持，不是生产控制器。 / Integration tests/support, not a production controller. |
 
@@ -61,9 +60,9 @@ Explicit `evertrace --web` starts the matching independent Python package. Pytho
 
 Rust retains the normal Agent core, domain eligibility, authorization, source/deletion gates, recovery and the single writer. Python neither opens native storage nor becomes another authority.
 
-记忆、来源和多类工作/研究记录已接入只读路径。管理写动作、剩余 Rust 页面逻辑和 TUI 退役、完整打包及资源验收仍在进行。
+记忆、来源和多类工作/研究记录已接入只读路径。管理写动作、完整打包及资源验收仍在进行。
 
-Read-only memory, source and multiple work/research paths are connected. Management writes, remaining Rust presentation/TUI retirement, packaging and resource acceptance are in progress.
+Read-only memory, source and multiple work/research paths are connected. Management writes, packaging and resource acceptance are in progress.
 
 不运行 `--web` 时，不启动 Python Web 进程，也不加载页面资源或建立 Web 缓存、监听器和后台任务。核心入口可在没有 Web 组件的情况下运行。完整功能接入后的进程、内存和 CPU 三态测量仍待完成。
 
