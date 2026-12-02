@@ -824,25 +824,6 @@ impl JournalWriter {
             .observation_repository_scopes(sources, deadline)
     }
 
-    /// None means the lookup deadline expired, never that the source has no restrictions.
-    pub fn process_source_repository_scopes(
-        &self,
-        sources: &std::collections::BTreeSet<String>,
-        deadline: std::time::Instant,
-    ) -> Result<Option<crate::projections::SourceRepositoryScopes>, StoreError> {
-        self.admission_state
-            .process_source_repository_scopes(sources, deadline)
-    }
-
-    /// Classify only the controller identities in the current spool request.
-    pub fn purged_capture_processes(
-        &self,
-        mut controllers: std::collections::BTreeSet<String>,
-    ) -> std::collections::BTreeSet<String> {
-        controllers.retain(|source| self.admission_state.capture_process_purge_applies(source));
-        controllers
-    }
-
     pub fn repository_read_context(
         &self,
         ids: &std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
@@ -1375,56 +1356,6 @@ impl JournalWriter {
         self.commit_inner(command, ingested_at_us, None).await
     }
 
-    /// Ingest has already verified the original live terminal. Check its accepted owner at
-    /// the writer, so a revoke or purge cannot race the continuation's L0 admission.
-    pub async fn commit_live_process_terminal(
-        &mut self,
-        command: &JournalCommand,
-        ingested_at_us: i64,
-    ) -> Result<CommitOutcome, StoreError> {
-        use evertrace_domain::evidence::CorrelationAdmission;
-        let terminal = command
-            .events()
-            .iter()
-            .find_map(|event| match &event.payload {
-                JournalPayload::SourceObservationRecorded(value) => Some(value),
-                _ => None,
-            });
-        let surface = command
-            .events()
-            .iter()
-            .find_map(|event| match &event.payload {
-                JournalPayload::EvidenceSurfaceRecorded(value) => Some(value),
-                _ => None,
-            });
-        let receipt = command
-            .events()
-            .iter()
-            .find_map(|event| match &event.payload {
-                JournalPayload::SourceReceiptRecorded(value) => Some(value),
-                _ => None,
-            });
-        if let (Some(terminal), Some(receipt), Some(surface)) = (terminal, receipt, surface)
-            && let Some(gate) = self
-                .admission_state
-                .recover_native_terminal_gate(terminal, receipt, surface)?
-        {
-            let mut events = command.events().to_vec();
-            for event in &mut events {
-                if let JournalPayload::SourceObservationRecorded(value) = &mut event.payload
-                    && value.source_observation_id == terminal.source_observation_id
-                {
-                    value.correlation.admission = CorrelationAdmission::ExactCapable;
-                    value.correlation.strong_gate_receipt_ref = Some(gate);
-                    break;
-                }
-            }
-            let command = JournalCommand::new(command.command_id(), events)?;
-            return self.commit(&command, ingested_at_us).await;
-        }
-        self.commit(command, ingested_at_us).await
-    }
-
     pub async fn commit_if_frontier(
         &mut self,
         command: &JournalCommand,
@@ -1462,27 +1393,6 @@ impl JournalWriter {
             return Ok(None);
         }
         decode_committed_command(rows).map(Some)
-    }
-
-    /// Read one accepted source command through its existing observation/sequence indexes.
-    pub async fn source_observation_command(
-        &self,
-        source: evertrace_domain::ids::SourceObservationId,
-    ) -> Result<Option<CommittedCommand>, StoreError> {
-        let Some(seq) = self
-            .validated_current_read(|state, _| Ok(state.source_observation_journal_seq(source)))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let rows = self.lock_sqlite()?.rows_page(seq.saturating_sub(1), seq)?;
-        let [row] = rows.as_slice() else {
-            return Err(StoreError::StoreCorrupt);
-        };
-        if row.seq != seq || row.event_type != "source_observation_recorded_v1" {
-            return Err(StoreError::StoreCorrupt);
-        }
-        self.committed_command(row.command_id).await
     }
 
     pub async fn committed_commands(
@@ -1560,16 +1470,6 @@ impl JournalWriter {
                 }
             }
             _ => {}
-        }
-        // Pending confirmation can win after ingest selected a frame. Do not append
-        // fresh trial evidence in that case; ingest will reclassify the durable frame.
-        if command.events().iter().any(|event| {
-            matches!(&event.payload, JournalPayload::SourceReceiptRecorded(receipt)
-                if evertrace_capture::process_source::trial_controller(
-                    receipt.source_instance_id.as_str(), receipt.source_revision.as_str(), receipt.source_kind,
-                ).is_some_and(|source| self.admission_state.capture_process_purge_applies(source)))
-        }) {
-            return Err(StoreError::StaleFrontier);
         }
         let retirements = self.admission_state.compile_recall_retirements(
             command.events().iter().map(|event| {
@@ -2686,32 +2586,6 @@ impl JournalWriter {
         .await
     }
 
-    /// Explicit source qualification reads only these three producer generations.
-    pub async fn source_canary_context(
-        &self,
-        seeds: &[evertrace_domain::ids::SourceObservationId; 3],
-        source_revision: &str,
-    ) -> Result<crate::projections::CaptureCurrentContext, StoreError> {
-        self.validated_current_read(|state, stamp| {
-            state.source_canary_context(seeds, source_revision, stamp.has_failed_job)
-        })
-        .await
-    }
-
-    pub async fn checkpoint_current_context(
-        &self,
-        sources: std::collections::BTreeSet<evertrace_domain::ids::SourceObservationId>,
-        trigger: evertrace_domain::ids::SourceObservationId,
-        reason: evertrace_domain::work::CheckpointReason,
-    ) -> Result<Option<crate::SegmentationReadContext>, StoreError> {
-        self.validated_current_read(|state, _| {
-            self.lock_sqlite()?.with_checkpoint_causation(|causation| {
-                state.checkpoint_current_context(&sources, trigger, reason, causation)
-            })
-        })
-        .await
-    }
-
     pub async fn idle_checkpoint_current_context(
         &self,
         episodes: std::collections::BTreeSet<evertrace_domain::ids::WorkEpisodeId>,
@@ -3327,15 +3201,6 @@ impl JournalWriter {
                 .map_err(|_| StoreError::StoreCorrupt)? = [None, None];
         }
         result
-    }
-
-    pub async fn physical_normalization_context(
-        &self,
-        observation_id: evertrace_domain::ids::SourceObservationId,
-    ) -> Result<ReconciliationFrontier, StoreError> {
-        self.project_current(false)
-            .await?
-            .physical_normalization_context(observation_id)
     }
 
     pub async fn reconciliation_frontier(

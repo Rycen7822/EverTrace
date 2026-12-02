@@ -364,25 +364,10 @@ fn work_visible(
             return Ok(false);
         }
     }
-    let mut missing = BTreeSet::new();
-    let mut source_roots = BTreeSet::new();
     for reference in &task.request_root_refs {
-        let Some((receipt, observation)) = source_pair(snapshot, reference)? else {
-            missing.insert(reference);
-            continue;
+        let Some((receipt, _observation)) = source_pair(snapshot, reference)? else {
+            return Ok(false);
         };
-        // A source-backed Task carries both a logical root and its exact observation.
-        // The alias is visible only through that retained pair, never by its spelling alone.
-        if receipt.identity_domain == evertrace_capture::goal_source::IDENTITY_DOMAIN
-            && receipt.source_kind == EvidenceSourceKind::Other
-            && receipt.observation_role == ObservationRole::StateProbe
-            && observation.source_role == SourceRole::Host
-            && observation.content_trust == ContentTrust::Observed
-            && observation.observation_role == ObservationRole::StateProbe
-            && receipt.source_ref == format!("native-host-goal:{}", receipt.source_session_ref)
-        {
-            source_roots.insert(receipt.source_ref.clone());
-        }
         if let Some(repository) = receipt.repository_instance_id
             && !repository_visible(
                 snapshot,
@@ -395,9 +380,7 @@ fn work_visible(
             return Ok(false);
         }
     }
-    Ok(missing
-        .iter()
-        .all(|reference| source_roots.contains(*reference)))
+    Ok(true)
 }
 
 fn missing_stream_fields(value: Option<&StreamDeclaration>) -> Vec<String> {

@@ -3590,42 +3590,9 @@ pub(crate) async fn source_instance_read_assessment(
             (source, allowed)
         })
         .collect::<BTreeMap<_, _>>();
-    // Live process archives have no historical-session approval record. Once their
-    // Work source is independently bound to a physical scope, that restriction still applies.
-    let processes = sources
-        .values()
-        .filter(|source| source.starts_with("process:"))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let restrictions = if processes.is_empty() {
-        BTreeMap::new()
-    } else {
-        // This is queued metadata work, not a filesystem probe. Keep the caller's
-        // absolute deadline instead of truncating its remaining budget to a probe quantum.
-        writer
-            .process_source_repository_scopes(processes, deadline)
-            .await
-            .map_err(map_writer)?
-            .ok_or(SessionImportServiceError::Unavailable)?
-    };
-    let (blocked_repositories, observations) = crate::repository::repository_read_assessment(
-        writer,
-        restrictions.values().flatten().copied().collect(),
-        authority,
-        deadline,
-    )
-    .await
-    .map_err(map_writer)?;
-    revoked.extend(observations);
     let blocked = sources
         .into_iter()
-        .filter_map(|(row, source)| {
-            (permissions.get(&source) == Some(&false)
-                || restrictions
-                    .get(&source)
-                    .is_some_and(|ids| !ids.is_disjoint(&blocked_repositories)))
-            .then_some(row)
-        })
+        .filter_map(|(row, source)| (permissions.get(&source) == Some(&false)).then_some(row))
         .collect();
     Ok((blocked, revoked))
 }

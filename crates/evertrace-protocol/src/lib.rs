@@ -149,11 +149,8 @@ impl LocalServer {
                 Command::RequestRecovery(_) => Err(ErrorCode::InvalidInput),
                 Command::IssueMcpBinding(_)
                 | Command::ObserveSessionSource(_)
-                | Command::ObserveProcessSource { .. }
                 | Command::RunHostCanary(_)
                 | Command::RunRegisteredHostCanary(_)
-                | Command::RunExecutionCanary(_)
-                | Command::RunProcessCanary(_)
                 | Command::ConfigReload
                 | Command::ConfigRead
                 | Command::ConfigWrite(_)
@@ -842,7 +839,6 @@ pub async fn request_health(
         | Response::RecoveryAction(_)
         | Response::McpBindingIssued(_)
         | Response::SessionSourceObserved(_)
-        | Response::ProcessSourceObserved(_)
         | Response::McpResult(_)
         | Response::McpReturned
         | Response::RecallCue(_)
@@ -874,7 +870,6 @@ pub async fn request_recovery(
         | Response::RecoveryTerminal(_)
         | Response::McpBindingIssued(_)
         | Response::SessionSourceObserved(_)
-        | Response::ProcessSourceObserved(_)
         | Response::McpResult(_)
         | Response::McpReturned
         | Response::RecallCue(_)
@@ -1078,22 +1073,6 @@ pub fn request_session_source_observation_sync(
         timeout_limit,
     )? {
         response::Response::SessionSourceObserved(value) => Ok(value),
-        _ => Err(error::SyncProtocolError::InvalidResponse),
-    }
-}
-
-#[cfg(unix)]
-pub fn request_process_source_observation_sync(
-    socket_path: &Path,
-    build_id: &str,
-    source_observation_id: evertrace_domain::ids::SourceObservationId,
-    timeout_limit: Duration,
-) -> Result<response::ProcessSourceObservedResponse, error::SyncProtocolError> {
-    let command = command::Command::ObserveProcessSource {
-        source_observation_id,
-    };
-    match request_source_observation_sync(socket_path, build_id, command, timeout_limit)? {
-        response::Response::ProcessSourceObserved(value) => Ok(value),
         _ => Err(error::SyncProtocolError::InvalidResponse),
     }
 }

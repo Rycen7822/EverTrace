@@ -2158,15 +2158,6 @@ impl CurrentFacts {
         self.selected_reconciliation_frontier(observation_ids, false)
     }
 
-    /// Request-local live evidence may enrich an already normalized occurrence.
-    /// This selector is never used by the background dirty/watermark scheduler.
-    pub fn physical_normalization_context(
-        &self,
-        observation_id: SourceObservationId,
-    ) -> Result<ReconciliationFrontier, StoreError> {
-        self.selected_reconciliation_frontier(&[observation_id], true)
-    }
-
     fn selected_reconciliation_frontier(
         &self,
         observation_ids: &[SourceObservationId],
@@ -2923,7 +2914,6 @@ struct RepairedSupportAuthority {
 }
 
 /// Request-local repository restrictions derived from already admitted source/Work facts.
-pub type SourceRepositoryScopes = BTreeMap<String, BTreeSet<RepositoryId>>;
 pub type ObservationRepositoryScopes = BTreeMap<SourceObservationId, BTreeSet<RepositoryId>>;
 
 /// Exact immutable root plus its finite authority inputs; no UI model or whole-library snapshot.
@@ -4417,7 +4407,6 @@ struct ObjectDeletionPreviewInputs<'a> {
 
 struct RepositoryScopePreviewInputs<'a> {
     work_bindings: &'a BTreeMap<WorkBindingRevisionId, (WorkBindingRevision, u64)>,
-    source_observations: &'a SourceObservationFacts,
     inventory: &'a inventory::InventoryState,
     session_imports: &'a BTreeMap<String, crate::session_import::SessionImportCurrent>,
     jobs: Vec<&'a DurableJob>,
@@ -4466,7 +4455,6 @@ pub(crate) struct RepositoryClosureKeys {
     source_observation_ids: BTreeSet<SourceObservationId>,
     source_receipt_ids: BTreeSet<SourceReceiptId>,
     source_revisions: BTreeSet<(SourceInstanceId, SourceRevision)>,
-    bound_process_controllers: BTreeSet<String>,
     host_occurrence_ids: BTreeSet<HostOccurrenceId>,
     operation_ids: BTreeSet<OperationId>,
     scope_effect_ids: BTreeSet<ScopeEffectId>,
@@ -5208,7 +5196,6 @@ impl ReducerState {
             session_imports: &self.session_imports,
             jobs: self.jobs.values().map(|(job, _)| job).collect(),
             work_bindings: &self.work_bindings,
-            source_observations: &self.source_observations,
             host_occurrences: &self.host_occurrences,
             operations: &self.operations,
             scope_effects: &self.scope_effects,
@@ -9294,64 +9281,6 @@ impl JournalAdmissionState {
         })
     }
 
-    pub(crate) fn source_canary_context(
-        &self,
-        seeds: &[SourceObservationId; 3],
-        source_revision: &str,
-        has_failed_job: bool,
-    ) -> Result<CaptureCurrentContext, StoreError> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
-        let instances = seeds
-            .iter()
-            .map(|id| {
-                self.source_observations
-                    .get(id)
-                    .filter(|(value, _)| value.source_revision.as_str() == source_revision)
-                    .map(|(value, _)| value.source_instance_id.clone())
-                    .ok_or(StoreError::InvalidInput)
-            })
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        if instances.len() != 3 {
-            return Err(StoreError::InvalidInput);
-        }
-        let mut selected = Vec::new();
-        let mut bytes = 0;
-        for (id, (value, seq)) in self.source_observations.iter() {
-            if std::time::Instant::now() >= deadline {
-                return Err(StoreError::InvalidInput);
-            }
-            if value.source_revision.as_str() != source_revision
-                || value.source_role != evertrace_domain::evidence::SourceRole::Tool
-                || !instances.contains(&value.source_instance_id)
-            {
-                continue;
-            }
-            let mut visible =
-                self.capture_product_rows(vec![source_observation_row(value.as_ref(), *seq)?])?;
-            let row = visible.pop().ok_or(StoreError::InvalidInput)?;
-            bytes += row.payload_json.as_ref().map_or(0, |payload| payload.len());
-            if selected.len() == 64 || bytes > 2 * 1024 * 1024 {
-                return Err(StoreError::InvalidInput);
-            }
-            selected.push((row, *id));
-        }
-        let items = self.capture_selected_items(selected, false)?;
-        let size: usize = items
-            .iter()
-            .flat_map(|item| item.source_rows.iter().chain(&item.scope_rows))
-            .map(|row| row.payload_json.as_ref().map_or(0, |payload| payload.len()))
-            .sum();
-        if size > 2 * 1024 * 1024 || std::time::Instant::now() >= deadline {
-            return Err(StoreError::InvalidInput);
-        }
-        Ok(CaptureCurrentContext {
-            frontier: self.frontier,
-            has_failed_job,
-            items,
-            next_cursor: None,
-        })
-    }
-
     fn capture_selected_items(
         &self,
         selected: Vec<(ObjectRow, SourceObservationId)>,
@@ -9755,10 +9684,6 @@ impl JournalAdmissionState {
         let ids =
             source_observation_raw_repository_ids(&self.repositories, &self.worktrees, selector)?;
         self.repository_read_context(&ids)
-    }
-
-    pub(crate) fn source_observation_journal_seq(&self, id: SourceObservationId) -> Option<u64> {
-        self.source_observations.get(&id).map(|(_, seq)| *seq)
     }
 
     pub(crate) fn source_observation_revision_has_facts(
@@ -10175,7 +10100,6 @@ impl JournalAdmissionState {
             session_imports: &self.session_imports,
             jobs: self.jobs.values().collect(),
             work_bindings: &self.work_bindings,
-            source_observations: &self.source_observations,
             host_occurrences: &self.host_occurrences,
             operations: &self.operations,
             scope_effects: &self.scope_effects,
@@ -10540,66 +10464,6 @@ fn derive_object_deletion_preview_from_inputs(
     )
 }
 
-fn process_source_repository_scopes(
-    bindings: &BTreeMap<WorkBindingRevisionId, (WorkBindingRevision, u64)>,
-    observations: &SourceObservationFacts,
-    effects: &BTreeMap<ScopeEffectId, (ScopeEffect, u64)>,
-    source_filter: Option<&BTreeSet<String>>,
-    deadline: Option<std::time::Instant>,
-) -> Result<Option<SourceRepositoryScopes>, StoreError> {
-    use evertrace_domain::work::AssignmentStatus;
-    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-        return Ok(None);
-    }
-    let mut scopes = SourceRepositoryScopes::new();
-    // One derivation for current reads and purge: historical bindings retain restrictions.
-    // Only Work metadata is scanned; Evidence payloads and whole projections are not read.
-    for (binding, _) in bindings.values() {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Ok(None);
-        }
-        if binding.assignment_status != AssignmentStatus::Resolved {
-            continue;
-        }
-        for reference in &binding.evidence_refs {
-            let Some((source, _)) = reference
-                .parse::<SourceObservationId>()
-                .ok()
-                .and_then(|id| observations.get(&id))
-                .filter(|(source, _)| {
-                    source.source_instance_id.as_str().starts_with("process:")
-                        && source_filter.is_none_or(|sources| {
-                            sources.contains(source.source_instance_id.as_str())
-                        })
-                        && evertrace_capture::process_source::is_owned_revision(
-                            source.source_revision.as_str(),
-                        )
-                })
-            else {
-                continue;
-            };
-            let repositories = scopes
-                .entry(source.source_instance_id.as_str().to_owned())
-                .or_default();
-            for id in &binding.scope_effect_refs {
-                let (effect, _) = effects.get(id).ok_or(StoreError::StoreCorrupt)?;
-                if effect.operation_id != binding.operation_id {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                repositories.extend(effect.repository_instance_id);
-            }
-            if repositories.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
-                return Err(StoreError::InvalidInput);
-            }
-        }
-    }
-    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-        Ok(None)
-    } else {
-        Ok(Some(scopes))
-    }
-}
-
 fn derive_repository_scope_purge_preview(
     inputs: RepositoryScopePreviewInputs<'_>,
     repository_id: RepositoryId,
@@ -10622,7 +10486,6 @@ fn derive_repository_scope_purge_plan(
     existing_allowed: bool,
     plan: crate::purge::RepositoryPurgePlan,
 ) -> Result<crate::purge::RepositoryScopePurgePreview, StoreError> {
-    use evertrace_capture::process_source;
     let repository = &inputs
         .repositories
         .get(&repository_id)
@@ -10657,31 +10520,11 @@ fn derive_repository_scope_purge_plan(
         })
         .map(crate::session_import::SessionImportCurrent::source_key)
         .collect::<BTreeSet<_>>();
-    let process_scopes = process_source_repository_scopes(
-        inputs.work_bindings,
-        inputs.source_observations,
-        inputs.scope_effects,
-        None,
-        None,
-    )?
-    .ok_or(StoreError::StoreCorrupt)?;
-    if process_scopes
-        .values()
-        .any(|ids| ids.contains(&repository_id) && ids.iter().any(|id| *id != repository_id))
-    {
-        cross_scope_dependency = true;
-    }
-    let mut target_source_instances = target_session_ids
+    let target_source_instances = target_session_ids
         .iter()
         .filter_map(|key| inputs.session_imports.get(key))
         .map(crate::session_import::SessionImportCurrent::source_instance)
         .collect::<BTreeSet<_>>();
-    target_source_instances.extend(
-        process_scopes
-            .iter()
-            .filter(|&(_, ids)| ids.contains(&repository_id))
-            .map(|(source, _)| source.clone()),
-    );
     let target_snapshot_ids = inputs
         .worktree_snapshots
         .values()
@@ -10718,16 +10561,6 @@ fn derive_repository_scope_purge_plan(
             (receipt.repository_instance_id == Some(repository_id)
                 || scoped_operation_sources.contains(&receipt.source_observation_id)
                 || target_source_instances.contains(receipt.source_instance_id.as_str())
-                || (plan == crate::purge::RepositoryPurgePlan::IncludeClosedProcessFiles
-                    && receipt.source_kind
-                        == evertrace_domain::evidence::EvidenceSourceKind::Other
-                    && receipt.source_revision.as_str() == process_source::SOURCE_REVISION
-                    && process_source::closed_file_controller(receipt.source_instance_id.as_str())
-                        .is_some_and(|controller| {
-                            process_scopes
-                                .get(controller)
-                                .is_some_and(|ids| ids.contains(&repository_id))
-                        }))
                 || receipt
                     .worktree_instance_id
                     .is_some_and(|id| worktree_ids.contains(&id)))
@@ -11482,10 +11315,6 @@ fn derive_repository_scope_purge_plan(
                     receipt.source_revision.clone(),
                 )
             })
-            .collect(),
-        bound_process_controllers: process_scopes
-            .into_iter()
-            .filter_map(|(controller, ids)| ids.contains(&repository_id).then_some(controller))
             .collect(),
         host_occurrence_ids: target_occurrence_ids,
         operation_ids: target_operation_ids,
@@ -13289,48 +13118,6 @@ impl JournalAdmissionState {
             }
         }
         Ok((std::time::Instant::now() < deadline).then_some(scopes))
-    }
-
-    pub(crate) fn process_source_repository_scopes(
-        &self,
-        sources: &BTreeSet<String>,
-        deadline: std::time::Instant,
-    ) -> Result<Option<SourceRepositoryScopes>, StoreError> {
-        if sources.len() > usize::from(evertrace_domain::query::METADATA_READ_LIMIT) {
-            return Err(StoreError::InvalidInput);
-        }
-        use evertrace_capture::process_source::closed_file_controller;
-        let controllers = sources
-            .iter()
-            .map(|source| closed_file_controller(source).unwrap_or(source).to_owned())
-            .collect();
-        let Some(restrictions) = process_source_repository_scopes(
-            &self.work_bindings,
-            &self.source_observations,
-            &self.scope_effects,
-            Some(&controllers),
-            Some(deadline),
-        )?
-        else {
-            return Ok(None);
-        };
-        // Use only the already-admitted Work scope. File identity is not an authority
-        // to infer a new scope, normalize a record or grant historical source access.
-        let by_requested_source = sources
-            .iter()
-            .filter_map(|source| {
-                restrictions
-                    .get(closed_file_controller(source).unwrap_or(source))
-                    .map(|repositories| (source.clone(), repositories.clone()))
-            })
-            .collect();
-        Ok((std::time::Instant::now() < deadline).then_some(by_requested_source))
-    }
-
-    pub(crate) fn capture_process_purge_applies(&self, controller: &str) -> bool {
-        self.repository_closures
-            .values()
-            .any(|closure| closure.bound_process_controllers.contains(controller))
     }
 
     pub(crate) fn repository_read_context(

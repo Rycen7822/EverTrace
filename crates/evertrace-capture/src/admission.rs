@@ -201,30 +201,7 @@ impl CaptureRuntime {
     }
 
     pub fn capture(&mut self, input: CaptureRecordInput) -> Result<CaptureOutcome, CaptureError> {
-        reject_caller_source(&input)?;
         self.capture_inner(input, None, None, &mut None)
-    }
-
-    pub fn capture_process_observation(
-        &mut self,
-        observation: crate::process_source::Observation,
-    ) -> Result<CaptureOutcome, CaptureError> {
-        self.capture_inner(observation.into_record(), None, None, &mut None)
-    }
-
-    pub(crate) fn capture_host_event(
-        &mut self,
-        observation: crate::host_events::Observation,
-    ) -> Result<CaptureOutcome, CaptureError> {
-        self.capture_inner(observation.into_record(), None, None, &mut None)
-    }
-
-    pub fn capture_native_goal(
-        &mut self,
-        observation: crate::goal_source::Observation,
-        manifest: &str,
-    ) -> Result<CaptureOutcome, CaptureError> {
-        self.capture_inner(observation.into_record(manifest), None, None, &mut None)
     }
 
     pub fn capture_isolated(
@@ -233,7 +210,6 @@ impl CaptureRuntime {
         command_id: CommandId,
         routing_hint: &str,
     ) -> Result<IsolatedCaptureOutcome, CaptureError> {
-        reject_caller_source(&input)?;
         let mut segment = None;
         let outcome =
             self.capture_inner(input, None, Some((command_id, routing_hint)), &mut segment)?;
@@ -247,7 +223,6 @@ impl CaptureRuntime {
         &self,
         input: &CaptureRecordInput,
     ) -> Result<CaptureOutcome, CaptureError> {
-        reject_caller_source(input)?;
         validate_input(input)?;
         let spool_record_id = Uuid::now_v7().hyphenated().to_string();
         let mut digest = Sha256::new();
@@ -268,13 +243,12 @@ impl CaptureRuntime {
         input: CaptureRecordInput,
         pending: RecoveryPreflightCandidate,
     ) -> Result<CaptureOutcome, CaptureError> {
-        reject_caller_source(&input)?;
         self.capture_inner(input, Some(pending), None, &mut None)
     }
 
     fn capture_inner(
         &mut self,
-        mut input: CaptureRecordInput,
+        input: CaptureRecordInput,
         pending: Option<RecoveryPreflightCandidate>,
         isolated: Option<(CommandId, &str)>,
         isolated_segment: &mut Option<SealedSegment>,
@@ -330,12 +304,6 @@ impl CaptureRuntime {
         }
         let key = DeviceKeyStore::new(self.snapshot.device_key_dir.clone()).load()?;
         let protected = protect(&input.raw_payload, &key)?;
-        if crate::execution_source::is_source_revision(&input.source_revision)
-            && let Some(correlation) =
-                crate::execution_source::protected_correlation(&input, protected.protected_bytes())
-        {
-            input.correlation = correlation;
-        }
         // Lock order is maintenance fence, then CAS parent, then spool. The CAS
         // parent lock is released before spool acquisition, so purge never
         // observes a published blob before its referencing frame is durable.
@@ -618,20 +586,6 @@ impl From<crate::frame::SpoolFrameError> for CaptureError {
     fn from(_: crate::frame::SpoolFrameError) -> Self {
         Self::Serialization
     }
-}
-
-fn reject_caller_source(input: &CaptureRecordInput) -> Result<(), CaptureError> {
-    if crate::goal_source::is_source_revision(&input.source_revision)
-        || crate::process_source::is_owned_revision(&input.source_revision)
-        || input.source_revision == crate::host_events::SOURCE_REVISION
-        || input.source_revision == crate::checkpoint_source::SOURCE_REVISION
-        || crate::execution_source::shutdown::Profile::from_source_revision(&input.source_revision)
-            .is_some()
-        || crate::execution_source::is_source_revision(&input.source_revision)
-    {
-        return Err(CaptureError::InvalidInput);
-    }
-    Ok(())
 }
 
 fn validate_input(input: &CaptureRecordInput) -> Result<(), CaptureError> {

@@ -3805,42 +3805,17 @@ fn work_search_authorization_rows(
 fn verify_task_request_roots(
     task: &ObjectRow,
     rows: &[ObjectRow],
-    physical: &BTreeMap<&str, Vec<&ObjectRow>>,
+    _physical: &BTreeMap<&str, Vec<&ObjectRow>>,
 ) -> Result<(), ErrorCode> {
     let JournalPayload::TaskRecorded(task_fact) = decode_search_work(task)? else {
         return Err(ErrorCode::StoreCorrupt);
     };
     let root_refs = &task_fact.request_root_refs;
-    let goal_aliases = root_refs
-        .iter()
-        .filter_map(|reference| {
-            use evertrace_domain::evidence::{
-                ContentTrust, EvidenceSourceKind, ObservationRole, SourceRole,
-            };
-            let (receipt, observation) =
-                source_archive(reference, |key| match physical.get(key)?.as_slice() {
-                    [row] => Some(*row),
-                    _ => None,
-                })?;
-            (receipt.identity_domain == evertrace_capture::goal_source::IDENTITY_DOMAIN
-                && evertrace_capture::goal_source::is_source_revision(
-                    receipt.source_revision.as_str(),
-                )
-                && receipt.source_kind == EvidenceSourceKind::Other
-                && receipt.observation_role == ObservationRole::StateProbe
-                && observation.source_role == SourceRole::Host
-                && observation.content_trust == ContentTrust::Observed
-                && observation.observation_role == ObservationRole::StateProbe
-                && receipt.source_ref == format!("native-host-goal:{}", receipt.source_session_ref))
-            .then_some(receipt.source_ref)
-        })
-        .collect::<BTreeSet<_>>();
     if !root_refs.iter().all(|reference| {
-        goal_aliases.contains(reference)
-            || rows.iter().any(|row| {
-                row.object_id.as_ref() == Some(reference)
-                    || row.current_revision_id.as_ref() == Some(reference)
-            })
+        rows.iter().any(|row| {
+            row.object_id.as_ref() == Some(reference)
+                || row.current_revision_id.as_ref() == Some(reference)
+        })
     }) {
         return Err(ErrorCode::Untrusted);
     }

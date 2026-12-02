@@ -1,5 +1,5 @@
 use evertrace_domain::{
-    ids::{RecoveryBundleId, RecoveryCaptureRequestId, RequestId, SourceObservationId, WorktreeId},
+    ids::{RecoveryBundleId, RecoveryCaptureRequestId, RequestId, WorktreeId},
     recall::{PresentationAttemptState, RecallCueSnapshot},
     repository::RecoveryApplicationKind,
     revision::RevisionId,
@@ -26,16 +26,10 @@ pub enum Command {
     ConfigWrite(ConfigWriteCommand),
     RunHostCanary(RunHostCanaryCommand),
     RunRegisteredHostCanary(RunRegisteredHostCanaryCommand),
-    RunExecutionCanary(RunExecutionCanaryCommand),
-    RunProcessCanary(RunProcessCanaryCommand),
     RecoveryBarrier(RecoveryBarrierLocator),
     RequestRecovery(RequestRecoveryCommand),
     IssueMcpBinding(McpBindingIssueCommand),
     ObserveSessionSource(ObserveSessionSourceCommand),
-    /// Hook-only locator; the daemon observes state, never accepts snapshot facts.
-    ObserveProcessSource {
-        source_observation_id: SourceObservationId,
-    },
     McpCall(McpCallCommand),
     /// Internal stdio transport receipt, not a public MCP action.
     McpReturned {
@@ -78,21 +72,6 @@ impl Command {
                 | Self::HumanGovernance(HumanGovernanceRequest::Export { .. })
         ) || matches!(self, Self::HumanGovernance(request) if request.is_web_action())
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunExecutionCanaryCommand {
-    pub source_endpoint: String,
-    pub source_executable: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunProcessCanaryCommand {
-    pub root_source: String,
-    pub resumed_source: String,
-    pub forked_source: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

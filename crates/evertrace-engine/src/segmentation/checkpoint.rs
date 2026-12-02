@@ -32,107 +32,6 @@ pub fn build_checkpoint(
     Ok(CheckpointResolution::Checkpoint(Box::new(checkpoint)))
 }
 
-pub(crate) async fn advance_checkpoints(
-    writer: &crate::WriterHandle,
-    current: &evertrace_store::CurrentFacts,
-    runtime: &evertrace_capture::RuntimeSnapshot,
-) -> Result<crate::maintenance::BackgroundProgress, crate::maintenance::BackgroundSchedulerError> {
-    use evertrace_capture::{CasDigest, CasError, CasStore, checkpoint_source};
-    let idle = BackgroundProgress {
-        completed: 0,
-        retryable: false,
-    };
-    for (observation, before) in current.source_observations() {
-        if observation.source_revision.as_str() != checkpoint_source::SOURCE_REVISION {
-            continue;
-        }
-        let Some((receipt, _)) = current.source_receipt(observation.source_receipt_ref) else {
-            return Err(Error::Store);
-        };
-        if receipt.protected_length > 8192 {
-            continue;
-        }
-        match crate::session_import::source_observations_read_assessment(
-            writer,
-            &crate::repository::RepositoryReadAuthority::Unavailable,
-            current,
-            &[observation.source_observation_id.to_string()],
-        )
-        .await
-        {
-            Ok((denied, revoked)) => {
-                crate::repository::record_trust_revocations(
-                    writer,
-                    revoked,
-                    runtime.effective_config_hash,
-                )
-                .await
-                .map_err(|_| Error::Store)?;
-                if !denied.is_empty() {
-                    continue;
-                }
-            }
-            Err(crate::session_import::SessionImportServiceError::Unavailable) => continue,
-            Err(_) => return Err(Error::Store),
-        }
-        let cas_dir = runtime.cas_dir.clone();
-        let digest = receipt
-            .cas_ref
-            .parse::<CasDigest>()
-            .map_err(|_| Error::Store)?;
-        let protected = match tokio::task::spawn_blocking(move || {
-            CasStore::open_existing(cas_dir)?.read_bounded(&digest, 8192, 8192)
-        })
-        .await
-        .map_err(|_| Error::Store)?
-        {
-            Ok((bytes, _)) => bytes,
-            // A missing request is not authority for a checkpoint, but must not hide later requests.
-            Err(CasError::NotFound) => continue,
-            Err(_) => return Err(Error::Store),
-        };
-        let Some(request) = checkpoint_source::observed_request(observation, receipt, &protected)
-        else {
-            continue;
-        };
-        let sources = current
-            .source_receipts()
-            .filter(|(physical, seq)| *seq <= before && request.targets(receipt, physical))
-            .map(|(physical, _)| physical.source_observation_id)
-            .collect::<std::collections::BTreeSet<_>>();
-        if sources.is_empty() {
-            continue;
-        }
-        let Some(mut selected) = writer
-            .checkpoint_current_context(
-                sources,
-                observation.source_observation_id,
-                request.reason(),
-            )
-            .await
-            .map_err(|_| Error::Writer)?
-        else {
-            continue;
-        };
-        selected.source_refs.push(observation.source_observation_id);
-        selected.source_refs.sort();
-        selected.source_refs.dedup();
-        let progress = save_selected_checkpoint(
-            writer,
-            current,
-            runtime,
-            selected,
-            request.reason(),
-            Some(observation.source_observation_id),
-        )
-        .await?;
-        if progress.completed != 0 || progress.retryable {
-            return Ok(progress);
-        }
-    }
-    Ok(idle)
-}
-
 pub(crate) async fn advance_idle_checkpoints(
     writer: &crate::WriterHandle,
     current: &evertrace_store::CurrentFacts,
@@ -171,7 +70,7 @@ async fn save_selected_checkpoint(
     writer: &crate::WriterHandle,
     current: &evertrace_store::CurrentFacts,
     runtime: &evertrace_capture::RuntimeSnapshot,
-    mut selected: evertrace_store::SegmentationReadContext,
+    selected: evertrace_store::SegmentationReadContext,
     reason: CheckpointReason,
     cause: Option<evertrace_domain::ids::SourceObservationId>,
 ) -> Result<BackgroundProgress, Error> {
@@ -181,7 +80,7 @@ async fn save_selected_checkpoint(
             retryable: true,
         });
     }
-    let Some(mut deadline) =
+    let Some(deadline) =
         super::production::readable_context(writer, current, &selected, runtime).await?
     else {
         return Ok(BackgroundProgress {
@@ -225,40 +124,6 @@ async fn save_selected_checkpoint(
         effective_config_hash: runtime.effective_config_hash,
         algorithm_revision: "work-checkpoint-v1",
     };
-    let artifacts = if reason == CheckpointReason::Idle
-        && episode.phase_contract.phase_kind == evertrace_domain::work::PhaseKind::Unknown
-    {
-        let sources = super::production::tool_request_sources(current, &selected, episode)?;
-        selected.source_refs.extend(sources.iter().copied());
-        selected.source_refs.sort();
-        selected.source_refs.dedup();
-        if super::production::readable_context(writer, current, &selected, runtime)
-            .await?
-            .is_none()
-        {
-            return Ok(BackgroundProgress::default());
-        }
-        let Some(artifacts) = super::production::tool_request_artifacts(
-            current,
-            episode,
-            runtime,
-            occurred_at_us,
-            &sources,
-        )
-        .await?
-        else {
-            return Ok(BackgroundProgress::default());
-        };
-        let Some(allowed_until) =
-            super::production::readable_context(writer, current, &selected, runtime).await?
-        else {
-            return Ok(BackgroundProgress::default());
-        };
-        deadline = allowed_until;
-        artifacts
-    } else {
-        Vec::new()
-    };
     let Some(command) = crate::work::episode::save_checkpoint(context, episode, *checkpoint, None)
         .map_err(|_| Error::Store)?
     else {
@@ -274,14 +139,6 @@ async fn save_selected_checkpoint(
         });
     }
     let mut events = command.events().to_vec();
-    events.extend(artifacts.into_iter().map(|artifact| {
-        evertrace_store::JournalEventDraft::runtime(
-            occurred_at_us,
-            runtime.effective_config_hash,
-            "tool_request_v1",
-            evertrace_store::JournalPayload::WorkArtifactRecorded(Box::new(artifact)),
-        )
-    }));
     for event in &mut events {
         event.causation_id = cause.map(|id| id.to_string());
     }

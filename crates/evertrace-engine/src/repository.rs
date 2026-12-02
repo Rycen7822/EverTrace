@@ -25,9 +25,6 @@ pub(crate) use access::{
 };
 pub(crate) use host_context::NativeHostContext;
 pub use host_context::NativeHostPeer;
-pub(crate) use host_context::{
-    ExecutionScopeSource, NonRepositoryObservationGuard, RepositoryObservationGuard, SourcePolicy,
-};
 pub(crate) use session_catalog::{
     SESSION_ROOT_PROBE_BUDGET, freeze_native_namespace, read_report_path_trust_before,
     read_report_worktree_trust_before,
@@ -47,7 +44,6 @@ pub(crate) use git_probe::{
     WorkspaceGitLocation, probe_repository_identity, workspace_git_location,
 };
 pub use integration::{IntegrationEvidence, resolve_integration};
-pub(crate) use resolver::complete_repository_source_start;
 pub use resolver::{
     PathHint, RepositoryResolution, RepositoryResolveError, RepositoryResolveInput, ResolutionKind,
     correct_transition, resolve_repository, resolve_repository_source_start,

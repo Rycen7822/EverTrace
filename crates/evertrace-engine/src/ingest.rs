@@ -10,7 +10,7 @@ use evertrace_capture::{
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
     evidence::{SourceInstanceId, SourceRevision, SourceRevisionMode, SourceRole, hex},
-    ids::{CommandId, RepositoryId, SourceObservationId},
+    ids::{RepositoryId, SourceObservationId},
 };
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, EventScope, JournalCommand, JournalEventDraft, JournalPayload,
@@ -35,12 +35,6 @@ fn idle_poll_delay_ms(idle_polls: u8) -> u64 {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DrainCompletion {
-    Acknowledge,
-    JournalOnly,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DrainProgress {
     pub sealed_segments: usize,
@@ -52,61 +46,6 @@ pub struct DrainProgress {
 
 pub(crate) struct CapturePurgeScope {
     pub repositories: BTreeSet<RepositoryId>,
-    pub controllers: BTreeSet<String>,
-}
-
-// This witness is created only from the sealed L0 row and a live, policy-checked
-// Native descendant. The writer rechecks its read set without fencing unrelated L0.
-pub(crate) struct SourceSnapshotGuard {
-    observation_id: SourceObservationId,
-    observation_payload: String,
-    receipt_payload: String,
-    repository: crate::repository::RepositoryObservationGuard,
-    raw: Vec<u8>,
-    path: std::path::PathBuf,
-    caller_pid: u32,
-    deadline: std::time::Instant,
-}
-
-impl SourceSnapshotGuard {
-    pub(crate) fn observation_id(&self) -> SourceObservationId {
-        self.observation_id
-    }
-
-    pub(crate) fn identity(&self) -> evertrace_domain::repository::FilesystemIdentity {
-        self.repository.identity()
-    }
-
-    pub(crate) fn validate(
-        &self,
-        source: &evertrace_store::CaptureCurrentContext,
-        view: evertrace_store::repository::RepositoryCurrentView,
-        purged: &BTreeSet<RepositoryId>,
-    ) -> Result<(), evertrace_store::StoreError> {
-        if std::time::Instant::now() >= self.deadline {
-            return Err(evertrace_store::StoreError::InvalidInput);
-        }
-        let current = source.items.first().filter(|item| !item.suppressed);
-        if !current.is_some_and(|item| {
-            item.selected.payload_json.as_deref() == Some(self.observation_payload.as_str())
-                && item.source_rows.iter().any(|row| {
-                    row.object_kind.as_deref() == Some("source_receipt")
-                        && row.payload_json.as_deref() == Some(self.receipt_payload.as_str())
-                })
-        }) {
-            return Err(evertrace_store::StoreError::InvalidInput);
-        }
-        self.repository.validate(view, purged)?;
-        if std::time::Instant::now() >= self.deadline {
-            return Err(evertrace_store::StoreError::InvalidInput);
-        }
-        evertrace_capture::process_source::source_launch(&self.raw, &self.path, self.caller_pid)
-            .map_err(|_| evertrace_store::StoreError::InvalidInput)?;
-        if std::time::Instant::now() >= self.deadline {
-            return Err(evertrace_store::StoreError::InvalidInput);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone)]
@@ -118,15 +57,9 @@ pub struct EvidenceIngestor {
     config: Option<std::sync::Arc<crate::ConfigReloadService>>,
     operation_config: Option<std::sync::Arc<evertrace_domain::config::EffectiveConfig>>,
     scheduler_wakeup: Option<tokio::sync::watch::Sender<u64>>,
-    execution_canary: Option<crate::HostCanaryService>,
 }
 
 impl EvidenceIngestor {
-    pub fn with_execution_canary(mut self, canary: crate::HostCanaryService) -> Self {
-        self.execution_canary = Some(canary);
-        self
-    }
-
     pub fn with_scheduler_wakeup(mut self, wakeup: tokio::sync::watch::Sender<u64>) -> Self {
         self.scheduler_wakeup = Some(wakeup);
         self
@@ -265,14 +198,7 @@ impl EvidenceIngestor {
         }
         let next = segments[0].continuation().map_err(map_spool)?;
         let result = match self
-            .drain_segments(
-                &spool,
-                segments,
-                None,
-                true,
-                Some(shutdown),
-                DrainCompletion::Acknowledge,
-            )
+            .drain_segments(&spool, segments, None, true, Some(shutdown))
             .await
         {
             Err(IngestError::Recovering) => {
@@ -311,27 +237,16 @@ impl EvidenceIngestor {
             config: None,
             operation_config: None,
             scheduler_wakeup: None,
-            execution_canary: None,
         })
     }
 
     pub async fn drain_once(&self) -> Result<DrainProgress, IngestError> {
-        self.drain_selected(None, DrainCompletion::Acknowledge)
-            .await
+        self.drain_selected(None).await
     }
 
     pub async fn drain_observations_once(
         &self,
         observation_ids: &[SourceObservationId],
-    ) -> Result<DrainProgress, IngestError> {
-        self.drain_observations(observation_ids, DrainCompletion::Acknowledge)
-            .await
-    }
-
-    async fn drain_observations(
-        &self,
-        observation_ids: &[SourceObservationId],
-        completion: DrainCompletion,
     ) -> Result<DrainProgress, IngestError> {
         if observation_ids.is_empty()
             || observation_ids.len() > MAX_SELECTED_OBSERVATIONS
@@ -348,13 +263,12 @@ impl EvidenceIngestor {
             .iter()
             .map(ToString::to_string)
             .collect::<std::collections::BTreeSet<_>>();
-        self.drain_selected(Some(&selected), completion).await
+        self.drain_selected(Some(&selected)).await
     }
 
     async fn drain_selected(
         &self,
         selected: Option<&std::collections::BTreeSet<String>>,
-        completion: DrainCompletion,
     ) -> Result<DrainProgress, IngestError> {
         let (mut spool, recovery) = DurableSpool::open(
             self.snapshot.spool_dir.clone(),
@@ -366,14 +280,13 @@ impl EvidenceIngestor {
         if recovery.repaired_tail_bytes != 0 || selected.is_none() && !recovery.gaps.is_empty() {
             return Err(IngestError::Recovering);
         }
-        self.drain_available(&mut spool, selected, completion).await
+        self.drain_available(&mut spool, selected).await
     }
 
     async fn drain_available(
         &self,
         spool: &mut DurableSpool,
         selected: Option<&BTreeSet<String>>,
-        completion: DrainCompletion,
     ) -> Result<DrainProgress, IngestError> {
         spool
             .seal_active(self.snapshot.generation)
@@ -395,7 +308,7 @@ impl EvidenceIngestor {
                     .any(|frame| ids.contains(&frame.record.source_observation_id))
             });
         }
-        self.drain_segments(spool, segments, selected, false, None, completion)
+        self.drain_segments(spool, segments, selected, false, None)
             .await
     }
 
@@ -564,584 +477,6 @@ impl EvidenceIngestor {
         Ok(())
     }
 
-    /// Observe a held source trial through the actual Hook connection, not caller facts.
-    pub async fn observe_process_source(
-        &self,
-        observation_id: SourceObservationId,
-        caller_pid: u32,
-        request_deadline: std::time::Instant,
-    ) -> Result<bool, IngestError> {
-        use crate::repository::{
-            GitOid, HostTrustDecision, ProbeLimits, RepositoryResolveInput, ResolutionKind,
-        };
-        use evertrace_capture::{SpoolError, process_source};
-        use evertrace_domain::evidence::{CaptureCompleteness, ContentTrust, ObservationRole};
-        use std::{
-            path::Path,
-            time::{Duration, Instant},
-        };
-        let authority = self
-            .execution_canary
-            .as_ref()
-            .and_then(|value| value.execution_scope_source());
-        // Admit durable Native starts with the child cue. Selective child-only intake can leave
-        // its live parent queued behind unrelated records until the process carrier has exited.
-        let mut spool = DurableSpool::open_read_only(
-            &self.snapshot.spool_dir,
-            self.snapshot
-                .spool_limits()
-                .map_err(|_| IngestError::Snapshot)?,
-        )
-        .map_err(map_spool)?;
-        let frontier = self.writer.subscribe_background_frontier();
-        let scan = spool.read_durable_records(MAX_SEGMENTS_PER_DRAIN, 64 * 1024 * 1024);
-        let (records, spool_busy) = match scan {
-            Ok(records) => (records, false),
-            Err(SpoolError::Busy) => (Vec::new(), true),
-            Err(SpoolError::ResourceExhausted) => {
-                if authority.is_some() {
-                    self.drain_once().await?;
-                }
-                return Ok(false);
-            }
-            Err(error) => return Err(map_spool(error)),
-        };
-        // This chooses a drain scope, not admission. The selected frame still goes through the original verifier.
-        let requested = observation_id.to_string();
-        let measurement = records
-            .iter()
-            .filter(|record| record.source_observation_id == requested)
-            .filter_map(|record| decode_validated_record_body(record).ok())
-            .any(|(body, id)| {
-                id == observation_id
-                    && (live_process_terminal(&body)
-                        || authority.is_some()
-                            && body.source_revision.as_str()
-                                == process_source::IMAGE_SOURCE_REVISION)
-            });
-        let mut pending = if spool_busy {
-            // The first lookup is inconclusive. Let ordinary ingestion establish the exact row.
-            Some(frontier)
-        } else if measurement {
-            // Keep the source alive until its exact first observation is visible.
-            // The ordinary drain can already own the carrier or win its next claim.
-            let selected = BTreeSet::from([requested]);
-            // The frame was located above. Leave repair, which takes a blocking
-            // spool lock, off the live request path.
-            match self
-                .drain_available(&mut spool, Some(&selected), DrainCompletion::Acknowledge)
-                .await
-            {
-                Ok(_) | Err(IngestError::Busy) => {}
-                Err(error) => return Err(error),
-            }
-            Some(frontier)
-        } else {
-            if authority.is_none() {
-                return Ok(false);
-            }
-            let mut observations = BTreeSet::from([observation_id]);
-            let mut completion = DrainCompletion::Acknowledge;
-            for record in records {
-                let Ok((body, id)) = decode_validated_record_body(&record) else {
-                    continue;
-                };
-                if id == observation_id
-                    && (body.source_revision.as_str() == process_source::SOURCE_REVISION
-                        || (process_source::is_work_revision(body.source_revision.as_str())
-                            && process_source::is_work_native_profile(
-                                body.adapter_revision,
-                                body.parser_revision,
-                            )))
-                    && (body.observation_role == ObservationRole::Intent
-                        || (process_source::is_work_revision(body.source_revision.as_str())
-                            && process_source::is_work_native_profile(
-                                body.adapter_revision,
-                                body.parser_revision,
-                            )
-                            && body.observation_role == ObservationRole::Other
-                            && body.source_sequence == 1))
-                {
-                    // Preserve the live repository witness window; the original object and writer guards still apply.
-                    completion = DrainCompletion::JournalOnly;
-                }
-                if evertrace_capture::execution_source::is_source_revision(
-                    body.source_revision.as_str(),
-                ) && evertrace_capture::execution_source::Profile::from_revision(
-                    body.parser_revision,
-                ) == Some(evertrace_capture::execution_source::Profile::Context)
-                    && body.observation_role == ObservationRole::Intent
-                {
-                    observations.insert(id);
-                    if observations.len() > MAX_SELECTED_OBSERVATIONS {
-                        self.drain_once().await?;
-                        return Ok(false);
-                    }
-                }
-            }
-            self.drain_observations(&observations.into_iter().collect::<Vec<_>>(), completion)
-                .await?;
-            None
-        };
-        let cas = CasStore::open_existing(&self.snapshot.cas_dir).map_err(|_| IngestError::Cas)?;
-        let snapshot_path = RuntimeSnapshot::snapshot_path(
-            self.snapshot
-                .data_dir()
-                .map_err(|_| IngestError::Snapshot)?,
-        );
-        for _ in 0..3 {
-            let selected = loop {
-                let selected = self
-                    .writer
-                    .capture_current_context(None, Some(observation_id.to_string()), 1)
-                    .await
-                    .map_err(map_writer_error)?;
-                let Some(progress) = pending.as_mut().filter(|_| selected.items.is_empty()) else {
-                    break selected;
-                };
-                // Busy or a skipped claim is not absence. Wait for the original writer,
-                // without rescanning the spool or polling for a held process.
-                match tokio::time::timeout_at(request_deadline.into(), progress.changed()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => return Err(IngestError::Store),
-                    Err(_) => return Ok(false),
-                }
-            };
-            let Some(item) = selected.items.first().filter(|item| !item.suppressed) else {
-                return Ok(false);
-            };
-            let JournalPayload::SourceObservationRecorded(observation) = serde_json::from_str(
-                item.selected
-                    .payload_json
-                    .as_deref()
-                    .ok_or(IngestError::InvalidRecord)?,
-            )
-            .map_err(|_| IngestError::InvalidRecord)?
-            else {
-                return Err(IngestError::InvalidRecord);
-            };
-            let Some(row) = item
-                .source_rows
-                .iter()
-                .find(|row| row.object_kind.as_deref() == Some("source_receipt"))
-            else {
-                return Ok(false);
-            };
-            let JournalPayload::SourceReceiptRecorded(receipt) = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(IngestError::InvalidRecord)?,
-            )
-            .map_err(|_| IngestError::InvalidRecord)?
-            else {
-                return Err(IngestError::InvalidRecord);
-            };
-            let work_rev = process_source::is_work_revision(receipt.source_revision.as_str());
-            if !matches!(
-                receipt.source_revision.as_str(),
-                process_source::SOURCE_REVISION | process_source::IMAGE_SOURCE_REVISION
-            ) && !work_rev
-                || receipt.source_observation_id != observation_id
-                || observation.source_observation_id != observation_id
-            {
-                return Ok(false);
-            }
-            let image = receipt.source_revision.as_str() == process_source::IMAGE_SOURCE_REVISION;
-            if image && authority.is_none() {
-                return Ok(false);
-            }
-            let pre_read = if !image && observation.observation_role == ObservationRole::Result {
-                if work_rev
-                    && observation.content_trust == ContentTrust::Observed
-                    && observation.capture_completeness == CaptureCompleteness::Complete
-                {
-                    let digest =
-                        CasDigest::from_str(&receipt.cas_ref).map_err(|_| IngestError::Cas)?;
-                    let (raw, _) = cas
-                        .read_bounded(&digest, 128 * 1024, 65_536)
-                        .map_err(|_| IngestError::Cas)?;
-                    let integration = serde_json::from_slice::<serde_json::Value>(&raw)
-                        .is_ok_and(|value| value["event"] == "git_integration_finished");
-                    if !integration {
-                        return Ok(true);
-                    }
-                    Some(raw)
-                } else {
-                    return Ok(observation.content_trust == ContentTrust::Observed
-                        && observation.capture_completeness == CaptureCompleteness::Complete);
-                }
-            } else if image {
-                return Ok(observation.content_trust == ContentTrust::Observed
-                    && observation.capture_completeness == CaptureCompleteness::Complete);
-            } else {
-                None
-            };
-            let Some(authority) = authority.as_ref() else {
-                return Ok(false);
-            };
-            let command_id = source_snapshot_command_id(observation_id, receipt.recorded_at_us)?;
-            if self
-                .writer
-                .committed_command(command_id)
-                .await
-                .map_err(map_writer_error)?
-                .is_some()
-            {
-                return Ok(false);
-            }
-            let raw = if let Some(raw) = pre_read {
-                raw
-            } else {
-                let digest = CasDigest::from_str(&receipt.cas_ref).map_err(|_| IngestError::Cas)?;
-                cas.read_bounded(&digest, 128 * 1024, 65_536)
-                    .map_err(|_| IngestError::Cas)?
-                    .0
-            };
-            let authority = authority.clone();
-            let path = snapshot_path.clone();
-            let located = tokio::task::spawn_blocking(move || {
-                let launch = process_source::source_launch(&raw, &path, caller_pid).ok()?;
-                let (pid, start) = launch.controller();
-                let namespace = authority.observe_controller(pid, start)?;
-                if Path::new(&namespace.cwd) != launch.directory() {
-                    return None;
-                }
-                let deadline = (Instant::now() + Duration::from_millis(500)).min(request_deadline);
-                let location =
-                    crate::repository::workspace_git_location(Path::new(&namespace.cwd), deadline)
-                        .ok()??;
-                let trust = namespace.trust(location.worktree_path.to_str()?, deadline);
-                if trust.state != evertrace_codex::policy::RepositoryTrustState::Trusted {
-                    return None;
-                }
-                let mut references = vec![
-                    receipt.source_ref,
-                    namespace.evidence_ref(&observation_id.to_string()),
-                ];
-                references.extend(trust.evidence_refs);
-                Some((launch, namespace, location, references, raw, path))
-            })
-            .await
-            .map_err(|_| IngestError::Store)?;
-            let Some((launch, namespace, location, references, raw, path)) = located else {
-                return Ok(false);
-            };
-            let (view, purged) = self
-                .writer
-                .repository_resolution_context(location.common_dir_filesystem)
-                .await
-                .map_err(map_writer_error)?;
-            if view.repositories.values().any(|row| {
-                !crate::repository::repository_read_gate(row, purged.contains(&row.repository_id))
-            }) {
-                return Ok(false);
-            }
-            let now = i64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| IngestError::InvalidRecord)?
-                    .as_micros(),
-            )
-            .map_err(|_| IngestError::InvalidRecord)?;
-            let identity = location.common_dir_filesystem;
-            let resolved = tokio::task::spawn_blocking(move || {
-                let mut heads = view
-                    .snapshots
-                    .values()
-                    .filter_map(|row| row.head_oid.as_deref())
-                    .map(GitOid::parse)
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()?;
-                if let Some((_, source_commit, before_commit)) = launch.integration_ancestry() {
-                    heads.push(GitOid::parse(source_commit).ok()?);
-                    heads.push(GitOid::parse(before_commit).ok()?);
-                }
-                heads.sort();
-                heads.dedup();
-                // Time spent waiting for the writer is not Git probe time. Both
-                // stages still share the Hook request deadline and live-source guard.
-                let deadline = (Instant::now() + Duration::from_millis(500)).min(request_deadline);
-                let mut evidence = crate::repository::with_probe_deadline(deadline, || {
-                    crate::repository::probe_repository(
-                        Path::new(&namespace.cwd),
-                        HostTrustDecision::Trusted,
-                        &references,
-                        now,
-                        &ProbeLimits::default(),
-                        &view.known_admin_paths(),
-                        &heads,
-                    )
-                })
-                .ok()?;
-                let (commit, tree) = launch.anchor();
-                if evidence.unavailable_reason.is_some()
-                    || !namespace.valid()
-                    || evidence.head_oid.as_ref().map(GitOid::as_str) != Some(commit)
-                    || evidence.tree_oid.as_ref().map(GitOid::as_str) != Some(tree)
-                    || evidence.common_dir_filesystem != Some(location.common_dir_filesystem)
-                    || evidence.git_dir.as_deref().map(Path::new)
-                        != Some(location.git_dir.as_path())
-                {
-                    return None;
-                }
-                if let Some((kind, source_commit, before_commit)) = launch.integration_ancestry() {
-                    let source_oid = GitOid::parse(source_commit).ok()?;
-                    let before_oid = GitOid::parse(before_commit).ok()?;
-                    let after_oid = GitOid::parse(commit).ok()?;
-                    let ancestry_ok = match kind {
-                        "fast_forward" => {
-                            source_oid == after_oid
-                                && evidence.head_ancestors.contains(&before_oid)
-                        }
-                        "merge_commit" => {
-                            source_oid != after_oid
-                                && before_oid != after_oid
-                                && evidence.head_ancestors.contains(&source_oid)
-                                && evidence.head_ancestors.contains(&before_oid)
-                        }
-                        _ => false,
-                    };
-                    if !ancestry_ok {
-                        return None;
-                    }
-                    evidence.evidence_refs.push(format!(
-                        "git-ancestry-proven:{observation_id}:{kind}:{source_commit}:{before_commit}->{commit}"
-                    ));
-                    evidence.evidence_refs.sort();
-                    evidence.evidence_refs.dedup();
-                }
-                let incomplete = view.repositories.keys().copied().collect();
-                let input = RepositoryResolveInput {
-                    view: &view,
-                    evidence: &evidence,
-                    derived_from_hint: None,
-                };
-                let resolution = input.resolve_with_incomplete_history(&incomplete).ok()?;
-                let reference = namespace.evidence_ref(&observation_id.to_string());
-                let resolution = crate::repository::complete_repository_source_start(
-                    &input, &reference, resolution,
-                )
-                .ok()?;
-                if !matches!(
-                    resolution.kind,
-                    Some(
-                        ResolutionKind::Create
-                            | ResolutionKind::Successor
-                            | ResolutionKind::NoDelta
-                    )
-                ) {
-                    return None;
-                }
-                if !namespace.valid()
-                    || process_source::source_launch(&raw, &path, caller_pid).is_err()
-                {
-                    return None;
-                }
-                Some((resolution.payloads(), namespace, view, raw, path))
-            })
-            .await
-            .map_err(|_| IngestError::Store)?;
-            let Some((payloads, namespace, view, raw, path)) = resolved else {
-                return Ok(false);
-            };
-            if payloads.is_empty() {
-                return Ok(false);
-            }
-            let events = payloads
-                .into_iter()
-                .map(|payload| {
-                    let mut event = JournalEventDraft::runtime(
-                        now,
-                        self.snapshot.effective_config_hash,
-                        "process-source-snapshot-v1",
-                        payload,
-                    );
-                    event.causation_id = Some(observation_id.to_string());
-                    event
-                })
-                .collect();
-            if !namespace.valid() {
-                return Ok(false);
-            }
-            let command =
-                JournalCommand::new(command_id, events).map_err(|_| IngestError::InvalidRecord)?;
-            let guard = SourceSnapshotGuard {
-                observation_id,
-                observation_payload: item
-                    .selected
-                    .payload_json
-                    .as_deref()
-                    .map(str::to_owned)
-                    .ok_or(IngestError::InvalidRecord)?,
-                receipt_payload: row
-                    .payload_json
-                    .as_deref()
-                    .map(str::to_owned)
-                    .ok_or(IngestError::InvalidRecord)?,
-                repository: crate::repository::RepositoryObservationGuard::new(
-                    namespace, identity, view, purged,
-                ),
-                raw,
-                path,
-                caller_pid,
-                deadline: request_deadline,
-            };
-            match self
-                .writer
-                .commit_source_snapshot(command, now, guard)
-                .await
-            {
-                Ok(outcome) => return Ok(!outcome.replayed),
-                Err(WriterActorError::StaleFrontier) => continue,
-                Err(WriterActorError::InvalidInput) => return Ok(false),
-                Err(error) => return Err(map_writer_error(error)),
-            }
-        }
-        Ok(false)
-    }
-
-    async fn observe_live_process(
-        &self,
-        verified: &mut crate::capture::VerifiedCapture,
-    ) -> Result<bool, IngestError> {
-        use evertrace_capture::process_source;
-        use evertrace_domain::evidence::{CaptureCompleteness, ContentTrust};
-        let body = &verified.body;
-        let image = body.source_revision.as_str() == process_source::IMAGE_SOURCE_REVISION;
-        if !image && !live_process_terminal(body) {
-            return Ok(false);
-        }
-        let Some(surface) = verified.surface.as_ref() else {
-            return Ok(false);
-        };
-        let raw = surface.protected_text.as_bytes().to_vec();
-        let snapshot = RuntimeSnapshot::snapshot_path(
-            self.snapshot
-                .data_dir()
-                .map_err(|_| IngestError::Snapshot)?,
-        );
-        let identity = body.source_record_identity.as_str().to_owned();
-        let revision = body.adapter_revision;
-        let observed = tokio::task::spawn_blocking(move || {
-            if image {
-                process_source::verify_runtime_image(&raw, &snapshot, revision)
-                    .is_ok_and(|value| value == identity)
-            } else {
-                process_source::verify_native_terminal(&raw, &snapshot).is_ok()
-            }
-        })
-        .await
-        .map_err(|_| IngestError::Store)?;
-        if observed {
-            verified.receipt.capture_completeness = CaptureCompleteness::Complete;
-            verified.observation.capture_completeness = CaptureCompleteness::Complete;
-            verified.observation.content_trust = ContentTrust::Observed;
-            if let Some(surface) = &mut verified.surface {
-                surface.capture_completeness = CaptureCompleteness::Complete;
-                surface.content_trust = ContentTrust::Observed;
-            }
-        }
-        Ok(observed && !image)
-    }
-
-    async fn normalize_live_native(
-        &self,
-        verified: &crate::capture::VerifiedCapture,
-        spool: &DurableSpool,
-        occurred_at_us: i64,
-    ) -> Result<(), IngestError> {
-        use crate::capture::{
-            CAPTURE_ALGORITHM_REVISION, ReconcileError, ReconcileInput,
-            normalize_live_observation_once,
-        };
-        use evertrace_capture::execution_source::{Profile, is_execution};
-        let process_terminal = (verified.receipt.source_revision.as_str()
-            == evertrace_capture::process_source::SOURCE_REVISION
-            && (
-                verified.receipt.adapter_revision,
-                verified.receipt.parser_revision,
-            ) == (
-                evertrace_capture::process_source::ADAPTER_REVISION,
-                evertrace_capture::process_source::PARSER_REVISION,
-            )
-            || evertrace_capture::process_source::is_work_revision(
-                verified.receipt.source_revision.as_str(),
-            ) && evertrace_capture::process_source::is_work_native_profile(
-                verified.receipt.adapter_revision,
-                verified.receipt.parser_revision,
-            ))
-            && verified.observation.observation_role
-                == evertrace_domain::evidence::ObservationRole::Result
-            && verified.observation.content_trust
-                == evertrace_domain::evidence::ContentTrust::Observed
-            && verified.observation.capture_completeness
-                == evertrace_domain::evidence::CaptureCompleteness::Complete
-            && verified.observation.correlation.exact_key().is_some();
-        if (!process_terminal
-            && (Profile::from_revision(verified.receipt.parser_revision) != Some(Profile::Context)
-                || !is_execution(&verified.observation, &verified.receipt)))
-            || !spool.pending_gap_markers().map_err(map_spool)?.is_empty()
-            || std::fs::read_dir(self.snapshot.spool_dir.join("quarantine"))
-                .map_err(|_| IngestError::Spool)?
-                .next()
-                .is_some()
-        {
-            return Ok(());
-        }
-        let Some(canary) = &self.execution_canary else {
-            return Ok(());
-        };
-        let (report, source) = if process_terminal {
-            let Some(report) = canary
-                .process_source_report_for(verified.receipt.source_revision.as_str())
-                .filter(|report| {
-                    report.manifest().adapter_manifest_id == verified.receipt.adapter_manifest_ref
-                })
-            else {
-                return Ok(());
-            };
-            // The source owns its namespace; no directory or authority is inherited from the parent.
-            (report, None)
-        } else {
-            let Some(source) = canary.execution_scope_source() else {
-                return Ok(());
-            };
-            let Some(report) = canary.execution_source_report() else {
-                return Ok(());
-            };
-            (report, Some(source))
-        };
-        let input = ReconcileInput {
-            runtime_snapshot: self.snapshot.clone(),
-            adapter_manifests: vec![report.manifest().clone()],
-            liveness: Vec::new(),
-            reconciled_gaps: Vec::new(),
-            reconciled_outages: Vec::new(),
-            independent_source_reconciliations: Vec::new(),
-            effective_config_hash: self.snapshot.effective_config_hash,
-            algorithm_revision: CAPTURE_ALGORITHM_REVISION.to_owned(),
-            occurred_at_us,
-            max_items: 3,
-        };
-        match normalize_live_observation_once(
-            input,
-            &self.writer,
-            verified.observation.source_observation_id,
-            source,
-        )
-        .await
-        {
-            Ok(_)
-            | Err(
-                ReconcileError::Busy
-                | ReconcileError::StaleFrontier
-                | ReconcileError::Spool
-                | ReconcileError::Manifest,
-            ) => Ok(()),
-            Err(_) => Err(IngestError::Store),
-        }
-    }
-
     async fn drain_segments(
         &self,
         spool: &DurableSpool,
@@ -1149,7 +484,6 @@ impl EvidenceIngestor {
         selected: Option<&BTreeSet<String>>,
         bounded: bool,
         shutdown: Option<&watch::Receiver<bool>>,
-        completion: DrainCompletion,
     ) -> Result<DrainProgress, IngestError> {
         if segments.is_empty() {
             return Ok(DrainProgress::default());
@@ -1176,7 +510,6 @@ impl EvidenceIngestor {
             (u64::MAX, u64::MAX)
         };
         for segment in segments {
-            let mut controllers = BTreeSet::new();
             let repositories = segment
                 .frames()
                 .iter()
@@ -1185,22 +518,13 @@ impl EvidenceIngestor {
                 })
                 // Leave malformed input to its original per-frame error path.
                 .map_while(|frame| canonical_body(&frame.record).ok())
-                .filter_map(|body| {
-                    if let Some(controller) = trial_controller(&body) {
-                        controllers.insert(controller.to_owned());
-                    }
-                    body.repository_instance_id
-                })
+                .filter_map(|body| body.repository_instance_id)
                 .collect();
             let CapturePurgeScope {
                 repositories: purged,
-                controllers: purged_processes,
             } = self
                 .writer
-                .capture_purge_context(CapturePurgeScope {
-                    repositories,
-                    controllers,
-                })
+                .capture_purge_context(CapturePurgeScope { repositories })
                 .await
                 .map_err(map_writer_error)?;
             let mut committed = 0_usize;
@@ -1228,7 +552,7 @@ impl EvidenceIngestor {
                                 .is_none_or(|ids| ids.contains(&frame.record.source_observation_id))
                         })
                         .map_while(|frame| canonical_body(&frame.record).ok())
-                        .filter(|body| !capture_is_purged(body, &purged, &purged_processes))
+                        .filter(|body| !capture_is_purged(body, &purged))
                         .map(|body| body.command_id)
                         .collect();
                     if ids.is_empty() {
@@ -1252,7 +576,7 @@ impl EvidenceIngestor {
                     }
                     Err(error) => return Err(error),
                 };
-                if capture_is_purged(&body, &purged, &purged_processes) {
+                if capture_is_purged(&body, &purged) {
                     terminal.push(body);
                     continue;
                 }
@@ -1391,27 +715,6 @@ impl EvidenceIngestor {
                     } else {
                         (None, None)
                     };
-                let process_profile = (verified.body.source_revision.as_str()
-                    == evertrace_capture::process_source::SOURCE_REVISION
-                    && evertrace_capture::process_source::is_native_profile(
-                        verified.body.adapter_revision,
-                        verified.body.parser_revision,
-                    ))
-                    || (evertrace_capture::process_source::is_work_revision(
-                        verified.body.source_revision.as_str(),
-                    ) && evertrace_capture::process_source::is_work_native_profile(
-                        verified.body.adapter_revision,
-                        verified.body.parser_revision,
-                    ));
-                let runtime_image = verified.body.source_revision.as_str()
-                    == evertrace_capture::process_source::IMAGE_SOURCE_REVISION;
-                let frozen_process = process_profile || runtime_image;
-                let native_profile = process_profile
-                    || (evertrace_capture::execution_source::is_source_revision(
-                        verified.body.source_revision.as_str(),
-                    ) && evertrace_capture::execution_source::is_qualified_revision(
-                        verified.body.parser_revision,
-                    ));
                 // The journal validates the original whole command before
                 // returning it. Preserve its first presentation across lost ack
                 // and reload; verify every payload against this same frame/CAS.
@@ -1423,65 +726,7 @@ impl EvidenceIngestor {
                         .await
                         .map_err(map_writer_error)?,
                 };
-                let work_source = evertrace_capture::process_source::is_work_revision(
-                    verified.body.source_revision.as_str(),
-                );
-                let committed_command = if committed_command.is_none() && work_source {
-                    self.writer
-                        .source_observation_command(verified.observation.source_observation_id)
-                        .await
-                        .map_err(map_writer_error)?
-                } else {
-                    committed_command
-                };
                 if let Some(committed_command) = committed_command {
-                    let fresh_work_presentation =
-                        work_source && committed_command.command_id != verified.body.command_id;
-                    if (native_profile || runtime_image)
-                        && let Some(original) =
-                            committed_command
-                                .payloads
-                                .iter()
-                                .find_map(|payload| match payload {
-                                    JournalPayload::SourceObservationRecorded(value)
-                                        if value.source_observation_id
-                                            == verified.observation.source_observation_id =>
-                                    {
-                                        Some(value.as_ref())
-                                    }
-                                    _ => None,
-                                })
-                    {
-                        // Lost-ack replay preserves first admission, even after qualification or restart.
-                        let mut weak = original.clone();
-                        weak.correlation.admission =
-                            evertrace_domain::evidence::CorrelationAdmission::Unavailable;
-                        weak.correlation.strong_gate_receipt_ref = None;
-                        if frozen_process {
-                            weak.content_trust = verified.observation.content_trust;
-                            weak.capture_completeness = verified.observation.capture_completeness;
-                        }
-                        if weak == verified.observation
-                            && (frozen_process
-                                || evertrace_capture::execution_source::is_execution(
-                                    original,
-                                    &verified.receipt,
-                                ))
-                        {
-                            verified.observation.correlation = original.correlation.clone();
-                            if frozen_process {
-                                verified.observation.content_trust = original.content_trust;
-                                verified.observation.capture_completeness =
-                                    original.capture_completeness;
-                                verified.receipt.capture_completeness =
-                                    original.capture_completeness;
-                                if let Some(surface) = &mut verified.surface {
-                                    surface.content_trust = original.content_trust;
-                                    surface.capture_completeness = original.capture_completeness;
-                                }
-                            }
-                        }
-                    }
                     let receipt = committed_command
                         .payloads
                         .iter()
@@ -1492,21 +737,6 @@ impl EvidenceIngestor {
                             _ => None,
                         })
                         .ok_or(IngestError::StoreCorrupt)?;
-                    if fresh_work_presentation {
-                        use evertrace_domain::evidence::EventTimeProvenance::RecordedAtFallback;
-                        if verified.receipt.event_time_provenance != Some(RecordedAtFallback)
-                            || receipt.event_time_provenance != Some(RecordedAtFallback)
-                        {
-                            return Err(IngestError::IdempotencyConflict);
-                        }
-                        // Re-observing one source event does not revise its first L0 clock.
-                        verified.receipt.recorded_at_us = receipt.recorded_at_us;
-                        verified.receipt.event_time_us = receipt.event_time_us;
-                        if let Some(surface) = verified.surface.as_mut() {
-                            surface.recorded_at_us = receipt.recorded_at_us;
-                            surface.event_time_us = receipt.event_time_us;
-                        }
-                    }
                     verified
                         .receipt
                         .protected_presentation
@@ -1556,33 +786,6 @@ impl EvidenceIngestor {
                     progress.projected_surfaces += surface_count;
                     continue;
                 }
-                let live_terminal = self.observe_live_process(&mut verified).await?;
-                if native_profile
-                    && let Some(report) = self.execution_canary.as_ref().and_then(|canary| {
-                        if process_profile {
-                            canary.process_source_report_for(
-                                verified.receipt.source_revision.as_str(),
-                            )
-                        } else {
-                            canary.execution_source_report()
-                        }
-                    })
-                {
-                    let correlation = &mut verified.observation.correlation;
-                    if report.manifest().adapter_manifest_id
-                        == verified.receipt.adapter_manifest_ref
-                        && correlation.native_request_id.is_some()
-                    {
-                        let weak = correlation.clone();
-                        correlation.admission =
-                            evertrace_domain::evidence::CorrelationAdmission::ExactCapable;
-                        correlation.strong_gate_receipt_ref =
-                            Some(report.strong_normalization().protected_digest().into());
-                        if correlation.validate().is_err() || correlation.exact_key().is_none() {
-                            *correlation = weak;
-                        }
-                    }
-                }
                 self.verify_namespace_support(&verified, &cas, &mut remaining)
                     .await?;
                 if selected.is_none()
@@ -1617,23 +820,11 @@ impl EvidenceIngestor {
                     )?,
                 )
                 .map_err(|_| IngestError::InvalidRecord)?;
-                let outcome =
-                    if live_terminal && verified.observation.correlation.exact_key().is_none() {
-                        // An accepted Run may finish after the ephemeral canary is gone.
-                        // The durable dirty target takes the normal background normalization path.
-                        self.writer
-                            .commit_live_process_terminal(command, recorded_at_us)
-                            .await
-                    } else {
-                        self.writer.commit(command, recorded_at_us).await
-                    }
+                let outcome = self
+                    .writer
+                    .commit(command, recorded_at_us)
+                    .await
                     .map_err(map_writer_error)?;
-                if !outcome.replayed {
-                    // L0 is accepted first. A measured live directory gets one bounded
-                    // physical pass; replay never probes a historical process/path.
-                    self.normalize_live_native(&verified, spool, recorded_at_us)
-                        .await?;
-                }
                 committed += 1;
                 progress.committed_frames += 1;
                 progress.replayed_frames += usize::from(outcome.replayed);
@@ -1642,7 +833,7 @@ impl EvidenceIngestor {
             if shutdown.is_some_and(|signal| *signal.borrow()) {
                 return Ok(progress);
             }
-            if committed != 0 && completion == DrainCompletion::Acknowledge {
+            if committed != 0 {
                 progress.synced_frontier = Some(
                     self.writer
                         .sync_frontier()
@@ -1654,11 +845,6 @@ impl EvidenceIngestor {
                 // No record is acknowledged or rewritten. Previously committed prefix commands stay canonical.
                 spool.quarantine_segment(segment).map_err(map_spool)?;
                 return Err(IngestError::Recovering);
-            }
-            if completion == DrainCompletion::JournalOnly {
-                // Drop the claim without consuming the carrier. Its original journal command
-                // is replayed by the acknowledged drain, even after a crash.
-                continue;
             }
             let consumed = committed
                 .checked_add(terminal.len())
@@ -1716,12 +902,6 @@ impl EvidenceIngestor {
         let records = spool
             .read_durable_records(max_segments, self.snapshot.main_high_watermark_bytes)
             .map_err(map_spool)?;
-        let mut controllers = terminal_segments
-            .iter()
-            .flat_map(|(_, _, terminal)| terminal)
-            .filter_map(trial_controller)
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
         let mut remaining_refs = Vec::new();
         for record in records {
             let body = canonical_body(&record)?;
@@ -1731,26 +911,18 @@ impl EvidenceIngestor {
                 .filter(|reference| candidates.contains(reference))
                 .collect::<Vec<_>>();
             if !matching.is_empty() {
-                if let Some(controller) = trial_controller(&body) {
-                    controllers.insert(controller.to_owned());
-                }
                 remaining_refs.push((body, matching));
             }
         }
-        let purged_processes = self
-            .writer
-            .purged_capture_processes(controllers)
-            .await
-            .map_err(map_writer_error)?;
         if terminal_segments
             .iter()
             .flat_map(|(_, _, terminal)| terminal)
-            .any(|body| !capture_is_purged(body, &purges, &purged_processes))
+            .any(|body| !capture_is_purged(body, &purges))
         {
             return Err(IngestError::StoreCorrupt);
         }
         for (body, refs) in remaining_refs {
-            if !capture_is_purged(&body, &purges, &purged_processes) {
+            if !capture_is_purged(&body, &purges) {
                 retained.extend(refs);
             }
         }
@@ -1778,38 +950,9 @@ fn canonical_body(record: &SpoolRecord) -> Result<CaptureRecordBody, IngestError
         })
 }
 
-fn live_process_terminal(body: &CaptureRecordBody) -> bool {
-    use evertrace_capture::process_source;
-    let v4 = body.source_revision.as_str() == process_source::SOURCE_REVISION
-        && (body.adapter_revision, body.parser_revision)
-            == (
-                process_source::ADAPTER_REVISION,
-                process_source::PARSER_REVISION,
-            );
-    let work_v2 = process_source::is_work_revision(body.source_revision.as_str())
-        && process_source::is_work_native_profile(body.adapter_revision, body.parser_revision);
-    (v4 || work_v2)
-        && body.observation_role == evertrace_domain::evidence::ObservationRole::Result
-        && body.correlation.native_request_id.is_some()
-        && body.correlation.physical_execution_ordinal.is_some()
-}
-
-fn trial_controller(body: &CaptureRecordBody) -> Option<&str> {
-    evertrace_capture::process_source::trial_controller(
-        body.source_instance_id.as_str(),
-        body.source_revision.as_str(),
-        body.source_kind,
-    )
-}
-
-fn capture_is_purged(
-    body: &CaptureRecordBody,
-    purged: &BTreeSet<RepositoryId>,
-    purged_processes: &BTreeSet<String>,
-) -> bool {
+fn capture_is_purged(body: &CaptureRecordBody, purged: &BTreeSet<RepositoryId>) -> bool {
     body.repository_instance_id
         .is_some_and(|repository_id| purged.contains(&repository_id))
-        || trial_controller(body).is_some_and(|source| purged_processes.contains(source))
 }
 
 pub(crate) fn capture_event_drafts(
@@ -2232,39 +1375,6 @@ pub(crate) fn confirmed_prefix_digest(
     )
     .map_err(|_| IngestError::InvalidRecord)?;
     Ok(hex(&digest))
-}
-
-// Reuse the sealed observation's existing canonical digest as UUIDv7 entropy.
-// The timestamp is its actual recorded time; no second digest or registry is stored.
-fn source_snapshot_command_id(
-    id: SourceObservationId,
-    recorded_at_us: i64,
-) -> Result<CommandId, IngestError> {
-    let timestamp = u64::try_from(recorded_at_us / 1000).map_err(|_| IngestError::InvalidRecord)?;
-    let identity = id.to_string();
-    let digest = identity
-        .strip_prefix("obs:")
-        .ok_or(IngestError::InvalidRecord)?;
-    let mut bytes = [0u8; 16];
-    bytes[..6].copy_from_slice(&timestamp.to_be_bytes()[2..]);
-    for (index, byte) in bytes[6..].iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16)
-            .map_err(|_| IngestError::InvalidRecord)?;
-    }
-    bytes[6] = bytes[6] & 0x0f | 0x70;
-    bytes[8] = bytes[8] & 0x3f | 0x80;
-    bytes[15] ^= 0x53;
-    let value = bytes.map(|byte| format!("{byte:02x}")).concat();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &value[..8],
-        &value[8..12],
-        &value[12..16],
-        &value[16..20],
-        &value[20..]
-    )
-    .parse()
-    .map_err(|_| IngestError::InvalidRecord)
 }
 
 fn map_writer_error(error: WriterActorError) -> IngestError {

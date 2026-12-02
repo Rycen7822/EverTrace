@@ -102,8 +102,7 @@ use crate::procedure::PROCEDURE_USAGE_JOB_KIND;
 use crate::{
     SessionImportBudget, SessionImportWorker, WriterActorError, WriterHandle,
     capture::{
-        CAPTURE_ALGORITHM_REVISION, ReconcileError, ReconcileInput,
-        reconcile_scoped_observations_once,
+        CAPTURE_ALGORITHM_REVISION, ReconcileError, ReconcileInput, reconcile_observations_once,
     },
     jobs::{JobResultDisposition, SynthesisPlanner, expired_leases, support_closure_result},
     session_import::{SessionCatalogService, session_import_job_budget},
@@ -1580,7 +1579,6 @@ pub struct BackgroundScheduler {
     catalog: SessionCatalogService,
     import: SessionImportWorker,
     inventory: Option<crate::jobs::InventoryWorker>,
-    execution_canary: Option<crate::HostCanaryService>,
     report: Arc<RwLock<Option<HostProbeReport>>>,
     runtime: RuntimeSnapshot,
     synthesis: SynthesisPlanner,
@@ -1615,7 +1613,6 @@ impl BackgroundScheduler {
             catalog,
             import,
             inventory: None,
-            execution_canary: None,
             report,
             runtime,
             synthesis,
@@ -1644,11 +1641,6 @@ impl BackgroundScheduler {
     pub fn with_inventory(mut self, inventory: crate::jobs::InventoryWorker) -> Self {
         self.synthesis = self.synthesis.with_inventory(Some(inventory.clone()));
         self.inventory = Some(inventory);
-        self
-    }
-
-    pub fn with_execution_canary(mut self, canary: crate::HostCanaryService) -> Self {
-        self.execution_canary = Some(canary);
         self
     }
 
@@ -1778,44 +1770,28 @@ impl BackgroundScheduler {
                     repositories.insert(id.parse().map_err(|_| BackgroundSchedulerError::Store)?);
                 }
             }
-            let source_owned_policy =
-                current
-                    .source_observation(source)
-                    .is_some_and(|(value, _)| {
-                        evertrace_capture::goal_source::is_source_revision(
-                            value.source_revision.as_str(),
-                        ) || value.source_revision.as_str()
-                            == evertrace_capture::process_source::SOURCE_REVISION
-                            || evertrace_capture::process_source::is_work_revision(
-                                value.source_revision.as_str(),
-                            )
-                    });
-            // Source Work uses its independently verified RootGoal publisher's
-            // policy, never another installed Host or the daemon's HOME fallback.
-            if !source_owned_policy
-                && !crate::repository::blocked_repositories(
-                    &self.writer,
-                    repositories.clone(),
-                    report.as_ref(),
-                    self.runtime.effective_config_hash,
-                )
-                .await
-                .map_err(|_| BackgroundSchedulerError::Store)?
-                .is_empty()
+            if !crate::repository::blocked_repositories(
+                &self.writer,
+                repositories.clone(),
+                report.as_ref(),
+                self.runtime.effective_config_hash,
+            )
+            .await
+            .map_err(|_| BackgroundSchedulerError::Store)?
+            .is_empty()
             {
                 continue;
             }
-            if !source_owned_policy
-                && !crate::session_import::blocked_source_observations(
-                    &self.writer,
-                    report.as_ref(),
-                    current,
-                    &refs,
-                    self.runtime.effective_config_hash,
-                )
-                .await
-                .map_err(|_| BackgroundSchedulerError::Store)?
-                .is_empty()
+            if !crate::session_import::blocked_source_observations(
+                &self.writer,
+                report.as_ref(),
+                current,
+                &refs,
+                self.runtime.effective_config_hash,
+            )
+            .await
+            .map_err(|_| BackgroundSchedulerError::Store)?
+            .is_empty()
             {
                 continue;
             }
@@ -1825,41 +1801,16 @@ impl BackgroundScheduler {
                 effective_config_hash: self.runtime.effective_config_hash,
                 algorithm_revision: "controlled_run_resolver_v1",
             };
-            let resolution = if source_owned_policy {
-                let resolver = resolver.clone();
-                let key_dir = self.runtime.device_key_dir.clone();
-                tokio::task::spawn_blocking(move || {
-                    resolver.resolve_source(&snapshot, source, &context, Some(&key_dir))
-                })
-                .await
-                .map_err(|_| BackgroundSchedulerError::Store)?
-            } else {
-                resolver.resolve_source(&snapshot, source, &context, None)
-            };
-            let (command, policy, goal) = match resolution {
-                Ok((ControlledRunCommand::NoDelta, _)) => continue,
-                Ok((ControlledRunCommand::WorkRoot { command, goal }, policy)) => {
-                    (command, policy, Some(goal))
-                }
-                Ok((ControlledRunCommand::Declaration { command, .. }, policy))
-                | Ok((ControlledRunCommand::Result { command }, policy))
-                | Ok((ControlledRunCommand::Terminal { command, .. }, policy)) => {
-                    (command, policy, None)
-                }
+            let command = match resolver.resolve_source(&snapshot, source, &context) {
+                Ok(ControlledRunCommand::NoDelta) => continue,
+                Ok(ControlledRunCommand::Declaration { command, .. })
+                | Ok(ControlledRunCommand::Result { command })
+                | Ok(ControlledRunCommand::Terminal { command, .. }) => command,
                 Err(AutoresearchError::Store(_)) => return Err(BackgroundSchedulerError::Store),
                 // Absent/contradictory/untrusted evidence is not a write or a fabricated terminal result.
                 Err(_) => continue,
             };
-            let authority = if source_owned_policy {
-                policy.as_ref().map_or(
-                    crate::repository::RepositoryReadAuthority::Unavailable,
-                    crate::repository::RepositoryReadAuthority::Source,
-                )
-            } else {
-                crate::repository::RepositoryReadAuthority::observed(report.as_ref())
-            };
-            // Resolving a live source also authenticates its publisher's policy. Assess
-            // its sources with that authority, never an absent or unrelated installed Host.
+            let authority = crate::repository::RepositoryReadAuthority::observed(report.as_ref());
             let (denied, mut revoked) =
                 match crate::session_import::source_observations_read_assessment(
                     &self.writer,
@@ -1894,14 +1845,6 @@ impl BackgroundScheduler {
             .await
             .map_err(|_| BackgroundSchedulerError::Store)?;
             if !denied.is_empty() || !blocked.is_empty() {
-                continue;
-            }
-            if let Some(goal) = goal
-                && crate::autoresearch::read_live_root_goal(current, goal, &self.runtime)
-                    .await
-                    .map_err(|_| BackgroundSchedulerError::Store)?
-                    .is_none()
-            {
                 continue;
             }
             match self
@@ -2008,19 +1951,16 @@ impl BackgroundScheduler {
             }
         }
         if optional_allowed {
-            let mut controlled_pending = false;
             // A page without a write can still leave candidates ahead. Advance the cursor
             // within this bounded turn; refresh the facts only after a durable change.
             for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
                 if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
                 {
-                    controlled_pending = true;
                     break;
                 }
                 let (controlled, more_sources) = self.resolve_controlled_sources(&snapshot).await?;
                 retryable |= controlled.retryable;
                 completed += controlled.completed;
-                controlled_pending = controlled.retryable || more_sources;
                 if controlled.completed != 0 {
                     snapshot = self
                         .writer
@@ -2031,11 +1971,9 @@ impl BackgroundScheduler {
                     break;
                 }
             }
-            let mut segmentation_pending = false;
             for index in 0..crate::autoresearch::CONTROLLED_SOURCE_PAGE_LIMIT {
                 if index != 0 && self.capture_admission() != (CaptureAdmissionState::Normal, false)
                 {
-                    segmentation_pending = true;
                     break;
                 }
                 let mut after = self.segmentation_after.lock().await;
@@ -2049,7 +1987,6 @@ impl BackgroundScheduler {
                 drop(after);
                 retryable |= segmentation.retryable;
                 completed += segmentation.completed;
-                segmentation_pending = segmentation.retryable;
                 if segmentation.completed != 0 {
                     snapshot = self
                         .writer
@@ -2058,23 +1995,6 @@ impl BackgroundScheduler {
                         .map_err(map_writer)?;
                 } else {
                     break;
-                }
-            }
-            if !controlled_pending && !segmentation_pending {
-                let checkpoints = crate::segmentation::advance_checkpoints(
-                    &self.writer,
-                    &snapshot,
-                    &self.runtime,
-                )
-                .await?;
-                retryable |= checkpoints.retryable;
-                completed += checkpoints.completed;
-                if checkpoints.completed != 0 {
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
                 }
             }
             let scenarios =
@@ -2534,30 +2454,12 @@ impl BackgroundScheduler {
                         dirty.target_kind,
                         &dirty.target_id,
                     );
-                    let process_profile = physical && is_process_source(observation, receipt);
-                    let weak_live = (physical
-                        && evertrace_capture::host_events::is_unqualified_execution(
-                            observation,
-                            receipt,
-                        ))
-                        || ((physical || receipt.lifecycle.is_some())
-                            && evertrace_capture::execution_source::is_execution(
-                                observation,
-                                receipt,
-                            ))
-                        || (dirty.target_kind == DirtyTargetKind::CaptureReconciliation
-                            && evertrace_capture::execution_source::shutdown::is_observation(
-                                observation,
-                                receipt,
-                            ));
                     if current_manifest.is_none()
                         && (!physical
                             || retained_manifests
                                 .get_or_insert_with(&load_retained_manifests)
                                 .is_empty())
                         && !weak_import
-                        && !process_profile
-                        && !weak_live
                     {
                         return Ok(None);
                     }
@@ -2565,8 +2467,6 @@ impl BackgroundScheduler {
                     // the complete dependency manifest check below remains authoritative.
                     let manifest = receipt.adapter_manifest_ref.as_str();
                     Ok((weak_import
-                        || process_profile
-                        || weak_live
                         || current_manifest == Some(manifest)
                         || (physical
                             && retained_manifests
@@ -4424,7 +4324,7 @@ impl BackgroundScheduler {
             resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
                 .ok_or(BackgroundSchedulerError::Store)?
         };
-        let reconciliation = reconcile_scoped_observations_once(
+        let reconciliation = reconcile_observations_once(
             ReconcileInput {
                 runtime_snapshot: self.runtime.clone(),
                 adapter_manifests,
@@ -4439,9 +4339,6 @@ impl BackgroundScheduler {
             },
             &self.writer,
             &[observation_id],
-            self.execution_canary
-                .as_ref()
-                .and_then(crate::HostCanaryService::execution_scope_source),
         )
         .await;
         drop(report_guard);
@@ -5646,66 +5543,6 @@ fn is_verified_importer_weak_normalization(
         && receipt.lifecycle.is_none()
 }
 
-// This profile grants no scope or content authority. Correlation is frozen at first admission;
-// its manifest cannot manufacture a gate or rescue adopted scope/trusted-role claims.
-fn is_process_source(
-    observation: &evertrace_domain::evidence::SourceObservation,
-    receipt: &evertrace_domain::evidence::SourceReceipt,
-) -> bool {
-    use evertrace_capture::process_source;
-    use evertrace_domain::evidence::{
-        CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
-        ObservationRole, SourceRole,
-    };
-    let is_v4 = receipt.source_revision.as_str() == process_source::SOURCE_REVISION
-        && receipt.adapter_revision == process_source::ADAPTER_REVISION
-        && receipt.eligible_event_manifest_ref == process_source::ELIGIBLE_EVENTS;
-    let is_work_v2 = process_source::is_work_revision(receipt.source_revision.as_str())
-        && process_source::is_work_native_profile(
-            receipt.adapter_revision,
-            receipt.parser_revision,
-        )
-        && receipt.eligible_event_manifest_ref == process_source::WORK_ELIGIBLE_EVENTS_V2;
-    let measured_terminal = observation.observation_role == ObservationRole::Result
-        && ((is_v4 && observation.parser_revision == process_source::PARSER_REVISION)
-            || is_work_v2)
-        && observation.parser_revision == receipt.parser_revision
-        && observation.content_trust == ContentTrust::Observed
-        && observation.capture_completeness == CaptureCompleteness::Complete
-        && observation.correlation.exact_key().is_some();
-    receipt.source_kind == EvidenceSourceKind::Other
-        && (is_v4 || is_work_v2)
-        && receipt.source_observation_id == observation.source_observation_id
-        && observation.source_receipt_ref == receipt.source_receipt_id
-        && observation.source_instance_id == receipt.source_instance_id
-        && observation.source_revision == receipt.source_revision
-        && observation.source_record_identity == receipt.source_record_identity
-        && observation.adapter_revision == receipt.adapter_revision
-        && observation.correlation.adapter_revision == receipt.adapter_revision
-        && observation.correlation.adapter_manifest_ref == receipt.adapter_manifest_ref
-        && observation.source_role == SourceRole::Tool
-        && (measured_terminal
-            || (observation.content_trust == ContentTrust::UntrustedSourceContent
-                && observation.capture_completeness == CaptureCompleteness::Partial))
-        && receipt.capture_completeness == observation.capture_completeness
-        && ((observation.correlation.admission == CorrelationAdmission::Unavailable
-            && observation.correlation.strong_gate_receipt_ref.is_none())
-            || (observation.correlation.admission == CorrelationAdmission::ExactCapable
-                && observation.correlation.strong_gate_receipt_ref.is_some()
-                && observation.correlation.exact_key().is_some()))
-        && observation.correlation.partial_correlation_ref.is_none()
-        && observation
-            .correlation
-            .possible_duplicate_group_id
-            .is_none()
-        && observation.scope_effect_claims.is_empty()
-        && observation.source_local_evidence.is_none()
-        && receipt.lifecycle.is_none()
-        && receipt.task_id.is_none()
-        && receipt.repository_instance_id.is_none()
-        && receipt.worktree_instance_id.is_none()
-}
-
 fn capture_item_manifest_matches(
     item: &evertrace_store::ReconciliationWorkItem,
     report: &HostProbeReport,
@@ -5785,182 +5622,6 @@ fn resolve_capture_report(
     current: Option<&HostProbeReport>,
     runtime: &RuntimeSnapshot,
 ) -> Option<HostProbeReport> {
-    use evertrace_capture::execution_source::shutdown;
-    if let Some((version, eligible)) =
-        item.dependencies
-            .iter()
-            .find_map(|dependency| match &dependency.payload {
-                JournalPayload::SourceReceiptRecorded(receipt)
-                    if receipt.source_revision.as_str()
-                        == evertrace_capture::host_events::SOURCE_REVISION
-                        && matches!(receipt.parser_revision, 4 | 5)
-                        && receipt.adapter_revision == receipt.parser_revision =>
-                {
-                    Some((
-                        format!(
-                            "{}:capture-{}",
-                            evertrace_capture::host_events::SOURCE_REVISION,
-                            receipt.parser_revision
-                        ),
-                        evertrace_capture::host_events::ELIGIBLE_EVENTS,
-                    ))
-                }
-                JournalPayload::SourceReceiptRecorded(receipt)
-                    if evertrace_capture::execution_source::is_source_revision(
-                        receipt.source_revision.as_str(),
-                    ) && receipt.adapter_revision == receipt.parser_revision =>
-                {
-                    let profile = evertrace_capture::execution_source::Profile::from_revision(
-                        receipt.parser_revision,
-                    )?;
-                    (receipt.source_revision.as_str() == profile.source_revision()).then(|| {
-                        (
-                            profile.adapter_version().to_owned(),
-                            profile.eligible_events(),
-                        )
-                    })
-                }
-                JournalPayload::SourceReceiptRecorded(receipt) => {
-                    let profile =
-                        shutdown::Profile::from_source_revision(receipt.source_revision.as_str())?;
-                    Some((profile.adapter_version().into(), profile.eligible_events()))
-                }
-                _ => None,
-            })
-    {
-        // This report supplies only the original closed manifest. It cannot grant
-        // Exact correlation, capture completeness, namespace or semantic Work.
-        if !matches!(
-            item.target_kind,
-            DirtyTargetKind::PhysicalNormalization | DirtyTargetKind::CaptureReconciliation
-        ) {
-            return None;
-        }
-        let mut observed = false;
-        for dependency in &item.dependencies {
-            let JournalPayload::SourceObservationRecorded(observation) = &dependency.payload else {
-                continue;
-            };
-            let receipt =
-                item.dependencies
-                    .iter()
-                    .find_map(|dependency| match &dependency.payload {
-                        JournalPayload::SourceReceiptRecorded(receipt)
-                            if receipt.source_receipt_id == observation.source_receipt_ref =>
-                        {
-                            Some(receipt)
-                        }
-                        _ => None,
-                    })?;
-            if !evertrace_capture::host_events::is_unqualified_execution(observation, receipt)
-                && !evertrace_capture::execution_source::is_execution(observation, receipt)
-                && !shutdown::is_observation(observation, receipt)
-            {
-                return None;
-            }
-            observed = true;
-        }
-        if !observed {
-            return None;
-        }
-        let report = if let Some(profile) = shutdown::Profile::from_adapter_version(&version) {
-            HostProbeReport::shutdown_source_contract(
-                &version,
-                eligible,
-                shutdown::HOST_VERSION,
-                profile == shutdown::Profile::Child,
-            )
-        } else if evertrace_capture::execution_source::Profile::from_adapter_version(&version)
-            .is_some_and(evertrace_capture::execution_source::Profile::native_identity)
-        {
-            let contract =
-                if evertrace_capture::execution_source::Profile::from_adapter_version(&version)
-                    .is_some_and(evertrace_capture::execution_source::Profile::has_context)
-                {
-                    HostProbeReport::execution_source_contract
-                } else {
-                    HostProbeReport::native_source_contract
-                };
-            contract(&version, eligible, "0.166.0")
-        } else {
-            HostProbeReport::unobserved_source_contract(&version, eligible)
-        }
-        .ok()?;
-        return capture_item_manifest_matches(item, &report).then_some(report);
-    }
-    if let Some((adapter_ver, eligible, host_ver)) =
-        item.dependencies
-            .iter()
-            .find_map(|dependency| match &dependency.payload {
-                JournalPayload::SourceReceiptRecorded(receipt)
-                    if receipt.source_kind
-                        == evertrace_domain::evidence::EvidenceSourceKind::Other
-                        && receipt.source_revision.as_str()
-                            == evertrace_capture::process_source::SOURCE_REVISION
-                        && receipt.adapter_revision
-                            == evertrace_capture::process_source::ADAPTER_REVISION
-                        && receipt.eligible_event_manifest_ref
-                            == evertrace_capture::process_source::ELIGIBLE_EVENTS =>
-                {
-                    Some((
-                        evertrace_capture::process_source::adapter_version(),
-                        evertrace_capture::process_source::ELIGIBLE_EVENTS,
-                        evertrace_capture::process_source::FORMAT,
-                    ))
-                }
-                JournalPayload::SourceReceiptRecorded(receipt)
-                    if receipt.source_kind
-                        == evertrace_domain::evidence::EvidenceSourceKind::Other
-                        && evertrace_capture::process_source::is_work_revision(
-                            receipt.source_revision.as_str(),
-                        )
-                        && evertrace_capture::process_source::is_work_native_profile(
-                            receipt.adapter_revision,
-                            receipt.parser_revision,
-                        )
-                        && receipt.eligible_event_manifest_ref
-                            == evertrace_capture::process_source::WORK_ELIGIBLE_EVENTS_V2 =>
-                {
-                    Some((
-                        evertrace_capture::process_source::work_adapter_version_v2(),
-                        evertrace_capture::process_source::WORK_ELIGIBLE_EVENTS_V2,
-                        evertrace_capture::process_source::WORK_FORMAT,
-                    ))
-                }
-                _ => None,
-            })
-    {
-        if item.target_kind != DirtyTargetKind::PhysicalNormalization {
-            return None;
-        }
-        let mut observed = false;
-        for dependency in &item.dependencies {
-            let JournalPayload::SourceObservationRecorded(observation) = &dependency.payload else {
-                continue;
-            };
-            let receipt =
-                item.dependencies
-                    .iter()
-                    .find_map(|dependency| match &dependency.payload {
-                        JournalPayload::SourceReceiptRecorded(receipt)
-                            if receipt.source_receipt_id == observation.source_receipt_ref =>
-                        {
-                            Some(receipt)
-                        }
-                        _ => None,
-                    })?;
-            if !is_process_source(observation, receipt) {
-                return None;
-            }
-            observed = true;
-        }
-        if !observed {
-            return None;
-        }
-        let report =
-            HostProbeReport::native_source_contract(&adapter_ver, eligible, host_ver).ok()?;
-        return capture_item_manifest_matches(item, &report).then_some(report);
-    }
     if let Some(report) = current.filter(|report| capture_item_manifest_matches(item, report)) {
         return Some(report.clone());
     }

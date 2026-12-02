@@ -63,14 +63,6 @@ enum WriterRequest {
         condition: WriterCommitCondition,
         reply: oneshot::Sender<Result<CommitOutcome, WriterActorError>>,
     },
-    CheckpointCurrent {
-        sources: std::collections::BTreeSet<evertrace_domain::ids::SourceObservationId>,
-        trigger: evertrace_domain::ids::SourceObservationId,
-        reason: evertrace_domain::work::CheckpointReason,
-        reply: oneshot::Sender<
-            Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError>,
-        >,
-    },
     IdleCheckpointCurrent {
         episodes: std::collections::BTreeSet<evertrace_domain::ids::WorkEpisodeId>,
         reply: oneshot::Sender<
@@ -259,17 +251,6 @@ enum WriterRequest {
             >,
         >,
     },
-    SourceCanaryCurrent {
-        seeds: [evertrace_domain::ids::SourceObservationId; 3],
-        revision: String,
-        reply: oneshot::Sender<Result<evertrace_store::CaptureCurrentContext, WriterActorError>>,
-    },
-    CaptureCurrent {
-        after: Option<String>,
-        exact: Option<String>,
-        limit: usize,
-        reply: oneshot::Sender<Result<evertrace_store::CaptureCurrentContext, WriterActorError>>,
-    },
     Project {
         indexes: bool,
         reply: oneshot::Sender<Result<ProjectionSnapshot, WriterActorError>>,
@@ -293,10 +274,6 @@ enum WriterRequest {
     },
     CommittedCommand {
         command_id: evertrace_domain::ids::CommandId,
-        reply: oneshot::Sender<Result<Option<CommittedCommand>, WriterActorError>>,
-    },
-    SourceObservationCommand {
-        source: evertrace_domain::ids::SourceObservationId,
         reply: oneshot::Sender<Result<Option<CommittedCommand>, WriterActorError>>,
     },
     ProjectAtFrontier {
@@ -327,37 +304,10 @@ enum WriterRequest {
             >,
         >,
     },
-    ProcessSourceRepositoryScopes {
-        sources: std::collections::BTreeSet<String>,
-        deadline: Instant,
-        reply: oneshot::Sender<
-            Result<Option<evertrace_store::projections::SourceRepositoryScopes>, WriterActorError>,
-        >,
-    },
-    PurgedCaptureProcesses {
-        controllers: std::collections::BTreeSet<String>,
-        reply: oneshot::Sender<Result<std::collections::BTreeSet<String>, WriterActorError>>,
-    },
     RepositoryReadContext {
         ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
         filesystem: Option<evertrace_domain::repository::FilesystemIdentity>,
         reply: oneshot::Sender<Result<evertrace_store::RepositoryReadContext, WriterActorError>>,
-    },
-    RecordedRepositoryPath {
-        path: String,
-        reply: oneshot::Sender<Result<bool, WriterActorError>>,
-    },
-    RepositoryResolutionContext {
-        identity: evertrace_domain::repository::FilesystemIdentity,
-        reply: oneshot::Sender<
-            Result<
-                (
-                    evertrace_store::repository::RepositoryCurrentView,
-                    std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
-                ),
-                WriterActorError,
-            >,
-        >,
     },
     InventoryContext {
         context: evertrace_domain::inventory::InventoryContext,
@@ -398,10 +348,6 @@ enum WriterRequest {
         request: SessionImportPrefixRequest,
         reply: oneshot::Sender<Result<SessionImportPrefixPage, WriterActorError>>,
     },
-    PhysicalNormalizationContext {
-        observation_id: evertrace_domain::ids::SourceObservationId,
-        reply: oneshot::Sender<Result<ReconciliationFrontier, WriterActorError>>,
-    },
     ReconciliationFrontier {
         limit: usize,
         reply: oneshot::Sender<Result<ReconciliationFrontier, WriterActorError>>,
@@ -425,10 +371,7 @@ enum WriterRequest {
 enum WriterCommitCondition {
     None,
     Frontier(u64),
-    LiveProcessTerminal,
     SourceObservation(Box<SourceObservationGuard>),
-    SourceSnapshot(Box<crate::ingest::SourceSnapshotGuard>),
-    LiveNormalization(Box<crate::capture::LiveNormalizationGuard>),
 }
 
 #[derive(Clone)]
@@ -644,39 +587,6 @@ impl WriterHandle {
         response.await.map_err(|_| WriterActorError::Stopped)?
     }
 
-    pub async fn process_source_repository_scopes(
-        &self,
-        sources: std::collections::BTreeSet<String>,
-        deadline: Instant,
-    ) -> Result<Option<evertrace_store::projections::SourceRepositoryScopes>, WriterActorError>
-    {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ProcessSourceRepositoryScopes {
-                sources,
-                deadline,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn purged_capture_processes(
-        &self,
-        controllers: std::collections::BTreeSet<String>,
-    ) -> Result<std::collections::BTreeSet<String>, WriterActorError> {
-        if controllers.is_empty() {
-            return Ok(controllers);
-        }
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::PurgedCaptureProcesses { controllers, reply })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
     pub async fn repository_read_context(
         &self,
         ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
@@ -705,39 +615,6 @@ impl WriterHandle {
                 filesystem: Some(identity),
                 reply,
             })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn recorded_repository_contains_path(
-        &self,
-        path: &str,
-    ) -> Result<bool, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::RecordedRepositoryPath {
-                path: path.to_owned(),
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn repository_resolution_context(
-        &self,
-        identity: evertrace_domain::repository::FilesystemIdentity,
-    ) -> Result<
-        (
-            evertrace_store::repository::RepositoryCurrentView,
-            std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
-        ),
-        WriterActorError,
-    > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::RepositoryResolutionContext { identity, reply })
             .await
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)?
@@ -881,25 +758,6 @@ impl WriterHandle {
             .send(WriterRequest::ProcedureRestoration {
                 trigger,
                 frontier,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn checkpoint_current_context(
-        &self,
-        sources: std::collections::BTreeSet<evertrace_domain::ids::SourceObservationId>,
-        trigger: evertrace_domain::ids::SourceObservationId,
-        reason: evertrace_domain::work::CheckpointReason,
-    ) -> Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CheckpointCurrent {
-                sources,
-                trigger,
-                reason,
                 reply,
             })
             .await
@@ -1310,42 +1168,6 @@ impl WriterHandle {
         response.await.map_err(|_| WriterActorError::Stopped)?
     }
 
-    pub(crate) async fn capture_current_context(
-        &self,
-        after: Option<String>,
-        exact: Option<String>,
-        limit: usize,
-    ) -> Result<evertrace_store::CaptureCurrentContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CaptureCurrent {
-                after,
-                exact,
-                limit,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn source_canary_context(
-        &self,
-        seeds: [evertrace_domain::ids::SourceObservationId; 3],
-        revision: String,
-    ) -> Result<evertrace_store::CaptureCurrentContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SourceCanaryCurrent {
-                seeds,
-                revision,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
     pub(crate) async fn project_objects(&self) -> Result<ProjectionSnapshot, WriterActorError> {
         let (reply, response) = oneshot::channel();
         self.sender
@@ -1433,18 +1255,6 @@ impl WriterHandle {
         response.await.map_err(|_| WriterActorError::Stopped)?
     }
 
-    pub async fn source_observation_command(
-        &self,
-        source: evertrace_domain::ids::SourceObservationId,
-    ) -> Result<Option<CommittedCommand>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SourceObservationCommand { source, reply })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
     pub async fn committed_commands(
         &self,
         command_ids: Vec<evertrace_domain::ids::CommandId>,
@@ -1455,21 +1265,6 @@ impl WriterHandle {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(WriterRequest::CommittedCommands { command_ids, reply })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
-    }
-
-    pub(crate) async fn physical_normalization_context(
-        &self,
-        observation_id: evertrace_domain::ids::SourceObservationId,
-    ) -> Result<ReconciliationFrontier, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::PhysicalNormalizationContext {
-                observation_id,
-                reply,
-            })
             .await
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)?
@@ -1518,19 +1313,6 @@ impl WriterHandle {
         .await
     }
 
-    pub(crate) async fn commit_live_process_terminal(
-        &self,
-        command: JournalCommand,
-        ingested_at_us: i64,
-    ) -> Result<CommitOutcome, WriterActorError> {
-        self.commit_with_condition(
-            command,
-            ingested_at_us,
-            WriterCommitCondition::LiveProcessTerminal,
-        )
-        .await
-    }
-
     pub async fn commit_source_observation(
         &self,
         command: JournalCommand,
@@ -1541,34 +1323,6 @@ impl WriterHandle {
             command,
             ingested_at_us,
             WriterCommitCondition::SourceObservation(Box::new(guard)),
-        )
-        .await
-    }
-
-    pub(crate) async fn commit_source_snapshot(
-        &self,
-        command: JournalCommand,
-        ingested_at_us: i64,
-        guard: crate::ingest::SourceSnapshotGuard,
-    ) -> Result<CommitOutcome, WriterActorError> {
-        self.commit_with_condition(
-            command,
-            ingested_at_us,
-            WriterCommitCondition::SourceSnapshot(Box::new(guard)),
-        )
-        .await
-    }
-
-    pub(crate) async fn commit_live_normalization(
-        &self,
-        command: JournalCommand,
-        ingested_at_us: i64,
-        guard: crate::capture::LiveNormalizationGuard,
-    ) -> Result<CommitOutcome, WriterActorError> {
-        self.commit_with_condition(
-            command,
-            ingested_at_us,
-            WriterCommitCondition::LiveNormalization(Box::new(guard)),
         )
         .await
     }
@@ -1874,79 +1628,10 @@ async fn run_writer(
                                 .commit_if_frontier(&command, ingested_at_us, frontier)
                                 .await
                         }
-                        WriterCommitCondition::LiveProcessTerminal => {
-                            writer
-                                .commit_live_process_terminal(&command, ingested_at_us)
-                                .await
-                        }
                         WriterCommitCondition::SourceObservation(guard) => {
                             writer
                                 .commit_source_observation(&command, ingested_at_us, *guard)
                                 .await
-                        }
-                        WriterCommitCondition::LiveNormalization(guard) => {
-                            async {
-                                if writer
-                                    .committed_command(command.command_id())
-                                    .await?
-                                    .is_some()
-                                {
-                                    return Err(StoreError::StaleFrontier);
-                                }
-                                let source = writer
-                                    .capture_current_context(
-                                        None,
-                                        Some(&guard.observation_id().to_string()),
-                                        1,
-                                    )
-                                    .await?;
-                                if source.items.first().is_none_or(|item| item.suppressed) {
-                                    return Err(StoreError::StaleFrontier);
-                                }
-                                let current = writer
-                                    .physical_normalization_context(guard.observation_id())
-                                    .await?;
-                                guard.validate(&current)?;
-                                for path in guard.non_repository_directories() {
-                                    if writer.recorded_repository_contains_path(path)? {
-                                        return Err(StoreError::StaleFrontier);
-                                    }
-                                }
-                                for repository in guard.repositories() {
-                                    let (view, purged) = writer
-                                        .repository_resolution_context(repository.identity())?;
-                                    repository
-                                        .validate(view, &purged)
-                                        .map_err(|_| StoreError::StaleFrontier)?;
-                                }
-                                guard.validate(&current)?;
-                                writer.commit(&command, ingested_at_us).await
-                            }
-                            .await
-                        }
-                        WriterCommitCondition::SourceSnapshot(guard) => {
-                            async {
-                                // A concurrent accepted replay must never re-open its old namespace.
-                                if writer
-                                    .committed_command(command.command_id())
-                                    .await?
-                                    .is_some()
-                                {
-                                    return Err(StoreError::StaleFrontier);
-                                }
-                                let source = writer
-                                    .capture_current_context(
-                                        None,
-                                        Some(&guard.observation_id().to_string()),
-                                        1,
-                                    )
-                                    .await?;
-                                let (view, purged) =
-                                    writer.repository_resolution_context(guard.identity())?;
-                                guard.validate(&source, view, &purged)?;
-                                writer.commit(&command, ingested_at_us).await
-                            }
-                            .await
                         }
                     }
                     .map_err(map_store_error);
@@ -2016,27 +1701,6 @@ async fn run_writer(
                             .procedure_restoration(&trigger, frontier)
                             .map_err(map_store_error);
                         let _ = reply.send(result);
-                    }
-                }
-                WriterRequest::CheckpointCurrent {
-                    sources,
-                    trigger,
-                    reason,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .checkpoint_current_context(sources, trigger, reason)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
                     }
                 }
                 WriterRequest::IdleCheckpointCurrent { episodes, reply } => {
@@ -2181,49 +1845,6 @@ async fn run_writer(
                         .await
                         .map_err(map_store_error);
                     let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::CaptureCurrent {
-                    after,
-                    exact,
-                    limit,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .capture_current_context(after.as_deref(), exact.as_deref(), limit)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::SourceCanaryCurrent {
-                    seeds,
-                    revision,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .source_canary_context(&seeds, &revision)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result
-                        .as_ref()
-                        .is_err_and(|error| *error != WriterActorError::InvalidInput);
                     let _ = reply.send(result);
                     if fatal {
                         return Err(WriterActorError::Store);
@@ -2590,7 +2211,6 @@ async fn run_writer(
                         }
                         Ok(CapturePurgeScope {
                             repositories: purged,
-                            controllers: writer.purged_capture_processes(candidates.controllers),
                         })
                     }
                     .await
@@ -2606,19 +2226,6 @@ async fn run_writer(
                         .as_ref()
                         .ok_or(WriterActorError::Stopped)?
                         .committed_command(command_id)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::SourceObservationCommand { source, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .source_observation_command(source)
                         .await
                         .map_err(map_store_error);
                     let fatal = result.is_err();
@@ -2742,22 +2349,6 @@ async fn run_writer(
                         .map_err(map_store_error);
                     let _ = reply.send(result);
                 }
-                WriterRequest::ProcessSourceRepositoryScopes {
-                    sources,
-                    deadline,
-                    reply,
-                } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .process_source_repository_scopes(&sources, deadline)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::PurgedCaptureProcesses { controllers, reply } => {
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let _ = reply.send(Ok(writer.purged_capture_processes(controllers)));
-                }
                 WriterRequest::RepositoryReadContext {
                     ids,
                     filesystem,
@@ -2769,22 +2360,6 @@ async fn run_writer(
                         None => writer.repository_read_context(&ids),
                     }
                     .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::RecordedRepositoryPath { path, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .recorded_repository_contains_path(&path)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::RepositoryResolutionContext { identity, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .repository_resolution_context(identity)
-                        .map_err(map_store_error);
                     let _ = reply.send(result);
                 }
                 WriterRequest::InventoryContext {
@@ -2838,18 +2413,6 @@ async fn run_writer(
                         .as_ref()
                         .ok_or(WriterActorError::Stopped)?
                         .session_import_prefix_page(&request)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::PhysicalNormalizationContext {
-                    observation_id,
-                    reply,
-                } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .physical_normalization_context(observation_id)
-                        .await
                         .map_err(map_store_error);
                     let _ = reply.send(result);
                 }

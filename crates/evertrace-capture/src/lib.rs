@@ -5,14 +5,9 @@
 
 pub mod admission;
 pub mod cas;
-pub mod checkpoint_source;
 pub mod confined_read;
-pub mod execution_source;
 pub mod frame;
-pub mod goal_source;
-pub mod host_events;
 pub mod key;
-pub mod process_source;
 pub mod protect;
 pub mod runtime_snapshot;
 pub mod spool;

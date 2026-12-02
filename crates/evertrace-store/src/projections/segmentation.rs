@@ -218,10 +218,6 @@ fn boundary_context<'a>(
 
 #[derive(Clone, Copy)]
 enum ActivityTarget<'a> {
-    Source(
-        &'a BTreeSet<SourceObservationId>,
-        evertrace_domain::work::CheckpointReason,
-    ),
     Idle(&'a BTreeSet<WorkEpisodeId>),
     Refinement(WorkEpisodeId),
 }
@@ -229,18 +225,13 @@ enum ActivityTarget<'a> {
 impl ActivityTarget<'_> {
     fn reason(self) -> Option<evertrace_domain::work::CheckpointReason> {
         match self {
-            Self::Source(_, reason) => Some(reason),
             Self::Idle(_) => Some(evertrace_domain::work::CheckpointReason::Idle),
             Self::Refinement(_) => None,
         }
     }
 
-    fn matches(self, operation: &Operation, binding: &WorkBindingRevision) -> bool {
+    fn matches(self, _operation: &Operation, binding: &WorkBindingRevision) -> bool {
         match self {
-            Self::Source(sources, _) => operation
-                .input_source_observation_refs
-                .iter()
-                .any(|id| sources.contains(id)),
             Self::Refinement(episode) => binding.primary_binding.episode_id == Some(episode),
             Self::Idle(episodes) => binding
                 .primary_binding
@@ -256,51 +247,6 @@ impl JournalAdmissionState {
         after: u64,
     ) -> Result<Option<SegmentationReadContext>, StoreError> {
         self.activity_context(after, None, &mut |_| Ok(false))
-    }
-
-    pub(crate) fn checkpoint_current_context(
-        &self,
-        sources: &BTreeSet<SourceObservationId>,
-        trigger: SourceObservationId,
-        reason: evertrace_domain::work::CheckpointReason,
-        causation: &mut dyn FnMut(u64) -> Result<Option<String>, StoreError>,
-    ) -> Result<Option<SegmentationReadContext>, StoreError> {
-        let trigger_seq = self
-            .source_observations
-            .get(&trigger)
-            .ok_or(StoreError::InvalidInput)?
-            .1;
-        let trigger = trigger.to_string();
-        let mut checked = BTreeMap::new();
-        let mut completed = |episode_id| {
-            if let Some(value) = checked.get(&episode_id) {
-                return Ok(*value);
-            }
-            let episode = &self
-                .episodes
-                .get(&episode_id)
-                .ok_or(StoreError::StoreCorrupt)?
-                .0;
-            let mut found = false;
-            for key in &episode.checkpoint_refs {
-                let (checkpoint, seq) =
-                    self.checkpoints.get(key).ok_or(StoreError::StoreCorrupt)?;
-                if *seq > trigger_seq
-                    && checkpoint.created_reason == reason
-                    && causation(*seq)?.as_deref() == Some(trigger.as_str())
-                {
-                    found = true;
-                    break;
-                }
-            }
-            checked.insert(episode_id, found);
-            Ok(found)
-        };
-        self.activity_context(
-            0,
-            Some(ActivityTarget::Source(sources, reason)),
-            &mut completed,
-        )
     }
 
     pub(crate) fn idle_checkpoint_current_context(

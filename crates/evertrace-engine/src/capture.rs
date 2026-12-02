@@ -146,165 +146,6 @@ pub(crate) fn verify_capture_frame_presented(
     {
         return Err(IngestError::CasMismatch);
     }
-    use evertrace_capture::execution_source::shutdown;
-    if let Some(profile) = shutdown::Profile::from_source_revision(body.source_revision.as_str()) {
-        let contract = evertrace_codex::probe::HostProbeReport::shutdown_source_contract(
-            profile.adapter_version(),
-            profile.eligible_events(),
-            shutdown::HOST_VERSION,
-            profile == shutdown::Profile::Child,
-        )
-        .map_err(|_| IngestError::InvalidRecord)?;
-        if !shutdown::record_matches(
-            profile,
-            &body,
-            &protected,
-            &contract.manifest().adapter_manifest_id,
-        ) {
-            return Err(IngestError::InvalidRecord);
-        }
-    }
-    let native_contract = if body.source_revision.as_str()
-        == evertrace_capture::host_events::SOURCE_REVISION
-    {
-        Some((
-            format!(
-                "{}:capture-{}",
-                evertrace_capture::host_events::SOURCE_REVISION,
-                body.parser_revision
-            ),
-            evertrace_capture::host_events::ELIGIBLE_EVENTS,
-        ))
-    } else if body.source_revision.as_str() == evertrace_capture::checkpoint_source::SOURCE_REVISION
-    {
-        Some((
-            evertrace_capture::checkpoint_source::ADAPTER_VERSION.into(),
-            evertrace_capture::checkpoint_source::ELIGIBLE_EVENTS,
-        ))
-    } else if evertrace_capture::execution_source::is_source_revision(body.source_revision.as_str())
-    {
-        let format =
-            evertrace_capture::execution_source::Profile::from_revision(body.parser_revision)
-                .ok_or(IngestError::InvalidRecord)?;
-        Some((
-            format.adapter_version().to_owned(),
-            format.eligible_events(),
-        ))
-    } else {
-        None
-    };
-    if let Some((version, eligible)) = native_contract {
-        let contract = if evertrace_capture::execution_source::is_source_revision(
-            body.source_revision.as_str(),
-        ) && evertrace_capture::execution_source::is_qualified_revision(
-            body.parser_revision,
-        ) {
-            use evertrace_codex::probe::HostProbeReport;
-            let contract = if evertrace_capture::execution_source::Profile::from_revision(
-                body.parser_revision,
-            )
-            .is_some_and(evertrace_capture::execution_source::Profile::has_context)
-            {
-                HostProbeReport::execution_source_contract
-            } else {
-                HostProbeReport::native_source_contract
-            };
-            contract(&version, eligible, "0.166.0")
-        } else {
-            evertrace_codex::probe::HostProbeReport::unobserved_source_contract(&version, eligible)
-        }
-        .map_err(|_| IngestError::InvalidRecord)?;
-        let manifest = &contract.manifest().adapter_manifest_id;
-        let valid = if evertrace_capture::execution_source::is_source_revision(
-            body.source_revision.as_str(),
-        ) {
-            evertrace_capture::execution_source::record_matches(&body, &protected, manifest)
-        } else if body.source_revision.as_str()
-            == evertrace_capture::checkpoint_source::SOURCE_REVISION
-        {
-            evertrace_capture::checkpoint_source::record_matches(&body, &protected, manifest)
-        } else {
-            evertrace_capture::host_events::record_matches(&body, &protected, manifest)
-        };
-        if !valid {
-            return Err(IngestError::InvalidRecord);
-        }
-    }
-    if body.source_revision.as_str() == evertrace_capture::process_source::IMAGE_SOURCE_REVISION {
-        use evertrace_capture::process_source;
-        let contract = evertrace_codex::probe::HostProbeReport::unobserved_source_contract(
-            &process_source::image_adapter_version(body.adapter_revision),
-            process_source::IMAGE_ELIGIBLE_EVENTS,
-        )
-        .map_err(|_| IngestError::InvalidRecord)?;
-        if body.adapter_manifest_ref != contract.manifest().adapter_manifest_id
-            || !process_source::image_record_matches(&protected, &body)
-        {
-            return Err(IngestError::InvalidRecord);
-        }
-    }
-    if evertrace_capture::process_source::is_work_revision(body.source_revision.as_str()) {
-        use evertrace_capture::process_source;
-        use evertrace_codex::probe::HostProbeReport;
-        let contract = if process_source::is_work_native_profile(
-            body.adapter_revision,
-            body.parser_revision,
-        ) {
-            HostProbeReport::native_source_contract(
-                &process_source::work_adapter_version_v2(),
-                process_source::WORK_ELIGIBLE_EVENTS_V2,
-                process_source::WORK_FORMAT,
-            )
-        } else if (body.adapter_revision, body.parser_revision)
-            == (
-                process_source::WORK_ADAPTER_REVISION,
-                process_source::WORK_PARSER_REVISION,
-            )
-        {
-            HostProbeReport::unobserved_source_contract(
-                &process_source::work_adapter_version(),
-                process_source::WORK_ELIGIBLE_EVENTS,
-            )
-        } else {
-            return Err(IngestError::InvalidRecord);
-        }
-        .map_err(|_| IngestError::InvalidRecord)?;
-        if body.adapter_manifest_ref != contract.manifest().adapter_manifest_id
-            || !process_source::record_matches(&protected, &body)
-        {
-            return Err(IngestError::InvalidRecord);
-        }
-    }
-    if body.source_revision.as_str() == evertrace_capture::process_source::SOURCE_REVISION {
-        use evertrace_capture::process_source;
-        use evertrace_codex::probe::HostProbeReport;
-        let contract =
-            if process_source::is_native_profile(body.adapter_revision, body.parser_revision) {
-                HostProbeReport::native_source_contract(
-                    &format!(
-                        "{}:capture-{}",
-                        process_source::SOURCE_REVISION,
-                        body.adapter_revision
-                    ),
-                    process_source::ELIGIBLE_EVENTS,
-                    process_source::FORMAT,
-                )
-            } else if (body.adapter_revision, body.parser_revision) == (9, 6) {
-                // Frozen v4 history verifies its own weak contract; it cannot acquire today's grant.
-                HostProbeReport::unobserved_source_contract(
-                    &format!("{}:capture-9", process_source::SOURCE_REVISION),
-                    process_source::ELIGIBLE_EVENTS,
-                )
-            } else {
-                return Err(IngestError::InvalidRecord);
-            }
-            .map_err(|_| IngestError::InvalidRecord)?;
-        if body.adapter_manifest_ref != contract.manifest().adapter_manifest_id
-            || !process_source::record_matches(&protected, &body)
-        {
-            return Err(IngestError::InvalidRecord);
-        }
-    }
     if matches!(
         body.event_time_provenance,
         Some(evertrace_domain::evidence::EventTimeProvenance::SourceTimestamp { .. })
@@ -649,22 +490,13 @@ pub async fn reconcile_once(
     input: ReconcileInput,
     writer: &WriterHandle,
 ) -> Result<ReconcileProgress, ReconcileError> {
-    reconcile_selected(input, writer, None, None, None, ReconcilePass::Complete).await
+    reconcile_selected(input, writer, None, None).await
 }
 
 pub async fn reconcile_observations_once(
     input: ReconcileInput,
     writer: &WriterHandle,
     observation_ids: &[SourceObservationId],
-) -> Result<ReconcileProgress, ReconcileError> {
-    reconcile_scoped_observations_once(input, writer, observation_ids, None).await
-}
-
-pub(crate) async fn reconcile_scoped_observations_once(
-    input: ReconcileInput,
-    writer: &WriterHandle,
-    observation_ids: &[SourceObservationId],
-    source: Option<crate::repository::ExecutionScopeSource>,
 ) -> Result<ReconcileProgress, ReconcileError> {
     if observation_ids.is_empty()
         || observation_ids.len() > 16
@@ -677,44 +509,7 @@ pub(crate) async fn reconcile_scoped_observations_once(
     {
         return Err(ReconcileError::InvalidInput);
     }
-    reconcile_selected(
-        input,
-        writer,
-        Some(observation_ids),
-        None,
-        source,
-        ReconcilePass::Complete,
-    )
-    .await
-}
-
-/// Consume one accepted native physical target while its source is held.
-/// An optional measured directory is local evidence, never inherited namespace authority.
-/// L0 is already accepted; lane/receipt reconciliation remains background work.
-pub(crate) async fn normalize_live_observation_once(
-    input: ReconcileInput,
-    writer: &WriterHandle,
-    observation_id: SourceObservationId,
-    source: Option<crate::repository::ExecutionScopeSource>,
-) -> Result<ReconcileProgress, ReconcileError> {
-    // Unrelated background appends can advance the single-writer frontier.
-    // Retry now, not after the short-lived process carrier has disappeared.
-    let mut retries = 2;
-    loop {
-        let outcome = reconcile_selected(
-            input.clone(),
-            writer,
-            Some(&[observation_id]),
-            None,
-            source.clone(),
-            ReconcilePass::Physical,
-        )
-        .await;
-        match outcome {
-            Err(ReconcileError::StaleFrontier) if retries != 0 => retries -= 1,
-            outcome => return outcome,
-        }
-    }
+    reconcile_selected(input, writer, Some(observation_ids), None).await
 }
 
 pub(crate) fn pending_capture_artifacts(
@@ -743,15 +538,7 @@ pub(crate) async fn reconcile_artifact_once(
     writer: &WriterHandle,
     artifact: &ReconciliationArtifactDescriptor,
 ) -> Result<ReconcileProgress, ReconcileError> {
-    reconcile_selected(
-        input,
-        writer,
-        None,
-        Some(artifact),
-        None,
-        ReconcilePass::Complete,
-    )
-    .await
+    reconcile_selected(input, writer, None, Some(artifact)).await
 }
 
 pub(crate) fn capture_artifact_descriptor(
@@ -851,19 +638,11 @@ fn quarantine_for_target(
         .collect())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ReconcilePass {
-    Physical,
-    Complete,
-}
-
 async fn reconcile_selected(
     input: ReconcileInput,
     writer: &WriterHandle,
     observation_ids: Option<&[SourceObservationId]>,
     artifact: Option<&ReconciliationArtifactDescriptor>,
-    source: Option<crate::repository::ExecutionScopeSource>,
-    pass: ReconcilePass,
 ) -> Result<ReconcileProgress, ReconcileError> {
     validate_reconcile_input(&input)?;
     let targeted = observation_ids.is_some();
@@ -907,51 +686,25 @@ async fn reconcile_selected(
     } else {
         None
     };
-    let current = if pass == ReconcilePass::Physical {
-        None
-    } else {
-        Some(
-            writer
-                .project_current(false)
-                .await
-                .map_err(map_reconcile_writer)?,
-        )
-    };
-    let live_observation = if pass == ReconcilePass::Physical {
-        let [id] = observation_ids.ok_or(ReconcileError::InvalidInput)? else {
-            return Err(ReconcileError::InvalidInput);
-        };
-        Some(*id)
-    } else {
-        None
-    };
-    let dirty_frontier = if let Some(id) = live_observation {
-        writer
-            .physical_normalization_context(id)
-            .await
-            .map_err(map_reconcile_writer)?
-    } else if let Some(context) = &selected_artifact_context {
+    let current = writer
+        .project_current(false)
+        .await
+        .map_err(map_reconcile_writer)?;
+    let dirty_frontier = if let Some(context) = &selected_artifact_context {
         evertrace_store::ReconciliationFrontier {
             frontier: context.frontier,
             items: Vec::new(),
         }
     } else if let Some(observation_ids) = observation_ids {
         current
-            .as_ref()
-            .ok_or(ReconcileError::InvalidInput)?
             .reconciliation_frontier_for_observations(observation_ids)
             .map_err(|_| ReconcileError::Projection)?
     } else {
         current
-            .as_ref()
-            .ok_or(ReconcileError::InvalidInput)?
             .reconciliation_frontier(input.max_items)
             .map_err(|_| ReconcileError::Projection)?
     };
-    if current
-        .as_ref()
-        .is_some_and(|value| value.frontier() != dirty_frontier.frontier)
-    {
+    if current.frontier() != dirty_frontier.frontier {
         return Err(ReconcileError::StaleFrontier);
     }
     let quarantine_start = dirty_frontier.frontier.wrapping_add(
@@ -1102,104 +855,53 @@ async fn reconcile_selected(
     )?;
     let mut selected = dirty_rows(&dirty_frontier, remaining);
     remaining = remaining.saturating_sub(selected.len());
-    let scopes = observe_execution_scopes(
-        &selected,
-        &state,
-        &input,
-        writer,
-        source.as_ref(),
-        &mut payloads,
-        live_observation
-            .is_none()
-            .then_some(dirty_frontier.frontier),
-    )
-    .await?;
-    if pass == ReconcilePass::Physical && source.is_some() && scopes.claims.is_empty() {
-        return Ok(ReconcileProgress {
-            no_delta: true,
-            frontier: dirty_frontier.frontier,
-            ..Default::default()
-        });
+    normalize_selected_dirty(&selected, &mut state, &mut payloads, &mut progress)?;
+    let observations = state
+        .source_receipts
+        .iter()
+        .map(|receipt| receipt.source_observation_id)
+        .collect();
+    for dependency in current
+        .capture_reconciliation_inputs(observations)
+        .map_err(|_| ReconcileError::Projection)?
+    {
+        state.absorb_dependency(dependency.map_err(|_| ReconcileError::Projection)?)?;
     }
-    normalize_selected_dirty(
-        &selected,
+    progress.inspected_source_receipts = state.source_receipts.len();
+    let source_receipts = state.source_receipts.clone();
+    let groups = lane_groups(&source_receipts)?;
+    let lane_ids = lane_ids_for_groups(&groups, &state)?;
+    selected.retain(|dirty| dirty.target_kind == DirtyTargetKind::CaptureReconciliation);
+    reconcile_lane_groups(
+        LaneReconcileContext {
+            input: &input,
+            manifests: &manifests,
+            groups: &groups,
+            lane_ids: &lane_ids,
+            selected_dirty: &selected,
+            explicit_targets: &explicit_targets,
+            pending_marker_ids: &pending_marker_ids,
+            pending_quarantine_ids: &pending_quarantine_ids,
+            retain_unobserved: artifact.is_some(),
+        },
         &mut state,
-        &scopes.claims,
         &mut payloads,
         &mut progress,
+        &mut remaining,
     )?;
-    if pass == ReconcilePass::Complete {
-        let observations = state
-            .source_receipts
-            .iter()
-            .map(|receipt| receipt.source_observation_id)
-            .collect();
-        for dependency in current
-            .as_ref()
-            .ok_or(ReconcileError::InvalidInput)?
-            .capture_reconciliation_inputs(observations)
-            .map_err(|_| ReconcileError::Projection)?
-        {
-            state.absorb_dependency(dependency.map_err(|_| ReconcileError::Projection)?)?;
-        }
-        progress.inspected_source_receipts = state.source_receipts.len();
-        let source_receipts = state.source_receipts.clone();
-        let groups = lane_groups(&source_receipts)?;
-        let lane_ids = lane_ids_for_groups(&groups, &state)?;
-        selected.retain(|dirty| dirty.target_kind == DirtyTargetKind::CaptureReconciliation);
-        reconcile_lane_groups(
-            LaneReconcileContext {
-                input: &input,
-                manifests: &manifests,
-                groups: &groups,
-                lane_ids: &lane_ids,
-                selected_dirty: &selected,
-                explicit_targets: &explicit_targets,
-                pending_marker_ids: &pending_marker_ids,
-                pending_quarantine_ids: &pending_quarantine_ids,
-                retain_unobserved: artifact.is_some(),
-            },
-            &mut state,
-            &mut payloads,
-            &mut progress,
-            &mut remaining,
-        )?;
-        reconcile_attempt_lanes(&state, &mut payloads, dirty_frontier.frontier)?;
-        reconcile_episode_capture(&state, &mut payloads, dirty_frontier.frontier)?;
-    }
-    if scopes.repositories.iter().any(|pin| !pin.valid())
-        || scopes.non_repositories.iter().any(|scope| !scope.valid())
-    {
-        return Err(ReconcileError::StaleFrontier);
-    }
+    reconcile_attempt_lanes(&state, &mut payloads, dirty_frontier.frontier)?;
+    reconcile_episode_capture(&state, &mut payloads, dirty_frontier.frontier)?;
     let committed = if payloads.is_empty() {
         None
     } else {
         close_normalization_payloads(&state, &mut payloads)?;
         let command = reconciliation_command(&input, payloads)?;
-        let outcome = if let Some(observation_id) = live_observation {
-            let guard = LiveNormalizationGuard {
-                observation_id,
-                expected: dirty_frontier.items,
-                repositories: scopes.repositories,
-                non_repositories: scopes.non_repositories,
-            };
-            writer
-                .commit_live_normalization(command, input.occurred_at_us, guard)
-                .await
-        } else {
-            writer
-                .commit_if_frontier(command, input.occurred_at_us, dirty_frontier.frontier)
-                .await
-        };
+        let outcome = writer
+            .commit_if_frontier(command, input.occurred_at_us, dirty_frontier.frontier)
+            .await;
         Some(outcome.map_err(map_reconcile_writer)?)
     };
-    let after_dirty = if let Some(id) = live_observation {
-        writer
-            .physical_normalization_context(id)
-            .await
-            .map_err(map_reconcile_writer)?
-    } else if artifact.is_some() {
+    let after_dirty = if artifact.is_some() {
         evertrace_store::ReconciliationFrontier {
             frontier: dirty_frontier.frontier,
             items: Vec::new(),
@@ -1768,282 +1470,9 @@ fn apply_reconciled_evidence(
     Ok(targets)
 }
 
-pub(crate) struct LiveNormalizationGuard {
-    observation_id: SourceObservationId,
-    expected: Vec<evertrace_store::ReconciliationWorkItem>,
-    repositories: Vec<crate::repository::RepositoryObservationGuard>,
-    non_repositories: Vec<crate::repository::NonRepositoryObservationGuard>,
-}
-
-impl LiveNormalizationGuard {
-    pub(crate) fn observation_id(&self) -> SourceObservationId {
-        self.observation_id
-    }
-
-    pub(crate) fn repositories(&self) -> &[crate::repository::RepositoryObservationGuard] {
-        &self.repositories
-    }
-
-    pub(crate) fn non_repository_directories(&self) -> impl Iterator<Item = &str> {
-        self.non_repositories
-            .iter()
-            .map(|scope| scope.path.as_str())
-    }
-
-    pub(crate) fn validate(
-        &self,
-        current: &ReconciliationFrontier,
-    ) -> Result<(), evertrace_store::StoreError> {
-        if current.items != self.expected
-            || self.repositories.iter().any(|pin| !pin.valid())
-            || self.non_repositories.iter().any(|scope| !scope.valid())
-        {
-            return Err(evertrace_store::StoreError::StaleFrontier);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct ObservedSourceScopes {
-    claims: BTreeMap<SourceObservationId, evertrace_domain::evidence::ScopeEffectClaim>,
-    repositories: Vec<crate::repository::RepositoryObservationGuard>,
-    non_repositories: Vec<crate::repository::NonRepositoryObservationGuard>,
-}
-
-async fn observe_execution_scopes(
-    selected: &[DirtyRow],
-    state: &CurrentCaptureState,
-    input: &ReconcileInput,
-    writer: &WriterHandle,
-    authority: Option<&crate::repository::ExecutionScopeSource>,
-    payloads: &mut Vec<JournalPayload>,
-    frontier: Option<u64>,
-) -> Result<ObservedSourceScopes, ReconcileError> {
-    use crate::repository::{
-        HostTrustDecision, ProbeLimits, RepositoryResolveInput, ResolutionKind,
-    };
-    use evertrace_capture::CasDigest;
-    use evertrace_domain::evidence::{EffectRole, ScopeEffectClaim};
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
-
-    let mut observed = ObservedSourceScopes::default();
-    let Some(authority) = authority else {
-        return Ok(observed);
-    };
-    let cas = CasStore::open_existing(&input.runtime_snapshot.cas_dir)
-        .map_err(|_| ReconcileError::Projection)?;
-    let ids = selected
-        .iter()
-        .filter(|dirty| dirty.target_kind == DirtyTargetKind::PhysicalNormalization)
-        .filter_map(|dirty| SourceObservationId::from_str(&dirty.target_id).ok())
-        .collect::<BTreeSet<_>>();
-    for id in ids {
-        // Scope is witnessed while the actual execution is live. A later path
-        // probe never retroactively supplies a missing historical namespace.
-        if frontier.is_some() && state.normalization_watermarks.contains_key(&id) {
-            continue;
-        }
-        let Some(observation) = state.source_observations.get(&id) else {
-            continue;
-        };
-        let Some(receipt) = state
-            .source_receipts
-            .iter()
-            .find(|value| value.source_observation_id == id)
-        else {
-            continue;
-        };
-        if !evertrace_capture::execution_source::is_execution(observation, receipt) {
-            continue;
-        }
-        let digest = receipt
-            .cas_ref
-            .parse::<CasDigest>()
-            .map_err(|_| ReconcileError::Projection)?;
-        let Ok((protected, _)) = cas.read_bounded(&digest, 128 * 1024, 64 * 1024) else {
-            continue;
-        };
-        let authority = authority.clone();
-        let observation = observation.clone();
-        let receipt = receipt.clone();
-        let located = tokio::task::spawn_blocking(move || {
-            let namespace = authority.observe(&observation, &receipt, &protected)?;
-            let deadline = Instant::now() + Duration::from_millis(500);
-            let location =
-                crate::repository::workspace_git_location(&namespace.directory_path()?, deadline)
-                    .ok()?;
-            let mut references = vec![receipt.source_ref, namespace.evidence_ref(&id.to_string())];
-            if let Some(location) = &location {
-                let trust = namespace.trust(location.worktree_path.to_str()?, deadline);
-                if trust.state != evertrace_codex::policy::RepositoryTrustState::Trusted {
-                    return None;
-                }
-                references.extend(trust.evidence_refs);
-            }
-            Some((namespace, location, references, deadline))
-        })
-        .await
-        .map_err(|_| ReconcileError::Projection)?;
-        let Some((namespace, location, references, deadline)) = located else {
-            continue;
-        };
-        let Some(location) = location else {
-            let Some(guard) = namespace.non_repository() else {
-                continue;
-            };
-            if matches!(
-                writer.recorded_repository_contains_path(&guard.path).await,
-                Ok(false)
-            ) {
-                observed.claims.insert(
-                    id,
-                    ScopeEffectClaim {
-                        effect_role: EffectRole::Observe,
-                        repository_instance_id: None,
-                        worktree_instance_id: None,
-                        pre_snapshot_id: None,
-                        post_snapshot_id: None,
-                        experiment_run_ids: Vec::new(),
-                        artifact_refs: Vec::new(),
-                        evidence_refs: vec![id],
-                    },
-                );
-                observed.non_repositories.push(guard);
-            }
-            continue;
-        };
-        let (view, purged) = writer
-            .repository_resolution_context(location.common_dir_filesystem)
-            .await
-            .map_err(map_reconcile_writer)?;
-        if frontier.is_some_and(|expected| view.frontier != expected) {
-            return Err(ReconcileError::StaleFrontier);
-        }
-        if view.repositories.values().any(|repository| {
-            !crate::repository::repository_read_gate(
-                repository,
-                purged.contains(&repository.repository_id),
-            )
-        }) {
-            continue;
-        }
-        let occurred = input.occurred_at_us;
-        let expected_view = view.clone();
-        let identity = location.common_dir_filesystem;
-        let resolved = tokio::task::spawn_blocking(move || {
-            let heads = view
-                .snapshots
-                .values()
-                .filter_map(|snapshot| snapshot.head_oid.as_deref())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(crate::repository::GitOid::parse)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?;
-            let evidence = crate::repository::with_probe_deadline(deadline, || {
-                crate::repository::probe_repository(
-                    Path::new(&namespace.cwd),
-                    HostTrustDecision::Trusted,
-                    &references,
-                    occurred,
-                    &ProbeLimits::default(),
-                    &view.known_admin_paths(),
-                    &heads,
-                )
-            })
-            .ok()?;
-            if evidence.unavailable_reason.is_some()
-                || !namespace.valid()
-                || evidence.common_dir_filesystem != Some(location.common_dir_filesystem)
-                || evidence.git_dir.as_deref().map(Path::new) != Some(location.git_dir.as_path())
-            {
-                return None;
-            }
-            // The narrow reader deliberately omits old snapshots. Never use
-            // their absence to infer unbornness, discontinuity or a new instance.
-            let incomplete = view.repositories.keys().copied().collect();
-            let resolution = RepositoryResolveInput {
-                view: &view,
-                evidence: &evidence,
-                derived_from_hint: None,
-            }
-            .resolve_with_incomplete_history(&incomplete)
-            .ok()?;
-            if !matches!(
-                resolution.kind,
-                Some(ResolutionKind::Create | ResolutionKind::Successor | ResolutionKind::NoDelta)
-            ) {
-                return None;
-            }
-            let payloads = resolution.payloads();
-            let mut view = view;
-            view.repositories.extend(
-                resolution
-                    .repositories
-                    .into_iter()
-                    .map(|value| (value.repository_id, value)),
-            );
-            view.worktrees.extend(
-                resolution
-                    .worktrees
-                    .into_iter()
-                    .map(|value| (value.worktree_instance_id, value)),
-            );
-            let root = evidence.worktree_root.as_deref()?;
-            let mut matches = view.worktrees.values().filter(|worktree| {
-                worktree.current_path.as_deref() == Some(root)
-                    && !worktree.lifecycle.is_terminal()
-                    && view
-                        .repositories
-                        .get(&worktree.repository_instance_id)
-                        .is_some_and(|repository| {
-                            repository.common_dir_filesystem == evidence.common_dir_filesystem
-                                && repository.object_format == evidence.object_format
-                        })
-            });
-            let worktree = matches.next()?;
-            if matches.next().is_some() || !namespace.valid() {
-                return None;
-            }
-            let claim = ScopeEffectClaim {
-                effect_role: EffectRole::Observe,
-                repository_instance_id: Some(worktree.repository_instance_id),
-                worktree_instance_id: Some(worktree.worktree_instance_id),
-                pre_snapshot_id: None,
-                post_snapshot_id: None,
-                experiment_run_ids: Vec::new(),
-                artifact_refs: Vec::new(),
-                evidence_refs: vec![id],
-            };
-            claim.validate().ok()?;
-            Some((namespace, payloads, claim))
-        })
-        .await
-        .map_err(|_| ReconcileError::Projection)?;
-        if let Some((namespace, records, claim)) = resolved {
-            payloads.extend(records);
-            observed.claims.insert(id, claim);
-            observed
-                .repositories
-                .push(crate::repository::RepositoryObservationGuard::new(
-                    namespace,
-                    identity,
-                    expected_view,
-                    purged,
-                ));
-        }
-    }
-    Ok(observed)
-}
-
 fn normalize_selected_dirty(
     selected: &[DirtyRow],
     state: &mut CurrentCaptureState,
-    source_scopes: &BTreeMap<SourceObservationId, evertrace_domain::evidence::ScopeEffectClaim>,
     payloads: &mut Vec<JournalPayload>,
     progress: &mut ReconcileProgress,
 ) -> Result<(), ReconcileError> {
@@ -2074,38 +1503,6 @@ fn normalize_selected_dirty(
         .values()
         .cloned()
         .collect::<Vec<_>>();
-    for observation in &mut ordered_observations {
-        let native = state.source_receipts.iter().any(|receipt| {
-            receipt.source_observation_id == observation.source_observation_id
-                && evertrace_capture::execution_source::is_execution(observation, receipt)
-        });
-        if let Some(claim) = source_scopes.get(&observation.source_observation_id) {
-            observation.scope_effect_claims.push(claim.clone());
-        }
-        if native {
-            // Preserve exact accepted scope facts after publisher exit/replay;
-            // never re-probe a historical path to reconstruct its namespace.
-            for effect in &previous.scope_effects {
-                if effect
-                    .evidence_refs
-                    .contains(&observation.source_observation_id)
-                {
-                    observation.scope_effect_claims.push(
-                        evertrace_domain::evidence::ScopeEffectClaim {
-                            effect_role: effect.effect_role,
-                            repository_instance_id: effect.repository_instance_id,
-                            worktree_instance_id: effect.worktree_instance_id,
-                            pre_snapshot_id: effect.pre_snapshot_id,
-                            post_snapshot_id: effect.post_snapshot_id,
-                            experiment_run_ids: effect.experiment_run_ids.clone(),
-                            artifact_refs: effect.artifact_refs.clone(),
-                            evidence_refs: effect.evidence_refs.clone(),
-                        },
-                    );
-                }
-            }
-        }
-    }
     ordered_observations.sort_by_key(|value| {
         normalization_state.observation_event_seq[&value.source_observation_id]
     });
@@ -3331,22 +2728,13 @@ fn reconcile_lane_groups(
     for (key, import_frontier) in targets {
         let lane_id = *lane_ids.get(&key).ok_or(ReconcileError::Domain)?;
         let receipt_values = groups.get(&key).ok_or(ReconcileError::Domain)?;
-        use evertrace_capture::execution_source::shutdown;
-        let at_frontier = |receipt: &SourceReceipt| {
-            state
-                .source_receipt_event_seq
-                .get(&receipt.source_observation_id)
-                .is_some_and(|seq| *seq <= import_frontier)
-        };
         let receipts = receipt_values
             .iter()
             .filter(|receipt| {
-                at_frontier(receipt)
-                    && (shutdown::Profile::from_source_revision(receipt.source_revision.as_str())
-                        .is_none()
-                        || receipt_values.iter().any(|anchor| {
-                            shutdown::anchored_to(receipt, anchor) && at_frontier(anchor)
-                        }))
+                state
+                    .source_receipt_event_seq
+                    .get(&receipt.source_observation_id)
+                    .is_some_and(|seq| *seq <= import_frontier)
             })
             .collect::<Vec<_>>();
         if receipts.is_empty() {
