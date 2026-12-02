@@ -1,25 +1,35 @@
-{% macro ref_pill(reference) %}
-{% if reference is string and (reference.startswith('obs:') or reference.startswith('src:')) %}
+{% macro ref_pill(reference) -%}
+{%- if reference is string and (reference.startswith('obs:') or reference.startswith('src:')) -%}
 <button class="citation-pill" type="button" data-link-key="{{ reference }}"
   data-object="{{ reference }}" data-revision="{{ reference }}"
   data-kind="{{ 'source_receipt' if reference.startswith('src:') else 'source_observation' }}"
   title="{{ reference }}">{{ reference|short_ref }}</button>
-{% else %}
+{%- else -%}
 <span class="citation-text" title="{{ reference }}">{{ reference|short_ref }}</span>
-{% endif %}
-{% endmacro %}
+{%- endif -%}
+{%- endmacro %}
 {% macro text_list(title, entries, ordered=false, record_kind=none, exact_revision=false) %}
 <section class="semantic-section">
   <h3>{{ title }}</h3>
   {% if entries %}
-    {% if ordered %}<ol class="prose-list">{% else %}<ul>{% endif %}
-    {% for entry in entries %}<li{% if not record_kind %} class="memory-prose"{% endif %}>{%-
-      if record_kind -%}<button class="text-button" type="button" data-link-key="{{ entry }}"
-        data-object="{{ entry }}" data-kind="{{ record_kind }}"
-        {% if exact_revision %}data-revision="{{ entry }}"{% endif %} title="{{ entry }}">读取 {{ entry|short_ref }}</button>{%-
-      elif entry is string and (entry.startswith('obs:') or entry.startswith('src:')) -%}{{ ref_pill(entry) }}{%-
-      else -%}{{ entry }}{%- endif -%}</li>{% endfor %}
-    {% if ordered %}</ol>{% else %}</ul>{% endif %}
+    {% set first_ref = not record_kind and entries[0] is string
+      and (entries[0].startswith('obs:') or entries[0].startswith('src:')) %}
+    {% if first_ref %}
+      <div class="citation-row">{% for entry in entries %}{{ ref_pill(entry) }}{% endfor %}</div>
+    {% else %}
+      {% if ordered %}<ol class="prose-list">{% else %}<ul>{% endif %}
+      {% for entry in entries -%}
+        {% set is_pill = not record_kind and entry is string
+          and (entry.startswith('obs:') or entry.startswith('src:')) -%}
+        <li{% if not record_kind and not is_pill %} class="memory-prose"{% endif %}>{%-
+        if record_kind -%}<button class="text-button" type="button" data-link-key="{{ entry }}"
+          data-object="{{ entry }}" data-kind="{{ record_kind }}"
+          {% if exact_revision %}data-revision="{{ entry }}"{% endif %} title="{{ entry }}">读取 {{ entry|short_ref }}</button>{%-
+        elif is_pill -%}{{ ref_pill(entry) }}{%-
+        else -%}{{ entry }}{%- endif -%}</li>
+      {%- endfor %}
+      {% if ordered %}</ol>{% else %}</ul>{% endif %}
+    {% endif %}
   {% else %}<p class="muted">未记录。</p>{% endif %}
 </section>
 {% endmacro %}

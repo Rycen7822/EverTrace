@@ -1189,6 +1189,12 @@ select {
   border-color: var(--line);
 }
 
+.memory-item.active {
+  background: #fff7f2;
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
 .memory-item h3 {
   font-size: 15px;
   line-height: 1.6;

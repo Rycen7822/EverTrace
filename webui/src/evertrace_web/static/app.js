@@ -45,11 +45,18 @@ const directory = {
 };
 history.replaceState(null, "", "#memories");
 const channel = new BroadcastChannel("evertrace-web-session");
+function resetRendered(el) {
+  el._lastHtml = null;
+  el._lastDetailSig = null;
+}
 function clear() {
   $("source-picked").textContent = "";
   $("time-applied").textContent = "";
+  resetRendered($("memory-items"));
   $("memory-items").replaceChildren();
+  resetRendered($("detail-body"));
   $("detail-body").replaceChildren();
+  resetRendered($("system-overview"));
   $("detail-ref").textContent = "";
   $("system-status").replaceChildren();
   $("page-count").textContent = "";
@@ -152,9 +159,40 @@ function htmlFragment(html) {
   return template.content;
 }
 function fragmentInto(target, html) {
+  target._lastHtml = html;
+  target._lastDetailSig = null;
   target.replaceChildren(htmlFragment(html));
 }
+function patchHtml(target, html) {
+  if (target._lastHtml === html) return false;
+  fragmentInto(target, html);
+  return true;
+}
+function updateListHtml(html, scroll) {
+  if (patchHtml($("memory-items"), html)) $("memory-items").scrollTop = scroll;
+  markSelectedItem();
+}
+function markSelectedItem() {
+  const anchor = state.selected?.path?.[0]?.item || state.selected;
+  const sourceId = sourceQuery.source_instance_id;
+  for (const row of $("memory-items").querySelectorAll(".memory-item")) {
+    const match = Boolean(
+      (anchor && (
+        (row.dataset.key && row.dataset.key === anchor.key) ||
+        (row.dataset.object && row.dataset.object === anchor.object && row.dataset.kind === anchor.kind)
+      )) ||
+      (state.route === "sources" && sourceId && row.dataset.catalogSource === sourceId)
+    );
+    row.classList.toggle("active", match);
+    if (match) row.setAttribute("aria-current", "true");
+    else row.removeAttribute("aria-current");
+  }
+}
 function renderEmpty(target, title, desc = "") {
+  const sig = "empty:" + title + "\n" + desc;
+  if (target._lastHtml === sig) return;
+  target._lastHtml = sig;
+  target._lastDetailSig = null;
   const box = document.createElement("div");
   box.className = "empty";
   const h = document.createElement("h3");
@@ -353,33 +391,47 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
       };
   const result = await api("read", request, controller.signal);
   if (state.controller !== controller || document.hidden) return;
+  const body = $("detail-body");
   if (result.conflict) {
-    $("detail-body").textContent = "记录已变化，请重新选择；没有改用当前版本。";
+    resetRendered(body);
+    body.textContent = "记录已变化，请重新选择；没有改用当前版本。";
     if (item.path?.length) {
       const back = document.createElement("button");
       back.type = "button";
       back.className = "text-button";
       back.dataset.navBack = "";
       back.textContent = "返回上一条记录";
-      $("detail-body").append(" ", back);
+      body.append(" ", back);
       navigationControls();
     }
     $("detail-ref").textContent = "";
     if (item.usagePage) state.selected = { ...state.selected, usagePage: null };
     return;
   }
-  if (preserveDraft) renderDetailDraft($("detail-body"), result.html);
-  else fragmentInto($("detail-body"), result.html);
+  const detailSig = JSON.stringify([result.html, result.source_preview ?? null, result.semantic_text ?? null]);
+  let replaced = false;
+  if (preserveDraft) {
+    resetRendered(body);
+    renderDetailDraft(body, result.html);
+    replaced = true;
+  } else if (body._lastDetailSig !== detailSig) {
+    fragmentInto(body, result.html);
+    body._lastDetailSig = detailSig;
+    replaced = true;
+  }
   // Native resolves exact public-ID aliases; keep its identity for subsequent navigation.
   if (result.selection) state.selected = { ...state.selected, ...result.selection };
-  const source = $("detail-body").querySelector(".source-presentation");
-  if (source) source.textContent = result.source_preview || "";
-  const semantic = $("detail-body").querySelector(".semantic-body");
-  if (semantic && typeof result.semantic_text === "string") semantic.textContent = result.semantic_text;
+  if (replaced) {
+    const source = body.querySelector(".source-presentation");
+    if (source) source.textContent = result.source_preview || "";
+    const semantic = body.querySelector(".semantic-body");
+    if (semantic && typeof result.semantic_text === "string") semantic.textContent = result.semantic_text;
+    body.scrollTop = scroll;
+  }
   navigationControls();
   $("detail-ref").textContent = item.surface && !result.selection ? "" : result.selection?.revision || item.revision || item.key;
-  $("detail-body").scrollTop = scroll;
   if (item.surface && !result.selection) state.selected = null;
+  markSelectedItem();
 }
 async function showProcedureUsagePage(button) {
   const item = state.selected, panel = button.closest("[data-procedure-usage]");
@@ -1083,7 +1135,9 @@ async function select(item, restore = null) {
   const controller = new AbortController();
   state.controller = controller;
   state.selected = item;
+  markSelectedItem();
   $("detail-ref").textContent = "";
+  resetRendered($("detail-body"));
   $("detail-body").textContent = "正在读取…";
   try {
     await readSelection(item, controller, restore?.scroll || 0);
@@ -1149,8 +1203,7 @@ async function readArchive(controller, scroll = 0) {
     return;
   }
   archive = { ...current, query: page.query, frontier: page.frontier, next: page.next_cursor };
-  fragmentInto($("detail-body"), page.html);
-  $("detail-body").scrollTop = scroll;
+  if (patchHtml($("detail-body"), page.html)) $("detail-body").scrollTop = scroll;
 }
 async function openArchive(query, after = null, parent = null, scroll = 0, frontier = null) {
   if (!state.active || document.hidden) return;
@@ -1202,8 +1255,8 @@ async function readCatalogue(controller) {
   if (state.controller !== controller || document.hidden || state.route !== "sources") return;
   const listScroll = $("memory-items").scrollTop,
     detailScroll = $("detail-body").scrollTop;
-  clear();
   if (page.conflict) {
+    clear();
     state.after = null;
     state.frontier = null;
     state.next = null;
@@ -1218,13 +1271,11 @@ async function readCatalogue(controller) {
     $("source-unassigned").checked = page.query.unassigned_only;
     restoreSourceControls = false;
   }
-  fragmentInto($("memory-items"), page.html);
+  updateListHtml(page.html, listScroll);
   // A known exact source record need not belong to the current catalogue page.
   if (state.selected) await readSelection(state.selected, controller, detailScroll);
   else if (archive) await readArchive(controller, detailScroll);
-  else fragmentInto($("detail-body"), page.detail_html);
-  $("memory-items").scrollTop = listScroll;
-  $("detail-body").scrollTop = detailScroll;
+  else if (patchHtml($("detail-body"), page.detail_html)) $("detail-body").scrollTop = detailScroll;
   const count = page.matching_count === null ? "未知" : page.matching_count;
   $("page-count").textContent = `本页 ${page.count} / 匹配 ${count} 个已登记来源`;
   const conditions = [scopeLabel(page.query.selection)];
@@ -1294,7 +1345,6 @@ async function readWork(controller) {
       "选择或查询工作记录", "可切换上方工作范围选择任务，或在左侧展开精确 ID 查询。"],
   }[mode];
   const scroll = $("detail-body").scrollTop;
-  clear();
   if (mode === "work" && !state.selected && state.query.selection.kind === "task") {
     state.selected = { key: state.query.selection.task_id, kind: "task", revision: null, object: null, path: [] };
   }
@@ -1381,12 +1431,13 @@ async function loadSystemOverview(force = false) {
     "repo-access-status", "config-feedback", "maintenance-feedback", "mgmt-outcome-status",
   ].map((id) => [id, $(id)?.textContent || ""]);
   state.configDirty = false;
-  fragmentInto(container, res.html);
-  for (const [id, text] of saved) {
-    if (text && $(id)) $(id).textContent = text;
+  if (patchHtml(container, res.html)) {
+    for (const [id, text] of saved) {
+      if (text && $(id)) $(id).textContent = text;
+    }
+    renderExportQueue();
+    renderExportResult();
   }
-  renderExportQueue();
-  renderExportResult();
 }
 async function readObservations(controller, health) {
   const system = state.route === "system";
@@ -1405,7 +1456,6 @@ async function readObservations(controller, health) {
   if (state.controller !== controller || document.hidden) return;
   const listScroll = $("memory-items").scrollTop,
     detailScroll = $("detail-body").scrollTop;
-  clear();
   if (system) {
     const hash = String(health.config_hash || "");
     $("system-status").textContent = "daemon：" + health.mode + " · 配置摘要：" + (hash.slice(0, 12) || "无");
@@ -1413,6 +1463,7 @@ async function readObservations(controller, health) {
     void loadSystemOverview(false);
   }
   if (page.conflict) {
+    clear();
     state.after = null;
     state.frontier = null;
     state.next = null;
@@ -1422,9 +1473,8 @@ async function readObservations(controller, health) {
   }
   state.frontier = page.frontier;
   state.next = page.next_cursor;
-  fragmentInto($("memory-items"), page.html);
+  updateListHtml(page.html, listScroll);
   if (!system) $("records-title").textContent = automatic ? "自动接受审计" : "待处理条目";
-  $("memory-items").scrollTop = listScroll;
   $("page-count").textContent = "本页 " + page.count + " · 原生分页";
   $("next-page").disabled = !page.next_cursor;
   notice(
@@ -1509,16 +1559,15 @@ async function readOverview(controller) {
     controller.signal,
   );
   if (state.controller !== controller || document.hidden || state.route !== "overview") return;
-  clear();
   if (page.conflict) {
+    clear();
     state.frontier = null;
     state.selected = null;
     notice("读取水位已变化，请刷新。");
     return;
   }
   state.frontier = page.frontier;
-  fragmentInto($("memory-items"), page.html);
-  $("memory-items").scrollTop = listScroll;
+  updateListHtml(page.html, listScroll);
   showTimeRange(
     page.query.time_range,
     page.query.time_range?.basis === "event" ? "event_newest" : "recorded_newest",
@@ -1729,8 +1778,8 @@ async function refresh(restore = null) {
     if (state.controller !== controller || document.hidden) return;
     const listScroll = $("memory-items").scrollTop,
       detailScroll = $("detail-body").scrollTop;
-    clear();
     if (page.conflict) {
+      clear();
       state.after = null;
       state.frontier = null;
       state.next = null;
@@ -1743,8 +1792,7 @@ async function refresh(restore = null) {
     state.frontier = page.frontier;
     state.next = page.next_cursor;
     $("atom-create-open").hidden = !(page.scope_available && atomCreationScope());
-    fragmentInto($("memory-items"), page.html);
-    $("memory-items").scrollTop = listScroll;
+    updateListHtml(page.html, listScroll);
     showTimeRange(page.query.time_range, page.query.order);
     $("page-count").textContent = !page.scope_available
       ? "范围不可用 · 计数未知"
@@ -2312,16 +2360,15 @@ async function readCompiledDirectory(controller) {
     expected_frontier: state.after ? state.frontier : null, after: state.after,
   }, controller.signal);
   if (state.controller !== controller || document.hidden) return;
-  clear();
   if (page.conflict) {
+    clear();
     state.after = null;
     state.frontier = null;
     state.selected = null;
     notice("编译目录水位已变，请从头读取；没有拼接两次结果。");
     return;
   }
-  fragmentInto($("memory-items"), page.html);
-  $("memory-items").scrollTop = listScroll;
+  updateListHtml(page.html, listScroll);
   state.frontier = page.frontier;
   state.next = page.next_cursor;
   $("next-page").disabled = !state.next;

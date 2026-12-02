@@ -1,18 +1,10 @@
 {% from 'semantic_content.html' import exact_work_link, text_list %}
 <section aria-label="提案修订审计" data-proposal-history>
-  <h2>所选提案修订</h2>
-  <p class="reading-note">这里只读原记录。记录的状态和资格属于这份修订，不表示当前可接受或可执行。</p>
-  <dl class="observation-facts">
-    <dt>提案</dt><dd>{{ proposal.proposal_id }}</dd>
-    <dt>记录状态</dt><dd data-history-status>{{ proposal.status }}</dd>
-    <dt>操作 / 目标类型</dt><dd>{{ proposal.operation }} / {{ proposal.target_kind }}</dd>
-    <dt>父提案修订</dt><dd>{{ exact_work_link('revision_proposal_revision', proposal.parent_proposal_revision_id) }}</dd>
-    {% if proposal.base_revision_id %}
-      {% set kind = {'atom': 'atom_revision', 'procedure': 'procedure_revision', 'core_membership': 'core_membership'} %}
-      <dt>目标基准</dt><dd>{{ exact_work_link(kind[proposal.target_kind], proposal.base_revision_id) }}</dd>
-    {% endif %}
-    {% if proposal.review_reason %}<dt>记录原因</dt><dd>{{ proposal.review_reason }}</dd>{% endif %}
-  </dl>
+  <div class="proposal-header-bar">
+    <span class="badge" data-history-status>{{ proposal.status|zh_enum }}</span>
+    <span class="badge">{{ proposal.operation|zh_enum }} · {{ proposal.target_kind|zh_enum }}</span>
+    <span class="badge">历史提案修订</span>
+  </div>
   {% set payload = proposal.payload %}
   {% set draft = payload.value.get('draft') %}
   {% if draft and payload.kind == 'atom' %}
@@ -22,9 +14,27 @@
   {% else %}
     <h3>记录的候选结构</h3><pre>{{ payload.value|pretty }}</pre>
   {% endif %}
-  {{ text_list('提案来源集合', proposal.source_cohort_refs) }}
-  {{ text_list('提案证据', proposal.evidence_refs) }}
-  {% if proposal.waiting_on %}{{ text_list('原等待条件', proposal.waiting_on) }}{% endif %}
+  <details class="compact-meta">
+    <summary>提案审计元数据（{{ proposal.proposal_id|short_ref }}）</summary>
+    <p class="muted">这里只读原记录；记录的状态和资格属于这份修订，不表示当前可接受或可执行。</p>
+    <dl class="observation-facts">
+      <dt>提案</dt><dd>{{ proposal.proposal_id }}</dd>
+      <dt>记录状态</dt><dd>{{ proposal.status|zh_enum }}</dd>
+      <dt>操作 / 目标类型</dt><dd>{{ proposal.operation|zh_enum }} / {{ proposal.target_kind|zh_enum }}</dd>
+      <dt>父提案修订</dt><dd>{{ exact_work_link('revision_proposal_revision', proposal.parent_proposal_revision_id) }}</dd>
+      {% if proposal.base_revision_id %}
+        {% set kind = {'atom': 'atom_revision', 'procedure': 'procedure_revision', 'core_membership': 'core_membership'} %}
+        <dt>目标基准</dt><dd>{{ exact_work_link(kind[proposal.target_kind], proposal.base_revision_id) }}</dd>
+      {% endif %}
+      {% if proposal.review_reason %}<dt>记录原因</dt><dd>{{ proposal.review_reason }}</dd>{% endif %}
+    </dl>
+  </details>
+  <details class="compact-meta">
+    <summary>更多原始来源与证据引用（{{ (proposal.source_cohort_refs|length) + (proposal.evidence_refs|length) }} 项）</summary>
+    {{ text_list('提案来源集合', proposal.source_cohort_refs) }}
+    {{ text_list('提案证据', proposal.evidence_refs) }}
+    {% if proposal.waiting_on %}{{ text_list('原等待条件', proposal.waiting_on) }}{% endif %}
+  </details>
   {% if proposal.acceptance %}
     {% set audit = proposal.acceptance %}
     {% set basis = audit.authority_basis %}
