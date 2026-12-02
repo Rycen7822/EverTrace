@@ -91,10 +91,10 @@ fn open_read_connection(
 /// (or the standalone read-only opener) may publish it; revocation on close or
 /// incarnation bump drains pooled connections and makes later reads fail closed.
 #[derive(Clone, Copy)]
-struct ReadBinding {
-    writer_bound: bool,
-    incarnation: u64,
-    file_identity: (u64, u64),
+pub(crate) struct ReadBinding {
+    pub(crate) writer_bound: bool,
+    pub(crate) incarnation: u64,
+    pub(crate) file_identity: (u64, u64),
 }
 
 /// Cancellation for one blocking read. Dropping the outer read future marks
@@ -171,6 +171,7 @@ struct ReadHandleInner {
     permits: Arc<tokio::sync::Semaphore>,
     fence: Arc<tokio::sync::RwLock<()>>,
     binding: Mutex<Option<ReadBinding>>,
+    state: std::sync::RwLock<Option<Arc<std::sync::RwLock<crate::projections::StoreState>>>>,
     pool: Mutex<Vec<SqliteConnection>>,
     incarnation: AtomicU64,
     commit_epoch: AtomicU64,
@@ -222,6 +223,7 @@ impl StoreReadHandle {
                 permits: Arc::new(tokio::sync::Semaphore::new(READ_POOL_CAP)),
                 fence: Arc::new(tokio::sync::RwLock::new(())),
                 binding: Mutex::new(None),
+                state: std::sync::RwLock::new(None),
                 pool: Mutex::new(Vec::with_capacity(READ_POOL_CAP)),
                 incarnation: AtomicU64::new(0),
                 commit_epoch: AtomicU64::new(0),
@@ -259,16 +261,24 @@ impl StoreReadHandle {
         self.inner.incarnation.load(Ordering::SeqCst)
     }
 
-    /// Publish the writer's validated binding and drain any prior incarnation's pool.
+    /// Publish the writer's validated binding + live StoreState and drain any prior pool.
     pub(crate) fn publish_writer_binding(
         &self,
         sqlite: &crate::sqlite_state::SqliteHandle,
+        state: Arc<std::sync::RwLock<crate::projections::StoreState>>,
     ) -> Result<(), crate::StoreError> {
         let (incarnation, commit_epoch, file_identity) = {
-            let mut state = sqlite.lock().map_err(|_| crate::StoreError::StoreCorrupt)?;
-            let stamp = state.stamp()?;
-            (stamp.incarnation, stamp.commit_epoch, state.file_identity())
+            let mut sqlite_state = sqlite.lock().map_err(|_| crate::StoreError::StoreCorrupt)?;
+            let stamp = sqlite_state.stamp()?;
+            (
+                stamp.incarnation,
+                stamp.commit_epoch,
+                sqlite_state.file_identity(),
+            )
         };
+        if let Ok(mut slot) = self.inner.state.write() {
+            *slot = Some(state);
+        }
         self.bind(
             ReadBinding {
                 writer_bound: true,
@@ -287,13 +297,68 @@ impl StoreReadHandle {
             .store(commit_epoch, Ordering::SeqCst);
     }
 
-    /// Revoke the published binding and drop all pooled connections.
+    /// Revoke the published binding, release live state ref, and drop all pooled connections.
     pub(crate) fn revoke(&self) {
         if let Ok(mut binding) = self.inner.binding.lock() {
             *binding = None;
         }
+        if let Ok(mut slot) = self.inner.state.write() {
+            *slot = None;
+        }
         self.inner.incarnation.store(0, Ordering::SeqCst);
         self.inner.drain_pool();
+    }
+
+    pub(crate) async fn read_live_state<T, F>(&self, read: F) -> Result<T, crate::StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&crate::projections::StoreState, ReadBinding) -> Result<T, crate::StoreError>
+            + Send
+            + 'static,
+    {
+        let _fence = Arc::clone(&self.inner.fence).read_owned().await;
+        let identity = self.bound_identity()?;
+        let state = self
+            .inner
+            .state
+            .read()
+            .map_err(|_| crate::StoreError::StoreCorrupt)?
+            .clone()
+            .ok_or(crate::StoreError::Io)?;
+        let guard = state.read().map_err(|_| crate::StoreError::StoreCorrupt)?;
+        read(&guard, identity)
+    }
+
+    pub(crate) async fn read_live_wal<T, F>(&self, read: F) -> Result<T, crate::StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &crate::projections::StoreState,
+                &SqliteConnection,
+                &ReadCancel,
+                ReadBinding,
+            ) -> Result<T, crate::StoreError>
+            + Send
+            + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        let path = sqlite_path(&inner.data_dir);
+        self.read_blocking_bound(move |cancel, identity| {
+            let state = inner
+                .state
+                .read()
+                .map_err(|_| crate::StoreError::StoreCorrupt)?
+                .clone()
+                .ok_or(crate::StoreError::Io)?;
+            let guard = state.read().map_err(|_| crate::StoreError::StoreCorrupt)?;
+            let connection = inner.checkout_connection(&path)?;
+            install_cancel(&connection, &cancel.0)?;
+            let result = read(&guard, &connection, cancel, identity);
+            let clean = result.is_ok() && !cancel.is_cancelled();
+            inner.return_connection(connection, identity.incarnation, clean);
+            result
+        })
+        .await
     }
 
     fn bind(&self, binding: ReadBinding, commit_epoch: u64) {

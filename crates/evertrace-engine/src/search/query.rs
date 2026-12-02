@@ -97,6 +97,11 @@ impl ProductionSearch {
         self
     }
 
+    pub fn with_state_revisions(mut self, revisions: BTreeSet<String>) -> Self {
+        self.state_revisions = Some(Arc::new(revisions));
+        self
+    }
+
     pub(crate) fn with_raw_sources(mut self, include: bool) -> Self {
         self.include_raw_sources = include;
         self

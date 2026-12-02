@@ -20,9 +20,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ingest::CapturePurgeScope;
 
-type ProcedureRestorationResult =
-    Result<Option<(evertrace_store::JournalPayload, Option<&'static str>)>, WriterActorError>;
-
 enum WriterRequest {
     ConfirmProcedureReturn {
         original_request: evertrace_domain::ids::RequestId,
@@ -31,17 +28,6 @@ enum WriterRequest {
         effective_config_hash: [u8; 32],
         stable_min_outcome_supported: u32,
         reply: oneshot::Sender<Result<(), WriterActorError>>,
-    },
-    ReadDiagnostics {
-        reply: oneshot::Sender<evertrace_store::NativeDiagnostics>,
-    },
-    QueuedGcJobs {
-        reply: oneshot::Sender<Vec<DurableJob>>,
-    },
-    ProcedureRestoration {
-        trigger: evertrace_store::projections::ProcedureRestorationTrigger,
-        frontier: u64,
-        reply: oneshot::Sender<ProcedureRestorationResult>,
     },
     MarkGc {
         runtime: Box<evertrace_capture::RuntimeSnapshot>,
@@ -59,272 +45,6 @@ enum WriterRequest {
         ingested_at_us: i64,
         condition: WriterCommitCondition,
         reply: oneshot::Sender<Result<CommitOutcome, WriterActorError>>,
-    },
-    IdleCheckpointCurrent {
-        episodes: std::collections::BTreeSet<evertrace_domain::ids::WorkEpisodeId>,
-        reply: oneshot::Sender<
-            Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError>,
-        >,
-    },
-    PhaseRefinementCurrent {
-        episode: evertrace_domain::ids::WorkEpisodeId,
-        reply: oneshot::Sender<
-            Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError>,
-        >,
-    },
-    SegmentationCurrent {
-        after: u64,
-        reply: oneshot::Sender<
-            Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError>,
-        >,
-    },
-    ScopeCurrent {
-        request: evertrace_store::ScopeCurrentRequest,
-        reply: oneshot::Sender<Result<evertrace_store::ScopeCurrentContext, WriterActorError>>,
-    },
-    NormalSearchCurrent {
-        request: evertrace_store::ScopeCurrentRequest,
-        reply: oneshot::Sender<Result<evertrace_store::NormalSearchReadContext, WriterActorError>>,
-    },
-    PassiveSourceCurrent {
-        selection: evertrace_store::PassiveSourceSelection,
-        reply:
-            oneshot::Sender<Result<evertrace_store::PassiveSourceCurrentContext, WriterActorError>>,
-    },
-    InboxCurrent {
-        after: Option<String>,
-        limit: usize,
-        include_negative_proofs: bool,
-        reply: oneshot::Sender<
-            Result<evertrace_store::projections::InboxCurrentContext, WriterActorError>,
-        >,
-    },
-    NegativeReviewCurrent {
-        id: ProcedureNegativeEvidenceId,
-        expected_frontier: u64,
-        reply: oneshot::Sender<Result<Option<NegativeReviewFacts>, WriterActorError>>,
-    },
-    CompetingSelectionCurrent {
-        revision: RevisionId,
-        expected_frontier: u64,
-        reply: oneshot::Sender<Result<CompetingSelectionCurrentView, WriterActorError>>,
-    },
-    MarkNewAttemptCurrent {
-        revision: RevisionId,
-        reply: oneshot::Sender<Result<Option<MarkNewAttemptCurrentView>, WriterActorError>>,
-    },
-    CompiledDirectory {
-        query: evertrace_domain::query::CompiledProjectionQuery,
-        after: Option<String>,
-        limit: usize,
-        reply: oneshot::Sender<
-            Result<evertrace_store::projections::CompiledDirectoryContext, WriterActorError>,
-        >,
-    },
-    CompiledEntries {
-        query: evertrace_domain::query::CompiledProjectionQuery,
-        offset: u64,
-        limit: usize,
-        reply: oneshot::Sender<
-            Result<evertrace_store::projections::CompiledEntriesContext, WriterActorError>,
-        >,
-    },
-    ReadStoredPair {
-        query: Box<evertrace_domain::query::RevisionCompareQuery>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        deadline: Instant,
-        config_hash: [u8; 32],
-        reply: oneshot::Sender<
-            Result<
-                evertrace_domain::query::MetadataReadOutcome<
-                    Vec<evertrace_store::projections::StoredFieldsContext>,
-                >,
-                WriterActorError,
-            >,
-        >,
-    },
-    ReadStoredFields {
-        query: Box<evertrace_domain::query::ExactReadQuery>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        deadline: Instant,
-        config_hash: [u8; 32],
-        reply: oneshot::Sender<
-            Result<
-                evertrace_domain::query::MetadataReadOutcome<
-                    evertrace_store::projections::StoredFieldsContext,
-                >,
-                WriterActorError,
-            >,
-        >,
-    },
-    ReadReferenceMetadata {
-        reference: evertrace_domain::query::ExactRecordRef,
-        after: Option<String>,
-        limit: u16,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        deadline: std::time::Instant,
-        config_hash: [u8; 32],
-        reply: oneshot::Sender<
-            Result<
-                evertrace_domain::query::MetadataReadOutcome<
-                    evertrace_store::projections::ReferenceReadContext,
-                >,
-                WriterActorError,
-            >,
-        >,
-    },
-    ReadArchiveMetadata {
-        query: evertrace_domain::source::SourceArchiveQuery,
-        after: Option<evertrace_domain::source::SourceArchivePosition>,
-        limit: u16,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        deadline: std::time::Instant,
-        config_hash: [u8; 32],
-        reply: oneshot::Sender<
-            Result<
-                evertrace_domain::query::MetadataReadOutcome<(
-                    evertrace_domain::query::ObjectReadState,
-                    evertrace_store::projections::SourceArchiveMetadataContext,
-                )>,
-                WriterActorError,
-            >,
-        >,
-    },
-    ReadScopeMetadata {
-        query: evertrace_domain::query::ScopeDirectoryQuery,
-        after: Option<String>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        deadline: std::time::Instant,
-        config_hash: [u8; 32],
-        reply: oneshot::Sender<
-            Result<
-                evertrace_domain::query::MetadataReadOutcome<(
-                    evertrace_domain::query::ObjectReadState,
-                    evertrace_store::projections::ScopeDirectoryReadContext,
-                )>,
-                WriterActorError,
-            >,
-        >,
-    },
-    ReadMetadataBatch {
-        query: Box<evertrace_domain::query::MetadataBatchQuery>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        config_hash: [u8; 32],
-        deadline: std::time::Instant,
-        reply: oneshot::Sender<
-            Result<
-                evertrace_domain::query::MetadataReadOutcome<
-                    evertrace_domain::query::ObjectReadBatch,
-                >,
-                WriterActorError,
-            >,
-        >,
-    },
-    ReadJobs {
-        query: Box<evertrace_domain::query::JobsReadQuery>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        config_hash: [u8; 32],
-        reply: oneshot::Sender<
-            Result<
-                evertrace_domain::query::MetadataReadOutcome<
-                    evertrace_domain::query::ObjectReadJobs,
-                >,
-                WriterActorError,
-            >,
-        >,
-    },
-    Project {
-        indexes: bool,
-        reply: oneshot::Sender<Result<ProjectionSnapshot, WriterActorError>>,
-    },
-    ProjectCurrent {
-        indexes: bool,
-        reply:
-            oneshot::Sender<Result<evertrace_store::projections::CurrentFacts, WriterActorError>>,
-    },
-    SyncFrontier {
-        reply: oneshot::Sender<Result<u64, WriterActorError>>,
-    },
-    CapturePurgeContext {
-        candidates: CapturePurgeScope,
-        reply: oneshot::Sender<Result<CapturePurgeScope, WriterActorError>>,
-    },
-    CommittedCommand {
-        command_id: evertrace_domain::ids::CommandId,
-        reply: oneshot::Sender<Result<Option<CommittedCommand>, WriterActorError>>,
-    },
-    ProjectAtFrontier {
-        frontier: u64,
-        reply: oneshot::Sender<Result<ProjectionSnapshot, WriterActorError>>,
-    },
-    CommittedCommands {
-        command_ids: Vec<evertrace_domain::ids::CommandId>,
-        reply: oneshot::Sender<
-            Result<
-                std::collections::BTreeMap<evertrace_domain::ids::CommandId, CommittedCommand>,
-                WriterActorError,
-            >,
-        >,
-    },
-    RecallCurrentContexts {
-        limit: usize,
-        source_episode: Option<evertrace_domain::revision::RevisionId>,
-        reply: oneshot::Sender<Result<Vec<RecallCurrentContext>, WriterActorError>>,
-    },
-    ObservationRepositoryScopes {
-        sources: std::collections::BTreeSet<evertrace_domain::ids::SourceObservationId>,
-        deadline: Instant,
-        reply: oneshot::Sender<
-            Result<
-                Option<evertrace_store::projections::ObservationRepositoryScopes>,
-                WriterActorError,
-            >,
-        >,
-    },
-    RepositoryReadContext {
-        ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
-        filesystem: Option<evertrace_domain::repository::FilesystemIdentity>,
-        reply: oneshot::Sender<Result<evertrace_store::RepositoryReadContext, WriterActorError>>,
-    },
-    InventoryContext {
-        context: evertrace_domain::inventory::InventoryContext,
-        job_id: Option<evertrace_domain::ids::JobId>,
-        reply: oneshot::Sender<Result<evertrace_store::InventoryCurrentContext, WriterActorError>>,
-    },
-    SessionImportContext {
-        source: String,
-        repository_locator: Option<(evertrace_domain::repository::FilesystemIdentity, String)>,
-        reply: oneshot::Sender<Result<Option<SessionImportContext>, WriterActorError>>,
-    },
-    SessionCatalogCurrent {
-        reply: oneshot::Sender<Result<SessionCatalogCurrentContext, WriterActorError>>,
-    },
-    SourceObservationAuthorityContext {
-        selector: SourceObservationRepositorySelector,
-        reply: oneshot::Sender<Result<evertrace_store::RepositoryReadContext, WriterActorError>>,
-    },
-    SourceObservationRevisionHasFacts {
-        source: evertrace_domain::evidence::SourceInstanceId,
-        revision: evertrace_domain::evidence::SourceRevision,
-        reply: oneshot::Sender<Result<bool, WriterActorError>>,
-    },
-    SessionImportContexts {
-        after: Option<String>,
-        limit: usize,
-        reply: oneshot::Sender<Result<SessionImportSelection, WriterActorError>>,
-    },
-    SessionImportPrefixPage {
-        request: SessionImportPrefixRequest,
-        reply: oneshot::Sender<Result<SessionImportPrefixPage, WriterActorError>>,
-    },
-    ReconciliationFrontier {
-        limit: usize,
-        reply: oneshot::Sender<Result<ReconciliationFrontier, WriterActorError>>,
-    },
-    ReconciliationArtifactContext {
-        descriptors: Vec<ReconciliationArtifactDescriptor>,
-        limit: usize,
-        reply: oneshot::Sender<Result<ReconciliationArtifactFrontier, WriterActorError>>,
     },
     CreateBackup {
         backup_job_id: evertrace_domain::ids::JobId,
@@ -381,12 +101,10 @@ impl WriterHandle {
     pub async fn read_diagnostics(
         &self,
     ) -> Result<evertrace_store::NativeDiagnostics, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadDiagnostics { reply })
+        self.readers
+            .read_diagnostics()
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)
+            .map_err(map_store_error)
     }
 
     pub async fn mark_gc(
@@ -435,6 +153,7 @@ impl WriterHandle {
             .map_err(|_| WriterActorError::Stopped)?;
         response.await.map_err(|_| WriterActorError::Stopped)?
     }
+
     /// The writer's shared read handle, so search snapshots participate in the
     /// same read fence and backup quiesce as every other reader.
     pub fn read_handle(&self) -> evertrace_store::StoreReadHandle {
@@ -453,16 +172,10 @@ impl WriterHandle {
         &self,
         limit: usize,
     ) -> Result<Vec<RecallCurrentContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::RecallCurrentContexts {
-                limit,
-                source_episode: None,
-                reply,
-            })
+        self.readers
+            .recall_current_contexts(limit, None)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn recall_source_contexts(
@@ -470,55 +183,39 @@ impl WriterHandle {
         episode: evertrace_domain::revision::RevisionId,
         limit: usize,
     ) -> Result<Vec<RecallCurrentContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::RecallCurrentContexts {
-                limit,
-                source_episode: Some(episode),
-                reply,
-            })
+        self.readers
+            .recall_current_contexts(limit, Some(episode))
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn session_import_context(
         &self,
         source: &str,
     ) -> Result<Option<SessionImportContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SessionImportContext {
-                source: source.to_owned(),
-                repository_locator: None,
-                reply,
-            })
+        self.readers
+            .session_import_context(source.to_owned(), None)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn session_catalog_current_context(
         &self,
     ) -> Result<SessionCatalogCurrentContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SessionCatalogCurrent { reply })
+        self.readers
+            .session_catalog_current_context()
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn source_observation_authority_context(
         &self,
         selector: SourceObservationRepositorySelector,
     ) -> Result<evertrace_store::RepositoryReadContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SourceObservationAuthorityContext { selector, reply })
+        self.readers
+            .source_observation_authority_context(selector)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn source_observation_revision_has_facts(
@@ -526,16 +223,10 @@ impl WriterHandle {
         source: evertrace_domain::evidence::SourceInstanceId,
         revision: evertrace_domain::evidence::SourceRevision,
     ) -> Result<bool, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SourceObservationRevisionHasFacts {
-                source,
-                revision,
-                reply,
-            })
+        self.readers
+            .source_observation_revision_has_facts(source, revision)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn observation_repository_scopes(
@@ -544,32 +235,20 @@ impl WriterHandle {
         deadline: Instant,
     ) -> Result<Option<evertrace_store::projections::ObservationRepositoryScopes>, WriterActorError>
     {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ObservationRepositoryScopes {
-                sources,
-                deadline,
-                reply,
-            })
+        self.readers
+            .observation_repository_scopes(sources, deadline)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn repository_read_context(
         &self,
         ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
     ) -> Result<evertrace_store::RepositoryReadContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::RepositoryReadContext {
-                ids,
-                filesystem: None,
-                reply,
-            })
+        self.readers
+            .repository_read_context(ids, None)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn source_repository_read_context(
@@ -577,16 +256,10 @@ impl WriterHandle {
         identity: evertrace_domain::repository::FilesystemIdentity,
         retained_ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
     ) -> Result<evertrace_store::RepositoryReadContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::RepositoryReadContext {
-                ids: retained_ids,
-                filesystem: Some(identity),
-                reply,
-            })
+        self.readers
+            .repository_read_context(retained_ids, Some(identity))
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn inventory_context(
@@ -594,16 +267,10 @@ impl WriterHandle {
         context: &evertrace_domain::inventory::InventoryContext,
         job_id: Option<evertrace_domain::ids::JobId>,
     ) -> Result<evertrace_store::InventoryCurrentContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::InventoryContext {
-                context: context.clone(),
-                job_id,
-                reply,
-            })
+        self.readers
+            .inventory_context(context.clone(), job_id)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn session_import_context_with_repository(
@@ -612,16 +279,10 @@ impl WriterHandle {
         identity: evertrace_domain::repository::FilesystemIdentity,
         common_dir: &str,
     ) -> Result<Option<SessionImportContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SessionImportContext {
-                source: source.to_owned(),
-                repository_locator: Some((identity, common_dir.to_owned())),
-                reply,
-            })
+        self.readers
+            .session_import_context(source.to_owned(), Some((identity, common_dir.to_owned())))
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn session_import_contexts(
@@ -629,29 +290,22 @@ impl WriterHandle {
         after: Option<String>,
         limit: usize,
     ) -> Result<SessionImportSelection, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SessionImportContexts {
-                after,
-                limit,
-                reply,
-            })
+        self.readers
+            .session_import_contexts(after, limit)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn session_import_prefix_page(
         &self,
         request: SessionImportPrefixRequest,
     ) -> Result<SessionImportPrefixPage, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SessionImportPrefixPage { request, reply })
+        self.readers
+            .session_import_prefix_page(request)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
+
     pub async fn commit(
         &self,
         command: JournalCommand,
@@ -685,12 +339,7 @@ impl WriterHandle {
     }
 
     pub(crate) async fn queued_gc_jobs(&self) -> Result<Vec<DurableJob>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::QueuedGcJobs { reply })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)
+        self.readers.queued_gc_jobs().await.map_err(map_store_error)
     }
 
     pub(crate) async fn procedure_restoration(
@@ -699,88 +348,70 @@ impl WriterHandle {
         frontier: u64,
     ) -> Result<Option<(evertrace_store::JournalPayload, Option<&'static str>)>, WriterActorError>
     {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ProcedureRestoration {
-                trigger,
-                frontier,
-                reply,
-            })
+        self.readers
+            .procedure_restoration(trigger, frontier)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn idle_checkpoint_current_context(
         &self,
         episodes: std::collections::BTreeSet<evertrace_domain::ids::WorkEpisodeId>,
     ) -> Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::IdleCheckpointCurrent { episodes, reply })
+        self.readers
+            .idle_checkpoint_current_context(episodes)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn phase_refinement_current_context(
         &self,
         episode: evertrace_domain::ids::WorkEpisodeId,
     ) -> Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::PhaseRefinementCurrent { episode, reply })
+        self.readers
+            .phase_refinement_current_context(episode)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn segmentation_current_context(
         &self,
         after: u64,
     ) -> Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SegmentationCurrent { after, reply })
+        self.readers
+            .segmentation_current_context(after)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn scope_current_context(
         &self,
         request: evertrace_store::ScopeCurrentRequest,
     ) -> Result<evertrace_store::ScopeCurrentContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ScopeCurrent { request, reply })
+        self.readers
+            .scope_current_context(request)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn normal_search_current_context(
         &self,
         request: evertrace_store::ScopeCurrentRequest,
     ) -> Result<evertrace_store::NormalSearchReadContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::NormalSearchCurrent { request, reply })
+        self.readers
+            .normal_search_current_context(request)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn passive_source_current_context(
         &self,
         selection: evertrace_store::PassiveSourceSelection,
     ) -> Result<evertrace_store::PassiveSourceCurrentContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::PassiveSourceCurrent { selection, reply })
+        self.readers
+            .passive_source_current_context(selection)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn inbox_current_context(
@@ -789,17 +420,15 @@ impl WriterHandle {
         limit: usize,
         include_negative_proofs: bool,
     ) -> Result<evertrace_store::projections::InboxCurrentContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::InboxCurrent {
-                after,
-                limit,
-                include_negative_proofs,
-                reply,
-            })
+        let proof_limit = if include_negative_proofs {
+            crate::procedure::negative_review_proof_limit()
+        } else {
+            0
+        };
+        self.readers
+            .inbox_current_context(after, limit, proof_limit)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn current_negative_review_facts(
@@ -807,16 +436,14 @@ impl WriterHandle {
         id: ProcedureNegativeEvidenceId,
         expected_frontier: u64,
     ) -> Result<Option<NegativeReviewFacts>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::NegativeReviewCurrent {
+        self.readers
+            .current_negative_review_facts(
                 id,
                 expected_frontier,
-                reply,
-            })
+                crate::procedure::negative_review_proof_limit(),
+            )
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn competing_selection_current(
@@ -824,28 +451,20 @@ impl WriterHandle {
         revision: RevisionId,
         expected_frontier: u64,
     ) -> Result<CompetingSelectionCurrentView, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CompetingSelectionCurrent {
-                revision,
-                expected_frontier,
-                reply,
-            })
+        self.readers
+            .competing_selection_current(revision, expected_frontier)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn mark_new_attempt_current(
         &self,
         revision: RevisionId,
     ) -> Result<Option<MarkNewAttemptCurrentView>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::MarkNewAttemptCurrent { revision, reply })
+        self.readers
+            .mark_new_attempt_current(revision)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn compiled_directory_context(
@@ -854,17 +473,10 @@ impl WriterHandle {
         after: Option<String>,
         limit: usize,
     ) -> Result<evertrace_store::projections::CompiledDirectoryContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CompiledDirectory {
-                query: query.clone(),
-                after,
-                limit,
-                reply,
-            })
+        self.readers
+            .compiled_directory_context(query.clone(), after, limit)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn compiled_entries_context(
@@ -873,17 +485,10 @@ impl WriterHandle {
         offset: u64,
         limit: usize,
     ) -> Result<evertrace_store::projections::CompiledEntriesContext, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CompiledEntries {
-                query: query.clone(),
-                offset,
-                limit,
-                reply,
-            })
+        self.readers
+            .compiled_entries_context(query.clone(), offset, limit)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn read_jobs(
@@ -895,17 +500,10 @@ impl WriterHandle {
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadJobs>,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadJobs {
-                query,
-                cancelled,
-                config_hash,
-                reply,
-            })
+        self.readers
+            .read_jobs(query, cancelled, config_hash)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn read_stored_pair_context(
@@ -920,18 +518,10 @@ impl WriterHandle {
         >,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadStoredPair {
-                query,
-                cancelled,
-                deadline,
-                config_hash,
-                reply,
-            })
+        self.readers
+            .stored_fields_pair_context(query, cancelled, deadline, config_hash)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn read_stored_fields_context(
@@ -946,18 +536,10 @@ impl WriterHandle {
         >,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadStoredFields {
-                query,
-                cancelled,
-                deadline,
-                config_hash,
-                reply,
-            })
+        self.readers
+            .stored_fields_context(query, cancelled, deadline, config_hash)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn read_reference_metadata_context(
@@ -974,20 +556,17 @@ impl WriterHandle {
         >,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadReferenceMetadata {
-                reference: reference.clone(),
-                after: after.map(str::to_owned),
+        self.readers
+            .read_reference_metadata_context(
+                reference.clone(),
+                after.map(str::to_owned),
                 limit,
                 cancelled,
                 deadline,
                 config_hash,
-                reply,
-            })
+            )
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn read_archive_metadata_context(
@@ -1005,20 +584,17 @@ impl WriterHandle {
         )>,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadArchiveMetadata {
-                query: query.clone(),
-                after: after.cloned(),
+        self.readers
+            .read_archive_metadata_context(
+                query.clone(),
+                after.cloned(),
                 limit,
                 cancelled,
                 deadline,
                 config_hash,
-                reply,
-            })
+            )
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn read_scope_metadata_context(
@@ -1035,19 +611,16 @@ impl WriterHandle {
         )>,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadScopeMetadata {
-                query: query.clone(),
-                after: after.map(str::to_owned),
+        self.readers
+            .read_scope_metadata_context(
+                query.clone(),
+                after.map(str::to_owned),
                 cancelled,
                 deadline,
                 config_hash,
-                reply,
-            })
+            )
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn read_metadata_batch(
@@ -1060,88 +633,57 @@ impl WriterHandle {
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadBatch>,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReadMetadataBatch {
-                query,
-                cancelled,
-                config_hash,
-                deadline,
-                reply,
-            })
+        self.readers
+            .read_metadata_batch(query, cancelled, config_hash, deadline)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn project_objects(&self) -> Result<ProjectionSnapshot, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::Project {
-                indexes: false,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+        self.readers.project().await.map_err(map_store_error)
     }
 
     pub async fn project(&self) -> Result<ProjectionSnapshot, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::Project {
-                indexes: true,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+        self.readers.project().await.map_err(map_store_error)
     }
 
     pub(crate) async fn project_current(
         &self,
-        indexes: bool,
+        _indexes: bool,
     ) -> Result<evertrace_store::projections::CurrentFacts, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ProjectCurrent { indexes, reply })
+        self.readers
+            .project_current()
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     /// Complete the projection barrier without transferring a full snapshot.
     pub async fn sync_frontier(&self) -> Result<u64, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::SyncFrontier { reply })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+        self.readers.sync_frontier().await.map_err(map_store_error)
     }
 
     pub(crate) async fn capture_purge_context(
         &self,
         candidates: CapturePurgeScope,
     ) -> Result<CapturePurgeScope, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CapturePurgeContext { candidates, reply })
+        let purged = self
+            .readers
+            .purged_repositories(candidates.repositories)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)?;
+        Ok(CapturePurgeScope {
+            repositories: purged,
+        })
     }
 
     pub async fn committed_command(
         &self,
         command_id: evertrace_domain::ids::CommandId,
     ) -> Result<Option<CommittedCommand>, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CommittedCommand { command_id, reply })
+        self.readers
+            .committed_command(command_id)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn committed_commands(
@@ -1151,24 +693,20 @@ impl WriterHandle {
         std::collections::BTreeMap<evertrace_domain::ids::CommandId, CommittedCommand>,
         WriterActorError,
     > {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CommittedCommands { command_ids, reply })
+        self.readers
+            .committed_commands(command_ids)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn reconciliation_frontier(
         &self,
         limit: usize,
     ) -> Result<ReconciliationFrontier, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReconciliationFrontier { limit, reply })
+        self.readers
+            .reconciliation_frontier(limit)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn reconciliation_artifact_context(
@@ -1176,16 +714,10 @@ impl WriterHandle {
         descriptors: Vec<ReconciliationArtifactDescriptor>,
         limit: usize,
     ) -> Result<ReconciliationArtifactFrontier, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ReconciliationArtifactContext {
-                descriptors,
-                limit,
-                reply,
-            })
+        self.readers
+            .reconciliation_artifact_context(descriptors, limit)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 
     pub async fn commit_if_frontier(
@@ -1267,12 +799,10 @@ impl WriterHandle {
         &self,
         frontier: u64,
     ) -> Result<ProjectionSnapshot, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::ProjectAtFrontier { frontier, reply })
+        self.readers
+            .project_at_frontier(frontier)
             .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+            .map_err(map_store_error)
     }
 }
 
@@ -1556,705 +1086,6 @@ async fn run_writer(
                     {
                         recall_frontier.send_replace(frontier);
                         background_frontier.send_replace(frontier);
-                    }
-                }
-                WriterRequest::ReadDiagnostics { reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .read_diagnostics()
-                        .await;
-                    let _ = reply.send(result);
-                }
-                WriterRequest::QueuedGcJobs { reply } => {
-                    if !reply.is_closed() {
-                        let jobs = writer
-                            .as_ref()
-                            .ok_or(WriterActorError::Stopped)?
-                            .queued_gc_jobs();
-                        let _ = reply.send(jobs);
-                    }
-                }
-                WriterRequest::ProcedureRestoration {
-                    trigger,
-                    frontier,
-                    reply,
-                } => {
-                    if !reply.is_closed() {
-                        let result = writer
-                            .as_ref()
-                            .ok_or(WriterActorError::Stopped)?
-                            .procedure_restoration(&trigger, frontier)
-                            .map_err(map_store_error);
-                        let _ = reply.send(result);
-                    }
-                }
-                WriterRequest::IdleCheckpointCurrent { episodes, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .idle_checkpoint_current_context(episodes)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::PhaseRefinementCurrent { episode, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .phase_refinement_current_context(episode)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::SegmentationCurrent { after, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .segmentation_current_context(after)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::ScopeCurrent { request, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .scope_current_context(&request)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::NormalSearchCurrent { request, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .normal_search_current_context(&request)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::PassiveSourceCurrent { selection, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .passive_source_current_context(&selection)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::InboxCurrent {
-                    after,
-                    limit,
-                    include_negative_proofs,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let proof_limit = if include_negative_proofs {
-                        crate::procedure::negative_review_proof_limit()
-                    } else {
-                        0
-                    };
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .inbox_current_context(after.as_deref(), limit, proof_limit)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::NegativeReviewCurrent {
-                    id,
-                    expected_frontier,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .current_negative_review_facts(
-                            id,
-                            expected_frontier,
-                            crate::procedure::negative_review_proof_limit(),
-                        )
-                        .await
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::CompetingSelectionCurrent {
-                    revision,
-                    expected_frontier,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .competing_selection_current(revision, expected_frontier)
-                        .await
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::MarkNewAttemptCurrent { revision, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .mark_new_attempt_current(revision)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::CompiledDirectory {
-                    query,
-                    after,
-                    limit,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .compiled_directory_context(&query, after.as_deref(), limit)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result
-                        .as_ref()
-                        .is_err_and(|error| *error != WriterActorError::InvalidInput);
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::CompiledEntries {
-                    query,
-                    offset,
-                    limit,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .compiled_entries_context(&query, offset, limit)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result
-                        .as_ref()
-                        .is_err_and(|error| *error != WriterActorError::InvalidInput);
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::ReadStoredPair {
-                    query,
-                    cancelled,
-                    deadline,
-                    config_hash,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = match writer.as_ref() {
-                        Some(writer) => writer
-                            .stored_fields_pair_context(&query, &cancelled, deadline, config_hash)
-                            .map_err(map_store_error),
-                        None => Err(WriterActorError::Stopped),
-                    };
-                    let _ = reply.send(result);
-                }
-                WriterRequest::ReadStoredFields {
-                    query,
-                    cancelled,
-                    deadline,
-                    config_hash,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = match writer.as_ref() {
-                        Some(writer) => writer
-                            .stored_fields_context(&query, &cancelled, deadline, config_hash)
-                            .map_err(map_store_error),
-                        None => Err(WriterActorError::Stopped),
-                    };
-                    let _ = reply.send(result);
-                }
-                WriterRequest::ReadReferenceMetadata {
-                    reference,
-                    after,
-                    limit,
-                    cancelled,
-                    deadline,
-                    config_hash,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = match writer.as_ref() {
-                        Some(writer) => writer
-                            .read_reference_metadata_context(
-                                &reference,
-                                after.as_deref(),
-                                limit,
-                                &cancelled,
-                                deadline,
-                                config_hash,
-                            )
-                            .map_err(map_store_error),
-                        None => Err(WriterActorError::Stopped),
-                    };
-                    let _ = reply.send(result);
-                }
-                WriterRequest::ReadArchiveMetadata {
-                    query,
-                    after,
-                    limit,
-                    cancelled,
-                    deadline,
-                    config_hash,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = match writer.as_ref() {
-                        Some(writer) => writer
-                            .read_archive_metadata_context(
-                                &query,
-                                after.as_ref(),
-                                limit,
-                                &cancelled,
-                                deadline,
-                                config_hash,
-                            )
-                            .map_err(map_store_error),
-                        None => Err(WriterActorError::Stopped),
-                    };
-                    let _ = reply.send(result);
-                }
-                WriterRequest::ReadScopeMetadata {
-                    query,
-                    after,
-                    cancelled,
-                    deadline,
-                    config_hash,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = match writer.as_ref() {
-                        Some(writer) => writer
-                            .read_scope_metadata_context(
-                                &query,
-                                after.as_deref(),
-                                &cancelled,
-                                deadline,
-                                config_hash,
-                            )
-                            .map_err(map_store_error),
-                        None => Err(WriterActorError::Stopped),
-                    };
-                    // Cancellation and budget failures do not terminate the single writer.
-                    let _ = reply.send(result);
-                }
-                WriterRequest::ReadMetadataBatch {
-                    query,
-                    cancelled,
-                    config_hash,
-                    deadline,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = match writer.as_ref() {
-                        Some(writer) => writer
-                            .read_metadata_batch(&query, &cancelled, config_hash, deadline)
-                            .map_err(map_store_error),
-                        None => Err(WriterActorError::Stopped),
-                    };
-                    let _ = reply.send(result);
-                }
-                WriterRequest::ReadJobs {
-                    query,
-                    cancelled,
-                    config_hash,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    // Read cancellation/budget failures cannot terminate the single writer.
-                    // Every subsequent native read/write still performs its own binding checks.
-                    let result = match writer.as_ref() {
-                        Some(writer) => writer
-                            .read_jobs(&query, &cancelled, config_hash)
-                            .map_err(map_store_error),
-                        None => Err(WriterActorError::Stopped),
-                    };
-                    let _ = reply.send(result);
-                }
-                WriterRequest::Project { indexes, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = if indexes {
-                        writer.project().await
-                    } else {
-                        writer.project_objects().await
-                    }
-                    .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::ProjectCurrent { indexes, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = writer
-                        .project_current(indexes)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::ProjectAtFrontier { frontier, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .project_at_frontier(frontier)
-                        .await
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::SyncFrontier { reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = writer.sync_frontier().await.map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::CapturePurgeContext { candidates, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = async {
-                        // Validate projections even for source-local input, then use one committed
-                        // frontier for both deletion predicates before resuming the ingest reader.
-                        let frontier = writer.sync_objects_frontier().await?;
-                        let repositories = candidates.repositories.into_iter().collect::<Vec<_>>();
-                        let mut purged = BTreeSet::new();
-                        for chunk in repositories.chunks(64) {
-                            let context =
-                                writer.repository_read_context(&chunk.iter().copied().collect())?;
-                            if context.frontier != frontier {
-                                return Err(StoreError::StoreCorrupt);
-                            }
-                            purged.extend(context.purged);
-                        }
-                        Ok(CapturePurgeScope {
-                            repositories: purged,
-                        })
-                    }
-                    .await
-                    .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::CommittedCommand { command_id, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .committed_command(command_id)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::CommittedCommands { command_ids, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .committed_commands(&command_ids)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::RecallCurrentContexts {
-                    limit,
-                    source_episode,
-                    reply,
-                } => {
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = match source_episode {
-                        Some(episode) => writer.recall_source_contexts(episode, limit),
-                        None => writer.recall_current_contexts(limit),
-                    }
-                    .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::SessionImportContext {
-                    source,
-                    repository_locator,
-                    reply,
-                } => {
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = match repository_locator {
-                        Some((identity, path)) => {
-                            writer.session_import_context_with_repository(&source, identity, &path)
-                        }
-                        None => writer.session_import_context(&source),
-                    }
-                    .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::SessionCatalogCurrent { reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .session_catalog_current_context()
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.is_err();
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::SourceObservationAuthorityContext { selector, reply } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .source_observation_authority_context(&selector)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.as_ref().err().is_some_and(|error| {
-                        matches!(
-                            error,
-                            WriterActorError::Store | WriterActorError::StoreCorrupt
-                        )
-                    });
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::SourceObservationRevisionHasFacts {
-                    source,
-                    revision,
-                    reply,
-                } => {
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .source_observation_revision_has_facts(&source, &revision)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.as_ref().err().is_some_and(|error| {
-                        matches!(
-                            error,
-                            WriterActorError::Store | WriterActorError::StoreCorrupt
-                        )
-                    });
-                    let _ = reply.send(result);
-                    if fatal {
-                        return Err(WriterActorError::Store);
-                    }
-                }
-                WriterRequest::ObservationRepositoryScopes {
-                    sources,
-                    deadline,
-                    reply,
-                } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .observation_repository_scopes(&sources, deadline)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::RepositoryReadContext {
-                    ids,
-                    filesystem,
-                    reply,
-                } => {
-                    let writer = writer.as_ref().ok_or(WriterActorError::Stopped)?;
-                    let result = match filesystem {
-                        Some(identity) => writer.source_repository_read_context(identity, &ids),
-                        None => writer.repository_read_context(&ids),
-                    }
-                    .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::InventoryContext {
-                    context,
-                    job_id,
-                    reply,
-                } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .inventory_context(&context, job_id)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::SessionImportContexts {
-                    after,
-                    limit,
-                    reply,
-                } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .session_import_contexts(after.as_deref(), limit)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::SessionImportPrefixPage { request, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .session_import_prefix_page(&request)
-                        .map_err(map_store_error);
-                    let _ = reply.send(result);
-                }
-                WriterRequest::ReconciliationFrontier { limit, reply } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .reconciliation_frontier(limit)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.as_ref().err().copied().filter(|error| {
-                        matches!(
-                            error,
-                            WriterActorError::Store | WriterActorError::StoreCorrupt
-                        )
-                    });
-                    let _ = reply.send(result);
-                    if let Some(error) = fatal {
-                        return Err(error);
-                    }
-                }
-                WriterRequest::ReconciliationArtifactContext {
-                    descriptors,
-                    limit,
-                    reply,
-                } => {
-                    let result = writer
-                        .as_ref()
-                        .ok_or(WriterActorError::Stopped)?
-                        .reconciliation_artifact_context(&descriptors, limit)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = result.as_ref().err().copied().filter(|error| {
-                        matches!(
-                            error,
-                            WriterActorError::Store | WriterActorError::StoreCorrupt
-                        )
-                    });
-                    let _ = reply.send(result);
-                    if let Some(error) = fatal {
-                        return Err(error);
                     }
                 }
                 WriterRequest::CreateBackup {
@@ -2935,9 +1766,28 @@ mod tests {
         // can close admission.
         let (handle, task) = spawn_writer(writer, 1).unwrap();
         let mut senders = Vec::new();
-        for _ in 0..8 {
+        for idx in 0..8u64 {
             let handle = handle.clone();
-            senders.push(tokio::spawn(async move { handle.project().await }));
+            senders.push(tokio::spawn(async move {
+                let command = JournalCommand::new(
+                    evertrace_domain::ids::CommandId::new_v7(),
+                    vec![evertrace_store::JournalEventDraft::runtime(
+                        idx as i64 + 1,
+                        [0x11; 32],
+                        "writer-stop-queue-v1",
+                        evertrace_store::JournalPayload::DirtyTarget(
+                            evertrace_store::DirtyTarget {
+                                target_kind: evertrace_store::DirtyTargetKind::ObjectsProjection,
+                                target_id: format!("target-{idx}"),
+                                algorithm_revision: "writer-stop-queue-v1".into(),
+                                source_watermark: 0,
+                            },
+                        ),
+                    )],
+                )
+                .unwrap();
+                handle.commit(command, idx as i64 + 1).await
+            }));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(Duration::from_secs(10), task.shutdown_and_join())

@@ -23,29 +23,6 @@ use evertrace_store::{JournalPayload, ObjectRow, projections::StoredFieldsContex
 
 use crate::{WriterHandle, repository::RepositoryReadAuthority};
 
-/// Scoped object families that require an explicit read grant in shared queries.
-#[allow(dead_code)]
-pub(crate) const SCOPED_OBJECT_KINDS: &[&str] = &[
-    "atom_revision",
-    "procedure_revision",
-    "revision_proposal_revision",
-    "core_membership",
-    "global_support_contract",
-    "global_support_validation",
-    "scenario",
-    "semantic_digest",
-    "wiki_projection",
-    "task",
-    "workstream",
-    "work_episode",
-    "attempt",
-    "work_binding",
-    "operation",
-    "scope_effect",
-    "result_evidence",
-    "work_artifact",
-];
-
 /// Request-local access checker backed by `StoreState` + `RepositoryReadAuthority`.
 ///
 /// Validates object existence, suppression, and repository/source trust on demand

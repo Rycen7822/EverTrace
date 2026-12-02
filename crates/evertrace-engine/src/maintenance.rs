@@ -654,6 +654,42 @@ struct RunOnceOutcome {
     next_wake_at: Option<tokio::time::Instant>,
 }
 
+#[derive(Default)]
+struct JobPlanBatch {
+    events: Vec<JournalEventDraft>,
+    counts_as_completed: bool,
+    touched_capture: bool,
+    touched_procedure: bool,
+}
+
+impl JobPlanBatch {
+    fn push_job(
+        &mut self,
+        view: &mut RuntimeSchedulerView,
+        job: DurableJob,
+        occurred_at_us: i64,
+        counts_as_completed: bool,
+    ) {
+        if counts_as_completed {
+            self.counts_as_completed = true;
+        }
+        if job.kind == crate::jobs::procedure::KIND {
+            self.touched_procedure = true;
+        }
+        if let Some(existing) = view.jobs.iter_mut().find(|cur| cur.job_id == job.job_id) {
+            *existing = job.clone();
+        } else {
+            view.jobs.push(job.clone());
+        }
+        self.events.push(JournalEventDraft::runtime(
+            occurred_at_us,
+            job.config_hash,
+            job.algorithm_revision.clone(),
+            JournalPayload::JobState(job),
+        ));
+    }
+}
+
 pub struct QuiescedBackupRequest {
     backup_job_id: JobId,
     reply: oneshot::Sender<Result<BackupSummary, BackupError>>,
@@ -879,8 +915,7 @@ impl BackgroundScheduler {
     async fn run_once_inner(&self) -> Result<RunOnceOutcome, BackgroundSchedulerError> {
         let (capture_state, ordinary_pending) = self.capture_admission();
         let optional_allowed = capture_state == CaptureAdmissionState::Normal && !ordinary_pending;
-        let mut completed = 0;
-        completed += self.run_gc_round().await?;
+        let mut completed = self.run_gc_round().await?;
         let mut retryable = false;
         if optional_allowed {
             let report = self.report.read().await.clone();
@@ -897,27 +932,197 @@ impl BackgroundScheduler {
             }
         }
 
-        // Capture-backlog selection consumes current objects; ingest owns its
-        // acknowledgement barrier and executable projection jobs sync below.
-        let mut snapshot = if capture_state == CaptureAdmissionState::Normal && ordinary_pending {
-            self.writer
-                .project_current(false)
+        let mut snapshot = self
+            .writer
+            .project_current(true)
+            .await
+            .map_err(map_writer)?;
+        let mut view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let mut idle = SynthesisIdle::default();
+        let pre_plan = self
+            .run_pre_plan_work(optional_allowed, &mut snapshot, &mut view, &mut idle)
+            .await?;
+        completed += pre_plan.completed;
+        retryable |= pre_plan.retryable;
+
+        let max_synthesis_wall_time = Duration::from_secs(self.dreaming.max_wall_time.seconds());
+        let synthesis_budget = self
+            .synthesis
+            .durable_budget(max_synthesis_wall_time)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let report = self.report.read().await.clone();
+        let now = now_us()?;
+        let mut batch = JobPlanBatch::default();
+
+        self.plan_expired_leases(&snapshot, &mut view, &mut batch, now)?;
+        self.plan_incompatible_jobs(&mut view, &synthesis_budget, &mut batch, now);
+        if optional_allowed {
+            self.plan_promotion_jobs(&snapshot, &mut view, &mut batch, now)?;
+        }
+        self.plan_projection_jobs(&mut view, &mut batch, now);
+        let capture_incomplete = self
+            .plan_capture_jobs(&snapshot, &mut view, report.as_ref(), &mut batch, now)
+            .await?;
+        retryable |= capture_incomplete;
+        if batch.touched_procedure {
+            idle.refresh(&snapshot, &view)?;
+        }
+        let selection_time = now_us()?;
+        self.plan_synthesis_jobs(
+            &snapshot,
+            &mut view,
+            &idle,
+            &synthesis_budget,
+            report.as_ref(),
+            max_synthesis_wall_time,
+            selection_time,
+            &mut batch,
+        )
+        .await?;
+
+        if !batch.events.is_empty() {
+            let counts_as_completed = batch.counts_as_completed;
+            let had_capture = batch.touched_capture;
+            let command = JournalCommand::new(CommandId::new_v7(), batch.events)
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+            match self
+                .writer
+                .commit_if_frontier(command, selection_time, snapshot.frontier())
                 .await
-                .map_err(map_writer)?
-        } else {
-            self.writer
-                .project_current(true)
-                .await
-                .map_err(map_writer)?
-        };
-        if optional_allowed && let Some(inventory) = &self.inventory {
-            match inventory.enqueue_observed(&snapshot).await {
-                Ok(true) => {
+            {
+                Ok(outcome) => {
+                    if counts_as_completed {
+                        completed += usize::from(!outcome.replayed);
+                    }
                     snapshot = self
                         .writer
                         .project_current(true)
                         .await
-                        .map_err(map_writer)?
+                        .map_err(map_writer)?;
+                    view =
+                        RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
+                            .map_err(|_| BackgroundSchedulerError::Store)?;
+                    idle.refresh(&snapshot, &view)?;
+                }
+                Err(WriterActorError::StaleFrontier) => {
+                    if had_capture {
+                        self.capture_cursor.lock().await.rescan_pending = true;
+                    }
+                    if counts_as_completed {
+                        return Ok(RunOnceOutcome {
+                            progress: BackgroundProgress {
+                                completed,
+                                retryable: true,
+                            },
+                            next_wake_at: None,
+                        });
+                    }
+                    retryable = true;
+                }
+                Err(error) => return Err(map_writer(error)),
+            }
+        }
+
+        let selected = idle.select(
+            &snapshot,
+            &view,
+            capture_state,
+            ordinary_pending,
+            &self.dreaming,
+            selection_time,
+        )?;
+        let paused_optional_pending = view.jobs.iter().any(|job| {
+            matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                && matches!(
+                    job.kind.as_str(),
+                    "physical_normalization"
+                        | "session_import_v1"
+                        | "semantic_synthesis_v1"
+                        | crate::jobs::procedure::KIND
+                        | crate::segmentation::refinement::KIND
+                        | PROCEDURE_PROMOTION_JOB_KIND
+                        | PROCEDURE_USAGE_JOB_KIND
+                        | evertrace_store::REPOSITORY_SCOPE_PURGE_JOB_KIND
+                )
+        });
+        retryable |= self.dreaming.max_llm_tasks_per_run != 0
+            && selected
+                .iter()
+                .any(|selected| selected.lane == BackgroundLane::Synthesis);
+        retryable |= !optional_allowed && paused_optional_pending;
+        let next_wake_at = if selected.is_empty() {
+            let dreaming = self.dreaming_for_wake().await?;
+            let wake_at = tokio::time::Instant::now();
+            let wake_now = now_us()?;
+            Some(
+                self.next_wake_from_current(&view, &idle, &dreaming, retryable, wake_at, wake_now)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let progress = BackgroundProgress {
+            completed,
+            retryable,
+        };
+        if selected.is_empty() {
+            return Ok(RunOnceOutcome {
+                progress,
+                next_wake_at,
+            });
+        }
+        drop(snapshot);
+        drop(view);
+        let progress = Box::pin(self.dispatch_selected(
+            &selected,
+            &mut idle,
+            optional_allowed,
+            max_synthesis_wall_time,
+            progress,
+        ))
+        .await?;
+        Ok(RunOnceOutcome {
+            progress,
+            next_wake_at,
+        })
+    }
+
+    async fn refresh_snapshot_and_view(
+        &self,
+        snapshot: &mut CurrentFacts,
+        view: &mut RuntimeSchedulerView,
+    ) -> Result<(), BackgroundSchedulerError> {
+        *snapshot = self
+            .writer
+            .project_current(true)
+            .await
+            .map_err(map_writer)?;
+        *view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        Ok(())
+    }
+
+    async fn run_pre_plan_work(
+        &self,
+        optional_allowed: bool,
+        snapshot: &mut CurrentFacts,
+        view: &mut RuntimeSchedulerView,
+        idle: &mut SynthesisIdle,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        let mut completed = 0;
+        let mut retryable = false;
+        let mut snapshot_mutated = false;
+
+        if optional_allowed && let Some(inventory) = &self.inventory {
+            match inventory.enqueue_observed(snapshot).await {
+                Ok(true) => {
+                    *snapshot = self
+                        .writer
+                        .project_current(true)
+                        .await
+                        .map_err(map_writer)?;
+                    snapshot_mutated = true;
                 }
                 Ok(false) => {}
                 Err(crate::jobs::InventoryWorkerError::StaleFrontier) => retryable = true,
@@ -936,7 +1141,7 @@ impl BackgroundScheduler {
                 let mut after = self.segmentation_after.lock().await;
                 let segmentation = crate::segmentation::advance_activity(
                     &self.writer,
-                    &snapshot,
+                    snapshot,
                     &self.runtime,
                     &mut after,
                 )
@@ -945,96 +1150,90 @@ impl BackgroundScheduler {
                 retryable |= segmentation.retryable;
                 completed += segmentation.completed;
                 if segmentation.completed != 0 {
-                    snapshot = self
+                    *snapshot = self
                         .writer
                         .project_current(true)
                         .await
                         .map_err(map_writer)?;
+                    snapshot_mutated = true;
                 } else {
                     break;
                 }
             }
             let scenarios =
-                crate::semantic::advance_scenarios(&self.writer, &snapshot, &self.runtime).await?;
+                crate::semantic::advance_scenarios(&self.writer, snapshot, &self.runtime).await?;
             retryable |= scenarios.retryable;
             completed += scenarios.completed;
             if scenarios.completed != 0 {
-                snapshot = self
+                *snapshot = self
                     .writer
                     .project_current(true)
                     .await
                     .map_err(map_writer)?;
+                snapshot_mutated = true;
             }
         }
-        let recovery_now_us = now_us()?;
-        let recovery = expired_leases(snapshot.other_rows(), recovery_now_us, snapshot.frontier())
-            .map_err(|_| BackgroundSchedulerError::Store)?;
-        if !recovery.is_empty() {
-            let events = recovery
-                .into_iter()
-                .map(|action| {
-                    let mut job = action.job;
-                    job.state = JobStatus::Queued;
-                    job.attempt = action.next_attempt;
-                    job.backoff_until_us = None;
-                    job.lease_until_us = None;
-                    job.terminal = None;
-                    JournalEventDraft {
-                        occurred_at_us: recovery_now_us,
-                        source_kind: SourceKind::System,
-                        scope: EventScope::default(),
-                        causation_id: None,
-                        correlation_id: None,
-                        effective_config_hash: job.config_hash,
-                        algorithm_revision: job.algorithm_revision.clone(),
-                        payload: JournalPayload::JobState(job),
-                    }
-                })
-                .collect::<Vec<_>>();
-            let command = JournalCommand::new(CommandId::new_v7(), events)
+        if snapshot_mutated {
+            *view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-            match self
-                .writer
-                .commit_if_frontier(command, recovery_now_us, snapshot.frontier())
-                .await
-            {
-                Ok(outcome) => {
-                    completed += usize::from(!outcome.replayed);
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
-                }
-                Err(WriterActorError::StaleFrontier) => {
-                    return Ok(RunOnceOutcome {
-                        progress: BackgroundProgress {
-                            completed,
-                            retryable: true,
-                        },
-                        next_wake_at: None,
-                    });
-                }
-                Err(error) => return Err(map_writer(error)),
+        }
+        if self.seed_capture_artifacts(snapshot, view).await? {
+            self.refresh_snapshot_and_view(snapshot, view).await?;
+        }
+        if optional_allowed && self.enqueue_procedure_consumers(snapshot, view).await? {
+            self.refresh_snapshot_and_view(snapshot, view).await?;
+        }
+        idle.refresh(snapshot, view)?;
+        if optional_allowed && self.dreaming.idle_enabled {
+            let ready = idle.ready_episode_ids(&self.dreaming, now_us()?).collect();
+            let checkpoint = crate::segmentation::advance_idle_checkpoints(
+                &self.writer,
+                snapshot,
+                &self.runtime,
+                ready,
+            )
+            .await?;
+            retryable |= checkpoint.retryable;
+            completed += checkpoint.completed;
+            if checkpoint.completed != 0 {
+                self.refresh_snapshot_and_view(snapshot, view).await?;
+                idle.refresh(snapshot, view)?;
             }
         }
+        Ok(BackgroundProgress {
+            completed,
+            retryable,
+        })
+    }
 
-        let mut view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
+    fn plan_expired_leases(
+        &self,
+        snapshot: &CurrentFacts,
+        view: &mut RuntimeSchedulerView,
+        batch: &mut JobPlanBatch,
+        now: i64,
+    ) -> Result<(), BackgroundSchedulerError> {
+        let recovery = expired_leases(snapshot.other_rows(), now, snapshot.frontier())
             .map_err(|_| BackgroundSchedulerError::Store)?;
-        if self.seed_capture_artifacts(&snapshot, &view).await? {
-            snapshot = self
-                .writer
-                .project_current(true)
-                .await
-                .map_err(map_writer)?;
-            view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
-                .map_err(|_| BackgroundSchedulerError::Store)?;
+        for action in recovery {
+            let mut job = action.job;
+            job.state = JobStatus::Queued;
+            job.attempt = action.next_attempt;
+            job.backoff_until_us = None;
+            job.lease_until_us = None;
+            job.terminal = None;
+            batch.push_job(view, job, now, true);
         }
-        let max_synthesis_wall_time = Duration::from_secs(self.dreaming.max_wall_time.seconds());
-        let synthesis_budget = self
-            .synthesis
-            .durable_budget(max_synthesis_wall_time)
-            .map_err(|_| BackgroundSchedulerError::Store)?;
+        Ok(())
+    }
+
+    fn plan_incompatible_jobs(
+        &self,
+        view: &mut RuntimeSchedulerView,
+        synthesis_budget: &JobBudget,
+        batch: &mut JobPlanBatch,
+        now: i64,
+    ) {
         let incompatible = view
             .jobs
             .iter()
@@ -1057,206 +1256,104 @@ impl BackgroundScheduler {
                                 || !self.synthesis.job_is_current(
                                     job,
                                     self.runtime.effective_config_hash,
-                                    &synthesis_budget,
+                                    synthesis_budget,
                                 )))
             })
             .cloned()
             .collect::<Vec<_>>();
-        if !incompatible.is_empty() {
-            let occurred_at_us = now_us()?;
-            let mut events = Vec::new();
-            let mut replacement_keys = BTreeSet::new();
-            for mut job in incompatible {
-                let needs_replacement = job.kind == "session_import_v1"
-                    && !view.jobs.iter().any(|current| {
-                        current.job_id != job.job_id
-                            && matches!(current.state, JobStatus::Queued | JobStatus::Leased)
-                            && current.idempotency_key == job.idempotency_key
-                            && import_job_is_current(current, self.runtime.effective_config_hash)
-                    })
-                    && replacement_keys
-                        .insert((job.idempotency_key.clone(), job.target_generation));
-                let mut replacement = needs_replacement
-                    .then(|| replacement_import_job(&job, self.runtime.effective_config_hash));
-                job.state = JobStatus::Failed;
-                job.lease_until_us = None;
-                job.terminal = Some(Box::new(JobTerminalAudit {
-                    outcome: JobTerminalOutcome::Failed,
-                    reason: JobTerminalReason::Unsupported,
-                    result_ref: Some(job.target_revision.clone()),
-                }));
-                events.push(JournalEventDraft {
-                    occurred_at_us,
-                    source_kind: SourceKind::System,
-                    scope: EventScope::default(),
-                    causation_id: None,
-                    correlation_id: None,
-                    effective_config_hash: job.config_hash,
-                    algorithm_revision: job.algorithm_revision.clone(),
-                    payload: JournalPayload::JobState(job),
-                });
-                if let Some(job) = replacement.take() {
-                    events.push(JournalEventDraft {
-                        occurred_at_us,
-                        source_kind: SourceKind::System,
-                        scope: EventScope::default(),
-                        causation_id: None,
-                        correlation_id: None,
-                        effective_config_hash: job.config_hash,
-                        algorithm_revision: job.algorithm_revision.clone(),
-                        payload: JournalPayload::JobState(job),
-                    });
-                }
-            }
-            let command = JournalCommand::new(CommandId::new_v7(), events)
-                .map_err(|_| BackgroundSchedulerError::Store)?;
-            match self
-                .writer
-                .commit_if_frontier(command, occurred_at_us, snapshot.frontier())
-                .await
-            {
-                Ok(outcome) => {
-                    completed += usize::from(!outcome.replayed);
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
-                    view =
-                        RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
-                            .map_err(|_| BackgroundSchedulerError::Store)?;
-                }
-                Err(WriterActorError::StaleFrontier) => {
-                    return Ok(RunOnceOutcome {
-                        progress: BackgroundProgress {
-                            completed,
-                            retryable: true,
-                        },
-                        next_wake_at: None,
-                    });
-                }
-                Err(error) => return Err(map_writer(error)),
+        let mut replacement_keys = BTreeSet::new();
+        for mut job in incompatible {
+            let needs_replacement = job.kind == "session_import_v1"
+                && !view.jobs.iter().any(|current| {
+                    current.job_id != job.job_id
+                        && matches!(current.state, JobStatus::Queued | JobStatus::Leased)
+                        && current.idempotency_key == job.idempotency_key
+                        && import_job_is_current(current, self.runtime.effective_config_hash)
+                })
+                && replacement_keys.insert((job.idempotency_key.clone(), job.target_generation));
+            let replacement = needs_replacement
+                .then(|| replacement_import_job(&job, self.runtime.effective_config_hash));
+            job.state = JobStatus::Failed;
+            job.lease_until_us = None;
+            job.terminal = Some(Box::new(JobTerminalAudit {
+                outcome: JobTerminalOutcome::Failed,
+                reason: JobTerminalReason::Unsupported,
+                result_ref: Some(job.target_revision.clone()),
+            }));
+            batch.push_job(view, job, now, true);
+            if let Some(replacement) = replacement {
+                batch.push_job(view, replacement, now, true);
             }
         }
-        if optional_allowed {
-            if self.enqueue_procedure_consumers(&snapshot, &view).await? {
-                snapshot = self
-                    .writer
-                    .project_current(true)
-                    .await
-                    .map_err(map_writer)?;
-                view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
-                    .map_err(|_| BackgroundSchedulerError::Store)?;
-            }
-            let occurred_at_us = now_us()?;
-            let deadline = Instant::now() + Duration::from_millis(250);
-            let usage = crate::procedure::ProcedureUsageCurrentView::from_promotion_rows(
-                snapshot.frontier(),
-                snapshot.other_rows(),
+    }
+
+    fn plan_promotion_jobs(
+        &self,
+        snapshot: &CurrentFacts,
+        view: &mut RuntimeSchedulerView,
+        batch: &mut JobPlanBatch,
+        now: i64,
+    ) -> Result<(), BackgroundSchedulerError> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let usage = crate::procedure::ProcedureUsageCurrentView::from_promotion_rows(
+            snapshot.frontier(),
+            snapshot.other_rows(),
+        )
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let cohorts = usage
+            .promotion_cohorts(
+                self.stable_min_outcome_supported,
+                now,
+                None,
+                PER_LANE_LIMIT,
+                deadline,
             )
             .map_err(|_| BackgroundSchedulerError::Store)?;
-            let cohorts = usage
-                .promotion_cohorts(
-                    self.stable_min_outcome_supported,
-                    occurred_at_us,
-                    None,
-                    PER_LANE_LIMIT,
-                    deadline,
-                )
-                .map_err(|_| BackgroundSchedulerError::Store)?;
-            let events = cohorts
-                .into_iter()
-                .filter(|cohort| {
-                    !view.jobs.iter().any(|job| {
-                        job.kind == PROCEDURE_PROMOTION_JOB_KIND
-                            && job.target_revision == cohort.procedure_revision_id.to_string()
-                            && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-                    })
-                })
-                .map(|cohort| {
-                    let target_revision = cohort.procedure_revision_id.to_string();
-                    JournalEventDraft::runtime(
-                        occurred_at_us,
-                        self.runtime.effective_config_hash,
-                        PROCEDURE_PROMOTION_JOB_KIND,
-                        JournalPayload::JobState(DurableJob {
-                            job_id: JobId::new_v7(),
-                            idempotency_key: format!(
-                                "{PROCEDURE_PROMOTION_JOB_KIND}:{target_revision}"
-                            ),
-                            target_revision,
-                            target_watermark: snapshot.frontier(),
-                            target_generation: snapshot.frontier().max(1),
-                            kind: PROCEDURE_PROMOTION_JOB_KIND.into(),
-                            algorithm_revision: PROCEDURE_PROMOTION_JOB_KIND.into(),
-                            model_id: None,
-                            priority: 0,
-                            state: JobStatus::Queued,
-                            attempt: 1,
-                            backoff_until_us: None,
-                            config_hash: self.runtime.effective_config_hash,
-                            budget: procedure_promotion_budget(),
-                            terminal: None,
-                            lease_until_us: None,
-                        }),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if !events.is_empty() {
-                let command = JournalCommand::new(CommandId::new_v7(), events)
-                    .map_err(|_| BackgroundSchedulerError::Store)?;
-                match self
-                    .writer
-                    .commit_if_frontier(command, occurred_at_us, snapshot.frontier())
-                    .await
-                {
-                    Ok(_) => {
-                        snapshot = self
-                            .writer
-                            .project_current(true)
-                            .await
-                            .map_err(map_writer)?;
-                        view = RuntimeSchedulerView::from_rows(
-                            snapshot.frontier(),
-                            snapshot.other_rows(),
-                        )
-                        .map_err(|_| BackgroundSchedulerError::Store)?;
-                    }
-                    Err(WriterActorError::StaleFrontier) => retryable = true,
-                    Err(error) => return Err(map_writer(error)),
-                }
+        for cohort in cohorts {
+            let target_revision = cohort.procedure_revision_id.to_string();
+            if view.jobs.iter().any(|job| {
+                job.kind == PROCEDURE_PROMOTION_JOB_KIND
+                    && job.target_revision == target_revision
+                    && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+            }) {
+                continue;
             }
+            let job = DurableJob {
+                job_id: JobId::new_v7(),
+                idempotency_key: format!("{PROCEDURE_PROMOTION_JOB_KIND}:{target_revision}"),
+                target_revision,
+                target_watermark: snapshot.frontier(),
+                target_generation: snapshot.frontier().max(1),
+                kind: PROCEDURE_PROMOTION_JOB_KIND.into(),
+                algorithm_revision: PROCEDURE_PROMOTION_JOB_KIND.into(),
+                model_id: None,
+                priority: 0,
+                state: JobStatus::Queued,
+                attempt: 1,
+                backoff_until_us: None,
+                config_hash: self.runtime.effective_config_hash,
+                budget: procedure_promotion_budget(),
+                terminal: None,
+                lease_until_us: None,
+            };
+            batch.push_job(view, job, now, false);
         }
-        let covered = view
-            .jobs
-            .iter()
-            .filter(|job| {
-                job.kind == "semantic_synthesis_v1"
-                    && self
-                        .synthesis
-                        .job_identity_is_current(job, self.runtime.effective_config_hash)
-                    && (!matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-                        || self.synthesis.job_is_current(
-                            job,
-                            self.runtime.effective_config_hash,
-                            &synthesis_budget,
-                        ))
-            })
-            .map(|job| {
-                (
-                    job.idempotency_key.clone(),
-                    job.target_generation,
-                    job.config_hash,
-                )
-            })
-            .collect();
+        Ok(())
+    }
+
+    fn plan_projection_jobs(
+        &self,
+        view: &mut RuntimeSchedulerView,
+        batch: &mut JobPlanBatch,
+        now: i64,
+    ) {
         let covered_projections = view
             .jobs
             .iter()
             .filter(|job| job.kind == "objects_projection")
             .map(|job| (job.idempotency_key.clone(), job.target_watermark))
             .collect::<BTreeSet<_>>();
-        let projection_jobs = view
+        let jobs = view
             .dirty
             .iter()
             .filter(|dirty| dirty.target_kind == DirtyTargetKind::ObjectsProjection)
@@ -1290,40 +1387,19 @@ impl BackgroundScheduler {
                 lease_until_us: None,
             })
             .collect::<Vec<_>>();
-        if !projection_jobs.is_empty() {
-            let occurred_at_us = now_us()?;
-            let events = projection_jobs
-                .into_iter()
-                .map(|job| {
-                    JournalEventDraft::runtime(
-                        occurred_at_us,
-                        job.config_hash,
-                        job.algorithm_revision.clone(),
-                        JournalPayload::JobState(job),
-                    )
-                })
-                .collect();
-            let command = JournalCommand::new(CommandId::new_v7(), events)
-                .map_err(|_| BackgroundSchedulerError::Store)?;
-            match self
-                .writer
-                .commit_if_frontier(command, occurred_at_us, snapshot.frontier())
-                .await
-            {
-                Ok(_) => {
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
-                    view =
-                        RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
-                            .map_err(|_| BackgroundSchedulerError::Store)?;
-                }
-                Err(WriterActorError::StaleFrontier) => retryable = true,
-                Err(error) => return Err(map_writer(error)),
-            }
+        for job in jobs {
+            batch.push_job(view, job, now, false);
         }
+    }
+
+    async fn plan_capture_jobs(
+        &self,
+        snapshot: &CurrentFacts,
+        view: &mut RuntimeSchedulerView,
+        report: Option<&CodexCapabilities>,
+        batch: &mut JobPlanBatch,
+        now: i64,
+    ) -> Result<bool, BackgroundSchedulerError> {
         let mut capture_candidates = BTreeMap::new();
         for dirty in view.dirty.iter().filter(|dirty| {
             matches!(
@@ -1341,14 +1417,10 @@ impl BackgroundScheduler {
                 capture_candidates.insert(dirty.target_id.clone(), dirty.clone());
             }
         }
-        let report = self.report.read().await.clone();
         let capture_candidates = {
             let current_manifest = report
-                .as_ref()
                 .filter(|report| report.validate().is_ok())
                 .map(|report| report.adapter_manifest_id.as_str());
-            // The representative dirty kind is not the complete set: reconciliation
-            // may already be covered while physical normalization still needs work.
             let physical_targets = view
                 .dirty
                 .iter()
@@ -1367,19 +1439,15 @@ impl BackgroundScheduler {
             capture_candidates
                 .into_values()
                 .filter(|dirty| {
-                    !capture_target_covered(&view, dirty, self.runtime.effective_config_hash)
+                    !capture_target_covered(view, dirty, self.runtime.effective_config_hash)
                 })
                 .map(|dirty| {
-                    SourceObservationId::from_str(&dirty.target_id)
+                    let observation_id = SourceObservationId::from_str(&dirty.target_id)
                         .map_err(|_| BackgroundSchedulerError::Store)?;
-                    // Retirement of an existing active tuple must not depend on
-                    // having a report that can admit a replacement job.
                     if active_capture_targets.contains(dirty.target_id.as_str()) {
                         return Ok(Some(dirty.target_id));
                     }
                     let physical = physical_targets.contains(dirty.target_id.as_str());
-                    let observation_id = SourceObservationId::from_str(&dirty.target_id)
-                        .map_err(|_| BackgroundSchedulerError::Store)?;
                     let (observation, _) = snapshot
                         .source_observation(observation_id)
                         .ok_or(BackgroundSchedulerError::Store)?;
@@ -1393,7 +1461,7 @@ impl BackgroundScheduler {
                         .validate()
                         .map_err(|_| BackgroundSchedulerError::Store)?;
                     let weak_import = is_verified_importer_weak_normalization(
-                        &snapshot,
+                        snapshot,
                         dirty.target_kind,
                         &dirty.target_id,
                     );
@@ -1403,8 +1471,6 @@ impl BackgroundScheduler {
                     if current_manifest.is_none() && !native_physical && !weak_import {
                         return Ok(None);
                     }
-                    // The primary receipt is only a necessary admission condition;
-                    // the complete dependency manifest check below remains authoritative.
                     Ok(
                         (weak_import || current_manifest == Some(manifest) || native_physical)
                             .then_some(dirty.target_id),
@@ -1426,7 +1492,6 @@ impl BackgroundScheduler {
                 SourceObservationId::from_str(target).map_err(|_| BackgroundSchedulerError::Store)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        retryable |= capture_page_incomplete;
         let mut capture_items = BTreeMap::new();
         for chunk in probed.chunks(16) {
             let frontier = snapshot
@@ -1444,7 +1509,6 @@ impl BackgroundScheduler {
                 }
             }
         }
-        let occurred_at_us = now_us()?;
         let mut capture_jobs = Vec::new();
         for item in capture_items.into_values() {
             let kind = match item.target_kind {
@@ -1515,10 +1579,10 @@ impl BackgroundScheduler {
                 .any(|job| matching(job) && !capture_stale_retry(job));
             if covered
                 || (!is_verified_importer_weak_normalization(
-                    &snapshot,
+                    snapshot,
                     item.target_kind,
                     &item.target_id,
-                ) && resolve_capture_manifests(&item, report.as_ref(), &self.runtime).is_none())
+                ) && resolve_capture_manifests(&item, report, &self.runtime).is_none())
             {
                 continue;
             }
@@ -1527,8 +1591,6 @@ impl BackgroundScheduler {
                 .iter()
                 .find(|job| matching(job) && capture_stale_retry(job))
             {
-                // A failed optimistic write did not consume this input. Retry
-                // the existing durable job, not a new identity/global-frontier tuple.
                 let mut retry = previous.clone();
                 retry.state = JobStatus::Queued;
                 retry.attempt = retry
@@ -1537,8 +1599,7 @@ impl BackgroundScheduler {
                     .ok_or(BackgroundSchedulerError::Store)?;
                 retry.terminal = None;
                 retry.lease_until_us = None;
-                retry.backoff_until_us =
-                    Some(occurred_at_us.saturating_add(RETRY_DELAY.as_micros() as i64));
+                retry.backoff_until_us = Some(now.saturating_add(RETRY_DELAY.as_micros() as i64));
                 capture_jobs.push(retry);
                 continue;
             }
@@ -1561,67 +1622,48 @@ impl BackgroundScheduler {
                 lease_until_us: None,
             });
         }
-        if !capture_jobs.is_empty() {
-            let events = capture_jobs
-                .into_iter()
-                .map(|job| {
-                    JournalEventDraft::runtime(
-                        occurred_at_us,
-                        job.config_hash,
-                        job.algorithm_revision.clone(),
-                        JournalPayload::JobState(job),
-                    )
-                })
-                .collect();
-            let command = JournalCommand::new(CommandId::new_v7(), events)
-                .map_err(|_| BackgroundSchedulerError::Store)?;
-            match self
-                .writer
-                .commit_if_frontier(command, occurred_at_us, snapshot.frontier())
-                .await
-            {
-                Ok(_) => {
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
-                    view =
-                        RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
-                            .map_err(|_| BackgroundSchedulerError::Store)?;
-                }
-                Err(WriterActorError::StaleFrontier) => {
-                    self.capture_cursor.lock().await.rescan_pending = true;
-                    retryable = true;
-                }
-                Err(error) => return Err(map_writer(error)),
-            }
+        for job in capture_jobs {
+            batch.touched_capture = true;
+            batch.push_job(view, job, now, false);
         }
-        let mut idle = SynthesisIdle::default();
-        idle.refresh(&snapshot, &view)?;
-        if optional_allowed && self.dreaming.idle_enabled {
-            let ready = idle.ready_episode_ids(&self.dreaming, now_us()?).collect();
-            let checkpoint = crate::segmentation::advance_idle_checkpoints(
-                &self.writer,
-                &snapshot,
-                &self.runtime,
-                ready,
-            )
-            .await?;
-            retryable |= checkpoint.retryable;
-            completed += checkpoint.completed;
-            if checkpoint.completed != 0 {
-                snapshot = self
-                    .writer
-                    .project_current(true)
-                    .await
-                    .map_err(map_writer)?;
-                view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
-                    .map_err(|_| BackgroundSchedulerError::Store)?;
-                idle.refresh(&snapshot, &view)?;
-            }
-        }
-        let selection_time = now_us()?;
+        Ok(capture_page_incomplete)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_synthesis_jobs(
+        &self,
+        snapshot: &CurrentFacts,
+        view: &mut RuntimeSchedulerView,
+        idle: &SynthesisIdle,
+        synthesis_budget: &JobBudget,
+        report: Option<&CodexCapabilities>,
+        max_synthesis_wall_time: Duration,
+        selection_time: i64,
+        batch: &mut JobPlanBatch,
+    ) -> Result<(), BackgroundSchedulerError> {
+        let covered = view
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.kind == "semantic_synthesis_v1"
+                    && self
+                        .synthesis
+                        .job_identity_is_current(job, self.runtime.effective_config_hash)
+                    && (!matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                        || self.synthesis.job_is_current(
+                            job,
+                            self.runtime.effective_config_hash,
+                            synthesis_budget,
+                        ))
+            })
+            .map(|job| {
+                (
+                    job.idempotency_key.clone(),
+                    job.target_generation,
+                    job.config_hash,
+                )
+            })
+            .collect();
         let mut synthesis_candidates = if self.dreaming.max_llm_tasks_per_run == 0 {
             Vec::new()
         } else {
@@ -1635,13 +1677,12 @@ impl BackgroundScheduler {
                     max_synthesis_wall_time,
                 )
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-            let report = self.report.read().await.clone();
             let sources = self
                 .synthesis
                 .durable_source_jobs(
-                    &snapshot,
+                    snapshot,
                     &self.writer,
-                    report.as_ref(),
+                    report,
                     self.runtime.effective_config_hash,
                     PER_LANE_LIMIT,
                     max_synthesis_wall_time,
@@ -1681,7 +1722,7 @@ impl BackgroundScheduler {
         if self.dreaming.idle_enabled && self.dreaming.max_llm_tasks_per_run != 0 {
             synthesis_candidates.extend(
                 crate::jobs::procedure::jobs(
-                    &snapshot,
+                    snapshot,
                     &self.synthesis,
                     self.runtime.effective_config_hash,
                     max_synthesis_wall_time,
@@ -1689,15 +1730,14 @@ impl BackgroundScheduler {
                 )
                 .map_err(|_| BackgroundSchedulerError::Store)?,
             );
-            let report = self.report.read().await.clone();
             synthesis_candidates.extend(
                 crate::jobs::procedure::source_jobs(
-                    &snapshot,
+                    snapshot,
                     &self.synthesis,
                     self.runtime.effective_config_hash,
                     max_synthesis_wall_time,
                     PER_LANE_LIMIT,
-                    (&self.writer, report.as_ref()),
+                    (&self.writer, report),
                     |source| {
                         idle.source_delay(
                             source.repository_id,
@@ -1720,14 +1760,14 @@ impl BackgroundScheduler {
             synthesis_candidates.extend(
                 crate::segmentation::refinement::jobs(
                     &self.writer,
-                    &snapshot,
+                    snapshot,
                     idle.episodes.values().filter(|episode| {
                         idle.delay(episode, &self.dreaming, selection_time)
                             .is_some_and(|delay| delay.is_zero())
                     }),
                     &self.synthesis,
                     &self.runtime,
-                    &view,
+                    view,
                     max_synthesis_wall_time,
                     selection_time,
                     PER_LANE_LIMIT,
@@ -1735,110 +1775,10 @@ impl BackgroundScheduler {
                 .await?,
             );
         }
-        if !synthesis_candidates.is_empty() {
-            let occurred_at_us = now_us()?;
-            let events = synthesis_candidates
-                .into_iter()
-                .map(|job| JournalEventDraft {
-                    occurred_at_us,
-                    source_kind: SourceKind::System,
-                    scope: EventScope::default(),
-                    causation_id: None,
-                    correlation_id: None,
-                    effective_config_hash: job.config_hash,
-                    algorithm_revision: job.algorithm_revision.clone(),
-                    payload: JournalPayload::JobState(job),
-                })
-                .collect();
-            let command = JournalCommand::new(CommandId::new_v7(), events)
-                .map_err(|_| BackgroundSchedulerError::Store)?;
-            match self
-                .writer
-                .commit_if_frontier(command, occurred_at_us, snapshot.frontier())
-                .await
-            {
-                Ok(_) => {
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
-                    view =
-                        RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
-                            .map_err(|_| BackgroundSchedulerError::Store)?;
-                    idle.refresh(&snapshot, &view)?;
-                }
-                Err(WriterActorError::StaleFrontier) => retryable = true,
-                Err(error) => return Err(map_writer(error)),
-            }
+        for job in synthesis_candidates {
+            batch.push_job(view, job, selection_time, false);
         }
-        let selected = idle.select(
-            &snapshot,
-            &view,
-            capture_state,
-            ordinary_pending,
-            &self.dreaming,
-            selection_time,
-        )?;
-        let paused_optional_pending = view.jobs.iter().any(|job| {
-            matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-                && matches!(
-                    job.kind.as_str(),
-                    "physical_normalization"
-                        | "session_import_v1"
-                        | "semantic_synthesis_v1"
-                        | crate::jobs::procedure::KIND
-                        | crate::segmentation::refinement::KIND
-                        | PROCEDURE_PROMOTION_JOB_KIND
-                        | PROCEDURE_USAGE_JOB_KIND
-                        | evertrace_store::REPOSITORY_SCOPE_PURGE_JOB_KIND
-                )
-        });
-        retryable |= self.dreaming.max_llm_tasks_per_run != 0
-            && selected
-                .iter()
-                .any(|selected| selected.lane == BackgroundLane::Synthesis);
-        retryable |= !optional_allowed && paused_optional_pending;
-        // An empty selection cannot claim or execute work after this point, so
-        // this round's current view and idle facts remain valid for its sleep.
-        // Appends that change these runtime or idle facts notify `durable`,
-        // which `run` observes before this deadline can be used.
-        let next_wake_at = if selected.is_empty() {
-            let dreaming = self.dreaming_for_wake().await?;
-            let wake_at = tokio::time::Instant::now();
-            let wake_now = now_us()?;
-            Some(
-                self.next_wake_from_current(&view, &idle, &dreaming, retryable, wake_at, wake_now)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let progress = BackgroundProgress {
-            completed,
-            retryable,
-        };
-        if selected.is_empty() {
-            return Ok(RunOnceOutcome {
-                progress,
-                next_wake_at,
-            });
-        }
-        drop(snapshot);
-        drop(view);
-        // Keep the claimed-job futures out of the planning frame. No task outlives this round.
-        let progress = Box::pin(self.dispatch_selected(
-            &selected,
-            &mut idle,
-            optional_allowed,
-            max_synthesis_wall_time,
-            progress,
-        ))
-        .await?;
-        Ok(RunOnceOutcome {
-            progress,
-            next_wake_at,
-        })
+        Ok(())
     }
 
     async fn dispatch_selected(

@@ -13,6 +13,7 @@ pub mod optimize;
 pub mod projections;
 pub mod purge;
 pub mod query;
+mod read_ops;
 pub mod relations;
 pub mod repository;
 pub mod restore;

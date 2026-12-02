@@ -243,7 +243,11 @@ const SELECT_ROUTE_SCOPE_OBJECTS: &str = concat!(
     "ORDER BY row_id"
 );
 
-const SELECT_RELATION_ROWS: &str = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation FROM relation_rows ORDER BY row_id";
+const SELECT_RELATION_ROWS: &str = concat!(
+    "SELECT row_id, relation_kind, source_id, target_id, ",
+    "source_event_seq, projection_generation ",
+    "FROM relation_rows ORDER BY row_id"
+);
 
 /// The closed object_kind set ordinary Search needs for its route closure.
 /// These are the same values the previous native predicate used; the query is
@@ -609,22 +613,7 @@ impl SqliteState {
         &self,
         read: impl FnOnce(&mut JournalTimeReader<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare("SELECT occurred_at_us, ingested_at_us FROM journal_events WHERE seq=?1")
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            read(&mut |seq| {
-                if std::time::Instant::now() >= deadline {
-                    return Err(StoreError::Projection);
-                }
-                statement
-                    .query_row(params![seq.to_be_bytes().as_slice()], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .map_err(|_| StoreError::StoreCorrupt)
-            })
-        })
+        self.with_connection(|connection| read_with_memory_journal_times(connection, read))
     }
 
     /// Exact product companions of one admitted checkpoint; never a scan by Episode or time.
@@ -632,44 +621,12 @@ impl SqliteState {
         &self,
         seq: u64,
     ) -> Result<Vec<evertrace_domain::revision::RevisionId>, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(
-                    "SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 65536
-                            THEN json_extract(payload_json, '$.value.revision.revision_id') END
-                     FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
-                         WHERE seq=?1 AND event_type='work_checkpoint_recorded_v1')
-                       AND event_type='work_artifact_recorded_v1' AND algorithm_revision='tool_request_v1'
-                     ORDER BY ordinal LIMIT 3",
-                )
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let rows = statement
-                .query_map(params![seq.to_be_bytes().as_slice()], |row| row.get::<_, String>(0))
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let revisions = rows
-                .map(|row| row.map_err(|_| StoreError::StoreCorrupt)?.parse().map_err(|_| StoreError::StoreCorrupt))
-                .collect::<Result<Vec<_>, _>>()?;
-            // The current checkpoint producer may save only the left and right original requests.
-            if revisions.len() > 2 {
-                return Err(StoreError::StoreCorrupt);
-            }
-            Ok(revisions)
-        })
+        self.with_connection(|connection| read_checkpoint_tool_revisions(connection, seq))
     }
 
     /// Resolve the admission boundary for a record with same-command dependencies.
     pub(crate) fn admission_command_end(&self, seq: u64) -> Result<u64, StoreError> {
-        self.with_connection(|connection| {
-            let end: Vec<u8> = connection.query_row(
-                "SELECT seq FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
-                     WHERE seq=?1 AND event_type IN ('attempt_recorded_v1',
-                         'result_evidence_recorded_v1','segmentation_correction_recorded_v1','operation_derived_v1',
-                         'execution_lane_recorded_v1','capture_receipt_recorded_v1','procedure_negative_evidence_recorded_v1'))
-                 ORDER BY ordinal DESC LIMIT 1",
-                [seq.to_be_bytes().as_slice()], |row| row.get(0),
-            ).map_err(|_| StoreError::StoreCorrupt)?;
-            seq_from_blob(&end)
-        })
+        self.with_connection(|connection| read_admission_command_end(connection, seq))
     }
 
     /// The admitting evidence command contains exactly one observation, regardless of event order.
@@ -710,19 +667,7 @@ impl SqliteState {
         &self,
         command_id: CommandId,
     ) -> Result<Vec<JournalRow>, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(SELECT_COMMAND_ROWS)
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut queried = statement
-                .query(params![command_id.to_string()])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut rows = Vec::new();
-            while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-                rows.push(journal_row_from_sql(sql_row)?);
-            }
-            Ok(rows)
-        })
+        self.with_connection(|connection| read_committed_rows(connection, command_id))
     }
 
     /// On-demand immutable revision lookup without a resident history map.
@@ -734,95 +679,15 @@ impl SqliteState {
         cancelled: &Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
     ) -> Result<evertrace_domain::query::MetadataReadOutcome<Option<JournalRow>>, StoreError> {
-        use evertrace_domain::query::MetadataReadOutcome as O;
         self.with_connection(|connection| {
-            let stop = Arc::clone(cancelled);
-            connection
-                .progress_handler(1000, Some(move || {
-                    stop.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline
-                }))
-                .map_err(|_| StoreError::Io)?;
-            let result = (|| {
-                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(StoreError::Io);
-                }
-                // The admitted payload owns revision identity, not the empty logical journal envelope columns.
-                let events = if recall_need.is_some() {
-                    ["recall_ledger_recorded_v1"; 2]
-                } else if evertrace_domain::query::parse_worktree_revision(revision).is_some() {
-                    ["worktree_instance_recorded_v1"; 2]
-                } else if evertrace_domain::query::parse_transition_revision(revision).is_some() {
-                    ["worktree_transition_recorded_v1"; 2]
-                } else {
-                    ["task_recorded_v1", "workstream_recorded_v1"]
-                };
-                let mut statement = connection.prepare(
-                    "SELECT seq, length(CAST(payload_json AS BLOB)), content_hash FROM journal_events \
-                     WHERE seq <= ?2 AND event_type IN (?5,?6) AND \
-                     CASE WHEN length(CAST(payload_json AS BLOB)) > ?3 THEN 1 ELSE \
-                       CASE WHEN event_type='worktree_instance_recorded_v1' THEN \
-                         json_extract(payload_json,'$.value.worktree_instance_id') || '@' || \
-                         json_extract(payload_json,'$.value.worktree_revision') \
-                       WHEN event_type='worktree_transition_recorded_v1' THEN \
-                         json_extract(payload_json,'$.value.worktree_transition_id') || '@' || \
-                         json_extract(payload_json,'$.value.transition_revision') \
-                       WHEN event_type='recall_ledger_recorded_v1' THEN \
-                         CASE WHEN json_extract(payload_json,'$.value.need.recall_need_id') = ?7 \
-                         THEN json_extract(payload_json,'$.value.need.revision_id') END \
-                       ELSE json_extract(payload_json,'$.value.revision_id') END = ?1 \
-                     END ORDER BY seq LIMIT ?4"
-                ).map_err(|_| StoreError::StoreCorrupt)?;
-                let mut queried = statement.query(params![
-                    revision, frontier.to_be_bytes().as_slice(), i64::try_from(crate::projections::READ_DEPENDENCY_BYTES)
-                        .map_err(|_| StoreError::StoreCorrupt)?,
-                    i64::try_from(crate::projections::READ_DEPENDENCY_LIMIT + 1).map_err(|_| StoreError::StoreCorrupt)?,
-                    events[0], events[1], recall_need.map(|id| id.to_string())
-                ]).map_err(|_| StoreError::StoreCorrupt)?;
-                let mut selected: Option<(u64, Vec<u8>)> = None;
-                let mut matches = 0;
-                while let Some(row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err(StoreError::Io);
-                    }
-                    let bytes = u64::try_from(sql_value::<i64>(row, 1)?).map_err(|_| StoreError::StoreCorrupt)?;
-                    if bytes > crate::projections::READ_DEPENDENCY_BYTES {
-                        return Ok(O::TooLarge);
-                    }
-                    matches += 1;
-                    if matches > crate::projections::READ_DEPENDENCY_LIMIT {
-                        return Ok(O::TooLarge);
-                    }
-                    let seq: Vec<u8> = sql_value(row, 0)?;
-                    let hash: Vec<u8> = sql_value(row, 2)?;
-                    if hash.len() != 32 || selected.as_ref().is_some_and(|(_, previous)| *previous != hash) {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    // Admission permits equivalent fact replays; retain the earliest canonical event, like the current map.
-                    if selected.is_none() {
-                        selected = Some((seq_from_blob(&seq)?, hash));
-                    }
-                }
-                let Some((seq, _)) = selected else { return Ok(O::Page(Box::new(None))); };
-                let mut exact = connection.prepare(SELECT_ROWS_PAGE).map_err(|_| StoreError::StoreCorrupt)?;
-                let mut queried = exact.query(params![
-                    seq.checked_sub(1).ok_or(StoreError::StoreCorrupt)?.to_be_bytes().as_slice(),
-                    seq.to_be_bytes().as_slice()
-                ]).map_err(|_| StoreError::StoreCorrupt)?;
-                let row = journal_row_from_sql(queried.next().map_err(|_| StoreError::StoreCorrupt)?
-                    .ok_or(StoreError::StoreCorrupt)?)?;
-                if queried.next().map_err(|_| StoreError::StoreCorrupt)?.is_some() {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                Ok(O::Page(Box::new(Some(row))))
-            })();
-            connection.progress_handler(0, None::<fn() -> bool>).map_err(|_| StoreError::StoreCorrupt)?;
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                Err(StoreError::Io)
-            } else if std::time::Instant::now() >= deadline {
-                Ok(O::TooLarge)
-            } else {
-                result
-            }
+            read_historical_revision(
+                connection,
+                revision,
+                recall_need,
+                frontier,
+                cancelled,
+                deadline,
+            )
         })
     }
 
@@ -1121,36 +986,7 @@ impl SqliteState {
         kind: evertrace_domain::query::CompiledProjectionKind,
         after: &str,
     ) -> Result<Vec<ObjectRow>, StoreError> {
-        use evertrace_domain::query::CompiledProjectionKind as K;
-        // Bound the existing row-id index to this namespace, not all source rows.
-        // Canonical prefixes end with ASCII ':'; ';' is its exclusive successor.
-        let (start, end) = match kind {
-            K::Wiki => ("projection:wiki:", "projection:wiki;"),
-            K::Core => ("projection:core:", "projection:core;"),
-        };
-        self.projection_object_page(kind.object_kind(), after.max(start), end, 64)
-    }
-
-    fn projection_object_page(
-        &self,
-        kind: &str,
-        after: &str,
-        end: &str,
-        limit: u16,
-    ) -> Result<Vec<ObjectRow>, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(SELECT_PROJECTION_OBJECTS)
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut queried = statement
-                .query(rusqlite::params![kind, after, end, limit])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut rows = Vec::new();
-            while let Some(row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-                rows.push(object_row_from_sql(row)?);
-            }
-            Ok(rows)
-        })
+        self.with_connection(|connection| read_compiled_object_page(connection, kind, after))
     }
 
     pub(crate) fn object_row(&self, reference: &str) -> Result<Option<ObjectRow>, StoreError> {
@@ -1196,26 +1032,7 @@ impl SqliteState {
     }
 
     pub(crate) fn rows_until(&self, frontier: u64) -> Result<Vec<JournalRow>, StoreError> {
-        self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(
-                    "SELECT seq, event_id, command_id, command_hash, ordinal, \
-                     command_event_count, event_type, record_class, project_id, repository_id, \
-                     worktree_id, task_id, workstream_id, session_id, execution_lane_id, \
-                     occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
-                     content_hash, causation_id, correlation_id, effective_config_hash, \
-                     algorithm_revision FROM journal_events WHERE seq <= ?1 ORDER BY seq",
-                )
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut queried = statement
-                .query(params![frontier.to_be_bytes().as_slice()])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut rows = Vec::new();
-            while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-                rows.push(journal_row_from_sql(sql_row)?);
-            }
-            Ok(rows)
-        })
+        self.with_connection(|connection| read_rows_until(connection, frontier))
     }
 
     /// The real production consumer of a filtered objects read: ordinary
@@ -1308,14 +1125,7 @@ impl SqliteState {
     }
 
     pub(crate) fn search_fts_matches_rows(&self) -> Result<bool, StoreError> {
-        self.with_connection(|connection| {
-            if !search_fts_present_ro(connection)? {
-                return Ok(false);
-            }
-            let search_count = table_row_count(connection, "search_rows")?;
-            let fts_count = table_row_count(connection, "search_fts")?;
-            Ok(search_count == fts_count)
-        })
+        self.with_connection(read_search_fts_matches_rows)
     }
 
     pub(crate) fn optimize_database(&self) -> Result<(), StoreError> {
@@ -2253,7 +2063,285 @@ pub(crate) fn read_all_rows(connection: &Connection) -> Result<Vec<JournalRow>, 
     Ok(rows)
 }
 
-fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>, StoreError> {
+pub(crate) fn read_search_fts_matches_rows(connection: &Connection) -> Result<bool, StoreError> {
+    if !search_fts_present_ro(connection)? {
+        return Ok(false);
+    }
+    let search_count = table_row_count(connection, "search_rows")?;
+    let fts_count = table_row_count(connection, "search_fts")?;
+    Ok(search_count == fts_count)
+}
+
+pub(crate) fn read_with_memory_journal_times<T>(
+    connection: &Connection,
+    read: impl FnOnce(&mut JournalTimeReader<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT occurred_at_us, ingested_at_us FROM journal_events WHERE seq=?1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    read(&mut |seq| {
+        if std::time::Instant::now() >= deadline {
+            return Err(StoreError::Projection);
+        }
+        statement
+            .query_row(params![seq.to_be_bytes().as_slice()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|_| StoreError::StoreCorrupt)
+    })
+}
+
+pub(crate) fn read_checkpoint_tool_revisions(
+    connection: &Connection,
+    seq: u64,
+) -> Result<Vec<evertrace_domain::revision::RevisionId>, StoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 65536
+                    THEN json_extract(payload_json, '$.value.revision.revision_id') END
+             FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
+                 WHERE seq=?1 AND event_type='work_checkpoint_recorded_v1')
+               AND event_type='work_artifact_recorded_v1' AND algorithm_revision='tool_request_v1'
+             ORDER BY ordinal LIMIT 3",
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let rows = statement
+        .query_map(params![seq.to_be_bytes().as_slice()], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let revisions = rows
+        .map(|row| {
+            row.map_err(|_| StoreError::StoreCorrupt)?
+                .parse()
+                .map_err(|_| StoreError::StoreCorrupt)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if revisions.len() > 2 {
+        return Err(StoreError::StoreCorrupt);
+    }
+    Ok(revisions)
+}
+
+pub(crate) fn read_admission_command_end(
+    connection: &Connection,
+    seq: u64,
+) -> Result<u64, StoreError> {
+    let end: Vec<u8> = connection
+        .query_row(
+            "SELECT seq FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
+                 WHERE seq=?1 AND event_type IN ('attempt_recorded_v1',
+                     'result_evidence_recorded_v1','segmentation_correction_recorded_v1','operation_derived_v1',
+                     'execution_lane_recorded_v1','capture_receipt_recorded_v1','procedure_negative_evidence_recorded_v1'))
+             ORDER BY ordinal DESC LIMIT 1",
+            [seq.to_be_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    seq_from_blob(&end)
+}
+
+pub(crate) fn read_committed_rows(
+    connection: &Connection,
+    command_id: CommandId,
+) -> Result<Vec<JournalRow>, StoreError> {
+    let mut statement = connection
+        .prepare(SELECT_COMMAND_ROWS)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut queried = statement
+        .query(params![command_id.to_string()])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = Vec::new();
+    while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+        rows.push(journal_row_from_sql(sql_row)?);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn read_rows_until(
+    connection: &Connection,
+    frontier: u64,
+) -> Result<Vec<JournalRow>, StoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT seq, event_id, command_id, command_hash, ordinal, \
+             command_event_count, event_type, record_class, project_id, repository_id, \
+             worktree_id, task_id, workstream_id, session_id, execution_lane_id, \
+             occurred_at_us, ingested_at_us, source_kind, payload_schema, payload_json, \
+             content_hash, causation_id, correlation_id, effective_config_hash, \
+             algorithm_revision FROM journal_events WHERE seq <= ?1 ORDER BY seq",
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut queried = statement
+        .query(params![frontier.to_be_bytes().as_slice()])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = Vec::new();
+    while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+        rows.push(journal_row_from_sql(sql_row)?);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn read_compiled_object_page(
+    connection: &Connection,
+    kind: evertrace_domain::query::CompiledProjectionKind,
+    after: &str,
+) -> Result<Vec<ObjectRow>, StoreError> {
+    use evertrace_domain::query::CompiledProjectionKind as K;
+    let (start, end) = match kind {
+        K::Wiki => ("projection:wiki:", "projection:wiki;"),
+        K::Core => ("projection:core:", "projection:core;"),
+    };
+    let mut statement = connection
+        .prepare(SELECT_PROJECTION_OBJECTS)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut queried = statement
+        .query(rusqlite::params![
+            kind.object_kind(),
+            after.max(start),
+            end,
+            64_u16
+        ])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = Vec::new();
+    while let Some(row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+        rows.push(object_row_from_sql(row)?);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn read_historical_revision(
+    connection: &Connection,
+    revision: &str,
+    recall_need: Option<evertrace_domain::ids::RecallNeedId>,
+    frontier: u64,
+    cancelled: &Arc<std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> Result<evertrace_domain::query::MetadataReadOutcome<Option<JournalRow>>, StoreError> {
+    use evertrace_domain::query::MetadataReadOutcome as O;
+    let stop = Arc::clone(cancelled);
+    connection
+        .progress_handler(
+            1000,
+            Some(move || stop.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline),
+        )
+        .map_err(|_| StoreError::Io)?;
+    let result = (|| {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StoreError::Io);
+        }
+        let events = if recall_need.is_some() {
+            ["recall_ledger_recorded_v1"; 2]
+        } else if evertrace_domain::query::parse_worktree_revision(revision).is_some() {
+            ["worktree_instance_recorded_v1"; 2]
+        } else if evertrace_domain::query::parse_transition_revision(revision).is_some() {
+            ["worktree_transition_recorded_v1"; 2]
+        } else {
+            ["task_recorded_v1", "workstream_recorded_v1"]
+        };
+        let mut statement = connection
+            .prepare(
+                "SELECT seq, length(CAST(payload_json AS BLOB)), content_hash FROM journal_events \
+                 WHERE seq <= ?2 AND event_type IN (?5,?6) AND \
+                 CASE WHEN length(CAST(payload_json AS BLOB)) > ?3 THEN 1 ELSE \
+                   CASE WHEN event_type='worktree_instance_recorded_v1' THEN \
+                     json_extract(payload_json,'$.value.worktree_instance_id') || '@' || \
+                     json_extract(payload_json,'$.value.worktree_revision') \
+                   WHEN event_type='worktree_transition_recorded_v1' THEN \
+                     json_extract(payload_json,'$.value.worktree_transition_id') || '@' || \
+                     json_extract(payload_json,'$.value.transition_revision') \
+                   WHEN event_type='recall_ledger_recorded_v1' THEN \
+                     CASE WHEN json_extract(payload_json,'$.value.need.recall_need_id') = ?7 \
+                     THEN json_extract(payload_json,'$.value.need.revision_id') END \
+                   ELSE json_extract(payload_json,'$.value.revision_id') END = ?1 \
+                 END ORDER BY seq LIMIT ?4",
+            )
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let mut queried = statement
+            .query(params![
+                revision,
+                frontier.to_be_bytes().as_slice(),
+                i64::try_from(crate::projections::READ_DEPENDENCY_BYTES)
+                    .map_err(|_| StoreError::StoreCorrupt)?,
+                i64::try_from(crate::projections::READ_DEPENDENCY_LIMIT + 1)
+                    .map_err(|_| StoreError::StoreCorrupt)?,
+                events[0],
+                events[1],
+                recall_need.map(|id| id.to_string())
+            ])
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let mut selected: Option<(u64, Vec<u8>)> = None;
+        let mut matches = 0;
+        while let Some(row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(StoreError::Io);
+            }
+            let bytes =
+                u64::try_from(sql_value::<i64>(row, 1)?).map_err(|_| StoreError::StoreCorrupt)?;
+            if bytes > crate::projections::READ_DEPENDENCY_BYTES {
+                return Ok(O::TooLarge);
+            }
+            matches += 1;
+            if matches > crate::projections::READ_DEPENDENCY_LIMIT {
+                return Ok(O::TooLarge);
+            }
+            let seq: Vec<u8> = sql_value(row, 0)?;
+            let hash: Vec<u8> = sql_value(row, 2)?;
+            if hash.len() != 32
+                || selected
+                    .as_ref()
+                    .is_some_and(|(_, previous)| *previous != hash)
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+            if selected.is_none() {
+                selected = Some((seq_from_blob(&seq)?, hash));
+            }
+        }
+        let Some((seq, _)) = selected else {
+            return Ok(O::Page(Box::new(None)));
+        };
+        let mut exact = connection
+            .prepare(SELECT_ROWS_PAGE)
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let mut queried = exact
+            .query(params![
+                seq.checked_sub(1)
+                    .ok_or(StoreError::StoreCorrupt)?
+                    .to_be_bytes()
+                    .as_slice(),
+                seq.to_be_bytes().as_slice()
+            ])
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let row = journal_row_from_sql(
+            queried
+                .next()
+                .map_err(|_| StoreError::StoreCorrupt)?
+                .ok_or(StoreError::StoreCorrupt)?,
+        )?;
+        if queried
+            .next()
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .is_some()
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        Ok(O::Page(Box::new(Some(row))))
+    })();
+    connection
+        .progress_handler(0, None::<fn() -> bool>)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(StoreError::Io)
+    } else if std::time::Instant::now() >= deadline {
+        Ok(O::TooLarge)
+    } else {
+        result
+    }
+}
+
+pub(crate) fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>, StoreError> {
     read_object_rows_query(connection, SELECT_OBJECT_ROWS, || Ok(()))
 }
 
@@ -3828,7 +3916,14 @@ mod tests {
         let external = Connection::open(database_path(&data_dir)).unwrap();
         external
             .execute(
-                "INSERT INTO journal_events (seq, event_id, command_id, command_hash, ordinal, command_event_count, event_type, record_class, source_kind, occurred_at_us, ingested_at_us, payload_schema, payload_json, content_hash, effective_config_hash, algorithm_revision) VALUES (?1, ?2, ?3, ?4, 0, 1, 't', 'runtime', 'runtime', 0, 0, 1, '{}', ?5, ?6, 'x')",
+                concat!(
+                    "INSERT INTO journal_events (seq, event_id, command_id, command_hash, ",
+                    "ordinal, command_event_count, event_type, record_class, source_kind, ",
+                    "occurred_at_us, ingested_at_us, payload_schema, payload_json, ",
+                    "content_hash, effective_config_hash, algorithm_revision) ",
+                    "VALUES (?1, ?2, ?3, ?4, 0, 1, 't', 'runtime', 'runtime', 0, 0, 1, ",
+                    "'{}', ?5, ?6, 'x')"
+                ),
                 params![
                     99_u64.to_be_bytes().as_slice(),
                     "external-event",
