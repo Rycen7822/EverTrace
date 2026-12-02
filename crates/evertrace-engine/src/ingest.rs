@@ -26,6 +26,15 @@ const MAX_SEGMENTS_PER_DRAIN: usize = 16;
 const MAX_SELECTED_OBSERVATIONS: usize = 256;
 const CONFIRMED_PREFIX_TAG: &str = "session_import_confirmed_prefix";
 
+fn idle_poll_delay_ms(idle_polls: u8) -> u64 {
+    match idle_polls {
+        0..=5 => 100,
+        6..=9 => 250,
+        10..=13 => 500,
+        _ => 1000,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrainCompletion {
     Acknowledge,
@@ -157,6 +166,7 @@ impl EvidenceIngestor {
         drop(startup_guard);
         let mut cursor = None;
         let mut recovering = false;
+        let mut idle_polls: u8 = 0;
         loop {
             if *shutdown.borrow() {
                 return Ok(());
@@ -180,18 +190,34 @@ impl EvidenceIngestor {
                         wakeup.send_modify(|value| *value = value.wrapping_add(1));
                     }
                     recovering = false;
+                    if progress.sealed_segments != 0
+                        || progress.committed_frames != 0
+                        || cursor.is_some()
+                    {
+                        idle_polls = 0;
+                    } else {
+                        idle_polls = idle_polls.saturating_add(1);
+                    }
                 }
-                Err(IngestError::Busy) => {}
+                Err(IngestError::Busy) => {
+                    idle_polls = 0;
+                }
                 Err(IngestError::Recovering) => {
                     if !recovering && let Some(wakeup) = &self.scheduler_wakeup {
                         wakeup.send_modify(|value| *value = value.wrapping_add(1));
                     }
                     recovering = true;
+                    idle_polls = 0;
                 }
                 Err(error) => return Err(error),
             }
+            let delay_ms = if recovering {
+                1000
+            } else {
+                idle_poll_delay_ms(idle_polls)
+            };
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(if recovering { 1000 } else { 100 })) => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
                 result = shutdown.changed() => { if result.is_err() || *shutdown.borrow() { return Ok(()); } },
             }
         }

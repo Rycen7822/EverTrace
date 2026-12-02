@@ -1017,16 +1017,19 @@ impl JournalWriter {
         readers: StoreReadHandle,
     ) -> Result<Self, StoreError> {
         lock.validate_held()?;
+        let session = crate::connection::native_session();
         let connection = lancedb::connect(
             crate::connection::native_root(data_dir)
                 .to_str()
                 .ok_or(StoreError::InvalidPath)?,
         )
-        .session(crate::connection::native_session())
+        .session(session.clone())
         .execute()
         .await
         .map_err(|_| StoreError::LanceDb)?;
-        Self::open_on_connection(lock, data_dir, connection, readers).await
+        let writer = Self::open_on_connection(lock, data_dir, connection, readers).await?;
+        session.file_metadata_cache().clear().await;
+        Ok(writer)
     }
 
     async fn open_on_connection(
@@ -1036,14 +1039,25 @@ impl JournalWriter {
         readers: StoreReadHandle,
     ) -> Result<Self, StoreError> {
         lock.validate_held()?;
-        let sqlite = SqliteState::open(data_dir)?.handle();
-        let migration_outcome = L0002::apply(&sqlite, &connection).await?;
-        let search = connection
-            .open_table(SEARCH_TABLE)
-            .execute()
+        let (sqlite_state, mut startup) = SqliteState::open_for_writer(data_dir)?;
+        let sqlite = sqlite_state.handle();
+        let (migration_outcome, search, validated_search_version) =
+            L0002::apply_for_writer(&sqlite, &connection, &mut startup).await?;
+        search
+            .checkout_latest()
             .await
             .map_err(|_| StoreError::LanceDb)?;
-        crate::search::read_search_rows(&search).await?;
+        let search_already_validated = validated_search_version
+            == Some(search.version().await.map_err(|_| StoreError::LanceDb)?)
+            && search
+                .schema()
+                .await
+                .map_err(|_| StoreError::LanceDb)?
+                .as_ref()
+                == crate::search::search_schema().as_ref();
+        if !search_already_validated {
+            crate::search::read_search_rows(&search).await?;
+        }
         let native_dir = crate::connection::native_root(data_dir);
         let path = native_dir.join(format!("{SEARCH_TABLE}.lance"));
         let located = fs::symlink_metadata(&path).map_err(|_| StoreError::StoreCorrupt)?;
@@ -1057,8 +1071,18 @@ impl JournalWriter {
         }
         let projection_directories = vec![(path, file)];
         let (admission_state, next_seq) = {
-            let state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            let rows = state.rows()?;
+            let mut state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            let stamp = state.stamp()?;
+            let reused_rows = (startup.stamp.incarnation == stamp.incarnation
+                && startup.stamp.data_version == stamp.data_version
+                && startup.stamp.journal_epoch == stamp.journal_epoch)
+                .then(|| startup.journal_rows.take())
+                .flatten();
+            let rows = match reused_rows {
+                Some(rows) => rows,
+                None => state.rows()?,
+            };
+            drop(state);
             let admission_state = JournalAdmissionState::from_journal_rows(&rows)?;
             let next_seq = rows
                 .last()
@@ -1068,6 +1092,7 @@ impl JournalWriter {
                 .ok_or(StoreError::StoreCorrupt)?;
             (admission_state, next_seq)
         };
+        drop(startup);
         readers.publish_writer_binding(connection.clone(), &sqlite)?;
         Ok(Self {
             _lock: lock,

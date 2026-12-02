@@ -200,6 +200,16 @@ pub(crate) struct SqliteStamp {
     pub relation_checkpoint: u64,
 }
 
+/// Validated physical rows already read by `SqliteState::open_for_writer` so
+/// the single startup sequence does not rescan the same unchanged tables.
+pub(crate) struct StartupSqliteState {
+    pub(crate) stamp: SqliteStamp,
+    pub(crate) journal_rows: Option<Vec<JournalRow>>,
+    pub(crate) relation_rows: Option<Vec<RelationProjectionRow>>,
+    pub(crate) object_rows_count: u64,
+    pub(crate) objects_checkpoint_valid: bool,
+}
+
 /// Reconcile semantics preserved from the former native merge path.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ObjectReconcile {
@@ -248,6 +258,14 @@ impl SqliteState {
     /// Open (or create) the single physical database below `data_dir/store`.
     /// The caller must already own the store directory and writer lock.
     pub(crate) fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        Self::open_for_writer(data_dir).map(|(state, _)| state)
+    }
+
+    /// Open the physical database and return the validated startup rows bound
+    /// to its initial stamp so migrations and admission reuse the same scan.
+    pub(crate) fn open_for_writer(
+        data_dir: &Path,
+    ) -> Result<(Self, StartupSqliteState), StoreError> {
         // The state root itself must be the same private directory the writer
         // lock validated; opening store SQLite under a world-writable parent
         // must fail closed even when the child happens to be 0700.
@@ -276,10 +294,10 @@ impl SqliteState {
     pub(crate) fn open_native(native_dir: &Path) -> Result<Self, StoreError> {
         let metadata = fs::symlink_metadata(native_dir).map_err(|_| StoreError::Io)?;
         validate_directory_metadata(&metadata)?;
-        Self::open_in(native_dir.to_owned())
+        Self::open_in(native_dir.to_owned()).map(|(state, _)| state)
     }
 
-    fn open_in(directory_path: PathBuf) -> Result<Self, StoreError> {
+    fn open_in(directory_path: PathBuf) -> Result<(Self, StartupSqliteState), StoreError> {
         let path = directory_path.join(SQLITE_FILE_NAME);
         let mut fresh_file = match fs::symlink_metadata(&path) {
             Ok(metadata) => {
@@ -421,9 +439,15 @@ impl SqliteState {
         let rows = read_all_rows(&connection)?;
         validate_journal_rows(&rows)?;
         let frontier = rows.last().map(|row| row.seq).unwrap_or(0);
-        let object_rows = read_object_rows(&connection)?;
-        let (object_checkpoint, object_generation) =
-            object_checkpoint_from_rows(&object_rows).unwrap_or((0, 0));
+        let journal_empty = rows.is_empty();
+        let (object_rows_count, object_checkpoint, object_generation, objects_checkpoint_valid) = {
+            let object_rows = read_object_rows(&connection)?;
+            let count = u64::try_from(object_rows.len()).map_err(|_| StoreError::StoreCorrupt)?;
+            match object_checkpoint_from_rows(&object_rows) {
+                Ok((checkpoint, generation)) => (count, checkpoint, generation, true),
+                Err(_) => (count, 0, 0, false),
+            }
+        };
         let relation_rows = read_relation_rows(&connection)?;
         let relation_checkpoint = if relation_rows.is_empty() {
             0
@@ -442,8 +466,8 @@ impl SqliteState {
             incarnation: NEXT_INCARNATION.fetch_add(1, Ordering::Relaxed),
             data_version,
             data_version_known: true,
-            journal_epoch: if rows.is_empty() { 0 } else { 1 },
-            objects_epoch: if object_rows.is_empty() { 0 } else { 1 },
+            journal_epoch: if journal_empty { 0 } else { 1 },
+            objects_epoch: if object_rows_count == 0 { 0 } else { 1 },
             relations_epoch: if relation_rows.is_empty() { 0 } else { 1 },
             frontier,
             object_checkpoint,
@@ -455,7 +479,15 @@ impl SqliteState {
         };
         state.observe()?;
         state.revalidate()?;
-        Ok(state)
+        let stamp = state.stamp()?;
+        let startup = StartupSqliteState {
+            stamp,
+            journal_rows: Some(rows),
+            relation_rows: Some(relation_rows),
+            object_rows_count,
+            objects_checkpoint_valid,
+        };
+        Ok((state, startup))
     }
 
     /// A cloneable handle for the projection workers that run inside the
@@ -512,6 +544,7 @@ impl SqliteState {
         self.objects_epoch
     }
 
+    #[cfg(test)]
     pub(crate) fn relations_epoch(&self) -> u64 {
         self.relations_epoch
     }
@@ -1513,6 +1546,63 @@ impl SqliteState {
         self.relations_epoch = self.relations_epoch.saturating_add(1);
         self.relation_checkpoint = checkpoint.source_event_seq;
         Ok(())
+    }
+
+    /// Verify a committed relation delta by checking exact total row count,
+    /// reading back and validating every upserted row, and confirming every
+    /// deleted row_id is absent.
+    pub(crate) fn verify_relation_delta(
+        &mut self,
+        changed: &[RelationProjectionRow],
+        removed: &[String],
+        expected_count: usize,
+    ) -> Result<bool, StoreError> {
+        self.ensure_usable()?;
+        self.revalidate()?;
+        self.observe()?;
+        let connection = self.connection.as_ref().ok_or(StoreError::Io)?;
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM relation_rows", [], |row| row.get(0))
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        if usize::try_from(count).map_err(|_| StoreError::StoreCorrupt)? != expected_count {
+            return Ok(false);
+        }
+        let mut statement = connection
+            .prepare(SELECT_RELATION_CHECKPOINT)
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        for expected in changed {
+            let mut queried = statement
+                .query(params![&expected.row_id])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? else {
+                return Ok(false);
+            };
+            let row = relation_row_from_sql(sql_row)?;
+            row.validate()?;
+            if row != *expected {
+                return Ok(false);
+            }
+            if queried
+                .next()
+                .map_err(|_| StoreError::StoreCorrupt)?
+                .is_some()
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        for row_id in removed {
+            let mut queried = statement
+                .query(params![row_id])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            if queried
+                .next()
+                .map_err(|_| StoreError::StoreCorrupt)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // Lifecycle and identity

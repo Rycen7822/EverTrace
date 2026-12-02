@@ -36,7 +36,17 @@ impl L0002 {
         sqlite: &SqliteHandle,
         connection: &Connection,
     ) -> Result<MigrationOutcome, StoreError> {
-        Self::apply_inner(sqlite, connection, false).await
+        Self::apply_inner(sqlite, connection, false, None)
+            .await
+            .map(|(outcome, _, _)| outcome)
+    }
+
+    pub(crate) async fn apply_for_writer(
+        sqlite: &SqliteHandle,
+        connection: &Connection,
+        startup: &mut crate::sqlite_state::StartupSqliteState,
+    ) -> Result<(MigrationOutcome, Table, Option<u64>), StoreError> {
+        Self::apply_inner(sqlite, connection, false, Some(startup)).await
     }
 
     #[cfg(test)]
@@ -44,14 +54,17 @@ impl L0002 {
         sqlite: &SqliteHandle,
         connection: &Connection,
     ) -> Result<MigrationOutcome, StoreError> {
-        Self::apply_inner(sqlite, connection, true).await
+        Self::apply_inner(sqlite, connection, true, None)
+            .await
+            .map(|(outcome, _, _)| outcome)
     }
 
     async fn apply_inner(
         sqlite: &SqliteHandle,
         connection: &Connection,
         crash_before_marker: bool,
-    ) -> Result<MigrationOutcome, StoreError> {
+        mut startup: Option<&mut crate::sqlite_state::StartupSqliteState>,
+    ) -> Result<(MigrationOutcome, Table, Option<u64>), StoreError> {
         let initial_names = connection
             .table_names()
             .execute()
@@ -63,7 +76,9 @@ impl L0002 {
             .map_err(|_| StoreError::StoreCorrupt)?
             .relation_checkpoint_row()?
             .is_some();
-        let base_outcome = L0001::apply_inner(sqlite, has_relation || has_search).await?;
+        let base_outcome =
+            L0001::apply_with_startup(sqlite, has_relation || has_search, startup.as_deref_mut())
+                .await?;
         let mut objects_snapshot = ProjectionWorker::new(std::sync::Arc::clone(sqlite))
             .catch_up()
             .await?;
@@ -74,24 +89,60 @@ impl L0002 {
                 .lock()
                 .map_err(|_| StoreError::StoreCorrupt)?
                 .commit_relation_rows(std::slice::from_ref(&checkpoint), &[], &checkpoint)?;
+            if let Some(base) = startup.as_deref_mut() {
+                base.relation_rows = None;
+            }
         }
-        let (search, compiler_upgrade) = open_or_create_search(connection, has_search).await?;
+        let (search, compiler_upgrade, preloaded_search_version, preloaded_search_rows) =
+            open_or_create_search(connection, has_search).await?;
 
-        let rows = sqlite
-            .lock()
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .rows()?;
-        let appended = !validate_l0002_migration_marker(&rows, false)?;
+        let (appended, last_seq) = {
+            let mut state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            let stamp = state.stamp()?;
+            let reused_rows = startup
+                .as_deref()
+                .filter(|base| {
+                    base.stamp.incarnation == stamp.incarnation
+                        && base.stamp.data_version == stamp.data_version
+                        && base.stamp.journal_epoch == stamp.journal_epoch
+                })
+                .and_then(|base| base.journal_rows.as_deref());
+            let loaded_rows = if reused_rows.is_some() {
+                None
+            } else {
+                Some(state.rows()?)
+            };
+            drop(state);
+            let rows = reused_rows
+                .or(loaded_rows.as_deref())
+                .ok_or(StoreError::StoreCorrupt)?;
+            let appended = !validate_l0002_migration_marker(rows, false)?;
+            let last_seq = rows.last().map(|row| row.seq).unwrap_or(0);
+            (appended, last_seq)
+        };
+        let mut startup_l0002 = crate::query::StartupL0002Base {
+            relation_stamp: startup.as_deref().map(|base| base.stamp),
+            relation_rows: startup
+                .as_deref_mut()
+                .and_then(|base| base.relation_rows.take()),
+            search_version: preloaded_search_version,
+            search_rows: Some(preloaded_search_rows),
+        };
         let worker = L0002ProjectionWorker::new(std::sync::Arc::clone(sqlite), search.clone());
         if appended {
             // L0002 is not durable until every derived family is usable at the
             // exact pre-marker frontier. A crash here leaves no completion marker.
-            worker.catch_up(&objects_snapshot).await?;
+            worker
+                .catch_up_with_startup(&objects_snapshot, Some(&mut startup_l0002))
+                .await?;
             ensure_fts(&search).await?;
             if crash_before_marker {
                 return Err(StoreError::Migration);
             }
-            append_migration(sqlite, rows.last().map(|row| row.seq).unwrap_or(0)).await?;
+            append_migration(sqlite, last_seq).await?;
+            if let Some(base) = startup {
+                base.journal_rows = None;
+            }
             // The marker itself advances the authoritative frontier.
             objects_snapshot = ProjectionWorker::new(std::sync::Arc::clone(sqlite))
                 .catch_up()
@@ -100,10 +151,19 @@ impl L0002 {
 
         // Independently committed projections converge to the validated
         // frontier on this run or the next reopen.
-        worker.catch_up(&objects_snapshot).await?;
+        let (_, search_version_after) = worker
+            .catch_up_with_startup(&objects_snapshot, Some(&mut startup_l0002))
+            .await?;
         ensure_fts(&search).await?;
+        search
+            .checkout_latest()
+            .await
+            .map_err(|_| StoreError::LanceDb)?;
+        let validated_search_version = (search.version().await.map_err(|_| StoreError::LanceDb)?
+            == search_version_after)
+            .then_some(search_version_after);
 
-        Ok(if base_outcome == MigrationOutcome::Applied {
+        let outcome = if base_outcome == MigrationOutcome::Applied {
             MigrationOutcome::Applied
         } else if base_outcome == MigrationOutcome::RebuiltObjects {
             MigrationOutcome::RebuiltObjects
@@ -111,14 +171,15 @@ impl L0002 {
             MigrationOutcome::Reconciled
         } else {
             MigrationOutcome::Noop
-        })
+        };
+        Ok((outcome, search, validated_search_version))
     }
 }
 
 async fn open_or_create_search(
     connection: &Connection,
     exists: bool,
-) -> Result<(Table, bool), StoreError> {
+) -> Result<(Table, bool, u64, Vec<SearchProjectionRow>), StoreError> {
     let table = if exists {
         connection
             .open_table(SEARCH_TABLE)
@@ -153,13 +214,26 @@ async fn open_or_create_search(
             .await
             .map_err(|_| StoreError::Migration)?;
     }
+    table
+        .checkout_latest()
+        .await
+        .map_err(|_| StoreError::LanceDb)?;
+    let search_version = table.version().await.map_err(|_| StoreError::LanceDb)?;
     let rows = crate::search::read_search_rows_for_rebuild(&table).await?;
+    if table.version().await.map_err(|_| StoreError::LanceDb)? != search_version {
+        return Err(StoreError::StoreCorrupt);
+    }
     let generation = rows
         .iter()
         .find(|row| row.row_id == crate::SEARCH_CHECKPOINT_ID)
         .ok_or(StoreError::StoreCorrupt)?
         .projection_generation;
-    Ok((table, generation != crate::SEARCH_PROJECTION_GENERATION))
+    Ok((
+        table,
+        generation != crate::SEARCH_PROJECTION_GENERATION,
+        search_version,
+        rows,
+    ))
 }
 
 async fn ensure_fts(table: &Table) -> Result<(), StoreError> {

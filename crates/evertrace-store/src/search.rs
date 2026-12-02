@@ -1656,6 +1656,37 @@ pub(crate) async fn read_search_checkpoint(table: &Table) -> Result<u64, StoreEr
     Ok(checkpoint.source_event_seq)
 }
 
+/// Read and validate only the exact `row_id` set touched by an incremental
+/// search commit, without scanning untouched documents.
+pub(crate) async fn read_search_rows_by_ids(
+    table: &Table,
+    row_ids: &[String],
+    limit: usize,
+) -> Result<Vec<SearchProjectionRow>, StoreError> {
+    table
+        .checkout_latest()
+        .await
+        .map_err(|_| StoreError::LanceDb)?;
+    let schema = table.schema().await.map_err(|_| StoreError::LanceDb)?;
+    if schema.as_ref() != search_schema().as_ref() {
+        return Err(StoreError::StoreCorrupt);
+    }
+    if row_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = row_ids
+        .iter()
+        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .collect::<Vec<_>>();
+    query_rows(
+        table,
+        Some(format!("row_id IN ({})", ids.join(","))),
+        limit,
+        None,
+    )
+    .await
+}
+
 fn rows_from_batches(
     batches: Vec<RecordBatch>,
     require_checkpoint: bool,

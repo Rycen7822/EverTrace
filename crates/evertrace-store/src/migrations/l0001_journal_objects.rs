@@ -38,21 +38,60 @@ impl L0001 {
 
     #[cfg(test)]
     pub(crate) async fn apply(sqlite: &SqliteHandle) -> Result<MigrationOutcome, StoreError> {
-        Self::apply_inner(sqlite, false).await
+        Self::apply_with_startup(sqlite, false, None).await
     }
 
-    pub(crate) async fn apply_inner(
+    pub(crate) async fn apply_with_startup(
         sqlite: &SqliteHandle,
         l0002_tables_present: bool,
+        startup: Option<&mut crate::sqlite_state::StartupSqliteState>,
     ) -> Result<MigrationOutcome, StoreError> {
-        let (rows, object_rows_count, objects_checkpoint, relation_present) = {
-            let state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+        let (
+            stamp,
+            loaded_rows,
+            startup_objects_valid,
+            object_rows_count,
+            objects_checkpoint,
+            relation_present,
+        ) = {
+            let mut state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            let stamp = state.stamp()?;
+            let startup_journal_valid = startup.as_ref().is_some_and(|base| {
+                base.stamp.incarnation == stamp.incarnation
+                    && base.stamp.data_version == stamp.data_version
+                    && base.stamp.journal_epoch == stamp.journal_epoch
+                    && base.journal_rows.is_some()
+            });
+            let startup_objects_valid = startup.as_ref().is_some_and(|base| {
+                base.stamp.incarnation == stamp.incarnation
+                    && base.stamp.data_version == stamp.data_version
+                    && base.stamp.objects_epoch == stamp.objects_epoch
+            });
+            let loaded_rows = if startup_journal_valid {
+                None
+            } else {
+                Some(state.rows()?)
+            };
+            let object_rows_count = if startup_objects_valid {
+                startup.as_ref().map_or(0, |base| base.object_rows_count)
+            } else {
+                state.object_row_count()?
+            };
             (
-                state.rows()?,
-                state.object_row_count()?,
+                stamp,
+                loaded_rows,
+                startup_objects_valid,
+                object_rows_count,
                 state.object_checkpoint_row()?,
                 state.relation_checkpoint_row()?.is_some(),
             )
+        };
+        let rows = match loaded_rows.as_deref() {
+            Some(rows) => rows,
+            None => startup
+                .as_deref()
+                .and_then(|base| base.journal_rows.as_deref())
+                .ok_or(StoreError::StoreCorrupt)?,
         };
         let journal_exists = !rows.is_empty();
         if l0002_tables_present && !journal_exists {
@@ -85,13 +124,26 @@ impl L0001 {
                 )?;
         }
         {
-            let state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            crate::objects::checkpoint_from_rows(&state.object_rows()?)?;
+            let mut state = sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            if !objects_missing && startup_objects_valid && state.stamp()? == stamp {
+                if !startup
+                    .as_deref()
+                    .is_some_and(|base| base.objects_checkpoint_valid)
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            } else {
+                crate::objects::checkpoint_from_rows(&state.object_rows()?)?;
+            }
         }
 
-        let appended_event = !validate_migration_marker(&rows, l0002_tables_present)?;
+        let appended_event = !validate_migration_marker(rows, l0002_tables_present)?;
+        let last_seq = rows.last().map(|row| row.seq).unwrap_or(0);
         if appended_event {
-            append_migration_event(sqlite, rows.last().map(|row| row.seq).unwrap_or(0)).await?;
+            append_migration_event(sqlite, last_seq).await?;
+            if let Some(base) = startup {
+                base.journal_rows = None;
+            }
         }
 
         // L0002 performs its own objects catch-up before using the derived
