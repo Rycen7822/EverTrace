@@ -17,6 +17,7 @@ use crate::{
 
 pub const EPISODE_ALGORITHM_REVISION: u32 = 1;
 const MAX_REFS: usize = 64;
+const MAX_SOURCE_OBSERVATION_REFS: usize = 256;
 const MAX_TEXT: usize = 4096;
 
 fn bounded(value: &str) -> bool {
@@ -348,6 +349,8 @@ pub struct WorkEpisode {
     pub segmentation_correction_refs: Vec<RevisionId>,
     pub work_artifact_refs: Vec<WorkArtifactId>,
     pub semantic_digest_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_observation_refs: Vec<SourceObservationId>,
 }
 
 impl WorkEpisode {
@@ -412,6 +415,7 @@ impl WorkEpisode {
             segmentation_correction_refs: vec![],
             work_artifact_refs: vec![],
             semantic_digest_refs: vec![],
+            source_observation_refs: vec![],
         };
         episode.validate()?;
         Ok(episode)
@@ -453,6 +457,8 @@ impl WorkEpisode {
             refs(&self.capture_gap_refs),
             ids(&self.capture_outage_refs),
             ids(&self.segmentation_correction_refs),
+            self.source_observation_refs.len() <= MAX_SOURCE_OBSERVATION_REFS
+                && strictly_ordered_unique(&self.source_observation_refs),
         ]
         .into_iter()
         .all(|valid| valid);
@@ -569,6 +575,7 @@ impl WorkEpisode {
                 &self.segmentation_correction_refs,
                 &next.segmentation_correction_refs,
             )
+            || !retains(&self.source_observation_refs, &next.source_observation_refs)
         {
             return Err(WorkError::InvalidWorkIdentity);
         }
@@ -874,5 +881,131 @@ impl WorkCheckpoint {
         };
         checkpoint.validate()?;
         Ok(checkpoint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work::{PhaseKind, Workstream, WorkstreamStatus};
+
+    fn base_episode() -> WorkEpisode {
+        let task_id = TaskId::new_v7();
+        let stream = Workstream {
+            workstream_id: WorkstreamId::new_v7(),
+            revision_id: RevisionId::new_v7(),
+            predecessor_revision_id: None,
+            task_id,
+            repository_instance_id: None,
+            worktree_instance_ids: vec![],
+            active_worktree_instance_id: None,
+            worktree_lineage_refs: vec![],
+            parent_workstream_id: None,
+            dependency_workstream_ids: vec![],
+            status: WorkstreamStatus::Active,
+            root_goal: "goal".into(),
+            workstream_goal: "stream".into(),
+            target_family: "family".into(),
+            hypothesis_or_failure_family: "hyp".into(),
+            acceptance_boundary: "bound".into(),
+            phase_contract: PhaseContract {
+                local_goal: "local".into(),
+                phase_kind: PhaseKind::Analyze,
+                phase_label: "analyze".into(),
+                primary_targets: vec!["a.rs".into()],
+                entry_conditions: vec!["ready".into()],
+                acceptance_boundary: "done".into(),
+                expected_state_transition: "next".into(),
+            },
+            active_episode_id: None,
+            execution_lane_ids: vec![],
+            source_watermark: 0,
+        };
+        WorkEpisode::start(
+            WorkEpisodeId::new_v7(),
+            RevisionId::new_v7(),
+            &stream,
+            None,
+            5,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn source_observation_refs_is_backward_compatible_bounded_and_retained_across_successors() {
+        let legacy = base_episode();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("source_observation_refs"));
+        assert_eq!(
+            serde_json::from_str::<WorkEpisode>(&legacy_json).unwrap(),
+            legacy
+        );
+
+        let obs_a = SourceObservationId::from_digest([0x11; 32]);
+        let obs_b = SourceObservationId::from_digest([0x22; 32]);
+        let obs_c = SourceObservationId::from_digest([0x33; 32]);
+        let mut closed = legacy.clone();
+        closed.lifecycle_status = EpisodeLifecycle::Closed;
+        closed.boundary_status = BoundaryStatus::Confirmed;
+        closed.confirmation_watermark = 5;
+        closed.source_observation_refs = vec![obs_a, obs_b];
+        closed.validate().unwrap();
+        assert!(
+            serde_json::to_string(&closed)
+                .unwrap()
+                .contains("source_observation_refs")
+        );
+
+        let mut unsorted = closed.clone();
+        unsorted.source_observation_refs = vec![obs_b, obs_a];
+        assert!(unsorted.validate().is_err());
+
+        let mut too_many = closed.clone();
+        too_many.source_observation_refs = (0_u16..=256)
+            .map(|n| {
+                let mut bytes = [0_u8; 32];
+                bytes[0..2].copy_from_slice(&n.to_be_bytes());
+                SourceObservationId::from_digest(bytes)
+            })
+            .collect();
+        too_many.source_observation_refs.sort();
+        assert!(too_many.validate().is_err());
+
+        let mut semantic_next = closed.clone();
+        semantic_next.revision_id = RevisionId::new_v7();
+        semantic_next.predecessor_revision_id = Some(closed.revision_id);
+        semantic_next.revision_generation = 2;
+        semantic_next.semantic_watermark = 5;
+        semantic_next.pending_semantic_delta = None;
+        semantic_next.semantic_digest_refs =
+            vec!["sdig:019d0000-0000-7000-8000-000000000001".into()];
+        closed.validate_successor(&semantic_next).unwrap();
+
+        let mut semantic_mutated = semantic_next.clone();
+        semantic_mutated.source_observation_refs.push(obs_c);
+        assert!(closed.validate_successor(&semantic_mutated).is_err());
+
+        let mut capture_mutated = closed.clone();
+        capture_mutated.revision_id = RevisionId::new_v7();
+        capture_mutated.predecessor_revision_id = Some(closed.revision_id);
+        capture_mutated.revision_generation = 2;
+        capture_mutated.source_watermark = 6;
+        capture_mutated.pending_semantic_delta = Some(PendingSemanticInterval {
+            after_watermark: 0,
+            through_watermark: 6,
+        });
+        capture_mutated.capture_receipt_revision_ids = vec![CaptureReceiptId::new_v7()];
+        capture_mutated.segmentation_correction_refs = vec![RevisionId::new_v7()];
+        capture_mutated.source_observation_refs.push(obs_c);
+        assert!(closed.validate_successor(&capture_mutated).is_err());
+
+        let mut open_dropped = legacy;
+        open_dropped.source_observation_refs = vec![obs_a, obs_b];
+        let mut next_dropped = open_dropped.clone();
+        next_dropped.revision_id = RevisionId::new_v7();
+        next_dropped.predecessor_revision_id = Some(open_dropped.revision_id);
+        next_dropped.revision_generation = 2;
+        next_dropped.source_observation_refs = vec![obs_a];
+        assert!(open_dropped.validate_successor(&next_dropped).is_err());
     }
 }

@@ -3449,6 +3449,12 @@ fn read_dependencies_with_support(
             );
             refs.extend(value.operation_burst_refs.iter().map(ToString::to_string));
             refs.extend(value.semantic_digest_refs.iter().cloned());
+            refs.extend(
+                value
+                    .source_observation_refs
+                    .iter()
+                    .map(ToString::to_string),
+            );
             refs.extend(value.verification_refs.iter().cloned());
             refs.extend(value.failure_refs.iter().cloned());
             refs.extend(
@@ -10558,6 +10564,9 @@ fn job_targets_repository(
             .target_revision
             .parse::<RevisionId>()
             .is_ok_and(|id| episode_revision_ids.contains(&id)),
+        crate::command::SESSION_SEGMENTATION_JOB_KIND => {
+            session_ids.contains(job.target_revision.as_str())
+        }
         "procedure_review_v1" => job
             .target_revision
             .strip_prefix("procedure_source_v1|")
@@ -10656,6 +10665,10 @@ impl RepositoryClosureKeys {
         self.episode_ids.contains(&value.episode_id)
             || value.repository_instance_id == Some(repository_id)
             || self.workstream_ids.contains(&value.workstream_id)
+            || value
+                .source_observation_refs
+                .iter()
+                .any(|id| self.source_observation_ids.contains(id))
     }
 
     fn references_recovery_request(&self, value: &RecoveryCaptureRequest) -> bool {
@@ -11335,6 +11348,7 @@ fn other_live_source_observations(
         }
     }
     for (episode, _) in inputs.episodes.values() {
+        refs.extend(episode.source_observation_refs.iter().copied());
         if let Some(candidate) = &episode.boundary_candidate {
             refs.extend(candidate.evidence_refs.iter().copied());
         }
@@ -14625,6 +14639,7 @@ fn validate_job_successor(
                 "semantic_synthesis_v1"
                     | "procedure_review_v1"
                     | crate::command::PHASE_REFINEMENT_JOB_KIND
+                    | crate::command::SESSION_SEGMENTATION_JOB_KIND
             ) && next == &expected
                 && current.lease_until_us.is_none()
                 && current.terminal.is_none()
@@ -20813,5 +20828,96 @@ mod tests {
             state.source_ranges[&range_key].sequences,
             expected.source_ranges[&range_key].sequences
         );
+    }
+
+    #[test]
+    fn episode_source_observation_refs_and_session_job_wire_into_purge_and_read_closures() {
+        let obs_id = SourceObservationId::from_digest([0xab; 32]);
+        let repo_id = RepositoryId::new_v7();
+        let stream = Workstream {
+            workstream_id: WorkstreamId::new_v7(),
+            revision_id: RevisionId::new_v7(),
+            predecessor_revision_id: None,
+            task_id: TaskId::new_v7(),
+            repository_instance_id: None,
+            worktree_instance_ids: vec![],
+            active_worktree_instance_id: None,
+            worktree_lineage_refs: vec![],
+            parent_workstream_id: None,
+            dependency_workstream_ids: vec![],
+            status: evertrace_domain::work::WorkstreamStatus::Active,
+            root_goal: "goal".into(),
+            workstream_goal: "stream".into(),
+            target_family: "family".into(),
+            hypothesis_or_failure_family: "hyp".into(),
+            acceptance_boundary: "bound".into(),
+            phase_contract: evertrace_domain::work::PhaseContract {
+                local_goal: "local".into(),
+                phase_kind: evertrace_domain::work::PhaseKind::Analyze,
+                phase_label: "analyze".into(),
+                primary_targets: vec!["a.rs".into()],
+                entry_conditions: vec!["ready".into()],
+                acceptance_boundary: "done".into(),
+                expected_state_transition: "next".into(),
+            },
+            active_episode_id: None,
+            execution_lane_ids: vec![],
+            source_watermark: 0,
+        };
+        let mut episode = WorkEpisode::start(
+            WorkEpisodeId::new_v7(),
+            RevisionId::new_v7(),
+            &stream,
+            None,
+            4,
+        )
+        .unwrap();
+        episode.source_observation_refs = vec![obs_id];
+        let deps = read_dependencies_for(
+            &ObjectRow::default(),
+            &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
+        );
+        assert!(deps.contains(&obs_id.to_string()));
+
+        let mut keys = RepositoryClosureKeys {
+            repository_id: Some(repo_id),
+            ..Default::default()
+        };
+        keys.source_observation_ids.insert(obs_id);
+        assert!(keys.references_episode(&episode));
+
+        let job = DurableJob {
+            job_id: evertrace_domain::ids::JobId::new_v7(),
+            idempotency_key: "session_episode_segmentation:sess-purge:1:4".into(),
+            target_revision: "sess-purge".into(),
+            target_watermark: 4,
+            target_generation: 1,
+            kind: crate::command::SESSION_SEGMENTATION_JOB_KIND.into(),
+            algorithm_revision: crate::command::SESSION_SEGMENTATION_JOB_KIND.into(),
+            model_id: None,
+            priority: 10,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [0; 32],
+            budget: crate::command::JobBudget {
+                max_items: 16,
+                max_bytes: Some(32_768),
+                max_input_tokens: None,
+                max_output_tokens: None,
+                max_calls: None,
+                max_wall_time_ms: 10_000,
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        let sessions = BTreeSet::from(["sess-purge".to_owned()]);
+        assert!(job_targets_repository(
+            &job,
+            repo_id,
+            &sessions,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ));
     }
 }

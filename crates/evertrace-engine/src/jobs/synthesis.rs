@@ -2474,6 +2474,7 @@ mod daily_usage_tests {
             segmentation_correction_refs: Vec::new(),
             work_artifact_refs: Vec::new(),
             semantic_digest_refs: Vec::new(),
+            source_observation_refs: Vec::new(),
         };
         episode.validate().unwrap();
 

@@ -211,6 +211,8 @@ pub struct ConfigFile {
     #[serde(default)]
     pub recovery: RecoveryConfig,
     #[serde(default)]
+    pub segmentation: SessionSegmentationConfig,
+    #[serde(default)]
     pub llm: LlmConfig,
 }
 
@@ -274,6 +276,14 @@ pub struct RecoveryConfig {
     pub max_bundle_mib: u32,
     pub max_untracked_file_mib: u32,
     pub max_untracked_total_mib: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionSegmentationConfig {
+    pub batch_messages: u16,
+    pub quiet_window: DurationValue,
+    pub max_buffer_messages: u16,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -373,6 +383,16 @@ impl Default for RecoveryConfig {
     }
 }
 
+impl Default for SessionSegmentationConfig {
+    fn default() -> Self {
+        Self {
+            batch_messages: 8,
+            quiet_window: duration("3m"),
+            max_buffer_messages: 32,
+        }
+    }
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -407,6 +427,7 @@ impl Default for ConfigFile {
             session_import: SessionImportConfig::default(),
             capture: CaptureConfig::default(),
             recovery: RecoveryConfig::default(),
+            segmentation: SessionSegmentationConfig::default(),
             llm: LlmConfig::default(),
         }
     }
@@ -549,6 +570,29 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
     if config.recovery.max_untracked_total_mib > config.recovery.max_bundle_mib {
         return Err(ConfigError::InvalidRelation(
             "recovery.max_untracked_total_mib <= recovery.max_bundle_mib",
+        ));
+    }
+    range_u64(
+        u64::from(config.segmentation.batch_messages),
+        2,
+        64,
+        "segmentation.batch_messages",
+    )?;
+    range_duration(
+        config.segmentation.quiet_window,
+        30,
+        3_600,
+        "segmentation.quiet_window",
+    )?;
+    range_u64(
+        u64::from(config.segmentation.max_buffer_messages),
+        8,
+        128,
+        "segmentation.max_buffer_messages",
+    )?;
+    if config.segmentation.max_buffer_messages < config.segmentation.batch_messages {
+        return Err(ConfigError::InvalidRelation(
+            "segmentation.max_buffer_messages >= segmentation.batch_messages",
         ));
     }
     validate_short_text(&config.llm.provider, "llm.provider")?;
@@ -711,5 +755,45 @@ fn canonicalize_toml(value: &toml::Value) -> Result<CanonicalValue, ConfigError>
 impl fmt::Display for DurationValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.canonical_literal())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segmentation_config_defaults_validate_ranges_and_relation() {
+        let default_cfg = EffectiveConfig::default();
+        assert_eq!(default_cfg.config().segmentation.batch_messages, 8);
+        assert_eq!(
+            default_cfg.config().segmentation.quiet_window,
+            DurationValue::from_seconds(180).unwrap()
+        );
+        assert_eq!(default_cfg.config().segmentation.max_buffer_messages, 32);
+
+        let parsed = EffectiveConfig::parse_toml(
+            "config_version = 1\n[segmentation]\nbatch_messages = 16\nquiet_window = \"30s\"\nmax_buffer_messages = 16\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.config().segmentation.batch_messages, 16);
+        assert_eq!(parsed.config().segmentation.quiet_window.seconds(), 30);
+        assert_eq!(parsed.config().segmentation.max_buffer_messages, 16);
+
+        for invalid in [
+            "config_version = 1\n[segmentation]\nbatch_messages = 1\n",
+            "config_version = 1\n[segmentation]\nbatch_messages = 65\n",
+            "config_version = 1\n[segmentation]\nquiet_window = \"29s\"\n",
+            "config_version = 1\n[segmentation]\nquiet_window = \"3601s\"\n",
+            "config_version = 1\n[segmentation]\nmax_buffer_messages = 7\n",
+            "config_version = 1\n[segmentation]\nmax_buffer_messages = 129\n",
+            "config_version = 1\n[segmentation]\nbatch_messages = 24\nmax_buffer_messages = 16\n",
+            "config_version = 1\n[segmentation]\nunknown = true\n",
+        ] {
+            assert!(
+                EffectiveConfig::parse_toml(invalid).is_err(),
+                "expected invalid config: {invalid}"
+            );
+        }
     }
 }

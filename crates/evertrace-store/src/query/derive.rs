@@ -991,6 +991,7 @@ mod tests {
             segmentation_correction_refs: Vec::new(),
             work_artifact_refs: Vec::new(),
             semantic_digest_refs: vec![digest_id.to_string()],
+            source_observation_refs: Vec::new(),
         };
         episode.validate().unwrap();
         let episode_row = crate::ObjectRow {

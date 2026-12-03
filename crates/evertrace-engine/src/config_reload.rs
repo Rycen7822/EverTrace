@@ -628,6 +628,7 @@ mod tests {
 
         let mut changed = initial.config().clone();
         changed.search.get_token_budget = 17;
+        changed.segmentation.batch_messages = 12;
         let changed = EffectiveConfig::new(changed).unwrap();
         std::fs::write(&path, changed.to_toml().unwrap()).unwrap();
 

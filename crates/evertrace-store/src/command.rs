@@ -248,6 +248,7 @@ pub struct OutboxEntry {
 }
 
 pub const PHASE_REFINEMENT_JOB_KIND: &str = "phase_refinement_v1";
+pub const SESSION_SEGMENTATION_JOB_KIND: &str = "session_episode_segmentation_v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -2043,7 +2044,10 @@ fn validate_job(value: &DurableJob) -> Result<(), StoreError> {
     let synthesis = matches!(
         value.kind.as_str(),
         "semantic_synthesis_v1" | PHASE_REFINEMENT_JOB_KIND
-    ) || value.kind == "procedure_review_v1" && value.model_id.is_some();
+    ) || matches!(
+        value.kind.as_str(),
+        "procedure_review_v1" | SESSION_SEGMENTATION_JOB_KIND
+    ) && value.model_id.is_some();
     let import = value.kind == "session_import_v1";
     if value.target_generation == 0
         || value.attempt == 0
@@ -2599,5 +2603,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reconciliation.decision(), SourceCloseDecision::Failed);
+    }
+
+    #[test]
+    fn session_segmentation_job_supports_llm_and_deterministic_budgets() {
+        let mut llm_job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: "session_episode_segmentation:sess-1:1:8".into(),
+            target_revision: "sess-1".into(),
+            target_watermark: 8,
+            target_generation: 1,
+            kind: SESSION_SEGMENTATION_JOB_KIND.into(),
+            algorithm_revision: SESSION_SEGMENTATION_JOB_KIND.into(),
+            model_id: Some("model-a".into()),
+            priority: 10,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1; 32],
+            budget: JobBudget {
+                max_items: 32,
+                max_bytes: Some(65_536),
+                max_input_tokens: Some(8_192),
+                max_output_tokens: Some(2_048),
+                max_calls: Some(1),
+                max_wall_time_ms: 30_000,
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        assert!(validate_job(&llm_job).is_ok());
+
+        let deterministic_job = DurableJob {
+            model_id: None,
+            budget: JobBudget {
+                max_items: 32,
+                max_bytes: Some(65_536),
+                max_input_tokens: None,
+                max_output_tokens: None,
+                max_calls: None,
+                max_wall_time_ms: 30_000,
+            },
+            ..llm_job.clone()
+        };
+        assert!(validate_job(&deterministic_job).is_ok());
+
+        llm_job.budget.max_calls = None;
+        assert_eq!(validate_job(&llm_job), Err(StoreError::InvalidInput));
     }
 }
