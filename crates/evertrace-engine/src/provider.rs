@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
-    config::LlmConfig,
+    config::{EmbeddingConfig, LlmConfig, RerankConfig},
     ids::{AtomId, ProcedureId, TaskId, WorkEpisodeId},
     procedure::{ProcedureActions, ProcedureDone, ProcedureKind, ProcedureWhen},
     revision::RevisionId,
@@ -17,6 +17,10 @@ use tokio::sync::Notify;
 
 pub const PROVIDER_REQUEST_MAX_BYTES: usize = 128 * 1024;
 pub const PROVIDER_RESPONSE_MAX_BYTES: usize = 256 * 1024;
+const EMBEDDING_REQUEST_MAX_BYTES: usize = 512 * 1024;
+const EMBEDDING_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const RERANK_REQUEST_MAX_BYTES: usize = 256 * 1024;
+const RERANK_RESPONSE_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const PROVIDER_OUTPUT_MAX_TOKENS: u64 = 16_384;
 pub const SEMANTIC_SCHEMA_VERSION: u32 = 1;
 
@@ -954,29 +958,311 @@ relative to strategy_base_revision when present, otherwise the full declared str
             .send()
             .await
             .map_err(|_| ProviderError::Transport)?;
-        if !response.status().is_success() {
-            return Err(ProviderError::NonSuccess);
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > PROVIDER_RESPONSE_MAX_BYTES as u64)
-        {
+        read_bounded_json(response, PROVIDER_RESPONSE_MAX_BYTES).await
+    }
+}
+
+async fn read_bounded_json(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<serde_json::Value, ProviderError> {
+    if !response.status().is_success() {
+        return Err(ProviderError::NonSuccess);
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(ProviderError::ResponseOversize);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ProviderError::Transport)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
             return Err(ProviderError::ResponseOversize);
         }
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| ProviderError::Transport)?
-        {
-            if bytes.len().saturating_add(chunk.len()) > PROVIDER_RESPONSE_MAX_BYTES {
-                return Err(ProviderError::ResponseOversize);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| ProviderError::Schema)
+        bytes.extend_from_slice(&chunk);
     }
+    serde_json::from_slice(&bytes).map_err(|_| ProviderError::Schema)
+}
+
+#[derive(Clone)]
+pub struct EmbeddingProvider {
+    client: reqwest::Client,
+    endpoint: String,
+    model: String,
+    api_key_env: String,
+    dimensions: u32,
+    timeout: Duration,
+    batch_size: u16,
+    daily_call_budget: u32,
+}
+
+impl EmbeddingProvider {
+    pub fn new(config: &EmbeddingConfig) -> Result<Self, ProviderError> {
+        if !config.enabled {
+            return Err(ProviderError::Disabled);
+        }
+        let endpoint = format!(
+            "{}/embeddings",
+            config.base_url.as_str().trim_end_matches('/')
+        );
+        let timeout = Duration::from_secs(config.timeout.seconds());
+        let client = reqwest::Client::builder()
+            // Authentication headers must never follow redirects to another origin.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout.min(Duration::from_secs(30)))
+            .build()
+            .map_err(|_| ProviderError::Transport)?;
+        Ok(Self {
+            client,
+            endpoint,
+            model: config.model.clone(),
+            api_key_env: config.api_key_env.clone(),
+            dimensions: config.dimensions,
+            timeout,
+            batch_size: config.batch_size,
+            daily_call_budget: config.daily_call_budget,
+        })
+    }
+
+    pub const fn dimensions(&self) -> u32 {
+        self.dimensions
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub const fn batch_size(&self) -> u16 {
+        self.batch_size
+    }
+
+    pub const fn daily_call_budget(&self) -> u32 {
+        self.daily_call_budget
+    }
+
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, ProviderError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if inputs.len() > usize::from(self.batch_size) {
+            return Err(ProviderError::RequestOversize);
+        }
+        let secret = std::env::var(&self.api_key_env)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or(ProviderError::MissingSecret)?;
+        let encoded = serde_json::to_vec(&serde_json::json!({
+            "model": self.model,
+            "input": inputs,
+            "dimensions": self.dimensions,
+        }))
+        .map_err(|_| ProviderError::Schema)?;
+        if encoded.len() > EMBEDDING_REQUEST_MAX_BYTES {
+            return Err(ProviderError::RequestOversize);
+        }
+        let envelope = tokio::time::timeout(self.timeout, async {
+            let response = self
+                .client
+                .post(&self.endpoint)
+                .bearer_auth(secret)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(encoded)
+                .send()
+                .await
+                .map_err(|_| ProviderError::Transport)?;
+            read_bounded_json(response, EMBEDDING_RESPONSE_MAX_BYTES).await
+        })
+        .await
+        .map_err(|_| ProviderError::Timeout)??;
+        parse_embedding_response(&envelope, inputs.len(), self.dimensions as usize)
+    }
+}
+
+fn parse_embedding_response(
+    envelope: &serde_json::Value,
+    expected_count: usize,
+    expected_dims: usize,
+) -> Result<Vec<Vec<f32>>, ProviderError> {
+    let data = envelope
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(ProviderError::Schema)?;
+    if data.len() != expected_count {
+        return Err(ProviderError::Schema);
+    }
+    let mut ordered: Vec<Option<Vec<f32>>> = vec![None; expected_count];
+    for item in data {
+        let index = item
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|&idx| idx < expected_count)
+            .ok_or(ProviderError::Schema)?;
+        if ordered[index].is_some() {
+            return Err(ProviderError::Schema);
+        }
+        let values = item
+            .get("embedding")
+            .and_then(serde_json::Value::as_array)
+            .filter(|arr| arr.len() == expected_dims)
+            .ok_or(ProviderError::Schema)?;
+        let mut vector = Vec::with_capacity(expected_dims);
+        for raw in values {
+            let number = raw.as_f64().ok_or(ProviderError::Schema)? as f32;
+            if !number.is_finite() {
+                return Err(ProviderError::Schema);
+            }
+            vector.push(number);
+        }
+        ordered[index] = Some(vector);
+    }
+    ordered
+        .into_iter()
+        .map(|slot| slot.ok_or(ProviderError::Schema))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RerankScore {
+    pub index: usize,
+    pub relevance_score: f32,
+}
+
+#[derive(Clone)]
+pub struct RerankProvider {
+    client: reqwest::Client,
+    endpoint: String,
+    model: String,
+    api_key_env: String,
+    timeout: Duration,
+    top_n: u8,
+}
+
+impl RerankProvider {
+    pub fn new(config: &RerankConfig) -> Result<Self, ProviderError> {
+        if !config.enabled {
+            return Err(ProviderError::Disabled);
+        }
+        let endpoint = format!("{}/rerank", config.base_url.as_str().trim_end_matches('/'));
+        let timeout = Duration::from_secs(config.timeout.seconds());
+        let client = reqwest::Client::builder()
+            // Authentication headers must never follow redirects to another origin.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout.min(Duration::from_secs(30)))
+            .build()
+            .map_err(|_| ProviderError::Transport)?;
+        Ok(Self {
+            client,
+            endpoint,
+            model: config.model.clone(),
+            api_key_env: config.api_key_env.clone(),
+            timeout,
+            top_n: config.top_n,
+        })
+    }
+
+    pub const fn top_n(&self) -> u8 {
+        self.top_n
+    }
+
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub async fn rerank(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_n: Option<usize>,
+    ) -> Result<Vec<RerankScore>, ProviderError> {
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let effective_top_n = top_n
+            .unwrap_or(usize::from(self.top_n))
+            .clamp(1, usize::from(self.top_n))
+            .min(documents.len());
+        let secret = std::env::var(&self.api_key_env)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or(ProviderError::MissingSecret)?;
+        let encoded = serde_json::to_vec(&serde_json::json!({
+            "model": self.model,
+            "query": query,
+            "documents": documents,
+            "top_n": effective_top_n,
+        }))
+        .map_err(|_| ProviderError::Schema)?;
+        if encoded.len() > RERANK_REQUEST_MAX_BYTES {
+            return Err(ProviderError::RequestOversize);
+        }
+        let envelope = tokio::time::timeout(self.timeout, async {
+            let response = self
+                .client
+                .post(&self.endpoint)
+                .bearer_auth(secret)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(encoded)
+                .send()
+                .await
+                .map_err(|_| ProviderError::Transport)?;
+            read_bounded_json(response, RERANK_RESPONSE_MAX_BYTES).await
+        })
+        .await
+        .map_err(|_| ProviderError::Timeout)??;
+        parse_rerank_response(&envelope, documents.len(), effective_top_n)
+    }
+}
+
+fn parse_rerank_response(
+    envelope: &serde_json::Value,
+    doc_count: usize,
+    top_n: usize,
+) -> Result<Vec<RerankScore>, ProviderError> {
+    let results = envelope
+        .get("results")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(ProviderError::Schema)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut scores = Vec::with_capacity(results.len());
+    for item in results {
+        let index = item
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|&idx| idx < doc_count)
+            .ok_or(ProviderError::Schema)?;
+        if !seen.insert(index) {
+            return Err(ProviderError::Schema);
+        }
+        let relevance_score = item
+            .get("relevance_score")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or(ProviderError::Schema)? as f32;
+        if !relevance_score.is_finite() {
+            return Err(ProviderError::Schema);
+        }
+        scores.push(RerankScore {
+            index,
+            relevance_score,
+        });
+    }
+    scores.sort_by(|a, b| {
+        b.relevance_score
+            .total_cmp(&a.relevance_score)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    scores.truncate(top_n);
+    Ok(scores)
 }
 
 fn response_content(
@@ -1339,6 +1625,246 @@ mod tests {
         assert_eq!(detected.decision.segments.len(), 1);
         assert_eq!(detected.decision.tail_start_msg_idx, 2);
         assert_eq!((detected.input_tokens, detected.output_tokens), (120, 35));
+        server.await.unwrap();
+    }
+
+    async fn spawn_http_mock(
+        responses: Vec<(u16, String, Option<Duration>)>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            for (status, body, delay) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let mut expected_total = None;
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    if expected_total.is_none()
+                        && let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let header_end = pos + 4;
+                        let headers = String::from_utf8_lossy(&request[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(header_end + content_len);
+                    }
+                    if expected_total.is_some_and(|total| request.len() >= total) {
+                        break;
+                    }
+                }
+                if let Some(wait) = delay {
+                    tokio::time::sleep(wait).await;
+                }
+                let extra = if status == 302 {
+                    "Location: http://localhost:1/steal\r\n"
+                } else {
+                    ""
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} TEST\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn embedding_provider_validates_dims_finiteness_redirects_errors_and_timeouts() {
+        let mut cfg = EmbeddingConfig::default();
+        assert!(matches!(
+            EmbeddingProvider::new(&cfg),
+            Err(ProviderError::Disabled)
+        ));
+
+        let vec64 = |v: f32| vec![v; 64];
+        let mut bad_non_finite = vec![0.1_f64; 64];
+        bad_non_finite[0] = 1e308;
+        let responses = vec![
+            // 1. Out-of-order happy path
+            (
+                200,
+                serde_json::json!({
+                    "data": [
+                        {"index": 1, "embedding": vec64(2.0)},
+                        {"index": 0, "embedding": vec64(1.0)}
+                    ]
+                })
+                .to_string(),
+                None,
+            ),
+            // 2. Wrong dimensions
+            (
+                200,
+                serde_json::json!({"data": [{"index": 0, "embedding": [0.1, 0.2]}]}).to_string(),
+                None,
+            ),
+            // 3. Overflowing float -> non-finite f32
+            (
+                200,
+                serde_json::json!({"data": [{"index": 0, "embedding": bad_non_finite}]})
+                    .to_string(),
+                None,
+            ),
+            // 4. Redirect rejected (Policy::none -> NonSuccess)
+            (302, "{}".into(), None),
+            // 5. Server 500 error
+            (500, r#"{"error":"boom"}"#.into(), None),
+            // 6. Timeout
+            (200, "{}".into(), Some(Duration::from_secs(2))),
+        ];
+        let (port, server) = spawn_http_mock(responses).await;
+        cfg.enabled = true;
+        cfg.dimensions = 64;
+        cfg.timeout = evertrace_domain::config::DurationValue::from_seconds(1).unwrap();
+        cfg.base_url = evertrace_domain::config::ValidatedBaseUrl::parse(&format!(
+            "http://localhost:{port}/v1"
+        ))
+        .unwrap();
+        cfg.api_key_env = "EVERTRACE_UNSET_TEST_EMBED_KEY_999".into();
+        let missing_key = EmbeddingProvider::new(&cfg).unwrap();
+        assert_eq!(
+            missing_key.embed(&["hello".into()]).await,
+            Err(ProviderError::MissingSecret)
+        );
+
+        cfg.api_key_env = "PATH".into();
+        let client = EmbeddingProvider::new(&cfg).unwrap();
+        assert!(client.embed(&[]).await.unwrap().is_empty());
+
+        let out = client.embed(&["a".into(), "b".into()]).await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0][0], 1.0);
+        assert_eq!(out[1][0], 2.0);
+        assert_eq!(
+            client.embed(&["a".into()]).await,
+            Err(ProviderError::Schema)
+        );
+        assert_eq!(
+            client.embed(&["a".into()]).await,
+            Err(ProviderError::Schema)
+        );
+        assert_eq!(
+            client.embed(&["a".into()]).await,
+            Err(ProviderError::NonSuccess)
+        );
+        assert_eq!(
+            client.embed(&["a".into()]).await,
+            Err(ProviderError::NonSuccess)
+        );
+        assert_eq!(
+            client.embed(&["a".into()]).await,
+            Err(ProviderError::Timeout)
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rerank_provider_validates_indices_finiteness_ordering_errors_and_timeouts() {
+        let mut cfg = RerankConfig::default();
+        assert!(matches!(
+            RerankProvider::new(&cfg),
+            Err(ProviderError::Disabled)
+        ));
+
+        let responses = vec![
+            // 1. Happy path sorted descending and capped to top_n
+            (
+                200,
+                serde_json::json!({
+                    "results": [
+                        {"index": 0, "relevance_score": 0.2},
+                        {"index": 2, "relevance_score": 0.9},
+                        {"index": 1, "relevance_score": 0.5}
+                    ]
+                })
+                .to_string(),
+                None,
+            ),
+            // 2. Out-of-bounds index
+            (
+                200,
+                serde_json::json!({"results": [{"index": 5, "relevance_score": 0.9}]}).to_string(),
+                None,
+            ),
+            // 3. Overflowing non-finite score
+            (
+                200,
+                serde_json::json!({"results": [{"index": 0, "relevance_score": 1e308}]})
+                    .to_string(),
+                None,
+            ),
+            // 4. Duplicate index
+            (
+                200,
+                serde_json::json!({
+                    "results": [
+                        {"index": 0, "relevance_score": 0.9},
+                        {"index": 0, "relevance_score": 0.8}
+                    ]
+                })
+                .to_string(),
+                None,
+            ),
+            // 5. HTTP 503 error
+            (503, "{}".into(), None),
+            // 6. Timeout
+            (200, "{}".into(), Some(Duration::from_secs(2))),
+        ];
+        let (port, server) = spawn_http_mock(responses).await;
+        cfg.enabled = true;
+        cfg.top_n = 2;
+        cfg.timeout = evertrace_domain::config::DurationValue::from_seconds(1).unwrap();
+        cfg.base_url = evertrace_domain::config::ValidatedBaseUrl::parse(&format!(
+            "http://localhost:{port}/v1"
+        ))
+        .unwrap();
+        cfg.api_key_env = "PATH".into();
+        let client = RerankProvider::new(&cfg).unwrap();
+        assert!(client.rerank("q", &[], None).await.unwrap().is_empty());
+
+        let docs = vec!["d0".into(), "d1".into(), "d2".into()];
+        let ranked = client.rerank("q", &docs, None).await.unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].index, 2);
+        assert_eq!(ranked[1].index, 1);
+        assert_eq!(
+            client.rerank("q", &docs, None).await,
+            Err(ProviderError::Schema)
+        );
+        assert_eq!(
+            client.rerank("q", &docs, None).await,
+            Err(ProviderError::Schema)
+        );
+        assert_eq!(
+            client.rerank("q", &docs, None).await,
+            Err(ProviderError::Schema)
+        );
+        assert_eq!(
+            client.rerank("q", &docs, None).await,
+            Err(ProviderError::NonSuccess)
+        );
+        assert_eq!(
+            client.rerank("q", &docs, None).await,
+            Err(ProviderError::Timeout)
+        );
         server.await.unwrap();
     }
 }
