@@ -10,7 +10,51 @@ use crate::search::detail::SearchReadAccess;
 
 use super::*;
 
+const FAST_SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_millis(750);
+const DEEP_SEARCH_MAX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl McpActionService {
+    pub(super) fn normal_search_deadline_budget(
+        &self,
+        declared_mode: Option<evertrace_domain::config::SearchMode>,
+    ) -> std::time::Duration {
+        let (default_mode, llm_secs, embed_secs, rerank_secs) =
+            match self.operation_config.as_deref() {
+                Some(effective) => {
+                    let cfg = effective.config();
+                    (
+                        cfg.search.default_mode,
+                        if cfg.llm.enabled {
+                            cfg.llm.timeout.seconds()
+                        } else {
+                            0
+                        },
+                        if cfg.embedding.enabled {
+                            cfg.embedding.timeout.seconds()
+                        } else {
+                            0
+                        },
+                        if cfg.rerank.enabled {
+                            cfg.rerank.timeout.seconds()
+                        } else {
+                            0
+                        },
+                    )
+                }
+                None => (evertrace_domain::config::SearchMode::Fast, 0, 0, 0),
+            };
+        let mode = declared_mode.unwrap_or(default_mode);
+        if mode != evertrace_domain::config::SearchMode::Deep {
+            return FAST_SEARCH_DEADLINE;
+        }
+        let configured = std::time::Duration::from_secs(
+            llm_secs
+                .saturating_add(embed_secs)
+                .saturating_add(rerank_secs),
+        );
+        configured.clamp(FAST_SEARCH_DEADLINE, DEEP_SEARCH_MAX_DEADLINE)
+    }
+
     fn protect_search_context(&self, context: &mut SearchContext) -> Result<(), McpServiceError> {
         let key =
             evertrace_capture::DeviceKeyStore::new(self.runtime_snapshot.device_key_dir.clone())
@@ -363,15 +407,14 @@ impl McpActionService {
         } else {
             final_limit
         };
-        let retrieval_token_budget = if retrieval_pool_limit > final_limit {
-            1_200_u32
-                .saturating_mul((retrieval_pool_limit / final_limit.max(1)).max(1))
-                .min(8_192)
-        } else if effective_mode == evertrace_domain::config::SearchMode::Deep {
-            2_400
-        } else {
-            1_200
+        let base_token_budget = match effective_mode {
+            evertrace_domain::config::SearchMode::Fast => 1_200_u32,
+            evertrace_domain::config::SearchMode::Deep => 2_400_u32,
         };
+        let retrieval_token_budget = base_token_budget
+            .saturating_mul(retrieval_pool_limit)
+            .div_ceil(final_limit.max(1))
+            .min(8_192);
 
         let temporal = scope.temporal;
         let mut quantity = vec![QuantityConstraint::ResultLimit {
@@ -500,6 +543,12 @@ impl McpActionService {
             scope.deadline,
         )
         .await;
+        let remaining_after_embed = scope
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        context.budget.latency_us_remaining = u64::try_from(remaining_after_embed.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let search = ProductionSearch::new(self.search_index.clone())
             .with_validated_frontier(scope.context.frontier)
             .with_raw_sources(true)
@@ -514,10 +563,10 @@ impl McpActionService {
         let mut items = Vec::new();
         let mut classification_omitted = BTreeSet::new();
         let mut blocked_candidates = BTreeSet::new();
+        let deep_allowed = effective_mode == evertrace_domain::config::SearchMode::Deep
+            && found.completeness != evertrace_domain::query::RetrievalCompleteness::Unknown;
 
-        if !found.candidates.is_empty()
-            || effective_mode == evertrace_domain::config::SearchMode::Deep
-        {
+        if !found.candidates.is_empty() || deep_allowed {
             let object_snapshot = self
                 .writer
                 .project_objects()
@@ -540,7 +589,7 @@ impl McpActionService {
                 )
                 .await?;
 
-            if effective_mode == evertrace_domain::config::SearchMode::Deep {
+            if deep_allowed {
                 let rewritten_queries = crate::search::deep::rewrite_deep_queries(
                     &llm_cfg,
                     &search_cfg,
@@ -555,16 +604,20 @@ impl McpActionService {
                     )
                     .load()
                 {
+                    let r1_authorized_ids = authorized_candidates
+                        .iter()
+                        .map(|c| c.candidate_id.clone())
+                        .collect::<BTreeSet<_>>();
                     let mut round2_batches = Vec::with_capacity(rewritten_queries.len());
                     for rewritten in &rewritten_queries {
                         let remaining = scope
                             .deadline
                             .saturating_duration_since(std::time::Instant::now());
-                        let remaining_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
-                        if remaining_us == 0 {
+                        if remaining <= crate::search::query::LOCAL_FALLBACK_RESERVE {
                             break;
                         }
-                        let Some(r2_ctx) = crate::search::deep::prepare_round2_context(
+                        let remaining_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
+                        let Some(mut r2_ctx) = crate::search::deep::prepare_round2_context(
                             &context,
                             rewritten,
                             &device_key,
@@ -578,12 +631,28 @@ impl McpActionService {
                             scope.deadline,
                         )
                         .await;
+                        let r2_remaining = scope
+                            .deadline
+                            .saturating_duration_since(std::time::Instant::now());
+                        let r2_remaining_us =
+                            u64::try_from(r2_remaining.as_micros()).unwrap_or(u64::MAX);
+                        if r2_remaining_us == 0 {
+                            break;
+                        }
+                        r2_ctx.budget.latency_us_remaining = r2_remaining_us;
                         let Ok(r2_found) = search
                             .search_with_embedding(r2_ctx, r2_embedding.as_deref())
                             .await
                         else {
                             continue;
                         };
+                        if r2_found.completeness
+                            == evertrace_domain::query::RetrievalCompleteness::Unknown
+                        {
+                            continue;
+                        }
+                        let mut r2_omitted = BTreeSet::new();
+                        let mut r2_blocked = BTreeSet::new();
                         let Ok(r2_authorized) = self
                             .authorize_search_candidates(
                                 repository_report,
@@ -591,13 +660,27 @@ impl McpActionService {
                                 scope.anchor.repository_id,
                                 scope.deadline,
                                 r2_found.candidates,
-                                &mut classification_omitted,
-                                &mut blocked_candidates,
+                                &mut r2_omitted,
+                                &mut r2_blocked,
                             )
                             .await
                         else {
                             continue;
                         };
+                        if std::time::Instant::now() >= scope.deadline {
+                            // Never let an expired Round-2 timeout strip authorized Round-1 hits.
+                            break;
+                        }
+                        for id in r2_omitted {
+                            if !r1_authorized_ids.contains(&id) {
+                                classification_omitted.insert(id);
+                            }
+                        }
+                        for id in r2_blocked {
+                            if !r1_authorized_ids.contains(&id) {
+                                blocked_candidates.insert(id);
+                            }
+                        }
                         found.omitted_refs.extend(r2_found.omitted_refs);
                         if !r2_authorized.is_empty() {
                             round2_batches.push(r2_authorized);

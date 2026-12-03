@@ -851,3 +851,336 @@ async fn hybrid_cross_lingual_zvec_post_gate_rerank_limits_and_silent_fallback()
     drop(handle);
     writer_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn hanging_embedding_preserves_fts5_fallback_and_round2_timeout_keeps_round1_hits() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let repo_ok_path = temp.path().join("repo-ok").display().to_string();
+    std::fs::create_dir(&repo_ok_path).unwrap();
+
+    let adapter = temp.path().join("adapter");
+    let dated = adapter.join("sessions/2026/09/12");
+    std::fs::create_dir_all(&dated).unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let session = "019d0000-0000-7000-8000-0000000003e9";
+    let transcript = dated.join(format!("rollout-2026-09-12T00-00-00-{session}.jsonl"));
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "ordinal":0,"timestamp":"2026-09-12T00:00:00Z","type":"session_meta",
+                "payload":{"id":session,"session_id":session,"cwd":repo_ok_path,
+                "originator":"codex_cli_rs","model_provider":"test","git":null}
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        adapter.join("config.toml"),
+        format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n",
+            serde_json::to_string(&repo_ok_path).unwrap()
+        ),
+    )
+    .unwrap();
+    let report = evertrace_engine::repository::observe_session_catalog_report(
+        transcript.to_str(),
+        session,
+        "tool",
+        None,
+    )
+    .unwrap();
+
+    let runtime = runtime_snapshot(&data_dir);
+    let key = DeviceKeyStore::new(&runtime.device_key_dir)
+        .load_or_create()
+        .unwrap();
+    let writer = open_writer(&data_dir).await.unwrap();
+    let (handle, writer_task) = spawn_writer(writer, 16).unwrap();
+
+    let repo_ok = RepositoryId::new_v7();
+    let task_ok = TaskId::new_v7();
+    handle
+        .commit(
+            JournalCommand::new(
+                CommandId::new_v7(),
+                vec![JournalEventDraft::runtime(
+                    1,
+                    [0x3d; 32],
+                    "s3d-hang",
+                    JournalPayload::RepositoryInstanceRecorded(Box::new(repository(
+                        repo_ok,
+                        &repo_ok_path,
+                        1,
+                    ))),
+                )],
+            )
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    handle
+        .commit(
+            create_task(
+                WorkCommandContext {
+                    command_id: CommandId::new_v7(),
+                    occurred_at_us: 2,
+                    effective_config_hash: [0x3d; 32],
+                    algorithm_revision: "s3d-hang",
+                },
+                task(task_ok, repo_ok),
+            )
+            .unwrap(),
+            2,
+        )
+        .await
+        .unwrap();
+
+    let mut capture = CaptureRuntime::open(runtime.clone()).unwrap();
+    capture
+        .capture(capture_input(
+            "oom",
+            1,
+            repo_ok,
+            "CUDA out of memory during batch_size=64",
+            false,
+        ))
+        .unwrap();
+    drop(capture);
+    assert_eq!(
+        EvidenceIngestor::new(runtime.clone(), handle.clone(), [0x3d; 32], "s3d-hang")
+            .unwrap()
+            .drain_once()
+            .await
+            .unwrap()
+            .committed_frames,
+        1
+    );
+    let (cmd, oom_rev) = atom_command(
+        "source-3d",
+        "oom",
+        "CUDA out of memory during batch_size=64",
+        AtomScope::Repository {
+            repository_instance_id: repo_ok,
+        },
+        5,
+    );
+    handle.commit(cmd, 5).await.unwrap();
+    let oom_rev_str = oom_rev.to_string();
+
+    // Stub 1: always hangs /embeddings for 12s (far exceeding both 750ms MCP and 5s WebUI deadlines).
+    let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_port = hang_listener.local_addr().unwrap().port();
+    let hang_server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = hang_listener.accept().await {
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut socket).await;
+                tokio::time::sleep(Duration::from_secs(12)).await;
+            });
+        }
+    });
+
+    let mut hang_cfg_file = EffectiveConfig::default().config().clone();
+    let hang_base = ValidatedBaseUrl::parse(&format!("http://localhost:{hang_port}/v1")).unwrap();
+    hang_cfg_file.embedding.enabled = true;
+    hang_cfg_file.embedding.base_url = hang_base;
+    hang_cfg_file.embedding.api_key_env = "PATH".into();
+    hang_cfg_file.embedding.dimensions = TEST_DIMS as u32;
+    hang_cfg_file.embedding.timeout = DurationValue::from_seconds(15).unwrap();
+    hang_cfg_file.rerank.enabled = false;
+    let hang_cfg = EffectiveConfig::new(hang_cfg_file).unwrap();
+
+    let mcp_base = McpActionService::open(
+        McpBindingAuthority::new(key),
+        &data_dir,
+        handle.clone(),
+        runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .with_session_report(Arc::new(tokio::sync::RwLock::new(Some(report.clone()))));
+    let mcp_hang = mcp_base.for_config(&hang_cfg).unwrap();
+
+    // Case A: MCP Fast search (750ms deadline, 15s embedding timeout) silently falls back to FTS5.
+    let mcp_res = mcp_hang
+        .handle(
+            "conn-hang",
+            McpServiceRequest {
+                request_id: RequestId::new_v7(),
+                action: McpServiceAction::Search,
+                workspace: repo_ok.to_string(),
+                input: "CUDA out of memory".into(),
+                refs: Vec::new(),
+                client_cwd: repo_ok_path.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        mcp_res
+            .items
+            .iter()
+            .any(|item| item.object_revision_ref.as_deref() == Some(oom_rev_str.as_str())),
+        "hanging embedding must still return FTS5 hit via MCP: {mcp_res:?}"
+    );
+    assert!(
+        !mcp_res
+            .warnings
+            .iter()
+            .any(|w| w == "source_read_restricted"),
+        "hanging embedding must not starve auth deadline into source_read_restricted: {:?}",
+        mcp_res.warnings
+    );
+
+    // Case B: WebUI HumanGovernanceService (5s deadline, 15s embedding timeout) falls back to FTS5.
+    let gov_base = HumanGovernanceService::new(handle.clone(), [0x3d; 32])
+        .with_session_report(Arc::new(tokio::sync::RwLock::new(Some(report))));
+    let gov_hang = gov_base.for_config(&hang_cfg).unwrap();
+    let repo_sel = MemoryScopeSelection::Repository {
+        repository_id: repo_ok,
+    };
+    let gov_res = gov_hang
+        .search(HumanSearchQuery {
+            text: "CUDA out of memory".into(),
+            selection: repo_sel,
+            facets: empty_facets(repo_sel, 8),
+            limit: 8,
+            paging: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        gov_res
+            .result
+            .candidates
+            .iter()
+            .any(|c| c.candidate_id == oom_rev_str),
+        "hanging embedding must still return FTS5 hit via WebUI: {:?}",
+        gov_res.result
+    );
+    assert!(
+        !gov_res
+            .result
+            .degraded_reasons
+            .contains("source_read_restricted"),
+        "hanging embedding must not cause WebUI source_read_restricted: {:?}",
+        gov_res.result.degraded_reasons
+    );
+    hang_server.abort();
+
+    // Case C: Deep Mode with realistic >750ms LLM rewrite latency (900ms) + hanging Round-2 embedding
+    // must (1) survive past Fast's 750ms deadline to invoke LLM rewrite and (2) preserve authorized
+    // Round-1 hits without retroactive stripping or spurious source_read_restricted.
+    let deep_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let deep_port = deep_listener.local_addr().unwrap().port();
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_srv = Arc::clone(&llm_calls);
+    let deep_server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = deep_listener.accept().await {
+            let calls = Arc::clone(&llm_calls_srv);
+            tokio::spawn(async move {
+                let (path, body) = read_http_request(&mut socket).await;
+                if path.ends_with("/chat/completions") {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Simulate realistic 900ms network LLM latency (> Fast's 750ms ceiling).
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    let resp = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": r#"{"sufficient":false,"rewritten_queries":["CUDA out of memory batch_size"]}"#
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 25, "completion_tokens": 14}
+                    })
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                } else if path.ends_with("/embeddings") {
+                    if body.contains("batch_size") {
+                        // Round-2 embedding hangs past Deep Mode's configured 2s deadline.
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    } else {
+                        let resp = serde_json::json!({
+                            "data": [{"index": 0, "embedding": unit_vec(0)}]
+                        })
+                        .to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut deep_cfg_file = EffectiveConfig::default().config().clone();
+    let deep_base = ValidatedBaseUrl::parse(&format!("http://localhost:{deep_port}/v1")).unwrap();
+    deep_cfg_file.llm.enabled = true;
+    deep_cfg_file.llm.base_url = deep_base.clone();
+    deep_cfg_file.llm.api_key_env = "PATH".into();
+    deep_cfg_file.llm.timeout = DurationValue::from_seconds(2).unwrap();
+    deep_cfg_file.embedding.enabled = true;
+    deep_cfg_file.embedding.base_url = deep_base;
+    deep_cfg_file.embedding.api_key_env = "PATH".into();
+    deep_cfg_file.embedding.dimensions = TEST_DIMS as u32;
+    deep_cfg_file.embedding.timeout = DurationValue::from_seconds(1).unwrap();
+    deep_cfg_file.rerank.enabled = false;
+    let deep_cfg = EffectiveConfig::new(deep_cfg_file).unwrap();
+    let mcp_deep = mcp_base.for_config(&deep_cfg).unwrap();
+
+    let deep_res = mcp_deep
+        .handle(
+            "conn-deep-timeout",
+            McpServiceRequest {
+                request_id: RequestId::new_v7(),
+                action: McpServiceAction::Search,
+                workspace: repo_ok.to_string(),
+                input: "CUDA out of memory; filter mode=deep".into(),
+                refs: Vec::new(),
+                client_cwd: repo_ok_path,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        1,
+        "deep mode must get realistic >750ms budget so 900ms LLM rewrite executes"
+    );
+    assert!(
+        deep_res
+            .items
+            .iter()
+            .any(|item| item.object_revision_ref.as_deref() == Some(oom_rev_str.as_str())),
+        "Round-2 embedding hang/timeout must preserve authorized Round-1 hit: {deep_res:?}"
+    );
+    assert!(
+        !deep_res
+            .warnings
+            .iter()
+            .any(|w| w == "source_read_restricted"),
+        "Round-2 timeout must never retroactively flag source_read_restricted: {:?}",
+        deep_res.warnings
+    );
+
+    deep_server.abort();
+    drop((mcp_hang, mcp_deep, mcp_base, gov_hang, gov_base, handle));
+    writer_task.await.unwrap().unwrap();
+}

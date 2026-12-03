@@ -321,9 +321,9 @@ impl McpActionService {
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
-        let (work_relation, temporal, count_unit, grounded_search) = if action
+        let (declared_mode, work_relation, temporal, count_unit, grounded_search) = if action
             == McpServiceAction::Search
-            && let Ok((text, _)) = crate::search::explicit_search_filters(&input)
+            && let Ok((text, filters)) = crate::search::explicit_search_filters(&input)
         {
             let invalid = |warning| {
                 empty_result(
@@ -347,9 +347,15 @@ impl McpActionService {
                 || crate::search::explicit_atom_relation(text, &refs).is_some()
                 || crate::search::explicit_global_support(text, &refs).is_some()
                 || crate::search::entity_list_topic(text).is_some();
-            (work_relation, temporal, count_unit, grounded)
+            (
+                filters.and_then(|f| f.mode),
+                work_relation,
+                temporal,
+                count_unit,
+                grounded,
+            )
         } else {
-            (None, None, None, false)
+            (None, None, None, None, false)
         };
         let exact_operator = temporal.is_some() || count_unit.is_some();
         let work_search = work_relation.is_none()
@@ -371,7 +377,8 @@ impl McpActionService {
                 .normal_search_current_context(request)
                 .await
                 .map_err(|_| McpServiceError::Store)?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
+            let deadline_budget = self.normal_search_deadline_budget(declared_mode);
+            let deadline = std::time::Instant::now() + deadline_budget;
             let anchor = super::scope::resolve_search_anchor(&context.scope, &binding, &client_cwd);
             let structured_search =
                 filtered_search || exact_operator || work_relation.is_some() || grounded_search;

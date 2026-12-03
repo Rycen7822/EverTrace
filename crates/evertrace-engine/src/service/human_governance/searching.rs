@@ -138,7 +138,7 @@ impl HumanGovernanceService {
             facets.scope_boundary = query.selection.boundary();
         }
         let max_hits = u32::from(query.limit.clamp(1, 32));
-        let context = SearchContext {
+        let mut context = SearchContext {
             query_anchor: QueryAnchor::unavailable(),
             execution: None,
             intent: SearchIntent::StageAssistance,
@@ -191,6 +191,13 @@ impl HumanGovernanceService {
         let query_embedding =
             crate::search::query::embed_search_query(&embedding_cfg, &protected_query, deadline)
                 .await;
+        context.budget.latency_us_remaining = u64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_micros(),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
         let index = SearchIndex::open_with_read_handle(&data_dir, reader)
             .await
             .map_err(|_| HumanGovernanceError::Store)?;

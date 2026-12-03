@@ -26,6 +26,8 @@ use super::expand::{detect_atom_conflicts, expand_relations};
 const RRF_K: f32 = 60.0;
 const JOINT_BOOST_WEIGHT: f32 = 0.25;
 const RERANK_DOC_MAX_BYTES: usize = 4_096;
+pub(crate) const LOCAL_FALLBACK_RESERVE: Duration = Duration::from_millis(250);
+const RERANK_TAIL_RESERVE: Duration = Duration::from_millis(50);
 const SEARCH_EVIDENCE_SURFACE: &str = "evidence_surface";
 const MAX_FETCH_MULTIPLIER: usize = 4;
 
@@ -905,11 +907,12 @@ pub(crate) async fn embed_search_query(
         return None;
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    let embed_budget = remaining.checked_sub(LOCAL_FALLBACK_RESERVE)?;
+    if embed_budget.is_zero() {
         return None;
     }
     let provider = crate::provider::EmbeddingProvider::new(config).ok()?;
-    let budget = remaining.min(provider.timeout());
+    let budget = embed_budget.min(provider.timeout());
     let input = [query.to_owned()];
     match tokio::time::timeout(budget, provider.embed(&input)).await {
         Ok(Ok(mut vectors)) if vectors.len() == 1 => vectors.pop(),
@@ -930,7 +933,10 @@ pub(crate) async fn rerank_authorized_candidates(
         return;
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    let Some(rerank_budget) = remaining.checked_sub(RERANK_TAIL_RESERVE) else {
+        return;
+    };
+    if rerank_budget.is_zero() {
         return;
     }
     let Ok(provider) = crate::provider::RerankProvider::new(config) else {
@@ -962,7 +968,7 @@ pub(crate) async fn rerank_authorized_candidates(
             candidate.text[..end].to_owned()
         })
         .collect::<Vec<_>>();
-    let budget = remaining.min(provider.timeout());
+    let budget = rerank_budget.min(provider.timeout());
     let Ok(Ok(scores)) =
         tokio::time::timeout(budget, provider.rerank(query, &docs, Some(top_k))).await
     else {
@@ -1389,5 +1395,43 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(fallback_ordered, vec!["exact-0", "non-1", "non-0", "non-2"]);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_search_query_reserves_local_fallback_margin_on_hanging_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let cfg = EmbeddingConfig {
+            enabled: true,
+            base_url: ValidatedBaseUrl::parse(&format!("http://localhost:{port}/v1")).unwrap(),
+            api_key_env: "PATH".into(),
+            timeout: DurationValue::from_seconds(15).unwrap(),
+            ..Default::default()
+        };
+
+        // Remaining below LOCAL_FALLBACK_RESERVE skips HTTP immediately.
+        let tight_deadline = Instant::now() + Duration::from_millis(150);
+        let skipped = embed_search_query(&cfg, "deadlock", tight_deadline).await;
+        assert!(skipped.is_none());
+        assert!(
+            tight_deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(100),
+            "tight deadline must skip embedding without waiting"
+        );
+
+        // Hanging provider with 15s configured timeout must stop before LOCAL_FALLBACK_RESERVE.
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let timed_out = embed_search_query(&cfg, "deadlock", deadline).await;
+        assert!(timed_out.is_none());
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            left >= Duration::from_millis(150),
+            "hanging embedding starved local FTS5/auth fallback reserve: left={left:?}"
+        );
+        server.abort();
     }
 }
