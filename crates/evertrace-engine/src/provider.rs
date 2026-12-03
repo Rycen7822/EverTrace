@@ -27,6 +27,18 @@ const SYSTEM_PROMPT: &str = concat!(
     r##" unknown fields. Every array field may be empty. candidates must be [] or [candidate] and therefore contain"##,
     r##" at most one item."##,
     "\n",
+    r##"Write for the next technical decision, not session narration: keep subjects on code, artifacts, experiments,"##,
+    r##" or decisions rather than user/agent narration. Route failed or rejected approaches and dead ends to"##,
+    r##" failed_routes; concrete errors, failing commands, and measured numbers to outcome_delta; attributed choices"##,
+    r##" and winning-vs-rejected tradeoffs to decision_delta, each citing direct_refs. Returning candidates: [] is a"##,
+    r##" valid successful digest; emit at most one candidate only when cross-session reuse is supported by direct"##,
+    r##" evidence. For code changes, record repo-relative paths, symbols, branch/location, winning vs rejected"##,
+    r##" variants, and explicitly distinguish verified-passing vs written-untested vs reverted state. For empirical"##,
+    r##" runs, record the intervention variable, comparable baseline, and measured metric; never fabricate"##,
+    r##" percentage improvements without a directly comparable baseline (disclose baseline, dataset, or evaluation"##,
+    r##" changes in omissions or outcome_delta), and never conflate a scoreless OOM, crash, or timeout with"##,
+    r##" hypothesis refutation."##,
+    "\n",
     r##"response={"progress_delta":[semantic_delta],"decision_delta":[semantic_delta],"##,
     r##""failed_routes":[semantic_delta],"resolved_items":[semantic_delta],"open_loops":[semantic_delta],"##,
     r##""outcome_delta":[semantic_delta],"omissions":[omission],"candidates":[]|[candidate],"##,
@@ -134,6 +146,16 @@ const SOURCE_SYSTEM_PROMPT: &str = concat!(
     r##" command success, adoption, verification or authorization. Do not create assets or infer missing execution"##,
     r##" history. candidates MUST be []. Use only supplied direct refs, accounting for each with a summary item or"##,
     r##" omission."##,
+    "\n",
+    r##"Write for the next technical decision, not session narration: keep subjects on code, artifacts, experiments,"##,
+    r##" or decisions rather than user/agent narration. Route failed or rejected approaches and dead ends to"##,
+    r##" failed_routes; concrete errors, failing commands, and measured numbers to outcome_delta; attributed choices"##,
+    r##" and winning-vs-rejected tradeoffs to decision_delta, each citing direct_refs. For code changes, record"##,
+    r##" repo-relative paths, symbols, branch/location, winning vs rejected variants, and explicitly distinguish"##,
+    r##" verified-passing vs written-untested vs reverted state. For empirical runs, record the intervention"##,
+    r##" variable, comparable baseline, and measured metric; never fabricate percentage improvements without a"##,
+    r##" directly comparable baseline (disclose baseline, dataset, or evaluation changes in omissions or"##,
+    r##" outcome_delta), and never conflate a scoreless OOM, crash, or timeout with hypothesis refutation."##,
     "\n",
     r##"response={"progress_delta":[semantic_delta],"decision_delta":[semantic_delta],"##,
     r##""failed_routes":[semantic_delta],"resolved_items":[semantic_delta],"open_loops":[semantic_delta],"##,
@@ -958,5 +980,64 @@ mod tests {
         assert_eq!(content, "{\"ok\":true}");
         assert_eq!(input, 500);
         assert_eq!(output, 1_200);
+    }
+
+    #[test]
+    fn prompts_preserve_closed_contract_and_canonical_hashes() {
+        assert_eq!(
+            canonical_prompt_hash(),
+            sha256(
+                "evertrace.semantic_provider.prompt",
+                1,
+                &CanonicalValue::Bytes(SYSTEM_PROMPT.as_bytes().to_vec()),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            source_prompt_hash(),
+            sha256(
+                "evertrace.semantic_provider.prompt",
+                1,
+                &CanonicalValue::Bytes(SOURCE_SYSTEM_PROMPT.as_bytes().to_vec()),
+            )
+            .unwrap()
+        );
+        assert_ne!(canonical_prompt_hash(), source_prompt_hash());
+
+        let method_prompt = source_method_prompt();
+        for shape in [
+            "procedure_content=",
+            "constraint_expr=",
+            "constraint_field=",
+            "constraint_value=",
+        ] {
+            assert!(method_prompt.contains(shape), "missing {shape}");
+        }
+        assert!(SYSTEM_PROMPT.contains("Returning candidates: [] is a valid successful digest"));
+        assert!(SYSTEM_PROMPT.contains("verified-passing vs written-untested vs reverted"));
+        assert!(SYSTEM_PROMPT.contains("comparable baseline"));
+        assert!(SYSTEM_PROMPT.contains("scoreless OOM, crash, or timeout"));
+        assert!(SOURCE_SYSTEM_PROMPT.contains("describing only the supplied archived messages"));
+        assert!(SOURCE_SYSTEM_PROMPT.contains("candidates MUST be []"));
+        assert!(SOURCE_SYSTEM_PROMPT.contains("scoreless OOM, crash, or timeout"));
+
+        let valid = serde_json::json!({
+            "progress_delta": [],
+            "decision_delta": [{"label": "schedule", "value": "kept cosine warmup", "direct_refs": ["obs:1"]}],
+            "failed_routes": [{"label": "lr", "value": "lr=1e-2 hit OOM at step 12", "direct_refs": ["obs:1"]}],
+            "resolved_items": [],
+            "open_loops": [],
+            "outcome_delta": [{"label": "val_bpb", "value": "1.184 vs baseline 1.210", "direct_refs": ["obs:1"]}],
+            "omissions": [],
+            "candidates": [],
+            "completeness": "complete"
+        });
+        let parsed: ProviderSemanticApplication = serde_json::from_value(valid.clone()).unwrap();
+        assert!(parsed.candidates.is_empty());
+        assert_eq!(parsed.failed_routes.len(), 1);
+
+        let mut unknown_field = valid;
+        unknown_field["task_kind"] = serde_json::json!("coding");
+        assert!(serde_json::from_value::<ProviderSemanticApplication>(unknown_field).is_err());
     }
 }

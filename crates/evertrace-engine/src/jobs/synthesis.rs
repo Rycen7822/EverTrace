@@ -391,6 +391,7 @@ impl SynthesisPlanner {
             trigger,
             delta: direct_delta,
             refs: selected_direct_refs,
+            input_omission,
             physical_only,
         } = input;
         if direct_delta.is_empty() {
@@ -434,7 +435,7 @@ impl SynthesisPlanner {
                 algorithm_revision: job.algorithm_revision.clone(),
                 effective_config_hash: job.config_hash,
             },
-            None,
+            input_omission,
         )?;
         if let Ok(prepared) = &mut resolution {
             prepared.physical_only = physical_only;
@@ -954,6 +955,9 @@ impl SynthesisPlanner {
             }
         };
         if let Some(omission) = input_omission {
+            if application.omissions.len() == 64 {
+                application.omissions.pop();
+            }
             application.omissions.push(omission);
             if application.completeness
                 == evertrace_domain::semantic::SemanticCompleteness::Complete
@@ -1281,6 +1285,7 @@ struct EpisodeJobInput {
     trigger: SemanticDigestTrigger,
     delta: Vec<ProtectedDeltaItem>,
     refs: Vec<String>,
+    input_omission: Option<evertrace_domain::semantic::SemanticOmission>,
     physical_only: bool,
 }
 
@@ -1305,8 +1310,8 @@ fn scheduled_input(
     let task_id = episode.task_id.to_string();
     let authority = SegmentationCurrentView::from_rows(current.frontier(), current.other_rows())
         .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-    let mut by_ref = std::collections::BTreeMap::new();
-    for (surface, _seq) in current
+    let mut ordered = Vec::new();
+    for (surface, seq) in current
         .evidence_surfaces()
         .filter(|(_, seq)| *seq > episode.semantic_watermark && *seq <= episode.source_watermark)
     {
@@ -1338,42 +1343,103 @@ fn scheduled_input(
         {
             continue;
         }
-        if by_ref.len() == 64 && !by_ref.contains_key(&reference) {
-            continue;
-        }
-        by_ref.insert(
-            reference,
-            (
-                ProtectedDeltaKind::Progress,
-                bounded_protected_text(&surface.protected_text),
-            ),
-        );
+        ordered.push((seq, reference, surface));
     }
-    let refs = by_ref.keys().cloned().collect::<Vec<_>>();
-    let delta = by_ref
-        .into_iter()
-        .map(|(reference, (kind, value))| ProtectedDeltaItem {
-            kind,
+    ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let dropped_by_cap = ordered.len() > 64;
+    if dropped_by_cap {
+        ordered.truncate(64);
+    }
+    let mut refs = Vec::with_capacity(ordered.len());
+    let mut delta = Vec::with_capacity(ordered.len());
+    let mut truncated_refs = Vec::new();
+    for (_seq, reference, surface) in ordered {
+        let (value, was_truncated) = bounded_protected_text(&surface.protected_text);
+        if was_truncated {
+            truncated_refs.push(reference.clone());
+        }
+        refs.push(reference.clone());
+        delta.push(ProtectedDeltaItem {
+            kind: ProtectedDeltaKind::Progress,
             value,
             direct_refs: vec![reference],
+        });
+    }
+    refs.sort();
+    truncated_refs.sort();
+    let input_omission = if !truncated_refs.is_empty() || dropped_by_cap {
+        Some(evertrace_domain::semantic::SemanticOmission {
+            category: "episode_input_budget".into(),
+            reason: match (!truncated_refs.is_empty(), dropped_by_cap) {
+                (true, true) => {
+                    "Long protected inputs were head+tail clipped to 4096 bytes and excess inputs beyond 64 items were omitted.".into()
+                }
+                (true, false) => {
+                    "Long protected inputs were head+tail clipped to 4096 bytes; omitted middle segments were not summarized.".into()
+                }
+                (false, true) => "Excess protected inputs beyond 64 items were omitted.".into(),
+                (false, false) => unreachable!(),
+            },
+            direct_refs: truncated_refs,
         })
-        .collect();
+    } else {
+        None
+    };
     Ok(EpisodeJobInput {
         episode,
         trigger,
         delta,
         refs,
+        input_omission,
         physical_only: false,
     })
 }
 
-fn bounded_protected_text(protected_text: &str) -> String {
-    const MAX_BYTES: usize = 4096;
-    let mut end = protected_text.len().min(MAX_BYTES);
-    while !protected_text.is_char_boundary(end) {
-        end -= 1;
+fn sanitize_single_line(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(input.trim());
     }
-    protected_text[..end].to_owned()
+    let mut out = String::with_capacity(input.len());
+    let mut in_control = false;
+    for ch in input.chars() {
+        if ch.is_control() {
+            if !in_control {
+                out.push(' ');
+                in_control = true;
+            }
+        } else {
+            out.push(ch);
+            in_control = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Owned(trimmed.to_owned())
+    }
+}
+
+fn bounded_protected_text(protected_text: &str) -> (String, bool) {
+    const MAX_BYTES: usize = 4096;
+    const OMITTED_MARKER: &str = " ... [omitted middle] ... ";
+    const CONTENT_BUDGET: usize = MAX_BYTES - OMITTED_MARKER.len();
+    const HEAD_BUDGET: usize = CONTENT_BUDGET / 2;
+    const TAIL_BUDGET: usize = CONTENT_BUDGET - HEAD_BUDGET;
+
+    let clean = sanitize_single_line(protected_text);
+    if clean.len() <= MAX_BYTES {
+        return (clean.into_owned(), false);
+    }
+    let head_end = clean.floor_char_boundary(HEAD_BUDGET);
+    let tail_start = clean.ceil_char_boundary(clean.len() - TAIL_BUDGET);
+    let head = clean[..head_end].trim_end();
+    let tail = clean[tail_start..].trim_start();
+    let mut out = String::with_capacity(head.len() + OMITTED_MARKER.len() + tail.len());
+    out.push_str(head);
+    out.push_str(OMITTED_MARKER);
+    out.push_str(tail);
+    (out, true)
 }
 
 fn current_episode(
@@ -2296,5 +2362,393 @@ mod daily_usage_tests {
         );
         assert_eq!(app.omissions[0].direct_refs, vec!["obs:aaa", "obs:ccc"]);
         assert!(app.validate().is_ok());
+    }
+
+    #[test]
+    fn bounded_protected_text_preserves_utf8_head_and_tail_single_line_without_control_chars() {
+        let head = "HEAD_CMD: python train.py --lr=3e-4\r\n";
+        let middle = format!(
+            "{}\t\0\x1b{}",
+            "中文边界测试🚀".repeat(250),
+            "mid-log\n".repeat(300)
+        );
+        let tail = "\nTAIL_RESULT: CUDA OOM at step 42; val_bpb=1.184 结论完成";
+        let raw = format!("{head}{middle}{tail}");
+        assert!(raw.len() > 4096);
+
+        let (bounded, truncated) = bounded_protected_text(&raw);
+        assert!(truncated);
+        assert!(bounded.len() <= 4096);
+        assert!(!bounded.chars().any(char::is_control));
+        assert!(bounded.contains("HEAD_CMD: python train.py --lr=3e-4"));
+        assert!(bounded.contains("[omitted middle]"));
+        assert!(bounded.contains("TAIL_RESULT: CUDA OOM at step 42; val_bpb=1.184 结论完成"));
+
+        let (short, short_truncated) = bounded_protected_text("  line1\r\n\tline2\n  ");
+        assert!(!short_truncated);
+        assert_eq!(short, "line1 line2");
+        assert!(!short.chars().any(char::is_control));
+
+        let exact = "a".repeat(4096);
+        let (same, exact_truncated) = bounded_protected_text(&exact);
+        assert!(!exact_truncated);
+        assert_eq!(same, exact);
+    }
+
+    #[test]
+    fn scheduled_input_orders_direct_delta_by_seq_while_sorting_selected_refs_and_records_truncation()
+     {
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, EvidenceSurface, InstructionAuthority,
+                Operation, OperationKind, PairingState, SourceRole, evidence_span_hash,
+            },
+            ids::{
+                HostOccurrenceId, OperationId, SourceObservationId, TaskId, WorkBindingRevisionId,
+                WorkEpisodeId, WorkstreamId,
+            },
+            work::{
+                BoundaryStatus, CaptureSummary, PendingDeltaStats, PhaseContract, PhaseKind,
+                PrimaryWorkBinding, WorkBindingRevision,
+            },
+        };
+        use evertrace_store::{ObjectFamily, ObjectRow, ObjectRowClass, ProjectionSnapshot};
+
+        let task_id = TaskId::new_v7();
+        let workstream_id = WorkstreamId::new_v7();
+        let episode_id = WorkEpisodeId::new_v7();
+        let episode_revision_id = RevisionId::new_v7();
+        let episode = WorkEpisode {
+            episode_id,
+            revision_id: episode_revision_id,
+            predecessor_revision_id: None,
+            revision_generation: 1,
+            task_id,
+            workstream_id,
+            repository_instance_id: None,
+            worktree_instance_id: None,
+            phase_contract: PhaseContract {
+                local_goal: "verify optimizer change".into(),
+                phase_kind: PhaseKind::Verify,
+                phase_label: "verify".into(),
+                primary_targets: vec!["train.py".into()],
+                entry_conditions: vec!["baseline ready".into()],
+                acceptance_boundary: "metric recorded".into(),
+                expected_state_transition: "digest emitted".into(),
+            },
+            lifecycle_status: EpisodeLifecycle::Closed,
+            boundary_status: BoundaryStatus::Confirmed,
+            source_watermark: 10,
+            semantic_watermark: 1,
+            confirmation_watermark: 10,
+            capture_watermark: 10,
+            entry_worktree_snapshot_id: None,
+            exit_worktree_snapshot_id: None,
+            session_ids: Vec::new(),
+            execution_lane_ids: Vec::new(),
+            attempt_ids: Vec::new(),
+            competing_attempt_group_ids: Vec::new(),
+            operation_burst_refs: Vec::new(),
+            worktree_transition_refs: Vec::new(),
+            failed_attempt_ids: Vec::new(),
+            interrupted_attempt_ids: Vec::new(),
+            returned_but_unselected_attempt_ids: Vec::new(),
+            selected_attempt_ids: Vec::new(),
+            failure_refs: Vec::new(),
+            interruption_refs: Vec::new(),
+            completed_outcome_refs: Vec::new(),
+            selected_outcome_refs: Vec::new(),
+            verification_refs: Vec::new(),
+            open_loops: vec!["check resume".into()],
+            checkpoint_refs: Vec::new(),
+            capture_receipt_revision_ids: Vec::new(),
+            capture_gap_refs: Vec::new(),
+            capture_outage_refs: Vec::new(),
+            pending_delta_stats: PendingDeltaStats::default(),
+            pending_semantic_delta: Some(PendingSemanticInterval {
+                after_watermark: 1,
+                through_watermark: 10,
+            }),
+            boundary_candidate: None,
+            capture_summary: CaptureSummary::default(),
+            segmentation_correction_refs: Vec::new(),
+            work_artifact_refs: Vec::new(),
+            semantic_digest_refs: Vec::new(),
+        };
+        episode.validate().unwrap();
+
+        let obs_first = SourceObservationId::from_digest([0xff; 32]);
+        let obs_second = SourceObservationId::from_digest([0x88; 32]);
+        let obs_third = SourceObservationId::from_digest([0x11; 32]);
+        assert!(obs_third.to_string() < obs_second.to_string());
+        assert!(obs_second.to_string() < obs_first.to_string());
+
+        let long_second = format!(
+            "STEP2_START\n{}\nSTEP2_END: val_bpb=1.184",
+            "中文训练日志 ".repeat(400)
+        );
+        let mut rows = vec![ObjectRow {
+            row_id: format!("object:work:work_episode:{episode_revision_id}"),
+            row_class: Some(ObjectRowClass::Object),
+            object_family: Some(ObjectFamily::Work),
+            object_kind: Some("work_episode".into()),
+            object_id: Some(episode_id.to_string()),
+            current_revision_id: Some(episode_revision_id.to_string()),
+            lifecycle: Some("closed".into()),
+            epistemic: None,
+            authority: None,
+            publication_state: None,
+            support_state: None,
+            project_id: None,
+            repository_id: None,
+            worktree_id: None,
+            task_id: Some(task_id.to_string()),
+            workstream_id: Some(workstream_id.to_string()),
+            session_id: None,
+            payload_json: Some(
+                JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone()))
+                    .canonical_json()
+                    .unwrap()
+                    .into(),
+            ),
+            source_event_seq: 10,
+            projection_generation: 1,
+        }];
+
+        for (index, (obs_id, seq, text)) in [
+            (obs_first, 2_u64, "STEP1_FIRST\nrun baseline".to_owned()),
+            (obs_second, 5_u64, long_second),
+            (obs_third, 8_u64, "STEP3_LAST\nreverted lr=1e-2".to_owned()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let span_hash: String = evidence_span_hash(obs_id, 1, &text)
+                .unwrap()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let surface = EvidenceSurface {
+                source_observation_revision_ref: obs_id,
+                source_role: SourceRole::Tool,
+                content_trust: ContentTrust::Observed,
+                instruction_authority: InstructionAuthority::None,
+                task_id: Some(task_id),
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                event_time_us: seq as i64 * 10,
+                recorded_at_us: seq as i64 * 10,
+                source_sequence: seq,
+                capture_completeness: CaptureCompleteness::Complete,
+                canonicalization_version: 1,
+                span_hash,
+                projection_generation: 1,
+                protected_text: text,
+            };
+            surface.validate().unwrap();
+            let op_id = OperationId::new_v7();
+            let operation = Operation {
+                source_local_pairing: None,
+                operation_id: op_id,
+                host_occurrence_id: HostOccurrenceId::from_digest([index as u8 + 1; 32]),
+                execution_lane_id: None,
+                operation_kind: OperationKind::Observe,
+                input_source_observation_refs: vec![obs_id],
+                result_source_observation_refs: Vec::new(),
+                pairing_state: PairingState::NotApplicable,
+                scope_effect_ids: Vec::new(),
+                artifact_refs: Vec::new(),
+                operation_resolver_version: 1,
+                operation_revision: 1,
+                previous_operation_revision: None,
+            };
+            let binding_id = WorkBindingRevisionId::new_v7();
+            let binding = WorkBindingRevision {
+                work_binding_revision_id: binding_id,
+                operation_id: op_id,
+                revision_generation: 1,
+                predecessor_revision_id: None,
+                primary_binding: PrimaryWorkBinding {
+                    task_id: Some(task_id),
+                    workstream_id: Some(workstream_id),
+                    episode_id: Some(episode_id),
+                    ..Default::default()
+                },
+                secondary_bindings: Vec::new(),
+                scope_effect_refs: Vec::new(),
+                assignment_status: AssignmentStatus::Resolved,
+                evidence_refs: vec![obs_id.to_string()],
+                resolver_version: 1,
+            };
+            rows.push(ObjectRow {
+                row_id: format!("projection:evidence_surface:{obs_id}"),
+                row_class: Some(ObjectRowClass::Projection),
+                object_family: None,
+                object_kind: Some("evidence_surface".into()),
+                object_id: None,
+                current_revision_id: Some(obs_id.to_string()),
+                lifecycle: None,
+                epistemic: Some("evidence".into()),
+                authority: Some("none".into()),
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: None,
+                worktree_id: None,
+                task_id: Some(task_id.to_string()),
+                workstream_id: None,
+                session_id: None,
+                payload_json: Some(
+                    JournalPayload::EvidenceSurfaceRecorded(Box::new(surface))
+                        .canonical_json()
+                        .unwrap()
+                        .into(),
+                ),
+                source_event_seq: seq,
+                projection_generation: 1,
+            });
+            rows.push(ObjectRow {
+                row_id: format!("object:evidence:operation:{op_id}"),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::Evidence),
+                object_kind: Some("operation".into()),
+                object_id: Some(op_id.to_string()),
+                current_revision_id: Some(op_id.to_string()),
+                lifecycle: Some("immutable".into()),
+                epistemic: Some("observed".into()),
+                authority: Some("none".into()),
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: None,
+                worktree_id: None,
+                task_id: Some(task_id.to_string()),
+                workstream_id: None,
+                session_id: None,
+                payload_json: Some(
+                    JournalPayload::OperationDerived(Box::new(operation))
+                        .canonical_json()
+                        .unwrap()
+                        .into(),
+                ),
+                source_event_seq: seq,
+                projection_generation: 1,
+            });
+            rows.push(ObjectRow {
+                row_id: format!("object:work:work_binding:{binding_id}"),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::Work),
+                object_kind: Some("work_binding".into()),
+                object_id: Some(binding_id.to_string()),
+                current_revision_id: Some(binding_id.to_string()),
+                lifecycle: Some("active".into()),
+                epistemic: None,
+                authority: None,
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: None,
+                worktree_id: None,
+                task_id: Some(task_id.to_string()),
+                workstream_id: Some(workstream_id.to_string()),
+                session_id: None,
+                payload_json: Some(
+                    JournalPayload::WorkBindingRecorded(Box::new(binding))
+                        .canonical_json()
+                        .unwrap()
+                        .into(),
+                ),
+                source_event_seq: seq,
+                projection_generation: 1,
+            });
+        }
+
+        let current = CurrentFacts::try_from(ProjectionSnapshot { frontier: 10, rows }).unwrap();
+        let llm = LlmConfig {
+            enabled: true,
+            ..LlmConfig::default()
+        };
+        let planner = SynthesisPlanner::new(llm.clone());
+        let config_hash = [7; 32];
+        let max_wall = std::time::Duration::from_secs(60);
+        let job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: format!("semantic_synthesis:{episode_revision_id}:1:10"),
+            target_revision: episode_revision_id.to_string(),
+            target_watermark: 10,
+            target_generation: 1,
+            kind: "semantic_synthesis_v1".into(),
+            algorithm_revision: "semantic_synthesis_v1".into(),
+            model_id: Some(llm.model),
+            priority: 0,
+            state: JobStatus::Leased,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash,
+            budget: planner.durable_budget(max_wall).unwrap(),
+            terminal: None,
+            lease_until_us: Some(1_000),
+        };
+
+        let input = scheduled_input(&current, &job).unwrap();
+        assert_eq!(
+            input
+                .delta
+                .iter()
+                .map(|item| item.direct_refs[0].as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                obs_first.to_string(),
+                obs_second.to_string(),
+                obs_third.to_string(),
+            ]
+        );
+        assert_eq!(
+            input.refs,
+            vec![
+                obs_third.to_string(),
+                obs_second.to_string(),
+                obs_first.to_string(),
+            ]
+        );
+        assert!(input.delta[1].value.len() <= 4096);
+        assert!(!input.delta[1].value.chars().any(char::is_control));
+        assert!(input.delta[1].value.contains("STEP2_START"));
+        assert!(input.delta[1].value.contains("STEP2_END: val_bpb=1.184"));
+        let omission = input
+            .input_omission
+            .as_ref()
+            .expect("truncation omission expected");
+        assert_eq!(omission.category, "episode_input_budget");
+        assert_eq!(omission.direct_refs, vec![obs_second.to_string()]);
+
+        let Ok((Ok(prepared), _)) = planner
+            .prepare_episode_job(&current, &job, config_hash, 100, max_wall, input)
+            .unwrap()
+        else {
+            panic!("prepared synthesis expected");
+        };
+        assert_eq!(
+            prepared
+                .input
+                .direct_delta
+                .iter()
+                .map(|item| item.direct_refs[0].as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                obs_first.to_string(),
+                obs_second.to_string(),
+                obs_third.to_string(),
+            ]
+        );
+        assert_eq!(
+            prepared.input.source_refs,
+            vec![
+                obs_third.to_string(),
+                obs_second.to_string(),
+                obs_first.to_string(),
+            ]
+        );
+        assert!(prepared.input_omission.is_some());
     }
 }

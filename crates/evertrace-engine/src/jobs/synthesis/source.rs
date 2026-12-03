@@ -589,15 +589,10 @@ impl SynthesisPlanner {
             }
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-            let value = if text.trim().len() > 4096 {
+            let (value, was_truncated) = bounded_protected_text(text);
+            if was_truncated {
                 truncated.push(receipt.source_observation_id.to_string());
-                bounded_protected_text(&format!(
-                    "Truncated protected archive prefix: {}",
-                    text.trim()
-                ))
-            } else {
-                text.trim().to_owned()
-            };
+            }
             direct_delta.push(ProtectedDeltaItem {
                 kind: ProtectedDeltaKind::Progress,
                 value,
@@ -605,14 +600,13 @@ impl SynthesisPlanner {
             });
         }
         truncated.sort();
-        let omission = (!truncated.is_empty())
-            .then_some(evertrace_domain::semantic::SemanticOmission {
-            category: "source_input_budget".into(),
-            reason:
-                "Only bounded protected prefixes were supplied; message tails were not summarized."
-                    .into(),
-            direct_refs: truncated,
-        });
+        let omission = (!truncated.is_empty()).then_some(
+            evertrace_domain::semantic::SemanticOmission {
+                category: "source_input_budget".into(),
+                reason: "Long protected archive messages were head+tail clipped to 4096 bytes; omitted middle segments were not summarized.".into(),
+                direct_refs: truncated,
+            },
+        );
         let prepared = self.prepare(
             SynthesisRequest {
                 current: &current,
