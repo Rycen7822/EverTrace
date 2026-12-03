@@ -4,6 +4,8 @@ mod detector;
 mod incremental;
 mod production;
 pub(crate) mod refinement;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod session_episode;
 mod token;
 
 pub(crate) use burst::{BurstFoldUpdate, OperationBurstFolder, close_burst};

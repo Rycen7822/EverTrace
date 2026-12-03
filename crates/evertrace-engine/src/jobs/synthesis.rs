@@ -1420,19 +1420,29 @@ fn sanitize_single_line(input: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn bounded_protected_text(protected_text: &str) -> (String, bool) {
-    const MAX_BYTES: usize = 4096;
+pub(crate) fn bounded_protected_text(protected_text: &str) -> (String, bool) {
+    bounded_protected_text_with_limit(protected_text, 4096)
+}
+
+pub(crate) fn bounded_protected_text_with_limit(
+    protected_text: &str,
+    max_bytes: usize,
+) -> (String, bool) {
     const OMITTED_MARKER: &str = " ... [omitted middle] ... ";
-    const CONTENT_BUDGET: usize = MAX_BYTES - OMITTED_MARKER.len();
-    const HEAD_BUDGET: usize = CONTENT_BUDGET / 2;
-    const TAIL_BUDGET: usize = CONTENT_BUDGET - HEAD_BUDGET;
 
     let clean = sanitize_single_line(protected_text);
-    if clean.len() <= MAX_BYTES {
+    if clean.len() <= max_bytes {
         return (clean.into_owned(), false);
     }
-    let head_end = clean.floor_char_boundary(HEAD_BUDGET);
-    let tail_start = clean.ceil_char_boundary(clean.len() - TAIL_BUDGET);
+    if max_bytes <= OMITTED_MARKER.len() + 2 {
+        let end = clean.floor_char_boundary(max_bytes);
+        return (clean[..end].trim_end().to_owned(), true);
+    }
+    let content_budget = max_bytes - OMITTED_MARKER.len();
+    let head_budget = content_budget / 2;
+    let tail_budget = content_budget - head_budget;
+    let head_end = clean.floor_char_boundary(head_budget);
+    let tail_start = clean.ceil_char_boundary(clean.len() - tail_budget);
     let head = clean[..head_end].trim_end();
     let tail = clean[tail_start..].trim_start();
     let mut out = String::with_capacity(head.len() + OMITTED_MARKER.len() + tail.len());
