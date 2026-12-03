@@ -169,7 +169,6 @@ const SOURCE_SYSTEM_PROMPT: &str = concat!(
     r##"All fields are required, arrays may be empty, unknown fields are forbidden."##,
 );
 
-#[cfg_attr(not(test), allow(dead_code))]
 const BOUNDARY_SYSTEM_PROMPT: &str = concat!(
     r##"Return exactly one closed JSON object partitioning the supplied chronological conversation messages"##,
     r##" (idx 0..N-1) into completed work episodes by subtask, engineering stage, or experimental round."##,
@@ -416,7 +415,6 @@ impl SessionBoundaryDecision {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub struct ProviderBoundaryDetection {
     pub decision: SessionBoundaryDecision,
@@ -852,7 +850,6 @@ relative to strategy_base_revision when present, otherwise the full declared str
         Ok((decision, input, output))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn detect_session_boundaries<F, Fut>(
         &self,
         input: &SessionBoundaryInput,

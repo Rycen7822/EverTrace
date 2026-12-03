@@ -4952,12 +4952,19 @@ impl StoreState {
                     .map(|current| current.source_instance())
                     .collect::<BTreeSet<_>>();
                 for (id, (digest, seq)) in &self.synthesis.digests {
-                    if digest.task_id.is_some()
-                        || digest.repository_id.is_none()
-                        || digest.worktree_id.is_none()
-                        || !digest.source_target.as_ref().is_some_and(|source| {
+                    let matches_legacy_source = digest.task_id.is_none()
+                        && digest.source_target.as_ref().is_some_and(|source| {
                             sources.contains(source.source_instance_id.as_str())
+                        });
+                    let matches_session_episode = digest.episode_id.is_some_and(|episode_id| {
+                        self.episodes.get(&episode_id).is_some_and(|(episode, _)| {
+                            !episode.source_observation_refs.is_empty()
+                                && episode.session_ids.iter().any(|s| s == session)
                         })
+                    });
+                    if digest.repository_id.is_none()
+                        || digest.worktree_id.is_none()
+                        || (!matches_legacy_source && !matches_session_episode)
                         || self
                             .repository_closures
                             .values()
@@ -5002,7 +5009,14 @@ impl StoreState {
                 self.synthesis
                     .digests
                     .get(&id)
-                    .filter(|(v, _)| v.source_target.is_some())
+                    .filter(|(v, _)| {
+                        v.source_target.is_some()
+                            || v.episode_id.is_some_and(|episode_id| {
+                                self.episodes
+                                    .get(&episode_id)
+                                    .is_some_and(|(ep, _)| !ep.source_observation_refs.is_empty())
+                            })
+                    })
                     .map(|(v, seq)| synthesis::digest_row(id, v.clone(), *seq))
                     .transpose()?
             } else {
@@ -5122,6 +5136,28 @@ impl StoreState {
                 )?;
                 scope_rows.entry(row.row_id.clone()).or_insert(row);
                 worktrees.insert(id, tree.clone());
+            }
+        }
+        for task_id in items
+            .iter()
+            .filter_map(|item| item.selected.task_id.as_deref())
+            .filter_map(|id| id.parse::<TaskId>().ok())
+        {
+            if let Some((task, seq)) = self.tasks.get(&task_id)
+                && self.scope_fact_visible(
+                    &JournalPayload::TaskRecorded(Box::new(task.clone())),
+                    *seq,
+                )?
+            {
+                let row = physical_object_row(
+                    ObjectFamily::Work,
+                    "task",
+                    task_id.to_string(),
+                    task.revision_id.to_string(),
+                    &JournalPayload::TaskRecorded(Box::new(task.clone())),
+                    *seq,
+                )?;
+                scope_rows.entry(row.row_id.clone()).or_insert(row);
             }
         }
         Ok(PassiveSourceCurrentContext {

@@ -789,7 +789,19 @@ async fn imported_messages_scenario(
         let proposal = proposals.proposals.values().next().unwrap().clone();
         assert_eq!(proposal.status, ProposalStatus::Pending);
         assert_eq!(proposal.eligibility, evertrace_domain::semantic::ProposalEligibility::ManualRequired);
-        assert!(!snapshot.data_rows().any(|row| matches!(row.object_kind.as_deref(), Some("task" | "work_episode" | "procedure_revision" | "semantic_digest" | "procedure_usage"))));
+        assert!(!snapshot.data_rows().any(|row| {
+            matches!(
+                row.object_kind.as_deref(),
+                Some(
+                    "procedure_revision"
+                        | "semantic_digest"
+                        | "procedure_usage"
+                        | "execution_lane"
+                        | "binding_resolution"
+                )
+            )
+        }));
+        assert!(snapshot.data_rows().any(|row| row.object_kind.as_deref() == Some("work_episode")));
         let requests = stub.finish_all().await;
         assert_eq!(requests.len(), 2);
         scheduler.run_once().await.unwrap();
@@ -875,10 +887,18 @@ async fn imported_messages_scenario(
                 assert_eq!(requests.iter().filter(|request| String::from_utf8_lossy(request).contains("Review one Procedure")).count(), 1);
                 let expected = view.proposals.values().map(|proposal| (proposal.proposal_id.to_string(), proposal.proposal_revision_id.to_string())).collect::<Vec<_>>();
                 read_methods(&mcp, &binding, &report_value, &workspace, cross_session, &expected).await;
-                let jobs_before = evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap().jobs;
+                let review_jobs = |snapshot: &evertrace_store::ProjectionSnapshot| {
+                    evertrace_store::RuntimeSchedulerView::from_snapshot(snapshot)
+                        .unwrap()
+                        .jobs
+                        .into_iter()
+                        .filter(|job| job.kind == "procedure_review_v1")
+                        .collect::<Vec<_>>()
+                };
+                let jobs_before = review_jobs(&writer.project().await.unwrap());
                 runner.run_once().await.unwrap();
                 assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals, view.proposals);
-                assert_eq!(evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap().jobs, jobs_before);
+                assert_eq!(review_jobs(&writer.project().await.unwrap()), jobs_before);
             }.await;
             drop(mcp); drop(scheduler); drop(worker); drop(admin); drop(catalog); drop(writer);
             task.await.unwrap().unwrap();
@@ -890,7 +910,15 @@ async fn imported_messages_scenario(
             runner.run_once().await.unwrap();
             let after = writer.project().await.unwrap();
             assert_eq!(SemanticCurrentView::from_snapshot(&after).unwrap().proposals.len(), 2);
-            assert_eq!(evertrace_store::RuntimeSchedulerView::from_snapshot(&before).unwrap().jobs, evertrace_store::RuntimeSchedulerView::from_snapshot(&after).unwrap().jobs);
+            let review_only = |snapshot: &evertrace_store::ProjectionSnapshot| {
+                evertrace_store::RuntimeSchedulerView::from_snapshot(snapshot)
+                    .unwrap()
+                    .jobs
+                    .into_iter()
+                    .filter(|job| job.kind == "procedure_review_v1")
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(review_only(&before), review_only(&after));
             drop(runner); drop(writer); task.await.unwrap().unwrap();
             }.await;
             return;
@@ -1003,7 +1031,6 @@ async fn imported_messages_scenario(
     let llm = LlmConfig {
         base_url: ValidatedBaseUrl::parse(&stub.base_url).unwrap(),
         api_key_env: "PATH".into(),
-        episode_enrichment: EpisodeEnrichment::Off,
         ..Default::default()
     };
     let dreaming = DreamingConfig {
@@ -1020,6 +1047,9 @@ async fn imported_messages_scenario(
         dreaming.clone(),
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // Tick 1: session_episode_segmentation_v1 bootstraps provisional Task+Workstream and cuts WorkEpisode.
+    scheduler.run_once().await.unwrap();
+    // Tick 2: semantic_synthesis_v1 runs against the closed WorkEpisode and hits transient 503.
     scheduler.run_once().await.unwrap();
     let failed_snapshot = writer.project().await.unwrap();
     let failed = evertrace_store::RuntimeSchedulerView::from_snapshot(&failed_snapshot)
@@ -1074,13 +1104,13 @@ async fn imported_messages_scenario(
     assert_eq!(
         digests.len(),
         1,
-        "source synthesis did not commit: {:?}",
+        "episode synthesis did not commit: {:?}",
         evertrace_store::RuntimeSchedulerView::from_snapshot(&snapshot)
             .unwrap()
             .jobs
     );
     let digest = &digests[0];
-    assert!(digest.episode_id.is_none() && digest.task_id.is_none());
+    assert!(digest.episode_id.is_some() && digest.task_id.is_some());
     assert_eq!(
         (digest.repository_id, digest.worktree_id),
         (Some(repository), Some(worktree))
@@ -1091,22 +1121,31 @@ async fn imported_messages_scenario(
         SemanticCompleteness::Partial
     );
     assert!(digest.application.omissions.iter().any(|omission| {
-        omission.category == "source_input_budget"
+        omission.category == "episode_input_budget"
             && omission.direct_refs == vec![receipt.source_observation_id.to_string()]
     }));
     assert!(!snapshot.data_rows().any(|row| matches!(
         row.object_kind.as_deref(),
-        Some(
-            "task" | "work_episode" | "execution_lane" | "binding_resolution" | "revision_proposal"
-        )
+        Some("execution_lane" | "binding_resolution" | "revision_proposal")
     )));
+    assert!(
+        snapshot
+            .data_rows()
+            .any(|row| row.object_kind.as_deref() == Some("work_episode"))
+    );
     drop(snapshot);
     let mut requests = stub.finish_all().await;
     assert!(requests.iter().any(|request| {
         String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")
     }));
+    assert!(requests.iter().any(|request| {
+        String::from_utf8_lossy(request)
+            .contains("partitioning the supplied chronological conversation messages")
+    }));
     requests.retain(|request| {
-        !String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")
+        let text = String::from_utf8_lossy(request);
+        !text.contains("Extract at most one nontrivial reusable method")
+            && !text.contains("partitioning the supplied chronological conversation messages")
     });
     assert_eq!(requests.len(), 2);
     let request = requests.pop().unwrap();
@@ -1118,17 +1157,13 @@ async fn imported_messages_scenario(
     let request: serde_json::Value = serde_json::from_slice(&request[boundary..]).unwrap();
     let input: serde_json::Value =
         serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-    assert!(input.get("episode_id").is_none() && input.get("stage_trace").is_none());
+    assert!(input.get("episode_id").is_some() && input.get("source_target").is_none());
     assert_eq!(
         input["source_refs"],
         serde_json::json!([receipt.source_observation_id.to_string()])
     );
     assert!(!input.to_string().contains("client_authored"));
     assert!(!input.to_string().contains("fallback_token_limit_override"));
-    assert_eq!(
-        input["source_target"]["source_revision"],
-        receipt.source_revision.as_str()
-    );
     let memories = read_memories_batch(&writer, None, &report).await;
     assert!(memories.records.iter().any(|item| {
         item["object_kind"] == "semantic_digest"
@@ -1451,7 +1486,7 @@ async fn imported_messages_scenario(
         second_input["source_refs"],
         serde_json::json!([second.source_observation_id.to_string()])
     );
-    assert_eq!(second_input["to_watermark"], second.source_sequence);
+    assert!(second_input["episode_id"].is_string());
     assert_eq!(
         writer
             .project()
@@ -1470,13 +1505,42 @@ async fn imported_messages_scenario(
             _ => None,
         }
     }).next().unwrap();
+    let third_cut_refs = {
+        let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
+        let mut refs = writer.project().await.unwrap().data_rows().filter_map(|row| {
+            let JournalPayload::SourceReceiptRecorded(value) = serde_json::from_str(row.payload_json.as_deref()?).ok()? else {
+                return None;
+            };
+            if value.source_sequence <= second.source_sequence || value.unsupported_record_classification.is_some() {
+                return None;
+            }
+            if value.observation_role == ObservationRole::Message {
+                return Some(value.source_observation_id.to_string());
+            }
+            if value.observation_role == ObservationRole::Other {
+                let bytes = cas.read(&evertrace_capture::CasStore::parse_digest(&value.cas_ref).unwrap()).unwrap();
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && matches!(json["payload"]["type"].as_str(), Some("function_call" | "function_call_output"))
+                {
+                    return Some(value.source_observation_id.to_string());
+                }
+            }
+            None
+        }).collect::<Vec<_>>();
+        refs.sort();
+        refs.dedup();
+        refs
+    };
+    assert_eq!(third_cut_refs.len(), 3, "expected message + function_call + function_call_output (excluding reasoning)");
     let mut third_application = application.clone();
-    third_application.progress_delta[0].direct_refs = vec![third.source_observation_id.to_string()];
+    third_application.progress_delta[0].direct_refs = third_cut_refs;
     third_application.progress_delta[0].value = "marigold next independent message".into();
     let third_stub = ProviderStub::once(200, serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::to_string(&third_application).unwrap()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap()).await;
     let third_scheduler = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report), runtime(temp.path()),
         SynthesisPlanner::new(LlmConfig { base_url: ValidatedBaseUrl::parse(&third_stub.base_url).unwrap(), ..llm.clone() }), dreaming.clone());
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // Tick 1 cuts the 3rd WorkEpisode (bundling message + tool calls/outputs, excluding reasoning); Tick 2 synthesizes it.
+    third_scheduler.run_once().await.unwrap();
     third_scheduler.run_once().await.unwrap();
     third_stub.finish().await;
     let successful = writer.project().await.unwrap().data_rows().filter_map(|row| {
@@ -1486,8 +1550,7 @@ async fn imported_messages_scenario(
         }
     }).collect::<Vec<_>>();
     assert_eq!(successful.len(), 3);
-    assert_eq!(successful.iter().filter(|value| value.to_watermark == second.source_sequence).count(), 1);
-    assert!(successful.iter().any(|value| value.selected_direct_refs == vec![third.source_observation_id.to_string()]));
+    assert!(successful.iter().any(|value| value.selected_direct_refs.contains(&third.source_observation_id.to_string())));
     drop(third_scheduler);
     }.await;
     drop((disabled, second_scheduler, catalog, worker));
@@ -1686,6 +1749,8 @@ async fn imported_messages_scenario(
         dreaming.clone(),
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // Tick 1 cuts the replacement WorkEpisode; Tick 2 pauses in-flight during WorkEpisode synthesis.
+    revoking.run_once().await.unwrap();
     let running = tokio::spawn({
         let scheduler = revoking.clone();
         async move { scheduler.run_once().await }
@@ -1877,6 +1942,8 @@ async fn imported_messages_scenario(
         dreaming,
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // Tick 1 cuts purge_session's WorkEpisode; Tick 2 pauses in-flight during WorkEpisode synthesis.
+    purging.run_once().await.unwrap();
     let running = tokio::spawn({
         let scheduler = purging.clone();
         async move { scheduler.run_once().await }
@@ -4793,7 +4860,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         "content":method_content,
         "direct_refs":[first_suffix_ref.clone()]
     }));
-    let method_stub = ProviderStub::methods(method_body, no_op.clone(), no_op.clone(), 2).await;
+    let method_stub = ProviderStub::methods(method_body, no_op.clone(), no_op.clone(), 1).await;
     let method_llm = LlmConfig {
         base_url: ValidatedBaseUrl::parse(&method_stub.base_url).unwrap(),
         api_key_env: "PATH".into(),
@@ -4853,7 +4920,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         WorkspaceResolutionKind::Ambiguous
     );
     let method_requests = method_stub.finish_all().await;
-    assert_eq!(method_requests.len(), 2);
+    assert_eq!(method_requests.len(), 1);
     assert!(method_requests.iter().any(|request| {
         String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")
     }));
@@ -4990,11 +5057,44 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         "candidates":[],
         "completeness":"partial"
     });
-    let summary_stub = ProviderStub::methods(
-        no_op.clone(),
-        no_op.clone(),
-        response(summary_application),
-        3,
+    let first_summary_application = serde_json::json!({
+        "progress_delta": [{
+            "label":"cache replacement procedure",
+            "value":"The source proposes sibling atomic cache replacement; execution and effectiveness remain unverified.",
+            "direct_refs":[first_suffix_ref.clone()]
+        }],
+        "decision_delta":[],
+        "failed_routes":[],
+        "resolved_items":[],
+        "open_loops":[],
+        "outcome_delta":[],
+        "omissions":[],
+        "candidates":[],
+        "completeness":"partial"
+    });
+    let summary_boundary = response(serde_json::json!({
+        "segments": [
+            {
+                "end_msg_idx": 1,
+                "phase_kind": "design",
+                "phase_label": "cache-design",
+                "local_goal": "Describe sibling atomic cache replacement"
+            },
+            {
+                "end_msg_idx": 2,
+                "phase_kind": "verify",
+                "phase_label": "cache-verify",
+                "local_goal": "Verify live cache replacement"
+            }
+        ],
+        "tail_start_msg_idx": 2
+    }));
+    let summary_stub = ProviderStub::scripted_session(
+        vec![summary_boundary],
+        vec![
+            response(first_summary_application),
+            response(summary_application),
+        ],
     )
     .await;
     let summary_scheduler = BackgroundScheduler::new(
@@ -5009,24 +5109,33 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             ..LlmConfig::default()
         }),
         dreaming.clone(),
-    );
+    )
+    .with_segmentation(evertrace_domain::config::SessionSegmentationConfig {
+        batch_messages: 2,
+        ..Default::default()
+    });
     tokio::time::sleep(Duration::from_secs(1)).await;
     let running_scheduler = summary_scheduler.clone();
-    tokio::spawn(async move { running_scheduler.run_once().await })
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::spawn(async move {
+        running_scheduler.run_once().await?;
+        running_scheduler.run_once().await
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let summary_requests = summary_stub.finish_all().await;
     let summary_snapshot = writer.project().await.unwrap();
-    let source_summary_requests = summary_requests
+    let episode_summary_requests = summary_requests
         .iter()
         .filter(|request| {
-            String::from_utf8_lossy(request)
-                .contains("describing only the supplied archived messages")
+            let text = String::from_utf8_lossy(request);
+            !text.contains("Extract at most one nontrivial reusable method")
+                && !text.contains("Review one Procedure")
+                && !text.contains("partitioning the supplied chronological conversation messages")
         })
         .collect::<Vec<_>>();
-    assert_eq!(source_summary_requests.len(), 1);
-    let source_request = &source_summary_requests[0];
+    assert_eq!(episode_summary_requests.len(), 2);
+    let source_request = &episode_summary_requests[1];
     let body_offset = source_request
         .windows(4)
         .position(|bytes| bytes == b"\r\n\r\n")
@@ -5036,9 +5145,12 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         serde_json::from_slice(&source_request[body_offset..]).unwrap();
     let source_input: serde_json::Value =
         serde_json::from_str(source_request["messages"][1]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        source_input["source_refs"],
-        serde_json::json!([second_suffix_ref])
+    assert!(
+        source_input["source_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(second_suffix_ref.as_str()))
     );
     assert!(
         !source_input
@@ -5063,7 +5175,8 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             }
         })
         .next()
-        .expect("source-summary did not commit the new suffix");
+        .expect("episode summary did not commit the new suffix");
+    assert!(suffix_summary.episode_id.is_some());
     assert!(suffix_summary.application.candidates.is_empty());
     assert!(
         suffix_summary
@@ -5093,7 +5206,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert_eq!(after_summary.current.body_state, SessionBodyState::Partial);
     assert!(after_summary.current.access_decision.is_none());
     assert!(after_summary.current.metadata.prospective_origin.is_some());
-    assert_eq!(summary_requests.len(), 3);
+    assert!(summary_requests.len() >= 2);
     assert!(summary_requests.iter().all(|request| {
         let request = String::from_utf8_lossy(request);
         !request.contains("must stay before the observed fence")
@@ -6705,4 +6818,950 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     .unwrap();
     }
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool_rows_and_mcp_recall()
+ {
+    use evertrace_domain::{
+        config::{
+            DreamingConfig, DurationValue, LlmConfig, SessionSegmentationConfig, ValidatedBaseUrl,
+        },
+        evidence::ObservationRole,
+        semantic::{SemanticCompleteness, SemanticStructuredDelta},
+        work::{TaskIdentityConfidence, WorkEpisode},
+    };
+    use evertrace_engine::{
+        BackgroundScheduler, SynthesisPlanner, provider::ProviderSemanticApplication,
+    };
+    use evertrace_store::{WorkBindingCurrentView, WorkIdentityCurrentView};
+    use provider_stub::ProviderStub;
+    use std::io::Write as _;
+
+    let temp = TempDir::new().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = temp.path().join("workspace");
+    let adapter = temp.path().join("adapter");
+    let dated = adapter.join("sessions/2026/09/10");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&dated).unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(workspace.join("README.md"), "repo\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&workspace)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&workspace)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let clock = String::from_utf8(
+        std::process::Command::new("date")
+            .args(["-u", "+%Y-%m-%dT%H:%M:%SZ %s"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let (timestamp, seconds) = clock.trim().split_once(' ').unwrap();
+    let observed_at_us = seconds.parse::<i64>().unwrap() * 1_000_000;
+    fs::write(
+        adapter.join("config.toml"),
+        format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n",
+            serde_json::to_string(workspace.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let sess_a = "019d0000-0000-7000-8000-0000000007a1";
+    let sess_b = "019d0000-0000-7000-8000-0000000007b2";
+    let sess_unapproved = "019d0000-0000-7000-8000-0000000007c3";
+    let source_a = format!("session-rollout:{sess_a}:{sess_a}");
+    let source_b = format!("session-rollout:{sess_b}:{sess_b}");
+    let path_a = dated.join(format!("rollout-2026-09-10T00-00-00-{sess_a}.jsonl"));
+    let path_b = dated.join(format!("rollout-2026-09-10T00-00-01-{sess_b}.jsonl"));
+    let path_unapproved = dated.join(format!(
+        "rollout-2026-09-10T00-00-02-{sess_unapproved}.jsonl"
+    ));
+
+    let mk_header = |sid: &str| {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "session_meta",
+            "payload": {"id": sid, "session_id": sid, "cwd": workspace, "git": {"commit_hash": head}}
+        })
+    };
+    let mk_user = |sid: &str, id: &str, text: &str, ms: i64| {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": sid,
+                "turn_id": id,
+                "item": {"type": "UserMessage", "id": id, "content": [{"type": "text", "text": text, "text_elements": []}]},
+                "completed_at_ms": ms
+            }
+        })
+    };
+    let mk_agent = |sid: &str, id: &str, text: &str, ms: i64| {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": sid,
+                "turn_id": id,
+                "item": {"type": "AgentMessage", "id": id, "content": [{"type": "Text", "text": text}]},
+                "completed_at_ms": ms
+            }
+        })
+    };
+    let mk_call = |call_id: &str, name: &str, args: &str| {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "response_item",
+            "payload": {"type": "function_call", "name": name, "arguments": args, "call_id": call_id}
+        })
+    };
+    let mk_output = |call_id: &str, output: &str| {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "response_item",
+            "payload": {"type": "function_call_output", "call_id": call_id, "output": output}
+        })
+    };
+    let mk_reasoning = |text: &str| {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "response_item",
+            "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": text}]}
+        })
+    };
+
+    // Write only header for sess_a first so prospective live capture starts cleanly after header.
+    fs::write(&path_a, format!("{}\n", mk_header(sess_a))).unwrap();
+    fs::write(
+        &path_unapproved,
+        format!(
+            "{}\n{}\n",
+            mk_header(sess_unapproved),
+            mk_user(
+                sess_unapproved,
+                "unapp-1",
+                "Unapproved session message must never produce tasks or episodes",
+                1_788_998_405_000,
+            )
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &path_b,
+        format!(
+            "{}\n{}\n",
+            mk_header(sess_b),
+            mk_user(
+                sess_b,
+                "b-1",
+                "Follow-up session checking prior deadlock and training experiment outcomes",
+                1_788_998_490_000,
+            )
+        ),
+    )
+    .unwrap();
+
+    let report_value =
+        observe_session_catalog_report(path_a.to_str(), sess_a, "e2e-seg", None).unwrap();
+    let report = Arc::new(RwLock::new(Some(report_value.clone())));
+    let data = temp.path().join("data");
+    let keys = DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let (writer, task) = spawn_writer(open_writer(&data).await.unwrap(), 32).unwrap();
+    let repo_sources = [source_a.clone(), source_b.clone()];
+    let evidence = evertrace_engine::repository::probe_repository(
+        &workspace,
+        evertrace_engine::repository::HostTrustDecision::Trusted,
+        &repo_sources,
+        observed_at_us,
+        &evertrace_engine::repository::ProbeLimits::default(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let reg = evertrace_engine::repository::resolve_repository(
+        &evertrace_engine::repository::RepositoryResolveInput {
+            view: &evertrace_store::repository::RepositoryCurrentView::default(),
+            evidence: &evidence,
+            derived_from_hint: None,
+        },
+    )
+    .unwrap();
+    writer
+        .commit(
+            reg.journal_command(observed_at_us, CONFIG, "e2e-repo")
+                .unwrap()
+                .unwrap(),
+            observed_at_us,
+        )
+        .await
+        .unwrap();
+
+    let catalog = SessionCatalogService::new(writer.clone(), CONFIG);
+    catalog.refresh(&report_value).await.unwrap();
+    let obs_req = RequestId::new_v7();
+    let obs_ref = format!("native_session_source_observation:{obs_req}");
+    let deadline = source_observation_deadline();
+    let live_report = evertrace_engine::repository::observe_session_source_report(
+        path_a.to_str().unwrap(),
+        sess_a,
+        None,
+        &obs_ref,
+        deadline,
+    )
+    .unwrap();
+    assert!(
+        catalog
+            .observe_native_session_source(
+                obs_req,
+                &live_report,
+                sess_a,
+                path_a.to_str().unwrap(),
+                &obs_ref,
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+
+    // Append Stage 1 (Coding fix, >5 KiB tool output with tail error + reasoning) + Stage 2 (Experiment OOM)
+    // + Stage 3 opening prompt (uncut ongoing tail!).
+    let long_tool_output = format!(
+        "cargo test -p evertrace-store\n{}\nERROR_TAIL_SIGNATURE: lock inversion in commit_batch; after fix 14 passed",
+        "compiling crate step line padding 0123456789abcdef\n".repeat(110),
+    );
+    assert!(long_tool_output.len() > 5000);
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&path_a).unwrap();
+        for line in [
+            mk_user(
+                sess_a,
+                "s1-u",
+                "Diagnose and fix the deadlock in store writer commit_batch",
+                1_788_998_410_000,
+            ),
+            mk_call(
+                "c1",
+                "exec_command",
+                r#"{"cmd":"cargo test -p evertrace-store"}"#,
+            ),
+            mk_output("c1", &long_tool_output),
+            mk_reasoning("SECRET_REASONING_TOKEN_MUST_NOT_APPEAR"),
+            mk_agent(
+                sess_a,
+                "s1-a",
+                "Fixed commit_batch lock ordering and verified cargo test passed.",
+                1_788_998_420_000,
+            ),
+            mk_user(
+                sess_a,
+                "s2-u",
+                "Experiment round 1: double batch_size to 128 in train.py",
+                1_788_998_430_000,
+            ),
+            mk_call(
+                "c2",
+                "exec_command",
+                r#"{"cmd":"python train.py --batch-size 128"}"#,
+            ),
+            mk_output(
+                "c2",
+                "RuntimeError: CUDA out of memory at step 4; no val_bpb produced",
+            ),
+            mk_agent(
+                sess_a,
+                "s2-a",
+                "batch_size=128 hit CUDA OOM at step 4 before eval; reverting to 64.",
+                1_788_998_440_000,
+            ),
+            mk_user(
+                sess_a,
+                "s3-u",
+                "Experiment round 2: keep batch_size 64 and test cosine warmup lr=3e-4",
+                1_788_998_450_000,
+            ),
+        ] {
+            writeln!(f, "{line}").unwrap();
+        }
+    }
+
+    let worker =
+        SessionImportWorker::new(writer.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let refreshed_report =
+        observe_session_catalog_report(path_a.to_str(), sess_a, "e2e-seg", None).unwrap();
+    *report.write().await = Some(refreshed_report.clone());
+    catalog.refresh(&refreshed_report).await.unwrap();
+    for _ in 0..8 {
+        if worker
+            .process_checkpoint(
+                &source_a,
+                SessionImportBudget {
+                    max_bytes: 64 * 1024,
+                    max_records: 16,
+                    max_work_time: Duration::from_millis(250),
+                },
+            )
+            .await
+            .unwrap()
+            .completed
+        {
+            break;
+        }
+    }
+    let live_ctx = writer
+        .session_import_context(&source_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        live_ctx.current.body_state,
+        SessionBodyState::Partial | SessionBodyState::Imported
+    ));
+    assert!(
+        live_ctx
+            .current
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|o| !o.closed)
+    );
+
+    // Part 1: BatchThreshold (batch_messages = 4, quiet_window = 3600s) cuts Stages 1 & 2, keeps Stage 3 start uncut.
+    let batch_boundary_body = serde_json::to_vec(&serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "segments": [
+                        {
+                            "end_msg_idx": 2,
+                            "phase_kind": "implement",
+                            "phase_label": "coding-deadlock-fix",
+                            "local_goal": "Fix commit_batch lock inversion deadlock"
+                        },
+                        {
+                            "end_msg_idx": 4,
+                            "phase_kind": "execute",
+                            "phase_label": "experiment-round-1",
+                            "local_goal": "Test batch_size 128 on train.py"
+                        }
+                    ],
+                    "tail_start_msg_idx": 4
+                })
+                .to_string()
+            }
+        }],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 20}
+    }))
+    .unwrap();
+    let part1_stub = ProviderStub::scripted_session(vec![batch_boundary_body], vec![]).await;
+    let llm_base = LlmConfig {
+        base_url: ValidatedBaseUrl::parse(&part1_stub.base_url).unwrap(),
+        api_key_env: "PATH".into(),
+        ..Default::default()
+    };
+    let dreaming = DreamingConfig {
+        idle_after: DurationValue::from_seconds(1).unwrap(),
+        ..Default::default()
+    };
+    let batch_seg = SessionSegmentationConfig {
+        batch_messages: 4,
+        quiet_window: DurationValue::from_seconds(3600).unwrap(),
+        ..Default::default()
+    };
+    let part1_scheduler = BackgroundScheduler::new(
+        writer.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(llm_base.clone()),
+        dreaming.clone(),
+    )
+    .with_segmentation(batch_seg);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    part1_scheduler.run_once().await.unwrap();
+    let part1_requests = part1_stub.finish_all().await;
+    let boundary_req_str = part1_requests
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw))
+        .find(|s| s.contains("partitioning the supplied chronological conversation messages"))
+        .expect("missing boundary request in Part 1");
+    assert!(!boundary_req_str.contains("function_call"));
+    assert!(!boundary_req_str.contains("ERROR_TAIL_SIGNATURE"));
+    assert!(!boundary_req_str.contains("CUDA out of memory"));
+    assert!(!boundary_req_str.contains("SECRET_REASONING_TOKEN_MUST_NOT_APPEAR"));
+
+    let snap1 = writer.project().await.unwrap();
+    let work1 = WorkIdentityCurrentView::from_snapshot(&snap1).unwrap();
+    let bindings1 = WorkBindingCurrentView::from_snapshot(&snap1).unwrap();
+    assert_eq!(work1.tasks.len(), 1);
+    assert_eq!(work1.workstreams.len(), 1);
+    let sess_a_task = work1.tasks.values().next().unwrap().clone();
+    assert_eq!(
+        sess_a_task.identity_confidence,
+        TaskIdentityConfidence::Provisional
+    );
+    let sess_a_ws_id = *work1.workstreams.keys().next().unwrap();
+    assert!(bindings1.bindings.is_empty());
+    assert!(
+        !snap1
+            .data_rows()
+            .any(|row| row.object_kind.as_deref() == Some("operation"))
+    );
+    let mut eps1: Vec<WorkEpisode> = snap1
+        .data_rows()
+        .filter_map(|row| {
+            match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
+                JournalPayload::WorkEpisodeRecorded(ep) => Some(*ep),
+                _ => None,
+            }
+        })
+        .collect();
+    eps1.sort_by_key(|ep| ep.source_watermark);
+    assert_eq!(
+        eps1.len(),
+        2,
+        "BatchThreshold must cut 2 stages and retain Stage 3 start uncut"
+    );
+    assert_eq!(
+        eps1[0].source_observation_refs.len(),
+        4,
+        "Stage 1 must bundle 2 msgs + 2 tool rows (no reasoning)"
+    );
+    assert_eq!(
+        eps1[1].source_observation_refs.len(),
+        4,
+        "Stage 2 must bundle 2 msgs + 2 tool rows"
+    );
+    let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
+    let stage3_start_obs = projected_source_receipts(&snap1)
+        .filter(|r| r.observation_role == ObservationRole::Message)
+        .find(|r| {
+            let raw = cas
+                .read(&evertrace_capture::CasStore::parse_digest(&r.cas_ref).unwrap())
+                .unwrap();
+            String::from_utf8_lossy(&raw).contains("cosine warmup")
+        })
+        .unwrap()
+        .source_observation_id;
+    assert!(
+        eps1.iter()
+            .all(|ep| !ep.source_observation_refs.contains(&stage3_start_obs)),
+        "Stage 3 opening prompt must remain uncut after Part 1"
+    );
+    let reasoning_obs = projected_source_receipts(&snap1)
+        .filter(|r| r.observation_role == ObservationRole::Other)
+        .find(|r| {
+            let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
+            let raw = cas
+                .read(&evertrace_capture::CasStore::parse_digest(&r.cas_ref).unwrap())
+                .unwrap();
+            String::from_utf8_lossy(&raw).contains("SECRET_REASONING_TOKEN_MUST_NOT_APPEAR")
+        })
+        .unwrap()
+        .source_observation_id;
+    assert!(
+        eps1.iter()
+            .all(|ep| !ep.source_observation_refs.contains(&reasoning_obs)),
+        "reasoning records must never be bundled into episode source_observation_refs"
+    );
+    drop(snap1);
+    drop(part1_scheduler);
+
+    // Part 2: Append Stage 3 completion, trigger QuietWindow to cut 3rd WorkEpisode, then synthesize all 3 episodes.
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&path_a).unwrap();
+        for line in [
+            mk_call(
+                "c3",
+                "exec_command",
+                r#"{"cmd":"python train.py --batch-size 64 --lr 3e-4 --warmup cosine"}"#,
+            ),
+            mk_output(
+                "c3",
+                "step 500 done; val_bpb=1.184 (baseline=1.240, delta=-0.056)",
+            ),
+            mk_agent(
+                sess_a,
+                "s3-a",
+                "Cosine warmup at batch_size 64 reached val_bpb=1.184 vs 1.240 baseline; verified passing.",
+                1_788_998_460_000,
+            ),
+        ] {
+            writeln!(f, "{line}").unwrap();
+        }
+    }
+    let refreshed_report2 =
+        observe_session_catalog_report(path_a.to_str(), sess_a, "e2e-seg", None).unwrap();
+    *report.write().await = Some(refreshed_report2.clone());
+    catalog.refresh(&refreshed_report2).await.unwrap();
+    for _ in 0..8 {
+        if worker
+            .process_checkpoint(
+                &source_a,
+                SessionImportBudget {
+                    max_bytes: 64 * 1024,
+                    max_records: 16,
+                    max_work_time: Duration::from_millis(250),
+                },
+            )
+            .await
+            .unwrap()
+            .completed
+        {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let snap_pre_q = writer.project().await.unwrap();
+    let ep1_refs: Vec<String> = {
+        let mut r: Vec<String> = eps1[0]
+            .source_observation_refs
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        r.sort();
+        r
+    };
+    let ep2_refs: Vec<String> = {
+        let mut r: Vec<String> = eps1[1]
+            .source_observation_refs
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        r.sort();
+        r
+    };
+    let ep3_refs: Vec<String> = {
+        let ep12: std::collections::BTreeSet<_> = eps1
+            .iter()
+            .flat_map(|ep| ep.source_observation_refs.iter().copied())
+            .collect();
+        let mut r: Vec<String> = projected_source_receipts(&snap_pre_q)
+            .filter(|rec| {
+                rec.source_instance_id.as_str() == source_a
+                    && rec.source_observation_id != reasoning_obs
+                    && !ep12.contains(&rec.source_observation_id)
+                    && rec.unsupported_record_classification.is_none()
+                    && (rec.observation_role == ObservationRole::Message
+                        || rec.observation_role == ObservationRole::Other)
+            })
+            .map(|rec| rec.source_observation_id.to_string())
+            .collect();
+        r.sort();
+        r
+    };
+    assert_eq!(ep3_refs.len(), 4, "Stage 3 must cover 2 msgs + 2 tool rows");
+    drop(snap_pre_q);
+
+    let mk_synth_body = |app: &ProviderSemanticApplication| {
+        serde_json::to_vec(&serde_json::json!({
+            "choices": [{"message": {"content": serde_json::to_string(app).unwrap()}}],
+            "usage": {"prompt_tokens": 35, "completion_tokens": 20}
+        }))
+        .unwrap()
+    };
+    let app1 = ProviderSemanticApplication {
+        progress_delta: vec![],
+        decision_delta: vec![SemanticStructuredDelta {
+            label: "deadlock fix".into(),
+            value: "Reordered locks in commit_batch; cargo test passed (14 passed)".into(),
+            direct_refs: ep1_refs,
+        }],
+        failed_routes: vec![],
+        resolved_items: vec![],
+        open_loops: vec![],
+        outcome_delta: vec![],
+        omissions: vec![],
+        candidates: vec![],
+        completeness: SemanticCompleteness::Complete,
+    };
+    let app2 = ProviderSemanticApplication {
+        progress_delta: vec![],
+        decision_delta: vec![],
+        failed_routes: vec![SemanticStructuredDelta {
+            label: "batch_size 128 OOM".into(),
+            value:
+                "train.py batch_size=128 failed with CUDA OOM at step 4 before eval; reverted to 64"
+                    .into(),
+            direct_refs: ep2_refs,
+        }],
+        resolved_items: vec![],
+        open_loops: vec![],
+        outcome_delta: vec![],
+        omissions: vec![],
+        candidates: vec![],
+        completeness: SemanticCompleteness::Complete,
+    };
+    let app3 = ProviderSemanticApplication {
+        progress_delta: vec![],
+        decision_delta: vec![],
+        failed_routes: vec![],
+        resolved_items: vec![],
+        open_loops: vec![],
+        outcome_delta: vec![SemanticStructuredDelta {
+            label: "cosine warmup val_bpb".into(),
+            value: "batch_size=64 cosine warmup lr=3e-4 achieved val_bpb=1.184 vs baseline 1.240 (verified passing)".into(),
+            direct_refs: ep3_refs,
+        }],
+        omissions: vec![],
+        candidates: vec![],
+        completeness: SemanticCompleteness::Complete,
+    };
+
+    let quiet_boundary_body = serde_json::to_vec(&serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "segments": [{
+                        "end_msg_idx": 2,
+                        "phase_kind": "analyze",
+                        "phase_label": "experiment-round-2",
+                        "local_goal": "Verify cosine warmup lr=3e-4 at batch_size 64"
+                    }],
+                    "tail_start_msg_idx": 2
+                })
+                .to_string()
+            }
+        }],
+        "usage": {"prompt_tokens": 25, "completion_tokens": 15}
+    }))
+    .unwrap();
+    // Priority 0 synthesis for ep1 & ep2 runs before priority 8 QuietWindow cut for ep3, then priority 0 synthesis for ep3.
+    let synth_stub = ProviderStub::scripted_session(
+        vec![quiet_boundary_body],
+        vec![
+            mk_synth_body(&app1),
+            mk_synth_body(&app2),
+            mk_synth_body(&app3),
+        ],
+    )
+    .await;
+    let synth_scheduler = BackgroundScheduler::new(
+        writer.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(LlmConfig {
+            base_url: ValidatedBaseUrl::parse(&synth_stub.base_url).unwrap(),
+            ..llm_base.clone()
+        }),
+        dreaming.clone(),
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 10,
+        quiet_window: DurationValue::from_seconds(1).unwrap(),
+        ..Default::default()
+    });
+    for _ in 0..5 {
+        synth_scheduler.run_once().await.unwrap();
+    }
+    let synth_requests = synth_stub.finish_all().await;
+    let synth_bodies: Vec<String> = synth_requests
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .filter(|text| {
+            !text.contains("partitioning the supplied chronological conversation messages")
+                && !text.contains("Extract at most one nontrivial reusable method")
+        })
+        .collect();
+    assert_eq!(synth_bodies.len(), 3);
+    assert!(
+        synth_bodies
+            .iter()
+            .any(|body| body.contains("ERROR_TAIL_SIGNATURE")),
+        "4 KiB head+tail slicing must preserve tail error signature in Stage 1 tool output"
+    );
+    assert!(
+        synth_bodies
+            .iter()
+            .all(|body| !body.contains("SECRET_REASONING_TOKEN_MUST_NOT_APPEAR")),
+        "reasoning content must never leak into episode synthesis inputs"
+    );
+
+    let snap2 = writer.project().await.unwrap();
+    let work2 = WorkIdentityCurrentView::from_snapshot(&snap2).unwrap();
+    assert_eq!(
+        work2.tasks.len(),
+        1,
+        "sess_a must stay 1:1 provisional Task"
+    );
+    assert_eq!(
+        work2.workstreams.len(),
+        1,
+        "sess_a must stay 1:1 provisional Workstream"
+    );
+    assert!(work2.tasks.contains_key(&sess_a_task.task_id));
+    assert!(work2.workstreams.contains_key(&sess_a_ws_id));
+    let mut latest_eps: std::collections::BTreeMap<
+        evertrace_domain::ids::WorkEpisodeId,
+        WorkEpisode,
+    > = std::collections::BTreeMap::new();
+    for row in snap2
+        .data_rows()
+        .filter(|row| row.object_kind.as_deref() == Some("work_episode"))
+    {
+        if let Some(Ok(JournalPayload::WorkEpisodeRecorded(ep))) = row
+            .payload_json
+            .as_deref()
+            .map(serde_json::from_str::<JournalPayload>)
+        {
+            match latest_eps.get(&ep.episode_id) {
+                Some(existing) if existing.revision_generation > ep.revision_generation => {}
+                _ => {
+                    latest_eps.insert(ep.episode_id, *ep);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        latest_eps.len(),
+        3,
+        "sess_a must have exactly 3 distinct WorkEpisodes"
+    );
+    assert!(
+        latest_eps
+            .values()
+            .all(|ep| !ep.semantic_digest_refs.is_empty() && ep.revision_generation == 2),
+        "all 3 closed WorkEpisodes must advance to synthesized revision 2"
+    );
+    let digests: Vec<_> = snap2
+        .data_rows()
+        .filter_map(|row| {
+            match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
+                JournalPayload::SemanticDigestRecorded(d) => Some(*d),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(digests.len(), 3);
+    assert!(
+        digests
+            .iter()
+            .all(|d| d.episode_id.is_some() && d.source_target.is_none())
+    );
+    drop(snap2);
+    drop(synth_scheduler);
+
+    // Part 3: FinalFlush for approved sess_b + cross-session MCP recall + unapproved sess_unapproved fail-closed.
+    let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), CONFIG);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                sess_b,
+                SessionImportAdminAction::QueueImport,
+                observed_at_us + 5
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    for _ in 0..4 {
+        if worker
+            .process_checkpoint(
+                &source_b,
+                SessionImportBudget {
+                    max_bytes: 64 * 1024,
+                    max_records: 16,
+                    max_work_time: Duration::from_millis(250),
+                },
+            )
+            .await
+            .unwrap()
+            .completed
+        {
+            break;
+        }
+    }
+    let sess_b_obs = projected_source_receipts(&writer.project().await.unwrap())
+        .find(|r| {
+            r.source_instance_id.as_str() == source_b
+                && r.observation_role == ObservationRole::Message
+        })
+        .unwrap()
+        .source_observation_id
+        .to_string();
+    let b_boundary_body = serde_json::to_vec(&serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::json!({
+                    "segments": [{
+                        "end_msg_idx": 1,
+                        "phase_kind": "orient",
+                        "phase_label": "follow-up-check",
+                        "local_goal": "Check prior deadlock and training outcomes"
+                    }],
+                    "tail_start_msg_idx": 1
+                })
+                .to_string()
+            }
+        }],
+        "usage": {"prompt_tokens": 15, "completion_tokens": 10}
+    }))
+    .unwrap();
+    let app_b = ProviderSemanticApplication {
+        progress_delta: vec![SemanticStructuredDelta {
+            label: "follow-up".into(),
+            value: "Checked prior outcomes in follow-up session".into(),
+            direct_refs: vec![sess_b_obs],
+        }],
+        decision_delta: vec![],
+        failed_routes: vec![],
+        resolved_items: vec![],
+        open_loops: vec![],
+        outcome_delta: vec![],
+        omissions: vec![],
+        candidates: vec![],
+        completeness: SemanticCompleteness::Complete,
+    };
+    let final_stub =
+        ProviderStub::scripted_session(vec![b_boundary_body], vec![mk_synth_body(&app_b)]).await;
+    let final_scheduler = BackgroundScheduler::new(
+        writer.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(LlmConfig {
+            base_url: ValidatedBaseUrl::parse(&final_stub.base_url).unwrap(),
+            ..llm_base
+        }),
+        dreaming,
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 50,
+        quiet_window: DurationValue::from_seconds(3600).unwrap(),
+        ..Default::default()
+    });
+    // FinalFlush fires immediately for Imported sess_b even with batch_messages=50 and quiet_window=3600s!
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for _ in 0..16 {
+        let progress = final_scheduler.run_once().await.unwrap();
+        if progress.completed == 0 && !progress.retryable {
+            break;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(10), final_stub.finish_all())
+        .await
+        .expect("final_stub must receive both boundary and synthesis requests");
+
+    let snap3 = writer.project().await.unwrap();
+    let work3 = WorkIdentityCurrentView::from_snapshot(&snap3).unwrap();
+    assert_eq!(
+        work3.tasks.len(),
+        2,
+        "sess_a and sess_b must have distinct Tasks, sess_unapproved must have 0"
+    );
+    assert_eq!(
+        work3.workstreams.len(),
+        2,
+        "sess_a and sess_b must never merge Workstreams"
+    );
+    assert!(
+        work3.tasks.values().all(|t| {
+            !t.request_root_refs
+                .iter()
+                .any(|r| r.contains(sess_unapproved))
+        }),
+        "unapproved session must never create Task/Workstream/WorkEpisode"
+    );
+    drop(snap3);
+
+    let bindings = evertrace_engine::McpBindingAuthority::new(keys);
+    let mcp = evertrace_engine::McpActionService::open(
+        bindings.clone(),
+        &data,
+        writer.clone(),
+        runtime(temp.path()),
+    )
+    .await
+    .unwrap()
+    .with_session_report(Arc::clone(&report));
+    let report_b =
+        observe_session_catalog_report(path_b.to_str(), sess_b, "e2e-seg", None).unwrap();
+    for (query, expected) in [
+        ("commit_batch", "commit_batch"),
+        ("CUDA OOM", "batch_size=128"),
+        ("val_bpb", "1.184"),
+    ] {
+        let grant = bindings
+            .issue_with_report(
+                evertrace_engine::McpBindingIssue {
+                    session_id: sess_b.into(),
+                    turn_id: "turn".into(),
+                    tool_use_id: "e2e-recall".into(),
+                    agent_id: None,
+                    action: "search".into(),
+                    workspace: "@active".into(),
+                    input: query.into(),
+                    refs: vec![],
+                    launcher_protocol_revision: 1,
+                },
+                Some(Arc::new(report_b.clone())),
+            )
+            .unwrap();
+        let req = evertrace_engine::McpServiceRequest {
+            request_id: RequestId::new_v7(),
+            action: evertrace_engine::McpServiceAction::Search,
+            workspace: grant.bound_workspace,
+            input: query.into(),
+            refs: vec![],
+            client_cwd: workspace.to_str().unwrap().into(),
+        };
+        let mcp_clone = mcp.clone();
+        let conn = format!("e2e-recall:{}", workspace.display());
+        let res = tokio::spawn(async move { mcp_clone.handle(&conn, req).await })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            res.items.iter().any(|item| {
+                item.text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(expected))
+            }),
+            "cross-session MCP search from sess_b for {query:?} must recall sess_a episode digest: {res:?}"
+        );
+    }
+
+    drop((mcp, final_scheduler, admin, worker, catalog, writer));
+    task.await.unwrap().unwrap();
 }

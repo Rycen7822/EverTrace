@@ -11,6 +11,7 @@ struct MessageMetadata {
     source_observation_id: evertrace_domain::ids::SourceObservationId,
     source_instance_id: evertrace_domain::evidence::SourceInstanceId,
     source_revision: evertrace_domain::evidence::SourceRevision,
+    source_session_ref: String,
     source_kind: EvidenceSourceKind,
     observation_role: ObservationRole,
     unsupported_record_classification:
@@ -43,6 +44,7 @@ fn metadata(receipt: &SourceReceipt) -> MessageMetadata {
         source_observation_id: receipt.source_observation_id,
         source_instance_id: receipt.source_instance_id.clone(),
         source_revision: receipt.source_revision.clone(),
+        source_session_ref: receipt.source_session_ref.clone(),
         source_kind: receipt.source_kind,
         observation_role: receipt.observation_role,
         unsupported_record_classification: receipt.unsupported_record_classification,
@@ -418,10 +420,29 @@ impl SynthesisPlanner {
                     let observation_id = reference
                         .parse::<evertrace_domain::ids::SourceObservationId>()
                         .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
-                    if chunk.iter().any(|receipt| {
-                        receipt.source_observation_id == observation_id
-                            && receipt.target().is_none()
-                    }) || suppression.source_refs_suppressed(std::slice::from_ref(reference))?
+                    let matched = chunk
+                        .iter()
+                        .find(|receipt| receipt.source_observation_id == observation_id);
+                    let superseded_by_session_episode = match matched {
+                        Some(receipt) if receipt.target().is_some() => {
+                            crate::segmentation::session_episode::session_has_episode_coverage(
+                                current,
+                                &instance,
+                                &revision,
+                                receipt.source_sequence,
+                            )
+                            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?
+                                || crate::segmentation::session_episode::session_episode_eligible(
+                                    current,
+                                    &receipt.source_session_ref,
+                                )
+                                .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?
+                        }
+                        _ => false,
+                    };
+                    if matched.is_some_and(|receipt| receipt.target().is_none())
+                        || superseded_by_session_episode
+                        || suppression.source_refs_suppressed(std::slice::from_ref(reference))?
                     {
                         unavailable.insert(observation_id);
                     }
@@ -660,7 +681,7 @@ impl SynthesisPlanner {
                     .await?
             }
         };
-        durable_resolution(job, resolution, occurred_at_us, EventScope::default())
+        durable_resolution(job, resolution, occurred_at_us, EventScope::default(), true)
     }
 }
 
@@ -674,6 +695,7 @@ mod tests {
             source_observation_id: SourceObservationId::from_digest([index; 32]),
             source_instance_id: SourceInstanceId::parse("session-rollout:test:one").unwrap(),
             source_revision: SourceRevision::parse("revision-one").unwrap(),
+            source_session_ref: "test".into(),
             source_kind: EvidenceSourceKind::CodexSessionJsonl,
             observation_role: ObservationRole::Message,
             unsupported_record_classification: None,

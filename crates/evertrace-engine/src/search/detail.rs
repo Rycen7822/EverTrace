@@ -273,9 +273,12 @@ pub(crate) async fn check_source_access_split(
         if Instant::now() >= deadline {
             return Err(ErrorCode::ResourceExhausted);
         }
-        let lookup = (!chunk
-            .iter()
-            .any(|row| row.object_kind.as_deref() == Some("evidence_surface")))
+        let lookup = (!chunk.iter().any(|row| {
+            matches!(
+                row.object_kind.as_deref(),
+                Some("evidence_surface" | "work_episode" | "semantic_digest")
+            )
+        }))
         .then_some(&empty_lookup);
         if !crate::session_import::source_rows_read_assessment(
             writer,

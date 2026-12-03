@@ -368,7 +368,7 @@ impl SynthesisPlanner {
             }
             Err(resolution) => resolution,
         };
-        durable_resolution(job, resolution, occurred_at_us, scope)
+        durable_resolution(job, resolution, occurred_at_us, scope, false)
     }
 
     fn prepare_episode_job(
@@ -458,7 +458,7 @@ impl SynthesisPlanner {
         occurred_at_us: i64,
         max_wall_time: std::time::Duration,
         writer: &crate::WriterHandle,
-        _access: (
+        access: (
             &evertrace_capture::RuntimeSnapshot,
             Option<&evertrace_codex::CodexCapabilities>,
         ),
@@ -468,7 +468,15 @@ impl SynthesisPlanner {
         F: Fn(Vec<String>) -> Fut + Sync,
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
-        let input = scheduled_input(&current, job)?;
+        let cas = evertrace_capture::CasStore::open_existing(access.0.cas_dir.clone()).ok();
+        let input = scheduled_input_with_cas(&current, job, cas.as_ref())?;
+        let mut all_episode_refs = input
+            .episode
+            .source_observation_refs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        all_episode_refs.sort();
         let preparation = self.prepare_episode_job(
             &current,
             job,
@@ -485,12 +493,32 @@ impl SynthesisPlanner {
         let resolution = match prepared {
             Ok(prepared) => {
                 let started = std::time::Instant::now();
-                let verify = || admission(prepared.input.source_refs.clone());
-                let derived = self.derive_prepared(&prepared, verify).await;
+                let check_all = || {
+                    let selected = prepared.input.source_refs.clone();
+                    let extra = all_episode_refs.clone();
+                    let admission = &admission;
+                    async move {
+                        admission(selected).await?;
+                        if extra.len() > 64 {
+                            for chunk in extra.chunks(64) {
+                                admission(chunk.to_vec()).await?;
+                            }
+                        }
+                        Ok(())
+                    }
+                };
+                let derived = self.derive_prepared(&prepared, check_all).await;
                 let elapsed = started.elapsed();
                 admission(prepared.input.source_refs.clone())
                     .await
                     .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
+                if all_episode_refs.len() > 64 {
+                    for chunk in all_episode_refs.chunks(64) {
+                        admission(chunk.to_vec())
+                            .await
+                            .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
+                    }
+                }
                 let current = writer
                     .project_current(true)
                     .await
@@ -500,7 +528,73 @@ impl SynthesisPlanner {
             }
             Err(resolution) => resolution,
         };
-        durable_resolution(job, resolution, occurred_at_us, scope)
+        let retry_transient = !all_episode_refs.is_empty();
+        durable_resolution(job, resolution, occurred_at_us, scope, retry_transient)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retry_failed_session_episode_jobs<'a>(
+        &self,
+        jobs: &[DurableJob],
+        ready_episodes: impl IntoIterator<Item = &'a WorkEpisode>,
+        effective_config_hash: [u8; 32],
+        budget: &JobBudget,
+        now_us: i64,
+        limit: usize,
+    ) -> Vec<DurableJob> {
+        if !self.llm.enabled || limit == 0 {
+            return Vec::new();
+        }
+        let by_revision = ready_episodes
+            .into_iter()
+            .filter(|episode| {
+                !episode.source_observation_refs.is_empty() && synthesis_trigger(episode).is_some()
+            })
+            .map(|episode| (episode.revision_id.to_string(), episode))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut retries = Vec::new();
+        for job in jobs {
+            if job.kind != "semantic_synthesis_v1"
+                || job.state != JobStatus::Failed
+                || job.attempt >= 6
+                || job.config_hash != effective_config_hash
+                || !job
+                    .backoff_until_us
+                    .is_some_and(|deadline| deadline <= now_us)
+                || !job.terminal.as_deref().is_some_and(|audit| {
+                    matches!(
+                        audit.reason,
+                        JobTerminalReason::SourceUnavailable | JobTerminalReason::BudgetExhausted
+                    )
+                })
+            {
+                continue;
+            }
+            let Some(episode) = by_revision.get(&job.target_revision) else {
+                continue;
+            };
+            if job.target_watermark != episode.source_watermark
+                || job.target_generation != episode.revision_generation
+            {
+                continue;
+            }
+            let Some(next_attempt) = job.attempt.checked_add(1) else {
+                continue;
+            };
+            let mut retry = job.clone();
+            retry.state = JobStatus::Queued;
+            retry.attempt = next_attempt;
+            retry.backoff_until_us = None;
+            retry.lease_until_us = None;
+            retry.terminal = None;
+            if self.job_is_current(&retry, effective_config_hash, budget) {
+                retries.push(retry);
+                if retries.len() == limit {
+                    break;
+                }
+            }
+        }
+        retries
     }
 
     pub(crate) fn job_identity_is_current(
@@ -1107,9 +1201,12 @@ fn durable_resolution(
     resolution: SynthesisResolution,
     occurred_at_us: i64,
     scope: EventScope,
+    retry_transient: bool,
 ) -> Result<JournalCommand, crate::semantic::SemanticServiceError> {
     let backoff = match &resolution {
-        SynthesisResolution::Audit { run, .. } if run.source_target.is_some() => {
+        SynthesisResolution::Audit { run, .. }
+            if retry_transient || run.source_target.is_some() =>
+        {
             source::retry_not_before(run, job.attempt)
         }
         _ => None,
@@ -1216,7 +1313,8 @@ pub(crate) fn synthesis_trigger(episode: &WorkEpisode) -> Option<SemanticDigestT
             || !episode.completed_outcome_refs.is_empty()
             || !episode.selected_outcome_refs.is_empty()
             || !episode.verification_refs.is_empty()
-            || !episode.open_loops.is_empty();
+            || !episode.open_loops.is_empty()
+            || !episode.source_observation_refs.is_empty();
         return valuable.then_some(SemanticDigestTrigger::EpisodeFinalization);
     }
     (episode.lifecycle_status == EpisodeLifecycle::Open
@@ -1270,7 +1368,19 @@ pub(crate) fn synthesis_budget(
 
 pub(crate) fn synthesis_target_is_current(current: &CurrentFacts, job: &DurableJob) -> bool {
     match evertrace_domain::semantic::SemanticJobTarget::parse(&job.target_revision) {
-        Ok(evertrace_domain::semantic::SemanticJobTarget::Episode(_)) => {
+        Ok(evertrace_domain::semantic::SemanticJobTarget::Episode(revision_id)) => {
+            let Ok(episode) = current_episode(current, revision_id) else {
+                return false;
+            };
+            if synthesis_trigger(&episode).is_none()
+                || job.target_watermark != episode.source_watermark
+                || job.target_generation != episode.revision_generation
+            {
+                return false;
+            }
+            if !episode.source_observation_refs.is_empty() {
+                return session_episode_has_live_receipts(current, &episode);
+            }
             scheduled_input(current, job).is_ok()
         }
         Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. }) => {
@@ -1278,6 +1388,46 @@ pub(crate) fn synthesis_target_is_current(current: &CurrentFacts, job: &DurableJ
         }
         Err(_) => false,
     }
+}
+
+fn session_episode_has_live_receipts(current: &CurrentFacts, episode: &WorkEpisode) -> bool {
+    let target = episode
+        .source_observation_refs
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut ref_strings = episode
+        .source_observation_refs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    ref_strings.sort();
+    let mut suppressed = std::collections::BTreeSet::new();
+    for chunk in ref_strings.chunks(64) {
+        let Ok(view) =
+            evertrace_store::ObjectDeletionCandidateAdmissionView::for_source_refs_current(
+                current, chunk,
+            )
+        else {
+            return false;
+        };
+        for reference in chunk {
+            if view
+                .source_refs_suppressed(std::slice::from_ref(reference))
+                .unwrap_or(true)
+            {
+                suppressed.insert(reference.clone());
+            }
+        }
+    }
+    current.source_receipts().any(|(receipt, _)| {
+        target.contains(&receipt.source_observation_id)
+            && receipt.unsupported_record_classification.is_none()
+            && !suppressed.contains(&receipt.source_observation_id.to_string())
+            && current
+                .source_observation(receipt.source_observation_id)
+                .is_some()
+    })
 }
 
 struct EpisodeJobInput {
@@ -1293,6 +1443,14 @@ fn scheduled_input(
     current: &CurrentFacts,
     job: &DurableJob,
 ) -> Result<EpisodeJobInput, crate::semantic::SemanticServiceError> {
+    scheduled_input_with_cas(current, job, None)
+}
+
+fn scheduled_input_with_cas(
+    current: &CurrentFacts,
+    job: &DurableJob,
+    cas: Option<&evertrace_capture::CasStore>,
+) -> Result<EpisodeJobInput, crate::semantic::SemanticServiceError> {
     let evertrace_domain::semantic::SemanticJobTarget::Episode(revision_id) =
         evertrace_domain::semantic::SemanticJobTarget::parse(&job.target_revision)
             .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?
@@ -1306,6 +1464,9 @@ fn scheduled_input(
         || job.target_generation != episode.revision_generation
     {
         return Err(crate::semantic::SemanticServiceError::BaseConflict);
+    }
+    if !episode.source_observation_refs.is_empty() {
+        return direct_session_episode_input(current, episode, trigger, cas);
     }
     let task_id = episode.task_id.to_string();
     let authority = SegmentationCurrentView::from_rows(current.frontier(), current.other_rows())
@@ -1378,6 +1539,194 @@ fn scheduled_input(
                     "Long protected inputs were head+tail clipped to 4096 bytes; omitted middle segments were not summarized.".into()
                 }
                 (false, true) => "Excess protected inputs beyond 64 items were omitted.".into(),
+                (false, false) => unreachable!(),
+            },
+            direct_refs: truncated_refs,
+        })
+    } else {
+        None
+    };
+    Ok(EpisodeJobInput {
+        episode,
+        trigger,
+        delta,
+        refs,
+        input_omission,
+        physical_only: false,
+    })
+}
+
+fn direct_session_episode_input(
+    current: &CurrentFacts,
+    episode: WorkEpisode,
+    trigger: SemanticDigestTrigger,
+    cas: Option<&evertrace_capture::CasStore>,
+) -> Result<EpisodeJobInput, crate::semantic::SemanticServiceError> {
+    let target = episode
+        .source_observation_refs
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut ref_strings = episode
+        .source_observation_refs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    ref_strings.sort();
+    let mut suppressed = std::collections::BTreeSet::new();
+    for chunk in ref_strings.chunks(64) {
+        let view = evertrace_store::ObjectDeletionCandidateAdmissionView::for_source_refs_current(
+            current, chunk,
+        )?;
+        for reference in chunk {
+            if view.source_refs_suppressed(std::slice::from_ref(reference))? {
+                suppressed.insert(reference.clone());
+            }
+        }
+    }
+    struct DirectEntry {
+        source_sequence: u64,
+        journal_seq: u64,
+        obs_id: evertrace_domain::ids::SourceObservationId,
+        reference: String,
+        is_message: bool,
+        is_other_role: bool,
+        text: String,
+    }
+    let mut raw_entries = Vec::new();
+    for (receipt, journal_seq) in current.source_receipts() {
+        if !target.contains(&receipt.source_observation_id)
+            || receipt.unsupported_record_classification.is_some()
+        {
+            continue;
+        }
+        let reference = receipt.source_observation_id.to_string();
+        if suppressed.contains(&reference)
+            || current
+                .source_observation(receipt.source_observation_id)
+                .is_none()
+        {
+            continue;
+        }
+        let Some((is_message, text)) =
+            crate::segmentation::session_episode::extract_synthesis_text(current, cas, receipt)
+        else {
+            continue;
+        };
+        raw_entries.push(DirectEntry {
+            source_sequence: receipt.source_sequence,
+            journal_seq,
+            obs_id: receipt.source_observation_id,
+            reference,
+            is_message,
+            is_other_role: receipt.observation_role
+                == evertrace_domain::evidence::ObservationRole::Other,
+            text,
+        });
+    }
+    raw_entries.sort_by(|left, right| {
+        left.source_sequence
+            .cmp(&right.source_sequence)
+            .then_with(|| left.journal_seq.cmp(&right.journal_seq))
+            .then_with(|| left.obs_id.cmp(&right.obs_id))
+    });
+
+    // Deduplicate adjacent response_item + event_msg mirror copies while preferring
+    // the canonical ObservationRole::Message observation reference.
+    let mut deduped: Vec<DirectEntry> = Vec::with_capacity(raw_entries.len());
+    for entry in raw_entries {
+        if let Some(prev) = deduped.last_mut()
+            && prev.is_message
+            && entry.is_message
+            && prev.is_other_role != entry.is_other_role
+            && prev.text == entry.text
+        {
+            if prev.is_other_role && !entry.is_other_role {
+                *prev = entry;
+            }
+            continue;
+        }
+        deduped.push(entry);
+    }
+
+    let dropped_by_cap = deduped.len() > 64;
+    let selected = if dropped_by_cap {
+        let mut msg_indices = Vec::new();
+        let mut tool_indices = Vec::new();
+        for (idx, entry) in deduped.iter().enumerate() {
+            if entry.is_message {
+                msg_indices.push(idx);
+            } else {
+                tool_indices.push(idx);
+            }
+        }
+        let mut chosen = std::collections::BTreeSet::new();
+        if msg_indices.len() <= 64 {
+            chosen.extend(msg_indices.iter().copied());
+            let remaining = 64 - chosen.len();
+            if remaining > 0 && !tool_indices.is_empty() {
+                let head = remaining / 2;
+                let tail = remaining - head;
+                chosen.extend(tool_indices.iter().take(head).copied());
+                chosen.extend(
+                    tool_indices
+                        .iter()
+                        .skip(tool_indices.len().saturating_sub(tail))
+                        .copied(),
+                );
+            }
+        } else {
+            chosen.extend(msg_indices.iter().take(32).copied());
+            chosen.extend(
+                msg_indices
+                    .iter()
+                    .skip(msg_indices.len().saturating_sub(32))
+                    .copied(),
+            );
+        }
+        deduped
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| chosen.contains(&idx).then_some(entry))
+            .collect::<Vec<_>>()
+    } else {
+        deduped
+    };
+
+    let mut refs = Vec::with_capacity(selected.len());
+    let mut delta = Vec::with_capacity(selected.len());
+    let mut truncated_refs = Vec::new();
+    for entry in selected {
+        let (value, was_truncated) = bounded_protected_text(&entry.text);
+        if value.trim().is_empty() {
+            continue;
+        }
+        if was_truncated {
+            truncated_refs.push(entry.reference.clone());
+        }
+        refs.push(entry.reference.clone());
+        delta.push(ProtectedDeltaItem {
+            kind: ProtectedDeltaKind::Progress,
+            value,
+            direct_refs: vec![entry.reference],
+        });
+    }
+    refs.sort();
+    truncated_refs.sort();
+    let input_omission = if !truncated_refs.is_empty() || dropped_by_cap {
+        Some(evertrace_domain::semantic::SemanticOmission {
+            category: "episode_input_budget".into(),
+            reason: match (!truncated_refs.is_empty(), dropped_by_cap) {
+                (true, true) => {
+                    "Long protected inputs were head+tail clipped to 4096 bytes and excess episode observations beyond 64 items were omitted.".into()
+                }
+                (true, false) => {
+                    "Long protected inputs were head+tail clipped to 4096 bytes; omitted middle segments were not summarized.".into()
+                }
+                (false, true) => {
+                    "Excess episode observations beyond 64 items were omitted after prioritizing conversation messages and head+tail tool rows."
+                        .into()
+                }
                 (false, false) => unreachable!(),
             },
             direct_refs: truncated_refs,
@@ -1534,6 +1883,7 @@ impl<'a> DailyLlmUsage<'a> {
                             "semantic_synthesis_v1"
                                 | super::procedure::KIND
                                 | crate::segmentation::refinement::KIND
+                                | evertrace_store::SESSION_SEGMENTATION_JOB_KIND
                         )
                 })
                 .map(|job| (job.job_id, job))
@@ -2761,5 +3111,364 @@ mod daily_usage_tests {
             ]
         );
         assert!(prepared.input_omission.is_some());
+    }
+
+    #[test]
+    fn direct_session_episode_synthesis_hydrates_without_operations_and_caps_above_64() {
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, EvidenceByteRange, EvidenceSourceKind,
+                ObservationRole, ProtectedPresentation, SourceArchiveMode, SourceInstanceId,
+                SourceObservation, SourceReceipt, SourceRecordIdentity, SourceRevision,
+                SourceRevisionMode, SourceRole, source_observation_id, source_receipt_id,
+            },
+            ids::{
+                RepositoryId, SourceObservationId, TaskId, WorkEpisodeId, WorkstreamId, WorktreeId,
+            },
+            work::{
+                BoundaryStatus, CaptureSummary, EpisodeLifecycle, PendingDeltaStats,
+                PendingSemanticInterval, PhaseContract, PhaseKind,
+            },
+        };
+        use evertrace_store::{ObjectFamily, ObjectRow, ObjectRowClass, ProjectionSnapshot};
+
+        let task_id = TaskId::new_v7();
+        let workstream_id = WorkstreamId::new_v7();
+        let episode_id = WorkEpisodeId::new_v7();
+        let episode_revision_id = RevisionId::new_v7();
+        let repo_id = RepositoryId::new_v7();
+        let wt_id = WorktreeId::new_v7();
+        let source =
+            SourceInstanceId::parse("session-rollout:s1:019d0000-0000-7000-8000-000000000099")
+                .unwrap();
+        let revision = SourceRevision::parse("rev-1").unwrap();
+
+        let mut rows = Vec::new();
+        let mut obs_refs: Vec<SourceObservationId> = Vec::new();
+        let mut msg_ids: Vec<SourceObservationId> = Vec::new();
+        let mut tool_ids: Vec<SourceObservationId> = Vec::new();
+
+        // 4 messages + 66 tool outputs = 70 observations (> 64 cap), zero Operations/WorkBindings.
+        for idx in 1_u64..=70 {
+            let record = SourceRecordIdentity::parse(format!("rec-{idx:03}")).unwrap();
+            let obs_id = source_observation_id(&source, &revision, &record).unwrap();
+            let receipt_id = source_receipt_id(&source, &revision, &record).unwrap();
+            obs_refs.push(obs_id);
+            let is_msg = matches!(idx, 1 | 25 | 50 | 70);
+            if is_msg {
+                msg_ids.push(obs_id);
+            } else {
+                tool_ids.push(obs_id);
+            }
+            let text = if is_msg {
+                format!(
+                    r#"{{"type":"event_msg","payload":{{"type":"agent_message","message":"msg-{idx:03}"}}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"type":"response_item","payload":{{"type":"function_call_output","call_id":"c{idx}","output":"tool-{idx:03}"}}}}"#
+                )
+            };
+            let receipt = SourceReceipt {
+                source_receipt_id: receipt_id,
+                source_observation_id: obs_id,
+                source_instance_id: source.clone(),
+                source_kind: EvidenceSourceKind::CodexSessionJsonl,
+                identity_domain: "codex-session-jsonl-v1".into(),
+                source_ref: "session:sess-cap".into(),
+                source_session_ref: "sess-cap".into(),
+                source_revision: revision.clone(),
+                source_record_identity: record.clone(),
+                identity_strength:
+                    evertrace_domain::evidence::IdentityStrength::StableSourceSequence,
+                source_sequence: idx,
+                source_sequence_origin: Some(0),
+                task_id: None,
+                repository_instance_id: Some(repo_id),
+                worktree_instance_id: Some(wt_id),
+                source_byte_range: Some(EvidenceByteRange {
+                    start: idx,
+                    end: idx + 1,
+                }),
+                spool_byte_range: EvidenceByteRange {
+                    start: idx,
+                    end: idx + 1,
+                },
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                close_watermark: (idx == 70).then_some(70),
+                observation_role: if is_msg {
+                    ObservationRole::Message
+                } else {
+                    ObservationRole::Other
+                },
+                unsupported_record_classification: None,
+                capture_completeness: CaptureCompleteness::Complete,
+                archive_mode: SourceArchiveMode::Exact,
+                cas_ref: "a".repeat(64),
+                protected_length: text.len() as u64,
+                original_length: text.len() as u64,
+                protected_secret_digest: None,
+                protected_presentation: Some(ProtectedPresentation::Inline { text }),
+                redaction_spans: Vec::new(),
+                adapter_revision: 1,
+                adapter_manifest_ref: "codex-session-import-v1".into(),
+                eligible_event_manifest_ref: "codex-session-import-events-v1".into(),
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                event_time_us: idx as i64,
+                recorded_at_us: idx as i64,
+                event_time_provenance: None,
+                lifecycle: None,
+            };
+            receipt.validate().unwrap();
+            let obs = SourceObservation {
+                source_observation_id: obs_id,
+                source_instance_id: source.clone(),
+                source_revision: revision.clone(),
+                source_record_identity: record,
+                observation_role: if is_msg {
+                    ObservationRole::Message
+                } else {
+                    ObservationRole::Other
+                },
+                identity_strength:
+                    evertrace_domain::evidence::IdentityStrength::StableSourceSequence,
+                payload_fingerprint: "b".repeat(64),
+                source_receipt_ref: receipt_id,
+                source_role: SourceRole::Imported,
+                content_trust: ContentTrust::ImportedClaim,
+                capture_completeness: CaptureCompleteness::Complete,
+                adapter_revision: 1,
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                correlation: evertrace_domain::evidence::HostCorrelationEvidence {
+                    occurrence_schema_version: 1,
+                    host_instance_id: None,
+                    host_trace_lineage_id: None,
+                    host_lane_key: None,
+                    canonical_event_family: None,
+                    native_request_id: None,
+                    physical_execution_ordinal: None,
+                    pairing_role: if is_msg {
+                        ObservationRole::Message
+                    } else {
+                        ObservationRole::Other
+                    },
+                    field_provenance: Vec::new(),
+                    adapter_manifest_ref: "codex-session-import-v1".into(),
+                    adapter_revision: 1,
+                    strong_gate_receipt_ref: None,
+                    admission: evertrace_domain::evidence::CorrelationAdmission::Unavailable,
+                    partial_correlation_ref: None,
+                    possible_duplicate_group_id: None,
+                },
+                scope_effect_claims: Vec::new(),
+                source_local_evidence: None,
+            };
+            obs.validate().unwrap();
+            rows.push(ObjectRow {
+                row_id: format!("object:evidence:source_receipt:{receipt_id}"),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::Evidence),
+                object_kind: Some("source_receipt".into()),
+                object_id: Some(receipt_id.to_string()),
+                current_revision_id: Some(receipt_id.to_string()),
+                lifecycle: Some("immutable".into()),
+                epistemic: Some("observed".into()),
+                authority: Some("none".into()),
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: Some(repo_id.to_string()),
+                worktree_id: Some(wt_id.to_string()),
+                task_id: None,
+                workstream_id: None,
+                session_id: None,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::SourceReceiptRecorded(Box::new(
+                        receipt,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                source_event_seq: idx,
+                projection_generation: 1,
+            });
+            rows.push(ObjectRow {
+                row_id: format!("object:evidence:source_observation:{obs_id}"),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::Evidence),
+                object_kind: Some("source_observation".into()),
+                object_id: Some(obs_id.to_string()),
+                current_revision_id: Some(obs_id.to_string()),
+                lifecycle: Some("immutable".into()),
+                epistemic: Some("observed".into()),
+                authority: Some("none".into()),
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: None,
+                worktree_id: None,
+                task_id: None,
+                workstream_id: None,
+                session_id: None,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::SourceObservationRecorded(Box::new(
+                        obs,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                source_event_seq: idx,
+                projection_generation: 1,
+            });
+        }
+        obs_refs.sort();
+        let episode = WorkEpisode {
+            episode_id,
+            revision_id: episode_revision_id,
+            predecessor_revision_id: None,
+            revision_generation: 1,
+            task_id,
+            workstream_id,
+            repository_instance_id: Some(repo_id),
+            worktree_instance_id: Some(wt_id),
+            phase_contract: PhaseContract {
+                local_goal: "diagnose and verify".into(),
+                phase_kind: PhaseKind::Diagnose,
+                phase_label: "diag".into(),
+                primary_targets: vec![],
+                entry_conditions: vec![],
+                acceptance_boundary: "bounded".into(),
+                expected_state_transition: "closed".into(),
+            },
+            lifecycle_status: EpisodeLifecycle::Closed,
+            boundary_status: BoundaryStatus::Confirmed,
+            source_watermark: 70,
+            semantic_watermark: 0,
+            confirmation_watermark: 70,
+            capture_watermark: 0,
+            entry_worktree_snapshot_id: None,
+            exit_worktree_snapshot_id: None,
+            session_ids: vec!["sess-cap".into()],
+            execution_lane_ids: vec![],
+            attempt_ids: vec![],
+            competing_attempt_group_ids: vec![],
+            operation_burst_refs: vec![],
+            worktree_transition_refs: vec![],
+            failed_attempt_ids: vec![],
+            interrupted_attempt_ids: vec![],
+            returned_but_unselected_attempt_ids: vec![],
+            selected_attempt_ids: vec![],
+            failure_refs: vec![],
+            interruption_refs: vec![],
+            completed_outcome_refs: vec![],
+            selected_outcome_refs: vec![],
+            verification_refs: vec![],
+            open_loops: vec![],
+            checkpoint_refs: vec![],
+            capture_receipt_revision_ids: vec![],
+            capture_gap_refs: vec![],
+            capture_outage_refs: vec![],
+            pending_delta_stats: PendingDeltaStats::default(),
+            pending_semantic_delta: Some(PendingSemanticInterval {
+                after_watermark: 0,
+                through_watermark: 70,
+            }),
+            boundary_candidate: None,
+            capture_summary: CaptureSummary::default(),
+            segmentation_correction_refs: vec![],
+            work_artifact_refs: vec![],
+            semantic_digest_refs: vec![],
+            source_observation_refs: obs_refs,
+        };
+        assert_eq!(
+            synthesis_trigger(&episode),
+            Some(SemanticDigestTrigger::EpisodeFinalization)
+        );
+        rows.push(ObjectRow {
+            row_id: format!("object:work:work_episode:{episode_revision_id}"),
+            row_class: Some(ObjectRowClass::Object),
+            object_family: Some(ObjectFamily::Work),
+            object_kind: Some("work_episode".into()),
+            object_id: Some(episode_id.to_string()),
+            current_revision_id: Some(episode_revision_id.to_string()),
+            lifecycle: Some("closed".into()),
+            epistemic: Some("current".into()),
+            authority: Some("none".into()),
+            publication_state: None,
+            support_state: None,
+            project_id: None,
+            repository_id: Some(repo_id.to_string()),
+            worktree_id: Some(wt_id.to_string()),
+            task_id: Some(task_id.to_string()),
+            workstream_id: Some(workstream_id.to_string()),
+            session_id: None,
+            payload_json: Some(
+                serde_json::to_string(&JournalPayload::WorkEpisodeRecorded(Box::new(episode)))
+                    .unwrap()
+                    .into(),
+            ),
+            source_event_seq: 71,
+            projection_generation: 1,
+        });
+        let current = CurrentFacts::try_from(ProjectionSnapshot { frontier: 71, rows }).unwrap();
+        let llm = LlmConfig {
+            enabled: true,
+            ..LlmConfig::default()
+        };
+        let planner = SynthesisPlanner::new(llm.clone());
+        let config_hash = [8; 32];
+        let max_wall = std::time::Duration::from_secs(60);
+        let job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: format!("semantic_synthesis:{episode_revision_id}:0:70"),
+            target_revision: episode_revision_id.to_string(),
+            target_watermark: 70,
+            target_generation: 1,
+            kind: "semantic_synthesis_v1".into(),
+            algorithm_revision: "semantic_synthesis_v1".into(),
+            model_id: Some(llm.model),
+            priority: 0,
+            state: JobStatus::Leased,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash,
+            budget: planner.durable_budget(max_wall).unwrap(),
+            terminal: None,
+            lease_until_us: Some(1_000),
+        };
+        assert!(synthesis_target_is_current(&current, &job));
+        let input = scheduled_input(&current, &job).unwrap();
+        assert_eq!(input.delta.len(), 64);
+        assert_eq!(input.refs.len(), 64);
+        // All 4 messages plus head and tail tool outputs must be preserved in chronological order.
+        for msg_id in &msg_ids {
+            assert!(input.refs.contains(&msg_id.to_string()));
+        }
+        assert!(input.refs.contains(&tool_ids[0].to_string()));
+        assert!(input.refs.contains(&tool_ids.last().unwrap().to_string()));
+        assert!(input.delta.first().unwrap().value.contains("msg-001"));
+        assert!(input.delta.last().unwrap().value.contains("msg-070"));
+        let omission = input
+            .input_omission
+            .as_ref()
+            .expect("cap omission expected");
+        assert_eq!(omission.category, "episode_input_budget");
+        assert!(omission.direct_refs.is_empty());
+        let Ok((Ok(prepared), _)) = planner
+            .prepare_episode_job(&current, &job, config_hash, 100, max_wall, input)
+            .unwrap()
+        else {
+            panic!("prepared synthesis expected");
+        };
+        assert_eq!(prepared.input.direct_delta.len(), 64);
+        assert_eq!(prepared.input.source_refs.len(), 64);
     }
 }

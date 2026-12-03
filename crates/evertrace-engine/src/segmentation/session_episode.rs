@@ -6,26 +6,30 @@ use std::{
 
 use evertrace_capture::CasStore;
 use evertrace_codex::CodexCapabilities;
+#[cfg(test)]
+use evertrace_domain::ids::CommandId;
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
-    config::SessionSegmentationConfig,
+    config::{LlmConfig, SessionSegmentationConfig},
     evidence::{
         ObservationRole, ProtectedPresentation, SourceInstanceId, SourceReceipt, SourceRevision,
         SourceRole,
     },
     ids::{
-        CommandId, RepositoryId, SourceObservationId, TaskId, WorkEpisodeId, WorkstreamId,
-        WorktreeId,
+        JobId, RepositoryId, SourceObservationId, TaskId, WorkEpisodeId, WorkstreamId, WorktreeId,
     },
     revision::RevisionId,
+    semantic::DerivationQuotaUsage,
     work::{
         BoundaryStatus, CaptureSummary, EpisodeLifecycle, PendingDeltaStats,
         PendingSemanticInterval, PhaseContract, PhaseKind, Task, TaskIdentityConfidence,
         TaskLifecycle, TaskScopeMembership, WorkEpisode, Workstream, WorkstreamStatus,
     },
 };
+#[cfg(test)]
+use evertrace_store::JournalCommand;
 use evertrace_store::{
-    EventScope, JobStatus, JournalCommand, JournalEventDraft, JournalPayload,
+    DurableJob, EventScope, JobBudget, JobStatus, JournalEventDraft, JournalPayload,
     ObjectDeletionCandidateAdmissionView, RuntimeSchedulerView, SessionAccessDecision,
     SessionBodyState, SessionImportCurrentView, SourceKind, projections::CurrentFacts,
 };
@@ -33,7 +37,10 @@ use thiserror::Error;
 
 use crate::{
     WriterHandle,
-    jobs::synthesis::bounded_protected_text_with_limit,
+    jobs::{
+        SynthesisPlanner,
+        synthesis::{bounded_protected_text_with_limit, claim_reservation},
+    },
     provider::{
         BoundaryMessageInput, SessionBoundaryDecision, SessionBoundaryInput, SessionBoundarySegment,
     },
@@ -41,8 +48,12 @@ use crate::{
 
 pub(crate) const KIND: &str = evertrace_store::SESSION_SEGMENTATION_JOB_KIND;
 pub(crate) const MAX_BOUNDARY_MESSAGE_BYTES: usize = 1024;
+pub(crate) const BOUNDARY_MAX_INPUT_TOKENS: u64 = 16_384;
+pub(crate) const BOUNDARY_MAX_OUTPUT_TOKENS: u64 = 1_024;
 const MAX_EPISODE_OBSERVATIONS: usize = 256;
 const ADMISSION_CHUNK_SIZE: usize = 64;
+const DETERMINISTIC_WALL_TIME_MS: u64 = 5_000;
+const MAX_BACKOFF_US: i64 = 300_000_000;
 
 type SessionHwm = (
     BTreeMap<(SourceInstanceId, SourceRevision), u64>,
@@ -99,6 +110,16 @@ pub(crate) struct SessionUncutBuffer {
     pub(crate) is_final: bool,
     pub(crate) latest_recorded_at_us: i64,
     pub(crate) max_source_sequence: u64,
+}
+
+impl SessionUncutBuffer {
+    pub(crate) fn max_journal_seq(&self) -> u64 {
+        self.items
+            .iter()
+            .map(|item| item.journal_seq)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,6 +205,362 @@ fn format_uuid_v7(digest: [u8; 32]) -> String {
     )
 }
 
+pub(crate) fn session_episode_eligible(
+    current: &CurrentFacts,
+    session_id: &str,
+) -> Result<bool, SessionEpisodeError> {
+    if session_id.trim().is_empty() {
+        return Ok(false);
+    }
+    Ok(!session_import_gate(current, session_id)?.rejected)
+}
+
+pub(crate) fn session_segmentation_budget(
+    llm: &LlmConfig,
+    max_wall_time: Duration,
+    use_llm: bool,
+) -> Result<JobBudget, SessionEpisodeError> {
+    if !use_llm {
+        return Ok(JobBudget {
+            max_items: 64,
+            max_bytes: Some(128 * 1024),
+            max_input_tokens: None,
+            max_output_tokens: None,
+            max_calls: None,
+            max_wall_time_ms: DETERMINISTIC_WALL_TIME_MS,
+        });
+    }
+    let max_wall_time_ms = llm
+        .timeout
+        .seconds()
+        .saturating_mul(1_000)
+        .min(u64::try_from(max_wall_time.as_millis()).unwrap_or(u64::MAX))
+        .min(llm.daily_wall_time_budget.seconds().saturating_mul(1_000));
+    if max_wall_time_ms == 0 {
+        return Err(SessionEpisodeError::InvalidInput);
+    }
+    Ok(JobBudget {
+        max_items: 64,
+        max_bytes: Some(128 * 1024),
+        max_input_tokens: Some(
+            llm.daily_input_token_budget
+                .clamp(1, BOUNDARY_MAX_INPUT_TOKENS),
+        ),
+        max_output_tokens: Some(
+            llm.daily_output_token_budget
+                .clamp(1, BOUNDARY_MAX_OUTPUT_TOKENS),
+        ),
+        max_calls: Some(1),
+        max_wall_time_ms,
+    })
+}
+
+pub(crate) fn buffer_forces_deterministic_fallback(
+    buffer: &SessionUncutBuffer,
+    config: &SessionSegmentationConfig,
+) -> bool {
+    buffer.is_final || buffer.total_uncut_messages >= usize::from(config.max_buffer_messages)
+}
+
+pub(crate) fn retry_backoff_us(attempt: u32, now_us: i64) -> i64 {
+    let shift = attempt.saturating_sub(1).min(6);
+    let delay = 5_000_000_i64
+        .saturating_mul(1_i64 << shift)
+        .min(MAX_BACKOFF_US);
+    now_us.saturating_add(delay)
+}
+
+pub(crate) fn daily_budget_allows(
+    usage: &DerivationQuotaUsage,
+    job: &DurableJob,
+    llm: &LlmConfig,
+) -> bool {
+    let reserved = claim_reservation(job);
+    usage.calls.saturating_add(reserved.calls) <= llm.daily_call_budget
+        && usage.wall_time_us.saturating_add(reserved.wall_time_us)
+            <= llm
+                .daily_wall_time_budget
+                .seconds()
+                .saturating_mul(1_000_000)
+        && (llm.unlimited_token_budget
+            || usage.input_tokens.saturating_add(reserved.input_tokens)
+                <= llm.daily_input_token_budget
+                && usage.output_tokens.saturating_add(reserved.output_tokens)
+                    <= llm.daily_output_token_budget)
+}
+
+fn trigger_tag(kind: SessionTriggerKind) -> &'static str {
+    match kind {
+        SessionTriggerKind::FinalFlush => "final",
+        SessionTriggerKind::BatchThreshold => "batch",
+        SessionTriggerKind::QuietWindow => "quiet",
+    }
+}
+
+fn job_idempotency_key(
+    session_id: &str,
+    first_obs: SourceObservationId,
+    kind: SessionTriggerKind,
+) -> String {
+    format!("{KIND}:{session_id}:{first_obs}:{}", trigger_tag(kind))
+}
+
+fn parse_key_first_obs(job: &DurableJob) -> Option<SourceObservationId> {
+    let prefix = format!("{KIND}:{}:", job.target_revision);
+    let tail = job.idempotency_key.strip_prefix(&prefix)?;
+    let (obs_str, tag) = tail.rsplit_once(':')?;
+    if !matches!(tag, "final" | "batch" | "quiet") {
+        return None;
+    }
+    SourceObservationId::from_str(obs_str).ok()
+}
+
+pub(crate) fn job_target_is_current(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    job: &DurableJob,
+    config: &SessionSegmentationConfig,
+    config_hash: [u8; 32],
+) -> Result<bool, SessionEpisodeError> {
+    if job.kind != KIND
+        || job.algorithm_revision != KIND
+        || job.config_hash != config_hash
+        || job.target_generation != job.target_watermark.max(1)
+    {
+        return Ok(false);
+    }
+    let Some(expected_first_obs) = parse_key_first_obs(job) else {
+        return Ok(false);
+    };
+    if cas.is_some() {
+        let Some(buffer) = derive_session_buffer(current, cas, &job.target_revision, config)?
+        else {
+            return Ok(false);
+        };
+        return Ok(buffer.max_journal_seq() == job.target_watermark
+            && buffer.items.first().map(|item| item.obs_id) == Some(expected_first_obs));
+    }
+    if session_import_gate(current, &job.target_revision)?.rejected {
+        return Ok(false);
+    }
+    let mut receipt_by_obs = BTreeMap::new();
+    let mut session_receipts = Vec::new();
+    for (receipt, seq) in current.source_receipts() {
+        if receipt.source_session_ref == job.target_revision && receipt.task_id.is_none() {
+            receipt_by_obs.insert(receipt.source_observation_id, receipt.as_ref());
+            session_receipts.push((receipt.as_ref(), seq));
+        }
+    }
+    let (hwm_by_source, committed_obs) =
+        session_hwms(current, &job.target_revision, &receipt_by_obs)?;
+    let mut has_expected_first = false;
+    let mut max_seq = 0_u64;
+    for (receipt, seq) in session_receipts {
+        if receipt.unsupported_record_classification.is_some()
+            || matches!(
+                receipt.observation_role,
+                ObservationRole::StateProbe | ObservationRole::Lifecycle
+            )
+            || committed_obs.contains(&receipt.source_observation_id)
+            || hwm_by_source
+                .get(&(
+                    receipt.source_instance_id.clone(),
+                    receipt.source_revision.clone(),
+                ))
+                .is_some_and(|&hwm| receipt.source_sequence <= hwm)
+        {
+            continue;
+        }
+        if receipt.source_observation_id == expected_first_obs {
+            has_expected_first = true;
+        }
+        max_seq = max_seq.max(seq);
+    }
+    Ok(has_expected_first && max_seq >= job.target_watermark)
+}
+
+pub(crate) fn next_quiet_wake_delay(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    config: &SessionSegmentationConfig,
+    now_us: i64,
+) -> Result<Option<Duration>, SessionEpisodeError> {
+    let candidates = session_candidates(current, cas, config)?;
+    let mut min_delay: Option<Duration> = None;
+    for buffer in &candidates {
+        if session_trigger_kind(buffer, config, now_us).is_some() {
+            continue;
+        }
+        if let Some(delay) = session_quiet_delay(buffer, config, now_us)
+            && !delay.is_zero()
+        {
+            min_delay = Some(min_delay.map_or(delay, |prev| prev.min(delay)));
+        }
+    }
+    Ok(min_delay)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_jobs(
+    writer: &WriterHandle,
+    current: &CurrentFacts,
+    view: &RuntimeSchedulerView,
+    cas: Option<&CasStore>,
+    report: Option<&CodexCapabilities>,
+    synthesis: &SynthesisPlanner,
+    config: &SessionSegmentationConfig,
+    effective_config_hash: [u8; 32],
+    max_wall_time: Duration,
+    now_us: i64,
+    limit: usize,
+) -> Result<Vec<DurableJob>, SessionEpisodeError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let candidates = session_candidates(current, cas, config)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let llm_available = synthesis.llm.enabled && synthesis.provider.is_some();
+    let daily_usage = if llm_available {
+        Some(
+            writer
+                .llm_daily_usage(now_us, view.frontier, &view.jobs)
+                .await
+                .map_err(|_| SessionEpisodeError::Store)?,
+        )
+    } else {
+        None
+    };
+
+    let mut active_sessions = BTreeSet::new();
+    let mut covered = BTreeSet::new();
+    for job in view.jobs.iter().filter(|job| job.kind == KIND) {
+        if matches!(job.state, JobStatus::Queued | JobStatus::Leased) {
+            active_sessions.insert(job.target_revision.clone());
+        }
+        if job.config_hash == effective_config_hash {
+            covered.insert((job.idempotency_key.clone(), job.target_generation));
+        }
+    }
+
+    let mut planned = Vec::new();
+    for buffer in candidates {
+        if active_sessions.contains(&buffer.session_id) {
+            continue;
+        }
+        let Some(first_obs) = buffer.items.first().map(|item| item.obs_id) else {
+            continue;
+        };
+        let max_journal_seq = buffer.max_journal_seq();
+        let generation = max_journal_seq.max(1);
+        let Some(primary_trigger) = session_trigger_kind(&buffer, config, now_us) else {
+            continue;
+        };
+        let selected_trigger = if !covered.contains(&(
+            job_idempotency_key(&buffer.session_id, first_obs, primary_trigger),
+            generation,
+        )) {
+            Some(primary_trigger)
+        } else if primary_trigger == SessionTriggerKind::BatchThreshold
+            && session_quiet_delay(&buffer, config, now_us).is_some_and(|d| d.is_zero())
+            && !covered.contains(&(
+                job_idempotency_key(
+                    &buffer.session_id,
+                    first_obs,
+                    SessionTriggerKind::QuietWindow,
+                ),
+                generation,
+            ))
+        {
+            Some(SessionTriggerKind::QuietWindow)
+        } else {
+            None
+        };
+        let Some(trigger) = selected_trigger else {
+            continue;
+        };
+
+        let mut use_llm = llm_available;
+        let forced_fallback = buffer_forces_deterministic_fallback(&buffer, config);
+        if use_llm {
+            let probe_budget = session_segmentation_budget(&synthesis.llm, max_wall_time, true)?;
+            let probe = DurableJob {
+                job_id: JobId::new_v7(),
+                idempotency_key: job_idempotency_key(&buffer.session_id, first_obs, trigger),
+                target_revision: buffer.session_id.clone(),
+                target_watermark: max_journal_seq,
+                target_generation: generation,
+                kind: KIND.to_owned(),
+                algorithm_revision: KIND.to_owned(),
+                model_id: Some(synthesis.llm.model.clone()),
+                priority: 8,
+                state: JobStatus::Queued,
+                attempt: 1,
+                backoff_until_us: None,
+                config_hash: effective_config_hash,
+                budget: probe_budget,
+                terminal: None,
+                lease_until_us: None,
+            };
+            if let Some(usage) = &daily_usage
+                && !daily_budget_allows(usage, &probe, &synthesis.llm)
+                && forced_fallback
+            {
+                use_llm = false;
+            }
+        }
+        if !use_llm && !forced_fallback {
+            continue;
+        }
+
+        let obs_refs = buffer
+            .items
+            .iter()
+            .map(|item| item.obs_id)
+            .collect::<Vec<_>>();
+        if !session_slice_allowed(
+            writer,
+            report,
+            current,
+            buffer.repository_id,
+            &obs_refs,
+            effective_config_hash,
+        )
+        .await?
+        {
+            continue;
+        }
+
+        let budget = session_segmentation_budget(&synthesis.llm, max_wall_time, use_llm)?;
+        let idempotency_key = job_idempotency_key(&buffer.session_id, first_obs, trigger);
+        covered.insert((idempotency_key.clone(), generation));
+        active_sessions.insert(buffer.session_id.clone());
+        planned.push(DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key,
+            target_revision: buffer.session_id,
+            target_watermark: max_journal_seq,
+            target_generation: generation,
+            kind: KIND.to_owned(),
+            algorithm_revision: KIND.to_owned(),
+            model_id: use_llm.then(|| synthesis.llm.model.clone()),
+            priority: 8,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: effective_config_hash,
+            budget,
+            terminal: None,
+            lease_until_us: None,
+        });
+        if planned.len() >= limit {
+            break;
+        }
+    }
+    Ok(planned)
+}
+
 pub(crate) fn session_candidates(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
@@ -191,7 +568,7 @@ pub(crate) fn session_candidates(
 ) -> Result<Vec<SessionUncutBuffer>, SessionEpisodeError> {
     let mut session_ids = BTreeSet::new();
     for (receipt, _) in current.source_receipts() {
-        if !receipt.source_session_ref.trim().is_empty() {
+        if receipt.task_id.is_none() && !receipt.source_session_ref.trim().is_empty() {
             session_ids.insert(receipt.source_session_ref.clone());
         }
     }
@@ -253,7 +630,7 @@ pub(crate) fn derive_session_buffer(
     let mut receipt_by_obs = BTreeMap::new();
     let mut is_final = import_state.imported_and_idle;
     for (receipt, journal_seq) in current.source_receipts() {
-        if receipt.source_session_ref != session_id {
+        if receipt.source_session_ref != session_id || receipt.task_id.is_some() {
             continue;
         }
         if receipt.close_watermark.is_some()
@@ -615,6 +992,7 @@ pub(crate) fn apply_cuts(
     Ok(slices)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_session_episodes_command(
     current: &CurrentFacts,
@@ -624,6 +1002,28 @@ pub(crate) fn build_session_episodes_command(
     effective_config_hash: [u8; 32],
     algorithm_revision: &str,
 ) -> Result<(JournalCommand, Vec<WorkEpisode>), SessionEpisodeError> {
+    let (events, episodes) = build_session_episodes_events(
+        current,
+        buffer,
+        slices,
+        occurred_at_us,
+        effective_config_hash,
+        algorithm_revision,
+    )?;
+    let command = JournalCommand::new(CommandId::new_v7(), events)
+        .map_err(|_| SessionEpisodeError::InvalidInput)?;
+    Ok((command, episodes))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_session_episodes_events(
+    current: &CurrentFacts,
+    buffer: &SessionUncutBuffer,
+    slices: &[CutEpisodeSlice],
+    occurred_at_us: i64,
+    effective_config_hash: [u8; 32],
+    algorithm_revision: &str,
+) -> Result<(Vec<JournalEventDraft>, Vec<WorkEpisode>), SessionEpisodeError> {
     if slices.is_empty() || occurred_at_us < 0 {
         return Err(SessionEpisodeError::InvalidInput);
     }
@@ -878,9 +1278,7 @@ pub(crate) fn build_session_episodes_command(
             payload,
         })
         .collect();
-    let command = JournalCommand::new(CommandId::new_v7(), events)
-        .map_err(|_| SessionEpisodeError::InvalidInput)?;
-    Ok((command, episodes))
+    Ok((events, episodes))
 }
 
 struct SessionImportGate {
@@ -919,7 +1317,20 @@ fn session_import_gate(
                 imported_and_idle: false,
             });
         }
-        if entry.body_state == SessionBodyState::Imported {
+        let final_body = match entry.body_state {
+            SessionBodyState::Imported => entry
+                .metadata
+                .prospective_origin
+                .as_ref()
+                .is_none_or(|origin| origin.closed),
+            SessionBodyState::Partial => entry
+                .metadata
+                .prospective_origin
+                .as_ref()
+                .is_some_and(|origin| origin.closed),
+            _ => false,
+        };
+        if final_body {
             imported = true;
         }
     }
@@ -979,6 +1390,64 @@ fn session_hwms(
                 );
                 let entry = hwm.entry(key).or_insert(0);
                 *entry = (*entry).max(receipt.source_sequence);
+            }
+        }
+    }
+    let bindings = evertrace_store::WorkBindingCurrentView::from_rows(
+        current.frontier(),
+        current.other_rows(),
+    )
+    .map_err(|_| SessionEpisodeError::Store)?;
+    if !bindings.bindings.is_empty() {
+        let mut operations = BTreeMap::new();
+        for row in current
+            .other_rows()
+            .iter()
+            .filter(|row| row.object_kind.as_deref() == Some("operation"))
+        {
+            let payload: JournalPayload = serde_json::from_str(
+                row.payload_json
+                    .as_deref()
+                    .ok_or(SessionEpisodeError::Store)?,
+            )
+            .map_err(|_| SessionEpisodeError::Store)?;
+            let JournalPayload::OperationDerived(operation) = payload else {
+                return Err(SessionEpisodeError::Store);
+            };
+            let existing = operations
+                .entry(operation.operation_id)
+                .or_insert_with(|| *operation.clone());
+            if existing.operation_revision < operation.operation_revision {
+                *existing = *operation;
+            }
+        }
+        for (op_id, binding) in bindings.bindings {
+            if binding.assignment_status != evertrace_domain::work::AssignmentStatus::Resolved {
+                continue;
+            }
+            let Some(ep_id) = binding.primary_binding.episode_id else {
+                continue;
+            };
+            if !episodes.contains_key(&ep_id) {
+                continue;
+            }
+            let Some(operation) = operations.get(&op_id) else {
+                continue;
+            };
+            for obs_id in operation
+                .input_source_observation_refs
+                .iter()
+                .chain(&operation.result_source_observation_refs)
+            {
+                if let Some(receipt) = receipt_by_obs.get(obs_id) {
+                    committed.insert(*obs_id);
+                    let key = (
+                        receipt.source_instance_id.clone(),
+                        receipt.source_revision.clone(),
+                    );
+                    let entry = hwm.entry(key).or_insert(0);
+                    *entry = (*entry).max(receipt.source_sequence);
+                }
             }
         }
     }
@@ -1104,74 +1573,107 @@ fn read_receipt_text(
     if let Some((surface, _)) = current.evidence_surface(receipt.source_observation_id) {
         return Some(surface.protected_text.clone());
     }
-    if let Some(ProtectedPresentation::Inline { text } | ProtectedPresentation::Preview { text }) =
-        &receipt.protected_presentation
-    {
+    if let Some(ProtectedPresentation::Inline { text }) = &receipt.protected_presentation {
         return Some(text.clone());
     }
-    let cas = cas?;
-    let digest = evertrace_capture::CasDigest::from_str(&receipt.cas_ref).ok()?;
-    let (bytes, _) = cas.read_bounded(&digest, 128 * 1024, 64 * 1024).ok()?;
-    if bytes.len() as u64 != receipt.protected_length {
-        return None;
+    if let Some(cas) = cas
+        && let Ok(digest) = evertrace_capture::CasDigest::from_str(&receipt.cas_ref)
+        && let Ok((bytes, _)) = cas.read_bounded(&digest, 512 * 1024, 256 * 1024)
+        && bytes.len() as u64 == receipt.protected_length
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        return Some(text.to_owned());
     }
-    std::str::from_utf8(&bytes).ok().map(str::to_owned)
+    if let Some(ProtectedPresentation::Preview { text }) = &receipt.protected_presentation {
+        return Some(text.clone());
+    }
+    None
 }
 
-fn classify_receipt_item(
+pub(crate) fn extract_synthesis_text(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     receipt: &SourceReceipt,
-) -> Option<SessionBufferItemKind> {
+) -> Option<(bool, String)> {
+    let raw = read_receipt_text(current, cas, receipt)?;
     let surface_role = current
         .evidence_surface(receipt.source_observation_id)
         .map(|(surface, _)| surface.source_role);
     match receipt.observation_role {
         ObservationRole::Message => {
-            let raw = read_receipt_text(current, cas, receipt)?;
-            let (role, text) = extract_message_projection(surface_role, &raw)?;
-            Some(SessionBufferItemKind::Message { role, text })
+            let (role, text) = extract_message_full(surface_role, &raw)?;
+            let formatted = if role == "message" {
+                text
+            } else {
+                format!("[{role}] {text}")
+            };
+            Some((true, formatted))
         }
         ObservationRole::Intent | ObservationRole::Result | ObservationRole::Artifact => {
-            Some(SessionBufferItemKind::Tool)
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| (false, trimmed.to_owned()))
         }
         ObservationRole::Other => {
-            let has_surface = current
-                .evidence_surface(receipt.source_observation_id)
-                .is_some();
-            let raw = read_receipt_text(current, cas, receipt);
-            if let Some(raw_text) = raw.as_deref()
-                && let Ok(json) = serde_json::from_str::<serde_json::Value>(raw_text)
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
                 && json.get("type").and_then(serde_json::Value::as_str) == Some("response_item")
             {
                 let payload = json.get("payload")?;
                 return match payload.get("type").and_then(serde_json::Value::as_str) {
                     Some("reasoning") => None,
-                    Some("function_call" | "function_call_output") => {
-                        Some(SessionBufferItemKind::Tool)
+                    Some("function_call") => {
+                        let name = payload
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("tool");
+                        let args = payload
+                            .get("arguments")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let formatted = if args.trim().is_empty() {
+                            format!("[tool_call:{name}]")
+                        } else {
+                            format!("[tool_call:{name}] {args}")
+                        };
+                        Some((false, formatted))
+                    }
+                    Some("function_call_output") => {
+                        let output = payload
+                            .get("output")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        (!output.trim().is_empty())
+                            .then(|| (false, format!("[tool_output] {output}")))
                     }
                     Some("message") => {
                         let role = payload.get("role").and_then(serde_json::Value::as_str);
+                        let (mapped_role, text) = extract_message_full(surface_role, &raw)?;
                         if matches!(role, Some("developer" | "system")) {
-                            return Some(SessionBufferItemKind::Tool);
+                            return Some((false, format!("[context] {text}")));
                         }
-                        let (mapped_role, text) =
-                            extract_message_projection(surface_role, raw_text)?;
-                        Some(SessionBufferItemKind::Message {
-                            role: mapped_role,
-                            text,
-                        })
+                        let formatted = if mapped_role == "message" {
+                            text
+                        } else {
+                            format!("[{mapped_role}] {text}")
+                        };
+                        Some((true, formatted))
                     }
                     _ => None,
                 };
             }
-            has_surface.then_some(SessionBufferItemKind::Tool)
+            let has_surface = current
+                .evidence_surface(receipt.source_observation_id)
+                .is_some();
+            if has_surface && !raw.trim().is_empty() {
+                Some((false, raw))
+            } else {
+                None
+            }
         }
         ObservationRole::StateProbe | ObservationRole::Lifecycle => None,
     }
 }
 
-fn extract_message_projection(
+fn extract_message_full(
     surface_role: Option<SourceRole>,
     raw: &str,
 ) -> Option<(&'static str, String)> {
@@ -1244,6 +1746,67 @@ fn extract_message_projection(
     } else {
         (default_role, raw.to_owned())
     };
+    (!extracted.trim().is_empty()).then_some((role, extracted))
+}
+
+fn classify_receipt_item(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    receipt: &SourceReceipt,
+) -> Option<SessionBufferItemKind> {
+    let surface_role = current
+        .evidence_surface(receipt.source_observation_id)
+        .map(|(surface, _)| surface.source_role);
+    match receipt.observation_role {
+        ObservationRole::Message => {
+            let raw = read_receipt_text(current, cas, receipt)?;
+            let (role, text) = extract_message_projection(surface_role, &raw)?;
+            Some(SessionBufferItemKind::Message { role, text })
+        }
+        ObservationRole::Intent | ObservationRole::Result | ObservationRole::Artifact => {
+            Some(SessionBufferItemKind::Tool)
+        }
+        ObservationRole::Other => {
+            let has_surface = current
+                .evidence_surface(receipt.source_observation_id)
+                .is_some();
+            let raw = read_receipt_text(current, cas, receipt);
+            if let Some(raw_text) = raw.as_deref()
+                && let Ok(json) = serde_json::from_str::<serde_json::Value>(raw_text)
+                && json.get("type").and_then(serde_json::Value::as_str) == Some("response_item")
+            {
+                let payload = json.get("payload")?;
+                return match payload.get("type").and_then(serde_json::Value::as_str) {
+                    Some("reasoning") => None,
+                    Some("function_call" | "function_call_output") => {
+                        Some(SessionBufferItemKind::Tool)
+                    }
+                    Some("message") => {
+                        let role = payload.get("role").and_then(serde_json::Value::as_str);
+                        if matches!(role, Some("developer" | "system")) {
+                            return Some(SessionBufferItemKind::Tool);
+                        }
+                        let (mapped_role, text) =
+                            extract_message_projection(surface_role, raw_text)?;
+                        Some(SessionBufferItemKind::Message {
+                            role: mapped_role,
+                            text,
+                        })
+                    }
+                    _ => None,
+                };
+            }
+            has_surface.then_some(SessionBufferItemKind::Tool)
+        }
+        ObservationRole::StateProbe | ObservationRole::Lifecycle => None,
+    }
+}
+
+fn extract_message_projection(
+    surface_role: Option<SourceRole>,
+    raw: &str,
+) -> Option<(&'static str, String)> {
+    let (role, extracted) = extract_message_full(surface_role, raw)?;
     let (bounded, _) = bounded_protected_text_with_limit(&extracted, MAX_BOUNDARY_MESSAGE_BYTES);
     (!bounded.trim().is_empty()).then_some((role, bounded))
 }

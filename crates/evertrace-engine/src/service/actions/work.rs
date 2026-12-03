@@ -895,38 +895,72 @@ impl McpActionService {
         report: Option<&evertrace_codex::CodexCapabilities>,
     ) -> Result<BTreeSet<String>, McpServiceError> {
         let mut sources = BTreeMap::new();
+        let mut source_row_owners = BTreeMap::new();
         let mut blocked = BTreeSet::new();
         for item in &context.items {
             let row = &item.selected;
-            if let Some(digest) = source_digest(row)? {
-                let mut observations = BTreeMap::new();
-                let mut receipts = Vec::new();
-                for source in &item.sources {
-                    if let Some((receipt, observation)) = current_source_pair(source)? {
-                        observations
-                            .insert(receipt.source_receipt_id.to_string(), Box::new(observation));
-                        receipts.push(receipt);
+            if let Some(digest) = semantic_digest(row)? {
+                if let Some(source) = digest.source_target.as_ref() {
+                    let mut observations = BTreeMap::new();
+                    let mut receipts = Vec::new();
+                    for source_item in &item.sources {
+                        if let Some((receipt, observation)) = current_source_pair(source_item)? {
+                            observations.insert(
+                                receipt.source_receipt_id.to_string(),
+                                Box::new(observation),
+                            );
+                            receipts.push(receipt);
+                        }
+                    }
+                    if crate::session_import::validate_source_summary_receipts(
+                        source,
+                        digest.from_watermark,
+                        digest.to_watermark,
+                        &digest.selected_direct_refs,
+                        observations,
+                        receipts,
+                        item.sources.iter().any(|source| source.suppressed),
+                    )
+                    .is_err()
+                    {
+                        blocked.insert(row.row_id.clone());
+                        continue;
+                    }
+                    sources.insert(
+                        row.row_id.clone(),
+                        source.source_instance_id.as_str().to_owned(),
+                    );
+                } else {
+                    if item.sources.is_empty()
+                        || item.sources.iter().any(|source| source.suppressed)
+                    {
+                        blocked.insert(row.row_id.clone());
+                        continue;
+                    }
+                    let mut instance_ids = BTreeSet::new();
+                    let mut valid = true;
+                    for source_item in &item.sources {
+                        let Some((receipt, _)) = current_source_pair(source_item)? else {
+                            valid = false;
+                            break;
+                        };
+                        instance_ids.insert(receipt.source_instance_id.as_str().to_owned());
+                    }
+                    if !valid || instance_ids.is_empty() {
+                        blocked.insert(row.row_id.clone());
+                        continue;
+                    }
+                    for (idx, instance_id) in instance_ids.into_iter().enumerate() {
+                        let key = if idx == 0 {
+                            row.row_id.clone()
+                        } else {
+                            let composite = format!("{}#{idx}", row.row_id);
+                            source_row_owners.insert(composite.clone(), row.row_id.clone());
+                            composite
+                        };
+                        sources.insert(key, instance_id);
                     }
                 }
-                let source = digest.source_target.as_ref().unwrap();
-                if crate::session_import::validate_source_summary_receipts(
-                    source,
-                    digest.from_watermark,
-                    digest.to_watermark,
-                    &digest.selected_direct_refs,
-                    observations,
-                    receipts,
-                    item.sources.iter().any(|source| source.suppressed),
-                )
-                .is_err()
-                {
-                    blocked.insert(row.row_id.clone());
-                    continue;
-                }
-                sources.insert(
-                    row.row_id.clone(),
-                    source.source_instance_id.as_str().to_owned(),
-                );
             } else if let Some(source) = item.sources.first()
                 && let Some((receipt, _)) = current_source_pair(source)?
             {
@@ -938,17 +972,22 @@ impl McpActionService {
                 blocked.insert(row.row_id.clone());
             }
         }
-        blocked.extend(
-            crate::session_import::blocked_source_instances(
-                &self.writer,
-                report,
-                sources,
-                self.runtime_snapshot.effective_config_hash,
-                None,
-            )
-            .await
-            .map_err(|_| McpServiceError::Store)?,
-        );
+        for blocked_key in crate::session_import::blocked_source_instances(
+            &self.writer,
+            report,
+            sources,
+            self.runtime_snapshot.effective_config_hash,
+            None,
+        )
+        .await
+        .map_err(|_| McpServiceError::Store)?
+        {
+            if let Some(owner) = source_row_owners.get(&blocked_key) {
+                blocked.insert(owner.clone());
+            } else {
+                blocked.insert(blocked_key);
+            }
+        }
         let rows = context
             .items
             .iter()
@@ -1083,19 +1122,21 @@ impl McpActionService {
                 }
                 remaining -= bytes;
             }
-            if let Some(digest) = source_digest(row)? {
-                let source = digest.source_target.as_ref().unwrap();
+            if let Some(digest) = semantic_digest(row)? {
+                let Some((repo_id, wt_id)) = digest_repo_scope(&digest) else {
+                    continue;
+                };
                 if !repository_visible_current(
                     &current.repositories,
                     &current.worktrees,
                     &binding,
-                    source.repository_id,
-                    &[source.worktree_id],
+                    repo_id,
+                    wt_id.as_slice(),
                     &mut trust_budget,
                 )? {
                     continue;
                 }
-                trusted_repos.insert(source.repository_id);
+                trusted_repos.insert(repo_id);
                 let (text, digest_truncated) = if window {
                     let Some(text) = digest_text.remove(reference) else {
                         continue;
@@ -1274,9 +1315,9 @@ impl McpActionService {
                     items.insert(0, proc_item);
                 }
                 Some("semantic_digest") => {
-                    if let Some(digest) = source_digest(row)?
-                        && let Some(src) = digest.source_target.as_ref()
-                        && trusted_repos.contains(&src.repository_id)
+                    if let Some(digest) = semantic_digest(row)?
+                        && let Some((repo_id, _)) = digest_repo_scope(&digest)
+                        && trusted_repos.contains(&repo_id)
                     {
                         next_refs.push(cid.to_owned());
                         items.push(classify_object_row(row, Some(fts_text), true, now));
@@ -1395,15 +1436,16 @@ impl McpActionService {
                     serde_json::to_string(&detail).map_err(|_| McpServiceError::Store)?,
                     ContentTrust::AgentClaim,
                 ));
-            } else if let Some(digest) = source_digest(row)? {
-                let source = digest.source_target.as_ref().unwrap();
-                if repository_visible(
-                    &snapshot,
-                    &binding,
-                    source.repository_id,
-                    &[source.worktree_id],
-                    &mut trust_budget,
-                )? {
+            } else if let Some(digest) = semantic_digest(row)? {
+                if let Some((repo_id, wt_id)) = digest_repo_scope(&digest)
+                    && repository_visible(
+                        &snapshot,
+                        &binding,
+                        repo_id,
+                        wt_id.as_slice(),
+                        &mut trust_budget,
+                    )?
+                {
                     let (formatted, _) =
                         format_semantic_digest_for_mcp(&digest, MCP_DIGEST_GET_MAX_BYTES);
                     items.push(classify_object_row(
@@ -1443,7 +1485,7 @@ impl McpActionService {
     }
 }
 
-fn source_digest(
+fn semantic_digest(
     row: &ObjectRow,
 ) -> Result<Option<Box<evertrace_domain::semantic::SemanticDigest>>, McpServiceError> {
     if row.object_kind.as_deref() != Some("semantic_digest") {
@@ -1456,7 +1498,21 @@ fn source_digest(
         return Err(McpServiceError::Store);
     };
     digest.validate().map_err(|_| McpServiceError::Store)?;
-    Ok(digest.source_target.is_some().then_some(digest))
+    Ok(Some(digest))
+}
+
+fn digest_repo_scope(
+    digest: &evertrace_domain::semantic::SemanticDigest,
+) -> Option<(
+    evertrace_domain::ids::RepositoryId,
+    Option<evertrace_domain::ids::WorktreeId>,
+)> {
+    if let Some(src) = digest.source_target.as_ref() {
+        return Some((src.repository_id, Some(src.worktree_id)));
+    }
+    digest
+        .repository_id
+        .map(|repo_id| (repo_id, digest.worktree_id))
 }
 
 fn presentation_text(receipt: &evertrace_domain::evidence::SourceReceipt) -> String {
