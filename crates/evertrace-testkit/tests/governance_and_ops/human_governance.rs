@@ -630,7 +630,6 @@ async fn mark_new_attempt_creates_one_unknown_child_and_replays_after_reopen() {
         reopened_handle.project().await.unwrap().frontier,
         multiple_children_frontier
     );
-    // Real retained Work revisions: export logical current, never a stale row.
     let export_service = HumanGovernanceService::with_acceptance(
         reopened_handle.clone(),
         CONFIG,
@@ -710,7 +709,6 @@ async fn protected_archive_export(
     report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     session: &str,
 ) {
-    // Exercise a source-only archive through the existing import pipeline.
     let import_data = root.join("export-import");
     std::fs::create_dir(&import_data).unwrap();
     std::fs::set_permissions(
@@ -1004,8 +1002,6 @@ async fn protected_archive_export(
         evertrace_engine::HumanExportStatus::Published,
         "{archived_export:?}"
     );
-    // A Task can mention another source without making that source authority
-    // for the directly selected source's directory/session/time presentation.
     let independent_task_id = TaskId::new_v7();
     let independent_task = Task {
         task_id: independent_task_id,
@@ -1173,8 +1169,6 @@ async fn protected_source_export_survives_deleted_original_and_rejects_revocatio
         "payload": { "id": session, "session_id": session, "cwd": root.path() },
     });
     let mut records = format!("{header}\n");
-    // Session metadata is itself an imported observation: fifteen messages
-    // produce a full sixteen-row Capture page with real receipt cycles.
     for index in 1..=15 {
         let message = serde_json::json!({
             "timestamp": format!("2026-09-09T00:00:{index:02}Z"),
@@ -1446,7 +1440,6 @@ async fn web_accept_edit_and_dispose_use_one_real_command_for_atom_procedure_and
         .find(|atom| atom.accepted_proposal_id == Some(atom_proposal.proposal_id))
         .unwrap();
 
-    // Edit-and-accept via WebAcceptanceIntent::for_atom_edit.
     let mut edit_draft = atom_draft(repository_id, &receipt, &observation);
     edit_draft.value.text = "initial review text".into();
     let view = SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
@@ -1500,7 +1493,6 @@ async fn web_accept_edit_and_dispose_use_one_real_command_for_atom_procedure_and
         evertrace_engine::HumanActionOutcome::Applied { .. }
     ));
 
-    // Procedure + CoreMembership acceptance via Web.
     let view = SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
     let ProposalResolution::Revision {
         value: proc_proposal,
@@ -1603,7 +1595,6 @@ async fn web_accept_edit_and_dispose_use_one_real_command_for_atom_procedure_and
         evertrace_engine::HumanActionOutcome::Applied { .. }
     ));
 
-    // Defer via dispose_reviewed_web and verify outcome replay after reopen.
     let mut defer_draft = atom_draft(repository_id, &receipt, &observation);
     defer_draft.value.text = "deferred review candidate".into();
     let view = SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();

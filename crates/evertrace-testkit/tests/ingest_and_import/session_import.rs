@@ -3157,8 +3157,6 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
             .body_state,
         SessionBodyState::Queued
     );
-    // Direct incremental resume imports the appended record immediately without
-    // re-reading or re-hashing the already-committed prefix.
     assert_eq!(
         worker
             .process_checkpoint(
@@ -3477,8 +3475,6 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
         moved.sessions[&source_b].access_decision,
         Some(evertrace_store::SessionAccessDecision::Approved)
     );
-    // Direct incremental resume imports the remaining records immediately
-    // without a separate prefix re-hash checkpoint.
     let mut moved_records = 0;
     let mut moved_completed = false;
     for _ in 0..3 {
@@ -5494,8 +5490,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         Arc::clone(&report),
     )
     .unwrap();
-    // Direct incremental resume imports the next body record on the very first
-    // cold-worker checkpoint without re-hashing prior committed prefix bytes.
     let cold_progress = cold_worker
         .process_checkpoint(&source, budget)
         .await

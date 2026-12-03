@@ -20895,7 +20895,6 @@ mod tests {
             r105_capture_payloads(&next_receipt, &next_observation, next_surface.as_ref()),
         );
 
-        // Uncommitted prepared state (simulating SQLite/lock failure) leaves state untouched.
         {
             let _prepared = state.apply_command(&next_cmd, base_frontier + 1).unwrap();
         }
@@ -20909,7 +20908,6 @@ mod tests {
             base_manifests
         );
 
-        // Mid-command error leaves state untouched.
         let bad_cmd = r105_command(
             3,
             vec![
@@ -20925,7 +20923,6 @@ mod tests {
         assert_eq!(state.source_receipts.len(), 1);
         assert_eq!(state.source_ranges[&range_key].sequences, base_sequences);
 
-        // Swap in prepared state and verify parity with journal replay.
         state = state.apply_command(&next_cmd, base_frontier + 1).unwrap();
         let mut all_rows = Vec::new();
         append(base_cmd, 1, &mut all_rows);

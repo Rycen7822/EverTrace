@@ -1,5 +1,3 @@
-//! Thin WebUI search surface adapter over the unified `crate::search` pipeline.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
@@ -73,7 +71,6 @@ impl HumanGovernanceService {
             ));
         }
 
-        // Compute deterministic query binding hash for lightweight hex pagination cursors.
         let binding_bytes =
             serde_json::to_vec(&(&query.text, query.selection, &query.facets, query.limit))
                 .map_err(|_| HumanGovernanceError::InvalidInput)?;
@@ -106,7 +103,6 @@ impl HumanGovernanceService {
             None => None,
         };
 
-        // Fail-closed repository scope check when an explicit repository is selected.
         if let MemoryScopeSelection::Repository { repository_id } = query.selection {
             let blocked = crate::repository::blocked_repositories_before(
                 &self.writer,
@@ -196,7 +192,6 @@ impl HumanGovernanceService {
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
 
-        // Lazy fail-closed access gate over only the returned candidate slice.
         if !result.candidates.is_empty() {
             let (authorized, any_restricted) = self
                 .filter_authorized_candidates(
@@ -681,7 +676,6 @@ mod tests {
 
         let service = HumanGovernanceService::new(writer.clone(), config_hash);
 
-        // 1. record_states authority filter selects only matching authority.
         let mut facets = QueryFacetSet {
             parse_status: FacetParseStatus::Complete,
             target_anchors: Vec::new(),
@@ -728,7 +722,6 @@ mod tests {
             imported.revision_id.to_string()
         );
 
-        // 2. Forgetting the imported atom suppresses it from WebUI search.
         let forget_res = service
             .forget_object(
                 RequestId::new_v7(),
@@ -759,7 +752,6 @@ mod tests {
             inferred.revision_id.to_string()
         );
 
-        // 3. Fail-closed authorization drops any candidate missing from snapshot rows.
         let orphan = SearchCandidate {
             candidate_id: RevisionId::new_v7().to_string(),
             source_sequence: None,

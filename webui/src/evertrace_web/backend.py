@@ -1172,7 +1172,6 @@ class Backend:
 
         async def run_once():
             async with self._lock:
-                # Check health (cached 2.0s for rapid reads; fresh for /api/status, writes, reconnects, config_reload).
                 health = await self._checked_health(force_fresh=pure_health or write, raw_command=raw_command)
                 if pure_health:
                     return health

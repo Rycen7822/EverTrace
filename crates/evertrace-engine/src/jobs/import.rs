@@ -2592,8 +2592,6 @@ mod tests {
                 input.unsupported_record_classification,
                 Some(classification)
             );
-            // Reproduce the prior producer's durable declaration, without using
-            // this synthetic frame as the independent old-binary migration oracle.
             input.parser_revision = 1;
             input.capture_completeness = CaptureCompleteness::Complete;
             assert!(matches!(

@@ -233,7 +233,6 @@ impl McpActionService {
             .as_deref()
             .or(report.as_ref());
 
-        // Check selected repository trust before querying.
         let scoped_repo = match scope_boundary {
             Some(ScopeBoundary::Repository { repository_id }) => Some(repository_id),
             _ => scope.anchor.repository_id,

@@ -1,8 +1,3 @@
-//! Lazy detail hydration, scope/source access gates, and lightweight hex cursors.
-//!
-//! No per-hit CAS archive re-hashing, no 80 KiB DeviceKey HMAC cursors, and no
-//! before/after TOCTOU double-reads.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -23,10 +18,6 @@ use evertrace_store::{JournalPayload, ObjectRow, projections::StoredFieldsContex
 
 use crate::{WriterHandle, repository::RepositoryReadAuthority};
 
-/// Request-local access checker backed by `StoreState` + `RepositoryReadAuthority`.
-///
-/// Validates object existence, suppression, and repository/source trust on demand
-/// without per-hit CAS archive hashing or post-read state double-checks.
 pub(crate) struct SearchReadAccess<'a> {
     pub(crate) writer: &'a WriterHandle,
     pub(crate) authority: RepositoryReadAuthority<'a>,
@@ -258,7 +249,6 @@ impl SearchReadAccess<'_> {
     }
 }
 
-/// Assess canonical source and repository read authority for the selected rows.
 pub(crate) async fn check_source_access(
     writer: &WriterHandle,
     authority: &RepositoryReadAuthority<'_>,
@@ -269,7 +259,6 @@ pub(crate) async fn check_source_access(
     check_source_access_split(writer, authority, all_rows, rows, rows, None, deadline).await
 }
 
-/// Assess source and repository read authority with optional pre-indexed scope lookup.
 pub(crate) async fn check_source_access_split(
     writer: &WriterHandle,
     authority: &RepositoryReadAuthority<'_>,
@@ -343,7 +332,6 @@ pub(crate) async fn check_source_access_split(
     Ok(())
 }
 
-/// Extract validated validity interval for an atom revision row (used by recall).
 pub(crate) fn atom_validity(row: &ObjectRow, revision: &str) -> Option<ValidityInterval> {
     if row.object_kind.as_deref() != Some("atom_revision")
         || row.current_revision_id.as_deref() != Some(revision)
@@ -372,28 +360,25 @@ fn decode_payload(row: &ObjectRow) -> Result<JournalPayload, ErrorCode> {
     Ok(value)
 }
 
-// ---------------------------------------------------------------------------
-// Lightweight deterministic hex cursors (zero DeviceKey I/O, zero HMAC bloat)
-// ---------------------------------------------------------------------------
+const SEARCH_CURSOR_BYTES: usize = 28;
+const SEARCH_CURSOR_HEX_LEN: usize = SEARCH_CURSOR_BYTES * 2;
+const USAGE_CURSOR_BYTES: usize = 64;
+const USAGE_CURSOR_HEX_LEN: usize = USAGE_CURSOR_BYTES * 2;
 
-/// Compute a 32-byte deterministic binding digest over arbitrary serialized query inputs.
 pub(crate) fn cursor_binding_hash(domain: &str, binding_bytes: &[u8]) -> [u8; 32] {
     sha256(domain, 1, &CanonicalValue::Bytes(binding_bytes.to_vec())).unwrap_or([0; 32])
 }
 
-/// Encode `(frontier, offset, binding_hash[..16])` as 56 lowercase hex chars (28 bytes).
-/// Satisfies WebUI's `56 <= len <= 80*1024`, even-length lowercase hex cursor rule.
 pub(crate) fn encode_search_cursor(frontier: u64, offset: u32, binding_hash: &[u8; 32]) -> String {
-    let mut raw = [0u8; 28];
+    let mut raw = [0u8; SEARCH_CURSOR_BYTES];
     raw[..8].copy_from_slice(&frontier.to_be_bytes());
     raw[8..12].copy_from_slice(&offset.to_be_bytes());
     raw[12..28].copy_from_slice(&binding_hash[..16]);
     to_hex(&raw)
 }
 
-/// Decode a 56-char lowercase hex search cursor into `(frontier, offset, binding_hash_prefix)`.
 pub(crate) fn decode_search_cursor(token: &str) -> Option<(u64, u32, [u8; 16])> {
-    if token.len() != 56 {
+    if token.len() != SEARCH_CURSOR_HEX_LEN {
         return None;
     }
     let bytes = from_hex(token)?;
@@ -404,28 +389,24 @@ pub(crate) fn decode_search_cursor(token: &str) -> Option<(u64, u32, [u8; 16])> 
     Some((frontier, offset, binding))
 }
 
-/// Encode `(frontier, revision_uuid, binding_hash)` as exact 128 lowercase hex chars (64 bytes).
-/// Satisfies WebUI's `valid_procedure_usage_cursor` (exact 128 lowercase hex chars).
 pub(crate) fn encode_usage_cursor(
     frontier: u64,
     revision_id: RevisionId,
     binding_hash: &[u8; 32],
 ) -> String {
-    let mut raw = [0u8; 64];
+    let mut raw = [0u8; USAGE_CURSOR_BYTES];
     raw[..8].copy_from_slice(&frontier.to_be_bytes());
     raw[8..24].copy_from_slice(revision_id.as_uuid().as_bytes());
     raw[24..56].copy_from_slice(binding_hash);
-    // Remaining 8 bytes reserved/zeroed for fixed 64-byte / 128-hex wire shape.
     to_hex(&raw)
 }
 
-/// Decode a 128-char lowercase hex procedure-usage cursor and verify binding/frontier match.
 pub(crate) fn decode_usage_cursor(
     token: &str,
     expected_frontier: u64,
     expected_binding: &[u8; 32],
 ) -> Option<RevisionId> {
-    if token.len() != 128 {
+    if token.len() != USAGE_CURSOR_HEX_LEN {
         return None;
     }
     let bytes = from_hex(token)?;

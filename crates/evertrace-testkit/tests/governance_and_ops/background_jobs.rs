@@ -763,7 +763,6 @@ async fn capture_backlog_selection_keeps_indexes_for_ingest_barrier() {
     let scheduler = make_scheduler(handle.clone(), runtime.clone(), Arc::new(RwLock::new(None)));
     assert_eq!(scheduler.run_once().await.unwrap().completed, 0);
     let after = handle.read_diagnostics().await.unwrap();
-    // Single-tx SQLite commits keep objects, relations, and FTS atomic with the journal.
     for index in 1..4 {
         assert_eq!(after.tables[index].checkpoint, Some(committed.last_seq));
         assert_eq!(after.tables[index].version, before.tables[index].version);

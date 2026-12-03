@@ -37,7 +37,6 @@ fn capabilities_are_closed_round_trippable_and_relation_checked() {
     unknown["extra_field"] = serde_json::json!(true);
     assert!(serde_json::from_value::<CodexCapabilities>(unknown).is_err());
 
-    // Binding pair invariants must hold.
     caps.mcp_binding = McpSessionBinding::Exact;
     caps.mcp_mechanism = McpBindingMechanism::None;
     assert_eq!(caps.validate(), Err(CapabilityError::Invalid));
@@ -45,7 +44,6 @@ fn capabilities_are_closed_round_trippable_and_relation_checked() {
     caps.mcp_mechanism = McpBindingMechanism::HookStamped;
     assert_eq!(caps.validate(), Ok(()));
 
-    // Duplicate eligible event manifests fail closed.
     caps.eligible_event_manifest_refs
         .push(caps.eligible_event_manifest_refs[0].clone());
     assert_eq!(caps.validate(), Err(CapabilityError::Invalid));
@@ -232,7 +230,6 @@ fn session_root_requires_pinned_filesystem_identity_and_trust_readback() {
             .unwrap();
     qualified.revalidate().unwrap();
 
-    // Swapping the root directory invalidates its pinned inode identity.
     fs::rename(&root, temp.path().join("old-sessions")).unwrap();
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -250,7 +247,6 @@ fn session_root_requires_pinned_filesystem_identity_and_trust_readback() {
         Err(SessionCatalogRootError::UnsafeIdentity)
     );
 
-    // Symlinked session roots fail closed.
     let link = temp.path().join("session-link");
     symlink(&root, &link).unwrap();
     let linked_root = SessionCatalogRootResult {

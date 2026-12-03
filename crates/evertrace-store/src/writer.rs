@@ -877,7 +877,6 @@ impl JournalWriter {
         lock.validate_held()?;
         let (mut sqlite_state, startup) = SqliteState::open_for_writer(data_dir)?;
         let journal_frontier = startup.journal_rows.last().map(|row| row.seq).unwrap_or(0);
-        // Validate authoritative journal admission ONCE BEFORE touching any derived table.
         let state = StoreState::from_journal_rows(&startup.journal_rows)?;
         if startup.meta_frontier > journal_frontier {
             return Err(StoreError::StoreCorrupt);
@@ -3033,7 +3032,6 @@ mod tests {
             JournalWriter::open(&root).await,
             Err(StoreError::StoreCorrupt)
         ));
-        // Nothing was repaired: the journal was untouched and objects were not rebuilt.
         let state = SqliteState::open(&root).unwrap();
         assert_eq!(state.rows().unwrap(), journal_before);
         assert!(state.object_rows().unwrap().is_empty());
@@ -3054,8 +3052,6 @@ mod tests {
         let moved = root.join("previous-store");
         fs::rename(&native, &moved).unwrap();
         DirBuilder::new().mode(0o700).create(&native).unwrap();
-        // Copy the SQLite database byte-for-byte into the replacement store root:
-        // inode identity must still reject it.
         let database = native.join(crate::sqlite_state::SQLITE_FILE_NAME);
         fs::copy(moved.join(crate::sqlite_state::SQLITE_FILE_NAME), &database).unwrap();
         assert_eq!(
@@ -3162,11 +3158,9 @@ mod tests {
         let read = writer.read_diagnostics().await;
         assert_eq!(read.tables[3].checkpoint, None);
         assert_eq!(commit_epoch(&writer).unwrap(), epoch);
-        // Human object reads still validate objects without repairing FTS.
         let objects = writer.project_objects().await.unwrap();
         assert_eq!(objects.frontier, writer.frontier());
         assert_eq!(commit_epoch(&writer).unwrap(), epoch);
-        // Advancing store_meta frontier past journal must be reported without repair.
         writer
             .projection_handle()
             .lock()
@@ -3398,8 +3392,6 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        // A direct native journal append without matching store_meta/projections
-        // fails live validation until startup rebuild repairs derived tables.
         assert_eq!(
             writer.sync_objects_frontier().await,
             Err(StoreError::StoreCorrupt)
@@ -3576,8 +3568,6 @@ mod tests {
             writer.project_objects().await.unwrap(),
             writer.full_projection().await.unwrap()
         );
-        // The in-memory admission state must agree with the physical journal
-        // frontier; a frontier this writer never admitted fails closed.
         let journal_before = writer.journal_rows().await.unwrap();
         let lagging = journal_before[..journal_before.len() - 1].to_vec();
         overwrite_rows(&writer.projection_handle(), &lagging)

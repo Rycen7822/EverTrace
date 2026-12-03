@@ -1923,8 +1923,6 @@ async fn imported_source_prefix_rejects_late_message_before_objects_commit() {
         .checkpoint;
     assert_eq!(objects_checkpoint, frozen.frontier);
 
-    // Under single-transaction SQLite atomicity, a late in-interval Message is
-    // rejected at commit time before any journal or objects row is persisted.
     let late = session_message(
         "frozen-interval",
         2,
@@ -2141,7 +2139,6 @@ async fn frozen_source_late_message_sync_then_other_source_rejects_full_restore(
         frozen_checkpoint
     );
 
-    // An unrelated source still commits and projects cleanly afterward.
     let other = direct_source_message(
         "different-source",
         1,

@@ -2851,7 +2851,6 @@ async fn installed_native_capture_is_weak_durable_and_replay_safe() {
     }
     assert_eq!(ingest.drain_once().await.unwrap().replayed_frames, 3);
     assert_eq!(handle.project().await.unwrap().frontier, snapshot.frontier);
-    // Deterministic local smoke check verifies host wiring, hook->spool->CAS, and MCP binding.
     use evertrace_engine::{
         HostCanaryRequest, HostCanaryService, HostCanaryStatus, McpBindingAuthority,
     };

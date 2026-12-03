@@ -1507,8 +1507,6 @@ fn probe_repository_impl(
     let mut evidence =
         GitProbeEvidence::established(candidate.clone(), occurred_at_us, refs, admin_path_probes);
 
-    // Core Command 1: single rev-parse gives inside-work-tree, toplevel, git-dir,
-    // git-common-dir, and object-format (replaces 5 separate git spawns).
     let identity = run_op(&command_cwd, &GitProbeOp::RevParseIdentity, limits);
     let identity_lines = match identity {
         Ok(output) if output.code == Some(0) && !output.truncated && !output.timed_out => {
@@ -1579,7 +1577,6 @@ fn probe_repository_impl(
         }),
     }
 
-    // Zero-spawn admin metadata reads: refs, HEAD, remotes, worktrees, and operation markers.
     let ref_map = read_refs_from_disk(&common_dir_canon, limits, &mut evidence);
     match read_head_from_disk(&git_dir_canon, &ref_map) {
         Ok(head) => {
@@ -1615,8 +1612,6 @@ fn probe_repository_impl(
             }),
         );
     } else {
-        // Core Command 2: single porcelain-v2 status with --branch verifies HEAD
-        // consistency and computes tracked_diff, index, and untracked digests.
         probe_status_and_verify_head(&command_cwd, limits, &mut evidence)?;
         probe_git_operation(&command_cwd, limits, &mut evidence);
     }
@@ -1688,7 +1683,6 @@ fn read_refs_from_disk(
             }
         }
     }
-    // 2. loose refs under <common_dir>/refs/
     let refs_root = common_dir.join("refs");
     let mut stack = vec![(refs_root, "refs".to_owned(), 0usize)];
     let mut symrefs = Vec::new();
@@ -2009,7 +2003,6 @@ fn probe_status_and_verify_head(
         }
     }
 
-    // Verify HEAD did not race between reading <git_dir>/HEAD and status.
     if let Some(oid) = status_oid
         && oid != evidence.head_oid
     {

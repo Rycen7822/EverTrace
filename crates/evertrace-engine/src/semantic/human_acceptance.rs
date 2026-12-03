@@ -570,8 +570,6 @@ impl HumanAcceptanceService {
             .map_err(|_| HumanGovernanceError::Store)?;
         let capture_record =
             human_acceptance_capture_input(proposal, &canonical, &record_id, scope)?;
-        // Direct CAS + atomic SQLite commit; request-ID idempotency and
-        // frontier CAS guard handle concurrency without spool reservation.
         let record = prepare_direct_record(runtime, &cas, &key, capture_record, command)
             .map_err(|_| HumanGovernanceError::Store)?;
         let verified =

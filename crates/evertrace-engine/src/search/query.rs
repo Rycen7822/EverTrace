@@ -1,11 +1,3 @@
-//! Unified SQLite FTS5 + scope-filter + optional lazy Zvec RRF search pipeline.
-//!
-//! Executes ONE pooled WAL snapshot query against `search_fts` + `search_rows`,
-//! optionally fuses dense `ZvecVectorIndex` hits via Reciprocal Rank Fusion (RRF)
-//! when `<data_dir>/store/evertrace_search.zvec` exists and an embedding is supplied,
-//! expands bounded relations over ONLY the 23 kept edges, and enforces suppression,
-//! scope, temporal, exclusion, and budget contracts.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -122,8 +114,6 @@ impl ProductionSearch {
         self
     }
 
-    /// Lazily open the optional embedded Zvec collection only when dense search is requested
-    /// and `<data_dir>/store/evertrace_search.zvec` exists on disk (0 RAM when absent).
     fn lazy_vector_index(&self) -> Option<&ZvecVectorIndex> {
         self.vector_index
             .get_or_init(|| {
@@ -139,7 +129,6 @@ impl ProductionSearch {
         self.search_with_embedding(context, None).await
     }
 
-    /// Execute the unified search pipeline with an optional dense query embedding for Zvec RRF.
     pub async fn search_with_embedding(
         &self,
         mut context: SearchContext,
@@ -228,7 +217,6 @@ impl ProductionSearch {
         let object_filter = self.build_filter(&context, true);
         let evidence_filter = self.build_evidence_filter(&context);
 
-        // Phase 1: Exact-ID structured hits (strictly prioritized ahead of lexical/dense channels).
         let exact_ids = collect_exact_identifiers(&context);
         let mut exact_rows = Vec::new();
         if !exact_ids.is_empty() {
@@ -266,7 +254,6 @@ impl ProductionSearch {
             }
         }
 
-        // Phase 2: SQLite FTS5 lexical search on objects + (optional) evidence surfaces.
         let query_text = context.protected_query.trim();
         let mut fts_rows = Vec::new();
         if !query_text.is_empty() {
@@ -304,7 +291,6 @@ impl ProductionSearch {
             }
         }
 
-        // Phase 3: Optional lazy Zvec dense vector search + RRF fusion.
         let mut vector_ranks = BTreeMap::<String, usize>::new();
         let mut extra_vector_rows = Vec::new();
         if let Some(embedding) = query_embedding
@@ -345,10 +331,8 @@ impl ProductionSearch {
             }
         }
 
-        // Phase 4: Merge exact, FTS5, and optional Zvec hits with deterministic ranking.
         let mut merged = merge_and_rank(exact_rows, fts_rows, extra_vector_rows, &vector_ranks);
 
-        // Phase 5: Bounded graph expansion over ONLY the 23 kept relation edges.
         if !context.query_facets.relation_requirements.is_empty()
             && context.budget.hops_remaining > 0
             && !merged.is_empty()
@@ -400,7 +384,6 @@ impl ProductionSearch {
             }
         }
 
-        // Phase 6: Apply suppression, explicit exclusions, condition literals, and budgets.
         let suppressed = match &context.suppression {
             SuppressionSnapshot::Current { ref_hashes, .. } => ref_hashes,
             SuppressionSnapshot::Unavailable => unreachable!(),
@@ -437,7 +420,6 @@ impl ProductionSearch {
             candidates.push(candidate);
         }
 
-        // Phase 7: Conflict detection (explicit `atom_contradicts` edges + literal multi-claim conflict).
         let candidate_ids = candidates
             .iter()
             .map(|c| c.candidate_id.clone())

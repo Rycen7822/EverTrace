@@ -3132,7 +3132,6 @@ async fn production_tables_stay_at_the_four_l0002_tables() {
     init_repo(&repo);
     harness.refresh(&canonical(&repo)).await;
 
-    // A corrupt/foreign store database makes opening the store fail closed.
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("store");
     let native = evertrace_store::connection::native_root(&root);

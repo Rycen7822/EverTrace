@@ -1,14 +1,9 @@
-//! Bounded graph expansion and conflict detection over the 23 kept relation edges.
-
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use evertrace_store::{SearchSnapshot, StoreError, search::RelationDirection};
 
-/// Exact 23 production-queried relation kinds retained after Wave 3A-1.
 pub(crate) const KEPT_RELATIONS: &[&str] = &[
-    // D3: Procedure usage -> revision
     "procedure_usage_to_revision",
-    // D4: Segmentation & work hierarchy (14 edges)
     "task_contains_workstream",
     "workstream_parent",
     "workstream_dependency",
@@ -23,7 +18,6 @@ pub(crate) const KEPT_RELATIONS: &[&str] = &[
     "binding_to_scope_effect",
     "operation_to_binding_revision",
     "operation_to_scope_effect",
-    // Semantic, core support, and artifacts (8 edges)
     "atom_supersedes",
     "atom_supports",
     "atom_contradicts",
@@ -44,7 +38,6 @@ pub(crate) struct RelationExpansion {
     pub(crate) incomplete: bool,
 }
 
-/// Bounded 1-2 hop traversal over ONLY the 23 kept `relation_kind` edges.
 pub(crate) async fn expand_relations(
     snapshot: &SearchSnapshot,
     seed_refs: &[String],
@@ -104,7 +97,6 @@ pub(crate) async fn expand_relations(
     })
 }
 
-/// Detect explicit `atom_contradicts` edges among a bounded set of candidate IDs.
 pub(crate) async fn detect_atom_conflicts(
     snapshot: &SearchSnapshot,
     candidate_ids: &[String],
@@ -139,34 +131,4 @@ pub(crate) async fn detect_atom_conflicts(
         }
     }
     Ok(conflicted)
-}
-
-/// Group explicit `atom_supersedes` links among candidates (target -> superseding source).
-#[allow(dead_code)]
-pub(crate) async fn supersession_links(
-    snapshot: &SearchSnapshot,
-    candidate_ids: &[String],
-) -> Result<BTreeMap<String, Vec<String>>, StoreError> {
-    if candidate_ids.len() < 2 {
-        return Ok(BTreeMap::new());
-    }
-    let kinds = vec!["atom_supersedes".to_owned()];
-    let Some(neighbourhood) = snapshot
-        .adjacent_relations(
-            candidate_ids,
-            &kinds,
-            RelationDirection::WithinSources,
-            candidate_ids.len().saturating_mul(2).min(64),
-        )
-        .await?
-    else {
-        return Ok(BTreeMap::new());
-    };
-    let mut links = BTreeMap::<String, Vec<String>>::new();
-    for edge in neighbourhood.edges {
-        if let (Some(source), Some(target)) = (edge.source_id, edge.target_id) {
-            links.entry(target).or_default().push(source);
-        }
-    }
-    Ok(links)
 }

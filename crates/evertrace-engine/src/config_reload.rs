@@ -635,7 +635,6 @@ mod tests {
         let changed = EffectiveConfig::new(changed).unwrap();
         std::fs::write(&path, changed.to_toml().unwrap()).unwrap();
 
-        // Audit commit failure rolls back runtime snapshot & engine config without bricking daemon.
         reload.fault.store(1, Ordering::Relaxed);
         assert!(matches!(
             reload.reload(ConfigReloadSource::Cli).await,
@@ -649,7 +648,6 @@ mod tests {
             initial.hash()
         );
 
-        // Lost-ack replay succeeds and applies the new config atomically.
         reload.fault.store(2, Ordering::Relaxed);
         assert_eq!(
             reload
@@ -661,7 +659,6 @@ mod tests {
         );
         assert_eq!(reload.admit().await.unwrap().hash(), changed.hash());
 
-        // Watcher queued behind an explicit reload sees the already-committed file as no-op.
         {
             let serial = reload.serial.lock().await;
             std::fs::write(&path, changed.to_toml().unwrap()).unwrap();
@@ -679,7 +676,6 @@ mod tests {
             assert_eq!(writer.project().await.unwrap().frontier, frontier);
         }
 
-        // Verify zero Prepared 2PC audit rows exist in the journal.
         let rows = evertrace_store::StoreReadHandle::open_read_only(&data)
             .await
             .unwrap()

@@ -59,7 +59,6 @@ fn zvec_vector_index_supports_snapshot_reopen_delete_and_optimize() {
     index.flush().unwrap();
     index.try_close().unwrap();
 
-    // Closed-handle directory snapshot copies cleanly and reopens independently.
     copy_dir_recursive(&source, &snapshot);
 
     let live = ZvecVectorIndex::create_or_open(&source, 8).unwrap();
@@ -71,7 +70,6 @@ fn zvec_vector_index_supports_snapshot_reopen_delete_and_optimize() {
     assert!(live_hits.iter().all(|hit| hit.row_id != "row:alpha"));
     live.try_close().unwrap();
 
-    // Snapshot still contains the deleted row and opens read-only.
     let snap = ZvecVectorIndex::open_read_only(&snapshot).unwrap();
     let snap_hits = snap
         .search(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 4)
@@ -131,7 +129,6 @@ fn zvec_corrupt_manifest_returns_typed_error_in_isolated_child() {
     index.flush().unwrap();
     index.try_close().unwrap();
 
-    // Corrupt manifest bytes inside the collection directory.
     let mut corrupted = false;
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();

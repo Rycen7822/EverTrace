@@ -74,7 +74,6 @@ pub(crate) async fn handle_command(
     request_id: evertrace_protocol::dto::RequestId,
     command: ProtocolCommand,
 ) -> Result<Response, ErrorCode> {
-    // Same-UID Web clients with matching build_id admit closed Web reads and actions.
     let web_only = matches!(
         &command,
         ProtocolCommand::HumanGovernance(request) if request.is_web_only_action()

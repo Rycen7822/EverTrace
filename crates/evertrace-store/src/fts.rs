@@ -33,7 +33,6 @@ pub fn build_match_query(query: &str) -> Option<String> {
             break;
         }
         if seen.insert(term.clone()) {
-            // Double-quote each term/phrase so FTS5 treats keywords/punctuation literally.
             let escaped = term.replace('"', "\"\"");
             clauses.push(format!("\"{escaped}\""));
         }
@@ -115,7 +114,6 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
-/// Lowercase and fold common Latin accented characters to plain ASCII.
 fn fold_char(ch: char) -> impl Iterator<Item = char> {
     let folded: Option<char> = match ch {
         'À'..='Å' | 'à'..='å' | 'Ā'..='ą' => Some('a'),

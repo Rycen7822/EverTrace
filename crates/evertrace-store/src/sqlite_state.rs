@@ -455,7 +455,6 @@ impl SqliteState {
             return Err(StoreError::StoreCorrupt);
         }
         if fresh_file {
-            // Physical format, store_meta, all four tables, FTS5 and secondary indexes publish in one transaction.
             let transaction = connection
                 .unchecked_transaction()
                 .map_err(|_| StoreError::Io)?;
@@ -1081,13 +1080,9 @@ impl SqliteState {
         })
     }
 
-    // Relations family
-
     pub(crate) fn relation_rows(&self) -> Result<Vec<RelationProjectionRow>, StoreError> {
         self.with_connection(read_relation_rows)
     }
-
-    // Search family
 
     pub(crate) fn search_rows(&self) -> Result<Vec<SearchProjectionRow>, StoreError> {
         self.with_connection(read_search_rows_internal)

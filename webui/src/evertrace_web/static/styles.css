@@ -164,7 +164,6 @@ select {
 .tab.active::after { position: absolute; content: ""; height: 2px; bottom: -1px; left: 0; right: 0; background: var(--accent); }
 .tab-count { font-size: 11px; margin-left: 4px; color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
 
-/* Sidebar */
 .sidebar {
   position: fixed;
   inset: 0 auto 0 0;
@@ -236,7 +235,6 @@ select {
 .profile-text { font-size: 12px; }
 .profile-text small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
 
-/* Main shell & topbar */
 .app-main {
   --content-max: 1760px;
   display: flex;
@@ -331,7 +329,6 @@ select {
   color: var(--muted);
 }
 
-/* Split list/detail browser */
 .browser {
   display: grid;
   grid-template-columns: clamp(340px, 28vw, 400px) minmax(0, 1fr);
@@ -384,7 +381,6 @@ select {
   gap: 12px;
 }
 
-/* Filters & search form */
 .search-form { margin-top: 2px; }
 .search-input-row { display: flex; align-items: stretch; gap: 8px; width: 100%; }
 .search-input-row input { flex: 1; min-width: 0; }
@@ -446,13 +442,11 @@ select {
 .compact-meta > summary, .compact-filters > summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 500; }
 .compact-filter-body { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 
-/* Overview sections */
 .overview-section { padding: 10px 4px; border-top: 1px solid var(--line); }
 .overview-section h2 { margin: 6px 10px 10px; font-size: 16px; }
 .overview-section small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .overview-observation, .overview-section > .muted { padding: 4px 10px 8px; font-size: 13px; overflow-wrap: anywhere; }
 
-/* Detail pane */
 .memory-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); position: relative; }
 .detail-toolbar {
   flex: none;
@@ -501,7 +495,6 @@ select {
 .semantic-delta { margin: 14px 0 18px; padding: 2px 0 4px 14px; border-left: 2px solid var(--line); }
 .semantic-delta h4 { margin: 0 0 6px; font-size: 15px; }
 
-/* Embedded Procedure lifecycle, usage ledger & harm court (D3) */
 .procedure-evidence-panel { padding-top: 16px; border-top: 1px solid var(--line); }
 .probation-banner { padding: 12px 14px; margin: 10px 0 12px; border: 1px solid var(--line); border-radius: 8px; background: #fafafa; }
 .usage-ledger-block, .harm-evidence-block { margin-top: 14px; }
@@ -520,7 +513,6 @@ select {
 .detail-back-btn, .detail-notice, .catalog-session { margin-bottom: 14px; }
 .detail-footer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
 
-/* Citations, sources & dialogue bubbles */
 .citation-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .citation-pill {
   display: inline-flex;
@@ -552,7 +544,6 @@ select {
 .chat-turn-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 .chat-turn-body { font-size: 13px; line-height: 1.55; max-height: 220px; overflow: hidden; }
 
-/* Subviews, chunks & revisions */
 .linked-record {
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -588,7 +579,6 @@ select {
 .source-subtitle { margin: 6px 0 0; font-size: 13px; }
 .source-primary-actions { margin: 14px 0 16px; }
 
-/* Proposal review & forms */
 .proposal-header-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .review-decision-bar, .disposition-row, .catalog-session-actions, .danger-confirm-row {
   display: flex;
@@ -625,7 +615,6 @@ select {
 .danger-confirm-row { margin-top: 10px; }
 .danger-confirm-input { flex: 1 1 320px; min-width: 260px; }
 
-/* Dialogs */
 dialog { border: 1px solid var(--line); padding: 0; background: var(--panel); color: var(--text); box-shadow: 0 24px 80px #00000038; }
 dialog::backdrop { background: #00000066; }
 .action-dialog { width: min(520px, calc(100% - 32px)); border-radius: 12px; margin: auto; }
@@ -644,7 +633,6 @@ dialog::backdrop { background: #00000066; }
 .scope-entry { display: grid; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .scope-entry strong, .scope-path { overflow-wrap: anywhere; }
 
-/* System view */
 .system-connection {
   display: flex;
   flex-direction: column;

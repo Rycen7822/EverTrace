@@ -24,8 +24,6 @@ pub fn native_root(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("store")
 }
 
-/// Ensure the private `store/` container exists and validate any existing
-/// optional vector directory before opening the database.
 pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreError> {
     use std::os::unix::fs::DirBuilderExt;
     let native = native_root(data_dir);
@@ -62,8 +60,6 @@ pub(crate) fn prepare_native_root(data_dir: &Path) -> Result<(), crate::StoreErr
     Ok(())
 }
 
-/// Open one read-only WAL connection to the single physical store database.
-/// `ConfinedRoot` and file-mode checks run at open time (not per pooled query).
 fn open_read_connection(
     data_dir: &Path,
     path: &Path,
@@ -261,7 +257,6 @@ impl StoreReadHandle {
         self.inner.incarnation.load(Ordering::SeqCst)
     }
 
-    /// Publish the writer's validated binding + live StoreState and drain any prior pool.
     pub(crate) fn publish_writer_binding(
         &self,
         sqlite: &crate::sqlite_state::SqliteHandle,
@@ -290,14 +285,12 @@ impl StoreReadHandle {
         Ok(())
     }
 
-    /// Record a monotonic writer commit epoch after an atomic SQLite commit.
     pub(crate) fn note_commit_epoch(&self, commit_epoch: u64) {
         self.inner
             .commit_epoch
             .store(commit_epoch, Ordering::SeqCst);
     }
 
-    /// Revoke the published binding, release live state ref, and drop all pooled connections.
     pub(crate) fn revoke(&self) {
         if let Ok(mut binding) = self.inner.binding.lock() {
             *binding = None;
@@ -694,8 +687,6 @@ impl StoreReadHandle {
         })
     }
 
-    /// Current monotonic commit epoch when bound to a live writer, or
-    /// `None` for a standalone read-only handle. Zero writer-mutex lock.
     pub(crate) fn writer_commit_epoch(
         &self,
         lease: &StoreReadLease,
@@ -709,7 +700,6 @@ impl StoreReadHandle {
         Ok(Some(self.inner.commit_epoch.load(Ordering::SeqCst)))
     }
 
-    /// Run one short SQL read on a pooled connection while holding a lease.
     pub(crate) async fn lease_read<T>(
         &self,
         lease: &StoreReadLease,
@@ -752,8 +742,6 @@ impl StoreReadHandle {
     }
 }
 
-/// A shared, cheaply cloneable pinned lease holding the bound identity and the
-/// maintenance read fence.
 #[derive(Clone)]
 pub(crate) struct StoreReadLease {
     inner: Arc<LeaseInner>,
@@ -863,7 +851,6 @@ mod tests {
         for _ in 0..READ_POOL_CAP {
             started_rx.recv().await.unwrap();
         }
-        // All 4 pooled read connections are checked out: a 5th read waits for a permit.
         let (extra_tx, mut extra_rx) = tokio::sync::oneshot::channel();
         let extra = tokio::spawn({
             let readers = readers.clone();
@@ -894,7 +881,6 @@ mod tests {
         }
         extra.await.unwrap().unwrap();
         assert!(!readers.inner.pool.lock().unwrap().is_empty());
-        // Quiesce drains pooled connections so backup checkpoint has zero idle readers.
         let guard = readers.quiesce().await;
         assert!(readers.inner.pool.lock().unwrap().is_empty());
         drop(guard);

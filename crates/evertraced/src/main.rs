@@ -69,8 +69,6 @@ fn tokio_worker_threads() -> usize {
 }
 
 fn main() {
-    // Exact single-argument version report for the same-package launcher check.
-    // Runs before any config read, Engine construction, tracing, Tokio, or Store access.
     let mut arguments = env::args_os().skip(1);
     if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--version"))
         && arguments.next().is_none()
@@ -117,7 +115,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = resolve_data_dir(&engine.data_dir(), home.as_deref(), |name| {
         env::var_os(name)
     })?;
-    // Signal setup can fail: register before spawning any writer or producer.
     let shutdown_signal = wait_for_signal()?;
     tokio::pin!(shutdown_signal);
     let mut writer = open_writer(&data_dir).await?;
@@ -133,8 +130,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut writer_handle = Some(writer_handle);
     let mut writer_task = Some(writer_task);
 
-    // Startup constructs every service and completes every recovery step before any
-    // producer task is spawned; failure stops and joins the writer in one cleanup arm.
     let startup = async {
         let handle = writer_handle.as_ref().ok_or("writer unavailable")?;
         let config_reload = Arc::new(evertrace_engine::ConfigReloadService::new(
@@ -340,8 +335,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let outcome = run_event_loop(&mut handles, &mut shutdown_signal).await;
 
-    // One teardown for every terminal condition: stop admission everywhere, drain or
-    // abort producers, then unconditionally stop and join the writer before propagating.
     let _ = shutdown_tx.send(true);
     let _ = session_import_shutdown_tx.send(true);
     if let Some(handle) = handles.ingest_task.take() {

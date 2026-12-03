@@ -717,7 +717,6 @@ async fn web_client_requires_matching_build_id_and_stays_idle_across_frame_timeo
         client.request(request_id(), Command::Health).await.unwrap(),
         Response::Health(_)
     ));
-    // Stay idle longer than ServerOptions::frame_timeout (60ms) to verify persistent Web UDS.
     sleep(Duration::from_millis(120)).await;
     assert!(matches!(
         client

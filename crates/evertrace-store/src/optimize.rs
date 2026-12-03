@@ -405,7 +405,6 @@ pub(crate) async fn conservative_prune(
         .collect();
     report.checksum = report.entries_checksum()?;
     publish_report(&root, &report, true)?;
-    // SQLite query planner maintenance plus optional lazy Zvec compaction.
     sqlite
         .lock()
         .map_err(|_| StoreError::StoreCorrupt)?
