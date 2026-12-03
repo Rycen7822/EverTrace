@@ -136,12 +136,15 @@ pub(crate) fn bound_result(
         envelope.truncated = true;
     }
     // Procedure cards are JSON, and only cards in this partition can be acknowledged as Returned.
-    while envelope_bytes(envelope) > hard_bytes && !envelope.items.procedures.is_empty() {
+    let procedure_budget = target_bytes.min(hard_bytes);
+    while envelope_bytes(envelope) > procedure_budget && !envelope.items.procedures.is_empty() {
         let cards = &mut envelope.items.procedures;
         // Drop a card that cannot fit even alone before dropping a lower-ranked fitting card.
         let index = cards
             .iter()
-            .rposition(|card| serde_json::to_vec(card).is_ok_and(|bytes| bytes.len() > hard_bytes))
+            .rposition(|card| {
+                serde_json::to_vec(card).is_ok_and(|bytes| bytes.len() > procedure_budget)
+            })
             .unwrap_or(cards.len() - 1);
         let card = cards.remove(index);
         if let Some(reference) = card.object_revision_ref.or(card.object_ref) {

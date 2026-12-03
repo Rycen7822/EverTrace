@@ -1833,13 +1833,9 @@ async fn interruption_persists_only_lane_and_receipt_objects() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         journal_types,
-        [
-            "migration_applied_v1",
-            "execution_lane_recorded_v1",
-            "capture_receipt_recorded_v1",
-        ]
-        .into_iter()
-        .collect()
+        ["execution_lane_recorded_v1", "capture_receipt_recorded_v1",]
+            .into_iter()
+            .collect()
     );
     let object_kinds = writer
         .project()

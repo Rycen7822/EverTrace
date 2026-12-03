@@ -855,9 +855,11 @@ async fn separately_selected_pair_members_close_watermarks_without_new_objects()
     };
     let before = physical(&first);
     assert_eq!(before.len(), 2);
+    // Normalizing the selected intent also normalizes its correlated result atomically,
+    // closing both watermarks without leaving a stale queued target behind.
     assert!(
-        !first
-            .reconciliation_frontier_for_observations(&[result_id])
+        first
+            .reconciliation_frontier_for_observations(&[intent_id, result_id])
             .unwrap()
             .items
             .is_empty()
@@ -865,6 +867,7 @@ async fn separately_selected_pair_members_close_watermarks_without_new_objects()
     let second_progress = reconcile_observations_once(input.clone(), &handle, &[result_id])
         .await
         .unwrap();
+    assert!(second_progress.no_delta);
     let second_diagnostics = handle.read_diagnostics().await.unwrap();
     for table in &second_diagnostics.tables[1..=3] {
         assert_eq!(table.checkpoint, Some(second_progress.frontier));

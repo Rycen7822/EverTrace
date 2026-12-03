@@ -1523,9 +1523,11 @@ async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boun
                 .map(|root| vec![root])
                 .collect()
         };
+        let mut fixture_tasks = Vec::new();
         for (index, roots) in roots.iter().enumerate() {
             let at = 30 + index as i64;
             let mut use_task = task(repository_id, worktree_id, at);
+            let task_id = use_task.task_id;
             use_task.request_root_refs = roots
                 .iter()
                 .map(|root| format!("request:s25:{root}"))
@@ -1549,9 +1551,11 @@ async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boun
             .await;
             assert!(!has_objective_success_state(&prepared.command));
             writer.commit(&prepared.command, at).await.unwrap();
+            fixture_tasks.push(task_id);
         }
         let harm = if invalidation == "harm" {
             let mut use_task = task(repository_id, worktree_id, 38);
+            let task_id = use_task.task_id;
             use_task.request_root_refs = vec!["request:s25:scheduled-harm".into()];
             let prepared = prepare_usage_evidence(
                 &mut writer,
@@ -1571,6 +1575,7 @@ async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boun
             )
             .await;
             writer.commit(&prepared.command, 38).await.unwrap();
+            fixture_tasks.push(task_id);
             Some((
                 prepared.usage.procedure_usage_id,
                 prepared.result.revision_id,
@@ -1578,6 +1583,29 @@ async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boun
         } else {
             None
         };
+        for task_id in fixture_tasks {
+            let snap = writer.project().await.unwrap();
+            if let Some(scenario) = evertrace_engine::semantic::ScenarioCompiler::compile(
+                &snap,
+                evertrace_domain::semantic::ScenarioScope {
+                    task_id,
+                    repository_instance_id: Some(repository_id),
+                    worktree_instance_id: Some(worktree_id),
+                },
+                None,
+            )
+            .unwrap()
+            {
+                let cmd = evertrace_engine::semantic::ScenarioCompiler::journal_command(
+                    CommandId::new_v7(),
+                    scenario,
+                    CONFIG,
+                    39,
+                )
+                .unwrap();
+                writer.commit(&cmd, 39).await.unwrap();
+            }
+        }
         let usage_count = |snapshot: &evertrace_store::ProjectionSnapshot| {
             snapshot
                 .data_rows()
@@ -5702,6 +5730,7 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             .unwrap();
     let (acceptance_payload, mut receipt, observation) =
         web_procedure_source(&proposal, &acceptance_intent, 11, fixture.repository_id);
+    receipt.worktree_instance_id = Some(fixture.worktree_id);
     let key = evertrace_capture::DeviceKeyStore::new(fixture.store_path.join("keys"))
         .load_or_create()
         .unwrap();
@@ -5722,8 +5751,9 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
         ProcedureAcceptanceContext::Manual(AtomAcceptanceContext::Web {
             observation: Box::new(observation.clone()),
             receipt: Box::new(receipt.clone()),
-            authorized_scope_ceiling: evertrace_domain::semantic::AtomScope::Repository {
+            authorized_scope_ceiling: evertrace_domain::semantic::AtomScope::Worktree {
                 repository_instance_id: fixture.repository_id,
+                worktree_instance_id: fixture.worktree_id,
             },
             intent: acceptance_intent,
         }),

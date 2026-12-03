@@ -276,7 +276,9 @@ impl McpActionService {
 
         let mut context = SearchContext {
             query_anchor: scope.anchor.search_anchor(),
-            execution: None,
+            execution: scope
+                .anchor
+                .execution_context(scope.context.frontier, &scope.context.scope),
             intent: SearchIntent::StageAssistance,
             raw_query: query_text.to_owned(),
             protected_query: query_text.to_owned(),

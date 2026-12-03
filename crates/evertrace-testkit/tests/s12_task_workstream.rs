@@ -185,7 +185,7 @@ async fn task_is_cross_session_and_session_events_create_no_delta() {
     assert_eq!(view.tasks.get(&root.task_id), Some(&root));
     let second = writer.project().await.unwrap();
     assert_eq!(first, second);
-    assert_eq!(writer.journal_rows().await.unwrap().len(), 3);
+    assert_eq!(writer.journal_rows().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

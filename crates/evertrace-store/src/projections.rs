@@ -12608,6 +12608,9 @@ impl StoreState {
             next.apply_payload(payload, seq, &row.event_id, occurred_at_us)?;
         }
         next.apply_recall_retirements(&retirements)?;
+        if let Some(last) = suffix.last() {
+            next.frontier = next.frontier.max(last.seq);
+        }
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
             next.repository_closures.insert(repository_id, closure);

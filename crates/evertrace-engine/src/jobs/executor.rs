@@ -67,23 +67,34 @@ enum WriterCommitCondition {
 pub struct WriterHandle {
     sender: mpsc::Sender<WriterRequest>,
     readers: evertrace_store::StoreReadHandle,
+    startup_ready: watch::Receiver<bool>,
     recall_frontier: watch::Sender<u64>,
     background_frontier: watch::Sender<u64>,
 }
 
 impl WriterHandle {
+    async fn readers(&self) -> Result<&evertrace_store::StoreReadHandle, WriterActorError> {
+        if !*self.startup_ready.borrow() {
+            let mut ready = self.startup_ready.clone();
+            if ready.wait_for(|done| *done).await.is_err() {
+                return Err(WriterActorError::Stopped);
+            }
+        }
+        Ok(&self.readers)
+    }
+
     pub(crate) async fn llm_daily_usage(
         &self,
         at: i64,
         frontier: u64,
         jobs: &[DurableJob],
     ) -> Result<evertrace_domain::semantic::DerivationQuotaUsage, WriterActorError> {
+        let readers = self.readers().await?;
         let mut usage = super::synthesis::DailyLlmUsage::new(jobs, at);
         let mut after = 0;
         let mut bound = None;
         loop {
-            let (upper, rows) = self
-                .readers
+            let (upper, rows) = readers
                 .llm_budget_page(usage.day_start_us(), after, frontier, bound)
                 .await
                 .map_err(map_store_error)?;
@@ -101,7 +112,8 @@ impl WriterHandle {
     pub async fn read_diagnostics(
         &self,
     ) -> Result<evertrace_store::NativeDiagnostics, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .read_diagnostics()
             .await
             .map_err(map_store_error)
@@ -172,7 +184,8 @@ impl WriterHandle {
         &self,
         limit: usize,
     ) -> Result<Vec<RecallCurrentContext>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .recall_current_contexts(limit, None)
             .await
             .map_err(map_store_error)
@@ -183,7 +196,8 @@ impl WriterHandle {
         episode: evertrace_domain::revision::RevisionId,
         limit: usize,
     ) -> Result<Vec<RecallCurrentContext>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .recall_current_contexts(limit, Some(episode))
             .await
             .map_err(map_store_error)
@@ -193,7 +207,8 @@ impl WriterHandle {
         &self,
         source: &str,
     ) -> Result<Option<SessionImportContext>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .session_import_context(source.to_owned(), None)
             .await
             .map_err(map_store_error)
@@ -202,7 +217,8 @@ impl WriterHandle {
     pub async fn session_catalog_current_context(
         &self,
     ) -> Result<SessionCatalogCurrentContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .session_catalog_current_context()
             .await
             .map_err(map_store_error)
@@ -212,7 +228,8 @@ impl WriterHandle {
         &self,
         selector: SourceObservationRepositorySelector,
     ) -> Result<evertrace_store::RepositoryReadContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .source_observation_authority_context(selector)
             .await
             .map_err(map_store_error)
@@ -223,7 +240,8 @@ impl WriterHandle {
         source: evertrace_domain::evidence::SourceInstanceId,
         revision: evertrace_domain::evidence::SourceRevision,
     ) -> Result<bool, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .source_observation_revision_has_facts(source, revision)
             .await
             .map_err(map_store_error)
@@ -235,7 +253,8 @@ impl WriterHandle {
         deadline: Instant,
     ) -> Result<Option<evertrace_store::projections::ObservationRepositoryScopes>, WriterActorError>
     {
-        self.readers
+        self.readers()
+            .await?
             .observation_repository_scopes(sources, deadline)
             .await
             .map_err(map_store_error)
@@ -245,7 +264,8 @@ impl WriterHandle {
         &self,
         ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
     ) -> Result<evertrace_store::RepositoryReadContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .repository_read_context(ids, None)
             .await
             .map_err(map_store_error)
@@ -256,7 +276,8 @@ impl WriterHandle {
         identity: evertrace_domain::repository::FilesystemIdentity,
         retained_ids: std::collections::BTreeSet<evertrace_domain::ids::RepositoryId>,
     ) -> Result<evertrace_store::RepositoryReadContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .repository_read_context(retained_ids, Some(identity))
             .await
             .map_err(map_store_error)
@@ -267,7 +288,8 @@ impl WriterHandle {
         context: &evertrace_domain::inventory::InventoryContext,
         job_id: Option<evertrace_domain::ids::JobId>,
     ) -> Result<evertrace_store::InventoryCurrentContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .inventory_context(context.clone(), job_id)
             .await
             .map_err(map_store_error)
@@ -279,7 +301,8 @@ impl WriterHandle {
         identity: evertrace_domain::repository::FilesystemIdentity,
         common_dir: &str,
     ) -> Result<Option<SessionImportContext>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .session_import_context(source.to_owned(), Some((identity, common_dir.to_owned())))
             .await
             .map_err(map_store_error)
@@ -290,7 +313,8 @@ impl WriterHandle {
         after: Option<String>,
         limit: usize,
     ) -> Result<SessionImportSelection, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .session_import_contexts(after, limit)
             .await
             .map_err(map_store_error)
@@ -300,7 +324,8 @@ impl WriterHandle {
         &self,
         request: SessionImportPrefixRequest,
     ) -> Result<SessionImportPrefixPage, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .session_import_prefix_page(request)
             .await
             .map_err(map_store_error)
@@ -339,7 +364,11 @@ impl WriterHandle {
     }
 
     pub(crate) async fn queued_gc_jobs(&self) -> Result<Vec<DurableJob>, WriterActorError> {
-        self.readers.queued_gc_jobs().await.map_err(map_store_error)
+        self.readers()
+            .await?
+            .queued_gc_jobs()
+            .await
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn procedure_restoration(
@@ -348,7 +377,8 @@ impl WriterHandle {
         frontier: u64,
     ) -> Result<Option<(evertrace_store::JournalPayload, Option<&'static str>)>, WriterActorError>
     {
-        self.readers
+        self.readers()
+            .await?
             .procedure_restoration(trigger, frontier)
             .await
             .map_err(map_store_error)
@@ -358,7 +388,8 @@ impl WriterHandle {
         &self,
         episodes: std::collections::BTreeSet<evertrace_domain::ids::WorkEpisodeId>,
     ) -> Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .idle_checkpoint_current_context(episodes)
             .await
             .map_err(map_store_error)
@@ -368,7 +399,8 @@ impl WriterHandle {
         &self,
         episode: evertrace_domain::ids::WorkEpisodeId,
     ) -> Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .phase_refinement_current_context(episode)
             .await
             .map_err(map_store_error)
@@ -378,7 +410,8 @@ impl WriterHandle {
         &self,
         after: u64,
     ) -> Result<Option<evertrace_store::SegmentationReadContext>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .segmentation_current_context(after)
             .await
             .map_err(map_store_error)
@@ -388,7 +421,8 @@ impl WriterHandle {
         &self,
         request: evertrace_store::ScopeCurrentRequest,
     ) -> Result<evertrace_store::ScopeCurrentContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .scope_current_context(request)
             .await
             .map_err(map_store_error)
@@ -398,7 +432,8 @@ impl WriterHandle {
         &self,
         request: evertrace_store::ScopeCurrentRequest,
     ) -> Result<evertrace_store::NormalSearchReadContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .normal_search_current_context(request)
             .await
             .map_err(map_store_error)
@@ -408,7 +443,8 @@ impl WriterHandle {
         &self,
         selection: evertrace_store::PassiveSourceSelection,
     ) -> Result<evertrace_store::PassiveSourceCurrentContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .passive_source_current_context(selection)
             .await
             .map_err(map_store_error)
@@ -425,7 +461,8 @@ impl WriterHandle {
         } else {
             0
         };
-        self.readers
+        self.readers()
+            .await?
             .inbox_current_context(after, limit, proof_limit)
             .await
             .map_err(map_store_error)
@@ -436,7 +473,8 @@ impl WriterHandle {
         id: ProcedureNegativeEvidenceId,
         expected_frontier: u64,
     ) -> Result<Option<NegativeReviewFacts>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .current_negative_review_facts(
                 id,
                 expected_frontier,
@@ -451,7 +489,8 @@ impl WriterHandle {
         revision: RevisionId,
         expected_frontier: u64,
     ) -> Result<CompetingSelectionCurrentView, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .competing_selection_current(revision, expected_frontier)
             .await
             .map_err(map_store_error)
@@ -461,7 +500,8 @@ impl WriterHandle {
         &self,
         revision: RevisionId,
     ) -> Result<Option<MarkNewAttemptCurrentView>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .mark_new_attempt_current(revision)
             .await
             .map_err(map_store_error)
@@ -473,7 +513,8 @@ impl WriterHandle {
         after: Option<String>,
         limit: usize,
     ) -> Result<evertrace_store::projections::CompiledDirectoryContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .compiled_directory_context(query.clone(), after, limit)
             .await
             .map_err(map_store_error)
@@ -485,7 +526,8 @@ impl WriterHandle {
         offset: u64,
         limit: usize,
     ) -> Result<evertrace_store::projections::CompiledEntriesContext, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .compiled_entries_context(query.clone(), offset, limit)
             .await
             .map_err(map_store_error)
@@ -500,7 +542,8 @@ impl WriterHandle {
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadJobs>,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .read_jobs(query, cancelled, config_hash)
             .await
             .map_err(map_store_error)
@@ -518,7 +561,8 @@ impl WriterHandle {
         >,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .stored_fields_pair_context(query, cancelled, deadline, config_hash)
             .await
             .map_err(map_store_error)
@@ -536,7 +580,8 @@ impl WriterHandle {
         >,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .stored_fields_context(query, cancelled, deadline, config_hash)
             .await
             .map_err(map_store_error)
@@ -556,7 +601,8 @@ impl WriterHandle {
         >,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .read_reference_metadata_context(
                 reference.clone(),
                 after.map(str::to_owned),
@@ -584,7 +630,8 @@ impl WriterHandle {
         )>,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .read_archive_metadata_context(
                 query.clone(),
                 after.cloned(),
@@ -611,7 +658,8 @@ impl WriterHandle {
         )>,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .read_scope_metadata_context(
                 query.clone(),
                 after.map(str::to_owned),
@@ -633,25 +681,35 @@ impl WriterHandle {
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadBatch>,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .read_metadata_batch(query, cancelled, config_hash, deadline)
             .await
             .map_err(map_store_error)
     }
 
     pub(crate) async fn project_objects(&self) -> Result<ProjectionSnapshot, WriterActorError> {
-        self.readers.project().await.map_err(map_store_error)
+        self.readers()
+            .await?
+            .project()
+            .await
+            .map_err(map_store_error)
     }
 
     pub async fn project(&self) -> Result<ProjectionSnapshot, WriterActorError> {
-        self.readers.project().await.map_err(map_store_error)
+        self.readers()
+            .await?
+            .project()
+            .await
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn project_current(
         &self,
         _indexes: bool,
     ) -> Result<evertrace_store::projections::CurrentFacts, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .project_current()
             .await
             .map_err(map_store_error)
@@ -659,7 +717,11 @@ impl WriterHandle {
 
     /// Complete the projection barrier without transferring a full snapshot.
     pub async fn sync_frontier(&self) -> Result<u64, WriterActorError> {
-        self.readers.sync_frontier().await.map_err(map_store_error)
+        self.readers()
+            .await?
+            .sync_frontier()
+            .await
+            .map_err(map_store_error)
     }
 
     pub(crate) async fn capture_purge_context(
@@ -680,7 +742,8 @@ impl WriterHandle {
         &self,
         command_id: evertrace_domain::ids::CommandId,
     ) -> Result<Option<CommittedCommand>, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .committed_command(command_id)
             .await
             .map_err(map_store_error)
@@ -693,7 +756,8 @@ impl WriterHandle {
         std::collections::BTreeMap<evertrace_domain::ids::CommandId, CommittedCommand>,
         WriterActorError,
     > {
-        self.readers
+        self.readers()
+            .await?
             .committed_commands(command_ids)
             .await
             .map_err(map_store_error)
@@ -703,7 +767,8 @@ impl WriterHandle {
         &self,
         limit: usize,
     ) -> Result<ReconciliationFrontier, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .reconciliation_frontier(limit)
             .await
             .map_err(map_store_error)
@@ -714,7 +779,8 @@ impl WriterHandle {
         descriptors: Vec<ReconciliationArtifactDescriptor>,
         limit: usize,
     ) -> Result<ReconciliationArtifactFrontier, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .reconciliation_artifact_context(descriptors, limit)
             .await
             .map_err(map_store_error)
@@ -799,7 +865,8 @@ impl WriterHandle {
         &self,
         frontier: u64,
     ) -> Result<ProjectionSnapshot, WriterActorError> {
-        self.readers
+        self.readers()
+            .await?
             .project_at_frontier(frontier)
             .await
             .map_err(map_store_error)
@@ -843,6 +910,7 @@ pub fn spawn_writer(
     // Out-of-band stop, deliberately independent of the bounded request queue:
     // a full queue must never prevent shutdown.
     let (stop, stop_rx) = watch::channel(false);
+    let (startup_ready_tx, startup_ready) = watch::channel(false);
     let (completion, completed) = oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
     let task_recall = recall_frontier.clone();
@@ -854,6 +922,7 @@ pub fn spawn_writer(
                 writer,
                 receiver,
                 stop_rx,
+                startup_ready_tx,
                 task_recall,
                 task_background,
             ));
@@ -864,6 +933,7 @@ pub fn spawn_writer(
         WriterHandle {
             sender,
             readers,
+            startup_ready,
             recall_frontier,
             background_frontier,
         },
@@ -960,6 +1030,7 @@ async fn run_writer(
     writer: JournalWriter,
     mut receiver: mpsc::Receiver<WriterRequest>,
     mut stop: watch::Receiver<bool>,
+    startup_ready: watch::Sender<bool>,
     recall_frontier: watch::Sender<u64>,
     background_frontier: watch::Sender<u64>,
 ) -> Result<(), WriterActorError> {
@@ -974,6 +1045,7 @@ async fn run_writer(
             recall_frontier.send_replace(frontier);
             background_frontier.send_replace(frontier);
         }
+        startup_ready.send_replace(true);
         let mut stopped = false;
         loop {
             let request = tokio::select! {
@@ -1071,21 +1143,25 @@ async fn run_writer(
                         )
                     });
                     let reconcile = result.is_ok() && object_deletion_relevant(&command);
+                    let mut reconciled_frontier = None;
+                    if reconcile {
+                        match Box::pin(reconcile_object_deletions(writer)).await {
+                            Ok(frontier) => reconciled_frontier = frontier,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                return Err(error);
+                            }
+                        }
+                    }
                     let _ = reply.send(result);
-                    if let Some(frontier) = notify {
+                    if let Some(frontier) = reconciled_frontier.or(notify) {
                         recall_frontier.send_replace(frontier);
                     }
-                    if let Some(frontier) = background_notify {
+                    if let Some(frontier) = reconciled_frontier.or(background_notify) {
                         background_frontier.send_replace(frontier);
                     }
                     if let Some(error) = fatal {
                         return Err(error);
-                    }
-                    if reconcile
-                        && let Some(frontier) = Box::pin(reconcile_object_deletions(writer)).await?
-                    {
-                        recall_frontier.send_replace(frontier);
-                        background_frontier.send_replace(frontier);
                     }
                 }
                 WriterRequest::CreateBackup {

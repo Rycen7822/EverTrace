@@ -962,7 +962,7 @@ async fn source_local_capture_keeps_projection_validation_before_commit() {
     assert_eq!(ingestor.drain_once().await, Err(IngestError::StoreCorrupt));
     assert_eq!(
         task.await.unwrap(),
-        Err(evertrace_engine::jobs::WriterActorError::Store)
+        Err(evertrace_engine::jobs::WriterActorError::StoreCorrupt)
     );
     assert_eq!(sealed_count(&snapshot.spool_dir.join("main")), 1);
     assert_eq!(
