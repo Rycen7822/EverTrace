@@ -533,6 +533,82 @@ select {
 .source-metadata dd, .observation-facts dd { margin: 0; overflow-wrap: anywhere; }
 .source-catalog-detail { overflow-wrap: anywhere; }
 
+.episode-timeline { margin: 18px 0 20px; }
+.episode-timeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.episode-timeline-head h3 { margin: 0; font-size: 16px; }
+.episode-timeline-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.episode-pending-badge { background: #fef3c7; border-color: #f59e0b; color: #92400e; }
+.episode-fallback-note { margin: 0 0 10px; font-size: 13px; }
+.episode-timeline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+}
+.episode-card {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.episode-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.episode-phase-label { font-size: 14px; font-weight: 600; }
+.episode-obs-count { font-size: 12px; }
+.episode-detail-link { margin-left: auto; font-size: 12px; }
+.episode-goal { margin: 0 0 10px; font-size: 14px; line-height: 1.55; }
+.episode-digest {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.episode-digest-legacy {
+  padding: 14px 16px;
+  margin-top: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.episode-digest-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+.episode-delta-group { margin: 10px 0; }
+.episode-delta-kind {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.episode-delta-item { margin: 6px 0 10px; }
+.episode-delta-item h5 { margin: 0 0 4px; font-size: 14px; }
+.episode-delta-decision .episode-delta-item { border-left-color: var(--accent); }
+.episode-delta-failed .episode-delta-item { border-left-color: #dc2626; }
+.episode-delta-outcome .episode-delta-item { border-left-color: #16a34a; }
+.episode-delta-open-loop .episode-delta-item { border-left-color: #d97706; }
+.episode-digest-pending { margin: 8px 0 0; font-size: 13px; }
+.episode-omissions { margin-top: 10px; }
+.episode-empty p { margin: 0; }
+.episode-timeline-more { margin-top: 12px; }
+
 .chat-feed { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
 .chat-turn, .chat-bubble { padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
 .chat-turn { display: flex; flex-direction: column; gap: 6px; text-align: left; }

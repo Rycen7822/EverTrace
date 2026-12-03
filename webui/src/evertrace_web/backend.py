@@ -578,6 +578,33 @@ class Backend:
                     after = ({"kind":"revision", "revision":after["revision"]} if query["kind"] == "revisions"
                              else {"kind":"record", "sequence":after["sequence"], "receipt":after["receipt"]})
                 value = {"kind":kind, "query":query, "after":after, "limit":item.get("limit", 32)}
+            elif kind == "session_episodes":
+                if set(item) - {"kind", "session_id", "source_instance_id", "after", "limit"}:
+                    raise BackendError("invalid_input")
+                session_id = item.get("session_id")
+                source_instance_id = item.get("source_instance_id")
+                after = item.get("after")
+                item_limit = item.get("limit", 32)
+                if (not isinstance(session_id, str) or not 0 < len(session_id.encode()) <= 512
+                    or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in session_id)):
+                    raise BackendError("invalid_input")
+                if source_instance_id is not None and (
+                    not isinstance(source_instance_id, str) or not 0 < len(source_instance_id.encode()) <= 1024
+                    or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in source_instance_id)
+                ):
+                    raise BackendError("invalid_input")
+                if after is not None and (
+                    frontier is None or identity is None or not isinstance(after, str)
+                    or not 0 < len(after.encode()) <= 512
+                    or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in after)
+                ):
+                    raise BackendError("invalid_input")
+                if type(item_limit) is not int or not 1 <= item_limit <= 32:
+                    raise BackendError("invalid_input")
+                value = {
+                    "kind": kind, "session_id": session_id, "source_instance_id": source_instance_id,
+                    "after": after, "limit": item_limit,
+                }
             elif kind == "sources":
                 if set(item) - {"kind", "query", "after", "limit"}:
                     raise BackendError("invalid_input")
