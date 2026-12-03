@@ -7,7 +7,7 @@ use evertrace_domain::{
 };
 
 impl StoreState {
-    fn source_catalog_entry(
+    pub(super) fn source_catalog_entry(
         &self,
         source: &str,
     ) -> Option<(&String, &crate::SessionImportCurrent)> {
@@ -61,7 +61,7 @@ impl StoreState {
             .chain(right)
     }
 
-    fn source_catalog_visible(
+    pub(super) fn source_catalog_visible(
         &self,
         current: &crate::SessionImportCurrent,
         deletions: &ProductDeletionIds,
@@ -86,7 +86,7 @@ impl StoreState {
         .is_empty())
     }
 
-    fn source_origin_scope(
+    pub(super) fn source_origin_scope(
         &self,
         current: &crate::SessionImportCurrent,
     ) -> Result<Option<(RepositoryId, WorktreeId)>, StoreError> {

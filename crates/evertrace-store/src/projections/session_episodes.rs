@@ -1,0 +1,592 @@
+use super::*;
+use evertrace_domain::{
+    evidence::ObservationRole,
+    ids::SemanticDigestId,
+    query::{
+        HumanContentState, METADATA_REPLY_BYTES, MetadataReadOutcome as O, SessionDigestCard,
+        SessionEpisodeTimelineItem, SessionEpisodesCursor, SessionEpisodesPage,
+    },
+    semantic::{SemanticDigest, SemanticDigestStatus, SemanticDigestTrigger},
+    source::{SessionAccessDecision, SessionBodyState},
+    work::EpisodeLifecycle,
+};
+
+const SESSION_EPISODES_PAGE_BYTES: usize = 192 * 1024;
+
+/// Native-only authorization inputs for a session episode timeline read.
+#[derive(Debug)]
+pub struct SessionEpisodesReadContext {
+    pub page: SessionEpisodesPage,
+    pub source_instances: BTreeSet<String>,
+    pub repository_ids: BTreeSet<RepositoryId>,
+    pub scope_rows: Vec<ObjectRow>,
+    pub references: Vec<ObjectRow>,
+    pub legacy_blocked: bool,
+}
+
+impl StoreState {
+    pub(crate) fn session_episodes_metadata(
+        &self,
+        session_id: &str,
+        source_instance_id: Option<&str>,
+        after: Option<&str>,
+        limit: u16,
+        cancelled: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<O<SessionEpisodesReadContext>, StoreError> {
+        if session_id.is_empty()
+            || session_id.len() > 512
+            || session_id.chars().any(char::is_control)
+            || source_instance_id.is_some_and(|value| {
+                value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control)
+            })
+            || !(1..=32).contains(&limit)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let parsed_cursor = match after {
+            Some(raw) => Some(SessionEpisodesCursor::parse(raw).ok_or(StoreError::InvalidInput)?),
+            None => None,
+        };
+        let mut context = SessionEpisodesReadContext {
+            page: SessionEpisodesPage {
+                session_id: session_id.to_owned(),
+                source_instance_id: source_instance_id.map(str::to_owned),
+                state: HumanContentState::Missing,
+                episodes: Vec::new(),
+                legacy_digests: Vec::new(),
+                pending_uncut_count: 0,
+                matching_count: None,
+                next: None,
+            },
+            source_instances: BTreeSet::new(),
+            repository_ids: BTreeSet::new(),
+            scope_rows: Vec::new(),
+            references: Vec::new(),
+            legacy_blocked: false,
+        };
+
+        let check = || {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(StoreError::Io)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        if std::time::Instant::now() >= deadline {
+            return Ok(O::TooLarge);
+        }
+
+        let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
+        let row_visible = |row: ObjectRow| -> Result<bool, StoreError> {
+            Ok(!filter_product_rows(
+                vec![row],
+                &deletions,
+                &self.scope_purges,
+                self.repository_closures.values(),
+            )?
+            .is_empty())
+        };
+
+        let mut has_session_presence = false;
+        let mut known_session_sources = BTreeSet::new();
+        let mut scope_tasks = BTreeSet::new();
+        let mut scope_worktrees = BTreeSet::new();
+        let mut ref_rows: BTreeMap<String, ObjectRow> = BTreeMap::new();
+
+        if let Some(sid) = source_instance_id {
+            if let Some((_, current)) = self.source_catalog_entry(sid) {
+                if current.session_id != session_id
+                    || !self.source_catalog_visible(current, &deletions)?
+                {
+                    return Ok(O::Page(Box::new(context)));
+                }
+                has_session_presence = true;
+                context.source_instances.insert(sid.to_owned());
+                known_session_sources.insert(sid.to_owned());
+                if let Some((repo_id, wt_id)) = self.source_origin_scope(current)? {
+                    context.repository_ids.insert(repo_id);
+                    scope_worktrees.insert(wt_id);
+                }
+            } else if crate::is_session_import_source(sid) {
+                return Ok(O::Page(Box::new(context)));
+            }
+        } else {
+            let prefix = format!("session-rollout:{session_id}:");
+            let legacy = self
+                .session_imports
+                .get(session_id)
+                .filter(|current| current.source_instance_id.is_none());
+            let rollouts = self
+                .session_imports
+                .range(prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&prefix))
+                .map(|(_, current)| current);
+            for current in legacy.into_iter().chain(rollouts) {
+                check()?;
+                if std::time::Instant::now() >= deadline {
+                    return Ok(O::TooLarge);
+                }
+                if !self.source_catalog_visible(current, &deletions)? {
+                    continue;
+                }
+                has_session_presence = true;
+                if let Some(sid) = &current.source_instance_id {
+                    context.source_instances.insert(sid.clone());
+                    known_session_sources.insert(sid.clone());
+                } else if matches!(
+                    current.body_state,
+                    SessionBodyState::BlockedUntrusted
+                        | SessionBodyState::BlockedUnapproved
+                        | SessionBodyState::BlockedScopeUnresolved
+                ) || current.access_decision == Some(SessionAccessDecision::Revoked)
+                {
+                    context.legacy_blocked = true;
+                }
+                if let Some((repo_id, wt_id)) = self.source_origin_scope(current)? {
+                    context.repository_ids.insert(repo_id);
+                    scope_worktrees.insert(wt_id);
+                }
+            }
+        }
+
+        let mut receipt_by_obs: BTreeMap<SourceObservationId, (&SourceReceipt, u64)> =
+            BTreeMap::new();
+        let mut visible_session_receipts: Vec<&SourceReceipt> = Vec::new();
+        for (idx, (receipt, receipt_seq)) in self.source_receipts.values().enumerate() {
+            if idx % 256 == 0 {
+                check()?;
+                if std::time::Instant::now() >= deadline {
+                    return Ok(O::TooLarge);
+                }
+            }
+            if receipt.source_session_ref != session_id {
+                continue;
+            }
+            receipt_by_obs.insert(
+                receipt.source_observation_id,
+                (receipt.as_ref(), *receipt_seq),
+            );
+            known_session_sources.insert(receipt.source_instance_id.as_str().to_owned());
+            if source_instance_id.is_some_and(|sid| receipt.source_instance_id.as_str() != sid) {
+                continue;
+            }
+            let Some((observation, obs_seq)) =
+                self.source_observations.get(&receipt.source_observation_id)
+            else {
+                continue;
+            };
+            if !row_visible(source_observation_row(observation, *obs_seq)?)? {
+                continue;
+            }
+            has_session_presence = true;
+            context
+                .source_instances
+                .insert(receipt.source_instance_id.as_str().to_owned());
+            if let Some(repo_id) = receipt.repository_instance_id {
+                context.repository_ids.insert(repo_id);
+            }
+            if let Some(task_id) = receipt.task_id {
+                scope_tasks.insert(task_id);
+            }
+            if let Some(wt_id) = receipt.worktree_instance_id {
+                scope_worktrees.insert(wt_id);
+            }
+            let row =
+                evidence_object_row_fields(source_receipt_parts(receipt.as_ref()).0, *receipt_seq);
+            ref_rows.entry(row.row_id.clone()).or_insert(row);
+            visible_session_receipts.push(receipt.as_ref());
+        }
+
+        let mut matching_episodes: Vec<&WorkEpisode> = Vec::new();
+        let mut matched_episode_ids: BTreeSet<WorkEpisodeId> = BTreeSet::new();
+        let mut episode_digest_links: BTreeMap<String, WorkEpisodeId> = BTreeMap::new();
+        let mut committed_obs: BTreeSet<SourceObservationId> = BTreeSet::new();
+        let mut hwm_by_source: BTreeMap<(SourceInstanceId, SourceRevision), u64> = BTreeMap::new();
+
+        for (episode, seq) in self.episodes.values() {
+            check()?;
+            if std::time::Instant::now() >= deadline {
+                return Ok(O::TooLarge);
+            }
+            if episode.lifecycle_status == EpisodeLifecycle::Superseded
+                || !episode.session_ids.iter().any(|id| id == session_id)
+            {
+                continue;
+            }
+            if let Some(sid) = source_instance_id
+                && !episode.source_observation_refs.is_empty()
+                && !episode.source_observation_refs.iter().any(|obs_id| {
+                    receipt_by_obs
+                        .get(obs_id)
+                        .is_some_and(|(receipt, _)| receipt.source_instance_id.as_str() == sid)
+                })
+            {
+                continue;
+            }
+            let row = inbox_work_row(
+                &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
+                *seq,
+            )?;
+            if !row_visible(row.clone())? {
+                continue;
+            }
+            has_session_presence = true;
+            if let Some(repo_id) = episode.repository_instance_id {
+                context.repository_ids.insert(repo_id);
+            }
+            scope_tasks.insert(episode.task_id);
+            if let Some(wt_id) = episode.worktree_instance_id {
+                scope_worktrees.insert(wt_id);
+            }
+            ref_rows.entry(row.row_id.clone()).or_insert(row);
+            for obs_id in &episode.source_observation_refs {
+                committed_obs.insert(*obs_id);
+                if let Some((receipt, _)) = receipt_by_obs.get(obs_id) {
+                    context
+                        .source_instances
+                        .insert(receipt.source_instance_id.as_str().to_owned());
+                    let key = (
+                        receipt.source_instance_id.clone(),
+                        receipt.source_revision.clone(),
+                    );
+                    hwm_by_source
+                        .entry(key)
+                        .and_modify(|max| *max = (*max).max(receipt.source_sequence))
+                        .or_insert(receipt.source_sequence);
+                }
+            }
+            for digest_ref in &episode.semantic_digest_refs {
+                episode_digest_links.insert(digest_ref.clone(), episode.episode_id);
+            }
+            matched_episode_ids.insert(episode.episode_id);
+            matching_episodes.push(episode);
+        }
+        matching_episodes.sort_by(|left, right| {
+            left.source_watermark
+                .cmp(&right.source_watermark)
+                .then_with(|| left.episode_id.cmp(&right.episode_id))
+        });
+
+        let mut digests_by_episode: BTreeMap<
+            WorkEpisodeId,
+            BTreeMap<SemanticDigestId, &SemanticDigest>,
+        > = BTreeMap::new();
+        let mut legacy_digests: Vec<&SemanticDigest> = Vec::new();
+        for (digest_id, (digest, digest_seq)) in self.synthesis.digests() {
+            check()?;
+            if std::time::Instant::now() >= deadline {
+                return Ok(O::TooLarge);
+            }
+            if digest.status == SemanticDigestStatus::RejectedInvalid {
+                continue;
+            }
+            let linked_ep = digest
+                .episode_id
+                .filter(|id| matched_episode_ids.contains(id))
+                .or_else(|| episode_digest_links.get(&digest_id.to_string()).copied());
+            if let Some(ep_id) = linked_ep {
+                let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
+                if !row_visible(row.clone())? {
+                    continue;
+                }
+                if let Some(repo_id) = digest.repository_id {
+                    context.repository_ids.insert(repo_id);
+                }
+                if let Some(task_id) = digest.task_id {
+                    scope_tasks.insert(task_id);
+                }
+                if let Some(wt_id) = digest.worktree_id {
+                    scope_worktrees.insert(wt_id);
+                }
+                ref_rows.entry(row.row_id.clone()).or_insert(row);
+                digests_by_episode
+                    .entry(ep_id)
+                    .or_default()
+                    .insert(*digest_id, digest);
+                continue;
+            }
+            if matching_episodes.is_empty()
+                && digest.trigger == SemanticDigestTrigger::SourceMessages
+                && let Some(target) = &digest.source_target
+            {
+                let source_matches = match source_instance_id {
+                    Some(sid) => target.source_instance_id.as_str() == sid,
+                    None => known_session_sources.contains(target.source_instance_id.as_str()),
+                };
+                if !source_matches {
+                    continue;
+                }
+                let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
+                if !row_visible(row.clone())? {
+                    continue;
+                }
+                has_session_presence = true;
+                context
+                    .source_instances
+                    .insert(target.source_instance_id.as_str().to_owned());
+                context.repository_ids.insert(target.repository_id);
+                scope_worktrees.insert(target.worktree_id);
+                ref_rows.entry(row.row_id.clone()).or_insert(row);
+                legacy_digests.push(digest);
+            }
+        }
+
+        if !has_session_presence {
+            return Ok(O::Page(Box::new(context)));
+        }
+
+        let mut pending_uncut_count = 0_u32;
+        for receipt in &visible_session_receipts {
+            if receipt.task_id.is_some()
+                || receipt.unsupported_record_classification.is_some()
+                || receipt.repository_instance_id.is_none()
+                || receipt.worktree_instance_id.is_none()
+                || committed_obs.contains(&receipt.source_observation_id)
+                || hwm_by_source
+                    .get(&(
+                        receipt.source_instance_id.clone(),
+                        receipt.source_revision.clone(),
+                    ))
+                    .is_some_and(|&hwm| receipt.source_sequence <= hwm)
+            {
+                continue;
+            }
+            let eligible = match receipt.observation_role {
+                ObservationRole::Message
+                | ObservationRole::Intent
+                | ObservationRole::Result
+                | ObservationRole::Artifact => true,
+                ObservationRole::Other => self
+                    .evidence_surfaces
+                    .contains_key(&receipt.source_observation_id),
+                ObservationRole::StateProbe | ObservationRole::Lifecycle => false,
+            };
+            if eligible {
+                pending_uncut_count = pending_uncut_count.saturating_add(1);
+            }
+        }
+
+        if !matching_episodes.is_empty() {
+            let after_key = match parsed_cursor {
+                Some(SessionEpisodesCursor::Episode {
+                    source_watermark,
+                    episode_id,
+                }) => Some((source_watermark, episode_id)),
+                Some(SessionEpisodesCursor::LegacyDigest { .. }) => {
+                    return Err(StoreError::InvalidInput);
+                }
+                None => None,
+            };
+            context.page.matching_count = Some(matching_episodes.len() as u64);
+            let mut items = Vec::new();
+            let mut used_bytes = 0_usize;
+            let mut has_more = false;
+            for episode in matching_episodes {
+                check()?;
+                if std::time::Instant::now() >= deadline {
+                    return Ok(O::TooLarge);
+                }
+                if after_key
+                    .is_some_and(|key| (episode.source_watermark, episode.episode_id) <= key)
+                {
+                    continue;
+                }
+                if items.len() >= usize::from(limit) {
+                    has_more = true;
+                    break;
+                }
+                let mut ep_digests = digests_by_episode
+                    .get(&episode.episode_id)
+                    .map(|map| map.values().copied().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                ep_digests.sort_by(|left, right| {
+                    left.from_watermark
+                        .cmp(&right.from_watermark)
+                        .then_with(|| left.to_watermark.cmp(&right.to_watermark))
+                        .then_with(|| left.semantic_digest_id.cmp(&right.semantic_digest_id))
+                });
+                let observation_count = if !episode.source_observation_refs.is_empty() {
+                    u32::try_from(episode.source_observation_refs.len()).unwrap_or(u32::MAX)
+                } else {
+                    let burst_obs = episode
+                        .operation_burst_refs
+                        .iter()
+                        .filter_map(|id| self.operation_bursts.get(id))
+                        .flat_map(|(burst, _)| &burst.members)
+                        .flat_map(|member| member.source_observation_refs.iter().copied())
+                        .collect::<BTreeSet<_>>();
+                    u32::try_from(burst_obs.len()).unwrap_or(u32::MAX)
+                };
+                let item = SessionEpisodeTimelineItem {
+                    episode_id: episode.episode_id,
+                    episode_revision_id: episode.revision_id,
+                    phase_kind: episode.phase_contract.phase_kind,
+                    phase_label: episode.phase_contract.phase_label.clone(),
+                    local_goal: episode.phase_contract.local_goal.clone(),
+                    lifecycle_status: episode.lifecycle_status,
+                    boundary_status: episode.boundary_status,
+                    source_watermark: episode.source_watermark,
+                    observation_count,
+                    digests: ep_digests.into_iter().map(session_digest_card).collect(),
+                };
+                let item_bytes = serde_json::to_vec(&item)
+                    .map_err(|_| StoreError::StoreCorrupt)?
+                    .len();
+                if items.is_empty() && item_bytes > METADATA_REPLY_BYTES {
+                    return Ok(O::TooLarge);
+                }
+                if !items.is_empty()
+                    && used_bytes.saturating_add(item_bytes) > SESSION_EPISODES_PAGE_BYTES
+                {
+                    has_more = true;
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(item_bytes);
+                items.push(item);
+            }
+            if has_more {
+                context.page.next = items.last().map(|last| {
+                    SessionEpisodesCursor::Episode {
+                        source_watermark: last.source_watermark,
+                        episode_id: last.episode_id,
+                    }
+                    .encode()
+                });
+            }
+            context.page.episodes = items;
+        } else {
+            let after_key = match parsed_cursor {
+                Some(SessionEpisodesCursor::LegacyDigest {
+                    from_watermark,
+                    semantic_digest_id,
+                }) => Some((from_watermark, semantic_digest_id)),
+                Some(SessionEpisodesCursor::Episode { .. }) => {
+                    return Err(StoreError::InvalidInput);
+                }
+                None => None,
+            };
+            legacy_digests.sort_by(|left, right| {
+                left.from_watermark
+                    .cmp(&right.from_watermark)
+                    .then_with(|| left.semantic_digest_id.cmp(&right.semantic_digest_id))
+            });
+            context.page.matching_count = Some(legacy_digests.len() as u64);
+            let mut cards = Vec::new();
+            let mut used_bytes = 0_usize;
+            let mut has_more = false;
+            for digest in legacy_digests {
+                check()?;
+                if std::time::Instant::now() >= deadline {
+                    return Ok(O::TooLarge);
+                }
+                if after_key
+                    .is_some_and(|key| (digest.from_watermark, digest.semantic_digest_id) <= key)
+                {
+                    continue;
+                }
+                if cards.len() >= usize::from(limit) {
+                    has_more = true;
+                    break;
+                }
+                let card = session_digest_card(digest);
+                let card_bytes = serde_json::to_vec(&card)
+                    .map_err(|_| StoreError::StoreCorrupt)?
+                    .len();
+                if cards.is_empty() && card_bytes > METADATA_REPLY_BYTES {
+                    return Ok(O::TooLarge);
+                }
+                if !cards.is_empty()
+                    && used_bytes.saturating_add(card_bytes) > SESSION_EPISODES_PAGE_BYTES
+                {
+                    has_more = true;
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(card_bytes);
+                cards.push(card);
+            }
+            if has_more {
+                context.page.next = cards.last().map(|last| {
+                    SessionEpisodesCursor::LegacyDigest {
+                        from_watermark: last.from_watermark,
+                        semantic_digest_id: last.semantic_digest_id,
+                    }
+                    .encode()
+                });
+            }
+            context.page.legacy_digests = cards;
+        }
+
+        let mut scope_rows = BTreeMap::new();
+        let mut scope_bytes = 0_u64;
+        let mut insert_scope = |row: ObjectRow| {
+            if scope_rows.contains_key(&row.row_id) {
+                return true;
+            }
+            scope_bytes += row.payload_json.as_ref().map_or(0, |value| value.len()) as u64;
+            if scope_bytes > READ_DEPENDENCY_BYTES {
+                return false;
+            }
+            scope_rows.insert(row.row_id.clone(), row);
+            true
+        };
+        for task_id in scope_tasks {
+            check()?;
+            if std::time::Instant::now() >= deadline {
+                return Ok(O::TooLarge);
+            }
+            if let Some((task, seq)) = self.tasks.get(&task_id) {
+                let row = self
+                    .scope_fact_row(&JournalPayload::TaskRecorded(Box::new(task.clone())), *seq)?
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if !insert_scope(row) {
+                    return Ok(O::TooLarge);
+                }
+            }
+        }
+        for wt_id in scope_worktrees {
+            check()?;
+            if std::time::Instant::now() >= deadline {
+                return Ok(O::TooLarge);
+            }
+            if let Some((tree, seq)) = self.worktrees.get(&wt_id) {
+                let row = self
+                    .scope_fact_row(
+                        &JournalPayload::WorktreeInstanceRecorded(Box::new(tree.clone())),
+                        *seq,
+                    )?
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if !insert_scope(row) {
+                    return Ok(O::TooLarge);
+                }
+            }
+        }
+
+        context.scope_rows = scope_rows.into_values().collect();
+        context.references = ref_rows.into_values().collect();
+        context.page.pending_uncut_count = pending_uncut_count;
+        context.page.state = HumanContentState::Ready;
+        Ok(O::Page(Box::new(context)))
+    }
+}
+
+fn session_digest_card(digest: &SemanticDigest) -> SessionDigestCard {
+    SessionDigestCard {
+        semantic_digest_id: digest.semantic_digest_id,
+        status: digest.status,
+        completeness: digest.application.completeness,
+        trigger: digest.trigger,
+        created_at_us: digest.created_at_us,
+        from_watermark: digest.from_watermark,
+        to_watermark: digest.to_watermark,
+        decision_delta: digest.application.decision_delta.clone(),
+        failed_routes: digest.application.failed_routes.clone(),
+        outcome_delta: digest.application.outcome_delta.clone(),
+        open_loops: digest.application.open_loops.clone(),
+        resolved_items: digest.application.resolved_items.clone(),
+        progress_delta: digest.application.progress_delta.clone(),
+        omissions: digest.application.omissions.clone(),
+        selected_direct_refs: digest.selected_direct_refs.clone(),
+    }
+}

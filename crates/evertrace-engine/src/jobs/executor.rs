@@ -642,6 +642,38 @@ impl WriterHandle {
             .map_err(map_store_error)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_session_episodes_metadata_context(
+        &self,
+        session_id: &str,
+        source_instance_id: Option<&str>,
+        after: Option<&str>,
+        limit: u16,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        config_hash: [u8; 32],
+    ) -> Result<
+        evertrace_domain::query::MetadataReadOutcome<(
+            evertrace_domain::query::ObjectReadState,
+            evertrace_store::projections::SessionEpisodesReadContext,
+        )>,
+        WriterActorError,
+    > {
+        self.readers()
+            .await?
+            .read_session_episodes_metadata_context(
+                session_id.to_owned(),
+                source_instance_id.map(str::to_owned),
+                after.map(str::to_owned),
+                limit,
+                cancelled,
+                deadline,
+                config_hash,
+            )
+            .await
+            .map_err(map_store_error)
+    }
+
     pub(crate) async fn read_scope_metadata_context(
         &self,
         query: &evertrace_domain::query::ScopeDirectoryQuery,

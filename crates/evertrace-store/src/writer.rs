@@ -1660,6 +1660,41 @@ impl JournalWriter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_session_episodes_metadata_context(
+        &self,
+        session_id: &str,
+        source_instance_id: Option<&str>,
+        after: Option<&str>,
+        limit: u16,
+        cancelled: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+        config_hash: [u8; 32],
+    ) -> Result<
+        evertrace_domain::query::MetadataReadOutcome<(
+            evertrace_domain::query::ObjectReadState,
+            crate::projections::SessionEpisodesReadContext,
+        )>,
+        StoreError,
+    > {
+        use evertrace_domain::query::MetadataReadOutcome as O;
+        let (before, state) = self.metadata_read_boundary(config_hash)?;
+        let context = self.state_read()?.session_episodes_metadata(
+            session_id,
+            source_instance_id,
+            after,
+            limit,
+            cancelled,
+            deadline,
+        )?;
+        self.finish_metadata_read(before, cancelled)?;
+        Ok(match context {
+            O::Page(context) => O::Page(Box::new((state, *context))),
+            O::TooLarge => O::TooLarge,
+            O::Conflict(frontier) => O::Conflict(frontier),
+        })
+    }
+
     pub async fn compiled_entries_context(
         &self,
         query: &evertrace_domain::query::CompiledProjectionQuery,
@@ -1998,6 +2033,7 @@ impl JournalWriter {
                 let page = match item {
                     MetadataReadQuery::Scopes { .. }
                     | MetadataReadQuery::Archive { .. }
+                    | MetadataReadQuery::SessionEpisodes { .. }
                     | MetadataReadQuery::References { .. }
                     | MetadataReadQuery::ProcedureUsages { .. }
                     | MetadataReadQuery::RecallLedger { .. } => {
@@ -2188,6 +2224,7 @@ impl JournalWriter {
             | MetadataReadQuery::Scopes { .. }
             | MetadataReadQuery::Sources { .. }
             | MetadataReadQuery::Archive { .. }
+            | MetadataReadQuery::SessionEpisodes { .. }
             | MetadataReadQuery::References { .. }
             | MetadataReadQuery::ProcedureUsages { .. }
             | MetadataReadQuery::RecallLedger { .. } => false,
