@@ -79,6 +79,21 @@ impl StoreState {
         }
 
         let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
+        let has_deletions = self.deletions.events().next().is_some();
+        let lookup = CandidateSourceLookup::Current {
+            observations: &self.source_observations,
+            receipts: &self.source_receipts,
+            surfaces: &self.evidence_surfaces,
+        };
+        let obs_suppressed = |obs_id: SourceObservationId| -> Result<bool, StoreError> {
+            if !has_deletions {
+                return Ok(false);
+            }
+            Ok(source_suppressed(
+                self.deletions.events(),
+                lookup.suppression_refs(obs_id)?.as_ref(),
+            ))
+        };
         let row_visible = |row: ObjectRow| -> Result<bool, StoreError> {
             Ok(!filter_product_rows(
                 vec![row],
@@ -151,8 +166,6 @@ impl StoreState {
             }
         }
 
-        let mut receipt_by_obs: BTreeMap<SourceObservationId, (&SourceReceipt, u64)> =
-            BTreeMap::new();
         let mut visible_session_receipts: Vec<&SourceReceipt> = Vec::new();
         for (idx, (receipt, receipt_seq)) in self.source_receipts.values().enumerate() {
             if idx % 256 == 0 {
@@ -164,10 +177,6 @@ impl StoreState {
             if receipt.source_session_ref != session_id {
                 continue;
             }
-            receipt_by_obs.insert(
-                receipt.source_observation_id,
-                (receipt.as_ref(), *receipt_seq),
-            );
             known_session_sources.insert(receipt.source_instance_id.as_str().to_owned());
             if source_instance_id.is_some_and(|sid| receipt.source_instance_id.as_str() != sid) {
                 continue;
@@ -204,6 +213,7 @@ impl StoreState {
         let mut episode_digest_links: BTreeMap<String, WorkEpisodeId> = BTreeMap::new();
         let mut committed_obs: BTreeSet<SourceObservationId> = BTreeSet::new();
         let mut hwm_by_source: BTreeMap<(SourceInstanceId, SourceRevision), u64> = BTreeMap::new();
+        let mut has_any_session_episode = false;
 
         for (episode, seq) in self.episodes.values() {
             check()?;
@@ -215,16 +225,6 @@ impl StoreState {
             {
                 continue;
             }
-            if let Some(sid) = source_instance_id
-                && !episode.source_observation_refs.is_empty()
-                && !episode.source_observation_refs.iter().any(|obs_id| {
-                    receipt_by_obs
-                        .get(obs_id)
-                        .is_some_and(|(receipt, _)| receipt.source_instance_id.as_str() == sid)
-                })
-            {
-                continue;
-            }
             let row = inbox_work_row(
                 &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
                 *seq,
@@ -232,7 +232,57 @@ impl StoreState {
             if !row_visible(row.clone())? {
                 continue;
             }
+            let mut ep_obs_ids = episode.source_observation_refs.clone();
+            if ep_obs_ids.is_empty() && !episode.operation_burst_refs.is_empty() {
+                for burst_id in &episode.operation_burst_refs {
+                    if let Some((burst, _)) = self.operation_bursts.get(burst_id) {
+                        for member in &burst.members {
+                            ep_obs_ids.extend(member.source_observation_refs.iter().copied());
+                        }
+                    }
+                }
+            }
+            let mut ep_source_instances = BTreeSet::new();
+            let mut ep_blocked_or_missing = false;
+            for obs_id in &ep_obs_ids {
+                committed_obs.insert(*obs_id);
+                let Some((obs, _)) = self.source_observations.get(obs_id) else {
+                    ep_blocked_or_missing = true;
+                    continue;
+                };
+                let Some((receipt, _)) = self
+                    .source_receipts
+                    .get(&obs.source_receipt_ref)
+                    .filter(|(r, _)| r.source_observation_id == *obs_id)
+                else {
+                    ep_blocked_or_missing = true;
+                    continue;
+                };
+                ep_source_instances.insert(receipt.source_instance_id.as_str().to_owned());
+                let key = (
+                    receipt.source_instance_id.clone(),
+                    receipt.source_revision.clone(),
+                );
+                hwm_by_source
+                    .entry(key)
+                    .and_modify(|max| *max = (*max).max(receipt.source_sequence))
+                    .or_insert(receipt.source_sequence);
+                if obs_suppressed(*obs_id)? {
+                    ep_blocked_or_missing = true;
+                }
+            }
+            if let Some(sid) = source_instance_id
+                && !ep_obs_ids.is_empty()
+                && !ep_source_instances.contains(sid)
+            {
+                continue;
+            }
+            has_any_session_episode = true;
+            if ep_blocked_or_missing {
+                continue;
+            }
             has_session_presence = true;
+            context.source_instances.extend(ep_source_instances);
             if let Some(repo_id) = episode.repository_instance_id {
                 context.repository_ids.insert(repo_id);
             }
@@ -241,22 +291,6 @@ impl StoreState {
                 scope_worktrees.insert(wt_id);
             }
             ref_rows.entry(row.row_id.clone()).or_insert(row);
-            for obs_id in &episode.source_observation_refs {
-                committed_obs.insert(*obs_id);
-                if let Some((receipt, _)) = receipt_by_obs.get(obs_id) {
-                    context
-                        .source_instances
-                        .insert(receipt.source_instance_id.as_str().to_owned());
-                    let key = (
-                        receipt.source_instance_id.clone(),
-                        receipt.source_revision.clone(),
-                    );
-                    hwm_by_source
-                        .entry(key)
-                        .and_modify(|max| *max = (*max).max(receipt.source_sequence))
-                        .or_insert(receipt.source_sequence);
-                }
-            }
             for digest_ref in &episode.semantic_digest_refs {
                 episode_digest_links.insert(digest_ref.clone(), episode.episode_id);
             }
@@ -268,6 +302,42 @@ impl StoreState {
                 .cmp(&right.source_watermark)
                 .then_with(|| left.episode_id.cmp(&right.episode_id))
         });
+
+        let digest_sources_if_allowed =
+            |digest: &SemanticDigest| -> Result<Option<BTreeSet<String>>, StoreError> {
+                let mut sources = BTreeSet::new();
+                for reference in &digest.selected_direct_refs {
+                    if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
+                        let Some((obs, _)) = self.source_observations.get(&obs_id) else {
+                            return Ok(None);
+                        };
+                        let Some((receipt, _)) = self
+                            .source_receipts
+                            .get(&obs.source_receipt_ref)
+                            .filter(|(r, _)| r.source_observation_id == obs_id)
+                        else {
+                            return Ok(None);
+                        };
+                        if obs_suppressed(obs_id)? {
+                            return Ok(None);
+                        }
+                        sources.insert(receipt.source_instance_id.as_str().to_owned());
+                    } else if let Ok(rec_id) = reference.parse::<SourceReceiptId>() {
+                        let Some((receipt, _)) = self.source_receipts.get(&rec_id) else {
+                            return Ok(None);
+                        };
+                        if !self
+                            .source_observations
+                            .contains_key(&receipt.source_observation_id)
+                            || obs_suppressed(receipt.source_observation_id)?
+                        {
+                            return Ok(None);
+                        }
+                        sources.insert(receipt.source_instance_id.as_str().to_owned());
+                    }
+                }
+                Ok(Some(sources))
+            };
 
         let mut digests_by_episode: BTreeMap<
             WorkEpisodeId,
@@ -291,6 +361,10 @@ impl StoreState {
                 if !row_visible(row.clone())? {
                     continue;
                 }
+                let Some(digest_sources) = digest_sources_if_allowed(digest)? else {
+                    continue;
+                };
+                context.source_instances.extend(digest_sources);
                 if let Some(repo_id) = digest.repository_id {
                     context.repository_ids.insert(repo_id);
                 }
@@ -307,7 +381,7 @@ impl StoreState {
                     .insert(*digest_id, digest);
                 continue;
             }
-            if matching_episodes.is_empty()
+            if !has_any_session_episode
                 && digest.trigger == SemanticDigestTrigger::SourceMessages
                 && let Some(target) = &digest.source_target
             {
@@ -322,7 +396,11 @@ impl StoreState {
                 if !row_visible(row.clone())? {
                     continue;
                 }
+                let Some(digest_sources) = digest_sources_if_allowed(digest)? else {
+                    continue;
+                };
                 has_session_presence = true;
+                context.source_instances.extend(digest_sources);
                 context
                     .source_instances
                     .insert(target.source_instance_id.as_str().to_owned());
@@ -350,6 +428,7 @@ impl StoreState {
                         receipt.source_revision.clone(),
                     ))
                     .is_some_and(|&hwm| receipt.source_sequence <= hwm)
+                || obs_suppressed(receipt.source_observation_id)?
             {
                 continue;
             }
