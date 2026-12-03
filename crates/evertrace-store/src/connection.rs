@@ -159,12 +159,17 @@ pub struct StoreReadHandle {
     inner: Arc<ReadHandleInner>,
 }
 
+pub(crate) type SharedVectorIndex =
+    Arc<std::sync::RwLock<Option<crate::vector_index::ZvecVectorIndex>>>;
+
 struct ReadHandleInner {
     data_dir: PathBuf,
     permits: Arc<tokio::sync::Semaphore>,
     fence: Arc<tokio::sync::RwLock<()>>,
     binding: Mutex<Option<ReadBinding>>,
     state: std::sync::RwLock<Option<Arc<std::sync::RwLock<crate::projections::StoreState>>>>,
+    vector_index: std::sync::RwLock<Option<SharedVectorIndex>>,
+    standalone_vector_index: std::sync::RwLock<Option<crate::vector_index::ZvecVectorIndex>>,
     pool: Mutex<Vec<SqliteConnection>>,
     incarnation: AtomicU64,
     commit_epoch: AtomicU64,
@@ -203,6 +208,100 @@ impl ReadHandleInner {
             pool.push(connection);
         }
     }
+
+    fn with_vector_index<T>(
+        &self,
+        identity: ReadBinding,
+        read: impl FnOnce(&crate::vector_index::ZvecVectorIndex) -> Result<T, crate::StoreError>,
+        empty: T,
+    ) -> Result<T, crate::StoreError> {
+        let zvec_path = native_root(&self.data_dir).join(crate::vector_index::VECTOR_INDEX_DIR);
+        if identity.writer_bound {
+            let shared = self
+                .vector_index
+                .read()
+                .map_err(|_| crate::StoreError::StoreCorrupt)?
+                .clone()
+                .ok_or(crate::StoreError::Io)?;
+            {
+                let guard = shared.read().map_err(|_| crate::StoreError::StoreCorrupt)?;
+                if let Some(index) = guard.as_ref() {
+                    return read(index);
+                }
+            }
+            // Lazy open only if the directory already exists on disk (0 PSS when absent).
+            match std::fs::symlink_metadata(&zvec_path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty),
+                Err(_) => return Err(crate::StoreError::Io),
+            }
+            evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
+                .map_err(|_| crate::StoreError::StoreCorrupt)?;
+            let mut guard = shared
+                .write()
+                .map_err(|_| crate::StoreError::StoreCorrupt)?;
+            if guard.is_none() {
+                *guard =
+                    Some(crate::vector_index::ZvecVectorIndex::open_writable_existing(&zvec_path)?);
+            }
+            let Some(index) = guard.as_ref() else {
+                return Ok(empty);
+            };
+            read(index)
+        } else {
+            {
+                let guard = self
+                    .standalone_vector_index
+                    .read()
+                    .map_err(|_| crate::StoreError::StoreCorrupt)?;
+                if let Some(index) = guard.as_ref() {
+                    return read(index);
+                }
+            }
+            match std::fs::symlink_metadata(&zvec_path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty),
+                Err(_) => return Err(crate::StoreError::Io),
+            }
+            evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
+                .map_err(|_| crate::StoreError::StoreCorrupt)?;
+            let mut guard = self
+                .standalone_vector_index
+                .write()
+                .map_err(|_| crate::StoreError::StoreCorrupt)?;
+            if guard.is_none() {
+                *guard = Some(crate::vector_index::ZvecVectorIndex::open_read_only(
+                    &zvec_path,
+                )?);
+            }
+            let Some(index) = guard.as_ref() else {
+                return Ok(empty);
+            };
+            read(index)
+        }
+    }
+
+    fn search_vectors_sync(
+        &self,
+        identity: ReadBinding,
+        vector: &[f32],
+        topk: usize,
+    ) -> Result<Vec<crate::vector_index::VectorSearchHit>, crate::StoreError> {
+        self.with_vector_index(identity, |index| index.search(vector, topk), Vec::new())
+    }
+
+    fn existing_vector_hashes_sync(
+        &self,
+        identity: ReadBinding,
+        row_ids: &[String],
+    ) -> Result<std::collections::BTreeMap<String, String>, crate::StoreError> {
+        let refs = row_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        self.with_vector_index(
+            identity,
+            |index| index.existing_hashes(&refs),
+            std::collections::BTreeMap::new(),
+        )
+    }
 }
 
 impl StoreReadHandle {
@@ -217,6 +316,8 @@ impl StoreReadHandle {
                 fence: Arc::new(tokio::sync::RwLock::new(())),
                 binding: Mutex::new(None),
                 state: std::sync::RwLock::new(None),
+                vector_index: std::sync::RwLock::new(None),
+                standalone_vector_index: std::sync::RwLock::new(None),
                 pool: Mutex::new(Vec::with_capacity(READ_POOL_CAP)),
                 incarnation: AtomicU64::new(0),
                 commit_epoch: AtomicU64::new(0),
@@ -258,6 +359,7 @@ impl StoreReadHandle {
         &self,
         sqlite: &crate::sqlite_state::SqliteHandle,
         state: Arc<std::sync::RwLock<crate::projections::StoreState>>,
+        vector_index: SharedVectorIndex,
     ) -> Result<(), crate::StoreError> {
         let (incarnation, commit_epoch, file_identity) = {
             let mut sqlite_state = sqlite.lock().map_err(|_| crate::StoreError::StoreCorrupt)?;
@@ -270,6 +372,9 @@ impl StoreReadHandle {
         };
         if let Ok(mut slot) = self.inner.state.write() {
             *slot = Some(state);
+        }
+        if let Ok(mut slot) = self.inner.vector_index.write() {
+            *slot = Some(vector_index);
         }
         self.bind(
             ReadBinding {
@@ -294,6 +399,14 @@ impl StoreReadHandle {
         }
         if let Ok(mut slot) = self.inner.state.write() {
             *slot = None;
+        }
+        if let Ok(mut slot) = self.inner.vector_index.write() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.inner.standalone_vector_index.write()
+            && let Some(index) = slot.take()
+        {
+            let _ = index.try_close();
         }
         self.inner.incarnation.store(0, Ordering::SeqCst);
         self.inner.drain_pool();
@@ -694,6 +807,67 @@ impl StoreReadHandle {
             return Err(crate::StoreError::StoreCorrupt);
         }
         Ok(Some(self.inner.commit_epoch.load(Ordering::SeqCst)))
+    }
+
+    pub async fn search_vectors(
+        &self,
+        vector: Vec<f32>,
+        topk: usize,
+    ) -> Result<Vec<crate::vector_index::VectorSearchHit>, crate::StoreError> {
+        if topk == 0 || vector.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = Arc::clone(&self.inner);
+        self.read_blocking_bound(move |cancel, identity| {
+            cancel.check()?;
+            inner.search_vectors_sync(identity, &vector, topk)
+        })
+        .await
+    }
+
+    pub async fn existing_vector_hashes(
+        &self,
+        row_ids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, crate::StoreError> {
+        if row_ids.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let inner = Arc::clone(&self.inner);
+        self.read_blocking_bound(move |cancel, identity| {
+            cancel.check()?;
+            inner.existing_vector_hashes_sync(identity, &row_ids)
+        })
+        .await
+    }
+
+    pub(crate) async fn lease_search_vectors(
+        &self,
+        lease: &StoreReadLease,
+        vector: Vec<f32>,
+        topk: usize,
+    ) -> Result<Vec<crate::vector_index::VectorSearchHit>, crate::StoreError> {
+        if topk == 0 || vector.is_empty() {
+            return Ok(Vec::new());
+        }
+        let permit = Arc::clone(&self.inner.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| crate::StoreError::Io)?;
+        let identity = lease.inner.identity;
+        if identity.writer_bound
+            && self.inner.incarnation.load(Ordering::SeqCst) != identity.incarnation
+        {
+            return Err(crate::StoreError::StoreCorrupt);
+        }
+        let task_lease = lease.clone();
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let _lease = task_lease;
+            let _permit = permit;
+            inner.search_vectors_sync(identity, &vector, topk)
+        })
+        .await
+        .map_err(|_| crate::StoreError::Io)?
     }
 
     pub(crate) async fn lease_read<T>(

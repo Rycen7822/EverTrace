@@ -671,7 +671,7 @@ impl SqliteState {
         &mut self,
         journal_rows: &[JournalRow],
         delta: &AtomicProjectionDelta<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<String>, StoreError> {
         self.ensure_usable()?;
         self.revalidate()?;
         self.observe()?;
@@ -723,7 +723,7 @@ impl SqliteState {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|_| StoreError::Io)?;
         let mut poison = false;
-        let outcome: Result<(), StoreError> = (|| {
+        let outcome: Result<Vec<String>, StoreError> = (|| {
             revalidate_physical(&directory.0, directory.1, &file.0, file.1)?;
             let observed: i64 = connection
                 .pragma_query_value(None, "data_version", |row| row.get(0))
@@ -777,7 +777,7 @@ impl SqliteState {
             }
             sync_object_rows(connection, delta.objects)?;
             sync_relation_rows(connection, delta.relations)?;
-            sync_search_rows(connection, delta.search)?;
+            let deleted_search_rows = sync_search_rows(connection, delta.search)?;
             let updated = connection
                 .execute(
                     "UPDATE store_meta SET frontier = ?1 WHERE id = 1",
@@ -787,27 +787,30 @@ impl SqliteState {
             if updated != 1 {
                 return Err(StoreError::StoreCorrupt);
             }
-            Ok(())
+            Ok(deleted_search_rows)
         })();
-        match outcome {
-            Ok(()) if fail_commit => {
+        let deleted_search_rows = match outcome {
+            Ok(_) if fail_commit => {
                 let _ = connection.execute_batch("ROLLBACK");
                 poison = true;
+                Vec::new()
             }
-            Ok(()) => {
+            Ok(deleted) => {
                 if connection.execute_batch("COMMIT").is_err() {
                     poison = true;
                 }
+                deleted
             }
             Err(error) => {
                 let rollback = connection.execute_batch("ROLLBACK");
                 if rollback.is_err() || !connection.is_autocommit() {
                     poison = true;
+                    Vec::new()
                 } else {
                     return Err(error);
                 }
             }
-        }
+        };
         if poison {
             return Err(self.poison());
         }
@@ -816,7 +819,7 @@ impl SqliteState {
         }
         self.commit_epoch = self.commit_epoch.saturating_add(1);
         self.frontier = delta.frontier;
-        Ok(())
+        Ok(deleted_search_rows)
     }
 
     #[cfg(test)]
@@ -1280,7 +1283,7 @@ fn sync_relation_rows(
 fn sync_search_rows(
     connection: &Connection,
     expected: &[SearchProjectionRow],
-) -> Result<(), StoreError> {
+) -> Result<Vec<String>, StoreError> {
     let existing = read_search_rows_internal(connection)?;
     let existing_by_id = existing
         .iter()
@@ -1290,9 +1293,11 @@ fn sync_search_rows(
         .iter()
         .map(|row| row.row_id.as_str())
         .collect::<BTreeSet<_>>();
+    let mut deleted = Vec::new();
     for row in &existing {
         if !expected_ids.contains(row.row_id.as_str()) {
             delete_search_row(connection, &row.row_id)?;
+            deleted.push(row.row_id.clone());
         }
     }
     for row in expected {
@@ -1300,7 +1305,7 @@ fn sync_search_rows(
             upsert_search_row(connection, row)?;
         }
     }
-    Ok(())
+    Ok(deleted)
 }
 
 fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), StoreError> {
@@ -3266,7 +3271,9 @@ mod tests {
 
     fn commit_journal_only(state: &mut SqliteState, rows: &[JournalRow]) -> Result<(), StoreError> {
         let frontier = rows.last().map(|row| row.seq).unwrap_or(0);
-        state.commit_atomic_delta(rows, &empty_delta(frontier))
+        state
+            .commit_atomic_delta(rows, &empty_delta(frontier))
+            .map(|_| ())
     }
 
     fn initialized_state() -> (tempfile::TempDir, PathBuf, SqliteState, JournalCommand) {

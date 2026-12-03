@@ -52,6 +52,16 @@ enum WriterRequest {
         runtime: Box<evertrace_capture::RuntimeSnapshot>,
         reply: oneshot::Sender<Result<Result<BackupSummary, BackupError>, WriterActorError>>,
     },
+    UpsertVectors {
+        dimension: u32,
+        entries: Vec<(String, String, Vec<f32>)>,
+        reply: oneshot::Sender<Result<(), WriterActorError>>,
+    },
+    DeleteVectors {
+        row_ids: Vec<String>,
+        optimize: bool,
+        reply: oneshot::Sender<Result<(), WriterActorError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -891,6 +901,51 @@ impl WriterHandle {
         response.await.map_err(|_| WriterActorError::Stopped)?
     }
 
+    pub async fn upsert_vectors(
+        &self,
+        dimension: u32,
+        entries: Vec<(String, String, Vec<f32>)>,
+    ) -> Result<(), WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::UpsertVectors {
+                dimension,
+                entries,
+                reply,
+            })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub async fn delete_vectors(
+        &self,
+        row_ids: Vec<String>,
+        optimize: bool,
+    ) -> Result<(), WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::DeleteVectors {
+                row_ids,
+                optimize,
+                reply,
+            })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
+    pub async fn existing_vector_hashes(
+        &self,
+        row_ids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, WriterActorError> {
+        self.readers()
+            .await?
+            .existing_vector_hashes(row_ids)
+            .await
+            .map_err(map_store_error)
+    }
+
     async fn project_at_frontier(
         &self,
         frontier: u64,
@@ -1197,6 +1252,30 @@ async fn run_writer(
                     if let Some(error) = fatal {
                         return Err(error);
                     }
+                }
+                WriterRequest::UpsertVectors {
+                    dimension,
+                    entries,
+                    reply,
+                } => {
+                    let result = writer
+                        .as_mut()
+                        .ok_or(WriterActorError::Stopped)?
+                        .upsert_vectors(dimension, &entries)
+                        .map_err(map_store_error);
+                    let _ = reply.send(result);
+                }
+                WriterRequest::DeleteVectors {
+                    row_ids,
+                    optimize,
+                    reply,
+                } => {
+                    let result = writer
+                        .as_mut()
+                        .ok_or(WriterActorError::Stopped)?
+                        .delete_vectors(&row_ids, optimize)
+                        .map_err(map_store_error);
+                    let _ = reply.send(result);
                 }
                 WriterRequest::Shutdown { reply } => {
                     receiver.close();

@@ -1,8 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,10 +15,7 @@ use evertrace_domain::{
     },
     semantic::{NormativeResolutionState, SemanticResolution},
 };
-use evertrace_store::{
-    SearchHardFilter, SearchIndex, SearchProjectionRow, StoreError,
-    vector_index::{ZvecVectorIndex, vector_index_path},
-};
+use evertrace_store::{SearchHardFilter, SearchIndex, SearchProjectionRow, StoreError};
 use thiserror::Error;
 
 use super::expand::{detect_atom_conflicts, expand_relations};
@@ -43,8 +39,6 @@ pub enum SearchError {
 #[derive(Clone)]
 pub struct ProductionSearch {
     index: SearchIndex,
-    vector_index_dir: PathBuf,
-    vector_index: Arc<OnceLock<Option<ZvecVectorIndex>>>,
     procedure_revisions: Option<BTreeSet<String>>,
     method_proposal_revisions: BTreeSet<String>,
     readable_refs: Option<(u64, BTreeSet<String>)>,
@@ -57,12 +51,8 @@ pub struct ProductionSearch {
 
 impl ProductionSearch {
     pub fn new(index: SearchIndex) -> Self {
-        let native_dir = index.data_dir().join("store");
-        let vector_index_dir = vector_index_path(&native_dir);
         Self {
             index,
-            vector_index_dir,
-            vector_index: Arc::new(OnceLock::new()),
             procedure_revisions: None,
             method_proposal_revisions: BTreeSet::new(),
             readable_refs: None,
@@ -112,17 +102,6 @@ impl ProductionSearch {
     pub(crate) fn with_validated_frontier(mut self, frontier: u64) -> Self {
         self.validated_frontier = Some(frontier);
         self
-    }
-
-    fn lazy_vector_index(&self) -> Option<&ZvecVectorIndex> {
-        self.vector_index
-            .get_or_init(|| {
-                if !self.vector_index_dir.exists() {
-                    return None;
-                }
-                ZvecVectorIndex::open_read_only(&self.vector_index_dir).ok()
-            })
-            .as_ref()
     }
 
     pub async fn search(&self, context: SearchContext) -> Result<SearchResult, SearchError> {
@@ -294,8 +273,11 @@ impl ProductionSearch {
         let mut vector_ranks = BTreeMap::<String, usize>::new();
         let mut extra_vector_rows = Vec::new();
         if let Some(embedding) = query_embedding
-            && let Some(zvec) = self.lazy_vector_index()
-            && let Ok(hits) = zvec.search(embedding, fetch_limit)
+            && let Ok(Ok(hits)) = run_before_deadline(
+                deadline,
+                snapshot.search_vectors(embedding.to_vec(), fetch_limit),
+            )
+            .await
             && !hits.is_empty()
         {
             let existing_row_ids = exact_rows

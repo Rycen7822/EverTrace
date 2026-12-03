@@ -195,6 +195,14 @@ impl SearchIndex {
             .await
     }
 
+    pub async fn search_vectors(
+        &self,
+        vector: Vec<f32>,
+        topk: usize,
+    ) -> Result<Vec<crate::vector_index::VectorSearchHit>, StoreError> {
+        self.readers.search_vectors(vector, topk).await
+    }
+
     pub async fn snapshot(&self) -> Result<SearchSnapshot, StoreError> {
         self.snapshot_validated(None).await
     }
@@ -278,6 +286,16 @@ impl SearchIndex {
 impl SearchSnapshot {
     pub const fn version(&self) -> u64 {
         self.version
+    }
+
+    pub async fn search_vectors(
+        &self,
+        vector: Vec<f32>,
+        topk: usize,
+    ) -> Result<Vec<crate::vector_index::VectorSearchHit>, StoreError> {
+        self.readers
+            .lease_search_vectors(&self._lease, vector, topk)
+            .await
     }
 
     pub async fn is_current(&self) -> Result<bool, StoreError> {
