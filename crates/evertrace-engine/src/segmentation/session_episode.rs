@@ -205,14 +205,68 @@ fn format_uuid_v7(digest: [u8; 32]) -> String {
     )
 }
 
-pub(crate) fn session_episode_eligible(
-    current: &CurrentFacts,
-    session_id: &str,
-) -> Result<bool, SessionEpisodeError> {
-    if session_id.trim().is_empty() {
-        return Ok(false);
+pub(crate) struct SessionEpisodeCoverageIndex {
+    max_covered_seq: BTreeMap<(SourceInstanceId, SourceRevision), u64>,
+    rejected_sessions: BTreeSet<String>,
+}
+
+impl SessionEpisodeCoverageIndex {
+    pub(crate) fn from_current(current: &CurrentFacts) -> Result<Self, SessionEpisodeError> {
+        let episodes = current_non_superseded_episodes(current)?;
+        let mut covered_obs = BTreeSet::new();
+        for episode in episodes.values() {
+            covered_obs.extend(episode.source_observation_refs.iter().copied());
+        }
+        let mut max_covered_seq: BTreeMap<(SourceInstanceId, SourceRevision), u64> =
+            BTreeMap::new();
+        if !covered_obs.is_empty() {
+            for (receipt, _) in current.source_receipts() {
+                if covered_obs.contains(&receipt.source_observation_id) {
+                    let key = (
+                        receipt.source_instance_id.clone(),
+                        receipt.source_revision.clone(),
+                    );
+                    max_covered_seq
+                        .entry(key)
+                        .and_modify(|max| *max = (*max).max(receipt.source_sequence))
+                        .or_insert(receipt.source_sequence);
+                }
+            }
+        }
+        let view = SessionImportCurrentView::from_rows(current.frontier(), current.other_rows())
+            .map_err(|_| SessionEpisodeError::Store)?;
+        let mut rejected_sessions = BTreeSet::new();
+        for entry in view.sessions.values() {
+            if matches!(
+                entry.body_state,
+                SessionBodyState::BlockedUntrusted
+                    | SessionBodyState::BlockedUnapproved
+                    | SessionBodyState::BlockedScopeUnresolved
+            ) || entry.access_decision == Some(SessionAccessDecision::Revoked)
+            {
+                rejected_sessions.insert(entry.session_id.clone());
+            }
+        }
+        Ok(Self {
+            max_covered_seq,
+            rejected_sessions,
+        })
     }
-    Ok(!session_import_gate(current, session_id)?.rejected)
+
+    pub(crate) fn has_episode_coverage(
+        &self,
+        source_instance_id: &SourceInstanceId,
+        source_revision: &SourceRevision,
+        source_sequence: u64,
+    ) -> bool {
+        self.max_covered_seq
+            .get(&(source_instance_id.clone(), source_revision.clone()))
+            .is_some_and(|&max_seq| max_seq >= source_sequence)
+    }
+
+    pub(crate) fn session_eligible(&self, session_id: &str) -> bool {
+        !session_id.trim().is_empty() && !self.rejected_sessions.contains(session_id)
+    }
 }
 
 pub(crate) fn session_segmentation_budget(
@@ -379,25 +433,105 @@ pub(crate) fn job_target_is_current(
     Ok(has_expected_first && max_seq >= job.target_watermark)
 }
 
+fn covered_session_jobs(
+    view: &RuntimeSchedulerView,
+    effective_config_hash: [u8; 32],
+) -> (BTreeSet<String>, BTreeSet<(String, u64)>) {
+    let mut active_sessions = BTreeSet::new();
+    let mut covered = BTreeSet::new();
+    for job in view.jobs.iter().filter(|job| job.kind == KIND) {
+        if matches!(job.state, JobStatus::Queued | JobStatus::Leased) {
+            active_sessions.insert(job.target_revision.clone());
+        }
+        if job.config_hash == effective_config_hash {
+            covered.insert((job.idempotency_key.clone(), job.target_generation));
+        }
+    }
+    (active_sessions, covered)
+}
+
 pub(crate) fn next_quiet_wake_delay(
     current: &CurrentFacts,
+    view: &RuntimeSchedulerView,
     cas: Option<&CasStore>,
     config: &SessionSegmentationConfig,
+    effective_config_hash: [u8; 32],
     now_us: i64,
 ) -> Result<Option<Duration>, SessionEpisodeError> {
     let candidates = session_candidates(current, cas, config)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let (active_sessions, covered) = covered_session_jobs(view, effective_config_hash);
     let mut min_delay: Option<Duration> = None;
     for buffer in &candidates {
-        if session_trigger_kind(buffer, config, now_us).is_some() {
+        if active_sessions.contains(&buffer.session_id) || buffer.is_final {
             continue;
         }
-        if let Some(delay) = session_quiet_delay(buffer, config, now_us)
-            && !delay.is_zero()
+        let Some(first_obs) = buffer.items.first().map(|item| item.obs_id) else {
+            continue;
+        };
+        let generation = buffer.max_journal_seq().max(1);
+        let waiting_for_quiet = match session_trigger_kind(buffer, config, now_us) {
+            None => true,
+            Some(SessionTriggerKind::BatchThreshold) => {
+                let batch_key = job_idempotency_key(
+                    &buffer.session_id,
+                    first_obs,
+                    SessionTriggerKind::BatchThreshold,
+                );
+                let quiet_key = job_idempotency_key(
+                    &buffer.session_id,
+                    first_obs,
+                    SessionTriggerKind::QuietWindow,
+                );
+                covered.contains(&(batch_key, generation))
+                    && !covered.contains(&(quiet_key, generation))
+            }
+            Some(_) => false,
+        };
+        if !waiting_for_quiet {
+            continue;
+        }
+        if let Some(remaining_us) = quiet_remaining_us(buffer, config, now_us)
+            && remaining_us > 0
         {
+            let delay = Duration::from_micros(remaining_us as u64);
             min_delay = Some(min_delay.map_or(delay, |prev| prev.min(delay)));
         }
     }
     Ok(min_delay)
+}
+
+fn select_trigger_for_buffer(
+    buffer: &SessionUncutBuffer,
+    config: &SessionSegmentationConfig,
+    now_us: i64,
+    covered: &BTreeSet<(String, u64)>,
+) -> Option<SessionTriggerKind> {
+    let first_obs = buffer.items.first().map(|item| item.obs_id)?;
+    let generation = buffer.max_journal_seq().max(1);
+    let primary_trigger = session_trigger_kind(buffer, config, now_us)?;
+    if !covered.contains(&(
+        job_idempotency_key(&buffer.session_id, first_obs, primary_trigger),
+        generation,
+    )) {
+        Some(primary_trigger)
+    } else if primary_trigger == SessionTriggerKind::BatchThreshold
+        && quiet_remaining_us(buffer, config, now_us).is_some_and(|rem| rem <= 0)
+        && !covered.contains(&(
+            job_idempotency_key(
+                &buffer.session_id,
+                first_obs,
+                SessionTriggerKind::QuietWindow,
+            ),
+            generation,
+        ))
+    {
+        Some(SessionTriggerKind::QuietWindow)
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -433,16 +567,7 @@ pub(crate) async fn plan_jobs(
         None
     };
 
-    let mut active_sessions = BTreeSet::new();
-    let mut covered = BTreeSet::new();
-    for job in view.jobs.iter().filter(|job| job.kind == KIND) {
-        if matches!(job.state, JobStatus::Queued | JobStatus::Leased) {
-            active_sessions.insert(job.target_revision.clone());
-        }
-        if job.config_hash == effective_config_hash {
-            covered.insert((job.idempotency_key.clone(), job.target_generation));
-        }
-    }
+    let (mut active_sessions, mut covered) = covered_session_jobs(view, effective_config_hash);
 
     let mut planned = Vec::new();
     for buffer in candidates {
@@ -454,30 +579,7 @@ pub(crate) async fn plan_jobs(
         };
         let max_journal_seq = buffer.max_journal_seq();
         let generation = max_journal_seq.max(1);
-        let Some(primary_trigger) = session_trigger_kind(&buffer, config, now_us) else {
-            continue;
-        };
-        let selected_trigger = if !covered.contains(&(
-            job_idempotency_key(&buffer.session_id, first_obs, primary_trigger),
-            generation,
-        )) {
-            Some(primary_trigger)
-        } else if primary_trigger == SessionTriggerKind::BatchThreshold
-            && session_quiet_delay(&buffer, config, now_us).is_some_and(|d| d.is_zero())
-            && !covered.contains(&(
-                job_idempotency_key(
-                    &buffer.session_id,
-                    first_obs,
-                    SessionTriggerKind::QuietWindow,
-                ),
-                generation,
-            ))
-        {
-            Some(SessionTriggerKind::QuietWindow)
-        } else {
-            None
-        };
-        let Some(trigger) = selected_trigger else {
+        let Some(trigger) = select_trigger_for_buffer(&buffer, config, now_us, &covered) else {
             continue;
         };
 
@@ -581,35 +683,20 @@ pub(crate) fn session_candidates(
     Ok(out)
 }
 
+#[cfg(test)]
 pub(crate) fn session_has_episode_coverage(
     current: &CurrentFacts,
     source_instance_id: &SourceInstanceId,
     source_revision: &SourceRevision,
     source_sequence: u64,
 ) -> Result<bool, SessionEpisodeError> {
-    let mut by_obs = BTreeMap::new();
-    for (receipt, _) in current.source_receipts() {
-        if receipt.source_instance_id == *source_instance_id
-            && receipt.source_revision == *source_revision
-        {
-            by_obs.insert(receipt.source_observation_id, receipt.source_sequence);
-        }
-    }
-    if by_obs.is_empty() {
-        return Ok(false);
-    }
-    let episodes = current_non_superseded_episodes(current)?;
-    for episode in episodes.values() {
-        for obs_id in &episode.source_observation_refs {
-            if by_obs
-                .get(obs_id)
-                .is_some_and(|&seq| seq >= source_sequence)
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    Ok(
+        SessionEpisodeCoverageIndex::from_current(current)?.has_episode_coverage(
+            source_instance_id,
+            source_revision,
+            source_sequence,
+        ),
+    )
 }
 
 pub(crate) fn derive_session_buffer(
@@ -817,15 +904,12 @@ pub(crate) fn session_trigger_kind(
     None
 }
 
-pub(crate) fn session_quiet_delay(
+fn quiet_remaining_us(
     buffer: &SessionUncutBuffer,
     config: &SessionSegmentationConfig,
     now_us: i64,
-) -> Option<Duration> {
-    if buffer.boundary_messages.is_empty()
-        || buffer.is_final
-        || buffer.total_uncut_messages >= usize::from(config.batch_messages)
-    {
+) -> Option<i64> {
+    if buffer.boundary_messages.is_empty() || buffer.is_final {
         return None;
     }
     let quiet_us = i64::try_from(config.quiet_window.seconds())
@@ -833,8 +917,21 @@ pub(crate) fn session_quiet_delay(
         .and_then(|secs| secs.checked_mul(1_000_000))
         .unwrap_or(i64::MAX);
     let due_us = buffer.latest_recorded_at_us.saturating_add(quiet_us);
-    let remaining_us = due_us.saturating_sub(now_us);
-    (remaining_us > 0).then(|| Duration::from_micros(remaining_us as u64))
+    Some(due_us.saturating_sub(now_us))
+}
+
+#[cfg(test)]
+pub(crate) fn session_quiet_delay(
+    buffer: &SessionUncutBuffer,
+    config: &SessionSegmentationConfig,
+    now_us: i64,
+) -> Option<Duration> {
+    if buffer.total_uncut_messages >= usize::from(config.batch_messages) {
+        return None;
+    }
+    quiet_remaining_us(buffer, config, now_us)
+        .filter(|&remaining_us| remaining_us > 0)
+        .map(|remaining_us| Duration::from_micros(remaining_us as u64))
 }
 
 pub(crate) async fn session_slice_allowed(
@@ -2589,5 +2686,146 @@ mod tests {
         assert_eq!(t1, t1_again);
         assert_ne!(t1, t2);
         assert_ne!(w1, w2);
+    }
+
+    #[test]
+    fn covered_empty_batch_schedules_quiet_wake_and_plans_quiet_window_fallback() {
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let sid = "sess-batch-empty";
+        let src = "session-rollout:sess-batch-empty:sess-batch-empty";
+        let cfg = SessionSegmentationConfig {
+            batch_messages: 4,
+            quiet_window: evertrace_domain::config::DurationValue::from_seconds(180).unwrap(),
+            ..Default::default()
+        };
+        let config_hash = [7_u8; 32];
+        let mut rows = Vec::new();
+        for idx in 1_u64..=4 {
+            rows.extend(receipt_and_surface(
+                sid,
+                src,
+                idx,
+                idx,
+                Some(repo),
+                Some(wt),
+                ObservationRole::Message,
+                None,
+                &format!("ongoing work message {idx}"),
+                true,
+                None,
+            ));
+        }
+        let current = CurrentFacts::try_from(ProjectionSnapshot { frontier: 4, rows }).unwrap();
+        let candidates = session_candidates(&current, None, &cfg).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let buffer = &candidates[0];
+        let first_obs = buffer.items[0].obs_id;
+        let generation = buffer.max_journal_seq().max(1);
+        assert!(!buffer.is_final);
+        assert_eq!(buffer.latest_recorded_at_us, 4_000);
+
+        let batch_job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: job_idempotency_key(
+                sid,
+                first_obs,
+                SessionTriggerKind::BatchThreshold,
+            ),
+            target_revision: sid.to_owned(),
+            target_watermark: buffer.max_journal_seq(),
+            target_generation: generation,
+            kind: KIND.to_owned(),
+            algorithm_revision: KIND.to_owned(),
+            model_id: Some("test-model".to_owned()),
+            priority: 8,
+            state: JobStatus::Succeeded,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash,
+            budget: session_segmentation_budget(
+                &LlmConfig::default(),
+                Duration::from_secs(60),
+                true,
+            )
+            .unwrap(),
+            terminal: None,
+            lease_until_us: None,
+        };
+        let view_after_batch = RuntimeSchedulerView {
+            frontier: 4,
+            jobs: vec![batch_job.clone()],
+            dirty: Vec::new(),
+            outbox: Vec::new(),
+        };
+        let (_, covered_after_batch) = covered_session_jobs(&view_after_batch, config_hash);
+
+        // Before quiet_window elapses: BatchThreshold is covered, QuietWindow not yet due -> must schedule wake timer!
+        let before_quiet = 4_000 + 60_000_000;
+        assert_eq!(
+            select_trigger_for_buffer(buffer, &cfg, before_quiet, &covered_after_batch),
+            None
+        );
+        assert_eq!(
+            next_quiet_wake_delay(
+                &current,
+                &view_after_batch,
+                None,
+                &cfg,
+                config_hash,
+                before_quiet
+            )
+            .unwrap(),
+            Some(Duration::from_secs(120))
+        );
+
+        // Once quiet_window elapses: must fall back to QuietWindow and no longer report a positive wake delay.
+        let after_quiet = 4_000 + 180_000_000;
+        assert_eq!(
+            select_trigger_for_buffer(buffer, &cfg, after_quiet, &covered_after_batch),
+            Some(SessionTriggerKind::QuietWindow)
+        );
+        assert_eq!(
+            next_quiet_wake_delay(
+                &current,
+                &view_after_batch,
+                None,
+                &cfg,
+                config_hash,
+                after_quiet
+            )
+            .unwrap(),
+            None
+        );
+
+        // Once QuietWindow is also covered at the same generation: neither trigger nor wake delay fires.
+        let quiet_job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: job_idempotency_key(sid, first_obs, SessionTriggerKind::QuietWindow),
+            ..batch_job
+        };
+        let view_after_quiet = RuntimeSchedulerView {
+            frontier: 4,
+            jobs: vec![view_after_batch.jobs[0].clone(), quiet_job],
+            dirty: Vec::new(),
+            outbox: Vec::new(),
+        };
+        let (_, covered_after_quiet) = covered_session_jobs(&view_after_quiet, config_hash);
+        assert_eq!(
+            select_trigger_for_buffer(buffer, &cfg, after_quiet, &covered_after_quiet),
+            None
+        );
+        assert_eq!(
+            next_quiet_wake_delay(
+                &current,
+                &view_after_quiet,
+                None,
+                &cfg,
+                config_hash,
+                before_quiet
+            )
+            .unwrap(),
+            None
+        );
     }
 }

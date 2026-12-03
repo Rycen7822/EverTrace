@@ -2469,7 +2469,6 @@ impl BackgroundScheduler {
             }
         }
 
-        let claim_frontier = claimed_current.frontier();
         drop(claimed_current);
 
         let decision = if use_llm {
@@ -2486,6 +2485,8 @@ impl BackgroundScheduler {
                 .clamp(1, seg::BOUNDARY_MAX_OUTPUT_TOKENS);
             let wall = remaining.min(Duration::from_millis(job.budget.max_wall_time_ms));
             let repo_id = buffer.repository_id;
+            let job_ref = &job;
+            let cas_ref = cas.as_ref();
             let admission = || {
                 let obs = all_obs.clone();
                 async move {
@@ -2494,7 +2495,19 @@ impl BackgroundScheduler {
                         .project_current(true)
                         .await
                         .map_err(|_| crate::provider::ProviderError::Transport)?;
-                    if current.frontier() != claim_frontier {
+                    let lease_current =
+                        RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
+                            .is_ok_and(|view| view.jobs.iter().any(|cur| cur == job_ref));
+                    if !lease_current
+                        || !seg::job_target_is_current(
+                            &current,
+                            cas_ref,
+                            job_ref,
+                            &self.segmentation,
+                            job_ref.config_hash,
+                        )
+                        .unwrap_or(false)
+                    {
                         return Err(crate::provider::ProviderError::Disabled);
                     }
                     let report = self.report.read().await.clone();
@@ -2504,7 +2517,7 @@ impl BackgroundScheduler {
                         &current,
                         repo_id,
                         &obs,
-                        job.config_hash,
+                        job_ref.config_hash,
                     )
                     .await
                     .unwrap_or(false);
@@ -2515,28 +2528,45 @@ impl BackgroundScheduler {
                     }
                 }
             };
-            let started = std::time::Instant::now();
-            let first = tokio::time::timeout(
+            let result = tokio::time::timeout(
                 wall,
                 provider.detect_session_boundaries(&input, max_output, &admission),
             )
             .await;
-            let result = match first {
-                Ok(Err(crate::provider::ProviderError::Schema)) => {
-                    if let Some(left) = wall.checked_sub(started.elapsed()) {
-                        tokio::time::timeout(
-                            left,
-                            provider.detect_session_boundaries(&input, max_output, &admission),
-                        )
-                        .await
-                    } else {
-                        first
-                    }
-                }
-                other => other,
-            };
             match result {
                 Ok(Ok(detected)) => detected.decision,
+                Ok(Err(crate::provider::ProviderError::Disabled)) => {
+                    for _ in 0..16 {
+                        let snapshot = self
+                            .writer
+                            .project_current(true)
+                            .await
+                            .map_err(map_writer)?;
+                        let view = RuntimeSchedulerView::from_rows(
+                            snapshot.frontier(),
+                            snapshot.other_rows(),
+                        )
+                        .map_err(|_| BackgroundSchedulerError::Store)?;
+                        if !view.jobs.iter().any(|cur| cur == &job) {
+                            return Ok(BackgroundProgress::default());
+                        }
+                        let progress = self
+                            .finish_job(
+                                &job,
+                                snapshot.frontier(),
+                                JobTerminalOutcome::Failed,
+                                JobTerminalReason::StaleGeneration,
+                            )
+                            .await?;
+                        if !progress.retryable {
+                            return Ok(progress);
+                        }
+                    }
+                    return Ok(BackgroundProgress {
+                        completed: 0,
+                        retryable: true,
+                    });
+                }
                 Ok(Err(crate::provider::ProviderError::Schema)) => {
                     seg::deterministic_boundary_decision(&buffer, &self.segmentation)
                 }
@@ -3366,17 +3396,24 @@ impl BackgroundScheduler {
 
     async fn segmentation_for_wake(
         &self,
-    ) -> Result<evertrace_domain::config::SessionSegmentationConfig, BackgroundSchedulerError> {
+    ) -> Result<
+        (
+            evertrace_domain::config::SessionSegmentationConfig,
+            [u8; 32],
+        ),
+        BackgroundSchedulerError,
+    > {
         if let Some(config) = &self.config {
-            Ok(config
+            let admitted = config
                 .admit()
                 .await
-                .map_err(|_| BackgroundSchedulerError::Writer)?
-                .config()
-                .segmentation
-                .clone())
+                .map_err(|_| BackgroundSchedulerError::Writer)?;
+            Ok((admitted.config().segmentation.clone(), admitted.hash()))
         } else {
-            Ok(self.segmentation.clone())
+            Ok((
+                self.segmentation.clone(),
+                self.runtime.effective_config_hash,
+            ))
         }
     }
 
@@ -3396,12 +3433,14 @@ impl BackgroundScheduler {
             scan.2.then_some(scan.0)
         };
         let session_wake_at = if dreaming.idle_enabled && dreaming.max_llm_tasks_per_run != 0 {
-            let segmentation = self.segmentation_for_wake().await?;
+            let (segmentation, config_hash) = self.segmentation_for_wake().await?;
             let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
             crate::segmentation::session_episode::next_quiet_wake_delay(
                 snapshot,
+                view,
                 cas.as_ref(),
                 &segmentation,
+                config_hash,
                 now,
             )
             .map_err(|_| BackgroundSchedulerError::Store)?

@@ -403,6 +403,11 @@ impl SynthesisPlanner {
             current.frontier(),
             current.other_rows(),
         )?;
+        let session_coverage =
+            crate::segmentation::session_episode::SessionEpisodeCoverageIndex::from_current(
+                current,
+            )
+            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
         let mut output = Vec::new();
         for ((instance, revision), receipts) in groups {
             let mut unavailable = std::collections::BTreeSet::new();
@@ -423,23 +428,15 @@ impl SynthesisPlanner {
                     let matched = chunk
                         .iter()
                         .find(|receipt| receipt.source_observation_id == observation_id);
-                    let superseded_by_session_episode = match matched {
-                        Some(receipt) if receipt.target().is_some() => {
-                            crate::segmentation::session_episode::session_has_episode_coverage(
-                                current,
+                    let superseded_by_session_episode = matched
+                        .filter(|receipt| receipt.target().is_some())
+                        .is_some_and(|receipt| {
+                            session_coverage.has_episode_coverage(
                                 &instance,
                                 &revision,
                                 receipt.source_sequence,
-                            )
-                            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?
-                                || crate::segmentation::session_episode::session_episode_eligible(
-                                    current,
-                                    &receipt.source_session_ref,
-                                )
-                                .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?
-                        }
-                        _ => false,
-                    };
+                            ) || session_coverage.session_eligible(&receipt.source_session_ref)
+                        });
                     if matched.is_some_and(|receipt| receipt.target().is_none())
                         || superseded_by_session_episode
                         || suppression.source_refs_suppressed(std::slice::from_ref(reference))?
