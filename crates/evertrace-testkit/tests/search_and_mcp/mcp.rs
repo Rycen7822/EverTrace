@@ -1,9 +1,6 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
-use evertrace_capture::{
-    CaptureRecordInput, CaptureRuntime, DeviceKeyStore, RUNTIME_SNAPSHOT_VERSION, RecoveryGateMode,
-    RuntimeSnapshot,
-};
+use evertrace_capture::{CaptureRecordInput, CaptureRuntime, DeviceKeyStore, RuntimeSnapshot};
 use evertrace_codex::binding::{BINDING_PROTOCOL_REVISION, CanonicalBindingCall, PublicWorkspace};
 use evertrace_domain::{
     evidence::{
@@ -88,29 +85,7 @@ fn tool_input(call: &CanonicalBindingCall) -> McpToolInput {
 }
 
 fn runtime_snapshot(root: &Path) -> RuntimeSnapshot {
-    RuntimeSnapshot {
-        snapshot_version: RUNTIME_SNAPSHOT_VERSION,
-        generation: 1,
-        device_key_dir: root.join("keys"),
-        cas_dir: root.join("cas"),
-        spool_dir: root.join("spool"),
-        main_high_watermark_bytes: 2 << 20,
-        main_low_watermark_bytes: 64 << 10,
-        max_main_files: 16,
-        emergency_slots: 2,
-        effective_config_hash: [0x20; 32],
-        recovery_gate: RecoveryGateMode::Disabled,
-        recovery_adapter_manifest_id: None,
-        recovery_classifier_revision: 1,
-        recovery_socket_path: root.join("runtime/evertraced-v1.sock"),
-        recovery_preflight_timeout_ms: 250,
-        recovery_max_bundle_bytes: 4 << 20,
-        recovery_max_untracked_file_bytes: 1 << 20,
-        recovery_max_untracked_total_bytes: 2 << 20,
-        recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
-        recall_cue_adapter_manifest_id: None,
-        recall_cues: Vec::new(),
-    }
+    evertrace_testkit::harness::runtime_snapshot(root, [0x20; 32])
 }
 
 fn repository(id: RepositoryId, path: &str) -> RepositoryInstance {

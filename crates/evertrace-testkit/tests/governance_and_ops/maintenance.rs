@@ -7,8 +7,7 @@ use std::{
 
 use evertrace_capture::{
     CaptureOutcome, CaptureRecordInput, CaptureRuntime, CasError, CasStore, DeviceKeyStore,
-    DurableSpool, RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode, RecoveryGateMode, RuntimeSnapshot,
-    SpoolLimits, copy_exact_sha256_hex,
+    DurableSpool, RecallCueGateMode, RuntimeSnapshot, copy_exact_sha256_hex,
 };
 use evertrace_domain::{
     config::{DreamingConfig, EffectiveConfig, GlobalPromotionConfig, LlmConfig},
@@ -861,35 +860,9 @@ fn file_sha256(bytes: &[u8]) -> String {
 }
 
 fn runtime_snapshot(root: &Path) -> RuntimeSnapshot {
-    let limits = SpoolLimits {
-        high_watermark_bytes: 4 * 1024 * 1024,
-        low_watermark_bytes: 64 * 1024,
-        max_main_files: 16,
-        emergency_slots: 2,
-    };
-    RuntimeSnapshot {
-        snapshot_version: RUNTIME_SNAPSHOT_VERSION,
-        generation: 1,
-        device_key_dir: root.join("keys"),
-        cas_dir: root.join("cas"),
-        spool_dir: root.join("spool"),
-        main_high_watermark_bytes: limits.high_watermark_bytes,
-        main_low_watermark_bytes: limits.low_watermark_bytes,
-        max_main_files: limits.max_main_files,
-        emergency_slots: limits.emergency_slots,
-        recovery_gate: RecoveryGateMode::Disabled,
-        recovery_socket_path: root.join("runtime/evertraced-v1.sock"),
-        recovery_preflight_timeout_ms: 250,
-        effective_config_hash: CONFIG,
-        recovery_adapter_manifest_id: None,
-        recovery_classifier_revision: 1,
-        recovery_max_bundle_bytes: 4 << 20,
-        recovery_max_untracked_file_bytes: 1 << 20,
-        recovery_max_untracked_total_bytes: 2 << 20,
-        recall_cue_gate: RecallCueGateMode::Disabled,
-        recall_cue_adapter_manifest_id: None,
-        recall_cues: Vec::new(),
-    }
+    let mut snapshot = evertrace_testkit::harness::runtime_snapshot(root, CONFIG);
+    snapshot.main_high_watermark_bytes = 4 * 1024 * 1024;
+    snapshot
 }
 
 fn scheduler(
@@ -3445,7 +3418,7 @@ fn maintenance_fence_child() {
 fn assert_child_fence_busy(root: &Path, mode: &str) {
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("maintenance_fence_child")
+        .arg("governance_and_ops::maintenance::maintenance_fence_child")
         .arg("--nocapture")
         .env("EVERTRACE_S33_FENCE_CHILD_ROOT", root)
         .env("EVERTRACE_S33_FENCE_CHILD_MODE", mode)

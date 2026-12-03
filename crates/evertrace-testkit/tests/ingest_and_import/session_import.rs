@@ -1,6 +1,4 @@
-#[path = "../src/provider.rs"]
-#[allow(dead_code)]
-mod provider_stub;
+use evertrace_testkit::protocol as provider_stub;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -8,9 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use evertrace_capture::{
-    DeviceKeyStore, RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode, RecoveryGateMode, RuntimeSnapshot,
-};
+use evertrace_capture::{DeviceKeyStore, RuntimeSnapshot};
 use evertrace_domain::{ids::RequestId, semantic::ProposalStatus};
 use evertrace_engine::{
     SessionImportBudget, SessionImportWorker, open_writer,
@@ -35,41 +31,8 @@ async fn read_memories_batch(
     expected_frontier: Option<u64>,
     report: &Arc<RwLock<Option<evertrace_codex::CodexCapabilities>>>,
 ) -> evertrace_domain::query::MemoryMetadataPage {
-    match Box::pin(evertrace_engine::EngineService::read_metadata_batch(
-        writer.clone(),
-        Box::new(evertrace_domain::query::MetadataBatchQuery {
-            expected_frontier,
-            expected_data_identity: None,
-            items: vec![evertrace_domain::query::MetadataReadQuery::Memories {
-                query: Box::new(evertrace_domain::query::MemoryBrowseQuery {
-                    selection: evertrace_domain::query::MemoryScopeSelection::All,
-                    include_global: false,
-                    kind: evertrace_domain::query::MemoryReadingKind::All,
-                    order: evertrace_domain::query::MemoryBrowseOrder::RecordedNewest,
-                    epistemic_status: None,
-                    authority: None,
-                    atom_lifecycle: None,
-                    time_range: None,
-                }),
-                after: None,
-                limit: 32,
-            }],
-        }),
-        CONFIG,
-        &evertrace_domain::config::LlmConfig::default(),
-        Arc::clone(report),
-    ))
-    .await
-    .unwrap()
-    {
-        evertrace_domain::query::MetadataReadOutcome::Page(batch) => {
-            match batch.items.into_iter().next().unwrap() {
-                evertrace_domain::query::MetadataReadPage::Memories { page } => *page,
-                _ => panic!("memories page"),
-            }
-        }
-        other => panic!("expected memories page, got {other:?}"),
-    }
+    evertrace_testkit::governance::read_memories_batch(writer, expected_frontier, CONFIG, report)
+        .await
 }
 
 fn source_observation_deadline() -> Instant {
@@ -77,84 +40,37 @@ fn source_observation_deadline() -> Instant {
 }
 
 fn runtime(root: &std::path::Path) -> RuntimeSnapshot {
-    let snapshot = RuntimeSnapshot {
-        snapshot_version: RUNTIME_SNAPSHOT_VERSION,
-        generation: 1,
-        device_key_dir: root.join("keys"),
-        cas_dir: root.join("cas"),
-        spool_dir: root.join("spool"),
-        main_high_watermark_bytes: 2 * 1024 * 1024,
-        main_low_watermark_bytes: 64 * 1024,
-        max_main_files: 16,
-        emergency_slots: 2,
-        recovery_gate: RecoveryGateMode::Disabled,
-        recovery_socket_path: root.join("runtime/evertraced-v1.sock"),
-        recovery_preflight_timeout_ms: 250,
-        effective_config_hash: CONFIG,
-        recovery_adapter_manifest_id: None,
-        recovery_classifier_revision: 1,
-        recovery_max_bundle_bytes: 4 << 20,
-        recovery_max_untracked_file_bytes: 1 << 20,
-        recovery_max_untracked_total_bytes: 2 << 20,
-        recall_cue_gate: RecallCueGateMode::Disabled,
-        recall_cue_adapter_manifest_id: None,
-        recall_cues: Vec::new(),
-    };
-    if !snapshot.spool_dir.exists() {
-        let _ = evertrace_capture::DurableSpool::open(
-            snapshot.spool_dir.clone(),
-            snapshot.spool_limits().unwrap(),
-        );
-    }
-    snapshot
+    evertrace_testkit::harness::runtime_snapshot_with_spool(root, CONFIG)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_messages_use_normal_synthesis_and_mcp_without_work_objects() {
-    Box::pin(imported_messages_scenario(false, false, None, false)).await;
+    imported_messages_scenario(false, false, None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_methods_use_scheduler_and_cross_session_mcp_without_work_objects() {
-    Box::pin(imported_messages_scenario(true, false, None, false)).await;
+    imported_messages_scenario(true, false, None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_method_terminal_status_excludes_stale_references() {
-    Box::pin(imported_messages_scenario(true, true, None, false)).await;
+    imported_messages_scenario(true, true, None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_method_inflight_source_revocation_discards_result() {
-    Box::pin(imported_messages_scenario(
-        true,
-        false,
-        Some(InflightInterruption::Revoke),
-        false,
-    ))
-    .await;
+    imported_messages_scenario(true, false, Some(InflightInterruption::Revoke), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_method_inflight_repository_purge_discards_result() {
-    Box::pin(imported_messages_scenario(
-        true,
-        false,
-        Some(InflightInterruption::Purge),
-        false,
-    ))
-    .await;
+    imported_messages_scenario(true, false, Some(InflightInterruption::Purge), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_method_inflight_shutdown_drains_without_success() {
-    Box::pin(imported_messages_scenario(
-        true,
-        false,
-        Some(InflightInterruption::Shutdown),
-        false,
-    ))
-    .await;
+    imported_messages_scenario(true, false, Some(InflightInterruption::Shutdown), false).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,7 +82,7 @@ enum InflightInterruption {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_method_independent_append_remains_live_after_first_proposal() {
-    Box::pin(imported_messages_scenario(true, false, None, true)).await;
+    imported_messages_scenario(true, false, None, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -527,7 +443,7 @@ async fn imported_messages_scenario(
         );
         tokio::spawn(async move {
             for (id, revision) in expected {
-                let result = Box::pin(read(
+                let result = read(
                     &mcp,
                     &binding,
                     &report,
@@ -535,7 +451,7 @@ async fn imported_messages_scenario(
                     &session,
                     evertrace_engine::McpServiceAction::Get,
                     id,
-                ))
+                )
                 .await;
                 assert!(
                     result
@@ -544,7 +460,7 @@ async fn imported_messages_scenario(
                         .any(|item| item.object_revision_ref.as_ref() == Some(&revision))
                 );
             }
-            let result = Box::pin(read(
+            let result = read(
                 &mcp,
                 &binding,
                 &report,
@@ -552,7 +468,7 @@ async fn imported_messages_scenario(
                 &session,
                 evertrace_engine::McpServiceAction::Search,
                 "Saffron".into(),
-            ))
+            )
             .await;
             assert!(result.items.iter().any(|item| {
                 item.text
@@ -777,7 +693,7 @@ async fn imported_messages_scenario(
         .unwrap();
     drop(snapshot);
     if method {
-        Box::pin(async move {
+        async move {
         let content = serde_json::json!({"title":"Marigold journal acknowledgement recovery","summary":"A reusable hypothesis for recovering ambiguous journal acknowledgements; effectiveness remains unverified.","procedure_kind":"diagnostic",
             "when":{"goals":["Recover an ambiguous commit acknowledgement"],"targets":["repository journal"],"signals":["acknowledgement lost"],"stage":"recover","requires":["Original command identity and payload are available"],"excludes":["Changed command payload"]},
             "applicability_expr":{"op":"exists","field":"failure_signature"},"avoid_expr":{"op":"eq","field":"phase","value":{"kind":"text","value":"unknown"}},"completion_expr":{"op":"eq","field":"verifier_state","value":{"kind":"text","value":"passed"}},
@@ -799,7 +715,7 @@ async fn imported_messages_scenario(
         if let Some(release) = release {
             if interruption == Some(InflightInterruption::Shutdown) {
                 // Shutdown drives scheduler.run, a separate lifecycle from run_once.
-                Box::pin(async move {
+                async move {
                 let (_wake, wake) = tokio::sync::watch::channel(0);
                 let (stop, stopping) = tokio::sync::watch::channel(false);
                 let running = tokio::spawn(scheduler.clone().run(wake, stopping));
@@ -816,29 +732,57 @@ async fn imported_messages_scenario(
                 drop(scheduler); drop(worker); drop(admin); drop(catalog);
                 writer.shutdown().await.unwrap();
                 task.await.unwrap().unwrap();
-                }).await;
+                }.await;
                 return;
             }
-            let mut running = Box::pin(scheduler.run_once());
-            tokio::select! {
-                _ = stub.wait_received() => {},
-                result = &mut running => panic!("producer finished before provider gate: {result:?}"),
+            {
+                let running = scheduler.run_once();
+                tokio::pin!(running);
+                tokio::select! {
+                    _ = stub.wait_received() => {},
+                    result = &mut running => panic!("producer finished before provider gate: {result:?}"),
+                }
+                if interruption == Some(InflightInterruption::Purge) {
+                    let claimed = writer.project().await.unwrap();
+                    let current =
+                        evertrace_store::repository::RepositoryCurrentView::from_snapshot(&claimed)
+                            .unwrap();
+                    let preview = evertrace_store::projections::repository_scope_purge_preview(
+                        &claimed,
+                        repository,
+                        current.repositories[&repository].repository_revision,
+                    )
+                    .unwrap();
+                    assert!(preview.blockers.is_empty());
+                    let command = evertrace_engine::purge::pending_repository_purge_command(
+                        RequestId::new_v7(),
+                        &preview,
+                        preview.deletion_generation,
+                        observed_at_us + 5,
+                        claimed.frontier,
+                        CONFIG,
+                    )
+                    .unwrap();
+                    assert!(command.events().iter().any(|event| matches!(&event.payload,
+                        JournalPayload::JobState(job) if job.kind == "procedure_review_v1" && job.state == JobStatus::Failed && job.lease_until_us.is_none())));
+                    writer
+                        .commit_if_frontier(command, observed_at_us + 5, claimed.frontier)
+                        .await
+                        .unwrap();
+                } else {
+                    admin
+                        .handle(
+                            RequestId::new_v7(),
+                            session,
+                            SessionImportAdminAction::RevokeAccess,
+                            10,
+                        )
+                        .await
+                        .unwrap();
+                }
+                release.send(()).unwrap();
+                running.await.unwrap();
             }
-            if interruption == Some(InflightInterruption::Purge) {
-                let claimed = writer.project().await.unwrap();
-                let current = evertrace_store::repository::RepositoryCurrentView::from_snapshot(&claimed).unwrap();
-                let preview = evertrace_store::projections::repository_scope_purge_preview(&claimed, repository, current.repositories[&repository].repository_revision).unwrap();
-                assert!(preview.blockers.is_empty());
-                let command = evertrace_engine::purge::pending_repository_purge_command(RequestId::new_v7(), &preview,
-                    preview.deletion_generation, observed_at_us + 5, claimed.frontier, CONFIG).unwrap();
-                assert!(command.events().iter().any(|event| matches!(&event.payload,
-                    JournalPayload::JobState(job) if job.kind == "procedure_review_v1" && job.state == JobStatus::Failed && job.lease_until_us.is_none())));
-                writer.commit_if_frontier(command, observed_at_us + 5, claimed.frontier).await.unwrap();
-            } else {
-                admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::RevokeAccess, 10).await.unwrap();
-            }
-            release.send(()).unwrap();
-            running.await.unwrap();
             assert!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals.is_empty());
             let request = stub.finish().await;
             assert!(String::from_utf8_lossy(&request).contains("Extract at most one nontrivial reusable method"));
@@ -847,7 +791,7 @@ async fn imported_messages_scenario(
             assert!(SemanticCurrentView::from_snapshot(&open_writer(&data).await.unwrap().project().await.unwrap()).unwrap().proposals.is_empty());
             return;
         }
-        Box::pin(scheduler.run_once()).await.unwrap();
+        scheduler.run_once().await.unwrap();
         let snapshot = writer.project().await.unwrap();
         let proposals = SemanticCurrentView::from_snapshot(&snapshot).unwrap();
         assert_eq!(proposals.proposals.len(), 1, "{:?}", evertrace_store::RuntimeSchedulerView::from_snapshot(&snapshot).unwrap().jobs);
@@ -857,7 +801,7 @@ async fn imported_messages_scenario(
         assert!(!snapshot.data_rows().any(|row| matches!(row.object_kind.as_deref(), Some("task" | "work_episode" | "procedure_revision" | "semantic_digest" | "procedure_usage"))));
         let requests = stub.finish_all().await;
         assert_eq!(requests.len(), 2);
-        Box::pin(scheduler.run_once()).await.unwrap();
+        scheduler.run_once().await.unwrap();
         let binding = evertrace_engine::McpBindingAuthority::new(DeviceKeyStore::new(temp.path().join("keys")).load_or_create().unwrap());
         let mcp = evertrace_engine::McpActionService::open(binding.clone(), &data, writer.clone(), runtime(temp.path())).await.unwrap()
             .with_session_report(Arc::clone(&report));
@@ -892,19 +836,19 @@ async fn imported_messages_scenario(
             let input = if action == evertrace_engine::McpServiceAction::Search { "Marigold".into() } else { proposal.proposal_id.to_string() };
             let grant = binding.issue_with_report(evertrace_engine::McpBindingIssue { session_id: cross_session.into(), turn_id: "other".into(), tool_use_id: "other".into(), agent_id: None,
                 action: if action == evertrace_engine::McpServiceAction::Search { "search" } else { "get" }.into(), workspace: other_scope.clone(), input: input.clone(), refs: vec![], launcher_protocol_revision: 1 }, Some(Arc::new(report_value.clone()))).unwrap();
-            let result = Box::pin(mcp.handle("method-other-repository", evertrace_engine::McpServiceRequest { request_id: RequestId::new_v7(), action,
-                workspace: grant.bound_workspace, input, refs: vec![], client_cwd: workspace.to_str().unwrap().into() })).await.unwrap();
+            let result = mcp.handle("method-other-repository", evertrace_engine::McpServiceRequest { request_id: RequestId::new_v7(), action,
+                workspace: grant.bound_workspace, input, refs: vec![], client_cwd: workspace.to_str().unwrap().into() }).await.unwrap();
             assert!(result.items.iter().all(|item| item.object_ref != Some(proposal.proposal_id.to_string())));
         }
         if independent {
-            Box::pin(async move {
-            Box::pin(async {
+            async move {
+            async {
                 let appendix = serde_json::json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"independent","item":{"type":"UserMessage","id":"independent-method","content":[{"type":"text","text":"Saffron cache replacement method: when rebuilding a repository cache, preserve the live cache while writing the complete replacement into a sibling temporary directory. Validate its manifest and every referenced entry before one atomic rename. Abort on a missing entry; afterward reopen the live cache and compare its manifest against the replacement. This is a reusable suggested method, not proof of successful execution.","text_elements":[]}]},"completed_at_ms":1788998402000i64}});
                 writeln!(fs::OpenOptions::new().append(true).open(&transcript).unwrap(), "{appendix}").unwrap();
                 catalog.refresh(&report_value).await.unwrap();
                 admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::QueueImport, 10).await.unwrap();
                 for _ in 0..4 {
-                    if Box::pin(worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16, max_work_time: Duration::from_millis(250) })).await.unwrap().completed { break; }
+                    if worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16, max_work_time: Duration::from_millis(250) }).await.unwrap().completed { break; }
                 }
                 let snapshot = writer.project().await.unwrap();
                 let reference = snapshot.data_rows().filter_map(|row| {
@@ -939,12 +883,12 @@ async fn imported_messages_scenario(
                 assert_eq!(requests.iter().filter(|request| String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")).count(), 1);
                 assert_eq!(requests.iter().filter(|request| String::from_utf8_lossy(request).contains("Review one Procedure")).count(), 1);
                 let expected = view.proposals.values().map(|proposal| (proposal.proposal_id.to_string(), proposal.proposal_revision_id.to_string())).collect::<Vec<_>>();
-                Box::pin(read_methods(&mcp, &binding, &report_value, &workspace, cross_session, &expected)).await;
+                read_methods(&mcp, &binding, &report_value, &workspace, cross_session, &expected).await;
                 let jobs_before = evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap().jobs;
-                Box::pin(runner.run_once()).await.unwrap();
+                runner.run_once().await.unwrap();
                 assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals, view.proposals);
                 assert_eq!(evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap().jobs, jobs_before);
-            }).await;
+            }.await;
             drop(mcp); drop(scheduler); drop(worker); drop(admin); drop(catalog); drop(writer);
             task.await.unwrap().unwrap();
             let (writer, task) = spawn_writer(open_writer(&data).await.unwrap(), 32).unwrap();
@@ -952,15 +896,15 @@ async fn imported_messages_scenario(
             let worker = SessionImportWorker::new(writer.clone(), runtime(temp.path()), Arc::clone(&report)).unwrap();
             let runner = BackgroundScheduler::new(writer.clone(), catalog, worker, Arc::clone(&report), runtime(temp.path()), SynthesisPlanner::new(llm), dreaming);
             let before = writer.project().await.unwrap();
-            Box::pin(runner.run_once()).await.unwrap();
+            runner.run_once().await.unwrap();
             let after = writer.project().await.unwrap();
             assert_eq!(SemanticCurrentView::from_snapshot(&after).unwrap().proposals.len(), 2);
             assert_eq!(evertrace_store::RuntimeSchedulerView::from_snapshot(&before).unwrap().jobs, evertrace_store::RuntimeSchedulerView::from_snapshot(&after).unwrap().jobs);
             drop(runner); drop(writer); task.await.unwrap().unwrap();
-            }).await;
+            }.await;
             return;
         }
-        Box::pin(async {
+        async {
         let jobs_before_tool = evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap()
             .jobs.into_iter().filter(|job| job.kind == "procedure_review_v1").count();
         let tool = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"method-tool-1","output":"A tool result is not a new method-review message"}});
@@ -968,14 +912,14 @@ async fn imported_messages_scenario(
         catalog.refresh(&report_value).await.unwrap();
         admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::QueueImport, 10).await.unwrap();
         for _ in 0..4 {
-            if Box::pin(worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16,
-                max_work_time: Duration::from_millis(250) })).await.unwrap().completed { break; }
+            if worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16,
+                max_work_time: Duration::from_millis(250) }).await.unwrap().completed { break; }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        Box::pin(scheduler.run_once()).await.unwrap();
+        scheduler.run_once().await.unwrap();
         assert_eq!(evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap()
             .jobs.into_iter().filter(|job| job.kind == "procedure_review_v1").count(), jobs_before_tool);
-        }).await;
+        }.await;
         // A new, related source message triggers the existing review consumer;
         // the producer's own proposal and repeated idle ticks did not.
         let appendix = serde_json::json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"next","item":{"type":"UserMessage","id":"user-2","content":[{"type":"text","text":"Marigold refinement: before counting commits during acknowledgement recovery, wait for the authoritative journal read to finish; a partial read cannot establish absence.","text_elements":[]}]},"completed_at_ms":1788998402000i64}});
@@ -983,8 +927,8 @@ async fn imported_messages_scenario(
         catalog.refresh(&report_value).await.unwrap();
         admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::QueueImport, 10).await.unwrap();
         for _ in 0..4 {
-            if Box::pin(worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16,
-                max_work_time: Duration::from_millis(250) })).await.unwrap().completed { break; }
+            if worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16,
+                max_work_time: Duration::from_millis(250) }).await.unwrap().completed { break; }
         }
         let mut revised = content.clone();
         revised["summary"] = serde_json::json!("Marigold ambiguous acknowledgement recovery requires a complete authoritative read before treating a command as absent; effectiveness unverified.");
@@ -996,7 +940,7 @@ async fn imported_messages_scenario(
         let reviewer = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report),
             runtime(temp.path()), SynthesisPlanner::new(review_llm.clone()), dreaming.clone());
         tokio::time::sleep(Duration::from_secs(1)).await;
-        Box::pin(reviewer.run_once()).await.unwrap();
+        reviewer.run_once().await.unwrap();
         let reviewed = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
         assert_eq!(reviewed.proposals.len(), 1);
         let successor = reviewed.proposals[&proposal.proposal_id].clone();
@@ -1011,7 +955,7 @@ async fn imported_messages_scenario(
             .contains("Review one Procedure")).count(), 1);
         assert!(review_requests.iter().all(|request| !String::from_utf8_lossy(request)
             .contains("A tool result is not a new method-review message")));
-        Box::pin(reviewer.run_once()).await.unwrap();
+        reviewer.run_once().await.unwrap();
         assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals[&proposal.proposal_id], successor);
         drop(reviewer);
         drop(mcp); drop(scheduler); drop(worker); drop(admin); drop(catalog); drop(writer);
@@ -1021,7 +965,7 @@ async fn imported_messages_scenario(
         let worker = SessionImportWorker::new(writer.clone(), runtime(temp.path()), Arc::clone(&report)).unwrap();
         let off = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report), runtime(temp.path()),
             SynthesisPlanner::new(LlmConfig { enabled: false, ..review_llm }), dreaming);
-        Box::pin(off.run_once()).await.unwrap();
+        off.run_once().await.unwrap();
         assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals[&proposal.proposal_id], successor);
         let mcp = evertrace_engine::McpActionService::open(binding.clone(), &data, writer.clone(), runtime(temp.path())).await.unwrap().with_session_report(Arc::clone(&report));
         let result = read(&mcp, &binding, &report_value, &workspace, cross_session, evertrace_engine::McpServiceAction::Get, proposal.proposal_id.to_string()).await;
@@ -1048,7 +992,7 @@ async fn imported_messages_scenario(
         }
         drop(mcp); drop(off); drop(worker); drop(admin); drop(catalog); drop(writer);
         task.await.unwrap().unwrap();
-        }).await;
+        }.await;
         return;
     }
     let application = evertrace_engine::provider::ProviderSemanticApplication {
@@ -1089,7 +1033,7 @@ async fn imported_messages_scenario(
         dreaming.clone(),
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
-    Box::pin(scheduler.run_once()).await.unwrap();
+    scheduler.run_once().await.unwrap();
     let failed_snapshot = writer.project().await.unwrap();
     let failed = evertrace_store::RuntimeSchedulerView::from_snapshot(&failed_snapshot)
         .unwrap()
@@ -1105,7 +1049,7 @@ async fn imported_messages_scenario(
             .any(|row| row.object_kind.as_deref() == Some("semantic_digest"))
     );
     drop(failed_snapshot);
-    Box::pin(scheduler.run_once()).await.unwrap();
+    scheduler.run_once().await.unwrap();
     assert_eq!(
         evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap())
             .unwrap()
@@ -1117,7 +1061,7 @@ async fn imported_messages_scenario(
     );
     // The same provider/config and immutable job recover after real backoff.
     tokio::time::sleep(Duration::from_secs(5)).await;
-    Box::pin(scheduler.run_once()).await.unwrap();
+    scheduler.run_once().await.unwrap();
     let snapshot = writer.project().await.unwrap();
     let source_jobs = evertrace_store::RuntimeSchedulerView::from_snapshot(&snapshot)
         .unwrap()
@@ -1199,7 +1143,7 @@ async fn imported_messages_scenario(
         input["source_target"]["source_revision"],
         receipt.source_revision.as_str()
     );
-    let memories = Box::pin(read_memories_batch(&writer, None, &report)).await;
+    let memories = read_memories_batch(&writer, None, &report).await;
     assert!(memories.records.iter().any(|item| {
         item["object_kind"] == "semantic_digest"
             && item["object_id"] == digest.semantic_digest_id.to_string()
@@ -1289,7 +1233,7 @@ async fn imported_messages_scenario(
         .items
         .is_empty()
     );
-    Box::pin(scheduler.run_once()).await.unwrap();
+    scheduler.run_once().await.unwrap();
     let final_snapshot = writer.project().await.unwrap();
     assert_eq!(
         final_snapshot
@@ -1393,7 +1337,7 @@ async fn imported_messages_scenario(
         dreaming.clone(),
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
-    Box::pin(disabled.run_once()).await.unwrap();
+    disabled.run_once().await.unwrap();
     assert_eq!(
         writer
             .project()
@@ -1438,7 +1382,7 @@ async fn imported_messages_scenario(
     );
     let running = tokio::spawn({
         let scheduler = second_scheduler.clone();
-        async move { Box::pin(scheduler.run_once()).await }
+        async move { scheduler.run_once().await }
     });
     tokio::time::timeout(Duration::from_secs(5), second_stub.wait_received())
         .await
@@ -1537,7 +1481,7 @@ async fn imported_messages_scenario(
         2
     );
     // Keep this added lifecycle phase off the shared scenario's debug poll stack.
-    Box::pin(async {
+    async {
     let third = writer.project().await.unwrap().data_rows().filter_map(|row| {
         match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
             JournalPayload::SourceReceiptRecorded(value) if value.observation_role == ObservationRole::Message
@@ -1552,7 +1496,7 @@ async fn imported_messages_scenario(
     let third_scheduler = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report), runtime(temp.path()),
         SynthesisPlanner::new(LlmConfig { base_url: ValidatedBaseUrl::parse(&third_stub.base_url).unwrap(), ..llm.clone() }), dreaming.clone());
     tokio::time::sleep(Duration::from_secs(1)).await;
-    Box::pin(third_scheduler.run_once()).await.unwrap();
+    third_scheduler.run_once().await.unwrap();
     third_stub.finish().await;
     let successful = writer.project().await.unwrap().data_rows().filter_map(|row| {
         match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
@@ -1564,7 +1508,7 @@ async fn imported_messages_scenario(
     assert_eq!(successful.iter().filter(|value| value.to_watermark == second.source_sequence).count(), 1);
     assert!(successful.iter().any(|value| value.selected_direct_refs == vec![third.source_observation_id.to_string()]));
     drop(third_scheduler);
-    }).await;
+    }.await;
     drop((disabled, second_scheduler, catalog, worker));
     drop((scheduler, mcp));
     writer.shutdown().await.unwrap();
@@ -1613,8 +1557,8 @@ async fn imported_messages_scenario(
         }),
         dreaming.clone(),
     );
-    Box::pin(restarted.run_once()).await.unwrap();
-    Box::pin(restarted.run_once()).await.unwrap();
+    restarted.run_once().await.unwrap();
+    restarted.run_once().await.unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
@@ -1720,7 +1664,7 @@ async fn imported_messages_scenario(
     mixed.sort();
     let current = CurrentFacts::try_from(rewritten_snapshot.clone()).unwrap();
     assert!(
-        Box::pin(SynthesisPlanner::new(llm.clone())
+        SynthesisPlanner::new(llm.clone())
             .execute(evertrace_engine::jobs::SynthesisRequest {
                 current: &current,
                 target: evertrace_engine::jobs::SynthesisTarget::Source {
@@ -1739,7 +1683,7 @@ async fn imported_messages_scenario(
                 occurred_at_us: observed_at_us + 2,
                 algorithm_revision: "semantic_synthesis_v1".into(),
                 effective_config_hash: CONFIG,
-            }))
+            })
             .await
             .is_err()
     );
@@ -1767,7 +1711,7 @@ async fn imported_messages_scenario(
     tokio::time::sleep(Duration::from_secs(1)).await;
     let running = tokio::spawn({
         let scheduler = revoking.clone();
-        async move { Box::pin(scheduler.run_once()).await }
+        async move { scheduler.run_once().await }
     });
     tokio::time::timeout(Duration::from_secs(5), revoked_stub.wait_received())
         .await
@@ -1844,7 +1788,7 @@ async fn imported_messages_scenario(
         SynthesisPlanner::new(llm.clone()),
         dreaming.clone(),
     );
-    Box::pin(quiet.run_once()).await.unwrap();
+    quiet.run_once().await.unwrap();
     assert!(
         read(
             &mcp,
@@ -1960,7 +1904,7 @@ async fn imported_messages_scenario(
     tokio::time::sleep(Duration::from_secs(1)).await;
     let running = tokio::spawn({
         let scheduler = purging.clone();
-        async move { Box::pin(scheduler.run_once()).await }
+        async move { scheduler.run_once().await }
     });
     tokio::time::timeout(Duration::from_secs(5), purged_stub.wait_received())
         .await
@@ -1991,7 +1935,7 @@ async fn imported_messages_scenario(
         .unwrap();
     let pending = writer.project().await.expect("purge pending projection");
     evertrace_store::RuntimeSchedulerView::from_snapshot(&pending).expect("purge pending jobs");
-    let memories = Box::pin(read_memories_batch(&writer, Some(pending.frontier), &report)).await;
+    let memories = read_memories_batch(&writer, Some(pending.frontier), &report).await;
     assert!(
         !memories
             .records
@@ -3590,7 +3534,7 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
             .all(|source| source.access_decision
                 == Some(evertrace_store::SessionAccessDecision::Revoked))
     );
-    let sources = match Box::pin(evertrace_engine::EngineService::read_metadata_batch(
+    let sources = match evertrace_engine::EngineService::read_metadata_batch(
         handle.clone(),
         Box::new(evertrace_domain::query::MetadataBatchQuery {
             expected_frontier: Some(projected.frontier),
@@ -3609,7 +3553,7 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
         CONFIG,
         &evertrace_domain::config::LlmConfig::default(),
         Arc::new(RwLock::new(None)),
-    ))
+    )
     .await
     .unwrap()
     {
@@ -4453,11 +4397,11 @@ async fn direct_source_replacement_observation_does_not_inherit_historical_scope
 
 #[tokio::test]
 async fn source_start_boundary_is_the_catalog_resolution_input() {
-    Box::pin(source_start_boundary_is_the_catalog_resolution_input_body()).await;
+    source_start_boundary_is_the_catalog_resolution_input_body().await;
 }
 
 async fn source_start_boundary_is_the_catalog_resolution_input_body() {
-    Box::pin(async move {
+    async move {
     use evertrace_domain::config::{ConfigFile, EffectiveConfig, LlmConfig, ValidatedBaseUrl};
     use evertrace_domain::evidence::ObservationRole;
     use evertrace_engine::{
@@ -6131,7 +6075,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert!(still_unknown.current.metadata.resolved_worktree_instance_id.is_none());
     // Archived-read trust is not permission to read unapproved source bytes.
     // A closed origin must retain an unknown fence until historical approval.
-    let unapproved_preflight = Box::pin(worker.process_checkpoint(&revoke_source, budget))
+    let unapproved_preflight = worker.process_checkpoint(&revoke_source, budget)
         .await
         .unwrap();
     assert_eq!(unapproved_preflight.records, 0);
@@ -6848,6 +6792,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     })
     .await
     .unwrap();
-    })
+    }
     .await;
 }

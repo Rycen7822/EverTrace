@@ -683,7 +683,17 @@ async fn clean_scopes_flow_through_barrier_into_exact_protected_cas_payloads() {
             observed_exclusive_busy,
             "Recovery CAS production must exclude physical purge"
         );
-        drop(MaintenanceFence::open(&data).unwrap().exclusive().unwrap());
+        let fence_deadline = std::time::Instant::now() + Duration::from_millis(200);
+        let exclusive = loop {
+            match MaintenanceFence::open(&data).unwrap().exclusive() {
+                Ok(guard) => break guard,
+                Err(CasError::LockBusy) if std::time::Instant::now() < fence_deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(error) => panic!("expected released maintenance fence, got {error:?}"),
+            }
+        };
+        drop(exclusive);
         assert_eq!(ack.status, RecoveryRequestStatus::Complete);
         let current = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
         let bundle = &current.state.bundles[&ack.recovery_bundle_id.unwrap()];

@@ -318,7 +318,7 @@ fn ordinary_reader_preserves_complete_frames_and_torn_tail_across_interruption()
     let interrupted = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "ordinary_reader_preserves_complete_frames_and_torn_tail_across_interruption",
+            "ingest_and_import::spool_hook::ordinary_reader_preserves_complete_frames_and_torn_tail_across_interruption",
             "--test-threads=1",
         ])
         .env("EVERTRACE_TEST_SPOOL_INTERRUPTION_ROOT", &root)

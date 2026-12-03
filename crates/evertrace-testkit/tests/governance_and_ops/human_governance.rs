@@ -1,9 +1,6 @@
 use std::{collections::BTreeSet, path::Path};
 
-use evertrace_capture::{
-    DeviceKeyStore, RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode, RecoveryGateMode, RuntimeSnapshot,
-    SpoolLimits,
-};
+use evertrace_capture::{DeviceKeyStore, RuntimeSnapshot};
 use evertrace_domain::{
     config::{GlobalPromotionConfig, PromotionLevel},
     evidence::{
@@ -58,35 +55,7 @@ use tempfile::TempDir;
 const CONFIG: [u8; 32] = [31; 32];
 
 fn runtime_snapshot(root: &Path) -> RuntimeSnapshot {
-    let limits = SpoolLimits {
-        high_watermark_bytes: 2 * 1024 * 1024,
-        low_watermark_bytes: 64 * 1024,
-        max_main_files: 16,
-        emergency_slots: 2,
-    };
-    RuntimeSnapshot {
-        snapshot_version: RUNTIME_SNAPSHOT_VERSION,
-        generation: 1,
-        device_key_dir: root.join("keys"),
-        cas_dir: root.join("cas"),
-        spool_dir: root.join("spool"),
-        main_high_watermark_bytes: limits.high_watermark_bytes,
-        main_low_watermark_bytes: limits.low_watermark_bytes,
-        max_main_files: limits.max_main_files,
-        emergency_slots: limits.emergency_slots,
-        recovery_gate: RecoveryGateMode::Disabled,
-        recovery_socket_path: root.join("runtime/evertraced-v1.sock"),
-        recovery_preflight_timeout_ms: 250,
-        effective_config_hash: CONFIG,
-        recovery_adapter_manifest_id: None,
-        recovery_classifier_revision: 1,
-        recovery_max_bundle_bytes: 4 << 20,
-        recovery_max_untracked_file_bytes: 1 << 20,
-        recovery_max_untracked_total_bytes: 2 << 20,
-        recall_cue_gate: RecallCueGateMode::Disabled,
-        recall_cue_adapter_manifest_id: None,
-        recall_cues: Vec::new(),
-    }
+    evertrace_testkit::harness::runtime_snapshot(root, CONFIG)
 }
 
 fn interrupted_capture_pair(
@@ -878,16 +847,17 @@ async fn protected_archive_export(
     )
     .unwrap();
     for _ in 0..8 {
-        let progress = Box::pin(worker.process_checkpoint(
-            &source,
-            evertrace_engine::SessionImportBudget {
-                max_bytes: 256 * 1024,
-                max_records: 16,
-                max_work_time: std::time::Duration::from_millis(250),
-            },
-        ))
-        .await
-        .unwrap();
+        let progress = worker
+            .process_checkpoint(
+                &source,
+                evertrace_engine::SessionImportBudget {
+                    max_bytes: 256 * 1024,
+                    max_records: 16,
+                    max_work_time: std::time::Duration::from_millis(250),
+                },
+            )
+            .await
+            .unwrap();
         if progress.completed {
             break;
         }
@@ -1224,12 +1194,12 @@ async fn protected_source_export_survives_deleted_original_and_rejects_revocatio
         None,
     )
     .unwrap();
-    Box::pin(protected_archive_export(
+    protected_archive_export(
         root.path(),
         &transcript,
         std::sync::Arc::new(tokio::sync::RwLock::new(Some(report))),
         session,
-    ))
+    )
     .await;
 }
 

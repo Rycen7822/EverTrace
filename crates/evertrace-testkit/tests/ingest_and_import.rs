@@ -1,0 +1,11 @@
+#![forbid(unsafe_code)]
+
+mod ingest_and_import {
+    mod capture_receipt;
+    mod evidence_ingest;
+    mod host_probe;
+    mod occurrence_operation;
+    mod repository_worktree;
+    mod session_import;
+    mod spool_hook;
+}

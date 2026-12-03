@@ -1,4 +1,4 @@
-//! Minimal one-request HTTP stub for S26 provider boundary tests.
+//! Shared HTTP LLM provider stub and local protocol test helpers.
 
 use std::net::SocketAddr;
 
@@ -33,7 +33,6 @@ impl ProviderStub {
         Self::repeat_delayed(status, body, delay, 1).await
     }
 
-    #[allow(dead_code)] // Not every test target exercises in-flight admission.
     pub async fn once_paused(status: u16, body: Vec<u8>) -> (Self, oneshot::Sender<()>) {
         let (release, gate) = oneshot::channel();
         (
@@ -50,7 +49,6 @@ impl ProviderStub {
         )
     }
 
-    #[allow(dead_code)]
     pub async fn wait_received(&self) {
         self.received.notified().await;
     }
@@ -59,7 +57,6 @@ impl ProviderStub {
         Self::repeat_delayed(status, body, std::time::Duration::ZERO, count).await
     }
 
-    #[allow(dead_code)]
     pub async fn recovering(body: Vec<u8>) -> Self {
         Self::serve(
             200,
@@ -136,8 +133,6 @@ impl ProviderStub {
         let (requests_tx, requests) = oneshot::channel();
         let received = std::sync::Arc::new(tokio::sync::Notify::new());
         let notify = std::sync::Arc::clone(&received);
-        // Summary fixtures also service the independent method producer with
-        // a closed no-op. Preserve every request in finish_all for call audits.
         let summary = serde_json::from_slice::<serde_json::Value>(match &body {
             StubBody::Repeat(body) => body,
             StubBody::Methods { .. } => &[],
@@ -222,15 +217,18 @@ impl ProviderStub {
                 } else {
                     status
                 };
-                let no_op = br#"{"choices":[{"message":{"content":"{\"operation\":\"no_op\"}"}}],"usage":{"prompt_tokens":17,"completion_tokens":5}}"#;
-                let body = if method_no_op {
-                    no_op.as_slice()
-                } else {
-                    selected_body
-                };
+                let no_op = concat!(
+                    r#"{"choices":[{"message":{"content":"{\"operation\":\"no_op\"}"}}],"#,
+                    r#""usage":{"prompt_tokens":17,"completion_tokens":5}}"#,
+                )
+                .as_bytes();
+                let body = if method_no_op { no_op } else { selected_body };
                 let reason = if status == 200 { "OK" } else { "ERROR" };
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} {reason}\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
                     body.len()
                 );
                 if stream.write_all(response.as_bytes()).await.is_ok() {

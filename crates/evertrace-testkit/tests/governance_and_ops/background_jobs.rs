@@ -1,8 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-#[allow(dead_code)]
-#[path = "../src/provider.rs"]
-mod provider_stub;
+use evertrace_testkit::protocol as provider_stub;
 
 use evertrace_capture::{
     CaptureAdmissionState, CaptureRecordInput, CaptureRuntime, DeviceKeyStore,

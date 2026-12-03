@@ -7,7 +7,7 @@ use std::{
 
 use evertrace_capture::{
     CaptureGapMarker, CaptureRecordInput, CaptureRuntime, DeviceKeyStore, DurableSpool, GapReason,
-    RUNTIME_SNAPSHOT_VERSION, RuntimeSnapshot, SpoolError, SpoolLimits,
+    RuntimeSnapshot, SpoolError, SpoolLimits,
 };
 use evertrace_codex::{
     AdmissionFailureObservability as ManifestObservability, CaptureGuarantee, CodexCapabilities,
@@ -414,30 +414,13 @@ fn limits() -> SpoolLimits {
 }
 
 fn runtime_snapshot(root: &Path) -> RuntimeSnapshot {
+    let mut snapshot = evertrace_testkit::harness::runtime_snapshot(root, [1; 32]);
     let limits = limits();
-    RuntimeSnapshot {
-        snapshot_version: RUNTIME_SNAPSHOT_VERSION,
-        generation: 1,
-        device_key_dir: root.join("keys"),
-        cas_dir: root.join("cas"),
-        spool_dir: root.join("spool"),
-        main_high_watermark_bytes: limits.high_watermark_bytes,
-        main_low_watermark_bytes: limits.low_watermark_bytes,
-        max_main_files: limits.max_main_files,
-        emergency_slots: limits.emergency_slots,
-        recovery_gate: evertrace_capture::RecoveryGateMode::Disabled,
-        recovery_socket_path: root.join("runtime/evertraced-v1.sock"),
-        recovery_preflight_timeout_ms: 250,
-        effective_config_hash: [1; 32],
-        recovery_adapter_manifest_id: None,
-        recovery_classifier_revision: 1,
-        recovery_max_bundle_bytes: 4 << 20,
-        recovery_max_untracked_file_bytes: 1 << 20,
-        recovery_max_untracked_total_bytes: 2 << 20,
-        recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
-        recall_cue_adapter_manifest_id: None,
-        recall_cues: Vec::new(),
-    }
+    snapshot.main_high_watermark_bytes = limits.high_watermark_bytes;
+    snapshot.main_low_watermark_bytes = limits.low_watermark_bytes;
+    snapshot.max_main_files = limits.max_main_files;
+    snapshot.emergency_slots = limits.emergency_slots;
+    snapshot
 }
 
 fn manifest() -> CodexCapabilities {

@@ -1,8 +1,6 @@
-use std::{future::Future, path::PathBuf, pin::Pin};
+use std::{future::Future, path::PathBuf};
 
-#[path = "../src/provider.rs"]
-#[allow(dead_code)]
-mod provider_stub;
+use evertrace_testkit::protocol as provider_stub;
 
 use evertrace_domain::{
     config::{GlobalPromotionConfig, PromotionLevel},
@@ -261,16 +259,7 @@ fn source(
 }
 
 fn empty_coverage() -> evertrace_domain::inventory::CapabilityCoverageSummary {
-    evertrace_domain::inventory::CapabilityCoverageSummary {
-        inventory_refs: Vec::new(),
-        present_assets: 0,
-        unobserved_sources: 0,
-        unknown_contracts: 0,
-        equivalent_assets: Vec::new(),
-        incremental_base_revision: None,
-        omissions: Vec::new(),
-        likely_redundant: false,
-    }
+    evertrace_testkit::governance::empty_capability_coverage()
 }
 
 fn web_procedure_source(
@@ -1314,43 +1303,41 @@ async fn prepare_usage_evidence(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_independent_success<'a>(
-    writer: &'a mut JournalWriter,
-    procedure: &'a evertrace_domain::procedure::ProcedureRevision,
+async fn record_independent_success(
+    writer: &mut JournalWriter,
+    procedure: &evertrace_domain::procedure::ProcedureRevision,
     stable_min_outcome_supported: u32,
     publication: ProcedurePublicationState,
     repository_id: RepositoryId,
     worktree_id: WorktreeId,
     snapshot_id: WorktreeSnapshotId,
     at: i64,
-    label: &'a str,
-) -> Pin<Box<dyn Future<Output = (ProcedureUsageRevision, JournalCommand, RevisionId)> + 'a>> {
+    label: &str,
+) -> (ProcedureUsageRevision, JournalCommand, RevisionId) {
     let mut task = task(repository_id, worktree_id, at);
     task.request_root_refs = vec![format!("request:s25:{at}:{label}")];
-    Box::pin(async move {
-        let prepared = prepare_usage_evidence(
-            writer,
-            procedure,
-            stable_min_outcome_supported,
-            publication,
-            repository_id,
-            worktree_id,
-            snapshot_id,
-            task,
-            true,
-            None,
-            PhysicalEvidenceCase::Exact,
-            ResultEvidenceCase::Passed,
-            at,
-            label,
-        )
-        .await;
-        (
-            prepared.usage,
-            prepared.command,
-            prepared.result.revision_id,
-        )
-    })
+    let prepared = prepare_usage_evidence(
+        writer,
+        procedure,
+        stable_min_outcome_supported,
+        publication,
+        repository_id,
+        worktree_id,
+        snapshot_id,
+        task,
+        true,
+        None,
+        PhysicalEvidenceCase::Exact,
+        ResultEvidenceCase::Passed,
+        at,
+        label,
+    )
+    .await;
+    (
+        prepared.usage,
+        prepared.command,
+        prepared.result.revision_id,
+    )
 }
 
 fn objective_success_state(
@@ -1730,89 +1717,16 @@ async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boun
         }
         let claimed_hash = reload.admit().await.unwrap().hash();
         let mut activity = handle.subscribe_background_frontier();
-        let mut running = Box::pin(scheduler.run_once());
-        // Drive only this scheduler future until the real writer has committed
-        // its lease. Pausing polling keeps the claim boundary deterministic,
-        // without a product fault API, fake job or a scheduler substitute.
-        let mut leased_frontier = None;
-        for _ in 0..128 {
-            // Wait for the scheduler's own await to wake, then leave it
-            // unpolled. Inspect only real durable changes, not every I/O await.
-            let mut polled = false;
-            let result = std::future::poll_fn(|cx| {
-                if polled {
-                    return Poll::Ready(Poll::Pending);
-                }
-                polled = true;
-                running.as_mut().poll(cx).map(Poll::Ready)
-            })
-            .await;
-            assert!(
-                result.is_pending(),
-                "before lease for {required}/{invalidation}: {result:?}"
-            );
-            if !activity.has_changed().unwrap() {
-                continue;
-            }
-            activity.borrow_and_update();
-            let snapshot = handle.project().await.unwrap();
-            if RuntimeSchedulerView::from_snapshot(&snapshot)
-                .unwrap()
-                .jobs
-                .iter()
-                .any(|job| job.kind == KIND && job.state == JobStatus::Leased)
-            {
-                leased_frontier = Some(snapshot.frontier);
-                break;
-            }
-        }
-        let leased_frontier = leased_frontier.unwrap();
-        if invalidation == "none" {
-            file.procedure.stable_min_outcome_supported = 256;
-            fs::write(
-                &config_path,
-                EffectiveConfig::new(file.clone())
-                    .unwrap()
-                    .to_toml()
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                reload
-                    .reload(ConfigReloadSource::Cli)
-                    .await
-                    .unwrap()
-                    .outcome,
-                ConfigReloadOutcome::Applied
-            );
-        }
-        if let Some(command) = harm {
-            handle.commit(command, 40).await.unwrap();
-        } else if let Some((target, preview)) = deletion {
-            assert!(matches!(
-                HumanGovernanceService::new(handle.clone(), claimed_hash)
-                    .forget_object(
-                        RequestId::new_v7(),
-                        leased_frontier,
-                        target,
-                        preview.exact_revision_ids,
-                        preview.deletion_generation
-                    )
-                    .await
-                    .unwrap(),
-                HumanActionOutcome::Applied { .. }
-            ));
-        }
-        let resumed_at_us = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_micros();
-        if required == 5 {
-            // Stop polling after the final command commits: discard its ack,
-            // then let ordinary scheduling/reopen observe the durable result.
-            let mut committed = false;
-            activity.borrow_and_update();
+        let resumed_at_us = {
+            let running = scheduler.run_once();
+            tokio::pin!(running);
+            // Drive only this scheduler future until the real writer has committed
+            // its lease. Pausing polling keeps the claim boundary deterministic,
+            // without a product fault API, fake job or a scheduler substitute.
+            let mut leased_frontier = None;
             for _ in 0..128 {
+                // Wait for the scheduler's own await to wake, then leave it
+                // unpolled. Inspect only real durable changes, not every I/O await.
                 let mut polled = false;
                 let result = std::future::poll_fn(|cx| {
                     if polled {
@@ -1822,22 +1736,98 @@ async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boun
                     running.as_mut().poll(cx).map(Poll::Ready)
                 })
                 .await;
-                assert!(result.is_pending(), "before completion ack: {result:?}");
+                assert!(
+                    result.is_pending(),
+                    "before lease for {required}/{invalidation}: {result:?}"
+                );
                 if !activity.has_changed().unwrap() {
                     continue;
                 }
                 activity.borrow_and_update();
                 let snapshot = handle.project().await.unwrap();
-                if !successes(&snapshot).is_empty() {
-                    committed = true;
+                if RuntimeSchedulerView::from_snapshot(&snapshot)
+                    .unwrap()
+                    .jobs
+                    .iter()
+                    .any(|job| job.kind == KIND && job.state == JobStatus::Leased)
+                {
+                    leased_frontier = Some(snapshot.frontier);
                     break;
                 }
             }
-            assert!(committed);
-            drop(running);
-        } else {
-            running.await.unwrap();
-        }
+            let leased_frontier = leased_frontier.unwrap();
+            if invalidation == "none" {
+                file.procedure.stable_min_outcome_supported = 256;
+                fs::write(
+                    &config_path,
+                    EffectiveConfig::new(file.clone())
+                        .unwrap()
+                        .to_toml()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    reload
+                        .reload(ConfigReloadSource::Cli)
+                        .await
+                        .unwrap()
+                        .outcome,
+                    ConfigReloadOutcome::Applied
+                );
+            }
+            if let Some(command) = harm {
+                handle.commit(command, 40).await.unwrap();
+            } else if let Some((target, preview)) = deletion {
+                assert!(matches!(
+                    HumanGovernanceService::new(handle.clone(), claimed_hash)
+                        .forget_object(
+                            RequestId::new_v7(),
+                            leased_frontier,
+                            target,
+                            preview.exact_revision_ids,
+                            preview.deletion_generation
+                        )
+                        .await
+                        .unwrap(),
+                    HumanActionOutcome::Applied { .. }
+                ));
+            }
+            let resumed_at_us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros();
+            if required == 5 {
+                // Stop polling after the final command commits: discard its ack,
+                // then let ordinary scheduling/reopen observe the durable result.
+                let mut committed = false;
+                activity.borrow_and_update();
+                for _ in 0..128 {
+                    let mut polled = false;
+                    let result = std::future::poll_fn(|cx| {
+                        if polled {
+                            return Poll::Ready(Poll::Pending);
+                        }
+                        polled = true;
+                        running.as_mut().poll(cx).map(Poll::Ready)
+                    })
+                    .await;
+                    assert!(result.is_pending(), "before completion ack: {result:?}");
+                    if !activity.has_changed().unwrap() {
+                        continue;
+                    }
+                    activity.borrow_and_update();
+                    let snapshot = handle.project().await.unwrap();
+                    if !successes(&snapshot).is_empty() {
+                        committed = true;
+                        break;
+                    }
+                }
+                assert!(committed);
+            } else {
+                running.await.unwrap();
+            }
+            resumed_at_us
+        };
         let after = handle.project().await.unwrap();
         let states = successes(&after);
         assert_eq!(states.len(), usize::from(invalidation == "none"));
@@ -5850,13 +5840,7 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             let _ = self.0.wait();
         }
     }
-    let package = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_owned();
+    let package = evertrace_testkit::harness::package_bin_dir();
     let mut daemon = Daemon(
         Command::new(package.join("evertraced"))
             .arg("--config")

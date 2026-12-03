@@ -17,13 +17,7 @@ use tempfile::TempDir;
 
 fn fixture() -> (TempDir, ManagedInstallPaths, EffectiveConfig) {
     let root = TempDir::new().unwrap();
-    let package = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_owned();
+    let package = evertrace_testkit::harness::package_bin_dir();
     let data = root.path().join("data");
     let default = EffectiveConfig::default();
     let source = default

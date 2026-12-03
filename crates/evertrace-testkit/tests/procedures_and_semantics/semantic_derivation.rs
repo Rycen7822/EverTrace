@@ -1,6 +1,4 @@
-#[path = "../src/provider.rs"]
-#[allow(dead_code)]
-mod provider_stub;
+use evertrace_testkit::protocol as provider_stub;
 
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
@@ -2570,48 +2568,50 @@ async fn scheduler_discards_episode_result_when_base_changes_inflight() {
         SynthesisPlanner::new(config(&stub.base_url)),
         evertrace_domain::config::DreamingConfig::default(),
     );
-    let mut running = Box::pin(scheduler.run_once());
-    tokio::select! {
-        _ = stub.wait_received() => {},
-        result = &mut running => panic!("Episode did not reach provider: {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("Episode provider wait timed out"),
-    }
-    let prior_revision = episode.revision_id;
-    episode.revision_id = RevisionId::new_v7();
-    episode.predecessor_revision_id = Some(prior_revision);
-    episode.revision_generation += 1;
-    writer
-        .commit(
-            command(
+    {
+        let running = scheduler.run_once();
+        tokio::pin!(running);
+        tokio::select! {
+            _ = stub.wait_received() => {},
+            result = &mut running => panic!("Episode did not reach provider: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("Episode provider wait timed out"),
+        }
+        let prior_revision = episode.revision_id;
+        episode.revision_id = RevisionId::new_v7();
+        episode.predecessor_revision_id = Some(prior_revision);
+        episode.revision_generation += 1;
+        writer
+            .commit(
+                command(
+                    4,
+                    vec![JournalPayload::WorkEpisodeRecorded(Box::new(
+                        episode.clone(),
+                    ))],
+                ),
                 4,
-                vec![JournalPayload::WorkEpisodeRecorded(Box::new(
-                    episode.clone(),
-                ))],
-            ),
-            4,
-        )
-        .await
-        .unwrap();
-    release.send(()).unwrap();
-    running.await.unwrap();
-    let request = stub.finish().await;
-    assert!(String::from_utf8_lossy(&request).contains(&prior_revision.to_string()));
-    let current = writer.project().await.unwrap();
-    assert!(
-        !current
-            .data_rows()
-            .any(|row| row.object_kind.as_deref() == Some("semantic_digest"))
-    );
-    assert!(
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&current)
-            .unwrap()
-            .jobs
-            .iter()
-            .any(|job| job.target_revision == prior_revision.to_string()
-                && job.terminal.as_ref().is_some_and(|terminal| terminal.reason
-                    == evertrace_store::JobTerminalReason::StaleGeneration))
-    );
-    drop(current);
+            )
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        running.await.unwrap();
+        let request = stub.finish().await;
+        assert!(String::from_utf8_lossy(&request).contains(&prior_revision.to_string()));
+        let current = writer.project().await.unwrap();
+        assert!(
+            !current
+                .data_rows()
+                .any(|row| row.object_kind.as_deref() == Some("semantic_digest"))
+        );
+        assert!(
+            evertrace_store::RuntimeSchedulerView::from_snapshot(&current)
+                .unwrap()
+                .jobs
+                .iter()
+                .any(|job| job.target_revision == prior_revision.to_string()
+                    && job.terminal.as_ref().is_some_and(|terminal| terminal.reason
+                        == evertrace_store::JobTerminalReason::StaleGeneration))
+        );
+    }
     drop(scheduler);
     writer.shutdown().await.unwrap();
     actor.await.unwrap().unwrap();
@@ -3023,47 +3023,49 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
     );
     let scheduler = make_scheduler(config(&stub.base_url));
     let mut activity = handle.subscribe_background_frontier();
-    let mut running = Box::pin(scheduler.run_once());
-    tokio::select! {
-        _ = stub.wait_received() => {},
-        result = &mut running => panic!("review finished before provider gate: {result:?}"),
-    }
-    release.send(()).unwrap();
-    let mut committed = false;
-    // Stop polling after the writer commits, leaving the actual completion
-    // acknowledgement unread. Ordinary idle/reopen must recover this result.
-    for _ in 0..128 {
-        let mut polled = false;
-        let result = std::future::poll_fn(|cx| {
-            if polled {
-                return std::task::Poll::Ready(std::task::Poll::Pending);
-            }
-            polled = true;
-            running.as_mut().poll(cx).map(std::task::Poll::Ready)
-        })
-        .await;
-        assert!(
-            result.is_pending(),
-            "scheduler ended before the review commit: {result:?}"
-        );
-        if !activity.has_changed().unwrap() {
-            continue;
+    {
+        let running = scheduler.run_once();
+        tokio::pin!(running);
+        tokio::select! {
+            _ = stub.wait_received() => {},
+            result = &mut running => panic!("review finished before provider gate: {result:?}"),
         }
-        activity.borrow_and_update();
-        if SemanticCurrentView::from_snapshot(&handle.project().await.unwrap())
-            .unwrap()
-            .proposals
-            .get(&original.proposal_id)
-            .is_some_and(|value| {
-                value.parent_proposal_revision_id == Some(original.proposal_revision_id)
+        release.send(()).unwrap();
+        let mut committed = false;
+        // Stop polling after the writer commits, leaving the actual completion
+        // acknowledgement unread. Ordinary idle/reopen must recover this result.
+        for _ in 0..128 {
+            let mut polled = false;
+            let result = std::future::poll_fn(|cx| {
+                if polled {
+                    return std::task::Poll::Ready(std::task::Poll::Pending);
+                }
+                polled = true;
+                running.as_mut().poll(cx).map(std::task::Poll::Ready)
             })
-        {
-            committed = true;
-            break;
+            .await;
+            assert!(
+                result.is_pending(),
+                "scheduler ended before the review commit: {result:?}"
+            );
+            if !activity.has_changed().unwrap() {
+                continue;
+            }
+            activity.borrow_and_update();
+            if SemanticCurrentView::from_snapshot(&handle.project().await.unwrap())
+                .unwrap()
+                .proposals
+                .get(&original.proposal_id)
+                .is_some_and(|value| {
+                    value.parent_proposal_revision_id == Some(original.proposal_revision_id)
+                })
+            {
+                committed = true;
+                break;
+            }
         }
+        assert!(committed);
     }
-    assert!(committed);
-    drop(running);
     let _ = stub.finish().await;
     let snapshot = handle.project().await.unwrap();
     let after = SemanticCurrentView::from_snapshot(&snapshot).unwrap();

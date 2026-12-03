@@ -12,10 +12,7 @@ use evertrace_capture::{
 };
 use tempfile::TempDir;
 
-#[path = "../src/fault.rs"]
-mod fault;
-#[path = "../src/fixture.rs"]
-mod fixture;
+use evertrace_testkit::{fault, fixture};
 
 const CANARY: &[u8] = b"S04_CANARY_SECRET_123456";
 

@@ -9,7 +9,7 @@ use evertrace_domain::revision::{AlgorithmRevision, RevisionId, RevisionIdError}
 const UUID_V7: &str = "01890f47-6a4a-7cc1-98b9-01890f476a4a";
 const UUID_V4: &str = "550e8400-e29b-41d4-a716-446655440000";
 const UUID_V7_NON_RFC: &str = "01890f47-6a4a-7cc1-18b9-01890f476a4a";
-const EXAMPLE: &str = include_str!("../../../config/evertrace.example.toml");
+const EXAMPLE: &str = include_str!("../../../../config/evertrace.example.toml");
 
 #[test]
 fn public_id_families_are_strict_and_organize_targets_are_bounded() {
