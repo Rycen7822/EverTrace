@@ -177,6 +177,20 @@ impl HumanGovernanceService {
             },
         };
 
+        let (embedding_cfg, rerank_cfg) = match self.operation_config.as_deref() {
+            Some(effective) => (
+                effective.config().embedding.clone(),
+                effective.config().rerank.clone(),
+            ),
+            None => (
+                evertrace_domain::config::EmbeddingConfig::default(),
+                evertrace_domain::config::RerankConfig::default(),
+            ),
+        };
+        let protected_query = context.protected_query.clone();
+        let query_embedding =
+            crate::search::query::embed_search_query(&embedding_cfg, &protected_query, deadline)
+                .await;
         let index = SearchIndex::open_with_read_handle(&data_dir, reader)
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
@@ -188,12 +202,12 @@ impl HumanGovernanceService {
             search = search.with_state_revisions(revisions);
         }
         let mut result = search
-            .search(context)
+            .search_with_embedding(context, query_embedding.as_deref())
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
 
         if !result.candidates.is_empty() {
-            let (authorized, any_restricted) = self
+            let (mut authorized, any_restricted) = self
                 .filter_authorized_candidates(
                     &snapshot.rows,
                     &result.candidates,
@@ -201,6 +215,14 @@ impl HumanGovernanceService {
                     deadline,
                 )
                 .await?;
+            // Strictly post-authorization reranking over redacted projection text.
+            crate::search::query::rerank_authorized_candidates(
+                &rerank_cfg,
+                &protected_query,
+                &mut authorized,
+                deadline,
+            )
+            .await;
             result.candidates = authorized;
             if any_restricted {
                 result

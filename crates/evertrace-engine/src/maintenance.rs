@@ -1186,8 +1186,24 @@ impl BackgroundScheduler {
             return Ok(BackgroundProgress::default());
         }
         let batch_limit = usize::from(provider.batch_size()).max(1);
-        let has_more = stale.len() > batch_limit;
-        let batch = stale.into_iter().take(batch_limit).collect::<Vec<_>>();
+        let max_batch_bytes = crate::provider::EMBEDDING_REQUEST_MAX_BYTES.saturating_sub(4_096);
+        let total_stale = stale.len();
+        let mut batch = Vec::with_capacity(batch_limit.min(total_stale));
+        let mut used_bytes = 256_usize;
+        for entry in stale {
+            if batch.len() >= batch_limit {
+                break;
+            }
+            let item_bytes = serde_json::to_vec(&entry.2)
+                .map(|bytes| bytes.len().saturating_add(2))
+                .unwrap_or(entry.2.len().saturating_add(16));
+            if !batch.is_empty() && used_bytes.saturating_add(item_bytes) > max_batch_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            batch.push(entry);
+        }
+        let has_more = batch.len() < total_stale;
         let remaining_budget = {
             let mut guard = self
                 .embedding_daily_calls

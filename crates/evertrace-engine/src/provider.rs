@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 pub const PROVIDER_REQUEST_MAX_BYTES: usize = 128 * 1024;
 pub const PROVIDER_RESPONSE_MAX_BYTES: usize = 256 * 1024;
-const EMBEDDING_REQUEST_MAX_BYTES: usize = 512 * 1024;
+pub(crate) const EMBEDDING_REQUEST_MAX_BYTES: usize = 512 * 1024;
 const EMBEDDING_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const RERANK_REQUEST_MAX_BYTES: usize = 256 * 1024;
 const RERANK_RESPONSE_MAX_BYTES: usize = 256 * 1024;

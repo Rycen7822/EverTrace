@@ -129,6 +129,7 @@ pub struct HumanGovernanceService {
     effective_config_hash: [u8; 32],
     runtime_snapshot: Option<RuntimeSnapshot>,
     global_promotion: GlobalPromotionConfig,
+    operation_config: Option<std::sync::Arc<evertrace_domain::config::EffectiveConfig>>,
     session_report:
         Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>>,
     inventory_bindings: Option<crate::McpBindingAuthority>,
@@ -164,6 +165,7 @@ impl HumanGovernanceService {
         let mut operation = self.clone();
         operation.effective_config_hash = config.hash();
         operation.global_promotion = config.config().global_promotion.clone();
+        operation.operation_config = Some(std::sync::Arc::new(config.clone()));
         operation.runtime_snapshot = self
             .runtime_snapshot
             .as_ref()
@@ -178,6 +180,7 @@ impl HumanGovernanceService {
             effective_config_hash,
             runtime_snapshot: None,
             global_promotion: GlobalPromotionConfig::default(),
+            operation_config: None,
             session_report: None,
             inventory_bindings: None,
         }
@@ -194,6 +197,7 @@ impl HumanGovernanceService {
             effective_config_hash,
             runtime_snapshot: Some(runtime_snapshot),
             global_promotion,
+            operation_config: None,
             session_report: None,
             inventory_bindings: None,
         }

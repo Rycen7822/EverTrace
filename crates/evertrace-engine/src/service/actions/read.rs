@@ -266,8 +266,36 @@ impl McpActionService {
                 exact_identifiers.push(slot);
             }
         }
+        let (search_cfg, embedding_cfg, rerank_cfg) = match self.operation_config.as_deref() {
+            Some(effective) => (
+                effective.config().search.clone(),
+                effective.config().embedding.clone(),
+                effective.config().rerank.clone(),
+            ),
+            None => (
+                evertrace_domain::config::SearchConfig::default(),
+                evertrace_domain::config::EmbeddingConfig::default(),
+                evertrace_domain::config::RerankConfig::default(),
+            ),
+        };
+        let final_limit = u32::from(search_cfg.fast_candidate_limit.clamp(1, 10));
+        let retrieval_pool_limit = if rerank_cfg.enabled {
+            final_limit.max(u32::from(rerank_cfg.top_n)).min(32)
+        } else {
+            final_limit
+        };
+        let retrieval_token_budget = if retrieval_pool_limit > final_limit {
+            1_200_u32
+                .saturating_mul((retrieval_pool_limit / final_limit.max(1)).max(1))
+                .min(8_192)
+        } else {
+            1_200
+        };
+
         let temporal = scope.temporal;
-        let mut quantity = vec![QuantityConstraint::ResultLimit { limit: 3 }];
+        let mut quantity = vec![QuantityConstraint::ResultLimit {
+            limit: retrieval_pool_limit,
+        }];
         if let Some(unit) = scope.count_unit {
             quantity.push(QuantityConstraint::DistinctCount { unit });
         }
@@ -309,8 +337,8 @@ impl McpActionService {
             worktree_id: scope.anchor.worktree_id,
             suppression: deletion_suppression_rows(scope.context.frontier, &scope.context.rows)?,
             budget: RetrievalBudget {
-                candidates_remaining: 3,
-                tokens_remaining: 1_200,
+                candidates_remaining: retrieval_pool_limit,
+                tokens_remaining: retrieval_token_budget,
                 latency_us_remaining: latency_us,
                 hops_remaining: if scope.work_relation.is_some() { 2 } else { 1 },
                 follow_ups_remaining: 0,
@@ -388,6 +416,12 @@ impl McpActionService {
             BTreeSet::new()
         };
 
+        let query_embedding = crate::search::query::embed_search_query(
+            &embedding_cfg,
+            &context.protected_query,
+            scope.deadline,
+        )
+        .await;
         let search = ProductionSearch::new(self.search_index.clone())
             .with_validated_frontier(scope.context.frontier)
             .with_raw_sources(true)
@@ -395,7 +429,7 @@ impl McpActionService {
             .with_method_proposal_revisions(methods)
             .with_active_rule_revisions(active_rules);
         let mut found = search
-            .search(context.clone())
+            .search_with_embedding(context.clone(), query_embedding.as_deref())
             .await
             .map_err(|_| McpServiceError::Store)?;
 
@@ -417,10 +451,10 @@ impl McpActionService {
                 .filter_map(|candidate| {
                     rows.iter()
                         .find(|row| normal_search_candidate_matches_row(candidate, row))
-                        .map(|row| (candidate, row))
+                        .map(|row| (candidate.candidate_id.clone(), row))
                 })
-                .collect::<Vec<_>>();
-            let row_refs = matched.iter().map(|(_, row)| *row).collect::<Vec<_>>();
+                .collect::<BTreeMap<_, _>>();
+            let row_refs = matched.values().copied().collect::<Vec<_>>();
             let blocked_rows = self
                 .blocked_read_rows_from_rows(
                     repository_report,
@@ -431,18 +465,36 @@ impl McpActionService {
                 )
                 .await?;
 
-            let mut procedure_revisions = BTreeSet::new();
-            for candidate in &found.candidates {
-                let row = matched
-                    .iter()
-                    .find(|(c, _)| c.candidate_id == candidate.candidate_id)
-                    .map(|(_, row)| *row);
-                if let Some(row) = row
-                    && blocked_rows.contains(&row.row_id)
-                {
-                    blocked_candidates.insert(candidate.candidate_id.clone());
+            // Strictly authorize candidates before any external rerank call.
+            let mut authorized_candidates = Vec::with_capacity(found.candidates.len());
+            for candidate in found.candidates {
+                let Some(row) = matched.get(&candidate.candidate_id) else {
+                    classification_omitted.insert(candidate.candidate_id);
+                    continue;
+                };
+                if blocked_rows.contains(&row.row_id) {
+                    blocked_candidates.insert(candidate.candidate_id);
                     continue;
                 }
+                authorized_candidates.push(candidate);
+            }
+            crate::search::query::rerank_authorized_candidates(
+                &rerank_cfg,
+                &context.protected_query,
+                &mut authorized_candidates,
+                scope.deadline,
+            )
+            .await;
+            let keep = usize::try_from(final_limit).unwrap_or(3);
+            if authorized_candidates.len() > keep {
+                for dropped in authorized_candidates.drain(keep..) {
+                    found.omitted_refs.insert(dropped.candidate_id);
+                }
+            }
+            found.candidates = authorized_candidates;
+
+            let mut procedure_revisions = BTreeSet::new();
+            for candidate in &found.candidates {
                 if candidate.object_kind.as_deref() == Some("procedure_revision") {
                     procedure_revisions.insert(candidate.candidate_id.clone());
                     continue;
