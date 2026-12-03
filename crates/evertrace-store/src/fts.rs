@@ -11,10 +11,8 @@
 
 use std::collections::BTreeSet;
 
-/// Cap query terms so pathological inputs keep SQLite FTS5 evaluation bounded.
 const MAX_QUERY_TERMS: usize = 64;
 
-/// Normalize document text for indexing into the SQLite FTS5 `text_fts` column.
 pub fn normalize_index_text(input: &str) -> String {
     let mut terms = Vec::new();
     collect_terms(input, true, false, &mut terms);

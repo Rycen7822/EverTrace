@@ -72,7 +72,6 @@ fn protected_presentation(
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    // Do not turn a complete redaction marker into apparently ordinary text.
     for (start, _) in text.match_indices("[REDACTED]") {
         if start >= end {
             break;
@@ -1132,7 +1131,6 @@ impl CurrentCaptureState {
                     .insert(value.source_observation_id, *value);
             }
             JournalPayload::OperationDerived(value) => {
-                // Read inputs may name immutable revisions; current state never follows row order.
                 match self
                     .operations
                     .iter_mut()
@@ -1571,8 +1569,6 @@ fn normalize_selected_dirty(
         }
     }
     let mut completed_ids = selected_ids;
-    // The bounded snapshot normalized the whole group, including related pending members.
-    // Consume their targets atomically rather than leaving stale queued inputs behind.
     completed_ids.extend(
         normalized
             .occurrences
@@ -1582,8 +1578,6 @@ fn normalize_selected_dirty(
             .copied(),
     );
     for id in completed_ids {
-        // Another selected member may already have normalized this occurrence.
-        // Its unchanged payload still supports this target's watermark command.
         let occurrence = normalized
             .occurrences
             .iter()
@@ -1621,8 +1615,6 @@ fn normalize_selected_dirty(
     Ok(())
 }
 
-// Lane attachment can revise an already normalized operation. Keep the existing
-// command closure without inventing a new occurrence, effect, watermark or revision.
 fn close_normalization_payloads(
     state: &CurrentCaptureState,
     payloads: &mut Vec<JournalPayload>,

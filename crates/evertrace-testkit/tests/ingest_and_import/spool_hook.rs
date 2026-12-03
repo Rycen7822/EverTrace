@@ -311,7 +311,6 @@ fn ordinary_reader_preserves_complete_frames_and_torn_tail_across_interruption()
         .unwrap();
     let original = fs::read(spool.active_path()).unwrap();
     assert_eq!(scan_frames(&original).unwrap().frames.len(), 1);
-    // Interrupted before processing: no recovery open may truncate this tail.
     drop(spool);
     let spool = DurableSpool::open_read_only(&root, limits()).unwrap();
     assert_eq!(fs::read(spool.active_path()).unwrap(), original);

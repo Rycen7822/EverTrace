@@ -77,7 +77,6 @@ pub(super) fn compile(
     );
     add("relations_content", NotChecked, None, None);
     add("search_content", NotChecked, None, None);
-    // A cooperative metadata budget, not a hard deadline on blocking filesystem I/O.
     let deadline = Instant::now() + Duration::from_secs(2);
     for (name, path) in [
         (
@@ -350,7 +349,6 @@ fn directory_metadata(path: &Path, deadline: Instant) -> Option<u64> {
             return None;
         }
     }
-    // Names/content are not returned, and descendants are not claimed verified.
     root.revalidate().ok()?;
     Some(entries.len() as u64)
 }

@@ -551,9 +551,6 @@ async fn imported_messages_scenario(
     let source = format!("session-rollout:{session}:{session}");
     let transcript = dated.join(format!("rollout-2026-09-10T00-00-00-{session}.jsonl"));
     let header = serde_json::json!({"timestamp":timestamp,"type":"session_meta","payload":{"id":session,"session_id":session,"cwd":workspace,"git":{"commit_hash":head}}});
-    // Fixed source 3d2ee51ca2d5db578f328aa75e20aa22c0197c9a:
-    // rollout/src/policy.rs persists ItemCompleted for Paginated history;
-    // history/src/rollout_payload.rs retains the separate raw response envelope.
     let message_text = if method {
         "Marigold journal recovery method: when a transaction acknowledgement is lost after journal append, first read the original command identity and compare its exact payload against committed events. If it is committed, resume from that receipt without reissuing the mutation; if absent, retry the same command with a fresh current frontier. Verify that replay contains one commit and that current projection matches its receipt. Abort if the payload differs. Reuse this only for ambiguous acknowledgement in this repository's single writer.".to_owned()
     } else {
@@ -574,9 +571,6 @@ async fn imported_messages_scenario(
         .load_or_create()
         .unwrap();
     let (writer, task) = spawn_writer(open_writer(&data).await.unwrap(), 32).unwrap();
-    // The source's repository attribution is an input to this package: retain
-    // the existing source-time S11 proof gate using an actual local Git probe.
-    // No Task, Episode, lane or binding is created by this registration.
     let evidence = evertrace_engine::repository::probe_repository(
         &workspace,
         evertrace_engine::repository::HostTrustDecision::Trusted,
@@ -700,8 +694,6 @@ async fn imported_messages_scenario(
             "actions":{"stages":["Look up the original command and compare its exact payload","Resume from the committed receipt, or retry the same absent command at the current frontier"],"branches":[],"avoid":["Never mint another command identity for a lost acknowledgement"]},
             "done":{"success":["One matching commit and consistent projection"],"abort":["Payload differs"],"verify":["Replay and count the original command commit, then compare projection with its receipt"]},"pitfalls":["A missing acknowledgement does not establish that the transaction failed"]});
         let body = serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::json!({"operation":"create","content":content,"direct_refs":[receipt.source_observation_id.to_string()]}).to_string()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap();
-        // Both independent consumers run. This method response deliberately
-        // fails the closed summary schema while the method can still commit.
         let (stub, release) = if interruption.is_some() {
             let (stub, release) = ProviderStub::once_paused(200, body).await;
             (stub, Some(release))
@@ -714,7 +706,6 @@ async fn imported_messages_scenario(
         tokio::time::sleep(Duration::from_secs(1)).await;
         if let Some(release) = release {
             if interruption == Some(InflightInterruption::Shutdown) {
-                // Shutdown drives scheduler.run, a separate lifecycle from run_once.
                 async move {
                 let (_wake, wake) = tokio::sync::watch::channel(0);
                 let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -920,8 +911,6 @@ async fn imported_messages_scenario(
         assert_eq!(evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap()
             .jobs.into_iter().filter(|job| job.kind == "procedure_review_v1").count(), jobs_before_tool);
         }.await;
-        // A new, related source message triggers the existing review consumer;
-        // the producer's own proposal and repeated idle ticks did not.
         let appendix = serde_json::json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"next","item":{"type":"UserMessage","id":"user-2","content":[{"type":"text","text":"Marigold refinement: before counting commits during acknowledgement recovery, wait for the authoritative journal read to finish; a partial read cannot establish absence.","text_elements":[]}]},"completed_at_ms":1788998402000i64}});
         writeln!(fs::OpenOptions::new().append(true).open(&transcript).unwrap(), "{appendix}").unwrap();
         catalog.refresh(&report_value).await.unwrap();
@@ -1017,8 +1006,6 @@ async fn imported_messages_scenario(
         episode_enrichment: EpisodeEnrichment::Off,
         ..Default::default()
     };
-    // Only accelerate the existing idle clock for this local scheduler test;
-    // production configuration still validates its existing five-minute minimum.
     let dreaming = DreamingConfig {
         idle_after: DurationValue::from_seconds(1).unwrap(),
         ..Default::default()
@@ -1059,7 +1046,6 @@ async fn imported_messages_scenario(
             .collect::<Vec<_>>(),
         std::slice::from_ref(&failed)
     );
-    // The same provider/config and immutable job recover after real backoff.
     tokio::time::sleep(Duration::from_secs(5)).await;
     scheduler.run_once().await.unwrap();
     let snapshot = writer.project().await.unwrap();
@@ -1244,8 +1230,6 @@ async fn imported_messages_scenario(
     );
     let old_id = digest.semantic_digest_id.to_string();
     drop(final_snapshot);
-    // Normal append keeps the logical revision and advances only the new
-    // imported message interval. Disabling the LLM does not hide old memory.
     let body = fs::read_to_string(&transcript).unwrap();
     let raw_delta = serde_json::json!({"type":"response_item","metadata":{},"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"marigold appended claim"}],"phase":"final_answer"}});
     let delta = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"turn","item":{"type":"AgentMessage","id":"agent-1","content":[{"type":"Text","text":"marigold appended claim"}],"phase":"final_answer","memory_citation":{"entries":[{"path":"notes.md","lineStart":1,"lineEnd":2,"note":"source claim"}],"rolloutIds":["prior-rollout"]},"delivery":"async","questions":[{"title":"Continue?","options":["yes","no"]}]},"started_at_ms":1788998401000i64,"completed_at_ms":1788998402000i64}});
@@ -1387,8 +1371,6 @@ async fn imported_messages_scenario(
     tokio::time::timeout(Duration::from_secs(5), second_stub.wait_received())
         .await
         .unwrap();
-    // A real new message during the provider wait must neither enter the
-    // already-sent interval nor invalidate it; its later delta stays live.
     let body = fs::read_to_string(&transcript).unwrap();
     let new_message = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"marigold next independent message"}});
     let non_messages = [
@@ -1480,7 +1462,6 @@ async fn imported_messages_scenario(
             .count(),
         2
     );
-    // Keep this added lifecycle phase off the shared scenario's debug poll stack.
     async {
     let third = writer.project().await.unwrap().data_rows().filter_map(|row| {
         match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
@@ -1583,8 +1564,6 @@ async fn imported_messages_scenario(
         SessionImportWorker::new(writer.clone(), runtime(temp.path()), Arc::clone(&report))
             .unwrap();
     let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), CONFIG);
-    // A true rewrite has a separate source revision. Its old protected archive
-    // and descriptive digest remain readable without consulting the old JSONL.
     let rewritten = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"marigold replacement claim"}});
     fs::write(&transcript, format!("{header}\n{rewritten}\n")).unwrap();
     catalog.refresh(&report_value).await.unwrap();
@@ -1645,8 +1624,6 @@ async fn imported_messages_scenario(
         .iter()
         .any(|item| item.object_ref.as_deref() == Some(&old_id))
     );
-    // The finite passive consumer must retain the same lawful old archive
-    // after source replacement; current catalog revision is not an access gate.
     let passive_old = read(&mcp, &bindings, &report_value, temp.path(), session,
         evertrace_engine::McpServiceAction::Get, old_id.clone()).await;
     assert_eq!(passive_old.scope, "explicit_work_evidence");
@@ -1811,8 +1788,6 @@ async fn imported_messages_scenario(
             .any(|job| job.kind == "semantic_synthesis_v1"
                 && matches!(job.state, JobStatus::Queued | JobStatus::Leased))
     );
-    // Revocation remains closed. A separate normally admitted source in this
-    // same real repository tests purge while its claim is in flight.
     let purge_session="019d0000-0000-7000-8000-000000000063";
     let purge_source=format!("session-rollout:{purge_session}:{purge_session}");
     let purge_path=transcript.parent().unwrap().join(format!("rollout-2026-09-10T00-00-00-{purge_session}.jsonl"));
@@ -2281,7 +2256,6 @@ async fn source_only_archive_later_restriction_closes_reads_and_purge_after_rest
     assert_eq!(read(false).await, archived_output);
     assert_eq!(cas.read(&digest).unwrap(), archived_bytes);
     assert!(worker.process_checkpoint(&source, budget).await.is_err());
-    // Restore the source as a replacement revision, never restore approval.
     fs::write(&transcript, &body).unwrap();
     assert_eq!(catalog.refresh(&report_value).await.unwrap(), 1);
     let replaced = writer
@@ -2320,7 +2294,6 @@ async fn source_only_archive_later_restriction_closes_reads_and_purge_after_rest
     read(true).await;
     fs::write(&transcript, &body).unwrap();
     catalog.refresh(&report_value).await.unwrap();
-    // Explicit new-revision consent is independent of the unchanged old CAS.
     assert_eq!(
         admin
             .handle(
@@ -2337,8 +2310,6 @@ async fn source_only_archive_later_restriction_closes_reads_and_purge_after_rest
     read(false).await;
     fs::create_dir(&workspace).unwrap();
 
-    // The same original Missing source is now associated with a current,
-    // normally discovered unborn repository. No manual registration or approval.
     fs::write(&transcript, format!("{body}{message}\n")).unwrap();
     assert_eq!(catalog.refresh(&report_value).await.unwrap(), 1);
     let status = std::process::Command::new("git")
@@ -2447,9 +2418,6 @@ async fn source_only_archive_later_restriction_closes_reads_and_purge_after_rest
     assert_eq!(preview.affected_session_count, 1);
     assert_eq!(preview.exclusive_cas_refs.len(), 2);
     assert!(preview.affected_evidence_receipt_capture_count >= 4);
-    // Pure closure negative: a source-wide restriction must not erase a
-    // receipt carrying an independent historical repository scope. This
-    // synthetic view is never committed or used by the real-input oracle.
     let mut foreign_scope = snapshot.clone();
     let row = foreign_scope
         .rows
@@ -2732,11 +2700,6 @@ async fn nearest_git_restricts_nested_source_and_external_linked_worktree_conver
             .await
             .is_err()
     );
-    // The source was catalogued before this external worktree existed. Its
-    // preflight must locate the already-known common-dir identity, not allocate
-    // a duplicate repository from its initially empty path-candidate context.
-    // Synthetic historical snapshots go through the real journal; the current
-    // snapshot and its positive real-Git HEAD evidence remain untouched.
     let history = (1..=65)
         .map(|ordinal| {
             let mut historical = initial.read_snapshots[0].clone();
@@ -2782,7 +2745,6 @@ async fn nearest_git_restricts_nested_source_and_external_linked_worktree_conver
             .incomplete_repository_history
             .contains(&repository_a)
     );
-    // Its own Host trust is authoritative, not the main worktree's trust.
     fs::write(
         adapter.join("config.toml"),
         trust_config.replacen("\"trusted\"", "\"untrusted\"", 1),
@@ -2863,8 +2825,6 @@ async fn nearest_git_restricts_nested_source_and_external_linked_worktree_conver
         repository_a
     );
     assert_eq!(catalog.refresh(&report_value).await.unwrap(), 0);
-    // The catalog's full history view must also avoid spending its Git quantum
-    // on every historical HEAD before recognizing this same current identity.
     let another_linked = temp.path().join("another-external");
     git(
         &main,
@@ -3061,9 +3021,6 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
     let worker =
         SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
             .unwrap();
-    // Public readability below the private TempDir ancestor is a valid
-    // read-only Host source. Make the root group/other writable instead so
-    // the negative checkpoint exercises an actual unsafe-identity revocation.
     fs::set_permissions(&adapter, fs::Permissions::from_mode(0o777)).unwrap();
     assert!(matches!(
         worker
@@ -3386,8 +3343,6 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
         SessionBodyState::Failed
     );
 
-    // A second real-format rollout remains the same logical session, but owns
-    // its approval, job, physical byte positions and protected-prefix chain.
     let rollout_b = "019d0000-0000-7000-8000-000000000029";
     let source_b = format!("session-rollout:{session_id}:{rollout_b}");
     let second = dated.join(format!(
@@ -3593,11 +3548,6 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
     assert_eq!(reopened.project().await.unwrap(), projected);
 }
 
-/// The source-start boundary factory is exactly the input the catalog
-/// resolution consumes: with one ordinary registration already durable, a
-/// second source stays `Repository`-resolved at its own start instant with the
-/// expected IDs and read scope, while sources without that durable closure
-/// (wrong source, wrong instant) never receive a resolved scope.
 struct SourceStartFixture {
     temp: TempDir,
     workspace: std::path::PathBuf,
@@ -3920,8 +3870,6 @@ async fn catalog_conflicts_preserve_unavailability_until_a_complete_clean_round(
         max_records: 1,
         max_work_time: Duration::from_millis(250),
     };
-    // Force the duplicate onto another real catalog page without Git probes
-    // or payload reads for the unrelated metadata-only entries.
     for ordinal in 0x100..0x140 {
         let thread = format!("019d0000-0000-7000-8000-{ordinal:012x}");
         let header = serde_json::json!({"timestamp":"2026-10-06T00:00:02Z","type":"session_meta","payload":{"id":thread,"session_id":thread,"cwd":null,"git":null}});
@@ -3960,8 +3908,6 @@ async fn catalog_conflicts_preserve_unavailability_until_a_complete_clean_round(
     );
     assert!(conflicted.metadata.resolved_worktree_instance_id.is_none());
     for _ in 0..4 {
-        // This is the scheduler's refresh branch with historical backfill off.
-        // An incumbent-only probe cannot clear a known cross-page conflict.
         assert_eq!(catalog.refresh_active(&report).await.unwrap(), 0);
         assert!(worker.process_checkpoint(&source, budget).await.is_err());
         catalog.refresh(&report).await.unwrap();
@@ -4157,7 +4103,6 @@ async fn closing_an_unapproved_partial_origin_settles_its_active_job() {
         &workspace,
         &["commit", "--allow-empty", "-qm", "replacement"],
     );
-    // There is no new transcript append to trigger a separate catalog change.
     assert_eq!(
         worker
             .process_checkpoint(&source, budget)
@@ -4421,10 +4366,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     } = source_start_fixture().await;
     let catalog = SessionCatalogService::new(writer.clone(), CONFIG);
 
-    // Exercise the live native-source path on the unresolved a3 catalog row:
-    // SessionStart stores only metadata and its current S11 origin; a later
-    // normal scheduler refresh discovers the append with historical backfill
-    // disabled, imports only its suffix, and explicit permission admits prefix.
     let session = cases[2].0;
     let source = format!("session-rollout:{session}:{session}");
     let transcript = dated.join(format!("rollout-2026-10-06T00-00-01-{session}.jsonl"));
@@ -4800,9 +4741,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert_eq!(drained.current.revision, drained_revision);
     assert!(drained.job.is_none());
 
-    // An unapproved source can still feed the existing independent semantic
-    // and method consumers from its admitted suffix. The no-op summary
-    // response proves that the method does not depend on a summary object.
     let first_suffix_receipts = projected_source_receipts(&writer.project().await.unwrap())
         .filter(|receipt| {
             receipt.observation_role == ObservationRole::Message
@@ -5170,8 +5108,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     tokio::spawn(async move {
     let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), CONFIG);
 
-    // Keep a second prospective source runnable while the main source builds
-    // real receipts in both the historical-prefix and suffix lanes.
     let provider_session = cases[1].0;
     let provider_source = format!("session-rollout:{provider_session}:{provider_session}");
     let provider_transcript = dated.join(format!(
@@ -5284,8 +5220,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         provider_backlog.job
     );
     assert!(provider_backlog.current.access_decision.is_none());
-    // The next existing record arrives in two writes. Metadata must catch up
-    // while this job is queued, without granting a read of the incomplete tail.
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(&provider_transcript)
@@ -5508,8 +5442,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     );
 
     tokio::spawn(async move {
-    // This independent source has no source-time S11 identity. The positive
-    // a1 historical-resolution fixture is intentionally not reused here.
     let revoke_session = "019d0000-0000-7000-8000-0000000000a4";
     let revoke_source = format!("session-rollout:{revoke_session}:{revoke_session}");
     let revoke_transcript = dated.join(format!(
@@ -5576,8 +5508,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         "the live observation ended inside a transcript record"
     );
 
-    // The second prospective source remains live with an incomplete suffix tail.
-    // Its most recent committed receipt drives the paused provider request.
     let provider_ready = writer
         .session_import_context(&provider_source)
         .await
@@ -5710,8 +5640,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .all(|proposal| { !proposal.evidence_refs.contains(&provider_reference) })
     );
 
-    // A missing Git locator is ambiguity, not proof of a replacement. Appending
-    // while the evidence is unavailable cannot claim or import the new bytes.
     let receipt_count_before_missing_git =
         projected_source_receipts(&writer.project().await.unwrap())
             .filter(|receipt| receipt.source_instance_id.as_str() == source)
@@ -5920,9 +5848,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         fs::metadata(&git_dir).unwrap().ino(),
         "the test must install a distinct Git instance at the original path"
     );
-    // The normal scheduler refreshes metadata before the worker runs. That
-    // already registers the replacement, so preflight must not mistake an
-    // unchanged catalog row for proof that the old origin is still usable.
     writeln!(
         fs::OpenOptions::new().append(true).open(&transcript).unwrap(),
         "{}",
@@ -6067,8 +5992,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
 
     assert!(still_unknown.current.metadata.resolved_repository_instance_id.is_none());
     assert!(still_unknown.current.metadata.resolved_worktree_instance_id.is_none());
-    // Archived-read trust is not permission to read unapproved source bytes.
-    // A closed origin must retain an unknown fence until historical approval.
     let unapproved_preflight = worker.process_checkpoint(&revoke_source, budget)
         .await
         .unwrap();
@@ -6199,9 +6122,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     drop(closed_archive);
 
     tokio::spawn(async move {
-    // Restore the original R1 Git directory only for the ordinary archive
-    // caller. The origin remains closed; this proves its archived proposal is
-    // still readable by its original legal scope, without granting R2 access.
     let replacement_git_dir = temp.path().join("held-replacement-git");
     let replacement_report = evertrace_engine::repository::observe_session_source_report(
         transcript.to_str().unwrap(),
@@ -6528,9 +6448,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         receipt.repository_instance_id.is_none() && receipt.worktree_instance_id.is_none()
     }));
 
-    // A physical transcript replacement is a new source revision, not an
-    // extension of the closed origin. Its first post-observation record must
-    // still flow through the normal catalog refresh and worker.
     let before_replacement = writer
         .session_import_context(&source)
         .await

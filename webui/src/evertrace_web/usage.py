@@ -1,4 +1,4 @@
-"""Procedure probation/usage ledger and harm/negative evidence review reads (D3)."""
+"""Procedure probation/usage ledger and harm/negative evidence review reads."""
 import asyncio
 
 from . import BackendError

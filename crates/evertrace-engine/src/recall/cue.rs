@@ -179,7 +179,6 @@ impl RecallCueService {
             }
             let (context, need) = select_need(&contexts, claim, true)?;
             let event = presentation_event(need, claim, outcome, now);
-            // stdout completion is transport evidence, not an acknowledgement from the Host.
             let unconfirmed = (outcome == PresentationAttemptState::Emitted).then(|| {
                 presentation_event(
                     need,
@@ -198,7 +197,6 @@ impl RecallCueService {
                 .await
             {
                 Ok(()) => return Ok(RecallCueOutcome::OutcomeAccepted),
-                // A concurrent report may have won this attempt ID with a different event time.
                 Err(WriterActorError::StaleFrontier | WriterActorError::IdempotencyConflict)
                     if retry == 0 =>
                 {

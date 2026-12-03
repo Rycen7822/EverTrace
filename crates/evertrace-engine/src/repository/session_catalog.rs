@@ -62,9 +62,6 @@ pub enum SessionCatalogObservationError {
     UnsafeIdentity,
 }
 
-/// Validates the host-authored fields carried by the existing MCP binding
-/// request. The daemon, rather than the Hook, derives the transient root
-/// evidence and authority verdict.
 fn observe_session_catalog_root(
     transcript_path: Option<&str>,
     session_id: &str,
@@ -270,8 +267,6 @@ pub(crate) fn read_report_worktree_trust_before(
     )
 }
 
-/// The path is a verified current candidate or a recorded repository locator;
-/// it selects a Host trust entry, never grants historical Worktree identity.
 pub(crate) fn read_report_path_trust_before(
     report: &CodexCapabilities,
     repository_path: Option<&str>,

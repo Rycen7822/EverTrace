@@ -6,7 +6,6 @@ PAGE_SIZE = 8
 HIT_LIMIT = 32
 CURSOR_BYTES = 80 * 1024
 
-# These are presentation choices for the closed Native facets, not a second parser.
 OPTIONS = {
     "object_kind": ("内容类型", {
         "evidence_surface": "原始来源", "semantic_digest": "摘要", "atom_revision": "记忆",

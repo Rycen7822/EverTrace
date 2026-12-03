@@ -1,6 +1,3 @@
-//! Physical-layout acceptance for the isolated store: one SQLite database is
-//! authoritative (with FTS5 search) and Zvec is lazily created only when vectors exist.
-
 use evertrace_store::{
     DirtyTarget, DirtyTargetKind, JOURNAL_TABLE, JournalCommand, JournalEventDraft, JournalPayload,
     JournalWriter, OBJECTS_TABLE, OutboxEntry, RELATIONS_TABLE, SEARCH_TABLE, StoreError,
@@ -66,8 +63,6 @@ async fn fresh_store_uses_one_sqlite_database_and_optional_lazy_zvec() {
     assert_eq!(reopened.object_rows().await.unwrap(), snapshot.rows);
     drop(reopened);
 
-    // Derived vector index is not authority for a new journal. A missing database
-    // must fail without creating a replacement beside the existing vector directory.
     let vector_dir = vector_index_path(&native);
     let index = ZvecVectorIndex::create_or_open(&vector_dir, 4).unwrap();
     index.try_close().unwrap();

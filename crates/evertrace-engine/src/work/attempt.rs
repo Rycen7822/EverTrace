@@ -107,7 +107,6 @@ pub fn revise_execution(
     source_watermark: u64,
 ) -> Result<AttemptResolution<Attempt>, WorkIdentityError> {
     let interruption_reason = interruption_reason.or(current.interruption_reason);
-    // Observations only add evidence. Repeating a subset does not change the Attempt.
     if current.execution_status == status
         && interruption_reason == current.interruption_reason
         && lane_ids
@@ -162,7 +161,6 @@ pub fn revise_execution(
     Ok(AttemptResolution::Revision(Box::new(next)))
 }
 
-/// Fold observed lane termination into execution only; a lane is never an adoption or verifier.
 pub(crate) fn reconcile_execution_lanes(
     current: &Attempt,
     lanes: &[&ExecutionLane],

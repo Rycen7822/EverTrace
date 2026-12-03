@@ -1,5 +1,3 @@
-//! Shared journal, evidence, and work-domain builders for integration tests.
-
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceByteRange,

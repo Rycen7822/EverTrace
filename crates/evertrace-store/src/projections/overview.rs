@@ -1,4 +1,3 @@
-//! Scoped overview metadata from canonical work and Inbox indexes.
 use super::*;
 use evertrace_domain::query::{MemoryOverviewQuery, MemoryTimeBasis};
 
@@ -169,7 +168,6 @@ impl StoreState {
         if matches!(query.selection, S::All | S::Global) {
             return BTreeSet::new();
         }
-        // Only request-local lane IDs needed by this filter, not a second work graph.
         let streams = self.workstreams.values().map(|(v, _)| {
             (
                 v.task_id,
@@ -386,7 +384,6 @@ impl StoreState {
                 selected.pop_last();
             }
         }
-        // Only observations tied to current scoped input watermarks, not global diagnostics.
         for (run, _) in self.synthesis.runs().values() {
             if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
                 return Err(StoreError::Io);

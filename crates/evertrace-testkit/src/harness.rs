@@ -1,5 +1,3 @@
-//! Shared runtime, filesystem, and writer harness helpers for integration tests.
-
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},

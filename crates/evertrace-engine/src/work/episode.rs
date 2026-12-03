@@ -608,7 +608,6 @@ pub fn close_episode_and_optionally_open(
                 closed = crate::segmentation::close_burst(closed)
                     .map_err(|_| WorkIdentityError::InvalidInput)?;
             } else {
-                // This step's revision has not been stored; publish it closed without a phantom predecessor.
                 closed.lifecycle = evertrace_domain::work::OperationBurstLifecycle::Closed;
             }
             values.push(closed);

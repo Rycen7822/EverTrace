@@ -112,8 +112,6 @@ pub struct McpBindingIssueCommand {
     pub launcher_protocol_revision: u32,
 }
 
-/// Internal Hook-only observation request. It carries only fields from the
-/// native session locator; the daemon derives root, cut, trust, and S11 state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObserveSessionSourceCommand {

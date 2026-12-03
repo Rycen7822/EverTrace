@@ -1,4 +1,3 @@
-//! Human proposals share one protected authoring reservation and the normal proposal compiler.
 use super::*;
 use evertrace_domain::semantic::{
     Atom, HumanAtomAuthoring, HumanAuthoringTarget, ProposalTargetKind,
@@ -234,8 +233,6 @@ impl HumanAcceptanceService {
         else {
             return Ok(None);
         };
-        // A newly sourced historical conflict remains a manual proposal. Review
-        // derives the tombstone from the ledger; exact/old-source matches stay suppressed.
         if matches!(
             deletion_admission(snapshot, view, &value)?,
             ObjectDeletionCandidateAdmission::FixedSuppression

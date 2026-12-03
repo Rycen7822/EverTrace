@@ -1307,8 +1307,6 @@ fn dirty_targets_owned_support(
 }
 
 fn journal_payload(row: &ObjectRow) -> Result<Option<JournalPayload>, StoreError> {
-    // Typed projections are not journal payloads. Cue deletion uses the exact
-    // source revision in the row header, which the cue decoder also validates.
     if crate::projections::recall_trigger_contract(row)?.is_some()
         || crate::session_import::restore_current(row)?.is_some()
     {

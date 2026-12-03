@@ -209,7 +209,6 @@ impl McpBindingAuthority {
         Ok(())
     }
 
-    /// Only called after the exact claim has been successfully consumed.
     pub(crate) fn observe_inventory_host(
         &self,
         connection_id: &str,
@@ -502,7 +501,6 @@ mod tests {
             entry.request_inventory_rescan();
             assert!(entry.inventory_pending);
         }
-        // Pending state never fabricates a runnable native context or authority.
         assert!(authority.pending_inventory_contexts(None, 1).is_empty());
         authority.inventory_context_admitted("reader");
         assert!(!authority.state.lock().unwrap().client_cwds["reader"].inventory_pending);

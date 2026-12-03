@@ -27,7 +27,6 @@ pub struct SearchSnapshot {
     authoritative_frontier: u64,
     readers: StoreReadHandle,
     canonical_sources: Vec<SearchProjectionRow>,
-    // Declared last so the read fence is released only after snapshot fields drop.
     _lease: crate::connection::StoreReadLease,
 }
 
@@ -217,8 +216,6 @@ impl SearchIndex {
         validated_frontier: Option<u64>,
     ) -> Result<SearchSnapshot, StoreError> {
         for attempt in 0..2 {
-            // The snapshot holds the maintenance read fence. SQL reads take a
-            // permit only for their actual blocking lifetime.
             let lease = self.readers.search_lease().await?;
             let before = self.authoritative_frontier(&lease).await?;
             let (version, frontier) = self.pinned_snapshot(&lease).await?;
@@ -588,7 +585,6 @@ impl SearchSnapshot {
                 return Err(StoreError::StoreCorrupt);
             }
         }
-        // Historical objects retain their owner ID for provenance, not for exact binding.
         // Flat alternatives keep parser stack use bounded; AND binds before OR.
         let exact = identifiers
             .iter()
@@ -843,7 +839,6 @@ fn filter_sql(filter: &SearchHardFilter) -> Option<String> {
             if filter.object_only {
                 clauses.push(format!("candidate_id IN ({values})"));
             } else if filter.source_kind.as_deref() == Some("evidence_surface") {
-                // A span borrows its observation grant, not a grant for a separate object.
                 clauses.push(format!(
                     "row_variant = 'evidence_surface' AND source_ref IN ({values})"
                 ));
@@ -864,8 +859,6 @@ fn filter_sql(filter: &SearchHardFilter) -> Option<String> {
         });
     }
     for literal in &filter.condition_literals {
-        // Match the native post-read substring check without interpreting the
-        // typed literal as a wildcard or query expression.
         clauses.push(contains(literal));
     }
     if !filter.excluded_identifiers.is_empty() {
@@ -1036,8 +1029,6 @@ fn filter_sql(filter: &SearchHardFilter) -> Option<String> {
     (!clauses.is_empty()).then(|| clauses.join(" AND "))
 }
 
-// The hard filter is already a conjunction of complete predicates. Wrapping it
-// would add a parser recursion level to every predicate without changing precedence.
 fn append_filter(hard: Option<String>, selector: String) -> Option<String> {
     Some(match hard {
         Some(hard) => format!("{hard} AND ({selector})"),
@@ -1521,7 +1512,6 @@ mod tests {
             "SQLite FTS5 BM25 must rank the strongest hit first before LIMIT"
         );
 
-        // Literal witness & exclusion must treat `%`, `_`, `'` as literal characters, never LIKE wildcards.
         let witnesses = snapshot
             .literal_witnesses("100%_a'b", filter.clone(), 2)
             .await
@@ -1604,12 +1594,8 @@ mod tests {
             .unwrap();
         let first = index.snapshot().await.unwrap();
         let second = index.snapshot().await.unwrap();
-        // Snapshots hold a read fence, not a SQL connection: further live
-        // snapshots stay usable instead of queueing behind the short permits.
         let third = index.snapshot().await.unwrap();
         assert_eq!(third.frontier(), second.frontier());
-        // Queued maintenance waits for the live read fences but must not
-        // deadlock behind them: releasing every snapshot completes the quiesce.
         let mut quiesce = Box::pin(writer.quiesce_for_backup());
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut quiesce)
@@ -1656,8 +1642,6 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
 
-        // The outer future and its lease are gone, but the started blocking
-        // closure is still alive. Maintenance must not pass it.
         assert!(
             tokio::time::timeout(Duration::from_millis(100), readers.quiesce())
                 .await

@@ -1,4 +1,3 @@
-//! Request-local human metadata browsing over the canonical admission indexes.
 use super::*;
 use evertrace_domain::query::{
     MemoryBrowseCursor, MemoryBrowseOrder, MemoryBrowseQuery, MemoryReadingKind,
@@ -17,7 +16,6 @@ pub struct MemoryBrowseContext {
 }
 
 impl StoreState {
-    /// Directory identities only. Semantic memories are never serialized here.
     pub(crate) fn scope_directory_context(
         &self,
         query: &evertrace_domain::query::ScopeDirectoryQuery,
@@ -77,8 +75,6 @@ impl StoreState {
         if !parent_available {
             return Ok(context);
         }
-        // These existing canonical row keys are ordered repository/task/worktree,
-        // then by typed identity. Keep a prefix, so a budget cut cannot skip keys.
         let candidates = self
             .repositories
             .values()
@@ -358,8 +354,6 @@ impl StoreState {
             .events()
             .map(|event| event.target.repository_id())
             .collect::<BTreeSet<_>>();
-        // Borrow current typed records. Full canonical rows are formed only
-        // after visibility, scope, filters, counts and keyset selection.
         let candidates = self
             .atoms
             .values()
@@ -553,8 +547,6 @@ impl StoreState {
                 self.memory_candidate_row(candidate, &contracts)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Keep the existing canonical selected-row check as well. A divergence
-        // is corruption, not a silently shorter page with overstated counts.
         let items = filter_product_rows(
             items,
             &deleted,
@@ -760,8 +752,6 @@ impl StoreState {
         Ok(context)
     }
 
-    // Scope comes from each owning typed record, never from missing SQL columns.
-    // In particular, proposals with no base are not silently classified global.
     pub(super) fn memory_record_scope(
         &self,
         candidate: MemoriesCandidate<'_>,
@@ -857,7 +847,6 @@ impl<'a> MemoriesCandidate<'a> {
             Self::Membership(v, _) => core_scope(&v.scope_identity).repository_id(),
             Self::Procedure(v, _) => procedure_scope(&v.draft.scope).repository_id(),
             Self::Digest(v, _) => v.repository_id,
-            // Proposal projection columns do not define its owning scope.
             Self::Proposal(_, _) => None,
         }
     }
@@ -906,8 +895,6 @@ impl<'a> MemoriesCandidate<'a> {
                 .is_none_or(|v| lifecycle == Some(v.as_str()))
     }
 
-    // The same five-family product deletion predicate is used by the canonical
-    // row filter and by metadata selection before counts/paging.
     pub(crate) fn product_deleted(
         self,
         revisions: &BTreeSet<RevisionId>,
@@ -938,8 +925,6 @@ impl<'a> MemoriesCandidate<'a> {
 }
 
 impl RepositoryClosureKeys {
-    // Borrowing entry for the existing repository product predicate. The
-    // JournalPayload path delegates here too; this is not a second policy.
     pub(super) fn references_memory(&self, candidate: MemoriesCandidate<'_>) -> bool {
         let Some(repository_id) = self.repository_id else {
             return false;

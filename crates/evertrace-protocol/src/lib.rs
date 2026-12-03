@@ -585,7 +585,6 @@ impl LocalClient {
         if !valid_build_id(&build_id) {
             return Err(ProtocolError::InvalidBuildId);
         }
-        // Web clients inspect the existing namespace without creating paths.
         let web_identity = if client_kind == dto::ClientKind::Web {
             let runtime = socket_path.parent().ok_or(ProtocolError::InvalidSocket)?;
             checked_runtime_metadata(

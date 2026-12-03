@@ -1,5 +1,3 @@
-//! Shared human-governance and metadata read helpers for integration tests.
-
 use std::sync::Arc;
 
 use evertrace_codex::CodexCapabilities;

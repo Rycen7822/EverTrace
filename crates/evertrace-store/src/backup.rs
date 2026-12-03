@@ -95,8 +95,6 @@ impl BackupTableStates {
                 .is_none_or(|table| table.projection_generation.is_some())
     }
 
-    /// The physical store sources of the current v4 format below `store/`:
-    /// `evertrace.sqlite` plus optional lazy `evertrace_search.zvec/` when present.
     fn store_files(
         &self,
         native_dir: &Path,
@@ -1072,8 +1070,6 @@ pub(crate) fn copy_restore_candidate(
     copy_verified_candidate(verification, destination, destination_root)
 }
 
-/// Ephemeral use of the same file manifest and streaming checksum algorithm:
-/// compare the prepared native tree with the published tree before writes resume.
 pub(crate) fn native_upgrade_manifest(
     native: &Path,
 ) -> Result<Vec<BackupFileManifest>, BackupError> {

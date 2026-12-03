@@ -1,5 +1,3 @@
-//! The single daemon configuration commit boundary: atomic temp-file fsync + rename,
-//! single RuntimeSnapshot publish, and single ConfigReloadAudit(Applied | Rejected | RestartRequired).
 use crate::{EngineService, WriterHandle};
 use evertrace_capture::RuntimeSnapshot;
 use evertrace_domain::{
@@ -181,8 +179,6 @@ impl ConfigReloadService {
         (active_hash, pending_hash)
     }
 
-    /// Recall owns cues, not operational configuration. Merge only its cue
-    /// update into the current file while serializing with configuration commits.
     pub(crate) async fn publish_recall_cues(
         &self,
         proposed: &RuntimeSnapshot,

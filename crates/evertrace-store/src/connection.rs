@@ -83,9 +83,6 @@ fn open_read_connection(
     Ok(connection)
 }
 
-/// One published read binding. Only a writer that completed startup validation
-/// (or the standalone read-only opener) may publish it; revocation on close or
-/// incarnation bump drains pooled connections and makes later reads fail closed.
 #[derive(Clone, Copy)]
 pub(crate) struct ReadBinding {
     pub(crate) writer_bound: bool,
@@ -636,7 +633,6 @@ impl StoreReadHandle {
         guard
     }
 
-    /// Read the persisted journal through a short-lived read-only connection.
     pub async fn journal_rows(&self) -> Result<Vec<crate::JournalRow>, crate::StoreError> {
         self.read(|connection, _| crate::sqlite_state::read_all_rows(connection))
             .await
@@ -762,7 +758,6 @@ impl std::fmt::Debug for StoreReadHandle {
     }
 }
 
-/// The physical database path for one data root.
 pub(crate) fn sqlite_path(data_dir: &Path) -> PathBuf {
     native_root(data_dir).join(crate::sqlite_state::SQLITE_FILE_NAME)
 }
@@ -788,9 +783,6 @@ mod tests {
                 readers
                     .read(move |connection, cancel| {
                         started_tx.send(()).unwrap();
-                        // A real query loop that has genuinely started before the
-                        // caller cancels; the token is checked in Rust and the
-                        // SQLite progress handler interrupts the statement.
                         for _ in 0..1_000_000 {
                             cancel.check()?;
                             connection
@@ -808,12 +800,10 @@ mod tests {
             .expect("read started");
         task.abort();
         let _ = task.await;
-        // The permit and fence are released only after the real closure exits.
         let guard = tokio::time::timeout(Duration::from_secs(5), readers.quiesce())
             .await
             .expect("cancelled read drained");
         drop(guard);
-        // Both read permits and the shared writer binding still work.
         let (first, second) = tokio::join!(
             readers.read(|connection, _| crate::sqlite_state::read_persisted_frontier(connection)),
             readers.read(|connection, _| crate::sqlite_state::read_persisted_frontier(connection))

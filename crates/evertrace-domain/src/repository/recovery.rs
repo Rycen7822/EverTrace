@@ -1,5 +1,3 @@
-//! Immutable S16 recovery request, bundle, and application contracts.
-
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};

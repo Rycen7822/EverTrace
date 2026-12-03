@@ -1,5 +1,3 @@
-//! Orthogonal durable repository gates shared by live reads and background work.
-
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -9,9 +7,6 @@ use evertrace_domain::{
 };
 use evertrace_store::{JournalCommand, JournalEventDraft, JournalPayload};
 
-/// Request-local authority for trust assessment, never a Host capability report.
-/// Retained human reads may use the daemon's native user configuration without
-/// observing a Host/session; other ingest/execution callers retain report-only gating.
 pub(crate) enum RepositoryReadAuthority<'a> {
     Observed(&'a evertrace_codex::CodexCapabilities),
     CurrentConfig(std::path::PathBuf),
@@ -74,8 +69,6 @@ impl<'a> RepositoryReadAuthority<'a> {
     }
 }
 
-/// Inventory freshness is deliberately absent: pending asset discovery must
-/// not invalidate independently authorized source-only L0 or archived CAS.
 pub(crate) fn repository_read_gate(repository: &RepositoryInstance, purged: bool) -> bool {
     !purged
         && !repository.user_disabled
@@ -90,8 +83,6 @@ pub(crate) fn row_repository_contexts_from_scopes<'a, 'b>(
     rows: &[&'a evertrace_store::ObjectRow],
 ) -> Result<std::collections::BTreeMap<&'a str, BTreeSet<RepositoryId>>, crate::WriterActorError> {
     let scope_refs = |row: &'a evertrace_store::ObjectRow| {
-        // An admitted source's physical coordinate scopes that leaf. The Task
-        // associates it with work; it does not make it depend on sibling shards.
         let physical_source = matches!(
             row.object_kind.as_deref(),
             Some("source_receipt" | "evidence_surface")
@@ -158,9 +149,6 @@ pub(crate) fn row_repository_contexts_from_scopes<'a, 'b>(
     Ok(result)
 }
 
-/// Persist an actual Untrusted observation against the exact repository facts
-/// used to resolve its trust locator. Concurrent identity/permission changes
-/// require a new observation; a stale result cannot revoke a different instance.
 pub(crate) async fn record_trust_revocations(
     writer: &crate::WriterHandle,
     observed: Vec<RepositoryInstance>,
@@ -246,8 +234,6 @@ pub(crate) async fn record_trust_revocations(
     Ok(true)
 }
 
-/// One current actor read and one bounded decision per referenced repository,
-/// shared by candidate consumers. It never reads an inventory or source JSONL.
 pub(crate) async fn blocked_repositories(
     writer: &crate::WriterHandle,
     ids: BTreeSet<RepositoryId>,
@@ -333,8 +319,6 @@ pub(crate) async fn repository_read_assessment(
     Ok((blocked, revoked))
 }
 
-/// Current finite assets are read from protected CAS only after matching the
-/// original verified context and the repository's current restoration boundary.
 pub(crate) async fn read_inventory_before(
     writer: &crate::WriterHandle,
     bindings: &crate::McpBindingAuthority,
@@ -369,8 +353,6 @@ async fn assess_inventory_before(
     let context = writer.inventory_context(&fact.context, None).await?;
     let completion = context.post_restoration_completion();
     if completion.is_none_or(|current| current.job_id != fact.job_id) {
-        // A historical fact must not rescan a newer completion. Closed user or
-        // revocation gates still wait for the explicit enable operation.
         assessment.stale = completion.is_none()
             && context.repository.as_ref().is_some_and(|repository| {
                 repository_read_gate(repository, context.purge_pending_or_purged)
@@ -404,8 +386,6 @@ async fn assess_inventory_before(
     Ok(assessment)
 }
 
-// Live authorization only: old CAS must not trigger a second scan of current
-// assets. Both readers retain the same Host, trust and restoration gates.
 async fn inventory_read_gate(
     writer: &crate::WriterHandle,
     bindings: &crate::McpBindingAuthority,
@@ -467,9 +447,6 @@ async fn inventory_read_assessment_gate(
     Ok((host, revoked))
 }
 
-/// Read an already committed session-time completion. Current authorization
-/// and a restored current completion remain necessary, but current asset bytes
-/// cannot rewrite the capabilities observed before the source boundary.
 pub(crate) async fn read_procedure_historical_inventory(
     writer: &crate::WriterHandle,
     bindings: &crate::McpBindingAuthority,

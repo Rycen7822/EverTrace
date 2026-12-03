@@ -1,5 +1,3 @@
-//! S12 Task/Workstream command and derived-state facade.
-
 pub mod artifact;
 pub mod attempt;
 pub mod episode;

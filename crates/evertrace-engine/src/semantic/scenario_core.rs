@@ -1,4 +1,3 @@
-//! Scenario updates and Core/global-support proposal commands.
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
@@ -1526,13 +1525,10 @@ pub async fn reconcile_support_on_startup(
             }),
         );
     }
-    // Atomically withdraw guidance for the whole affected chain. Individual
-    // workers later publish outcomes against the original contracts.
     if !events.is_empty() {
         let command = JournalCommand::new(CommandId::new_v7(), events)?;
         writer.commit(&command, occurred_at_us).await?;
     }
-    // A terminal validation is already authoritative. Repair publication without creating another generation or job.
     for batch in holds.chunks(usize::from(u16::MAX)) {
         let events = batch
             .iter()

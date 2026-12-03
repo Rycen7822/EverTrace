@@ -1,5 +1,3 @@
-//! Shared HTTP LLM provider stub and local protocol test helpers.
-
 use std::net::SocketAddr;
 
 use tokio::{

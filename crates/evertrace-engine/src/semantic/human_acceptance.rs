@@ -121,7 +121,6 @@ pub enum HumanGovernanceError {
     Store,
 }
 
-/// Protected human decisions and reserved capture recovery, independent of any management surface.
 #[derive(Clone)]
 pub struct HumanAcceptanceService {
     writer: WriterHandle,
@@ -218,7 +217,6 @@ impl HumanAcceptanceService {
         let mut support_revision = WEB_CONFLICT_SUPPORT_REVISION;
         let mut seeds = std::collections::BTreeSet::new();
         if let Some((_, member, atom, _)) = withdrawal {
-            // Withdrawal changes both the exact Atom and the membership authorization.
             seeds.extend([member, atom]);
             support_revision = WEB_ATOM_SUCCESSOR_SUPPORT_REVISION;
         }
@@ -704,7 +702,6 @@ impl HumanAcceptanceService {
             return Err(HumanGovernanceError::Store);
         };
         let mut event = event.clone();
-        // Bind the originating Web review to this existing journal event, without an acceptance source or another ledger.
         event.causation_id = Some(web_disposition_cause(frontier, digest));
         let command = JournalCommand::new(command.command_id(), vec![event])
             .map_err(|_| HumanGovernanceError::Store)?;

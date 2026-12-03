@@ -32,8 +32,6 @@ pub async fn run(config: Option<PathBuf>, backup: PathBuf) -> Result<(), Box<dyn
         home.as_deref(),
         |name| env::var_os(name),
     )?;
-    // The package source is the explicit sibling of this running installation,
-    // never PATH resolution or an executable recovered from the backup.
     let executable = env::current_exe()?;
     let hook = executable
         .parent()

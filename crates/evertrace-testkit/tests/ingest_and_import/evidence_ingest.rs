@@ -438,9 +438,6 @@ async fn replay_after_lost_ack_is_idempotent_and_same_payload_distinct_records_r
     assert_eq!(replay_progress.replayed_frames, 300);
     assert!(!replay_path.exists());
 
-    // Cross both the 64-command read chunk and the 256-frame daemon page.
-    // A long already-committed prefix must advance its cursor and ack only
-    // after the final page, without adding objects or rewriting presentation.
     fs::write(&replay_path, &replay_bytes).unwrap();
     fs::set_permissions(&replay_path, fs::Permissions::from_mode(0o600)).unwrap();
     let (stop, receiver) = tokio::sync::watch::channel(false);
@@ -509,7 +506,6 @@ async fn native_first_ingest_freezes_probe_without_rewriting_old_observations() 
     let transcript = temp.path().join("sessions/2026/09/09/rollout-2026-09-09T00-00-00-01a083a5-79c1-7343-821a-a8e571f9ad26.jsonl");
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     let session = "01a083a5-79c1-7343-821a-a8e571f9ad26";
-    // Synthetic external format, parsed through the same bounded native reader.
     fs::write(&transcript, format!("{{\"ordinal\":0,\"timestamp\":\"now\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"session_id\":\"{session}\"}}}}\n")).unwrap();
     let (snapshot, mut runtime) = prepare(temp.path());
     for (event, turn) in [
@@ -601,8 +597,6 @@ async fn native_first_ingest_freezes_probe_without_rewriting_old_observations() 
     };
     assert_eq!(ingestor.drain_once().await.unwrap().committed_frames, 3);
     reconcile_once(reconcile.clone(), &handle).await.unwrap();
-    // Original records are now committed, while their separately durable
-    // successful namespace probes have not yet been ingested.
     let first = handle.project().await.unwrap();
     assert_eq!(object_kind_count(&first.rows, "source_observation"), 3);
     let old_rows = first
@@ -644,8 +638,6 @@ async fn native_first_ingest_freezes_probe_without_rewriting_old_observations() 
         .collect::<Vec<_>>();
     drop(spool);
     assert_eq!(selected.len(), 2);
-    // Delay only the earliest result's real durable witness. Its raw record
-    // was already committed first; neither the record nor probe is fabricated.
     assert_eq!(
         ingestor
             .drain_observations_once(&selected)
@@ -947,8 +939,6 @@ async fn source_local_capture_keeps_projection_validation_before_commit() {
     let writer = open_writer(&store_dir).await.unwrap();
     let before = writer.journal_rows().await.unwrap();
     let (handle, task) = spawn_writer(writer, 8).unwrap();
-    // Finish actor startup before injecting damage so the ingest barrier,
-    // not startup reconciliation, is the operation being checked.
     handle.sync_frontier().await.unwrap();
     let ahead_seq = before.last().map_or(1, |row| row.seq + 1);
     rusqlite::Connection::open(store_dir.join("store/evertrace.sqlite"))

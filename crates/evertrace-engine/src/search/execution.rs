@@ -1,4 +1,3 @@
-//! One request's canonical Work state, shared with the existing Procedure route.
 use evertrace_domain::{
     ids::TaskId,
     query::{
@@ -14,7 +13,6 @@ use evertrace_store::JournalPayload;
 use super::detail::SearchReadAccess;
 use crate::semantic::ResolverContext;
 
-/// A read target or human selection never lends its caller a managed Work state.
 pub(crate) async fn current_rule_context(
     access: &SearchReadAccess<'_>,
     query: &SearchContext,
@@ -58,8 +56,6 @@ async fn checked_phase(
     {
         return None;
     }
-    // The exact current declaration proves Phase only. This is not a capture-backed
-    // Episode search candidate, and does not need to walk its lane receipts.
     let read = access
         .check_record(
             &episode.episode_id.to_string(),
@@ -78,7 +74,6 @@ async fn checked_phase(
     {
         return None;
     }
-    // The authorized episode proves its declaration, not that this phase executed successfully.
     let serde_json::Value::String(kind) =
         serde_json::to_value(current.phase_contract.phase_kind).ok()?
     else {
@@ -97,7 +92,7 @@ async fn checked_phase(
         ],
     };
     if fields.validate().is_err() {
-        fields.bindings.pop(); // An oversized display label does not invalidate the enum.
+        fields.bindings.pop();
     }
     Some(fields)
 }

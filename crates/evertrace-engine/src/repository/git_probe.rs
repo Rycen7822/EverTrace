@@ -1,9 +1,3 @@
-//! Read-only bounded Git probe evidence. This is the only product code path
-//! that executes `git`: it can only express the closed [`GitProbeOp`]
-//! allowlist, always runs with `GIT_OPTIONAL_LOCKS=0`, no pager and a fixed
-//! `LC_ALL=C` locale, and enforces [`ProbeLimits`] by killing the child
-//! process as soon as any bound is exceeded.
-
 use std::{
     cell::Cell,
     collections::BTreeSet,
@@ -42,9 +36,6 @@ thread_local! {
     static SHARED_PROBE_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// Applies one absolute budget to every closed Git operation performed by
-/// `operation` on this blocking worker thread. Nested scopes can only shorten
-/// the active deadline.
 pub(crate) fn with_probe_deadline<T>(deadline: Instant, operation: impl FnOnce() -> T) -> T {
     SHARED_PROBE_DEADLINE.with(|slot| {
         let previous = slot.replace(Some(
@@ -222,7 +213,6 @@ impl GitProbeOp {
                 .map(str::to_owned),
             ),
             Self::CatFileBatchCheck { .. } => {
-                // The OID travels over stdin (see `stdin_bytes`), never argv.
                 argv.extend(["cat-file", "--batch-check"].map(str::to_owned))
             }
             Self::DiffRawRange { base, tip } => {
@@ -278,9 +268,6 @@ impl GitProbeOp {
         }
     }
 
-    /// Bytes written to the child's stdin, if the operation reads from it.
-    /// Only `cat-file --batch-check` does, and it receives exactly one
-    /// parser-checked OID line so no untrusted text ever reaches argv.
     fn stdin_bytes(&self) -> Option<Vec<u8>> {
         match self {
             Self::CatFileBatchCheck { oid } => Some(format!("{}\n", oid.as_str()).into_bytes()),
@@ -341,7 +328,6 @@ pub struct AdminPathProbe {
     pub present: bool,
 }
 
-/// Versioned typed probe evidence; the resolver consumes only this structure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitProbeEvidence {
     pub probe_schema_version: u32,
@@ -1091,20 +1077,12 @@ fn validate_pinned_cwd(
     Ok(())
 }
 
-/// Normalizes a remote URL into a credential-free `scheme://host/path`
-/// locator. Password-bearing locators fail closed (`None`); username-only
-/// locators are stripped. Unparseable inputs return `None`. The returned
-/// value is an intermediate only — it is hashed by [`remote_fingerprint`]
-/// before it may leave this module.
 fn normalize_remote_locator(raw: &str) -> Option<String> {
     if raw.bytes().any(|byte| byte == 0 || byte.is_ascii_control()) {
         return None;
     }
     if raw.contains("://") {
         let parsed = url::Url::parse(raw).ok()?;
-        // A password-bearing locator never contributes a fingerprint at all;
-        // stripping it and continuing would still leak the fact (and the
-        // shape) of a credentialed remote.
         if parsed.password().is_some() {
             return None;
         }
@@ -1146,7 +1124,6 @@ fn normalize_remote_locator(raw: &str) -> Option<String> {
         if raw.starts_with('/') {
             return Some(format!("file://{raw}"));
         }
-        // scp-like syntax: [user@]host:path
         let (user_host, path) = raw.split_once(':')?;
         let host = user_host.rsplit('@').next()?;
         if host.is_empty() || path.is_empty() {
@@ -1234,7 +1211,6 @@ pub fn probe_repository_pinned(
     )
 }
 
-/// Current repository discovery reads identity and refs, never worktree content.
 pub(crate) fn probe_repository_identity(
     candidate_path: &Path,
     evidence_refs: &[String],
@@ -1298,8 +1274,6 @@ fn admin_text(
     Ok(Some(text.into()))
 }
 
-// Resolve Git's relative admin pointers, checking every traversed directory
-// before lexical '..' removal. A symlink cannot change the pointer's meaning.
 fn admin_pointer(
     base: &Path,
     value: &str,
@@ -1332,8 +1306,6 @@ fn admin_pointer(
     Ok(path)
 }
 
-/// One bounded filesystem-only locator for both discovery and read gates.
-/// The nearest .git wins; ordinary names HEAD/objects alone are not Git.
 pub(crate) fn workspace_git_location(
     candidate: &Path,
     deadline: Instant,
@@ -1360,8 +1332,6 @@ pub(crate) fn workspace_git_location(
             Err(error) => return Err(map_fs_error(&error)),
         };
         if marker.is_none() {
-            // A bare admin directory has a coherent triad, not one generic
-            // file/directory name. Missing components are not probe errors.
             let mut present = 0;
             for name in ["HEAD", "objects", "refs"] {
                 match std::fs::symlink_metadata(ancestor.join(name)) {
@@ -2077,15 +2047,10 @@ fn probe_status_and_verify_head(
     Ok(())
 }
 
-/// Machine-readable classification of one `cat-file --batch-check` response
-/// line. Only stdout is parsed; stderr text is never inspected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BatchCheckPresence {
-    /// The OID is not an object in this repository at all.
     Missing,
-    /// The object exists and is a commit.
     Commit,
-    /// The object exists but is not a commit.
     NonCommit,
 }
 
@@ -2123,9 +2088,6 @@ fn parse_batch_check_presence(stdout: &[u8], oid: &GitOid) -> Option<BatchCheckP
     })
 }
 
-/// Classifies a finished `cat-file --batch-check` run for one OID. Timeout,
-/// truncation, a non-zero exit or malformed stdout are all probe omissions,
-/// never silently a negative.
 fn classify_batch_check_output(
     output: &CommandOutput,
     oid: &GitOid,
@@ -2168,9 +2130,6 @@ fn classify_merge_base_output(
     }
 }
 
-/// A successful merge-base equal to an endpoint proves ancestry in that
-/// direction. An unrelated/interior base proves neither direction. Check
-/// presence first so an absent object is distinct from an unreadable graph.
 fn continuity_base(output: &CommandOutput) -> Result<Option<GitOid>, ProbeUnavailableReason> {
     if output.timed_out {
         return Err(ProbeUnavailableReason::Timeout);
@@ -2196,7 +2155,6 @@ fn probe_continuity(
     evidence: &mut GitProbeEvidence,
     known_head_oids: &[GitOid],
 ) {
-    // Unborn HEAD carries no ancestry to prove; that is not an omission.
     let Some(head) = evidence.head_oid.clone() else {
         return;
     };
@@ -2315,7 +2273,6 @@ fn probe_git_operation(canonical: &Path, limits: &ProbeLimits, evidence: &mut Gi
     });
 }
 
-/// Inspect the sequencer directory without following links or reading marker bodies.
 fn rebase_directory_state(
     path: &Path,
     required: &[&str],
@@ -2358,7 +2315,6 @@ fn rebase_directory_state(
     Some(verified().unwrap_or(GitOperation::Other))
 }
 
-/// A verified local marker describes in-progress state, not a completed operation or its actor.
 fn commit_marker_state(
     canonical: &Path,
     path: &Path,
@@ -2653,8 +2609,6 @@ mod tests {
 
         std::fs::rename(&root, &replacement).unwrap();
         std::fs::rename(&displaced, &root).unwrap();
-        // The open descriptor still names A, while root locator validation
-        // conservatively detects the rename/ABA metadata change.
         assert!(confined.revalidate().is_err());
         let after_aba = probe_recovery_capture_scoped_pinned(
             &cwd,
@@ -2841,11 +2795,9 @@ mod tests {
                 "diff" => assert!(
                     argv.contains(&"--raw".to_owned()) || argv.contains(&"--binary".to_owned())
                 ),
-                // The queried OID travels over stdin, never argv.
                 "cat-file" => assert_eq!(argv, &["--no-pager", "cat-file", "--batch-check"]),
                 _ => {}
             }
-            // No argv ever embeds a raw OID for the stdin-fed operation.
             if op.stdin_bytes().is_some() {
                 assert_eq!(argv.len(), 3, "{argv:?}");
             }
@@ -2885,8 +2837,6 @@ mod tests {
             ),
             Some(BatchCheckPresence::NonCommit)
         );
-        // Malformed output fails closed: foreign echo, extra or missing
-        // fields, non-numeric size, extra lines, empty or non-UTF-8 bytes.
         let queried_text = queried.as_str();
         let foreign = oid('b');
         let malformed: Vec<Vec<u8>> = vec![
@@ -2921,8 +2871,6 @@ mod tests {
             classify_batch_check_output(&ok, &queried),
             Ok(BatchCheckPresence::Missing)
         );
-        // A non-zero exit (e.g. 128 from a damaged object store), timeout,
-        // truncation and malformed stdout are omissions, never negatives.
         let fatal = output(Some(128), b"", false, false);
         assert_eq!(
             classify_batch_check_output(&fatal, &queried),
@@ -2960,8 +2908,6 @@ mod tests {
             classify_merge_base_output(&output(Some(1), b"", false, false)),
             Ok(MergeBaseVerdict::NotAncestor)
         );
-        // 128 (missing/corrupt object), any other code, no code, timeout and
-        // truncation are all omissions.
         assert_eq!(
             classify_merge_base_output(&output(Some(128), b"", false, false)),
             Err(ProbeUnavailableReason::CorruptAdminMetadata)
@@ -3024,15 +2970,12 @@ mod tests {
 
     #[test]
     fn remote_fingerprints_are_hashed_and_fail_closed_on_passwords() {
-        // Password-bearing locators fail closed: no fingerprint at all, and
-        // neither the secret nor the host appears in the result or its Debug.
         let password = remote_fingerprint("https://user:secret@example.com/repo");
         assert_eq!(password, None);
         let debug = format!("{password:?}");
         assert!(!debug.contains("secret"));
         assert!(!debug.contains("example.com"));
 
-        // Username-only locators are stripped and hashed.
         let scp = remote_fingerprint("git@example.com:org/repo.git").unwrap();
         let https = remote_fingerprint("https://user@example.com/repo").unwrap();
         assert!(valid_fingerprint(&scp));
@@ -3040,9 +2983,6 @@ mod tests {
         assert!(!scp.contains("example.com"));
         assert!(!format!("{scp:?}").contains("example.com"));
 
-        // Normalization is stable: userinfo, default ports, case and
-        // trailing slashes collapse into one fingerprint; a non-default port
-        // is part of the remote's identity and changes the fingerprint.
         assert_eq!(
             remote_fingerprint("https://user:secret@example.com/org/repo.git"),
             None
@@ -3059,8 +2999,6 @@ mod tests {
             remote_fingerprint("git@Example.COM:org/repo.git"),
             remote_fingerprint("ssh://example.com/org/repo.git")
         );
-        // ssh is not a url-crate "special" scheme, so it has no default port
-        // to normalize: any explicit ssh port stays in the locator.
         assert_ne!(
             remote_fingerprint("ssh://git@example.com:22/org/repo.git"),
             remote_fingerprint("ssh://example.com/org/repo.git")

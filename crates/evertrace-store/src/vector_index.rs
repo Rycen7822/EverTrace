@@ -45,7 +45,6 @@ fn ensure_zvec_initialized() -> Result<(), StoreError> {
         .map_err(|()| StoreError::SearchEngine)
 }
 
-/// Physical directory path for the optional Zvec vector collection under `store/`.
 pub fn vector_index_path(native_dir: &Path) -> PathBuf {
     native_dir.join(VECTOR_INDEX_DIR)
 }
@@ -62,14 +61,12 @@ pub struct VectorIndexStats {
     pub dimension: Option<u32>,
 }
 
-/// Safe, RAII handle to one `vec_only` Zvec collection.
 pub struct ZvecVectorIndex {
     collection: Collection,
     dimension: Option<u32>,
 }
 
 impl ZvecVectorIndex {
-    /// Create a new `vec_only` Zvec collection or open an existing one at `dir`.
     pub fn create_or_open(dir: &Path, dimension: u32) -> Result<Self, StoreError> {
         if dimension == 0 {
             return Err(StoreError::InvalidInput);
@@ -121,7 +118,6 @@ impl ZvecVectorIndex {
         })
     }
 
-    /// Upsert `(row_id, embedding)` pairs into the WAL-backed Zvec collection.
     pub fn upsert(&self, entries: &[(&str, &[f32])]) -> Result<(), StoreError> {
         if entries.is_empty() {
             return Ok(());
@@ -155,7 +151,6 @@ impl ZvecVectorIndex {
         Ok(())
     }
 
-    /// Delete vector documents by `row_id`.
     pub fn delete(&self, row_ids: &[&str]) -> Result<(), StoreError> {
         if row_ids.is_empty() {
             return Ok(());
@@ -222,14 +217,12 @@ impl ZvecVectorIndex {
         Ok(hits)
     }
 
-    /// Flush active WAL/memory buffers to persistent segments.
     pub fn flush(&self) -> Result<(), StoreError> {
         self.collection
             .flush()
             .map_err(|_| StoreError::SearchEngine)
     }
 
-    /// Merge segments and reclaim tombstoned vectors.
     pub fn optimize(&self) -> Result<(), StoreError> {
         self.collection
             .optimize()

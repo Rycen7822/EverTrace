@@ -6,7 +6,6 @@ pub(crate) const fn negative_review_proof_limit() -> usize {
 
 struct CompiledRelativeContext {
     phase: Option<ProcedurePhase>,
-    // Outer None is unknown; Some(None) is a verified current absence.
     failure_signature: Option<Option<String>>,
 }
 
@@ -216,8 +215,6 @@ impl ProcedureUsageCurrentView {
                 _ => None,
             });
             let Some(original) = matching.next() else {
-                // Historical exposure may share an envelope with a new route.
-                // It cannot authorize a new Returned event for this request.
                 continue;
             };
             if matching.next().is_some() {
@@ -306,7 +303,6 @@ impl ProcedureUsageCurrentView {
                 items: vec![],
             });
         };
-        // An explicit workspace is a read target, not a replacement execution.
         let mut primary_anchor = (*anchor).clone();
         primary_anchor.repository_id = episode.repository_instance_id;
         primary_anchor.worktree_id = episode.worktree_instance_id;
@@ -396,8 +392,6 @@ impl ProcedureUsageCurrentView {
             })
             .flatten();
         if let Some(checkpoint) = &execution.checkpoint {
-            // These are typed current Work facts, not query text or guessed
-            // host state. All other constraint fields remain unknown.
             let phase_kind = serde_json::to_value(checkpoint.phase_contract.phase_kind)
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_owned))
@@ -686,10 +680,6 @@ impl ProcedureUsageCurrentView {
         Self::from_snapshot_input(snapshot, false, false)
     }
 
-    /// Construct the same usage reducer from a named request-local selection.
-    /// The selection is deliberately not a `ProjectionSnapshot`: callers must
-    /// provide the current frontier and the finite closure their operation
-    /// consumes.
     pub(crate) fn from_rows(
         frontier: u64,
         rows: &[evertrace_store::ObjectRow],
@@ -697,10 +687,6 @@ impl ProcedureUsageCurrentView {
         Self::from_rows_input(frontier, rows, false, false)
     }
 
-    /// Candidate text is only a read filter. Every selected binding and source
-    /// is subsequently decoded and checked by the normal physical validator.
-    /// Retain all successors of a selected Operation's binding, including a
-    /// correction that assigns it to another Task.
     pub(crate) fn execution_rows(
         current: &evertrace_store::projections::CurrentFacts,
         usage_id: evertrace_domain::ids::ProcedureUsageId,
@@ -735,8 +721,6 @@ impl ProcedureUsageCurrentView {
             rows.push(row);
             true
         };
-        // A finite closure over these concrete Work/L0 types, not a persistent
-        // cursor or a general dependency registry. Large traces remain pending.
         for _ in 0..8 {
             let mut changed = false;
             for row in current.other_data_rows() {
@@ -817,8 +801,6 @@ impl ProcedureUsageCurrentView {
                     serde_json::from_str(json).map_err(|_| SemanticServiceError::InvalidInput)?;
                 match payload {
                     JournalPayload::ProcedureUsageRecorded(value) => {
-                        // Only this usage's history establishes its first Returned
-                        // boundary. Cohort promotion has its own bounded consumer.
                         if value.procedure_usage_id != usage_id {
                             return Err(SemanticServiceError::InvalidInput);
                         }
@@ -896,9 +878,6 @@ impl ProcedureUsageCurrentView {
                 rows.push(row.clone());
                 changed = true;
             }
-            // Source objects are selected by their typed identities. Only a
-            // selected source row crosses the canonical-row boundary used by
-            // the existing reducer.
             let observation_ids = wanted
                 .iter()
                 .filter_map(|reference| {
@@ -958,8 +937,6 @@ impl ProcedureUsageCurrentView {
                 }
                 changed = true;
             }
-            // Only receipt IDs were added above; surfaces use the same
-            // observation identities selected in this pass.
             for id in observation_ids {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
@@ -992,9 +969,6 @@ impl ProcedureUsageCurrentView {
         Self::from_rows_input(frontier, rows, false, true)
     }
 
-    /// Promotion consumes existing, validated usage outcomes, not the execution
-    /// history needed to derive a new usage. Select rows before decoding bodies,
-    /// while sharing current-revision and negative-review reduction below.
     pub(crate) fn from_promotion_snapshot(
         snapshot: &ProjectionSnapshot,
     ) -> Result<Self, SemanticServiceError> {
@@ -1511,8 +1485,6 @@ impl ProcedureNegativeReviewSelection {
     }
 }
 
-// The negative selector consumes these proof facts only; it does not require a
-// complete usage view or any physical execution/source history.
 struct NegativeReviewInputs<'a> {
     negatives: &'a std::collections::BTreeMap<
         evertrace_domain::ids::ProcedureNegativeEvidenceId,
@@ -2769,8 +2741,6 @@ fn advance_procedure_usage_inner(
         .procedures
         .get(&current.procedure_revision_id)
         .ok_or(SemanticServiceError::InvalidInput)?;
-    // An unproven temporal association must not poison the append-only usage
-    // references and prevent a later, genuinely post-return action from advancing.
     if request
         .action_operation_refs
         .iter()
@@ -2867,8 +2837,6 @@ fn advance_procedure_usage_inner(
     if !current.validate_successor(&next) {
         return Err(SemanticServiceError::InvalidInput);
     }
-    // Retain the existing three-success selection only. Larger configured
-    // cohorts are submitted explicitly, not searched with N nested loops.
     let promotion = if inline_promotion && stable_min_outcome_supported == 3 {
         promotion_event(view, &next, context.occurred_at_us)?
     } else {
@@ -3034,9 +3002,6 @@ pub(crate) const PROMOTION_USAGE_LIMIT: usize = 4096;
 
 pub(crate) const PROCEDURE_USAGE_JOB_KIND: &str = "procedure_usage_evaluation_v1";
 
-/// Job/lease/audit writes are deliberately outside this input frontier. An
-/// incomplete evaluation sleeps until evidence changes, including late bindings
-/// and checkpoints; completing its own job cannot wake it again.
 pub(crate) fn procedure_input_watermark_rows(rows: &[evertrace_store::ObjectRow]) -> u64 {
     rows.iter()
         .filter(|row| {
@@ -3069,8 +3034,6 @@ pub(crate) fn procedure_input_watermark_rows(rows: &[evertrace_store::ObjectRow]
         .unwrap_or(0)
 }
 
-/// Select current usage rows using projection identities, without decoding or
-/// copying every Procedure, Task and usage body before the selection deadline.
 pub(crate) struct ProcedureUsageCandidates<'a> {
     pub(crate) rows: Vec<&'a evertrace_store::ObjectRow>,
     pub(crate) context_watermarks: std::collections::BTreeMap<(String, Option<String>), u64>,
@@ -3103,9 +3066,6 @@ pub(crate) fn procedure_usage_candidates(
             current.insert(id, row);
         }
     }
-    // These source families carry task metadata in their canonical rows too.
-    // Keep their original contribution when the finite execution closure is
-    // unavailable and the scheduler uses this contextual fallback watermark.
     for (task, seq) in snapshot
         .source_receipts()
         .map(|(receipt, seq)| (receipt.task_id, seq))
@@ -3158,8 +3118,6 @@ impl ProcedureUsageCurrentView {
         }
         let mut binding = current;
         loop {
-            // Retained references are audit history, never an alternative
-            // authority. Every link to them must preserve the resolved owner.
             if !references.is_empty()
                 && (binding.assignment_status != evertrace_domain::work::AssignmentStatus::Resolved
                     || binding.primary_binding.task_id != current.primary_binding.task_id
@@ -3233,10 +3191,6 @@ impl ProcedureUsageCurrentView {
             })
     }
 
-    /// Exact authored action bytes are the conservative executable subset of
-    /// the existing text contract. No tool-name, phase-label or fuzzy match can
-    /// stand in for a Procedure-specific action. Prose without such a witness
-    /// remains unaligned, without poisoning the append-only usage references.
     fn observed_text<'a>(
         &'a self,
         id: &evertrace_domain::ids::SourceObservationId,
@@ -3326,8 +3280,6 @@ impl ProcedureUsageCurrentView {
                 Some((self.operation_end(&self.operations[&candidate].0), path))
             };
             if terminal.is_some() {
-                // Keep the earliest complete prefix both with and without a terminal match.
-                // An unanchored prefix cannot displace the later proof for the actual result.
                 verified = [
                     verified.as_ref().and_then(|path| extend(path, false)),
                     prefix.as_ref().and_then(|path| extend(path, true)),
@@ -3448,8 +3400,6 @@ impl ProcedureUsageCurrentView {
         })
     }
 
-    /// A negative needs the verifier already pinned to this use, not a search
-    /// through the Attempt's other results or a missing positive outcome.
     pub(crate) fn compile_pinned_usage_failure(
         &self,
         context: ProposalCommandContext,
@@ -3547,10 +3497,6 @@ impl ProcedureUsageCurrentView {
         {
             return Ok(None);
         }
-        // Persisted ownership references are append-only. Once a usage names
-        // an Attempt, stronger evidence from a sibling cannot replace it or
-        // be merged into it. This only narrows selection: the same current
-        // physical and semantic gates still validate all retained evidence.
         let pinned_attempt = match usage.attempt_ids.as_slice() {
             [id] => Some(*id),
             [] if usage.stage < ProcedureUsageStage::Adopted
@@ -3669,8 +3615,6 @@ impl ProcedureUsageCurrentView {
             && usage.action_aligned == ProcedureTruth::True
             && matches!(validate_physical_usage(self, usage), Ok((true, Some(id))) if id == attempt.attempt_id)
         {
-            // A terminal failure can leave the success path. Keep the
-            // already observed action while its actual bindings still agree.
             (usage.action_operation_refs.clone(), false)
         } else if draft.stage_alignment.is_some() {
             let Some((phase, windows)) = trace.action_windows(draft) else {
@@ -3682,7 +3626,6 @@ impl ProcedureUsageCurrentView {
             };
             (action, phase == ProcedurePhase::AlreadyCompleted)
         } else {
-            // Without a source-bound branch mapping there is no unique path.
             if !draft.actions.branches.is_empty() {
                 return Ok(None);
             }
@@ -3716,8 +3659,6 @@ impl ProcedureUsageCurrentView {
             scope_effect_refs: Vec::new(),
             evidence_refs: Vec::new(),
         };
-        // The Work verdict and reparse cover different things. A failed target
-        // may have a reproducible measurement without supporting an Outcome.
         let completion = match attempt.verification {
             AttemptVerification::Passed
                 if path_completed
@@ -3802,9 +3743,6 @@ pub(crate) struct ProcedurePromotionCohort {
 }
 
 impl ProcedureUsageCurrentView {
-    /// A finite, deterministic search, not proof that an unselected cohort
-    /// does not exist. Prefer smaller root sets so a broad early Task cannot
-    /// hide the simple {x,y}, {x}, {y}, {z}, {w} four-Task cohort.
     pub(crate) fn promotion_cohorts(
         &self,
         threshold: u32,
@@ -3823,7 +3761,6 @@ impl ProcedureUsageCurrentView {
             if std::time::Instant::now() >= deadline {
                 break;
             }
-            // A nonempty group already passed this immutable view's promotion gates.
             if target.is_none_or(|id| id == usage.procedure_revision_id)
                 && usage.stage == evertrace_domain::procedure::ProcedureUsageStage::Outcome
                 && usage.outcome_supported == evertrace_domain::procedure::ProcedureTruth::True
@@ -4197,8 +4134,6 @@ mod negative_review_selection_tests {
             frontier: 99,
             rows: vec![first, second],
         };
-        // These controls are intentionally undecodable: no unrelated body is
-        // copied or consumed while collecting this target's historical closure.
         for kind in [
             "task",
             "procedure_revision",
@@ -4363,8 +4298,6 @@ mod negative_review_selection_tests {
             view.usage_binding(&usage, first.operation_id),
             Some(&current)
         );
-        // Additional audit-only references in older ledgers cannot replace
-        // the actual Operation's required current binding or its lineage.
         let mut audit = first.clone();
         audit.work_binding_revision_id = WorkBindingRevisionId::new_v7();
         audit.operation_id = OperationId::new_v7();
@@ -4467,7 +4400,6 @@ mod negative_review_selection_tests {
                 1,
             ),
         );
-        // Only in-memory current metadata: no thousands of persisted histories.
         let mut ids = (0..PROMOTION_USAGE_LIMIT + 3)
             .map(|_| ProcedureUsageId::new_v7())
             .collect::<Vec<_>>();
@@ -4564,8 +4496,6 @@ mod negative_review_selection_tests {
             .collect(),
         };
         let full = ProcedureUsageCurrentView::from_snapshot(&snapshot).unwrap();
-        // A deliberately undecodable sentinel proves this unrelated body does
-        // not reach serde. It is not offered as valid durable receipt evidence.
         snapshot.rows.push(evertrace_store::ObjectRow {
             object_kind: Some("source_receipt".into()),
             payload_json: Some("x".repeat(64 * 1024).into()),

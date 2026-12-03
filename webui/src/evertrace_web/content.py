@@ -136,7 +136,7 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
     state, record, total = meta["content_state"], None, None
     if state == "ready":
         maximum = {
-            "atom_revision": 64 * 1024,  # The correction form needs the whole accepted value, not the first window.
+            "atom_revision": 64 * 1024,
             "procedure_revision": 128 * 1024,
             "revision_proposal_revision": 128 * 1024,
             "semantic_digest": 128 * 1024,

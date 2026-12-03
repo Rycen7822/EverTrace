@@ -67,9 +67,6 @@ fn current_facts(snapshot: &ProjectionSnapshot) -> CurrentFacts {
 #[test]
 fn episode_digest_run_wire_and_fingerprint_remain_fixed_and_targets_are_exclusive() {
     use evertrace_domain::semantic::{SemanticDerivationRun, SemanticDigest, SemanticSourceTarget};
-    // Pre-source Episode field order and nulls are command-identity bytes, not
-    // merely semantically equivalent JSON. The fingerprint is an independent
-    // ETC1 fixture for the unchanged Episode algorithm.
     let fingerprint = [
         237, 36, 79, 139, 201, 124, 217, 125, 63, 149, 186, 24, 35, 231, 214, 122, 68, 112, 157,
         35, 128, 113, 119, 120, 125, 167, 20, 45, 75, 193, 114, 181,
@@ -689,9 +686,6 @@ const FROZEN_MESSAGE_TEXTS: [&str; 3] = [
     "third frozen message",
 ];
 
-/// Session-import shaped messages for a frozen `SynthesisTarget::Source`
-/// interval. Only the test assembly differs from `source()`; every field stays
-/// an ordinary legal receipt/observation admitted through the real writer.
 fn session_message(
     label: &str,
     sequence: u64,
@@ -1102,7 +1096,6 @@ async fn provider_wire_adapters_preserve_application_and_usage() {
             );
             assert!(body["input"].is_string());
         }
-        // Even valid application JSON must not escape a truncated remote response.
         let mut truncated = envelope;
         if name == "anthropic" {
             truncated["stop_reason"] = "max_tokens".into();
@@ -1736,8 +1729,6 @@ fn source_summary_submission(
 
 #[tokio::test]
 async fn frozen_source_summary_requires_every_interval_message_ref() {
-    // A summary whose frozen refs cover the interval is accepted by the real
-    // writer, so the negative below is decided by source-ref completeness.
     let positive_root = TempDir::new().unwrap();
     let (mut writer, snapshot, source, messages) =
         frozen_source_prefix(&positive_root.path().join("store"), &[1, 2, 3]).await;
@@ -1770,8 +1761,6 @@ async fn frozen_source_summary_requires_every_interval_message_ref() {
     }));
     drop(writer);
 
-    // Omitting the middle interval Message is rejected by completeness even
-    // though the command itself is otherwise fully consistent.
     let negative_root = TempDir::new().unwrap();
     let (mut writer, snapshot, source, messages) =
         frozen_source_prefix(&negative_root.path().join("store"), &[1, 2, 3]).await;
@@ -1813,8 +1802,6 @@ async fn frozen_source_summary_requires_every_interval_message_ref() {
         )
     }));
 
-    // The rejected attempt consumed neither the journal nor the job: the same
-    // leased job accepts the complete refs for the same interval afterwards.
     let complete = messages
         .iter()
         .map(|(receipt, observation)| (receipt, observation))
@@ -1846,9 +1833,6 @@ async fn frozen_source_summary_requires_every_interval_message_ref() {
             && row.object_id.as_deref() == Some(&digest.semantic_digest_id.to_string())
     }));
 
-    // Control: the same interval and refs are accepted when the prefix really
-    // has no middle Message, so the rejection above is the omitted in-interval
-    // Message and not the refs/interval shape.
     let gap_root = TempDir::new().unwrap();
     let (mut writer, snapshot, source, messages) =
         frozen_source_prefix(&gap_root.path().join("store"), &[1, 3]).await;
@@ -1884,8 +1868,6 @@ async fn frozen_source_summary_requires_every_interval_message_ref() {
 #[tokio::test]
 async fn imported_source_prefix_rejects_late_message_before_objects_commit() {
     let root = TempDir::new().unwrap();
-    // Messages 1 and 3 exist, 2 has not arrived yet. This exercises imported
-    // prefix monotonicity after a summary, not frozen-ref validation alone.
     let (mut writer, snapshot, source, messages) =
         frozen_source_prefix(&root.path().join("store"), &[1, 3]).await;
     let complete = messages
@@ -2685,9 +2667,6 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
         response(serde_json::to_value(provider_application).unwrap()),
     )
     .await;
-    // This is the existing legal Episode/provider fixture, not a native Work
-    // bootstrap. The real inventory resolver is attached with no observed Host:
-    // unknown coverage must preserve a manual proposal, never mint authority.
     let runtime = scheduler_runtime(temp.path());
     runtime.validate().unwrap();
     let key = evertrace_capture::DeviceKeyStore::new(runtime.device_key_dir.clone())
@@ -2817,7 +2796,6 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
         1
     );
 
-    // The original scheduler consumes Inbox facts without another Episode delta.
     use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
     use tokio::sync::RwLock;
     let adapter = temp.path().join("adapter");

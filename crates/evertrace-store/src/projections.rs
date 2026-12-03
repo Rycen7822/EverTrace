@@ -145,7 +145,6 @@ pub fn wiki_projection(
 }
 
 pub(crate) const PROJECTION_GENERATION: u64 = 1;
-// S10 fail-closed safety ceiling. Pagination/cursors belong to the later S23 owner.
 const MAX_S10_RECONCILIATION_DEPENDENCIES: usize = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -357,7 +356,6 @@ impl ProjectionSnapshot {
             {
                 continue;
             }
-            // Wiki's render identity is recomputed from its sources, not written to CAS.
             if synthesis::restore_wiki_projection(row)?.is_some() {
                 continue;
             }
@@ -1168,9 +1166,6 @@ fn validate_source_local_relations(
             }
         }
     }
-    // Only witnesses already present at this Operation revision's frontier
-    // participate. Later evidence dirties normalization without retroactively
-    // making the previously committed revision invalid.
     let mut qualified = BTreeMap::<_, Vec<_>>::new();
     for (proof_id, (proof, proof_seq)) in observations {
         let (call, witness, supported) = match &proof.source_local_evidence {
@@ -1304,8 +1299,6 @@ fn validate_source_local_relations(
             .iter()
             .min_by_key(|id| observations[id].1)
             .ok_or(error)?;
-        // The first revision fixes the earliest result qualified at creation.
-        // A later witness may qualify an older result, but cannot move that anchor.
         if operation.operation_revision == 1 && occurrence.source_observation_refs[0] != *first {
             return Err(error);
         }
@@ -1343,8 +1336,6 @@ fn collect_normalization_dependencies(
         for id in &ids {
             dependencies.insert(source_observation_dependency(snapshot, *id)?)?;
         }
-        // New dirty facts include already-watermarked predecessors. The new
-        // fact's watermark ends this work; no periodic rescan or busy retry.
         collect_observation_relations(snapshot, &ids, dependencies)?;
     }
     let exact_key = selected.correlation.exact_key();
@@ -1550,7 +1541,6 @@ fn collect_capture_dependencies(
             lane_head = Some(lane_dependency);
         }
     }
-    // Row IDs are ordered lexically (@10 precedes @9). Only pass the current lane into reconciliation.
     let current_lane = if let Some(head) = lane_head {
         let JournalPayload::ExecutionLaneRecorded(lane) = &head.payload else {
             unreachable!()
@@ -1579,8 +1569,6 @@ fn collect_capture_dependencies(
     } else {
         None
     };
-    // Source import can precede physical normalization. Materialized or unlinked
-    // operations must wake this target without another source event.
     let mut operations = BTreeMap::new();
     let needles = cohort_observation_ids
         .iter()
@@ -1690,8 +1678,6 @@ fn collect_lane_attempt_dependencies(
     lane: ExecutionLaneId,
     dependencies: &mut DependencyCollector,
 ) -> Result<(), StoreError> {
-    // Successors retain lane membership, so the current head of any affected
-    // Attempt is among the rows mentioning this lane. Decode only those heads.
     let needle = serde_json::to_string(&lane.to_string()).map_err(|_| StoreError::InvalidInput)?;
     let mut attempts = BTreeMap::new();
     for row in snapshot.other_data_rows().filter(|row| {
@@ -2105,8 +2091,6 @@ impl CurrentFacts {
             .map(|(value, seq)| (value, *seq))
     }
 
-    /// Materialize one selected canonical source row for a bounded legacy
-    /// reducer. This does not expose or construct a row view over all facts.
     pub fn selected_source_row(
         &self,
         kind: &str,
@@ -2144,7 +2128,6 @@ impl CurrentFacts {
         }
     }
 
-    /// Explicitly materialize the legacy complete canonical-row output.
     pub fn into_full_snapshot(self) -> Result<ProjectionSnapshot, StoreError> {
         SourceFactsRef {
             source_receipts: &self.source_receipts,
@@ -2478,8 +2461,6 @@ pub struct MemoriesCurrentContext {
     pub next_cursor: Option<String>,
 }
 
-/// Request-local borrowed memories, shared by current browsing and history.
-/// Neither a second metadata schema nor an incomplete projection snapshot.
 #[derive(Clone, Copy)]
 pub(crate) enum MemoriesCandidate<'a> {
     Atom(&'a Atom, u64),
@@ -3376,7 +3357,6 @@ fn read_dependencies_with_support(
         JournalPayload::GlobalSupportValidationRecorded(value) => {
             refs.insert(value.support_contract_ref.to_string());
             refs.insert(value.successor_ref.clone());
-            // Invalid/missing and trigger refs explain the event, not promised readable dependencies.
         }
         JournalPayload::SemanticDigestRecorded(value) => {
             refs.extend(value.selected_direct_refs.iter().cloned());
@@ -4609,8 +4589,6 @@ fn referenced_history<'a, T, I: Ord + std::str::FromStr>(
     if aliases.is_empty() {
         return revisions.iter().filter_map(|id| history.get(id)).collect();
     }
-    // An object alias still needs its history. Exact lookups in all other
-    // families stay point reads.
     history
         .iter()
         .filter_map(|(id, entry)| {
@@ -5004,7 +4982,6 @@ impl StoreState {
         }
         let mut items = Vec::new();
         for reference in refs {
-            // MCP object/revision refs deliberately do not accept Capture row aliases.
             let selected = if let Ok(id) = reference.parse::<SourceReceiptId>() {
                 self.source_receipts
                     .get(&id)
@@ -5103,7 +5080,6 @@ impl StoreState {
                     *seq,
                 )?
             {
-                // Two matching roots preserve the repository-only ambiguity gate.
                 let mut roots = 0;
                 for (tree, seq) in self.worktrees.values().filter(|(tree, _)| {
                     tree.repository_instance_id == id
@@ -5202,8 +5178,6 @@ impl StoreState {
                     }
                 }
                 if let [stream] = streams.as_slice() {
-                    // Point-read declared references, never merge dependency
-                    // records into primary facts or follow their state closures.
                     for id in &stream.dependency_workstream_ids {
                         let target = if let Some((target, seq)) = self.workstreams.get(id) {
                             let payload =
@@ -5425,10 +5399,6 @@ impl StoreState {
         })
     }
 
-    /// Materialize only the stable control families ordinary Search consumes
-    /// from the already validated admission state. This is neither a complete
-    /// projection snapshot nor a retained cache; candidate bodies still have
-    /// their own current read at the writer boundary.
     pub(crate) fn normal_search_control_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
         let repository_closures = self
             .repository_closures
@@ -5455,10 +5425,6 @@ impl StoreState {
         )
     }
 
-    /// Construct only the concrete current rows named by ordinary Search's
-    /// candidates or their resolver closure. The admitted journal state is
-    /// authoritative under the held single-writer lock; this avoids turning a
-    /// selected read into a native scan of every captured payload.
     pub(crate) fn normal_search_reference_rows(
         &self,
         references: &BTreeSet<String>,
@@ -5562,8 +5528,6 @@ impl StoreState {
         let matches = |id: &str| references.contains(id);
         let mut rows = Vec::new();
 
-        // Seek high-cardinality source and Episode references by typed key; reading the current
-        // alias alongside an offered revision also lets the return gate reject a stale body.
         let mut episode_revisions = BTreeSet::new();
         for reference in references {
             if matches!(
@@ -5722,15 +5686,6 @@ impl StoreState {
         }
 
         if include_derived_candidate_rows {
-            // A small set of legal normal-Search object families are rendered
-            // only by their owning reducers. Keep that existing reduction for
-            // an explicitly selected candidate, but never execute it for
-            // ordinary evidence/source dependencies.
-            // Preserve the full projection's deletion closure before choosing
-            // the candidate. In particular, a support validation can only be
-            // suppressed after its CoreMembership/contract inputs establish
-            // the owned-support closure; selecting it first would hide those
-            // inputs from `filter_product_rows`.
             let mut blocked = scenario_core::conflicted_revisions(
                 &self.atom_revisions,
                 self.proposals.values().map(|(proposal, _)| proposal),
@@ -5764,7 +5719,6 @@ impl StoreState {
         Ok(rows)
     }
 
-    /// Exact typed facts in the existing authority graph, without building derived views or a global row index.
     fn stored_reference_rows(&self, reference: &str) -> Result<Vec<ObjectRow>, StoreError> {
         if let Ok(id) = reference.parse::<WorkstreamId>() {
             let Some((work, seq)) = self.workstreams.get(&id) else {
@@ -5777,7 +5731,6 @@ impl StoreState {
                 )
                 .map(|row| row.into_iter().collect());
         }
-        // Source coordinates are typed map keys, never a reason to walk unrelated Work/Semantic families.
         if let Ok(id) = reference.parse::<SourceReceiptId>() {
             return self
                 .source_receipts
@@ -6128,7 +6081,6 @@ impl StoreState {
         {
             rows.push(row);
         }
-        // Immutable HostOccurrence facts use the revision as their canonical row key.
         for row in &mut rows {
             if row.object_kind.as_deref() == Some("host_occurrence") {
                 row.row_id = format!(
@@ -6164,7 +6116,6 @@ impl StoreState {
         }
         if let evertrace_domain::query::ExactReadQuery::Record(record) = query {
             let key = record.reference.stable_key.as_str();
-            // A checkpoint shares its frozen Episode revision. Resolve its own row key on refresh/back too.
             if let Some((checkpoint, seq)) = self.checkpoint_by_reference(key) {
                 if record
                     .reference
@@ -6213,7 +6164,6 @@ impl StoreState {
                 );
             }
         }
-        // Bind a typed public ID using its existing canonical-current owner, then read that immutable revision.
         let reference = query.lookup_ref();
         let current = if matches!(query, evertrace_domain::query::ExactReadQuery::Record(record)
             if record.reference.revision_ref.is_none())
@@ -6322,7 +6272,6 @@ impl StoreState {
         )
     }
 
-    /// Same-object historical metadata; borrow candidates and retain only limit+1 selected references.
     pub(crate) fn revision_metadata(
         &self,
         reference: &evertrace_domain::query::HumanRevisionRef,
@@ -6509,7 +6458,6 @@ impl StoreState {
             if std::time::Instant::now() >= deadline {
                 return Ok(O::TooLarge);
             }
-            // Only canonical scalar/status columns leave this scope; no selected payload survives in the page.
             let row = self.memory_candidate_row(candidate, &contracts)?;
             page.records
                 .push(crate::JournalWriter::metadata_record(&row, None));
@@ -6672,7 +6620,6 @@ impl StoreState {
         {
             return None;
         }
-        // Journal admission already bound the protected Web approval to this accepted draft.
         Some(RepairedSupportAuthority {
             proposal_revision: proposal.proposal_revision_id,
             review_cause,
@@ -6697,7 +6644,6 @@ impl StoreState {
                 .core_conflict()
                 .or_else(|| proposal.core_conflict_declaration())
         {
-            // Exact fields and record windows must not reconstruct forgotten operands from shared sources.
             *suppressed |= [left, right].iter().any(|revision| {
                 self.atom_revisions.get(revision).is_none_or(|(atom, _)| {
                     self.deletions
@@ -6742,7 +6688,6 @@ impl StoreState {
             let has_deletions = self.deletions.events().next().is_some();
             let mut sources = BTreeSet::new();
             let mut scopes = BTreeSet::new();
-            // The archive receipt_ids index covers imports only; ordinary capture uses the same primary facts.
             for (receipt, seq) in self.source_receipts.values() {
                 if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(StoreError::Io);
@@ -6750,7 +6695,6 @@ impl StoreState {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
                 }
-                // Later observations are not dependencies of this immutable coverage receipt.
                 if *seq > row.source_event_seq {
                     continue;
                 }
@@ -6763,7 +6707,6 @@ impl StoreState {
                     continue;
                 };
                 sources.insert(source);
-                // Copy one actual witness per source/scope, not every protected record or another resident index.
                 if scopes.insert((
                     source,
                     receipt.task_id,
@@ -6775,7 +6718,6 @@ impl StoreState {
                         return Ok(None);
                     }
                 }
-                // An off-witness suppression must not leak through the coverage receipt's references/counts.
                 if has_deletions {
                     *suppressed |= source_suppressed(
                         self.deletions.events(),
@@ -6925,8 +6867,6 @@ impl StoreState {
                 validation.map(|event| event.validation_revision_id);
             use evertrace_domain::semantic::GlobalSupportState;
             let summary = support_read == SupportRead::Summary;
-            // Repair review can open the held Procedure and the current insufficient event,
-            // not the frozen contract body or the old event that declared the support valid.
             let review_window = support_read == SupportRead::ExactWindow
                 && matches!(
                     &payload,
@@ -6941,8 +6881,6 @@ impl StoreState {
             if (summary || review_window) && current_selection {
                 current_support =
                     validation.filter(|event| summary && event.state == GlobalSupportState::Valid);
-                // The membership's one direct support is its Atom. Traverse that Atom's own cohort,
-                // but report the selected membership contract's validation rather than the Atom's.
                 let member = match &payload {
                     JournalPayload::CoreMembershipRecorded(member) => Some(member.as_ref()),
                     _ => current_support.and_then(|event| {
@@ -6988,8 +6926,6 @@ impl StoreState {
                                         .get(&atom.atom_id)
                                         .is_some_and(|(current, _)| current.revision_id == revision)
                             });
-                        // A held Procedure can be reviewed against its independent provenance.
-                        // Only tombstoned, invalid support edges are omitted; direct evidence stays in the closure.
                         let reviewable = validation.state == GlobalSupportState::Insufficient
                             && self.procedure.procedure_support_repair_ready(revision);
                         current_atom
@@ -7045,13 +6981,9 @@ impl StoreState {
                     }
                 }
                 let witness = witness.ok_or(StoreError::StoreCorrupt)?;
-                // Inhibit current alias back-edges from the recorded effects. The
-                // original occurrence can be appended after the Operation in its command.
                 visited.extend([id.to_string(), operation.operation_id.to_string()]);
                 refs.insert(format!("{id}@{}", witness.normalization_revision));
             }
-            // Direct lane/receipt bodies inherit known physical scopes without changing source identity.
-            // A lane reference in an ordinary Work read is not an aggregate lane body.
             let scoped_lane = match &payload {
                 JournalPayload::ExecutionLaneRecorded(lane) => {
                     refs.insert(lane.active_capture_receipt_revision_id.to_string());
@@ -7154,9 +7086,6 @@ impl StoreState {
                         .ok_or(StoreError::StoreCorrupt)?,
                 )
                 .map_err(|_| StoreError::StoreCorrupt)?;
-                // Evidence reads use only their source cohort plus direct Task/Worktree scope facts.
-                // Following a Task's unrelated request roots would incorrectly inherit their revocation or suppression.
-                // A correction inherits its Episode's worktree coordinate, not later snapshots, receipts or members.
                 let correction_scope_only = correction_root
                     && match &payload {
                         JournalPayload::WorkEpisodeRecorded(episode) => {
@@ -7194,7 +7123,6 @@ impl StoreState {
                         && matches!(&payload, JournalPayload::RevisionProposalRecorded(proposal)
                             if proposal.proposal_revision_id == repair.proposal_revision)
                     {
-                        // The old validation explains the proposal. The new approval authorizes it.
                         dependencies.remove(&repair.review_cause.to_string());
                         dependencies.insert(repair.approval.to_string());
                     }
@@ -7220,7 +7148,6 @@ impl StoreState {
                     source_suppressed(self.deletions.events(), hashes.as_ref());
             }
         }
-        // These exact-read rows are transient. Derive physical scope here without changing business projections.
         for row in rows.values_mut() {
             if row.object_kind.as_deref() == Some("work_binding") {
                 if let Some(id) = &row.workstream_id {
@@ -7287,7 +7214,6 @@ impl StoreState {
             &self.scope_purges,
             self.repository_closures.values(),
         )?;
-        // An omitted support edge is not permission to ignore missing or removed provenance.
         context.source_suppressed |=
             requires_complete_provenance && context.rows.len() != dependency_count;
         context.selected = context
@@ -7295,7 +7221,6 @@ impl StoreState {
             .iter()
             .find(|row| row.row_id == root_id)
             .cloned();
-        // Current support can be disclosed without disclosing the frozen references that were deleted.
         if let Some((_, dependency)) = cohort
             && let Some(validation) = current_support
             && context.selected.is_some()
@@ -7586,8 +7511,6 @@ impl StoreState {
                 receipt_refs.sort();
                 receipt_refs.dedup();
                 if !receipt_refs.is_empty() {
-                    // The explicit decision is Attempt.verification. Parsed metrics
-                    // and the receipt verifier only establish its observed provenance.
                     return Ok(Some(evertrace_domain::query::QueryVerificationSource {
                         attempt_revision_id: attempt.revision_id,
                         caller_lane_id: caller.execution_lane_id,
@@ -7809,7 +7732,6 @@ impl StoreState {
                     .procedure
                     .negative_entry(v.negative_evidence_id)
                     .ok_or(StoreError::StoreCorrupt)?;
-                // Local quarantine stays in Procedure detail. A revision request has its own proposal.
                 negative.local_context.is_none()
                     && !revisions.contains(&v.review_event_id)
                     && !deleted.negatives.contains(&v.negative_evidence_id)
@@ -8103,9 +8025,6 @@ impl StoreState {
         &'a self,
         deleted: &InboxDeletedProducts,
     ) -> Result<impl Iterator<Item = (String, InboxCandidate<'a>, u64)> + use<'a>, StoreError> {
-        // The request retains borrowed current identities, never their payloads.
-        // This is O(current identities) temporary metadata and one history scan;
-        // the returned context and serialized bodies are limited to this page.
         let mut current = BTreeMap::<String, (u64, String, InboxCandidate<'_>, u64)>::new();
         let mut resumed_sources = BTreeSet::new();
         for (value, seq) in self.inbox_candidates() {
@@ -8265,9 +8184,6 @@ impl StoreState {
                 {
                     continue;
                 }
-                // Observation row IDs are digest IDs, not deletable semantic
-                // revision UUIDs. Product membership here is the same borrowed
-                // repository closure predicate used by the full row filter.
                 selected.push((source_observation_row(value.as_ref(), *seq)?, *id));
                 if selected.len() > limit {
                     break;
@@ -8456,9 +8372,6 @@ impl StoreState {
         let previous_revision = if watermark.is_some() {
             None
         } else if let Some(state) = watermarks {
-            // Native replacement rows introduce archive revisions. Their first
-            // admission order selects writer state, not source event chronology.
-            // A later watermark or repeated descriptor must not retarget it.
             let ordinal = |revision: &SourceRevision| {
                 state
                     .revision_admissions
@@ -8587,9 +8500,6 @@ impl StoreState {
         if read_worktrees.len() > 64 {
             return Err(StoreError::InvalidInput);
         }
-        // Current snapshots are always present, regardless of historical size.
-        // One additional snapshot per repository/HEAD suffices for continuity;
-        // an omitted HEAD is explicitly unknown, never a negative proof.
         let mut snapshots_by_id = BTreeMap::new();
         if let Some(snapshot) = origin_snapshot {
             snapshots_by_id.insert(snapshot.worktree_snapshot_id, snapshot);
@@ -8611,8 +8521,6 @@ impl StoreState {
                 .iter()
                 .map(|tree| (tree.worktree_instance_id, tree.repository_instance_id))
                 .collect::<BTreeMap<_, _>>();
-            // Borrow head strings from admission state, not the bounded output
-            // vector that is extended below.
             let mut represented_heads = read_worktrees
                 .iter()
                 .filter_map(|tree| {
@@ -8717,7 +8625,6 @@ impl StoreState {
             return Ok(Vec::new());
         };
         let mut refs = Vec::new();
-        // Reuse the import's source-local locator; do not scan the corpus or grow a second index.
         for id in range.receipt_ids.values().flatten().take(16) {
             let (receipt, _) = self
                 .source_receipts
@@ -8880,11 +8787,6 @@ impl StoreState {
         })
     }
 
-    /// Assemble the whole catalog resolver closure from the validated
-    /// admission state. Unlike `project`, this only formats the repository,
-    /// import-current families the catalog actually reads;
-    /// it still passes them through the same deletion and repository-purge
-    /// closure before the existing typed reducers decode them.
     pub(crate) fn session_catalog_current_context(
         &self,
     ) -> Result<crate::SessionCatalogCurrentContext, StoreError> {
@@ -9232,8 +9134,6 @@ fn derive_object_deletion_preview_from_inputs(
                 .get(&atom_id)
                 .ok_or(StoreError::InvalidInput)?
                 .0;
-            // Guard against recreating the last granted content, not the same content with closed validity.
-            // The retired revision still supplies the exact target and all its source references to Forget.
             let guard_atom = semantic::core_withdrawal_predecessor(
                 current_atom,
                 inputs.atom_revisions,
@@ -9320,7 +9220,6 @@ fn derive_object_deletion_preview_from_inputs(
                 .then_some(())
             });
             let grant_revision = if verdict.is_some() {
-                // The opposing side is context for retirement, not part of the original membership grant.
                 current
                     .supersedes_membership_revision_id
                     .ok_or(StoreError::StoreCorrupt)?
@@ -9441,7 +9340,6 @@ fn derive_repository_scope_purge_preview(
                 .then_some(snapshot.worktree_snapshot_id)
         })
         .collect::<BTreeSet<_>>();
-    // Observed operation scope can be learned after admission of unscoped physical sources.
     let mut scoped_operation_sources = BTreeSet::new();
     for (effect, _) in inputs.scope_effects.values().filter(|(effect, _)| {
         effect.repository_instance_id == Some(repository_id)
@@ -9553,7 +9451,6 @@ fn derive_repository_scope_purge_preview(
             .then_some(effect)
         })
         .collect::<Vec<_>>();
-    // Retained L0 operations must not lose their declared scope effects.
     if target_scope_effects.iter().any(|effect| {
         !target_operation_ids.contains(&effect.operation_id)
             || effect
@@ -9690,7 +9587,6 @@ fn derive_repository_scope_purge_preview(
             .then_some(episode.episode_id)
         })
         .collect::<BTreeSet<_>>();
-    // Shared source references must not pull another Work scope into this repository's deletion.
     if inputs.work_bindings.values().any(|(binding, _)| {
         target_operation_ids.contains(&binding.operation_id)
             && (binding
@@ -10017,8 +9913,6 @@ fn derive_repository_scope_purge_preview(
             .then_some(receipt.cas_ref.clone())
         })
         .collect::<BTreeSet<_>>();
-    // Inventory sources may be shared with another repository or with a normal
-    // capture. Retain them until every existing live reference has gone away.
     shared_cas.extend(
         inputs
             .inventory
@@ -11634,7 +11528,6 @@ impl StoreState {
         episode: RevisionId,
         limit: usize,
     ) -> Result<Vec<RecallCurrentContext>, StoreError> {
-        // The caller includes at most one lookahead in the shared source window.
         if limit == 0 || limit > 33 {
             return Err(StoreError::InvalidInput);
         }
@@ -11848,7 +11741,6 @@ impl StoreState {
     }
 
     fn recall_conflicts(&self) -> &BTreeSet<RevisionId> {
-        // Shared across journal advances without changes to Atoms, support or deletion.
         self.recall_conflicts.get_or_init(|| {
             let mut blocked = scenario_core::conflicted_revisions(
                 &self.atom_revisions,
@@ -11890,7 +11782,6 @@ impl StoreState {
         }
         let mut scopes = ObservationRepositoryScopes::new();
         if !sources.is_empty() {
-            // Exact admitted references only; no source payload, projection rebuild or reverse index.
             for (operation, _) in self.operations.values() {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
@@ -11994,7 +11885,6 @@ impl StoreState {
         self.repository_read_context(&ids)
     }
 
-    /// A negative scope check must not turn a retained/revoked code path into non-repository work.
     pub(crate) fn recorded_repository_contains_path(&self, path: &str) -> Result<bool, StoreError> {
         let path = std::path::Path::new(path);
         if !path.is_absolute() {
@@ -12021,9 +11911,6 @@ impl StoreState {
         Ok(false)
     }
 
-    /// Only current snapshots plus one bounded historical snapshot per distinct
-    /// `(repository_id, head_oid)` are selected. Callers must still mark
-    /// history incomplete; absence is never continuity proof.
     pub(crate) fn repository_resolution_context(
         &self,
         identity: evertrace_domain::repository::FilesystemIdentity,
@@ -12238,7 +12125,6 @@ impl StoreState {
             .map(|event| &event.payload)
             .collect::<Vec<_>>();
         self.validate_non_resurrection_command(&command_payloads, StoreError::InvalidInput)?;
-        // Apply the draft gate at ingress. Previously committed pending proposals remain replayable and dismissible.
         for payload in &command_payloads {
             if let JournalPayload::RevisionProposalRecorded(proposal) = payload
                 && proposal.status.is_open()
@@ -12330,7 +12216,6 @@ impl StoreState {
         Ok(pending_repository_closure)
     }
 
-    /// A new start needs a running carrier; later uncertainty does not undo an accepted start.
     fn validate_attempt_starts<'a>(
         &self,
         payloads: impl Iterator<Item = &'a JournalPayload> + Clone,
@@ -12422,7 +12307,6 @@ impl StoreState {
         self.clone().apply_row_batch_owned(rows)
     }
 
-    // Replay owns this temporary state; any failed batch discards it in full.
     fn apply_row_batch_owned(self, rows: &[&JournalRow]) -> Result<Self, StoreError> {
         if crate::restore::ledger_command(rows)? {
             let mut next = self;
@@ -12466,7 +12350,6 @@ impl StoreState {
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
         let retirements = if suffix.is_empty() {
-            // Older commands retired live Needs asynchronously. Replay their persisted history as written.
             Vec::new()
         } else {
             self.compile_recall_retirements(
@@ -13073,7 +12956,6 @@ impl StoreState {
                         == competing_selected_resolution_refs(current, &refs)
                 })
         };
-        // Older commands did not derive evidence from pinned revisions, even when the Attempt had them.
         if matches(true) || replay && matches(false) {
             Ok(())
         } else {
@@ -13138,7 +13020,6 @@ impl StoreState {
     }
 
     fn resumed_attempt(&self, source: AttemptId) -> Option<&Attempt> {
-        // The resume source is immutable. Current heads suffice and are ordered by Attempt ID.
         self.attempts
             .values()
             .map(|(attempt, _)| attempt)
@@ -14838,8 +14719,6 @@ fn validate_prospective_origin_context(
         .get(&worktree.repository_instance_id)
         .map(|(value, _)| value)
         .ok_or(StoreError::InvalidInput)?;
-    // These are durable references, not a new live path attestation. Normal
-    // S11 moves/removal must not corrupt already admitted source metadata.
     if repository.repository_id != worktree.repository_instance_id
         || !metadata
             .repository_read_restrictions
@@ -15473,7 +15352,6 @@ fn derive_competing_selected_evidence<'a>(
 
     let mut result_refs = BTreeSet::new();
     for reference in &attempt.parent_verification_refs {
-        // A logical Result ID binds its current revision; a pinned revision UUID must be read exact.
         let selected = if let Ok(id) = reference.parse::<ResultEvidenceId>() {
             result(&id).filter(|value| value.result_evidence_id == id)
         } else if let Ok(id) = reference.parse::<RevisionId>() {
@@ -18470,7 +18348,6 @@ mod tests {
             .session_import_context(900, "session-00")
             .unwrap()
             .unwrap();
-        // Ordinary source watermarks need no import-only auxiliary index.
         for index in 0..256 {
             state
                 .apply_payload(

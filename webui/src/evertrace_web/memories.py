@@ -28,7 +28,6 @@ def _unavailable(state):
 
 
 def _body(kind, fields, truncated):
-    """Presentation of stored values only; proposal targets never authorize reading other bodies."""
     if kind == "atom_revision":
         value = fields.get("value", {})
         return _preview(value.get("subject"), value.get("text"), truncated=truncated), fields.get("scope")
@@ -72,7 +71,6 @@ def _body(kind, fields, truncated):
 def _scope(row, stored):
     if isinstance(stored, dict) and stored.get("kind") == "global":
         return "global"
-    # Missing scope is unknown, never implicit global. IDs remain exact Native identities, not paths.
     return " · ".join(row[key] for key in ("task_id", "repository_id", "worktree_id", "workstream_id") if row.get(key)) or None
 
 
@@ -111,7 +109,6 @@ async def _card(backend, row, boundary):
     kind = row["object_kind"]
     truncated = not page["fields_complete"]
     if kind == "core_membership":
-        # Follow the membership's exact immutable Atom, never its current successor.
         atom = await _fields(backend, fields["atom_revision_id"], boundary)
         if atom is None:
             return None

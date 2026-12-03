@@ -1,5 +1,3 @@
-//! Bounded, host-probe-qualified session catalog reads.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -161,8 +159,6 @@ impl CatalogCursor {
         }
         self.round_root = Some(identity);
         self.recovery.clear();
-        // The same small source bound as an admin batch; rotate the starting
-        // source so an unresolved group cannot monopolize later scan rounds.
         let eligible = current.sessions.iter().filter(|(_, source)| {
             source.metadata.workspace_resolution_kind == WorkspaceResolutionKind::Unavailable
         });
@@ -557,8 +553,6 @@ impl SessionCatalogService {
             .probe_regular_file(Path::new(&relative), deadline)
             .map_err(|_| SessionImportServiceError::Unavailable)?
             .ok_or(SessionImportServiceError::Unavailable)?;
-        // Do not combine a header/S11 observation with a replacement file's
-        // identity. A transient race may be observed again; it grants nothing.
         if final_item.metadata.source_revision != item.metadata.source_revision
             || final_item.metadata.workspace_hint != item.metadata.workspace_hint
             || final_item.metadata.source_fingerprint
@@ -659,8 +653,6 @@ impl SessionCatalogService {
             occurred_at_us,
             &mut payloads,
         )?;
-        // N is this file's observed EOF: no eligible suffix exists yet.
-        // A later bounded live refresh queues the first complete new record.
         let command = command(
             request_id,
             &item.session_id,
@@ -717,7 +709,6 @@ impl SessionCatalogService {
         deadline: Instant,
         attempts: usize,
     ) -> Result<bool, SessionImportServiceError> {
-        // A verified current locator admits metadata, not retrospective scope or body access.
         for _ in 0..attempts {
             let current = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -824,8 +815,6 @@ impl SessionCatalogService {
         let (root, relative) =
             evertrace_codex::session_import::native_session_path(transcript_path)
                 .map_err(|_| SessionImportServiceError::Unavailable)?;
-        // An immutable origin cannot substitute for the daemon's transient
-        // current namespace evidence after restart or a root change.
         let Some(report) = report else {
             return Ok(false);
         };
@@ -860,9 +849,6 @@ impl SessionCatalogService {
         qualified
             .revalidate()
             .map_err(|_| SessionImportServiceError::Unavailable)?;
-        // This shortcut establishes no new origin or scope. Check the actual
-        // known header/file against this one source; do not materialize the
-        // complete catalog and repository history on every normal prompt.
         Ok(context.current.session_id == session_id
             && Path::new(&context.current.metadata.source_path) == relative
             && context.current.metadata.prospective_origin.is_some()
@@ -927,8 +913,6 @@ impl SessionCatalogService {
             if let Some(old) = old
                 && old.metadata.source_revision == item.metadata.source_revision
             {
-                // Retain source scope without overriding a catalog conflict or
-                // a verified recovery from one, even at the same revision.
                 if item.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
                     && old.metadata.workspace_resolution_kind
                         != WorkspaceResolutionKind::Unavailable
@@ -1172,8 +1156,6 @@ impl SessionCatalogService {
             },
         };
         let eligible = catalog.sessions.sessions.iter().filter(|(_, current)| {
-            // An incumbent-only refresh cannot prove a known locator conflict
-            // has cleared; recovery belongs to a complete catalog round.
             current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
                 && current
                     .metadata
@@ -1210,8 +1192,6 @@ impl SessionCatalogService {
             if Instant::now() >= deadline {
                 break;
             }
-            // Selection is not progress: do not skip the unattempted tail
-            // when the shared quantum expires partway through this page.
             cursor.live_after = Some(source_key.clone());
             let context = self
                 .writer
@@ -1265,7 +1245,6 @@ impl SessionCatalogService {
                     )?;
                 }
             } else {
-                // A replacement loses its previous origin and approval, not its read restrictions.
                 let location = workspace_location(&item.metadata, deadline).ok().flatten();
                 retain_read_restrictions(
                     &mut item.metadata,
@@ -2052,8 +2031,6 @@ fn reconcile_catalog_page(
                 }
             }
             if unavailable {
-                // A successful page cannot erase a conflict observed elsewhere
-                // in the round (or lost on restart). Keep the incumbent intact.
                 item.metadata = unavailable_metadata(&old.metadata);
             }
         }
@@ -2108,8 +2085,6 @@ fn reconcile_catalog_page(
             if metadata.workspace_resolution_kind == WorkspaceResolutionKind::Unavailable {
                 *metadata = unavailable_metadata(&old.metadata);
             } else {
-                // A verified relocation/append retains the logical revision.
-                // The body worker still validates the protected prefix.
                 reconcile_source_revision(&old.metadata, metadata)?;
             }
         }
@@ -2179,8 +2154,6 @@ impl CatalogReader<'_> {
                             Err(error) => return Err(error),
                         }
                         if self.sessions.len() == self.max_sessions {
-                            // Do not open the next date just to look ahead: it
-                            // may exceed this page's directory-entry budget.
                             self.has_more = true;
                             if files.peek().is_none() {
                                 self.last_scanned =
@@ -2516,8 +2489,6 @@ fn discover_source_repository(
     let Ok(root) = ConfinedRoot::open_external_source(Path::new(workspace)) else {
         return Ok(());
     };
-    // Probe current HEADs first. Historical snapshot count must not consume
-    // the Git quantum before current positive continuity can be considered.
     let identity_candidates = repositories
         .repositories
         .values()
@@ -2654,8 +2625,6 @@ fn discover_source_repository(
     Ok(())
 }
 
-/// Current restrictions for already durable receipts. Source-file availability
-/// and approval for a newer revision do not authorize or invalidate old CAS.
 pub(crate) fn source_read_allowed(
     report: &CodexCapabilities,
     context: &evertrace_store::SessionImportContext,
@@ -2750,9 +2719,6 @@ pub(crate) fn source_ingest_read_allowed(
     {
         return false;
     }
-    // Only new automatic future reads require a positively matching current
-    // instance. Unknown evidence defers; it neither grants nor closes origin.
-    // Closed-origin historical reads retain their original permission gate.
     if current
         .metadata
         .prospective_origin
@@ -2833,8 +2799,6 @@ fn source_header_current(
     Some(header)
 }
 
-/// The explicit job can finish source preflight even when optional metadata
-/// backfill is disabled. Only this source's bounded admission context is used.
 pub(crate) async fn preflight_import_context(
     writer: &WriterHandle,
     report: &CodexCapabilities,
@@ -3094,8 +3058,6 @@ pub(crate) async fn preflight_import_context(
     Ok(true)
 }
 
-/// Validate only selected archived message records; never reopen a source path
-/// or require its historical revision to equal today's catalog revision.
 pub(crate) fn source_summary_receipts(
     current: &evertrace_store::projections::CurrentFacts,
     source: &evertrace_domain::semantic::SemanticSourceTarget,
@@ -3256,8 +3218,6 @@ pub(crate) fn validate_source_summary_receipts(
     Ok(receipts)
 }
 
-/// Typed background admission for a bounded source observation cohort. Search
-/// and detail readers continue to use the row-based path below.
 pub(crate) async fn blocked_source_observations(
     writer: &WriterHandle,
     report: Option<&CodexCapabilities>,
@@ -3309,9 +3269,6 @@ pub(crate) async fn source_observations_read_assessment(
     source_instance_read_assessment(writer, authority, sources, None).await
 }
 
-/// The source gate over a named request-local closure.  It intentionally
-/// shares the same source-summary, Host report, and revocation logic as the
-/// full-projection wrapper above.
 pub(crate) async fn blocked_source_rows_from_rows_before(
     writer: &WriterHandle,
     report: Option<&CodexCapabilities>,
@@ -3459,8 +3416,6 @@ pub(crate) async fn source_rows_read_assessment(
     let (denied, mut revoked) =
         source_instance_read_assessment(writer, authority, sources, Some(deadline)).await?;
     blocked.extend(denied);
-    // An unscoped immutable receipt can still have independently observed physical restrictions.
-    // Match exact observation references; a shared Native context is not a repository boundary.
     let physical = physical_sources
         .values()
         .copied()
@@ -3542,10 +3497,6 @@ pub(crate) async fn source_instance_read_assessment(
             .map_err(map_writer)?;
         contexts.insert(source.clone(), context);
     }
-    // Context collection is control-plane preparation. The standalone wrapper
-    // starts its filesystem quantum here; a request-scoped caller retains its
-    // existing deadline, including when admission waited. Neither path renews
-    // the deadline for an individual source.
     let deadline =
         deadline.unwrap_or_else(|| Instant::now() + crate::repository::SESSION_ROOT_PROBE_BUDGET);
     let mut revoked = Vec::new();
@@ -3594,8 +3545,6 @@ fn resolve_workspace(
     let Some(head) = object.commit_hash.as_deref() else {
         return Ok((WorkspaceResolutionKind::Ambiguous, None, None));
     };
-    // A current locator/HEAD (even an ancestor) does not identify the old
-    // instance. Require source-linked, source-time S11 path and snapshot proof.
     let mut matches = repositories.worktrees.values().filter(|worktree| {
         worktree.path_history.iter().any(|path| {
             path.path == workspace
@@ -4003,8 +3952,6 @@ fn metadata_events_internal(
             if old.body_state == SessionBodyState::Importing
                 && body_state == SessionBodyState::BlockedScopeUnresolved
             {
-                // Preserve already archived progress through the existing
-                // legal transition before blocking a route that just closed.
                 revision += 1;
                 payloads.push(JournalPayload::SessionImportEventRecorded(Box::new(
                     SessionImportEvent {
@@ -5236,8 +5183,6 @@ mod tests {
                 })
         )));
 
-        // Closing a suffix-only route must be a valid transition for both a
-        // pending job and one that has already started; approval is not minted.
         for body_state in [SessionBodyState::Queued, SessionBodyState::Importing] {
             old.body_state = body_state;
             let mut closed = old.metadata.clone();
@@ -5422,7 +5367,6 @@ mod tests {
         let transcript = dated.join(format!(
             "rollout-2026-09-09T12-00-00-{thread}_{rollout}.jsonl"
         ));
-        // Synthetic fixed-format metadata: object source and instructions are ignored.
         let mut header = serde_json::json!({"ordinal":0, "timestamp":"2026-09-09T12:00:00Z", "type":"session_meta",
             "payload":{"id":thread, "session_id":session, "source":{"subagent":{"thread_spawn":{"parent_thread_id":session}}},
                 "base_instructions":{"text":"PRIVATE_INSTRUCTIONS".repeat(1200)},
@@ -5696,8 +5640,6 @@ mod tests {
             Some(crate::repository::ResolutionKind::Ambiguous)
         );
         assert!(refused.payloads().is_empty());
-        // A represented old HEAD is still positive evidence even when the
-        // current snapshot has changed and other history remains unexamined.
         let mut historical = view.clone();
         let snapshot = historical.snapshots.values_mut().next().unwrap();
         let mut old = snapshot.clone();
@@ -5779,8 +5721,6 @@ mod tests {
             frontier: 0,
             sessions: BTreeMap::new(),
         };
-        // The real bounded reader and reconciliation owner are exercised here;
-        // Store/admin/worker integration is covered by the S28 fixture.
         let scan = |cursor: &mut CatalogCursor, current: &mut SessionImportCurrentView, bytes| {
             let page = catalog_codex_sessions_after(
                 &report,
@@ -5863,16 +5803,16 @@ mod tests {
         assert_eq!(current.sessions[&source], incumbent);
 
         fs::remove_file(&duplicate).unwrap();
-        cursor = CatalogCursor::default(); // restart loses the opposite locator
+        cursor = CatalogCursor::default();
         assert_eq!(scan(&mut cursor, &mut current, 8192).unwrap(), 0);
-        assert_eq!(current.sessions[&source], incumbent); // a half round is no proof
+        assert_eq!(current.sessions[&source], incumbent);
         assert_eq!(
             scan(&mut cursor, &mut current, 1),
             Err(SessionCatalogError::Budget)
         );
         scan(&mut cursor, &mut current, 8192).unwrap();
         scan(&mut cursor, &mut current, 8192).unwrap();
-        assert_eq!(current.sessions[&source], incumbent); // interrupted round cannot recover
+        assert_eq!(current.sessions[&source], incumbent);
         for _ in 0..3 {
             scan(&mut cursor, &mut current, 8192).unwrap();
         }
@@ -5891,7 +5831,7 @@ mod tests {
             WorkspaceResolutionKind::Unavailable
         );
         cursor = CatalogCursor::default();
-        scan(&mut cursor, &mut current, 8192).unwrap(); // already passed incumbent date
+        scan(&mut cursor, &mut current, 8192).unwrap();
         fs::set_permissions(&a, fs::Permissions::from_mode(0o666)).unwrap();
         scan(&mut cursor, &mut current, 8192).unwrap();
         assert_eq!(
@@ -5912,7 +5852,6 @@ mod tests {
             current.sessions[&source].metadata.workspace_resolution_kind,
             WorkspaceResolutionKind::Unavailable
         );
-        // A changed observation at the round endpoint also fails closed.
         fs::write(&duplicate, format!("{header}\n")).unwrap();
         assert_eq!(
             scan(&mut cursor, &mut current, 8192),

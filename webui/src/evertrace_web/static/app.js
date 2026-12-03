@@ -1445,7 +1445,6 @@ async function refresh(restore = null) {
       await readSearch(controller, restore);
       return;
     }
-    // Recheck the exact frozen review without replacing the DOM while the user edits.
     if (state.route === "review" && await refreshProposalDraft(controller)) return;
     const detailBody = $("detail-body");
     if (state.selected && (detailBody.querySelector(openDetailDrafts) || detailBody.querySelector(waitingCondition)?.value)) {

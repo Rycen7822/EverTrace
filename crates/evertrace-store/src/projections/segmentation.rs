@@ -298,8 +298,6 @@ impl StoreState {
                 );
             }
         }
-        // Either side can advance. For these candidates, an earlier journal sequence may still
-        // hold the current binding; semantic generation, not journal ordering, decides.
         if after > 0 && !bindings.is_empty() {
             for (binding, sequence) in self.work_bindings.values() {
                 if *sequence <= after
@@ -374,8 +372,6 @@ impl StoreState {
                     last_sequence = last_sequence.max(last.sequence);
                 }
             }
-            // A previously unreadable revision behind the consumed prefix is not later activity.
-            // Its canonical Operation/Capture history stays intact; newer revisions can still enter.
             if checkpoint.is_none() && sequence <= last_sequence {
                 continue;
             }
@@ -1160,8 +1156,6 @@ fn fold_lane_revisions(
         .into_iter()
         .map(|(id, mut revisions)| {
             revisions.sort_by_key(|value| value.lane_revision);
-            // Projection rows retain the current lane, not its full journal history.
-            // Each row is validated above; any supplied adjacent revisions must still agree.
             if revisions.is_empty()
                 || revisions.windows(2).any(|pair| {
                     pair[0].lane_revision.checked_add(1) != Some(pair[1].lane_revision)
@@ -1714,8 +1708,6 @@ fn validate_capture_correction(
     Ok(())
 }
 
-/// A retained member keeps the occurrence closure that existed when it first entered this burst.
-/// Later normalization may add sources without rewriting that immutable member.
 fn burst_member_cuts(
     burst: &OperationBurst,
     revisions: &BTreeMap<evertrace_domain::revision::RevisionId, (OperationBurst, u64)>,

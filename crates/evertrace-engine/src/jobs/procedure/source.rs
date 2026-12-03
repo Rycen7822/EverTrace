@@ -1,4 +1,3 @@
-//! First method proposals from bounded, independently admitted source Evidence.
 use super::*;
 use evertrace_domain::{
     evidence::{EvidenceSourceKind, ObservationRole, SourceInstanceId, SourceRevision},
@@ -251,8 +250,6 @@ pub(crate) async fn jobs(
             .enumerate()
             .map(|(index, value)| (value.source_observation_id.to_string(), index))
             .collect::<BTreeMap<_, _>>();
-        // A proposal covers its actual processed observations, not all future
-        // messages that happen to share the same session/source revision.
         let mut covered = positions
             .iter()
             .filter_map(|(reference, position)| reviewing.contains(reference).then_some(*position))

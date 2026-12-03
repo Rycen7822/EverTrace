@@ -1,5 +1,3 @@
-//! Pure work-artifact and result-evidence relation DTO builders.
-
 use std::collections::BTreeSet;
 
 use evertrace_domain::{

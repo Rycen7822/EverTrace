@@ -1,5 +1,3 @@
-//! S33 Repository physical purge authority, bounded CAS deletion, and restart proof.
-
 use std::{
     collections::BTreeSet, io::Cursor, os::unix::fs::PermissionsExt, path::Path, process::Command,
     sync::Arc, time::Duration,
@@ -195,7 +193,6 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect::<BTreeSet<_>>();
-    // Invalid command time fails after the verified copy, not before candidate creation.
     assert!(matches!(
         evertrace_store::restore::prepare(&data, &backup, -1, CONFIG).await,
         Err(evertrace_store::restore::RestoreError::Store(
@@ -478,8 +475,6 @@ async fn offline_restore_imports_current_pending_scope_without_reviving_candidat
         && job.state == JobStatus::Succeeded));
     handle.shutdown().await.unwrap();
     actor.await.unwrap().unwrap();
-    // A second root has no current deletion authority: the same valid backup
-    // must remain historical, not become an empty-ledger activation.
     let historical_data = root.path().join("without-current-ledger");
     let mut historical_config = effective.config().clone();
     historical_config.runtime.data_dir = historical_data.to_str().unwrap().to_owned();
@@ -559,8 +554,6 @@ async fn busy_checkpoint_is_an_inner_backup_failure_and_the_actor_keeps_serving(
     let busy = handle
         .create_backup(busy_id, config.clone(), runtime.clone())
         .await;
-    // The busy checkpoint is one ordinary inner backup failure, not an actor
-    // fatal error, and no backup directory was published.
     assert!(matches!(&busy, Ok(Err(BackupError::Io))), "{busy:?}");
     assert!(
         !data
@@ -569,7 +562,6 @@ async fn busy_checkpoint_is_an_inner_backup_failure_and_the_actor_keeps_serving(
             .exists()
     );
 
-    // The same actor keeps committing, reading and serving search snapshots.
     let second_repository = RepositoryId::new_v7();
     handle
         .commit(
@@ -587,8 +579,6 @@ async fn busy_checkpoint_is_an_inner_backup_failure_and_the_actor_keeps_serving(
     drop(index.snapshot().await.unwrap());
     drop(index);
 
-    // Releasing the external transaction lets the same actor complete the same
-    // backup path, and the published result verifies independently.
     drop(external);
     let complete_id = JobId::new_v7();
     handle
@@ -656,8 +646,6 @@ async fn retention_gc_marks_real_spool_backup_receipts_and_waits_without_a_lease
         .await
         .unwrap()
         .unwrap();
-    // Isolate the backup pin: simulate loss of the live spool in this disposable
-    // fixture, without adding a journal receipt for these backed-up bytes.
     let spool =
         DurableSpool::open_read_only(runtime.spool_dir.clone(), runtime.spool_limits().unwrap())
             .unwrap();
@@ -745,8 +733,6 @@ async fn retention_gc_marks_real_spool_backup_receipts_and_waits_without_a_lease
     std::fs::write(&unknown, b"unknown").unwrap();
     assert!(handle.mark_gc(runtime.clone(), 0).await.is_err());
     std::fs::remove_file(&unknown).unwrap();
-    // A fully pinned EOF now completes without grace. Keep a real unreferenced
-    // candidate here so the scheduler/restart assertion exercises the wait.
     cas.put(&evertrace_capture::protect::protect(b"gc waiting candidate", &key).unwrap())
         .unwrap();
     let governance = HumanGovernanceService::new(handle.clone(), runtime.effective_config_hash);
@@ -2800,8 +2786,6 @@ async fn quiesced_backup_create_verify_preserves_post_boundary_hook_and_reopens_
     let (handle, actor) = spawn_writer(writer, 32).unwrap();
 
     let effective = EffectiveConfig::default();
-    // Ordinary native catalog current is not a JournalPayload, but must survive
-    // both backup watermark collection and independent backup verification.
     let catalog_root = root.path().join("host");
     let dated = catalog_root.join("sessions/2026/09/09");
     std::fs::create_dir_all(&dated).unwrap();

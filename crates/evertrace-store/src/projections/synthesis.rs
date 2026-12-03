@@ -57,7 +57,6 @@ pub(super) fn wiki_rows<'a>(
     support: &super::scenario_core::ScenarioCoreState,
     purges: impl Iterator<Item = &'a RepositoryClosureKeys> + Clone,
 ) -> Result<Vec<ObjectRow>, StoreError> {
-    // Render a shared topic from surviving inputs, not from a page that will be dropped whole.
     let visible_atoms = atoms.values().filter(|(atom, seq)| {
         atom.lifecycle_status == AtomLifecycleStatus::Active
             && !purges

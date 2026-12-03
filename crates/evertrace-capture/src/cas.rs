@@ -381,8 +381,6 @@ impl CasStore {
             let bytes = before.len();
             let Some(next_total) = total.checked_add(bytes).filter(|total| *total <= max_bytes)
             else {
-                // This file remains retained; consuming it cannot block later
-                // small files. A later full enumeration may select it.
                 continue;
             };
             let Some(next_uncompressed) = uncompressed_total
@@ -841,7 +839,6 @@ impl CasStore {
     }
 }
 
-/// Classifies the complete archive while retaining at most one partial UTF-8 character.
 struct Utf8Check {
     valid: bool,
     pending: [u8; 4],
@@ -1122,7 +1119,6 @@ fn metadata_identity(metadata: &fs::Metadata) -> (u64, u64, i64, i64) {
     )
 }
 
-/// Limits each encoded read and preserves cancellation rather than relabeling it as corruption.
 struct CheckedRead<'a> {
     inner: io::Take<File>,
     check: &'a mut dyn FnMut() -> Result<(), CasError>,

@@ -98,7 +98,6 @@ impl HumanGovernanceService {
                 && review.reauthorization.is_none();
         }
 
-        // The exact base can still be read after it ceases to be a decision target.
         selected.base_current = proposal.status.is_open() && base_current;
         selected.acceptance_current = selected.base_current
             && Box::pin(self.web_review_acceptance_current(&snapshot, &view, &admission, &review))
@@ -211,7 +210,6 @@ impl HumanGovernanceService {
         {
             return Err(HumanGovernanceError::Store);
         }
-        // A readable Global Atom is not necessarily a valid current support for a new membership.
         if proposal.core_creation().is_some()
             && atom.scope == evertrace_domain::semantic::AtomScope::Global
             && row.support_state.as_deref() != Some("valid")

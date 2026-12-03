@@ -724,8 +724,6 @@ async fn active_procedure_fixture_with_draft(
     let (mut worktree, worktree_snapshot) = worktree(repository_id, worktree_id, snapshot_id);
     let mut repository = repository(repository_id);
     if label == "mcp" || label == "pre-stable-harm" {
-        // Synthetic repository/Work foundation, with a real private source
-        // root for the daemon's normal catalog and scope-admission checks.
         let workspace = temp.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         let path = workspace.to_string_lossy().into_owned();
@@ -1062,8 +1060,6 @@ async fn prepare_usage_evidence(
         panic!("independent exposure must create one usage")
     };
     writer.commit(&begun, at).await.unwrap();
-    // This fixture models exposure before the later physical action. Routing
-    // alone no longer supplies that boundary.
     let usage = record_returned(writer, &usage, at).await;
     let at = at + 1;
 
@@ -1618,9 +1614,6 @@ async fn scheduler_promotes_existing_cohorts_with_reload_claim_and_lost_ack_boun
         };
         let snapshot = writer.project().await.unwrap();
         let count = usage_count(&snapshot);
-        // Prepare the immutable failure evidence/preview before claiming. Only
-        // its real commit belongs inside the five-second lease; fixture reads
-        // and the independently tested config reload must not consume it.
         let harm = harm.map(|(procedure_usage_id, result)| {
             let view = ProcedureUsageCurrentView::from_snapshot(&snapshot).unwrap();
             let ProcedureNegativeResolution::Command { command, .. } = record_procedure_negative(
@@ -2130,7 +2123,6 @@ async fn promotion_cohort_is_exact_but_stable_success_batches_remain_legal() {
         })
         .unwrap();
     let promotion_frontier = writer.project().await.unwrap().frontier;
-    // Additional command successes are legal; an unbacked extra cohort ref is not.
     stable.evidence_refs.push(RevisionId::new_v7().to_string());
     stable.evidence_refs.sort();
     extra_usage.source_watermark = promotion_frontier;
@@ -4329,8 +4321,6 @@ async fn complete_real_router_usage_stage(stage: RealUsageStage) -> StableProced
     );
     assert!(writer.commit(&state_only, 16).await.is_err());
     assert_eq!(writer.project().await.unwrap().frontier, third_frontier);
-    // A real third success may precede publication. The configured cohort
-    // consumer does not need to manufacture another usage to promote it.
     writer.commit(&usage_only, 16).await.unwrap();
     let usage_frontier = writer.project().await.unwrap().frontier;
     let promoted = writer
@@ -5283,8 +5273,6 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
         time::{Duration, Instant},
     };
     let mut fixture = active_procedure_fixture_with_draft("mcp", false, |draft| {
-        // All three conditions have typed current Work consumers. No fixture
-        // boolean is passed to the production router.
         draft.completion_expr = ConstraintExpr::Eq {
             field: ConstraintField::Phase,
             value: ConstraintValue::Text("deliver".into()),
@@ -5547,8 +5535,6 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
     let snapshot =
         evertrace_store::projections::CurrentFacts::try_from(handle.project().await.unwrap())
             .unwrap();
-    // This is a synthetic provider, not an authenticated model. The candidate
-    // still traverses the real provider DTO, synthesis, proposal and acceptance.
     let current_episode = snapshot
         .other_data_rows()
         .filter_map(|row| {
@@ -5867,9 +5853,6 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
     let query = "mapped";
     for delivery in 0..11 {
         if delivery >= 6 {
-            // Synthetic manual Work phase changes use the existing episode
-            // transition/checkpoint commands; neither the provider nor the
-            // route call supplies an evaluated phase or completion boolean.
             daemon.0.kill().unwrap();
             daemon.0.wait().unwrap();
             let mut writer = JournalWriter::open(&fixture.store_path).await.unwrap();
@@ -5887,8 +5870,6 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             synthetic_manifest.admission_failure_observability =
                 evertrace_codex::AdmissionFailureObservability::Complete;
             synthetic_manifest.validate().unwrap();
-            // These are the fixture's separately declared synthetic Exact
-            // sources, not an upgrade of the weak native lifecycle above.
             let mut physical = Vec::new();
             for (suffix, role) in [
                 ("intent", ObservationRole::Intent),
@@ -6209,8 +6190,6 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
                 vec![],
             )
             .unwrap();
-            // This fixture already stored the activity open to establish the candidate's evidence.
-            // Close that committed burst with a successor, not a rewrite of the prepared revision.
             let mut events = transition.events().to_vec();
             for event in &mut events {
                 if let JournalPayload::OperationBurstRecorded(burst) = &mut event.payload
@@ -6370,10 +6349,6 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             if claim_round == 1 {
                 break;
             }
-            // This is a serial stdout-delivery proof. Let the normal source
-            // discovery/background writer settle after each new binding/phase;
-            // its frontier-checked route must not race this fixture's setup.
-            // Issue the actual short-lived claims only after this warm-up settles.
             let mut observer = LocalClient::connect(
                 &socket,
                 "s25-observer",
@@ -6437,7 +6412,7 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
                 panic!("search response")
             };
             assert_eq!(result.items.procedures.len(), 1, "{result:?}");
-            drop(disconnected); // UDS response alone is not a confirmed stdout return.
+            drop(disconnected);
             continue;
         }
         let mut cli = Command::new(package.join("evertrace"))
@@ -6540,8 +6515,6 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             "delivery {delivery}: {result}"
         );
         let item = &result["items"]["procedures"][0];
-        // Entry comes from the accepted explicit IR and actual checkpoint,
-        // never the equality of a step's prose and a phase label.
         assert_eq!(
             item["object_revision_ref"],
             fixture.procedure.revision_id.to_string()

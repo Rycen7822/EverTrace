@@ -82,8 +82,6 @@ fn message_groups(
         {
             continue;
         }
-        // Keep ineligible messages as interval boundaries, including changes
-        // of scope within the same source revision.
         groups
             .entry((
                 receipt.source_instance_id.clone(),
@@ -146,8 +144,6 @@ pub(crate) fn input(
         return Err(crate::semantic::SemanticServiceError::InvalidInput);
     }
     let mut refs = Vec::new();
-    // Frozen jobs scan only this source/revision's metadata, retaining <=64
-    // interval refs. No all-source grouping, sorting or body decoding.
     for (receipt, _) in current.source_receipts() {
         if receipt.source_instance_id == source.source_instance_id
             && receipt.source_revision == source.source_revision
@@ -250,8 +246,6 @@ pub(crate) async fn allowed(
     .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)
 }
 
-// A suppressed/unsupported/differently scoped message is an interval boundary,
-// not a reason to discard every subsequent message from this source revision.
 fn next_segment<'a>(
     receipts: &'a [MessageMetadata],
     cursor: &mut usize,
@@ -333,8 +327,6 @@ pub(super) fn retry_not_before(run: &SemanticDerivationRun, attempt: u32) -> Opt
             run.created_at_us
                 .saturating_add(i64::try_from(run.quota_usage.wall_time_us).unwrap_or(i64::MAX))
                 .saturating_add(
-                    // The original lease increments attempt as well as the
-                    // Failed -> Queued successor: ordinary claims are 2,4,6.
                     5_000_000_i64.saturating_mul(1_i64 << (attempt / 2).saturating_sub(1).min(4)),
                 ),
         ),
@@ -435,9 +427,6 @@ impl SynthesisPlanner {
                     }
                 }
             }
-            // Successful input alone is permanently covered. Runtime attempts
-            // reserve their original intervals; failed ones may be requeued
-            // below, never replaced by a fresh UUID on each scheduler tick.
             let mut reserved = prior
                 .iter()
                 .filter(|run| {
@@ -485,9 +474,6 @@ impl SynthesisPlanner {
                                 || receipt.target() != source
                         }))
                 {
-                    // The old failed interval can no longer be retried intact.
-                    // Release its still-eligible subsegments; the unavailable
-                    // refs remain boundaries, not successful coverage.
                     continue;
                 }
                 reserved.push((
@@ -560,8 +546,6 @@ impl SynthesisPlanner {
                 if output.len() == limit {
                     return Ok(output);
                 }
-                // One fresh contiguous interval per source per round. Later
-                // deltas remain selectable after an unavailable/retrying one.
                 break;
             }
         }
@@ -840,7 +824,6 @@ mod tests {
         for failure in &mut budget_failures {
             failure.quota_usage.calls = 0;
         }
-        // Deferrals before any provider call do not consume the failure cap.
         assert!(retry_job(&failed, &budget_failures, DAY_US * 3).is_some());
         failed.state = JobStatus::Succeeded;
         assert!(retry_job(&failed, &[run], due).is_none());

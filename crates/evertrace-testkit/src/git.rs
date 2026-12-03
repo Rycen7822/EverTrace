@@ -1,5 +1,3 @@
-//! Shared isolated Git fixture helpers for integration tests.
-
 use std::{
     path::{Path, PathBuf},
     process::Command,

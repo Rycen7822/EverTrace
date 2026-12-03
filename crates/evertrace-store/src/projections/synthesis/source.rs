@@ -29,8 +29,6 @@ pub(super) fn validate_refs(
             return Err(StoreError::StoreCorrupt);
         }
     }
-    // A frozen interval must account for every imported message in that interval;
-    // metadata/tool records are not message inputs or independent LLM triggers.
     if receipts.values().any(|(receipt, _)| {
         receipt.source_instance_id == source.source_instance_id
             && receipt.source_revision == source.source_revision

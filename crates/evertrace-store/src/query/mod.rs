@@ -1,5 +1,3 @@
-//! L0002 relation and search projections.
-
 mod derive;
 mod projection;
 mod relation_assembly;

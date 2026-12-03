@@ -1,4 +1,3 @@
-//! Canonical Scenario, Core membership and global-support projections.
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
@@ -143,7 +142,6 @@ impl ScenarioCoreState {
             .retain(|id, _| !removed_contracts.contains(id));
     }
 
-    /// Forgetting an Atom in a replacement chain closes the membership grant, not the independent Atoms.
     pub(super) fn close_replaced_memberships(
         &self,
         revisions: &mut BTreeSet<RevisionId>,
@@ -301,8 +299,6 @@ impl ScenarioCoreState {
         if predecessors.is_empty() {
             return Ok(Vec::new());
         }
-        // A pending or terminal contract already has its own validation history.
-        // Only a still-valid validation counting the old exact root triggers repair.
         let stale = self
             .current_validations
             .values()
@@ -774,7 +770,6 @@ impl ScenarioCoreState {
             .then_some((contract, validation))
     }
 
-    /// A valid successor may retain a frozen declaration without counting a deleted operand.
     pub(super) fn valid_successor_excludes_support(
         &self,
         revision: RevisionId,
@@ -1340,8 +1335,6 @@ impl ScenarioCoreState {
         )
     }
 
-    /// A valid contract does not lend authority through an unresolved exact contradiction.
-    /// Use the frozen threshold and the last surviving set, without changing the validation ledger.
     pub(super) fn block_conflicted_dependents(&self, blocked: &mut BTreeSet<RevisionId>) {
         if blocked.is_empty() {
             return;
@@ -1365,7 +1358,6 @@ impl ScenarioCoreState {
             }
             let owner = membership_owners.get(id).copied().or_else(|| {
                 let revision = contract.successor_revision_or_membership_ref.parse().ok()?;
-                // An inactive membership's contract is not an Atom contract.
                 (!self.membership_revisions.contains_key(&revision)).then_some(revision)
             });
             let Some(owner) = owner else { continue };
@@ -1401,7 +1393,6 @@ impl ScenarioCoreState {
         conflicted: &BTreeSet<RevisionId>,
         generation: u64,
     ) -> Result<Vec<ObjectRow>, StoreError> {
-        // Cross-family proposal validation is performed by the owning reducer before rows.
         let mut rows = Vec::new();
         for (revision, (value, seq)) in &self.scenario_revisions {
             rows.push(object_row(
@@ -1464,8 +1455,6 @@ impl ScenarioCoreState {
             .into_iter()
             .map(|(scope, mut members)| {
                 members.sort_by_key(|(value, _)| value.membership_revision_id);
-                // The projection stores two independent sorted revision sets. Acceptance order
-                // does not determine the order of the original Atom revisions.
                 let mut atom_revision_ids = members
                     .iter()
                     .map(|(value, _)| value.atom_revision_id)
@@ -1636,7 +1625,6 @@ pub(super) fn unresolved_conflicts<'a>(
 ) -> BTreeSet<RevisionId> {
     use evertrace_domain::semantic::ProposalAcceptanceAuthority;
     let pair = |a, b| (std::cmp::min(a, b), std::cmp::max(a, b));
-    // An ordinary correction does not clear historical refutation. Only the protected verdict clears these exact edges.
     let mut resolved = BTreeSet::new();
     let mut declared = Vec::new();
     for proposal in proposals {

@@ -5,10 +5,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// Full read-only validation of a current-format v4 store: authoritative SQLite
-/// `USER_VERSION = 3` rows, `search_rows` + `search_fts` integrity, and optional
-/// `evertrace_search.zvec/` readability. It never repairs and returns the live
-/// CAS references for the caller's own policy.
 pub(crate) async fn verify_native_store_tables(
     native: &Path,
 ) -> Result<std::collections::BTreeSet<String>, RestoreError> {
@@ -364,8 +360,6 @@ impl RestoreCandidate {
             {
                 return Err(StoreError::StoreCorrupt.into());
             }
-            // A configuration nested in the root may need its (previously
-            // validated) parent recreated in the private restored tree.
             if config_parent.starts_with(&active) && !config_parent.exists() {
                 std::fs::DirBuilder::new()
                     .recursive(true)
@@ -528,8 +522,6 @@ impl RestoreCandidate {
         } else {
             retained_config_backup
         };
-        // This final checked parent sync also covers removal of the saved
-        // configuration. Cleanup warnings do not hide a committed activation.
         let retained_candidate_fence =
             remove_candidate_fence(&candidate_fence, &candidate_fence_identity)
                 .err()
@@ -562,8 +554,6 @@ enum CurrentStoreFormat {
     Empty,
 }
 
-/// Physical-format discrimination for the live root: either an absent store
-/// container (empty) or a valid current SQLite v3 store.
 fn current_store_format(data_dir: &Path) -> Result<CurrentStoreFormat, RestoreError> {
     let canonical = crate::connection::native_root(data_dir);
     let canonical_exists = match std::fs::symlink_metadata(&canonical) {
@@ -644,7 +634,6 @@ pub async fn prepare(
         let support = writer
             .import_restore_ledger(&ledger, occurred_at_us, config_hash)
             .await?;
-        // An older snapshot may still count erased supports; close those gates before candidate publication.
         if !support.is_empty() {
             restore_commit(&mut writer, support, occurred_at_us, config_hash).await?;
         }
@@ -701,7 +690,6 @@ fn remove_owned_candidate_tree(
     custody: &evertrace_capture::ConfinedRoot,
 ) -> Result<(), RestoreError> {
     custody.revalidate_stable().map_err(|_| RestoreError::Io)?;
-    // Delete through the held directory, never recursively through a replaced locator.
     let held = custody.proc_cwd_path().map_err(|_| RestoreError::Io)?;
     for entry in std::fs::read_dir(held).map_err(|_| RestoreError::Io)? {
         let entry = entry.map_err(|_| RestoreError::Io)?;
@@ -747,8 +735,6 @@ async fn reset_runtime_authority(
         .await?;
     let snapshot = writer.full_projection().await?;
     let mut payloads = Vec::new();
-    // A snapshot also contains native derived rows, not only JournalPayload.
-    // Reset only the current typed authorities, never historical state records.
     for mut job in crate::RuntimeSchedulerView::from_snapshot(&snapshot)?.jobs {
         if job.state == crate::JobStatus::Leased {
             job.state = crate::JobStatus::Queued;
@@ -797,8 +783,6 @@ async fn reset_runtime_authority(
 
 pub(crate) const LEDGER_REVISION: &str = "offline_restore_ledger_v1";
 
-/// Current authority captured from a fully replayed live journal while its one
-/// writer lock remains held. There is no constructor accepting caller payloads.
 pub(crate) struct CurrentLedger {
     lock_inode: (u64, u64),
     object: crate::ObjectDeletionCurrentView,
@@ -829,8 +813,6 @@ impl CurrentLedger {
         })
     }
 
-    /// Each unfinished scope is rebuilt from the exact confirmation frontier
-    /// of the verified history prefix, not from the candidate's current.
     fn fill_scope_plans(&mut self, rows: &[JournalRow]) -> Result<(), StoreError> {
         for progress in self.scope.events.values().cloned().collect::<Vec<_>>() {
             if progress.stage == evertrace_domain::purge::ScopePurgeStage::Purged {
@@ -1178,8 +1160,6 @@ async fn complete_candidate_deletions(
     Ok(())
 }
 
-/// This distinguishes a persisted restore command, not caller authorization.
-/// Ordinary writer admission must reject this revision before idempotency lookup.
 pub(crate) fn ledger_command(rows: &[&JournalRow]) -> Result<bool, StoreError> {
     if !rows
         .iter()

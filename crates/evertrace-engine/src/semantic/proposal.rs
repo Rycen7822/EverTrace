@@ -958,7 +958,6 @@ fn status_successor(
     Ok(next)
 }
 
-/// Close the open reviews of exactly the bases changed by this acceptance, in the same journal command.
 pub(super) fn acceptance_command(
     view: &SemanticCurrentView,
     command_id: CommandId,

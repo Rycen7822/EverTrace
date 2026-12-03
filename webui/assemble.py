@@ -73,7 +73,6 @@ def main():
         entry.write_text("from evertrace_web.__main__ import main\n\nif __name__ == '__main__':\n    main()\n")
         entry.chmod(0o644)
     except BaseException:
-        # Only this invocation's freshly-created environment is ours to remove.
         shutil.rmtree(environment)
         raise
     print("Optional Web component assembled. Start the matching daemon, then evertrace --web.")

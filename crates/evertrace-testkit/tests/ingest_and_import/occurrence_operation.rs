@@ -263,8 +263,6 @@ fn source_local_calls_keep_one_result_anchor_across_turns_and_conflicts() {
         SourceLocalEvidence, SourceLocalNamespace, SourceLocalNamespaceWitness,
         SourceLocalNativeCall, SourceLocalPairingState, SourceLocalProfile,
     };
-    // Synthetic namespace evidence exercises the normalizer, not filesystem
-    // authority; real reader and durable ingestion are covered by S08/runtime.
     let make = |record: &str, role: ObservationRole, rollout: &str, turn: &str, tool: &str| {
         let mut correlation = nonexact_correlation(record, CorrelationAdmission::Unavailable);
         correlation.canonical_event_family = None;
@@ -871,7 +869,6 @@ async fn separately_selected_pair_members_close_watermarks_without_new_objects()
         assert_eq!(table.checkpoint, Some(second_progress.frontier));
     }
     let second = handle.project().await.unwrap();
-    // Same immutable occurrence payload is co-command support, not a successor.
     let before_payloads = before
         .iter()
         .map(|row| &row.payload_json)
@@ -925,7 +922,6 @@ async fn separately_selected_pair_members_close_watermarks_without_new_objects()
     let store_dir = root.join("store");
     let store_dir_aside = temp.path().join("store.aside");
     std::fs::rename(&store_dir, &store_dir_aside).unwrap();
-    // The post-barrier failure may follow a durable normalization commit.
     let failed = reconcile_observations_once(input.clone(), &handle, &[unrelated_id]).await;
     assert!(failed.is_err());
     let actor_exit = tokio::time::timeout(std::time::Duration::from_secs(5), actor)
@@ -1004,7 +1000,6 @@ async fn source_local_dependencies_select_calls_and_late_witness_by_session_and_
         .await
         .unwrap();
     let session = "01a083a5-79c1-7343-821a-a8e571f9ad26";
-    // Escapes must be identical to canonical row encoding, not raw text needles.
     let request = "call-\\-\"";
     let call = SourceLocalNativeCall {
         session_id: session.into(),

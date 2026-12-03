@@ -358,7 +358,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Stop admission out-of-band, drain accepted requests and join exactly once.
 async fn stop_writer(
     writer_handle: &mut Option<evertrace_engine::WriterHandle>,
     writer_task: &mut Option<evertrace_engine::WriterTask>,

@@ -145,7 +145,6 @@ pub struct SynthesisRequest<'a> {
     pub effective_config_hash: [u8; 32],
 }
 
-// Only this bounded, owned context crosses the provider wait in production.
 pub(crate) struct PreparedSynthesis {
     input: ProtectedSemanticInput,
     physical_only: bool,
@@ -162,8 +161,6 @@ pub(crate) struct PreparedSynthesis {
     effective_config_hash: [u8; 32],
 }
 
-// Preparation either finishes the durable job immediately or leaves a scoped
-// synthesis step (provider input or an already-resolved audit/no-delta result).
 type EpisodeJobPreparation =
     Result<(Result<PreparedSynthesis, SynthesisResolution>, EventScope), JournalCommand>;
 
@@ -860,8 +857,6 @@ impl SynthesisPlanner {
             algorithm_revision,
             effective_config_hash,
         };
-        // The revision is immutable. Require that exact claimed base to remain
-        // current before using its skeleton for candidates and the successor.
         let episode = match &request.target {
             SynthesisTarget::Episode(revision) => Some(current_episode(current, *revision)?),
             SynthesisTarget::Source { .. } => None,
@@ -970,8 +965,6 @@ impl SynthesisPlanner {
         if let Some(episode) = &episode {
             isolate_invalid_candidates(&mut application, episode, request.current)?;
         }
-        // The closed provider result permits at most one candidate. Resolve
-        // its cohort's assets once, after schema/protection, not per record.
         let coverage = match (application.candidates.first(), &self.inventory) {
             (Some(SemanticCandidate::ProcedureProposal { payload, .. }), Some(inventory)) => {
                 match inventory
@@ -1445,11 +1438,6 @@ fn recorded_daily_usage_rows(
     Ok(daily_usage(&prior_runs_rows(rows)?, occurred_at_us))
 }
 
-/// Rebuild reservations from the existing claim history. Unacknowledged,
-/// failed and interrupted calls keep their whole ceiling; a committed synthesis
-/// run replaces only its own final reservation, so it is never counted twice.
-/// A per-query reduction of bounded daily pages, borrowing existing current jobs.
-/// No history payloads or cross-query cache are retained by the writer actor.
 pub(crate) struct DailyLlmUsage<'a> {
     jobs: std::collections::BTreeMap<JobId, &'a DurableJob>,
     claims: std::collections::BTreeMap<JobId, u32>,
@@ -1511,8 +1499,6 @@ impl<'a> DailyLlmUsage<'a> {
                     if job.kind == "semantic_synthesis_v1"
                         && self.run_command == Some(row.command_id) =>
                 {
-                    // The terminal's real run replaces only its latest claim;
-                    // failed/interrupted earlier attempts stay reserved.
                     if let Some(count) = self.claims.get_mut(&job.job_id) {
                         *count = count.saturating_sub(1);
                     }
@@ -1529,8 +1515,6 @@ impl<'a> DailyLlmUsage<'a> {
 
     pub(crate) fn finish(mut self) -> DerivationQuotaUsage {
         for (id, job) in self.jobs {
-            // Current leased metadata also reserves a call started on a prior
-            // day, without looking up any old journal body or creation event.
             let count = self
                 .claims
                 .get(&id)
@@ -1561,8 +1545,6 @@ impl<'a> DailyLlmUsage<'a> {
 
 pub(crate) fn claim_reservation(job: &DurableJob) -> DerivationQuotaUsage {
     DerivationQuotaUsage {
-        // Cap per-job reservation to a single-call ceiling so legacy durable
-        // jobs storing full daily budgets do not self-deadlock on the second call.
         input_tokens: job
             .budget
             .max_input_tokens
@@ -1738,8 +1720,6 @@ fn validate_candidates(
     Ok(())
 }
 
-/// Physical-only input has no authority to add an outcome, decision or reusable asset.
-/// The provider can group identical measurements, but may not reinterpret their meaning.
 fn physical_progress_only(
     mut provider: ProviderSemanticApplication,
     measurements: &[ProtectedDeltaItem],
@@ -2228,7 +2208,6 @@ mod daily_usage_tests {
         leased.state = JobStatus::Leased;
         assert_eq!(reduce(&rows, &leased, DAY_US - 1), reserved);
         assert_eq!(reduce(&[], &leased, DAY_US + 1), reserved);
-        // Rebuilding from the same durable facts never reserves a second call.
         assert_eq!(reduce(&[], &leased, DAY_US + 1), reserved);
         let mut terminal = job;
         terminal.state = JobStatus::Failed;

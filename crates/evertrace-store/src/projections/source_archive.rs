@@ -1,4 +1,3 @@
-//! Source-local archive reads over the existing rebuildable receipt/watermark index.
 use super::*;
 use evertrace_domain::{query::HumanContentState, source::*};
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -171,8 +170,6 @@ impl StoreState {
                     receipts: &self.source_receipts,
                     surfaces: &self.evidence_surfaces,
                 };
-                // All rows inside the interval contribute to the exact count and permission closure,
-                // including rows before the keyset position. No other part of the revision is scanned.
                 let bounds = (
                     from_sequence.map_or(Unbounded, Included),
                     until_sequence.map_or(Unbounded, Excluded),
@@ -218,7 +215,6 @@ impl StoreState {
                             continue;
                         }
                         count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
-                        // Resolve the same typed repository/task/worktree scope references without serializing protected text.
                         let reference = evidence_object_row_fields(
                             source_receipt_parts(receipt.as_ref()).0,
                             *receipt_seq,
@@ -265,7 +261,6 @@ impl StoreState {
                             receipt: record.receipt_id,
                         });
                 }
-                // An empty interval is still source data: preserve the original first-record authorization witness.
                 if scopes.is_empty() {
                     let Some(id) = known.receipt_ids.values().find_map(|ids| ids.first()) else {
                         return Ok(O::Page(Box::new(context)));
@@ -341,15 +336,11 @@ impl StoreState {
                         }
                     }
                 }
-                // Only the current source has retained restrictions for attempted bytes
-                // without receipts. A filtered range is not a whole-archive authorization.
                 if from_sequence.is_none()
                     && until_sequence.is_none()
                     && source_revision == &current.metadata.source_revision
                     && current.source_instance_id.is_some()
                 {
-                    // The importer's durable spool ID includes exact instance, revision and byte
-                    // coordinates. Old session-only IDs have no such prefix and do not qualify.
                     let prefix = format!(
                         "gap:session-import-{source_instance_id}-{}-",
                         source_revision.as_str()

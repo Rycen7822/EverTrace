@@ -1001,10 +1001,6 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     handle.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
     let mut pending_writer = open_writer(&store).await.unwrap();
-    // A selected derived validation must see the same deletion closure as the
-    // full projection. Selecting the validation before the membership and
-    // contract rows are filtered would otherwise leave its support ownership
-    // unprovable and let it survive this fresh normal-Search read.
     assert!(!before_pending.data_rows().any(|row| {
         row.object_kind.as_deref() == Some("global_support_validation")
             && row.object_id.as_deref()
@@ -1206,8 +1202,6 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
         )
     );
     let purged_frontier = purged.frontier;
-    // Source-summary input selection uses this same retained-source ledger,
-    // with the join narrowed before unrelated receipt bodies are decoded.
     let full_suppression = ObjectDeletionCandidateAdmissionView::from_snapshot(&purged).unwrap();
     for (observation, suppressed) in [
         (exclusive_observation.source_observation_id, true),
@@ -1626,8 +1620,6 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
         },
     );
     let reauthorization_frontier = handle.project().await.unwrap().frontier;
-    // Reopening the writer does not grant the new Human service Host trust.
-    // Without its current report, the candidate body must remain unavailable.
     let (_, denied) = restarted_service
         .web_proposal_review(
             reauthorization_proposal.proposal_id,

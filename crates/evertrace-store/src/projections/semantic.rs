@@ -207,7 +207,6 @@ pub(crate) fn record_atom_event(
     seq: u64,
     error: StoreError,
 ) -> Result<(), StoreError> {
-    // A successor can keep an immutable declaration, not introduce a link to a forgotten Atom.
     let base = value
         .parent_revision_id
         .and_then(|id| revisions.get(&id))
@@ -423,8 +422,6 @@ pub(crate) fn validate_relations(input: SemanticRelationInputs<'_>) -> Result<()
         validate_atom_relations(atom, &input)?;
     }
     for (proposal, seq) in input.proposal_revisions.values() {
-        // The legacy automatic Core acceptance shape shares the historical TUI authority form.
-        // Until an independently auditable automatic form exists, it is a replay-only shape.
         if proposal.target_kind == ProposalTargetKind::CoreMembership
             && proposal.eligibility == ProposalEligibility::AutoEligibleFull
             && proposal.status == ProposalStatus::Accepted
@@ -600,7 +597,6 @@ fn validate_core_automatic_command(
                 return Err(error);
             }
         } else if error == StoreError::InvalidInput {
-            // Existing v1 successes replay with their original bytes, but cannot be newly appended.
             return Err(error);
         }
         let pending = &proposals.get(&proposal.proposal_id).ok_or(error)?.0;
@@ -974,7 +970,7 @@ pub(crate) fn validate_command_boundary<'a>(
         };
         if accepted.core_conflict().is_some() && withdrawal_atom == Some(accepted_atom_revision_id)
         {
-            continue; // The pair, exact retired Atom and all member/support successors were checked above.
+            continue;
         }
         let accepted_atoms = events
             .iter()
@@ -1338,7 +1334,6 @@ fn exact_edit_pairs(
     Ok(pairs)
 }
 
-/// An authored source is admitted only alongside its single, non-authoritative proposal.
 fn validate_human_authoring_boundary(
     atoms: &BTreeMap<AtomId, (Atom, u64)>,
     (tasks, repositories): AuthoringScopes<'_>,
@@ -1454,7 +1449,6 @@ struct CoreRetirement {
     replacement: Option<(RevisionId, RevisionId)>,
 }
 
-/// A Web capture may enter the journal only with its own permitted accepted successor.
 fn validate_web_acceptance_boundary(
     atoms: &BTreeMap<AtomId, (Atom, u64)>,
     proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
@@ -1558,7 +1552,6 @@ fn validate_web_acceptance_boundary(
     {
         return Err(error);
     }
-    // Generic evidence-command validation already pairs one receipt, observation and watermark.
     let observation = payloads
         .iter()
         .find_map(|event| match event {
@@ -2166,14 +2159,11 @@ fn validate_atom_relations(
     {
         return Err(StoreError::StoreCorrupt);
     }
-    // A deprecation retains its base's historical support; it never publishes a new contract.
     let retired_base = atom
         .parent_revision_id
         .filter(|_| atom.lifecycle_status == AtomLifecycleStatus::Deprecated)
         .and_then(|id| input.atom_revisions.get(&id))
         .map(|(base, _)| base);
-    // A retained supersession declaration is history, not an active support grant.
-    // A canonical tombstone removes the edge without invalidating the immutable Atom.
     let predecessors = atom
         .supersedes_revision_refs
         .iter()
@@ -2409,7 +2399,6 @@ pub(super) fn core_withdrawal_predecessor<'a>(
     let Ok(revision) = receipt.source_revision.as_str().parse() else {
         return Ok(None);
     };
-    // Member-only Forget may remove the withdrawal proposal, not the shared protected source.
     let exact = receipt.eligible_event_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
         && receipt.identity_domain == WEB_ACCEPTANCE_EVENT_MANIFEST_REF
         && receipt.adapter_manifest_ref == WEB_ACCEPTANCE_EVENT_MANIFEST_REF

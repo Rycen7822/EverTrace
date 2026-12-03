@@ -10,7 +10,6 @@ pub fn select_object_row_rows<'a>(
     let mut exact = rows
         .iter()
         .filter(eligible)
-        // A checkpoint borrows its frozen Episode revision; it is not that revision's owner.
         .filter(|row| row.object_kind.as_deref() != Some("work_checkpoint"))
         .filter(|row| row.current_revision_id.as_deref() == Some(identifier));
     if let Some(row) = exact.next() {
@@ -169,7 +168,6 @@ pub fn source_references_for(row: &ObjectRow, payload: &JournalPayload) -> BTree
     refs
 }
 
-/// Follow one recorded revision chain at an admission boundary.
 fn revision_at<'a, T>(
     mut version: &'a (T, u64),
     fence: u64,
@@ -408,7 +406,6 @@ impl StoreState {
                 }
             }
             Some(JournalPayload::ProcedureNegativeEvidenceRecorded(negative)) => {
-                // Initial review is part of the admitting batch and pins the Usage used for attribution.
                 let head = self
                     .procedure
                     .current_negative_review(negative.negative_evidence_id)
@@ -490,7 +487,7 @@ impl StoreState {
                 refs.insert(format!("{id}@{}", lane.lane_revision));
             }
             for id in &attempt.worktree_transition_refs {
-                refs.remove(&id.to_string()); // One exact revision per declared transition, never the live alias.
+                refs.remove(&id.to_string());
                 let (head, seq) = self
                     .worktree_transitions
                     .get(id)
@@ -500,7 +497,6 @@ impl StoreState {
                     refs.insert(format!("{id}@{revision}"));
                     continue;
                 }
-                // A correction or replay after this Attempt must not change its recorded read boundary.
                 loop {
                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err(StoreError::Io);
@@ -537,7 +533,7 @@ impl StoreState {
                 .collect();
             for id in results {
                 let Some(mut version) = self.result_evidence.get(&id) else {
-                    continue; // A declared but unresolved coordinate stays missing.
+                    continue;
                 };
                 let reference = id.to_string();
                 loop {
@@ -657,7 +653,6 @@ impl StoreState {
         }
         if let Some(JournalPayload::OperationDerived(operation)) = payload.as_ref() {
             if source.selected_revision_current == Some(false) {
-                // The exact reader already resolved the Occurrence at the Operation's admission boundary.
                 let id = operation.host_occurrence_id.to_string();
                 let mut witnesses = source.rows.iter().filter(|row| {
                     row.object_kind.as_deref() == Some("host_occurrence")
@@ -673,7 +668,6 @@ impl StoreState {
                 refs.remove(&id);
                 refs.insert(revision.clone());
             }
-            // All recorded binding revisions, not a heuristic current owner or extra physical execution.
             for (binding, _) in self.work_bindings.values() {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(StoreError::Io);
@@ -767,8 +761,6 @@ impl StoreState {
                     }
                     _ => false,
                 };
-                // The successful job pins the exact reviewed input and output. Neither current artifact
-                // heads nor later advice about another revision belong to this historical selection.
                 if scope_matches
                     && artifact.revision.kind == WorkArtifactKind::Review
                     && artifact.revision.produced_by_refs
@@ -781,7 +773,6 @@ impl StoreState {
                 }
             }
         }
-        // Current child revisions by canonical ownership/pinned input, not a reconstruction of a past subtree.
         let children: Box<dyn Iterator<Item = (bool, RevisionId)> + '_> = match payload.as_ref() {
             Some(JournalPayload::TaskRecorded(task)) => Box::new(
                 self.workstreams
@@ -836,7 +827,6 @@ impl StoreState {
         };
         if let Some((instance, revision)) = source_tuple {
             let source_revision = source_revision_ref(instance, revision);
-            // This is source-revision membership, not proof that this record belongs to or is covered by the lane.
             for (capture, _) in self.capture_receipts.values() {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(StoreError::Io);
@@ -853,7 +843,6 @@ impl StoreState {
             }
         }
         refs.remove(&root.row_id);
-        // These immutable events share their stream's parent ID; it is a true parent link, not a self alias.
         if !matches!(
             root.object_kind.as_deref(),
             Some("global_support_validation" | "procedure_negative_review")
@@ -861,7 +850,6 @@ impl StoreState {
         {
             refs.remove(value);
         }
-        // This row borrows its exact input revision; it is a parent link, not a self alias.
         if root.object_kind.as_deref() != Some("work_checkpoint")
             && let Some(value) = &root.current_revision_id
         {
@@ -878,7 +866,6 @@ impl StoreState {
             if std::time::Instant::now() >= deadline {
                 return Ok(O::TooLarge);
             }
-            // A dependency subset may contain an old revision; resolve logical current from the canonical lookup.
             let mut candidates = if unrecorded_results.contains(&reference) {
                 Vec::new()
             } else {

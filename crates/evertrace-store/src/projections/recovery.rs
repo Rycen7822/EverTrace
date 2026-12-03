@@ -1,5 +1,3 @@
-//! Store-owned S16 current truth and immutable recovery revision reducers.
-
 use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 
 use evertrace_domain::{
@@ -76,8 +74,6 @@ impl RecoveryCurrentView {
         let mut competing_group_revisions = BTreeMap::new();
         for row in rows {
             row.validate()?;
-            // Compiled projections have owner-specific payloads, not journal
-            // envelopes. Their owning projection validator checks the content.
             if row.row_class == Some(ObjectRowClass::Projection) {
                 continue;
             }

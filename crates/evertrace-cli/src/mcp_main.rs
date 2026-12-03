@@ -10,8 +10,6 @@ use std::env;
 
 use args::{Args, Command};
 
-/// The standalone transport accepts exactly the `evertrace --mcp` argument
-/// contract and no other CLI mode; `--config PATH` stays a mode prefix.
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let only = "evertrace-mcp only accepts evertrace --mcp (no other CLI mode)";

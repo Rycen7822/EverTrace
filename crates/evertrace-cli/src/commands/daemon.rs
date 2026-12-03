@@ -6,8 +6,6 @@ fn probe_error(reason: &str) -> Box<dyn Error> {
     ).into()
 }
 
-/// Replace this process with the same-package daemon, preserving PID, signals
-/// and exit status. Never fall back to PATH or initialize another runtime.
 pub async fn run(config: Option<PathBuf>, maintenance: bool) -> Result<(), Box<dyn Error>> {
     let executable = std::env::current_exe()?;
     let directory = executable

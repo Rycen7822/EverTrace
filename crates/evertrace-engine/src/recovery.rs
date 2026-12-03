@@ -1,5 +1,3 @@
-//! Deterministic destructive classification, capture, and supervised recovery.
-
 use evertrace_domain::repository::{RecoveryOmission, WorktreeSnapshot};
 use evertrace_store::StoreError;
 use thiserror::Error;
@@ -305,7 +303,6 @@ impl HostCanaryService {
             if let Some(stored) = current.as_mut() {
                 stored.diagnostic = result.clone();
             } else {
-                // A failed preflight is still the current attempt, not NotRun.
                 *current = Some(CurrentCanary {
                     identity: None,
                     diagnostic: result.clone(),

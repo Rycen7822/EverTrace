@@ -235,7 +235,6 @@ impl PhysicalNormalizer {
                 .map(|id| by_id.get(id).copied().ok_or(NormalizeError::InvalidResult))
                 .collect::<Result<Vec<_>, _>>()?;
             let logical_pairing = logical.get(&occurrence.host_occurrence_id).cloned();
-            // A source-limited call is not a physical classification or a scope effect.
             let Some(operation_kind) = occurrence
                 .canonical_event_family
                 .and_then(CanonicalEventFamily::operation_kind)
@@ -333,8 +332,6 @@ impl PhysicalNormalizer {
     }
 }
 
-// Input order is the authoritative observation journal order in the production
-// caller. Keep the first result anchor across later reconciliation batches.
 fn source_local_pairs(
     observations: &[SourceObservation],
     occurrences: &[HostOccurrence],
@@ -443,7 +440,6 @@ fn source_local_pairs(
         let same_tool = members
             .iter()
             .all(|(_, call, _)| call.tool_name == members[0].1.tool_name);
-        // Even identical repeated deliveries are conflicts, not retry deduplication.
         let state = if intents.len() == 1 && results.len() == 1 && same_tool {
             SourceLocalPairingState::SourcePaired
         } else {

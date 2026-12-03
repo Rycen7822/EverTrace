@@ -1,8 +1,3 @@
-//! S11 repository/worktree store wiring: typed current view over the objects
-//! projection, command-closure and current-state admission helpers, and pure
-//! relation DTO assembly. All Git reads stay in evertrace-engine; this module
-//! never executes Git or touches the filesystem.
-
 use std::collections::BTreeMap;
 
 use evertrace_domain::{
@@ -25,8 +20,6 @@ pub const SNAPSHOT_ROW_PREFIX: &str = "object:work:worktree_snapshot:";
 pub const TRANSITION_ROW_PREFIX: &str = "object:work:worktree_transition:";
 pub const INTEGRATION_ROW_PREFIX: &str = "object:work:integration_event:";
 
-/// Typed read-only view of the repository/worktree current projection,
-/// consumed by the engine resolver before any commit decision.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RepositoryCurrentView {
     pub frontier: u64,
@@ -52,8 +45,6 @@ impl RepositoryCurrentView {
         };
         for row in rows {
             row.validate()?;
-            // A mixed current view also contains compiler materializations,
-            // whose payloads are not JournalPayload envelopes.
             if row.row_class == Some(ObjectRowClass::Projection) {
                 continue;
             }
@@ -148,10 +139,6 @@ pub fn integration_row_id(id: &IntegrationEventId) -> String {
     format!("{INTEGRATION_ROW_PREFIX}{id}")
 }
 
-/// Command-level closure validation, mirroring `validate_normalization_command`:
-/// every cross-reference resolvable inside the command must resolve, and a
-/// worktree current-snapshot pointer must point at a snapshot committed in
-/// the same command.
 pub(crate) fn validate_repository_command(events: &[JournalEventDraft]) -> Result<(), StoreError> {
     validate_repository_payloads(events.iter().map(|event| &event.payload))
 }
@@ -193,10 +180,6 @@ pub(crate) fn validate_repository_payloads<'a>(
         }
     }
     for worktree in worktrees.values() {
-        // Pointer targets committed in an earlier command are validated
-        // against the merged state by `validate_repository_relations`; the
-        // command-level closure only checks cross-references that are both
-        // inside this command.
         if let Some(snapshot_id) = worktree.current_snapshot_id
             && let Some(snapshot) = snapshots.get(&snapshot_id)
             && snapshot.worktree_instance_id != worktree.worktree_instance_id
@@ -264,8 +247,6 @@ fn insert_unique<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V) -> Resul
     Ok(())
 }
 
-/// Current-state relation closure, checked identically by live admission and
-/// by journal replay via `StoreState::validate_relations`.
 pub(crate) fn validate_repository_relations<M: Copy>(
     repositories: &BTreeMap<RepositoryId, (RepositoryInstance, M)>,
     worktrees: &BTreeMap<WorktreeId, (WorktreeInstance, M)>,
@@ -448,8 +429,6 @@ pub(crate) fn replace_snapshot(
     value: WorktreeSnapshot,
     seq: u64,
 ) -> Result<(), StoreError> {
-    // Snapshots are immutable: the same ID with different content is
-    // corruption; identical re-record is an idempotent no-op.
     if let Some((current, _)) = values.get(&value.worktree_snapshot_id)
         && current != &value
     {
@@ -475,8 +454,6 @@ pub(crate) fn replace_transition(
                 values.insert(value.worktree_transition_id, (value, seq));
                 return Ok(());
             }
-            // Corrections never rewrite in place: successor revision with an
-            // exact predecessor reference, immutable participants and kind.
             let continuity_broken = value.transition_revision != current.transition_revision + 1
                 || value.predecessor_revision != Some(current.transition_revision)
                 || value.from_worktree_instance_id != current.from_worktree_instance_id

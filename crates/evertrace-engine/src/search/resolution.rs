@@ -1,4 +1,3 @@
-//! Request-local interpretation of readable canonical semantic revisions.
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_codex::CodexCapabilities;
@@ -100,7 +99,6 @@ pub(crate) struct CurrentRule {
     pub state: NormativeResolutionState,
 }
 
-/// A read-authorized current Atom, evaluated without inferring a winner from the returned set.
 pub(crate) fn current_rule_precondition(
     selected: &StoredFieldsContext,
     report: Option<&CodexCapabilities>,
@@ -160,7 +158,6 @@ fn rule_precondition(
     })
 }
 
-/// Resolve the verified scope's rules and existing active L3 as one structured channel.
 pub(crate) async fn scoped_rule_semantics(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
@@ -214,8 +211,6 @@ pub(crate) async fn scoped_rule_semantics(
         semantics.incomplete = true;
         return semantics;
     };
-    // Do not activate an arbitrary prefix. Lower-scoped Core can be skipped, but not
-    // used as proof against an unexamined explicit replacement.
     if scoped.len() > cap {
         semantics.incomplete = true;
         return semantics;
@@ -315,8 +310,6 @@ pub(crate) async fn scoped_rule_semantics(
     semantics
 }
 
-// A stale projected revision cannot spend a current candidate slot. Rebind only the known Core
-// operands on the same index pin; a genuinely larger or ambiguous current set still fails closed.
 async fn current_projected_core(
     snapshot: &evertrace_store::SearchSnapshot,
     projections: &[L3CoreProjection],
@@ -467,7 +460,6 @@ pub(crate) async fn checked_core_rule(
     Ok((atom.revision_id, rule))
 }
 
-/// Review the strictly stronger peers for returned rules, then run explicit updates before ranking keys.
 pub(crate) async fn resolve_scoped_rules(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
@@ -569,7 +561,6 @@ pub(crate) async fn resolve_scoped_rules(
             .await;
     let mut incomplete = checked.unwrap_or_else(|| keys.into_keys().collect());
     let mut unresolved = !incomplete.is_empty();
-    // An explicitly unresolved stronger peer cannot prove same-key dominance or its absence.
     incomplete.extend(prechecked.iter().filter_map(|id| {
         let rule = rules.get(id)?;
         (rule.state == SupportUnavailable).then(|| rule.key.clone())
@@ -626,8 +617,6 @@ async fn read_rule_precondition(
     current_rule_precondition(selected, live.as_deref().and_then(Option::as_ref), context)
 }
 
-/// Positive incoming supersession is conclusive even before proving same-key precedence:
-/// the resolver applies explicit updates before removing superseded rules from its precedence groups.
 async fn apply_explicit_rule_updates(
     index: &SearchIndex,
     access: &SearchReadAccess<'_>,
@@ -723,7 +712,7 @@ async fn apply_explicit_rule_updates(
                 continue;
             }
             let state = if let Some(state) = states.get(id) {
-                Some(state.state) // Already passed the exact read in this request.
+                Some(state.state)
             } else if budget.consume_candidate_text(row.text.len()).is_err() {
                 unresolved.extend(roots.iter().cloned());
                 continue;

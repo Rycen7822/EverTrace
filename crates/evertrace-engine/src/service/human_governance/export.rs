@@ -95,7 +95,6 @@ impl HumanGovernanceService {
             .await?;
         let rows = selection.rows.clone();
         let frontier = snapshot.frontier;
-        // CAS decompression and filesystem writes never run inside the Writer actor.
         let mut stage = tokio::task::spawn_blocking(move || {
             stage(&data_dir, &cas_dir, &snapshot, &rows, frontier, deadline)
         })
@@ -326,9 +325,6 @@ impl HumanGovernanceService {
         })
     }
 
-    // A Human detail may select an immutable historical row. Reuse the export
-    // dependency and access contract, without export's current-only selection
-    // rule or any CAS/output operation.
     pub(super) async fn readable_row(
         &self,
         snapshot: &ProjectionSnapshot,
@@ -384,7 +380,6 @@ pub(super) fn presentation_index(
     let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
     for candidate in snapshot.data_rows() {
         check_deadline(deadline)?;
-        // The trigger index borrows its source Atom revision; it is not an exact-content owner.
         let revision = if candidate.object_kind.as_deref()
             == Some(evertrace_store::projections::RECALL_TRIGGER_INDEX_KIND)
         {
@@ -523,8 +518,6 @@ fn select(
             }
             let revision = if kind == "work_binding" {
                 if binding_view.is_none() {
-                    // Binding row identity is its revision, not its Operation. This
-                    // existing view owns that lineage; bound its family before decoding.
                     let mut packet = ProjectionSnapshot {
                         frontier: snapshot.frontier,
                         rows: Vec::new(),
@@ -563,8 +556,6 @@ fn select(
             current.insert((kind, id), row);
             row
         };
-        // A logical identity may resolve to current; an explicitly selected old
-        // row/revision must never silently move to its successor.
         if !candidates
             .iter()
             .any(|candidate| candidate.row_id == row.row_id)
@@ -605,7 +596,6 @@ fn review_dependencies(
     row: &ObjectRow,
     payload: &JournalPayload,
 ) -> ExportResult<BTreeSet<String>> {
-    // Shared historical sources can survive Forget, but are not a substitute for either exact operand.
     if let JournalPayload::RevisionProposalRecorded(proposal) = payload
         && let Some((left, right, _)) = proposal
             .core_conflict()
@@ -635,7 +625,6 @@ fn collect_dependencies(
     structural_scope: impl Fn(&ObjectRow, &JournalPayload) -> bool,
 ) -> ExportResult<BTreeMap<String, Vec<ObjectRow>>> {
     let mut dependencies = BTreeMap::new();
-    // The bounded dependency closure is checked, never exported implicitly.
     while let Some(reference) = pending.pop_first() {
         check_deadline(deadline)?;
         if dependencies.contains_key(&reference) {
@@ -670,16 +659,12 @@ fn charge_metadata(
     if charged.insert(row.row_id.clone()) && charged.len() > MAX_DEPENDENCIES {
         return Err(Failure::Limit);
     }
-    // Different references can retain the same row; each retained copy consumes
-    // the metadata budget even though it is only one distinct dependency.
     *remaining = remaining
         .checked_sub(row.payload_json.as_ref().map_or(0, |payload| payload.len()) as u64)
         .ok_or(Failure::Limit)?;
     Ok(())
 }
 
-// Only the selected, already-budgeted lineage enters each existing authority.
-// No current reducer, UUID ordering, or full-database semantic view is replicated here.
 fn selected_current_revision(
     packet: &ProjectionSnapshot,
     kind: &str,
@@ -853,7 +838,6 @@ impl Stage {
             root.identity().device == self.root.identity().device
                 && root.identity().inode == self.root.identity().inode
         });
-        // A post-rename failure is not evidence that no publication occurred.
         if !matches && rename.is_err() {
             if self.root.revalidate_stable().is_ok() {
                 return Err(Failure::Io);

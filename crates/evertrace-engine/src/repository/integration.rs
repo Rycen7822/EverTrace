@@ -1,7 +1,3 @@
-//! Integration-event resolution from typed integration evidence: merge,
-//! rebase, cherry-pick and patch-transfer claims are gated by ancestry and
-//! patch-equivalence proof.
-
 use evertrace_domain::{
     ids::WorktreeId,
     repository::{
@@ -89,8 +85,6 @@ pub fn resolve_integration(
         }
         LineageAssessment::Proven
     };
-    // Neither a cross-repository transfer nor a conflict without revalidated
-    // anchors proves compatible lineage, even when ancestry is known.
     let unresolved_conflict =
         evidence.conflict_resolution_detected && evidence.revalidated_anchor_refs.is_empty();
     let assessment = match assessment {
@@ -110,7 +104,6 @@ pub fn resolve_integration(
         {
             commit_refs.push(head.clone());
         }
-        // Fast-forward leaves both snapshots on the same head.
         commit_refs.sort();
         commit_refs.dedup();
         if commit_refs.is_empty() {

@@ -1,4 +1,3 @@
-//! Explicit, source-backed organization; never an active Work binding.
 use super::*;
 use evertrace_domain::{
     ids::{TaskId, WorkstreamId},
@@ -301,8 +300,6 @@ fn repository_visible_current(
     let Some(report) = binding.repository_report.as_deref() else {
         return Ok(false);
     };
-    // A repository-only target may use its exact current root worktree, not
-    // a caller cwd or an arbitrary sibling checkout.
     let root_worktree;
     let worktrees = if worktrees.is_empty() {
         let Some(repo) = repositories.get(&repository) else {
@@ -868,8 +865,6 @@ impl McpActionService {
             {
                 Ok(_) => (),
                 Err(WriterActorError::StaleFrontier) => {
-                    // Journal progress is not necessarily a Work revision conflict.
-                    // Retry must recheck sources, permissions and revisions before returning facts.
                     return Ok(empty_result(
                         request_id,
                         McpServiceStatus::Conflict,
@@ -1035,8 +1030,6 @@ impl McpActionService {
         let mut digest_text = BTreeMap::new();
         let truncated = current.truncated;
         if !digest_refs.is_empty() {
-            // Raw source reads do not drive relations or search. A Digest FTS
-            // consumer still synchronizes the index before its single lookup.
             self.writer
                 .sync_frontier()
                 .await

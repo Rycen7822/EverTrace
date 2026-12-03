@@ -1,12 +1,3 @@
-//! Physical SQLite state for one isolated store layout.
-//!
-//! One private `store/evertrace.sqlite` carries the authoritative journal and
-//! the rebuildable objects/runtime and relations families.  This module owns
-//! the single writer connection, the physical rows, transactions, file
-//! identity and per-family commit epochs.  It is deliberately not a second
-//! writer or admission authority: `JournalWriter` keeps the sibling lock,
-//! sequence reservation, domain admission and publication order.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -36,7 +27,6 @@ const WAL_FILE_SUFFIX: &str = "-wal";
 const SHM_FILE_SUFFIX: &str = "-shm";
 /// "EVSJ" identifies this physical format in the SQLite header.
 const APPLICATION_ID: i64 = 0x4556_534A;
-/// Physical header of the single-transaction SQLite FTS5 + lazy Zvec store layout.
 pub(crate) const USER_VERSION: i64 = 4;
 /// One writer owns this connection. Unexpected contention must not consume
 /// the product's shared two-second request deadline in a hidden SQLite wait.
@@ -44,11 +34,7 @@ const BUSY_TIMEOUT: Duration = Duration::ZERO;
 
 static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
-/// A cloneable physical-state handle. All SQLite writes execute through this
-/// one connection; readers use separate short-lived read-only connections.
 pub(crate) type SqliteHandle = Arc<Mutex<SqliteState>>;
-/// Point lookup of (occurred_at_us, ingested_at_us), owned by the physical
-/// journal reader and borrowed only for the validated memory request.
 pub(crate) type JournalTimeReader<'a> = dyn FnMut(u64) -> Result<(i64, i64), StoreError> + 'a;
 
 const CREATE_STORE_META_TABLE: &str = "\
@@ -249,10 +235,6 @@ const SELECT_RELATION_ROWS: &str = concat!(
     "FROM relation_rows ORDER BY row_id"
 );
 
-/// The closed object_kind set ordinary Search needs for its route closure.
-/// These are the same values the previous native predicate used; the query is
-/// deliberately parametrised by task/repository/worktree plus this closed set
-/// instead of growing a general SQL predicate language.
 const NORMAL_SEARCH_ROUTE_SCOPE_KINDS: [&str; 9] = [
     "task",
     "workstream",
@@ -266,9 +248,6 @@ const NORMAL_SEARCH_ROUTE_SCOPE_KINDS: [&str; 9] = [
 ];
 const NORMAL_SEARCH_ROUTE_GLOBAL_KIND: &str = "work_checkpoint";
 
-/// Success proof for the physical SQLite state. All four tables advance
-/// atomically in one SQLite transaction, so one commit epoch and one frontier
-/// bind the entire store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SqliteStamp {
     pub incarnation: u64,
@@ -277,7 +256,6 @@ pub(crate) struct SqliteStamp {
     pub frontier: u64,
 }
 
-/// Validated startup summary read once during `SqliteState::open_for_writer`.
 pub(crate) struct StartupSqliteState {
     pub(crate) journal_rows: Vec<JournalRow>,
     pub(crate) meta_frontier: u64,
@@ -286,7 +264,6 @@ pub(crate) struct StartupSqliteState {
     pub(crate) search_rows_count: u64,
 }
 
-/// Complete derived state committed atomically alongside `journal_events`.
 pub(crate) struct AtomicProjectionDelta<'a> {
     pub(crate) objects: &'a [ObjectRow],
     pub(crate) relations: &'a [RelationProjectionRow],
@@ -294,7 +271,6 @@ pub(crate) struct AtomicProjectionDelta<'a> {
     pub(crate) frontier: u64,
 }
 
-/// Physical `(path, (device, inode))` identity of a held state file or root.
 type HeldPathIdentity = (PathBuf, (u64, u64));
 
 pub(crate) struct SqliteState {
@@ -324,21 +300,14 @@ struct Faults {
 }
 
 impl SqliteState {
-    /// Open (or create) the single physical database below `data_dir/store`.
-    /// The caller must already own the store directory and writer lock.
     #[cfg(test)]
     pub(crate) fn open(data_dir: &Path) -> Result<Self, StoreError> {
         Self::open_for_writer(data_dir).map(|(state, _)| state)
     }
 
-    /// Open the physical database and return the validated startup rows bound
-    /// to its initial stamp so migrations and admission reuse the same scan.
     pub(crate) fn open_for_writer(
         data_dir: &Path,
     ) -> Result<(Self, StartupSqliteState), StoreError> {
-        // The state root itself must be the same private directory the writer
-        // lock validated; opening store SQLite under a world-writable parent
-        // must fail closed even when the child happens to be 0700.
         let data_root = fs::symlink_metadata(data_dir).map_err(|_| StoreError::Io)?;
         validate_directory_metadata(&data_root)?;
         let directory_path = crate::connection::native_root(data_dir);
@@ -406,9 +375,6 @@ impl SqliteState {
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(|_| StoreError::Io)?;
         if !fresh_file {
-            // The existing file's physical format identity is checked before
-            // any write. Only the exact empty SQLite prefix left before the
-            // first schema transaction may finish that original transaction.
             let application_id: i64 = connection
                 .pragma_query_value(None, "application_id", |row| row.get(0))
                 .map_err(|_| StoreError::StoreCorrupt)?;
@@ -554,8 +520,6 @@ impl SqliteState {
         Ok((state, startup))
     }
 
-    /// A cloneable handle for the writer turn. Readers on their own
-    /// connections use `StoreReadHandle`.
     pub(crate) fn handle(self) -> SqliteHandle {
         Arc::new(Mutex::new(self))
     }
@@ -581,9 +545,6 @@ impl SqliteState {
         })
     }
 
-    /// Compare a previously captured stamp against the live physical state.
-    /// Any identity, external-commit, epoch or frontier difference fails
-    /// closed; callers must not re-stamp their way past it.
     #[cfg(test)]
     pub(crate) fn validate_stamp(&mut self, stamp: &SqliteStamp) -> Result<(), StoreError> {
         let current = self.stamp()?;
@@ -605,9 +566,6 @@ impl SqliteState {
         self.with_connection(read_all_rows)
     }
 
-    /// One prepared seq-primary-key reader for request-local memory filtering.
-    /// The caller stays within validated_current_read's pre/post stamp. Neither
-    /// event payloads nor a persistent/header cache are constructed here.
     pub(crate) fn with_memory_journal_times<T>(
         &self,
         read: impl FnOnce(&mut JournalTimeReader<'_>) -> Result<T, StoreError>,
@@ -615,7 +573,6 @@ impl SqliteState {
         self.with_connection(|connection| read_with_memory_journal_times(connection, read))
     }
 
-    /// Exact product companions of one admitted checkpoint; never a scan by Episode or time.
     pub(crate) fn checkpoint_tool_revisions(
         &self,
         seq: u64,
@@ -623,12 +580,10 @@ impl SqliteState {
         self.with_connection(|connection| read_checkpoint_tool_revisions(connection, seq))
     }
 
-    /// Resolve the admission boundary for a record with same-command dependencies.
     pub(crate) fn admission_command_end(&self, seq: u64) -> Result<u64, StoreError> {
         self.with_connection(|connection| read_admission_command_end(connection, seq))
     }
 
-    /// The admitting evidence command contains exactly one observation, regardless of event order.
     pub(crate) fn source_revision_capture_witness(
         &self,
         descriptor_seq: u64,
@@ -669,7 +624,6 @@ impl SqliteState {
         self.with_connection(|connection| read_committed_rows(connection, command_id))
     }
 
-    /// On-demand immutable revision lookup without a resident history map.
     pub(crate) fn historical_revision(
         &self,
         revision: &str,
@@ -713,10 +667,6 @@ impl SqliteState {
         })
     }
 
-    /// Commit journal rows and all derived object, relation, and search deltas
-    /// together with `store_meta.frontier` in ONE atomic `BEGIN IMMEDIATE`
-    /// SQLite transaction. Returns only after COMMIT succeeded, or poisons the
-    /// handle on an uncertain commit/rollback result.
     pub(crate) fn commit_atomic_delta(
         &mut self,
         journal_rows: &[JournalRow],
@@ -869,8 +819,6 @@ impl SqliteState {
         Ok(())
     }
 
-    /// Test-only fault injection: advance `store_meta.frontier` without a
-    /// matching journal commit so consumers must detect the logical gap.
     #[cfg(test)]
     pub(crate) fn set_meta_frontier_for_test(&mut self, frontier: u64) -> Result<(), StoreError> {
         self.ensure_usable()?;
@@ -889,8 +837,6 @@ impl SqliteState {
         Ok(())
     }
 
-    /// Test-only fault injection: clear the objects family so the next open
-    /// must rebuild it from the authoritative journal.
     #[cfg(test)]
     pub(crate) fn clear_object_rows_for_test(&mut self) -> Result<(), StoreError> {
         self.ensure_usable()?;
@@ -905,8 +851,6 @@ impl SqliteState {
         Ok(())
     }
 
-    /// Test-only fault injection: replace the persisted journal rows without
-    /// any validation so consumers must detect the corruption themselves.
     #[cfg(test)]
     pub(crate) fn overwrite_rows_for_test(
         &mut self,
@@ -959,8 +903,6 @@ impl SqliteState {
         Ok(())
     }
 
-    /// Test-only raw append without structural or admission validation, so a
-    /// caller can model a physical successor this writer never admitted.
     #[cfg(test)]
     pub(crate) fn append_rows_for_test(&mut self, rows: &[JournalRow]) -> Result<(), StoreError> {
         if rows.is_empty() {
@@ -973,8 +915,6 @@ impl SqliteState {
         self.commit_epoch = self.commit_epoch.saturating_add(1);
         Ok(())
     }
-
-    // Objects family
 
     pub(crate) fn object_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
         self.with_connection(read_object_rows)
@@ -1015,8 +955,6 @@ impl SqliteState {
         })
     }
 
-    /// Test-only raw upsert of one object row without validation, so consumers
-    /// must detect a malformed row themselves.
     #[cfg(test)]
     pub(crate) fn insert_object_row_for_test(&mut self, row: &ObjectRow) -> Result<(), StoreError> {
         self.ensure_usable()?;
@@ -1034,9 +972,6 @@ impl SqliteState {
         self.with_connection(|connection| read_rows_until(connection, frontier))
     }
 
-    /// The real production consumer of a filtered objects read: ordinary
-    /// Search's bounded route closure. Named task/repository/worktree
-    /// parameters plus a closed kind set, not a general predicate language.
     pub(crate) fn normal_search_route_scope_rows(
         &self,
         task_id: Option<evertrace_domain::ids::TaskId>,
@@ -1131,15 +1066,6 @@ impl SqliteState {
         })
     }
 
-    // Lifecycle and identity
-
-    /// WAL checkpoint followed by an actual connection close. Used by the
-    /// quiesced backup path before the caller copies the closed database file.
-    ///
-    /// `Ok(true)` is a confirmed physical close; `Ok(false)` is SQLite's
-    /// explicit busy result and leaves the connection, WAL and state untouched
-    /// so a later backup can retry. Real checkpoint/close/identity errors stay
-    /// `Err` and fail closed; an unknown failure is never reported as busy.
     pub(crate) fn checkpoint_and_close(&mut self) -> Result<bool, StoreError> {
         if self.poisoned {
             return Err(StoreError::Io);
@@ -1152,8 +1078,6 @@ impl SqliteState {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .map_err(|_| StoreError::Io)?;
-        // Checkpointing does not authorize another connection's changes. In
-        // particular, do not close/reopen and re-stamp an external commit.
         self.observe()?;
         if busy != 0 {
             return Ok(false);
@@ -1240,17 +1164,12 @@ impl SqliteState {
         Ok(())
     }
 
-    /// An uncertain result invalidates the handle: close the connection and
-    /// refuse all further reuse. The caller must reopen and resubmit the same
-    /// complete command ID so persisted replay can decide the real outcome.
     fn poison(&mut self) -> StoreError {
         self.poisoned = true;
         drop(self.connection.take());
         StoreError::Io
     }
 
-    /// Hold the store directory identity and re-check root, main file and
-    /// WAL/SHM types before accepting a command and after committing.
     pub(crate) fn revalidate(&self) -> Result<(), StoreError> {
         let held = self.directory.metadata().map_err(|_| StoreError::Io)?;
         revalidate_physical(
@@ -1261,9 +1180,6 @@ impl SqliteState {
         )
     }
 
-    /// The physical identity of this state as a value, so a write transaction
-    /// can re-check it after the database write lock is already held without
-    /// borrowing the state along with its connection.
     fn held_identity(&self) -> Result<(HeldPathIdentity, HeldPathIdentity), StoreError> {
         let held = self.directory.metadata().map_err(|_| StoreError::Io)?;
         Ok((
@@ -1561,10 +1477,6 @@ fn upsert_search_row(
     Ok(())
 }
 
-/// Errors raised while statements run inside the transaction are known
-/// rollbacks: nothing published, the connection stays coherent, and the
-/// reservation remains a legal gap. They never preempt the domain error
-/// precedence enforced before insertion.
 fn precommit_error(error: rusqlite::Error) -> StoreError {
     match error {
         rusqlite::Error::SqliteFailure(error, _)
@@ -1576,9 +1488,6 @@ fn precommit_error(error: rusqlite::Error) -> StoreError {
     }
 }
 
-/// Validated physical contents of one isolated store directory as read by a
-/// short read-only connection. Used by backup/restore verification so the
-/// copy is never opened as a writer.
 pub(crate) struct VerifiedSqliteState {
     pub(crate) frontier: u64,
     pub(crate) rows: Vec<JournalRow>,
@@ -1597,9 +1506,6 @@ fn open_immutable_connection(
     let metadata = fs::symlink_metadata(&path).map_err(|_| StoreError::Io)?;
     validate_file_metadata(&metadata)?;
     if require_no_sidecars {
-        // A verified copy is closed and checkpointed: any WAL/SHM sidecar means the
-        // caller did not quiesce the store and this read must not silently fall
-        // back to the main file.
         for suffix in ["-wal", "-shm"] {
             match fs::symlink_metadata(native_dir.join(format!("{SQLITE_FILE_NAME}{suffix}"))) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1636,8 +1542,6 @@ fn open_immutable_connection(
     Ok(connection)
 }
 
-/// Read the SQLite header `(application_id, user_version)` read-only without
-/// mutating the file. Returns `None` only when `evertrace.sqlite` is absent.
 pub(crate) fn inspect_sqlite_user_version(native_dir: &Path) -> Result<Option<i64>, StoreError> {
     let path = native_dir.join(SQLITE_FILE_NAME);
     match fs::symlink_metadata(&path) {
@@ -1694,8 +1598,6 @@ pub(crate) fn verify_store_database(native_dir: &Path) -> Result<VerifiedSqliteS
     })
 }
 
-/// Validate the physical header on a short read-only connection before using
-/// it; a foreign or mismatched file must never be read as this layout.
 pub(crate) fn validate_read_header(connection: &Connection) -> Result<(), StoreError> {
     let application_id: i64 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -1902,8 +1804,6 @@ pub(crate) fn query_search_fts_ro(
     Ok(rows)
 }
 
-/// Scan at most 256 journal positions. Only one Need's existing ledger facts leave SQL.
-/// Old plans/source references are not returned through this metadata selector.
 pub(crate) type RecallLedgerPage = (Vec<serde_json::Value>, Option<u64>);
 
 pub(crate) fn read_recall_ledger_page(
@@ -1965,7 +1865,6 @@ pub(crate) fn read_recall_ledger_page(
                 let occurred_at_us = row.get::<_, i64>(3).map_err(|_| StoreError::StoreCorrupt)?;
                 let algorithm = row.get_ref(4).map_err(|_| StoreError::StoreCorrupt)?;
                 let algorithm = algorithm.as_str().map_err(|_| StoreError::StoreCorrupt)?;
-                // Only recognized writer-owned support retirements have a recorded reason.
                 let retirement_reason = match algorithm {
                     crate::command::RECALL_SUPPRESSED_BEFORE_DELIVERY => {
                         Some(crate::command::RECALL_SUPPRESSED_BEFORE_DELIVERY)
@@ -2000,9 +1899,6 @@ pub(crate) fn read_recall_ledger_page(
     Ok(Some((records, next)))
 }
 
-/// The persisted committed frontier as seen by one read-only connection.
-/// `store_meta.frontier` and `journal_events` advance in the same atomic
-/// SQLite transaction; any divergence fails closed.
 pub(crate) fn read_persisted_frontier(connection: &Connection) -> Result<u64, StoreError> {
     validate_read_header(connection)?;
     let meta = read_store_meta_frontier(connection)?;
@@ -2019,8 +1915,6 @@ pub(crate) fn read_persisted_frontier(connection: &Connection) -> Result<u64, St
     Ok(meta)
 }
 
-/// One bounded LLM budget page from a read-only connection at a fixed upper
-/// bound. The caller's first read transaction fixes that bound.
 pub(crate) fn read_budget_page(
     connection: &Connection,
     day_start_us: i64,
@@ -2362,8 +2256,6 @@ fn read_object_rows_query(
     Ok(rows)
 }
 
-/// One bounded read transaction, tied to the same frontier as a pinned search.
-/// None is version drift, not an empty neighbourhood or corrupt relation data.
 fn relations_at_frontier(connection: &Connection, frontier: u64) -> Result<bool, StoreError> {
     Ok(read_persisted_frontier(connection)? == frontier)
 }
@@ -2390,7 +2282,6 @@ pub(crate) fn read_automatic_acceptance_refs(
     }
     let lower = after.map_or_else(|| PREFIX.to_owned(), |id| format!("{PREFIX}{id}"));
     let upper = format!("{};", PREFIX.trim_end_matches(':'));
-    // Limit the primary-key span before inspecting history; never ask SQLite to sort the full audit.
     let mut statement = connection
         .prepare(
             "SELECT current_revision_id, CASE WHEN lifecycle='accepted' THEN payload_json END \
@@ -2461,7 +2352,6 @@ pub(crate) fn read_procedure_usage_refs(
     let prefix = format!("edge:{}:{KIND}", KIND.len());
     let start = after.map_or_else(|| prefix.clone(), |id| format!("{prefix}36:{id}:"));
     let end = format!("{prefix}:");
-    // Apply LIMIT to the primary-key range before testing targets, including non-matching edges.
     let sql = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation \
                FROM relation_rows WHERE row_id > ?1 AND row_id < ?2 ORDER BY row_id LIMIT ?3";
     let mut statement = connection
@@ -2537,8 +2427,6 @@ pub(crate) fn read_relation_neighbours(
         }
     };
     let kinds_sql = vec!["?"; kinds.len()].join(",");
-    // The existing length-prefixed row key is followed by a decimal source length.
-    // A single-kind incoming proof need not scan unrelated edge families.
     let row_prefix = match (direction, kinds, sources) {
         (RelationDirection::Incoming, [kind], _) => Some(format!("edge:{}:{kind}", kind.len())),
         (RelationDirection::Outgoing, [kind], [source]) => Some(format!(
@@ -2600,7 +2488,7 @@ pub(crate) fn read_relation_neighbours(
         if matches!(direction, RelationDirection::AtomPredecessors) && rows.len() < limit {
             predecessor_edges_missing(connection, sources, &endpoints, &rows)?
         } else {
-            false // At the lookahead cap, the caller already reports fan-out truncation.
+            false
         };
     drop(transaction);
     Ok(Some(RelationNeighbourhood {
@@ -2687,7 +2575,6 @@ impl crate::StoreReadHandle {
             let mut exists = connection
                 .prepare("SELECT 1 FROM object_rows WHERE row_id > ?1 AND row_id < ?2 LIMIT 1")
                 .map_err(|_| StoreError::StoreCorrupt)?;
-            // Recall evaluates readable revisions outside the named trace in their own execution scope.
             for (start, end) in [
                 ("projection:recall_trigger:", "projection:recall_trigger;"),
                 ("runtime:recall_need:", "runtime:recall_need;"),
@@ -2723,7 +2610,6 @@ impl crate::StoreReadHandle {
                 };
                 added.extend(keys);
             }
-            // These lookups include every row claiming an alias, just like the presentation index.
             let mut aliases = connection
                 .prepare(&format!(
                     "WITH refs(id) AS (SELECT value FROM json_each(?1)) {SUPPORT_INPUT_FIELDS}
@@ -2734,7 +2620,6 @@ impl crate::StoreReadHandle {
             let successor = successor.to_string();
             let mut pending = std::collections::BTreeSet::from([successor.clone()]);
             let mut visited = std::collections::BTreeSet::new();
-            // Exhaust the bounded closure or leave selection to the ordinary corpus reader.
             for _ in 0..8 {
                 cancel.check()?;
                 for key in added.drain(..) {
@@ -2957,8 +2842,6 @@ pub(crate) fn read_stronger_rule_peers(
     if read_persisted_frontier(connection)? != frontier {
         return Ok(None);
     }
-    // Only Atom rows in the resolved hierarchy; the subject is a coarse structural locator, not a text match.
-    // Historical rows are possible here; the pinned search projection selects current aliases afterwards.
     let sql = "SELECT current_revision_id, payload_json FROM object_rows \
         WHERE row_id >= 'object:atom:atom_revision:' AND row_id < 'object:atom:atom_revision;' \
         AND object_kind = 'atom_revision' AND lifecycle = 'active' AND authority IN ('user_explicit', 'project_policy') \
@@ -3019,7 +2902,6 @@ fn predecessor_edges_missing(
     placeholders: &str,
     edges: &[RelationProjectionRow],
 ) -> Result<bool, StoreError> {
-    // Point-read the already admitted sources, never hydrate missing targets.
     let sql = format!(
         "SELECT current_revision_id, payload_json FROM object_rows WHERE row_id IN ({placeholders})"
     );
@@ -3265,8 +3147,6 @@ fn validate_file_metadata(metadata: &fs::Metadata) -> Result<(), StoreError> {
 }
 
 fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
-    // Physical format has one definition. Column-only checks miss removed
-    // UNIQUE/CHECK constraints and unexpected triggers that can drop writes.
     for (object_type, name, expected) in [
         ("table", "store_meta", CREATE_STORE_META_TABLE),
         ("table", "journal_events", CREATE_JOURNAL_TABLE),
@@ -3444,8 +3324,6 @@ mod tests {
 
     #[tokio::test]
     async fn actual_writer_commit_io_probe() {
-        // Run normally first; a separate strace diagnostic injects a syscall
-        // error at this command's observed COMMIT sync, not a mocked SQL flag.
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         let mut writer = crate::JournalWriter::open(&data_dir).await.unwrap();
@@ -3516,7 +3394,6 @@ mod tests {
         assert_eq!(writer.frontier(), start + 3);
         let persisted = writer.journal_rows().await.unwrap();
 
-        // A lost-ACK retry of the same complete command answers replay.
         let replayed = writer.commit(&command, 43).await.unwrap();
         assert!(replayed.replayed);
         assert_eq!(
@@ -3546,7 +3423,6 @@ mod tests {
         let command = multi_event_command(COMMAND_A);
         let committed = writer.commit(&command, 1).await.unwrap();
 
-        // A retry answers replay even when the caller's frontier proof is stale.
         let replayed = writer
             .commit_if_frontier(&command, 2, committed.first_seq.saturating_sub(1))
             .await
@@ -3582,8 +3458,6 @@ mod tests {
         );
         assert_eq!(state.commit_epoch(), 0);
 
-        // The next valid command commits after the abandoned reservation; the
-        // gap is not part of the persisted frontier.
         let next = multi_event_command(COMMAND_B);
         commit_journal_only(&mut state, &committed_rows_for(&next, 4)).unwrap();
         let seqs = state
@@ -3613,7 +3487,6 @@ mod tests {
             commit_journal_only(&mut state, &rows).err(),
             Some(StoreError::Io)
         );
-        // A poisoned handle is unusable until it is reopened.
         assert!(state.stamp().is_err());
         drop(state);
 
@@ -3656,7 +3529,6 @@ mod tests {
             Some(StoreError::StoreCorrupt)
         );
 
-        // A foreign SQLite file with another application identity is rejected.
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         fs::create_dir(&data_dir).unwrap();
@@ -3675,8 +3547,6 @@ mod tests {
             Some(StoreError::StoreCorrupt)
         );
 
-        // A physical trigger that can silently drop inserts is corruption even
-        // when every column matches.
         let (_temp2, data_dir2, state, _command) = initialized_state();
         drop(state);
         let altered = Connection::open(database_path(&data_dir2)).unwrap();
@@ -3876,15 +3746,12 @@ mod tests {
             fs::symlink_metadata(&wal).is_err() || fs::metadata(&wal).unwrap().len() == 0,
             "TRUNCATE checkpoint must leave no uncheckpointed WAL content"
         );
-        // The closed state cannot accept more work; reopening is the only path.
         let blocked = committed_rows_for(&single_event_command(COMMAND_B, "after"), 2);
         assert_eq!(
             commit_journal_only(&mut state, &blocked).err(),
             Some(StoreError::Io)
         );
 
-        // Immutable verification must preserve the filename's bytes, including
-        // Unicode and URI delimiters, without creating sidecar bookkeeping.
         let data_dir_with_delimiters = temp.path().join("记忆 %?#& data");
         fs::rename(&data_dir, &data_dir_with_delimiters).unwrap();
         let native_dir = crate::connection::native_root(&data_dir_with_delimiters);
@@ -3907,7 +3774,6 @@ mod tests {
         let (_temp, data_dir, mut state, command) = initialized_state();
         commit_journal_only(&mut state, &committed_rows_for(&command, 1)).unwrap();
         let stamp = state.stamp().unwrap();
-        // A second connection to the same file commits outside the writer.
         let external = Connection::open(database_path(&data_dir)).unwrap();
         external
             .execute(

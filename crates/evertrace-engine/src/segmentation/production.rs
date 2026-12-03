@@ -1,4 +1,3 @@
-//! Canonical activity intake for the existing maintenance worker.
 use evertrace_domain::ids::SourceObservationId;
 use evertrace_store::{CurrentFacts, SegmentationReadContext};
 
@@ -6,7 +5,6 @@ use super::{
     BoundaryEvidence, DetectorError, IncrementalSegmenter, SegmentOutcome, SegmentationFacts,
 };
 
-/// A nonzero physical exit is an operation failure, not a verifier result or semantic boundary.
 fn derive_activity(selected: &SegmentationReadContext) -> Result<SegmentOutcome, DetectorError> {
     let state = &selected.state;
     let episode = state
@@ -226,7 +224,6 @@ pub(crate) async fn advance_activity(
             .await
         {
             Ok(_) => {
-                // The controller is request-local: the next activity restores the committed canonical state.
                 progress.completed = 1;
                 progress.retryable = true;
                 return Ok(progress);

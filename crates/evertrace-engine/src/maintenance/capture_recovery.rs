@@ -1,4 +1,3 @@
-//! Filesystem artifacts use the existing reconciliation reduction and ACK gate.
 use super::*;
 use crate::capture::{
     absent_capture_artifact_was_propagated, capture_artifact_descriptor, capture_artifact_target,
@@ -10,14 +9,11 @@ pub(super) const CAPTURE_ARTIFACT_JOB_KIND: &str = "capture_artifact_reconciliat
 pub(super) const ARTIFACT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 fn retry_delay_us(attempt: u32) -> i64 {
-    // Requeue and lease each advance the attempt. Back off 30s, 60s, ...,
-    // capped at ten minutes without giving up on a transient lock/frontier.
     let exponent = ((attempt / 2).max(1) - 1).min(5);
     (30_000_000_i64 * (1_i64 << exponent)).min(600_000_000)
 }
 
 fn retry_attempt(attempt: u32) -> Result<u32, BackgroundSchedulerError> {
-    // Reserve the following lease increment before persisting another queue.
     attempt
         .checked_add(2)
         .map(|leased| leased - 1)
@@ -44,8 +40,6 @@ pub(super) fn job_is_current(job: &DurableJob, config: [u8; 32]) -> bool {
         && job.idempotency_key == format!("{CAPTURE_ARTIFACT_JOB_KIND}:{}", job.target_revision)
 }
 
-// Reconciliation's own Gap/Lane/Receipt successors do not wake themselves.
-// New imported source facts are the attribution/lifecycle input frontier.
 fn source_frontier(context: &ReconciliationArtifactContext) -> u64 {
     context
         .dependencies
@@ -222,8 +216,6 @@ impl BackgroundScheduler {
             if context.ownership == ReconciliationArtifactOwnership::Conflict {
                 return Err(BackgroundSchedulerError::Store);
             }
-            // Copy only the current manifest; never hold a report lock through
-            // writer/ACK or lend a weak delivery lifecycle authority.
             if source_frontier(context) != claimed.job.target_watermark {
                 return self
                     .finish_job(
@@ -266,8 +258,6 @@ impl BackgroundScheduler {
             Ok(_) => None,
             Err(ReconcileError::StaleFrontier) => Some(JobTerminalReason::StaleGeneration),
             Err(ReconcileError::Busy) => Some(JobTerminalReason::SourceUnavailable),
-            // Missing manifests were retained without creating a receipt by
-            // the original reduction. Invalid contracts and real I/O stay fatal.
             Err(_) => return Err(BackgroundSchedulerError::Store),
         };
         let remaining = capture_artifact_descriptor(&self.runtime, &claimed.job.target_revision)

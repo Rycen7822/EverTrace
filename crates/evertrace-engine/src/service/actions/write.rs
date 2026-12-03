@@ -391,8 +391,6 @@ impl McpActionService {
                 value,
                 command,
             })) => {
-                // Nomination never publishes. A configured deterministic consumer may claim
-                // an exact nomination revision; otherwise the ordinary Inbox flow is unchanged.
                 let command = if self.operation_config.as_ref().is_some_and(|config| {
                     config.config().global_promotion.core_membership
                         == evertrace_domain::config::PromotionLevel::FullAuto
@@ -682,7 +680,6 @@ impl McpActionService {
             else {
                 return Ok(None);
             };
-            // Current support is required to nominate a new member, not to review removal or conflict.
             let nomination = payload.creation().is_some()
                 || matches!(payload, CoreMembershipProposalPayload::Replace { replacement_atom_revision_id, .. }
                     if *replacement_atom_revision_id == atom.revision_id);

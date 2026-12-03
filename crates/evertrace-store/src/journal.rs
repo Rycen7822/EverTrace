@@ -145,7 +145,6 @@ pub(crate) fn replay_outcome(
             return Err(StoreError::IdempotencyConflict);
         }
     } else {
-        // Recheck the original input, not effects recomputed against a later frontier.
         for (row, expected) in ordered[..body_len].iter().zip(&prepared.events) {
             if row.draft()? != expected.draft {
                 return Err(StoreError::IdempotencyConflict);

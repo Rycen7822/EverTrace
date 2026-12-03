@@ -108,7 +108,6 @@ impl McpActionService {
         if binding.workspace == evertrace_codex::binding::PublicWorkspace::Active {
             return Ok(None);
         }
-        // A named scope remains in force even without an active Work binding.
         let Some(anchor) = anchor.filter(|_| binding.mechanism == McpScopeMechanism::ExactClaim)
         else {
             return Ok(Some(scope_unresolved(request_id)));
@@ -620,8 +619,6 @@ impl McpActionService {
         let mut omitted_refs = found.omitted_refs;
         omitted_refs.extend(classification_omitted);
         omitted_refs.retain(|reference| !blocked_candidates.contains(reference.as_str()));
-        // Only a failed index read is an index fault. Neither an incomplete quote nor
-        // an empty candidate set from a failed channel establishes a healthy search.
         let index_failed = [
             "fts_unavailable",
             "evidence_fts_unavailable",

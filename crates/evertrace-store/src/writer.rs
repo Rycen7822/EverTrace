@@ -48,7 +48,6 @@ pub(crate) struct GcAuthority {
 
 impl GcAuthority {
     pub(crate) fn revalidate(&self, data_dir: &Path) -> Result<(), StoreError> {
-        // A shared deadline and total metadata budget, not one budget per backup.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         let mut remaining = 100_000;
         let path = data_dir.join("backups");
@@ -217,11 +216,6 @@ fn normal_search_linked_references(
     candidate_identifiers: Option<&BTreeSet<String>>,
 ) -> Result<BTreeSet<String>, StoreError> {
     let mut references = normal_search_proposal_references(rows)?;
-    // Route evaluation already gets its task/workstream/episode closure from
-    // the scoped read below. It consumes the current procedure usage reducer,
-    // not historical Operation/ScopeEffect/HostOccurrence chains; those
-    // families are neither materialized by this exact-reference reader nor
-    // inputs to route_search_rows or begin_procedure_usage.
     for row in rows {
         if candidate_identifiers.is_some_and(|identifiers| {
             identifiers.contains(&row.row_id)
@@ -235,9 +229,6 @@ fn normal_search_linked_references(
                     .is_some_and(|id| identifiers.contains(id))
         }) && let Some(object_id) = &row.object_id
         {
-            // A current Search result may name a historical revision.  Fetch
-            // that object's complete lineage so the existing current/tie
-            // reduction never treats an old body as current.
             references.insert(object_id.clone());
         }
         let Some(payload) = row.payload_json.as_deref() else {
@@ -292,10 +283,6 @@ pub(crate) fn normal_search_expand_dependencies(
             return Ok(());
         }
         let before = rows.len();
-        // The selected candidate, including a reducer-backed family, was
-        // materialized before this closure walk. Every later reference came
-        // from that bounded payload and therefore uses direct current-state
-        // reads rather than another all-derived-family pass.
         rows.extend(state.normal_search_reference_rows(&references, false)?);
         normal_search_dedup_rows(rows)?;
         if rows.len() == before {
@@ -449,8 +436,6 @@ impl Drop for SiblingWriterLock {
 #[derive(Debug)]
 pub struct ClosedJournalWriter {
     readers: StoreReadHandle,
-    /// Held from physical close until the reopened writer is installed; it
-    /// blocks new readers for the whole closed backup window.
     guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     // Declared last: the sibling lock outlives the closed read binding.
     pub(crate) lock: SiblingWriterLock,
@@ -559,8 +544,6 @@ fn source_observation_command_matches(
 
 pub struct JournalWriter {
     sqlite: SqliteHandle,
-    // Lazily opened only when vector embeddings are present; remains `None`
-    // (0 MiB Zvec heap, 0 background threads) on lexical-only stores.
     vector_index: Option<crate::vector_index::ZvecVectorIndex>,
     readers: StoreReadHandle,
     next_seq: u64,
@@ -835,8 +818,6 @@ impl JournalWriter {
         Self::open_with_lock(lock, readers).await
     }
 
-    /// Reopen the same store on a lock and read handle carried across a closed
-    /// backup window; the new physical incarnation replaces the old one.
     pub(crate) async fn open_with_lock(
         lock: SiblingWriterLock,
         readers: StoreReadHandle,
@@ -847,7 +828,6 @@ impl JournalWriter {
         Self::open_on_sqlite(lock, &data_dir, readers).await
     }
 
-    /// Whether the physical store database exists at all, without creating it.
     pub(crate) fn store_database_exists(data_dir: &Path) -> Result<bool, StoreError> {
         let path = crate::connection::sqlite_path(data_dir);
         match fs::symlink_metadata(&path) {
@@ -1062,22 +1042,14 @@ impl JournalWriter {
             .and_then(|mut state| state.checkpoint_and_close())
         {
             Ok(true) => {
-                // Only a confirmed physical close revokes the binding; readers
-                // that arrive during the closed window are still blocked by the
-                // guard and bind again when the reopened writer publishes its
-                // new incarnation.
                 self.readers.revoke();
                 Ok(Some(guard))
             }
             Ok(false) => {
-                // A known-busy checkpoint is one ordinary failed backup: the
-                // open connection and its binding stay usable for later
-                // commands and backups.
                 drop(guard);
                 Ok(None)
             }
             Err(error) => {
-                // Unknown physical state: no reader may keep observing it.
                 self.readers.revoke();
                 drop(guard);
                 Err(error)
@@ -1281,8 +1253,6 @@ impl JournalWriter {
         if command_ids.len() > MAX_COMMITTED_COMMAND_READ {
             return Err(StoreError::StoreCorrupt);
         }
-        // The journal is the SQL index: no retained in-memory id set and no
-        // separate command index to keep in sync.
         let ids = command_ids.iter().copied().collect::<BTreeSet<_>>();
         let state = self.lock_sqlite()?;
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
@@ -1303,8 +1273,6 @@ impl JournalWriter {
         &self,
         command_id: evertrace_domain::ids::CommandId,
     ) -> Result<Vec<crate::JournalRow>, StoreError> {
-        // Positive/replay reads still validate actual persisted rows, not a
-        // cached payload or acknowledgement.
         self.lock_sqlite()?.committed_rows(command_id)
     }
 
@@ -1328,9 +1296,6 @@ impl JournalWriter {
         {
             return Err(StoreError::InvalidInput);
         }
-        // Persisted replay still requires a live, identity-bound store. Keep
-        // replay ahead of the logical expected-frontier comparison, but do
-        // not acknowledge rows through a replaced root or poisoned handle.
         let live = self.physical_stamp()?;
         let existing = self.existing_command_rows(prepared.command_id)?;
         if let Some(outcome) = replay_outcome(&existing, &prepared)? {
@@ -1540,8 +1505,6 @@ impl JournalWriter {
                 expected_data_identity: None,
                 expected_selection: None,
             });
-            // Raw reference selectors also admit physical revisions outside the Record/Fields wire contracts.
-            // Record preserves a checkpoint's own key rather than its borrowed Episode revision.
             let cached = if self
                 .state_read()?
                 .checkpoint_by_reference(&reference.stable_key)
@@ -1956,7 +1919,6 @@ impl JournalWriter {
         effective_config_hash: [u8; 32],
     ) -> Result<(SqliteStamp, evertrace_domain::query::ObjectReadState), StoreError> {
         self._lock.validate_held()?;
-        // Borrow the writer's canonical map/binding, without waiting for reader permits or a maintenance fence.
         let (stamp, (database_device, database_inode)) = {
             let mut physical = self.lock_sqlite()?;
             (physical.stamp()?, physical.file_identity())
@@ -2034,7 +1996,6 @@ impl JournalWriter {
                     return Ok(Outcome::TooLarge);
                 }
                 let page = match item {
-                    // Source-authorized directory matching is performed by the Native async read owner.
                     MetadataReadQuery::Scopes { .. }
                     | MetadataReadQuery::Archive { .. }
                     | MetadataReadQuery::References { .. }
@@ -2173,7 +2134,6 @@ impl JournalWriter {
                             .map(serde_json::from_str)
                             .transpose()
                             .map_err(|_| StoreError::InvalidInput)?;
-                        // Page-only diagnostics are not part of this data SDK.
                         let context = store_state.memory_browse_context(
                             query,
                             cursor.as_ref(),
@@ -2384,7 +2344,6 @@ impl JournalWriter {
         })
     }
 
-    /// Verify live physical identity and return the committed frontier.
     fn confirmed_admission_frontier(&self) -> Result<u64, StoreError> {
         Ok(self.validate_live_state(false)?.frontier)
     }
@@ -2793,9 +2752,6 @@ impl ClosedJournalWriter {
             return Err(StoreError::InvalidPath);
         }
         crate::connection::prepare_native_root(candidate)?;
-        // The candidate is a different directory: it gets its own read binding
-        // rooted at the candidate path. The live handle stays revoked, so no
-        // reader can observe candidate rows under the live root identity.
         let readers = StoreReadHandle::open(candidate);
         let writer = JournalWriter::open_at_with_lock(self.lock, candidate, readers).await?;
         drop(self.guard.take());
@@ -3017,8 +2973,6 @@ mod tests {
         let command = capture_command("01890f47-6a4a-7cc1-98b9-01890f476a82", lane, None);
         let rows =
             rows_for_append(&prepare_command(&command).unwrap(), writer.next_seq, 0).unwrap();
-        // This command is structurally complete, but its required receipt is
-        // missing. Only admission replay detects the corruption.
         crate::journal::validate_journal_rows(&rows).unwrap();
         append_rows(&writer.projection_handle(), &rows)
             .await
@@ -3058,8 +3012,6 @@ mod tests {
             fs::read(&database).unwrap(),
             fs::read(moved.join(crate::sqlite_state::SQLITE_FILE_NAME)).unwrap()
         );
-        // Identity binding, not content or version reuse, is the authority
-        // every validated path checks.
         assert_eq!(
             writer.projection_handle().lock().unwrap().revalidate(),
             Err(StoreError::StoreCorrupt)
@@ -3360,8 +3312,6 @@ mod tests {
         let committed_frontier = read_journal_frontier(&writer.projection_handle())
             .await
             .unwrap();
-        // A reservation is not a committed frontier: the next sequence moved
-        // but the persisted and validated frontier did not.
         assert!(writer.next_seq > abandoned);
         assert_eq!(writer.frontier(), committed_frontier);
         assert_eq!(
@@ -3383,8 +3333,6 @@ mod tests {
             writer.read_diagnostics().await.tables[0].checkpoint,
             Some(first_seq)
         );
-        // The command was absent from the startup set. A read of the actual
-        // persisted rows must see the commit, not a stale negative hint.
         assert!(
             writer
                 .committed_command(command.command_id())
@@ -3424,8 +3372,6 @@ mod tests {
             .unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[&command.command_id()], inspected);
-        // A batch is not merely an existence hint: partial command corruption
-        // must fail exactly as the original single read does.
         let mut partial = rows[0].clone();
         partial.ordinal = 1;
         partial.command_event_count = 2;
@@ -3868,9 +3814,6 @@ mod tests {
             .await
             .unwrap();
 
-        // The second read is bound to its own validated stamp.  It must not
-        // reject an unrelated command merely because the pre-pin context was
-        // older; candidate-specific facts are checked at this fresh frontier.
         assert!(fresh.frontier > initial.frontier);
         assert_eq!(fresh.frontier, appended.last_seq);
         assert!(fresh.rows.is_empty());
@@ -4049,7 +3992,6 @@ mod tests {
             assert_eq!(commit_epoch(&writer).unwrap(), initial_epoch + ordinal);
             assert!(writer.commit(&command, 3).await.unwrap().replayed);
             if ordinal == 1 {
-                // Reserved gaps are not a committed frontier.
                 reserve_range(&mut writer.next_seq, 2).unwrap();
             }
         }
@@ -4261,8 +4203,6 @@ mod tests {
             .unwrap()
             .expect("no external reader holds the WAL");
         let closed = writer.close_for_backup(guard).unwrap();
-        // The closed window revokes the binding and fences readers: a read
-        // waits instead of silently observing the previous incarnation.
         assert!(
             tokio::time::timeout(Duration::from_millis(200), read_frontier(&readers))
                 .await
@@ -4303,7 +4243,6 @@ mod tests {
         .unwrap();
         writer.commit(&command, 1).await.unwrap();
 
-        // A live WAL read transaction makes the TRUNCATE checkpoint busy.
         let path = crate::connection::sqlite_path(&root);
         let reader = rusqlite::Connection::open_with_flags(
             &path,
@@ -4315,8 +4254,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM journal_events", [], |row| row.get(0))
             .unwrap();
         assert!(writer.quiesce_for_backup().await.unwrap().is_none());
-        // A known-busy checkpoint is an ordinary backup failure: the writer,
-        // its binding and its search connection stay usable.
         writer.project().await.unwrap();
         assert_eq!(readers.incarnation(), incarnation);
         readers
@@ -4372,7 +4309,6 @@ mod tests {
             .unwrap()
             .expect("nothing holds the WAL");
         let closed = writer.close_for_backup(guard).unwrap();
-        // Corrupt the closed database: reopen must fail before publishing.
         fs::write(crate::connection::sqlite_path(&root), b"not a database").unwrap();
         assert!(closed.reopen().await.is_err());
         assert!(

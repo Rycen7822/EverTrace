@@ -9,9 +9,6 @@ use evertrace_capture::{CasStore, MaintenanceGuard, cas::CasGcCandidate};
 
 use crate::{JournalPayload, StoreError, sqlite_state::SqliteHandle};
 
-/// Scan the authoritative append-only payloads, including revisions suppressed
-/// from product projections. The writer owns the physical state and serializes
-/// this scan; the bounded pages read only committed rows up to the frontier.
 pub(crate) async fn historical_cas_refs(
     sqlite: &SqliteHandle,
     frontier: u64,
@@ -181,7 +178,6 @@ impl GcReport {
             .sum()
     }
     fn entries_checksum(&self) -> Result<String, StoreError> {
-        // The checksum covers exactly this ordered tuple, excluding itself.
         let bytes = serde_json::to_vec(&(
             &self.algorithm_revision,
             self.job_id,
@@ -572,7 +568,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Private test-only clock seam; production always uses Instant::now.
         restarted.marked_at = Instant::now() - GC_GRACE;
         let job = JobId::new_v7();
         let report = writer.sweep_gc(&runtime, job, &restarted).await.unwrap();
@@ -727,8 +722,6 @@ mod tests {
         let writer = closed.reopen().await.unwrap();
         let orphan = blob(&runtime, &cas, b"not in the verified backup");
         let ids = BTreeSet::from([orphan.as_hex()]);
-        // The actual complete journal/backup authority path runs while a Hook
-        // shared fence is held; no timing assumption or shortened clock.
         let shared = fence.shared().unwrap();
         let authority = writer.gc_authority(&runtime, &ids).await.unwrap();
         drop(shared);

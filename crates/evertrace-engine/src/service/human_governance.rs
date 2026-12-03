@@ -1061,7 +1061,6 @@ impl HumanGovernanceService {
             )
             .await?
         {
-            // Another request may commit after the snapshot but before the exact read.
             let (observed, _) = self
                 .writer
                 .read_handle()
@@ -1239,7 +1238,6 @@ impl HumanGovernanceService {
                 if proposal.target_id == Some(ProposalTargetId::Atom(selection.atom_id))
                     && proposal.base_revision_id == Some(selection.base_revision_id) =>
             {
-                // The validation dependency includes its contract and exact base Atom.
                 self.proposal_accessible(snapshot, proposal).await
             }
             Ok(_) | Err(crate::semantic::SemanticServiceError::InvalidInput) => Ok(false),
@@ -1766,7 +1764,6 @@ impl HumanGovernanceService {
         {
             Ok(outcome) => outcome,
             Err(crate::WriterActorError::IdempotencyConflict) => {
-                // A concurrent copy may have compiled a different successor ID for this request.
                 return Ok(HumanActionOutcome::Conflict {
                     current_revision_ref: None,
                 });
@@ -1861,7 +1858,6 @@ impl HumanGovernanceService {
         deadline: std::time::Instant,
     ) -> Result<bool, HumanGovernanceError> {
         for reference in references {
-            // Inherited explanations can also be UUIDs. Only derived proof refs name exact Results here.
             let exact_result = reference.parse::<RevisionId>().is_ok()
                 && objective_refs.binary_search(reference).is_ok();
             let kind = if reference.parse::<IntegrationEventId>().is_ok() {
@@ -1869,7 +1865,7 @@ impl HumanGovernanceService {
             } else if reference.parse::<ResultEvidenceId>().is_ok() || exact_result {
                 "result_evidence"
             } else {
-                continue; // An inherited explanation is not an objective endpoint.
+                continue;
             };
             if !self
                 .action_record_gate(frontier, kind, reference, None, deadline)
@@ -2025,7 +2021,6 @@ impl HumanGovernanceService {
         if committed.first_causation_id.as_deref() != cause {
             return Ok(Some(HumanActionOutcome::Unknown));
         }
-        // Recheck access to both immutable endpoints at a frontier after the commit.
         let (frontier, _) = self
             .writer
             .read_handle()
@@ -2153,7 +2148,6 @@ impl HumanGovernanceService {
         {
             Ok(outcome) => outcome,
             Err(crate::WriterActorError::IdempotencyConflict) => {
-                // The other caller may have compiled its child with a different revision ID.
                 return Ok(HumanActionOutcome::Conflict {
                     current_revision_ref: None,
                 });
@@ -2247,7 +2241,6 @@ impl HumanGovernanceService {
         let query = ExactReadQuery::Record(ExactRecordQuery {
             reference: ExactRecordRef {
                 stable_key: reference.to_owned(),
-                // A bare revision UUID needs an explicit immutable selector; typed evidence IDs bind current.
                 revision_ref: reference
                     .parse::<RevisionId>()
                     .ok()
@@ -2632,8 +2625,6 @@ impl HumanGovernanceService {
             next.user_disabled = true;
             revision_ref = format!("{}@{}", next.repository_id, next.repository_revision);
             payloads.push(JournalPayload::RepositoryInstanceRecorded(Box::new(next)));
-            // The Repository revision fences every older target, including
-            // jobs beyond this bounded immediate cancellation batch.
             for job in active.into_iter().take(crate::maintenance::PER_LANE_LIMIT) {
                 let mut cancelled = job.clone();
                 cancelled.state = JobStatus::Failed;
@@ -3447,7 +3438,6 @@ impl HumanGovernanceService {
                             crate::WriterActorError::StaleFrontier
                             | crate::WriterActorError::IdempotencyConflict,
                         ) => {
-                            // A concurrent retry can compile a different draft before the original commits.
                             return Ok(HumanActionOutcome::Conflict {
                                 current_revision_ref: None,
                             });
@@ -3504,7 +3494,6 @@ impl HumanGovernanceService {
                 _ => return Err(HumanGovernanceError::Store),
             }
         }
-        // The review is the primary event; an optional publication change shares its command.
         let [first, ..] = command.events() else {
             return Err(HumanGovernanceError::Store);
         };

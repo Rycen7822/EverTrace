@@ -1,5 +1,3 @@
-//! Single bounded owner for durable background work.
-
 mod capture_recovery;
 use capture_recovery::CAPTURE_ARTIFACT_JOB_KIND;
 
@@ -212,7 +210,6 @@ fn relocate_restore_runtime(runtime: &mut RuntimeSnapshot, root: &Path, config_h
     runtime.recovery_socket_path = root.join("runtime/evertraced-v1.sock");
     runtime.effective_config_hash = config_hash;
     runtime.recall_cues.clear();
-    // A private package probe cannot certify a live Host capability.
     runtime.recall_cue_gate = evertrace_capture::RecallCueGateMode::Disabled;
     runtime.recall_cue_adapter_manifest_id = None;
     runtime.recovery_gate = evertrace_capture::RecoveryGateMode::Disabled;
@@ -271,8 +268,6 @@ fn probe_package_capture(
             "source_sequence_origin": null, "task_id": null, "repository_instance_id": null,
             "worktree_instance_id": null, "event_time_us": 1, "payload": "restore-package-probe"
         });
-        // Decode through the adapter before execution; the runtime probe uses the
-        // same public input contract as the installed Hook, not a special mode.
         let bytes = serde_json::to_vec(&input).map_err(|_| invalid())?;
         evertrace_codex::hook_input::CaptureHookInput::from_json(&bytes).map_err(|_| invalid())?;
         let mut child = std::process::Command::new(executable)
@@ -336,8 +331,6 @@ fn probe_package_capture(
     })();
     custody.revalidate_stable().map_err(|_| invalid())?;
     std::fs::remove_dir_all(&root).map_err(|_| RestoreError::Io)?;
-    // This private root's fence lives inside the candidate, never at the live
-    // sibling locator. It is not a restored capability or durable work item.
     let located = std::fs::symlink_metadata(fence.lock_path()).map_err(|_| RestoreError::Io)?;
     if (located.dev(), located.ino()) != (fence_identity.dev(), fence_identity.ino()) {
         return Err(invalid());
@@ -415,7 +408,6 @@ fn restore_job_is_current(
     job: &DurableJob,
     config: &evertrace_domain::config::EffectiveConfig,
 ) -> Result<bool, evertrace_store::StoreError> {
-    // Objects projection is a pure authoritative rebuild, independent of config.
     if job.kind != "objects_projection" && job.config_hash != config.hash() {
         return Ok(false);
     }
@@ -437,15 +429,12 @@ fn restore_job_is_current(
     job_target_is_current(snapshot, view, job, config.hash())
 }
 
-/// Pure authoritative target checks, shared by offline preparation and the
-/// ordinary pre-lease boundary. Host manifests are additionally checked online.
 fn job_target_is_current(
     snapshot: &CurrentFacts,
     view: &RuntimeSchedulerView,
     job: &DurableJob,
     config_hash: [u8; 32],
 ) -> Result<bool, evertrace_store::StoreError> {
-    // Source targets use immutable source_sequence, not the journal frontier.
     let source_synthesis = job.kind == "semantic_synthesis_v1"
         && matches!(
             evertrace_domain::semantic::SemanticJobTarget::parse(&job.target_revision),
@@ -481,8 +470,6 @@ fn job_target_is_current(
             let id = SourceObservationId::from_str(&job.target_revision)
                 .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
             let frontier = snapshot.reconciliation_frontier_for_observations(&[id])?;
-            // A retained, exact dirty target may already have its authoritative
-            // watermark satisfied. That is safe no-work, not a stale target.
             if frontier.items.is_empty() {
                 return Ok(view.dirty.iter().any(|dirty| {
                     dirty.target_id == job.target_revision
@@ -731,7 +718,6 @@ struct CaptureScan {
 
 impl CaptureScan {
     fn notified(&mut self) {
-        // Finish the current round before revisiting changed earlier targets.
         self.rescan_pending |= self.after.is_some();
     }
 
@@ -1852,8 +1838,6 @@ impl BackgroundScheduler {
                     retryable = true;
                     continue;
                 }
-                // A completed projection job also promises the derived tables
-                // have caught up, unlike the objects-only selection snapshot.
                 self.writer.sync_frontier().await.map_err(map_writer)?;
                 let mut terminal = claimed.job;
                 terminal.state = JobStatus::Succeeded;
@@ -1974,7 +1958,6 @@ impl BackgroundScheduler {
                     .synthesis_repository_allowed(&claimed.current, &claimed.job)
                     .await?
                 {
-                    // Permission revalidation may itself record a revocation.
                     let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
                     self.fail_stale(&claimed.job, frontier).await?;
                     completed += 1;
@@ -2564,8 +2547,6 @@ impl BackgroundScheduler {
             .map_err(|_| BackgroundSchedulerError::Store)?;
         let mut failed = interrupted;
         if !failed && !rounds.contains_key(&job.job_id) {
-            // Enumeration progresses across ticks and jobs, but never survives
-            // restart. Empty pinned pages neither finish the job nor start grace.
             let mut progress = self.gc_cursor.lock().await;
             let cursor = progress
                 .take()
@@ -3276,8 +3257,6 @@ impl BackgroundScheduler {
         else {
             return Ok(false);
         };
-        // Existing job identities provide finite fairness: an unscheduled or
-        // less recently scheduled target precedes a repeatedly changing one.
         let Some(last_jobs) = procedure_usage_last_jobs(runtime, deadline) else {
             return Ok(false);
         };
@@ -3332,8 +3311,6 @@ impl BackgroundScheduler {
             {
                 continue;
             }
-            // No report is a temporary admission failure. Keep the target
-            // pending so the daemon's report-only wakeup can admit it later.
             if !crate::repository::blocked_repositories(
                 &self.writer,
                 usage.local_context.repository_id.into_iter().collect(),
@@ -3380,8 +3357,6 @@ impl BackgroundScheduler {
                     continue;
                 }
             }
-            // A late Usage pin can qualify an existing Result without another
-            // Attempt or Result event. Advancing ordinary usage stages does not requeue.
             let pinned_watermark =
                 if usage.stage >= evertrace_domain::procedure::ProcedureUsageStage::Completion {
                     row.source_event_seq
@@ -3451,8 +3426,6 @@ impl BackgroundScheduler {
             .lease_until_us
             .ok_or(BackgroundSchedulerError::Store)?;
         let deadline = Instant::now() + Duration::from_millis(claimed.job.budget.max_wall_time_ms);
-        // The operation clone owns the configuration admitted for this claim.
-        // Fresh evidence and authorization are re-read; configuration is not.
         for _ in 0..3 {
             let snapshot = self
                 .writer
@@ -3846,8 +3819,6 @@ impl BackgroundScheduler {
                 )
                 .await;
         };
-        // The exact cohort and threshold belong to this claim. A fresh frontier
-        // may admit unrelated writes, but cannot replace a changed usage/revision.
         for _ in 0..3 {
             let snapshot = self
                 .writer
@@ -3941,7 +3912,6 @@ impl BackgroundScheduler {
                 return Err(map_writer(error));
             }
         }
-        // Existing lease expiry/recovery resumes bounded work; no fresh empty job.
         Ok(BackgroundProgress {
             completed: 0,
             retryable: true,
@@ -4016,9 +3986,6 @@ impl BackgroundScheduler {
                 .await
                 .map_err(|_| BackgroundSchedulerError::Writer)?;
             if claimed.effective.hash() != self.runtime.effective_config_hash {
-                // Reselect under the next tick's snapshot, rather than combine
-                // a new claim with the old tick's prepared planner. Once this
-                // check succeeds, this operation owns that planner until done.
                 return Ok(None);
             }
         }
@@ -4035,8 +4002,6 @@ impl BackgroundScheduler {
         let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| BackgroundSchedulerError::Store)?;
         let Some(current) = view.jobs.iter().find(|job| job.job_id == selected.job_id) else {
-            // A repository purge may remove a queued selection while an earlier
-            // job from this round is in flight. The old selection has no lease.
             return Ok(None);
         };
         if current.state != JobStatus::Queued
@@ -4281,7 +4246,6 @@ fn import_job_is_current(job: &DurableJob, effective_config_hash: [u8; 32]) -> b
 
 fn capture_job_budget() -> JobBudget {
     JobBudget {
-        // One observation can have both physical and lane dirty rows; reconcile their closure together.
         max_items: 2,
         max_bytes: None,
         max_input_tokens: None,
@@ -4466,8 +4430,6 @@ fn resolve_capture_manifests(
     if sources.len() <= 1 {
         return resolve_capture_report(item, current, runtime).map(|report| vec![report]);
     }
-    // One lane can retain observations from real adapter upgrades. Verify each
-    // actual source contract; a current report cannot grant an older source's gate.
     for dependency in &item.dependencies {
         if let JournalPayload::SourceObservationRecorded(observation) = &dependency.payload
             && !sources
@@ -4505,8 +4467,6 @@ fn resolve_capture_report(
     if let Some(report) = current.filter(|report| capture_item_manifest_matches(item, report)) {
         return Some(report.clone());
     }
-    // An unobserved native delivery has no lane/lifecycle authority. It can
-    // normalize weak physical facts, never manufacture capture completeness.
     if item.target_kind != DirtyTargetKind::PhysicalNormalization {
         return None;
     }
@@ -4785,8 +4745,6 @@ fn support_context(
     })
 }
 
-// Compute the least set justified by current exact Atoms and frozen thresholds.
-// Neither a previous validation nor an ungrounded cycle can grant support.
 fn proven_support_roots(
     semantic: &evertrace_store::SemanticCurrentView,
     contracts: &BTreeMap<RevisionId, GlobalSuccessorSupportContract>,
@@ -4867,8 +4825,6 @@ fn proven_support_roots(
     proven
 }
 
-// One scheduling round only. Fresh claims still scan projection metadata, but
-// lease/audit writes do not decode the same receipts again. No bodies retained.
 #[derive(Default)]
 struct SynthesisIdle {
     procedure_scopes: BTreeMap<String, evertrace_domain::procedure::ProcedureScope>,
@@ -5319,9 +5275,6 @@ impl SynthesisIdle {
     ) -> Result<Vec<ScheduledJob>, BackgroundSchedulerError> {
         let mut selectable = Vec::new();
         for job in &view.jobs {
-            // Requested backups validate pending frames at their own exclusive
-            // boundary and retain the original admission gate. Other optional
-            // work waits for ingress; filter before consuming any lane slots.
             if ordinary_pending
                 && job_lane(job) != BackgroundLane::Critical
                 && !matches!(
@@ -5342,9 +5295,6 @@ impl SynthesisIdle {
                         && episode.source_watermark == job.target_watermark
                 })
             };
-            // Missing/superseded metadata is only a hint: use the original
-            // verifier before admitting terminal cleanup, never infer readiness
-            // from a missing clock. Current busy targets consume no lane slot.
             if !matches!(
                 job.kind.as_str(),
                 "semantic_synthesis_v1"
@@ -5446,7 +5396,6 @@ mod idle_tests {
         assert_eq!(first.len(), 40);
         scan.notified();
         scan.notified();
-        // Earlier targets becoming covered or disappearing cannot shift the cursor.
         let (second, retry) = scan.page(candidates().skip(40));
         assert!(retry);
         assert_eq!(second.first().unwrap(), "target-040");
@@ -5469,14 +5418,13 @@ mod idle_tests {
         let candidates = || (0..81).map(|index| format!("target-{index:03}"));
         let mut scan = CaptureScan::default();
         scan.page(candidates());
-        // Same state transition used by capture seeding's StaleFrontier branch.
         scan.rescan_pending = true;
         assert_eq!(scan.page(candidates()).0[0], "target-040");
         assert!(scan.page(candidates()).1);
         assert_eq!(scan.page(candidates()).0[0], "target-000");
         scan.page(candidates());
         scan.page(candidates());
-        scan.rescan_pending = true; // Conflict on the last page also starts at the head.
+        scan.rescan_pending = true;
         assert_eq!(scan.page(candidates()).0[0], "target-000");
     }
 
@@ -5542,8 +5490,6 @@ mod idle_tests {
         };
         let mut waiting = job.clone();
         waiting.job_id = JobId::new_v7();
-        // The first-proposal target uses the same claim accounting and wait
-        // transition as review; source transport is covered by the import test.
         let observation = format!("obs:{}", "a".repeat(64));
         waiting.target_revision = format!("procedure_source_v1|{observation}|{observation}");
         waiting.idempotency_key = format!(
@@ -5646,7 +5592,6 @@ mod idle_tests {
                 .await
                 .is_pending()
         );
-        // The actor has taken the budget request before its receiver is dropped.
         handle.read_diagnostics().await.unwrap();
         drop(cancelled);
         handle.shutdown().await.unwrap();
@@ -5659,7 +5604,6 @@ mod idle_tests {
             .iter()
             .find(|value| value.job_id == waiting.job_id)
             .unwrap();
-        // Same job, cohort and configuration; only the daily budget boundary moved.
         assert!(
             !defer_llm_budget(&handle, held, &view, &llm, day * 2 + 1)
                 .await
@@ -5697,8 +5641,6 @@ mod idle_tests {
             1,
             "an unfinished prior-day claim remains reserved"
         );
-        // Lease recovery may return a spent-attempt job to Queued. Exhaustion
-        // terminates that queue entry directly, without another artificial claim.
         let mut exhausted = claimed.clone();
         exhausted.state = JobStatus::Queued;
         exhausted.lease_until_us = None;
@@ -5929,7 +5871,6 @@ mod idle_tests {
                 .iter()
                 .any(|entry| entry.job.job_id == stale.job_id)
         );
-        // Activity observed at fresh claim makes the formerly selected target busy.
         idle.record((quiet.repository_instance_id, None), observation, now);
         assert!(!idle.job_ready(&empty_current(100), &planned[0], &config, now));
         let tree_a = WorktreeId::new_v7();
@@ -6080,7 +6021,6 @@ mod idle_tests {
                 .unwrap()
                 .is_zero()
         );
-        // An unrelated observation has no global unknown-scope bucket.
         idle.record(
             (None, None),
             SourceObservationId::from_digest([3; 32]),
@@ -6091,7 +6031,6 @@ mod idle_tests {
                 .unwrap()
                 .is_zero()
         );
-        // Repeated current facts keep the same typed receipt admission metadata.
         for frontier in 10..13 {
             let current = current_with_receipt(&snapshot, &receipt, 9, frontier).unwrap();
             idle.refresh(

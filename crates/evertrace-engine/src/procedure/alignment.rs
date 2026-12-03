@@ -1,4 +1,3 @@
-//! Ephemeral, source-bound stage facts shared by routing and frozen synthesis.
 use evertrace_domain::{
     procedure::{ProcedureActions, ProcedureDraft, ProcedureStepAlignment},
     semantic::{
@@ -30,7 +29,6 @@ pub struct StageTrace {
     pub(crate) truncated: bool,
 }
 
-/// A source-bound step interval, not proof that its action actually occurred.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ActionWindow {
     pub text: String,
@@ -63,7 +61,6 @@ impl StageTrace {
             serde_json::from_str::<JournalPayload>(value)
                 .map_err(|_| SemanticServiceError::InvalidInput)
         };
-        // A target revision, not the live frontier, freezes generation input.
         let boundary = rows
             .iter()
             .find_map(|row| {
@@ -71,8 +68,6 @@ impl StageTrace {
                     .then_some(row.source_event_seq)
             })
             .ok_or(SemanticServiceError::InvalidInput)?;
-        // References into the already validated snapshot, private to this call.
-        // Successors without a new checkpoint do not consume a stage frame.
         let mut episodes = std::collections::BTreeMap::new();
         let mut holders = std::collections::BTreeMap::new();
         let mut attempts = std::collections::BTreeMap::new();
@@ -138,8 +133,6 @@ impl StageTrace {
                         }
                         capture_corrections = Some(index);
                     }
-                    // Capture-only successors keep the original checkpoint pins. A missing or
-                    // semantic correction still makes this workstream's stage history ambiguous.
                     let index = capture_corrections
                         .as_ref()
                         .expect("correction rows indexed");
@@ -208,9 +201,6 @@ impl StageTrace {
             checkpoint
                 .validate()
                 .map_err(|_| SemanticServiceError::InvalidInput)?;
-            // Usage evaluates each physically bound Attempt separately. Its
-            // checkpoint pin must exist; another Attempt's verifier cannot
-            // supply the missing state. Unscoped routing keeps its unique-pin rule.
             let selected = if let Some(id) = target_attempt.as_ref() {
                 checkpoint
                     .attempt_revision_refs
@@ -353,7 +343,6 @@ impl StageTrace {
         self.frames.iter().rev().nth(1).map(|frame| &frame.state)
     }
 
-    /// Read-time state only: never rewrite checkpoint facts or stage transitions.
     pub(crate) fn current_for_search(&self, current: &ConstraintState) -> Option<ConstraintState> {
         let mut state = self.current()?.clone();
         state.bindings.retain(|binding| {
@@ -573,8 +562,6 @@ impl StageTrace {
                         }
                     }
                     cursor = branch_cursor;
-                    // The main step may share this completion boundary, but
-                    // another recovery must have a strictly later entry.
                     branch_from = branch_cursor + 1;
                     continue;
                 }
@@ -628,8 +615,6 @@ impl StageTrace {
             let fresh_verifier = self.frames[index]
                 .verifier_witness
                 .is_some_and(|seq| seq > self.frames[entry].sequence);
-            // Removing this fact must remove the positive proof. Merely
-            // mentioning a new verifier in an unrelated OR arm is insufficient.
             let new_positive = fresh_verifier && value == ConstraintTruth::True && {
                 let mut without_verifier = self.frames[index].state.clone();
                 without_verifier

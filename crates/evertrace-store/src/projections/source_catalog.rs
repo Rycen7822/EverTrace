@@ -1,4 +1,3 @@
-//! Bounded facts of the committed source catalogue, never host discovery or body parsing.
 use super::*;
 use evertrace_domain::{
     query::{ExactRecordRef, HumanContentState as State, MemoryScopeSelection as Selection},
@@ -17,7 +16,6 @@ impl StoreState {
             .filter(|(_, current)| current.source_instance_id.as_deref() == Some(source))
     }
 
-    /// Archive visibility depends on the owning canonical catalogue fact, not a human page or current job.
     pub(super) fn source_catalog_current(
         &self,
         source: &str,
@@ -165,7 +163,7 @@ impl StoreState {
         let origin = self.source_origin_scope(current)?;
         Ok(match selection {
             Selection::All => Some(Basis::Catalogue),
-            Selection::Global => None, // Sources are provenance, never global reusable assets.
+            Selection::Global => None,
             Selection::Unassigned
                 if metadata.resolved_repository_instance_id.is_none()
                     && metadata.resolved_worktree_instance_id.is_none()
@@ -355,7 +353,6 @@ impl StoreState {
                 Selection::Unassigned => direct.is_some(),
                 _ => direct.is_none(),
             };
-            // Consult only this instance's retained proofs; directory metadata need not read source bytes.
             let mut retained = false;
             if needs_retained {
                 let source = current.source_instance();

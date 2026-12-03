@@ -98,7 +98,6 @@ pub fn build_semantic_relation_rows(
     semantic_relation_rows(atoms, proposals, false)
 }
 
-/// The object projection has already validated the deletion and repository closures.
 pub(crate) fn rebuild_semantic_relation_rows(
     atoms: &[Atom],
     proposals: &[RevisionProposal],

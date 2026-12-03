@@ -159,8 +159,6 @@ async fn tool_call_for_binary(executable: &str) {
                                     scope: None,
                                     applicability: None,
                                     authority: None,
-                                    // The daemon owns output formatting; transport must not
-                                    // independently re-trim an already accepted response.
                                     text: Some(call.input.input.repeat(500)),
                                     content_trust: ContentTrust::UntrustedSourceContent,
                                     capture_completeness: None,
@@ -193,7 +191,7 @@ async fn tool_call_for_binary(executable: &str) {
                         if revisions.iter().all(|revision| {
                             revision.to_string() == "019c0000-0000-7000-8000-000000000002"
                         }) {
-                            return Ok(Response::McpReturned); // real transport, no new eligibility
+                            return Ok(Response::McpReturned);
                         }
                         observed_confirmations
                             .lock()
@@ -271,8 +269,6 @@ async fn tool_call_for_binary(executable: &str) {
         );
         assert_eq!(confirmed[0].0, observed[0]);
     }
-    // After initialization succeeds, close the actual stdout reader before
-    // sending Search. The server responds, but write/flush cannot confirm it.
     let failed_config = config.clone();
     let failed_executable = executable.clone();
     let failed = tokio::task::spawn_blocking(move || {

@@ -299,7 +299,6 @@ fn directory_critical_section_releases_with_an_inherited_descriptor() {
         let directory = File::open(&path).unwrap();
         FileExt::lock_exclusive(&directory).unwrap();
         let _unlock = DirectoryUnlock(&directory);
-        // A duplicate shares the same open file description, just as fork does.
         directory.try_clone().unwrap()
     };
     let reader = File::open(&path).unwrap();
@@ -677,7 +676,6 @@ impl DurableSpool {
         Ok(records)
     }
 
-    /// Bounded intersection of durable spool CAS references with a caller-owned candidate set.
     pub fn durable_cas_refs_intersect(
         &self,
         candidates: &BTreeSet<String>,

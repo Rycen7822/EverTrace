@@ -19,7 +19,6 @@ pub enum SegmentOutcome {
     Delta(Box<IncrementalSegmentationStep>),
 }
 
-/// One inseparable token -> burst -> detector transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncrementalSegmentationStep {
     token: ActivityToken,
@@ -202,7 +201,6 @@ impl IncrementalSegmenter {
                 Err(DetectorError::PendingTransition)
             };
         }
-        // Keep the left context separate even when the new proposal has the same Phase kind and physical tool shape.
         let starts_proposal = token.declared_contract_changed()
             && (episode.boundary_candidate.is_none() || token.replaces_candidate());
         let mut next_folder = self.folder.clone();

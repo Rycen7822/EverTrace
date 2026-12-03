@@ -376,8 +376,6 @@ async fn work_bootstrap_rechecks_claim_trust_and_forgotten_submission() {
         )
         .await
         .unwrap();
-    // Synthetic submission through the real protection/spool/ingest path;
-    // no physical completeness or Work authority is claimed by this fixture.
     let mut input = capture_input("work-permissions", 1, None, Some(repository_id));
     input.session_ref = session.into();
     input.source_kind = EvidenceSourceKind::CodexHook;
@@ -408,7 +406,6 @@ async fn work_bootstrap_rechecks_claim_trust_and_forgotten_submission() {
     let service = McpActionService::open(bindings.clone(), &store, handle.clone(), runtime)
         .await
         .unwrap();
-    // Each grant carries the same report identity; permission is reread at use.
     for (index, revoke) in [false, true].into_iter().enumerate() {
         let original = call("@active", "submission", &[&reference]);
         let grant = bindings
@@ -474,8 +471,6 @@ async fn work_bootstrap_rechecks_claim_trust_and_forgotten_submission() {
         "revoked claim wrote Work"
     );
     fs::write(&config, trust("trusted")).unwrap();
-    // A real admitted Atom forget establishes the existing source suppression;
-    // the receipt remains present, so this is not merely a missing-ref check.
     let (atom, _) = atom_command(
         "work-permissions",
         "submitted claim",
@@ -1079,9 +1074,6 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
         item.object_revision_ref.as_deref() == Some(unrelated_revision.to_string().as_str())
     }));
     assert!(action_search.next_refs.len() <= 32);
-    // A distinct scheduler target advances the journal but does not alter the
-    // selected task/repository/source closure.  Normal Search must use its
-    // fresh candidate read rather than treating every append as a stale scope.
     handle
         .commit(
             JournalCommand::new(

@@ -1,4 +1,3 @@
-//! Source-bound gray-zone advice on the existing durable model lane.
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -83,7 +82,6 @@ fn attempt_boundary_candidate(episode: &WorkEpisode) -> bool {
             })
 }
 
-// Cheap scheduling hint only. The single-frontier Store selection verifies exact checkpoint readiness.
 fn gray_zone_possible(episode: &WorkEpisode) -> bool {
     attempt_boundary_candidate(episode)
         || (episode.lifecycle_status == EpisodeLifecycle::Open
@@ -308,7 +306,6 @@ pub(crate) async fn input(
             .map_err(|_| Error::Store)?;
         let (raw, _) = match cas.read_bounded(&digest, 131072, 131072) {
             Ok(payload) => payload,
-            // Missing rationale cannot shrink the evidence window sent for judgment.
             Err(evertrace_capture::CasError::NotFound) => return Ok(None),
             Err(_) => return Err(Error::Store),
         };

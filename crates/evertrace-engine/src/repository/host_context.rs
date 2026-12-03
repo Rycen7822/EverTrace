@@ -1,6 +1,3 @@
-//! The fixed native Host's direct managed MCP child is the sole process carrier.
-//! Process handles and environment observations remain ephemeral, never journal facts.
-
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -132,8 +129,6 @@ impl NativeProcess {
     }
 }
 
-/// Only source-affecting selections survive process inspection. Neither the
-/// command line nor unrelated environment values are retained in this value.
 pub(crate) struct NativeHostContext {
     connection: Weak<()>,
     child: NativeProcess,

@@ -1,5 +1,3 @@
-//! Finite, event-triggered asset reads for one verified native context.
-
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -118,8 +116,6 @@ impl InventoryWorker {
         .await
     }
 
-    /// Only the original scheduler calls this planner. It consumes pending
-    /// observations in the existing bounded MCP connection entries.
     pub(crate) async fn enqueue_observed(
         &self,
         snapshot: &CurrentFacts,
@@ -458,9 +454,6 @@ impl InventoryWorker {
             None => self.recover_slot(selected).await?,
         };
         let Some(mut slot) = slot else {
-            // A queued enable is still the original user operation. A later
-            // ordinary bound call supplies a fresh source observation after
-            // disconnect/restart; no second approval or synthetic Host report.
             return Ok(InventoryProgress {
                 completed: false,
                 retryable: false,
@@ -540,10 +533,6 @@ impl InventoryWorker {
                         == Some(slot.worktree_root.as_path())
             })
         {
-            // A first admission or compatible identity successor may precede
-            // another context's scan. Retire the immutable old target and
-            // continue ordinary observation against the current revision;
-            // never retarget an explicit enable across a concurrent change.
             let mut retired = job.clone();
             retired.state = JobStatus::Failed;
             retired.terminal = Some(Box::new(JobTerminalAudit {
@@ -1203,8 +1192,6 @@ impl InventoryScan {
             if let evertrace_codex::inventory::SkillSelector::Path(path) = &rule.selector
                 && fs::canonicalize(path).is_ok_and(|canonical| canonical != *path)
             {
-                // Alias-based selectors need their own currentness proof;
-                // this finite profile supports canonical document selectors.
                 return Err(InventoryScanError::Unavailable);
             }
         }
@@ -1239,7 +1226,6 @@ impl InventoryScan {
             remaining_time: Duration::from_millis(budget.max_wall_time_ms),
             remaining_instruction_bytes,
         };
-        // Extra system/remote/session-selected sources are not an empty set.
         scan.snapshot.sources.push(InventorySource {
             scope: InventorySourceScope::OtherHost,
             root: None,
@@ -1311,11 +1297,7 @@ impl InventoryScan {
         if ancestors.len() > 128 {
             return Err(InventoryScanError::Budget);
         }
-        // Selection may depend on missing markers above the selected cwd.
-        // This source owns only the finite entries actually inspected below.
         self.add_source(worktree.to_owned(), InventorySourceScope::Repository);
-        // Marker selection belongs to the non-project Host config. A custom
-        // marker can narrow the finite context, never widen it past Worktree.
         let (boundary, proofs) = select_root_boundary(
             &ancestors,
             &self.selection.root_markers,
@@ -2127,8 +2109,6 @@ mod tests {
                 .unwrap()
                 .contains("inventory-secret-fixture")
         );
-        // Valid raw syntax can become unsupported authored syntax after
-        // protection. That does not retroactively make the loaded asset invalid.
         assert_eq!(signature.asset_kind, InventoryAssetKind::Skill);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -2209,7 +2189,6 @@ mod tests {
         };
         if let Some(root) = std::env::var_os("EVERTRACE_TEST_INVENTORY_CAS_CHILD") {
             let root = PathBuf::from(root);
-            // Hold the actual writer open when exiting inside the publisher.
             let _writer = crate::open_writer(&root.join("data")).await.unwrap();
             let key = DeviceKeyStore::new(root.join("keys")).load().unwrap();
             let (snapshot, payloads) = scan_test_skill(&root.join("assets"), &key);
@@ -2536,7 +2515,7 @@ mod tests {
             ),
             (committed, at + 3)
         ));
-        drop(writer); // Simulate a lost acknowledgement, then recover the same command.
+        drop(writer);
         let mut writer = crate::open_writer(&root.join("data")).await.unwrap();
         assert!(writer.commit(&completion, at + 3).await.unwrap().replayed);
         assert_eq!(writer.frontier(), committed);
@@ -2579,8 +2558,6 @@ mod tests {
             &historical,
             Instant::now() + QUANTUM
         ));
-        // The shared protected-CAS reader never substitutes current source
-        // bytes for a previously committed snapshot.
         assert_eq!(
             crate::repository::read_inventory_snapshot(&root.join("cas"), &fact).unwrap(),
             historical
@@ -2630,7 +2607,6 @@ mod tests {
             .await
             .unwrap();
         let committed = writer.project().await.unwrap().frontier;
-        // Exact recovery wins even when the caller retained the old frontier.
         commit_known(&writer, operation, 20, old).await.unwrap();
         assert_eq!(writer.project().await.unwrap().frontier, committed);
         writer.shutdown().await.unwrap();
@@ -2654,7 +2630,6 @@ mod tests {
             "---\ndescription: newly added\n---\n",
         )
         .unwrap();
-        // Stable inode/permissions alone do not prove the enumeration.
         assert!(scan.root.revalidate_stable().is_ok());
         assert!(matches!(scan.finish(), Err(InventoryScanError::Changed)));
         let mut scan =

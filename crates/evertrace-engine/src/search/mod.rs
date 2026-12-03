@@ -1,5 +1,3 @@
-//! Bounded production retrieval and separate request-local diagnostics.
-
 use evertrace_domain::evidence::CaptureCompleteness;
 use evertrace_domain::query::{
     AnswerShape, LifecycleBoundary, Polarity, QueryError, QueryFacetSet, ScopeBoundary,
@@ -57,7 +55,6 @@ pub(crate) fn has_search_filter(input: &str) -> bool {
     input.contains(FILTER_SEPARATOR) || input.trim_end().ends_with("; filter")
 }
 
-/// Parse only the reserved suffix of the existing Search input, never the meaning of its prose.
 pub(crate) fn explicit_search_filters(
     input: &str,
 ) -> Result<(&str, Option<ExplicitSearchFilters>), QueryError> {
@@ -118,7 +115,6 @@ pub(crate) fn explicit_search_filters(
     Ok((query, Some(filters)))
 }
 
-/// The whole request must name the relation and one stable operand. Other prose stays lexical.
 pub(crate) fn explicit_atom_relation<'a>(
     input: &'a str,
     targets: &'a [String],
@@ -156,7 +152,6 @@ pub(crate) fn explicit_atom_relation<'a>(
     .then_some((operand, kind))
 }
 
-/// Exact phrase with one existing `refs` operand, never inferred from general prose.
 fn explicit_relation_operand<'a>(
     input: &str,
     targets: &'a [String],
@@ -232,7 +227,6 @@ impl WorkRelation {
             _ => return Err(()),
         };
         if usage.parse::<ProcedureUsageId>().is_err() {
-            // Historical Usage can link to the Result it recorded, not a current review or alias.
             if matches!(evidence, Some((_, false))) {
                 return Err(());
             }
@@ -333,7 +327,6 @@ fn source_target(reference: &str) -> bool {
 
 pub(crate) type ExplicitTemporalQuery = (AnswerShape, TemporalMode, TemporalQualifier);
 
-/// Closed selectors over raw nominated operands. Date literals describe the query, never source clock evidence.
 pub(crate) fn explicit_temporal_query(
     input: &str,
     targets: &[String],
@@ -363,7 +356,6 @@ pub(crate) fn explicit_temporal_query(
     };
     let source_operands = || !targets.is_empty() && targets.iter().all(|id| source_target(id));
     if form == "source" && operation == "sequence" {
-        // The first exact observation names the domain, not a clock or a second source.
         let [anchor, rest @ ..] = targets else {
             return Err(QueryError::Invalid);
         };
@@ -551,7 +543,6 @@ pub(crate) fn entity_list_topic(input: &str) -> Option<&str> {
     (!topic.is_empty()).then_some(topic)
 }
 
-/// Only explicitly delimited identifiers become required slots of an anchored search.
 pub(crate) fn explicit_exact_slots(input: &str, targets: &[String]) -> Option<Vec<String>> {
     let mut fields = input.split(EXACT_SLOT_SEPARATOR);
     if targets.is_empty() || fields.next()?.trim().is_empty() {

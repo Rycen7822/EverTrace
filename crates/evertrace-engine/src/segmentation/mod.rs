@@ -1,5 +1,3 @@
-//! S15 deterministic, bounded incremental WorkEpisode segmentation.
-
 mod burst;
 mod checkpoint;
 mod detector;

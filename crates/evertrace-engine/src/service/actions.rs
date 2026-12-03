@@ -321,8 +321,6 @@ impl McpActionService {
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
-        // Select closed search operators before any Work/passive dispatch or
-        // target normalization. Invalid coordinates must not become a different query.
         let (work_relation, temporal, count_unit, grounded_search) = if action
             == McpServiceAction::Search
             && let Ok((text, _)) = crate::search::explicit_search_filters(&input)
@@ -358,7 +356,6 @@ impl McpActionService {
             && !exact_operator
             && work::has_work_refs(action, &input, &refs);
         if filtered_search && work_search {
-            // The explicit Work reader is not the ordinary QueryFacetSet pipeline.
             return Ok(empty_result(
                 request_id,
                 McpServiceStatus::InvalidInput,
@@ -374,10 +371,6 @@ impl McpActionService {
                 .normal_search_current_context(request)
                 .await
                 .map_err(|_| McpServiceError::Store)?;
-            // The existing complete-snapshot path starts its retrieval budget
-            // after the current scope is assembled. Preserve that budget
-            // boundary while keeping every normal-path recomputation under the
-            // one deadline below.
             let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
             let anchor = super::scope::resolve_search_anchor(&context.scope, &binding, &client_cwd);
             let structured_search =
@@ -389,7 +382,6 @@ impl McpActionService {
                     .is_some_and(|anchor| anchor.task_id.is_none() && anchor.session_id.is_some());
             if anchor.is_none() || passive_source {
                 if structured_search {
-                    // A typed search needs a resolved scope, but not necessarily an active Task.
                     return Ok(scope_unresolved(request_id));
                 }
                 if let Some(rejected) = Box::pin(self.rejected_passive_search_scope(
@@ -451,7 +443,6 @@ impl McpActionService {
                 .await;
             }
         }
-        // Keep the complete-snapshot consumers out of the normal search future.
         Box::pin(self.handle_snapshot_action(request_id, action, binding, &client_cwd, input, refs))
             .await
     }
@@ -465,8 +456,6 @@ impl McpActionService {
         input: String,
         refs: Vec<String>,
     ) -> Result<McpServiceResult, McpServiceError> {
-        // Full consumers resolve again from their own complete snapshot. Do
-        // not combine a previously selected chain with a newer projection.
         let snapshot = self
             .writer
             .project()
@@ -517,7 +506,6 @@ impl McpActionService {
             snapshot,
         };
         match action {
-            // Ordinary Search and explicit Work reads are dispatched before this match.
             McpServiceAction::Search if input == "@due" => self.search_due(request_id, scope).await,
             McpServiceAction::Search => Ok(scope_unresolved(request_id)),
             McpServiceAction::Get => self.get(request_id, scope, input).await,
@@ -557,7 +545,6 @@ fn organize_target(
     patch: &Value,
 ) -> Option<(ProposalTargetKind, Option<ProposalTargetId>)> {
     if target == "new" && operation == ProposalOperation::Create {
-        // A Core patch uses the domain's closed `action` tag; Atom Create uses `draft`.
         let kind = if patch.get("action").is_some() {
             ProposalTargetKind::CoreMembership
         } else {
@@ -628,7 +615,6 @@ fn proposal_payload(
             if left_atom_revision_id == right_atom_revision_id {
                 return None;
             }
-            // A conflict has no preferred side; the same pair has one proposal fingerprint.
             if left_atom_revision_id > right_atom_revision_id {
                 std::mem::swap(left_atom_revision_id, right_atom_revision_id);
             }
@@ -776,7 +762,6 @@ fn classify_object_row(
             let applicability = if atom.authority
                 == evertrace_domain::semantic::AtomAuthority::ProjectPolicy
             {
-                // The stored authority is provenance, not current Host readback.
                 "support_unavailable"
             } else {
                 match atom.applicability_expr {
@@ -1007,7 +992,6 @@ fn scope_label_for_binding(binding: &McpResolvedScope, anchor: Option<&McpQueryA
     if !matches!(binding.workspace, PublicWorkspace::PathHint(_)) {
         return binding.workspace.canonical();
     }
-    // A path hint locates a scope; the response identifies the resolved scope.
     if let Some(worktree) = anchor.and_then(|anchor| anchor.worktree_id) {
         worktree.to_string()
     } else if let Some(repository) = anchor.and_then(|anchor| anchor.repository_id) {

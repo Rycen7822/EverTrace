@@ -139,7 +139,6 @@ pub(crate) fn bound_result(
     let procedure_budget = target_bytes.min(hard_bytes);
     while envelope_bytes(envelope) > procedure_budget && !envelope.items.procedures.is_empty() {
         let cards = &mut envelope.items.procedures;
-        // Drop a card that cannot fit even alone before dropping a lower-ranked fitting card.
         let index = cards
             .iter()
             .rposition(|card| {
@@ -170,7 +169,6 @@ fn envelope_bytes(envelope: &McpResultEnvelope) -> usize {
     serde_json::to_vec(envelope).map_or(usize::MAX, |value| value.len())
 }
 
-/// After proof review, prefer a usable quote and a precise continuation over empty evidence shells.
 fn omit_lower_source_quote(envelope: &mut McpResultEnvelope) -> bool {
     let mut sources = envelope
         .items
@@ -187,7 +185,7 @@ fn omit_lower_source_quote(envelope: &mut McpResultEnvelope) -> bool {
         .clone()
         .filter(|_| sources.next().is_some())
     else {
-        return false; // Keep the best reviewed snippet whole, even above the soft target.
+        return false;
     };
     envelope.items.evidence.remove(index);
     envelope.next_refs.retain(|existing| *existing != reference);

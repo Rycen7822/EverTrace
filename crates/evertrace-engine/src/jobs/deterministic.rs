@@ -113,7 +113,6 @@ pub fn expired_leases(
         if evertrace_store::session_import::restore_current(row)?.is_some() {
             continue;
         }
-        // Lease recovery consumes runtime facts, not non-runtime derived payloads.
         if row.row_class != Some(ObjectRowClass::Runtime) {
             continue;
         }

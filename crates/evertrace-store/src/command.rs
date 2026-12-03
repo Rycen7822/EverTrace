@@ -621,7 +621,6 @@ pub enum JournalPayload {
 }
 
 impl JournalPayload {
-    /// A new logical payload generation for Web-origin authority; historical rows retain generation 1 and their hashes.
     pub(crate) fn payload_schema(&self) -> u16 {
         use evertrace_domain::semantic::{
             ProposalAcceptanceAuthority, UserAuthorizationMode, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
@@ -1027,8 +1026,6 @@ impl JournalPayload {
     }
 
     pub(crate) fn matches_canonical_json(&self, expected: &str) -> Result<bool, StoreError> {
-        // Use the same serializer as canonical_json, but compare its output
-        // directly instead of allocating another full payload String.
         struct Comparison<'a> {
             remaining: &'a [u8],
             matched: bool,
@@ -1058,8 +1055,6 @@ impl JournalPayload {
     }
 }
 
-/// Borrowed serializer for the immutable source facts already held by the
-/// writer. The tagged wire representation matches `JournalPayload` exactly.
 #[derive(Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(crate) enum JournalPayloadRef<'a> {
@@ -1869,7 +1864,6 @@ pub(crate) fn is_recall_retirement(revision: &str) -> bool {
     )
 }
 
-/// Writer-derived effects follow the authenticated command body; the journal hash still covers both.
 pub(crate) fn recall_retirement_body_len<'a>(
     revisions: impl Iterator<Item = &'a str>,
 ) -> Result<usize, StoreError> {

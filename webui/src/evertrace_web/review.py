@@ -39,7 +39,6 @@ def draft_changes(kind, before, after):
 
 
 def review_item(result):
-    """Build the Inbox detail from the authorized proposal, or its restricted metadata."""
     review = result["review"]
     summary = result["restricted_proposal"]
     if review is not None:

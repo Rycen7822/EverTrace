@@ -98,8 +98,6 @@ impl WriterHandle {
                 .llm_budget_page(usage.day_start_us(), after, frontier, bound)
                 .await
                 .map_err(map_store_error)?;
-            // Every later page reuses the frontier fixed by the first
-            // consistent read transaction.
             bound = Some(upper);
             let Some(last) = rows.last() else {
                 break;
@@ -889,8 +887,6 @@ pub enum WriterActorError {
     Store,
 }
 
-// Initialization precedes the actor: preserve the store's actionable errors,
-// including lock contention, permissions and an explicit offline upgrade.
 pub async fn open_writer(data_dir: &Path) -> Result<JournalWriter, StoreError> {
     JournalWriter::open(data_dir).await
 }
@@ -1003,9 +999,6 @@ impl Future for WriterTask {
                         Ok(result) => *result,
                         Err(_) => Err(WriterActorError::Stopped),
                     });
-                    // The actor only sends completion after the writer and its
-                    // sibling lock are dropped; the reaping join is deferred to
-                    // `shutdown_and_join` or the Drop fallback.
                     return std::task::Poll::Ready(match result {
                         Ok(result) => Ok(result),
                         Err(_) => Err(WriterActorError::Stopped),
@@ -1054,10 +1047,6 @@ async fn run_writer(
                     request
                 }
                 changed = stop.changed(), if !stopped => {
-                    // Out-of-band stop: refuse new submissions and keep
-                    // draining everything already accepted. The executing
-                    // command always finishes first because its handler runs
-                    // to completion inside this loop.
                     let _ = changed;
                     stopped = true;
                     receiver.close();
@@ -1073,8 +1062,6 @@ async fn run_writer(
                     stable_min_outcome_supported,
                     reply,
                 } => {
-                    // Keep the current usage read, compilation and append in one
-                    // writer turn: background commits cannot stale this receipt.
                     let result = confirm_procedure_return(
                         writer.as_mut().ok_or(WriterActorError::Stopped)?,
                         original_request,
@@ -1215,10 +1202,6 @@ async fn run_writer(
         Ok::<(), WriterActorError>(())
     }
     .await;
-    // One terminal cleanup for normal and fatal exits: drain the fence held by
-    // real readers, revoke the binding, close SQLite and the native handles,
-    // and only then release the sibling lock. A writer already consumed by a
-    // closed-backup window is not closed twice.
     let mut failure = result.err();
     if let Some(writer) = writer.take()
         && let Err(error) = writer.shutdown().await
@@ -1635,8 +1618,6 @@ async fn confirm_procedure_return(
         .committed_command(original_id)
         .await
         .map_err(map_store_error)?;
-    // Only the protocol's same-connection final Search set reaches this path.
-    // Historical exposure without a new routed command needs no new ledger row.
     let Some(original) = original else {
         return Ok(None);
     };
@@ -1795,13 +1776,10 @@ mod tests {
         });
         task.abort();
         let _ = task.await;
-        // A cancelled caller must not release the physical read permit; the
-        // backup quiesce barrier waits for the real blocking read to finish.
         let guard = tokio::time::timeout(Duration::from_secs(5), readers.quiesce())
             .await
             .expect("quiesce drains cancelled readers");
         drop(guard);
-        // Both read permits are usable again after the fence drains.
         let (first, second) = tokio::join!(
             readers.llm_budget_page(0, 0, 0, None),
             readers.llm_budget_page(0, 0, 0, None)
@@ -1837,9 +1815,6 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         private_root(&data);
         let writer = crate::open_writer(&data).await.unwrap();
-        // Capacity one: several senders with live handle clones fill the
-        // accepted queue while the actor is busy, so only the out-of-band stop
-        // can close admission.
         let (handle, task) = spawn_writer(writer, 1).unwrap();
         let mut senders = Vec::new();
         for idx in 0..8u64 {
@@ -1870,7 +1845,6 @@ mod tests {
             .await
             .expect("stop must not depend on a free queue slot")
             .unwrap();
-        // The dedicated writer thread really joined and released the lock.
         let reopened = crate::open_writer(&data).await.unwrap();
         drop(reopened);
         for sender in senders {
@@ -1889,11 +1863,7 @@ mod tests {
         private_root(&data);
         let writer = crate::open_writer(&data).await.unwrap();
         let (handle, mut task) = spawn_writer(writer, 8).unwrap();
-        // main::run's startup failure arm: stop the handle, then unconditionally
-        // stop and join the writer before propagating the error.
         handle.shutdown().await.unwrap();
-        // main also selects an already completed writer before its common
-        // teardown. Joining must not poll the consumed oneshot a second time.
         (&mut task).await.unwrap().unwrap();
         task.shutdown_and_join().await.unwrap();
         let reopened = crate::open_writer(&data).await.unwrap();
@@ -1928,9 +1898,6 @@ mod tests {
             .unwrap();
 
         let join = tokio::spawn(async move { task.shutdown_and_join().await });
-        // The actor enters terminal cleanup, but the started read still holds
-        // the fence: shutdown must neither complete nor release the sibling
-        // lock before that real reader exits.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             !join.is_finished(),
@@ -1939,16 +1906,12 @@ mod tests {
         assert!(crate::open_writer(&data).await.is_err());
 
         release_tx.send(()).unwrap();
-        // The read may fail closed if the actor revoked the binding first; the
-        // join below is the real drain proof.
         let _ = read.await;
         let joined = tokio::time::timeout(Duration::from_secs(5), join)
             .await
             .expect("the actor joins after the reader exits")
             .unwrap();
         assert!(joined.is_ok());
-        // The closed store refuses the old binding and a new writer takes the
-        // sibling lock.
         assert!(handle.read_handle().journal_rows().await.is_err());
         let reopened = crate::open_writer(&data).await.unwrap();
         drop(reopened);

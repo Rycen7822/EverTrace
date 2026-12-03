@@ -137,7 +137,7 @@ impl InventoryAdmission<'_> {
                 if require_refs {
                     return Err(error);
                 }
-                continue; // Original absent bytes retain their historical interpretation.
+                continue;
             };
             let ProposalPayload::Procedure(procedure) = &proposal.payload else {
                 return Err(error);
@@ -422,8 +422,6 @@ impl InventoryAdmission<'_> {
                     return Err(error);
                 }
                 if job.state == JobStatus::Succeeded && !completed.contains_key(&job.job_id) {
-                    // A successful ordinary rescan may retain an identical
-                    // previously completed snapshot. It never restores a gate.
                     let previous = job
                         .terminal
                         .as_ref()
@@ -977,8 +975,6 @@ mod tests {
         let context_b = with_b.inventory_context(&fact_b.context, None).unwrap();
         assert_eq!(context_a.post_restoration_completion(), Some(&fact));
         assert_eq!(context_b.post_restoration_completion(), Some(&fact_b));
-        // Reuse the admitted completion chain for a newer snapshot of A.
-        // History remains readable only alongside this actual current ref.
         let mut job_c = with_b.jobs[&fact_b.job_id].0.clone();
         job_c.job_id = JobId::new_v7();
         job_c.idempotency_key = format!(
@@ -1127,7 +1123,6 @@ mod tests {
         changed_worktree.worktree_revision = 2;
         changed_worktree.predecessor_revision = Some(1);
         changed_worktree.recorded_at_us = 7;
-        // A compatible new revision preserves both exact-context completions.
         let compatible = with_b
             .apply_command(
                 &command(

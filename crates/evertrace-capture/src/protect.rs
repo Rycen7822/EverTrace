@@ -310,8 +310,6 @@ fn detect_text_candidates(input: &[u8]) -> Vec<Candidate> {
     output
 }
 
-/// Validate without an object graph, then inspect one decoded string at a time.
-/// Every candidate remains a byte range in the original input, not reserialized JSON.
 fn detect_json_candidates(input: &[u8]) -> Option<Vec<Candidate>> {
     if !matches!(
         input
@@ -420,7 +418,6 @@ fn json_string_end(input: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Map sorted, disjoint decoded ranges in one pass, including UTF-16 surrogate pairs.
 fn map_json_offsets(raw: &[u8], candidates: &mut [Candidate], offset: usize) -> Option<()> {
     let (mut cursor, mut decoded) = (0, 0);
     for candidate in candidates {

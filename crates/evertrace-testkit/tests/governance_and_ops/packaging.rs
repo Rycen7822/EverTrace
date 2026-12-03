@@ -525,11 +525,9 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
     assert_eq!(daemon_result.status, HumanExportStatus::Published);
     assert_ne!(daemon_result.path, cli_result.path);
     verify(&daemon_result);
-    // Locate the owned blob from the complete, Native-verified protected bytes, not an old UI CAS locator.
     let cas = evertrace_capture::CasStore::open_existing(paths.data_root.join("cas")).unwrap();
     let digest = evertrace_capture::CasDigest::for_protected_bytes(protected_text.as_bytes());
     assert_eq!(cas.read(&digest).unwrap(), protected_text.as_bytes());
-    // The same real daemon path rejects a corrupt CAS rather than publishing a preview.
     fs::write(cas.blob_path(&digest), b"corrupt").unwrap();
     let Response::HumanGovernance(HumanGovernanceResponse::Export { result }) = client
         .request(RequestId::new_v7(), Rpc::HumanGovernance(request))
@@ -705,8 +703,6 @@ async fn strict_reload_config_transport_and_dynamic_log_callsite() {
             evertrace_protocol::dto::ConfigReloadOutcome::Applied
         );
     }
-    // The exact same INFO callsite must be enabled after initially disabled,
-    // then disabled again, without rebuilding the subscriber.
     assert_eq!(
         fs::read_to_string(&log_path)
             .unwrap()
@@ -775,8 +771,6 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
     let (_root, paths, config) = fixture();
     let repository_id = RepositoryId::new_v7();
     install_offline(&paths, false).unwrap();
-    // The daemon must observe a real private catalog and current Host trust
-    // before repository-scoped rows are eligible for output-budget trimming.
     let session = "019d0000-0000-7000-8000-000000000034";
     let dated = paths
         .host_config
@@ -936,8 +930,6 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
         }
     }
     let mut lengths = Vec::new();
-    // Reverse low budgets to expose action mixups. The default case also
-    // proves the same running daemon consumes a real CLI reload.
     for (search, get) in [(0, 1_200), (600, 1), (600, 1_200), (1_200, 2_400)] {
         let mut source = config.config().clone();
         source.llm.enabled = false;
@@ -1472,8 +1464,6 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
     };
     drop(client);
     drop(daemon);
-    // Offline valid frame followed by a torn frame. Startup must not invoke
-    // truncating recovery before the carrier can be retained and accounted.
     native["tool_use_id"] = "two".into();
     invoke(&paths, &serde_json::to_vec(&native).unwrap());
     let active = runtime.spool_dir.join("main/active.open");
@@ -1888,8 +1878,6 @@ async fn ordinary_daemon_imports_offline_active_and_replay_but_never_acks_bad_ca
     );
     drop(segments);
     fs::write(&blob, valid_cas).unwrap();
-    // Recoverable frame corruption now has its own ordinary online/reopen
-    // consumer regression above; a bad CAS remains a fatal integrity error.
 }
 
 #[tokio::test]
@@ -1918,8 +1906,6 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
     let mut raw = serde_json::json!({"cwd":paths.data_root,"hook_event_name":"UserPromptSubmit",
         "model":"test","permission_mode":"default","session_id":"submission-session","turn_id":"same-turn",
         "transcript_path":null,"prompt":"submitted only api_key=secret-canary-value"});
-    // Synthetic deliveries cover same-turn multiplicity and child declarations;
-    // they do not manufacture a source-local namespace or accepted Task intent.
     let mut malformed = raw.clone();
     malformed["source_local_evidence"] = serde_json::json!({"namespace":"invented"});
     assert!(
@@ -2210,8 +2196,6 @@ async fn submitted_sources_bootstrap_work_through_managed_mcp() {
     use evertrace_domain::ids::{RequestId, TaskId, WorkstreamId};
     use serde_json::{Value, json};
     use std::time::{Duration, Instant};
-    // Synthetic Host inputs, but actual managed launcher, binding consume,
-    // CLI stdout, ordinary daemon ingest and Store consumers.
     fn call(
         paths: &ManagedInstallPaths,
         session: &str,
@@ -2220,7 +2204,6 @@ async fn submitted_sources_bootstrap_work_through_managed_mcp() {
         refs: &[String],
     ) -> Value {
         for attempt in 0..4 {
-            // A fresh Hook invocation stamps a new claim for the same logical request.
             let result = call_once(paths, session, action, input, refs);
             if attempt == 3
                 || result["status"] != "conflict"
@@ -2598,8 +2581,6 @@ async fn submitted_sources_bootstrap_work_through_managed_mcp() {
             | JournalPayload::OperationDerived(_)
             | JournalPayload::AtomRecorded(_)
     )));
-    // A synthetic, legally committed terminal transition is only the
-    // precondition here; the new continuation still uses the real MCP path.
     let previous = tasks
         .iter()
         .rev()
@@ -2751,7 +2732,6 @@ async fn installed_native_capture_is_weak_durable_and_replay_safe() {
     native.as_object_mut().unwrap().remove("input_version");
     native.as_object_mut().unwrap().remove("tool_response");
     invoke(&paths, &serde_json::to_vec(&native).unwrap());
-    // A bounded malformed payload is fail-open, never a successful capture.
     invoke(
         &paths,
         &vec![b'x'; evertrace_codex::hook_input::MAX_CAPTURE_HOOK_INPUT + 1],
@@ -2988,12 +2968,10 @@ fn owned_merge_idempotence_uninstall_and_unknown_owner() {
     let mut with_comment = installed.clone();
     with_comment.extend_from_slice(b"\n# unrelated user setting\n");
     fs::write(&paths.host_config, with_comment).unwrap();
-    assert_eq!(wiring_hash(), hash); // User TOML is not the wiring digest domain.
+    assert_eq!(wiring_hash(), hash);
     fs::write(&paths.host_config, &installed).unwrap();
     assert!(install_offline(&paths, false).unwrap().backups.is_empty());
     assert_eq!(fs::read(&paths.host_config).unwrap(), installed);
-    // Shape written by normal host review. State is deliberately inside the
-    // markers, but is not an EverTrace declaration.
     let host_state = "\n[hooks.state.\"private:pre_tool_use:0:0\"]\ntrusted_hash = 'sha256:review-state' # keep exact\n[projects.\"/private/work\"]\ntrust_level = 'trusted'\n[mcp_servers.evertrace.tools.evertrace]\napproval_mode = 'approve'\n";
     let with_state = String::from_utf8(installed.clone()).unwrap().replace(
         "# END EverTrace managed wiring v1",

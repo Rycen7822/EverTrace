@@ -88,7 +88,6 @@ fn zvec_crash_wal_reopen_recovers_after_child_abort() {
                 &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             )])
             .unwrap();
-        // Deliberately exit immediately without flush/close to exercise Zvec WAL recovery.
         std::process::abort();
     }
 

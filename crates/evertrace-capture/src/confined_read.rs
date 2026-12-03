@@ -1374,7 +1374,6 @@ mod tests {
                 .read_after_owned_mutation(Path::new("dated/file"), limits(32))
                 .is_err()
         );
-        // Loss of the only private boundary is caught after actual IO, too.
         assert!(
             confined
                 .read_with_hook(Path::new("dated/file"), limits(32), || {
@@ -1480,7 +1479,6 @@ mod tests {
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(ConfinedRoot::open_external_source(&private).is_err());
-        // Original recovery entry has not acquired this external-source policy.
         assert!(ConfinedRoot::open_owned_private(&private).is_ok());
         std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o1777)).unwrap();
         let confined = ConfinedRoot::open_external_source(&private).unwrap();

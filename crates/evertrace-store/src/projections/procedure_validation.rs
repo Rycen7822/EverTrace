@@ -1,7 +1,6 @@
 use super::procedure::NegativeReviewActionReason;
 use super::*;
 
-/// Borrow only the state consumed by Procedure history and relation validation.
 struct ProcedureRelationInputs<'a> {
     procedure: &'a procedure::ProcedureState,
     work_bindings: &'a BTreeMap<WorkBindingRevisionId, (WorkBindingRevision, u64)>,
@@ -711,8 +710,6 @@ impl ProcedureRelationInputs<'_> {
                     receipt.status == evertrace_domain::semantic::VerifierStatus::Passed
                 })
             {
-                // For a complete measurement of a failed target, recheck the
-                // same physical verifier at both live admission and replay.
                 self.validate_procedure_physical_usage(usage, as_of_seq, history)?;
                 let terminal_receipt = |id: &SourceObservationId| {
                     let Some((observation, observation_seq)) = self.source_observations.get(id)

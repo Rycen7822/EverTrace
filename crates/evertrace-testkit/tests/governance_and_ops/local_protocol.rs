@@ -54,7 +54,7 @@ fn host_canary_request_and_current_diagnostic_are_closed() {
     };
     assert!(!diagnostic.validate());
     diagnostic.mcp_claim_consumed = true;
-    assert!(diagnostic.validate()); // CaptureComplete is not granted by this diagnostic.
+    assert!(diagnostic.validate());
     diagnostic.status = HostCanaryStatus::TimedOut;
     assert!(!diagnostic.validate());
     diagnostic.native_delivery_observed = false;

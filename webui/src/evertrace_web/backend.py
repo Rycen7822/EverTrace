@@ -37,8 +37,6 @@ def verify_peer(peer):
 
 
 def normalize_scope(value, boundary=False):
-    # Wire shape only. Native identity, membership and permission resolution is
-    # never inferred from a path, a label or the most recent session here.
     if not isinstance(value, dict):
         raise BackendError("invalid_input")
     kind = value.get("kind")

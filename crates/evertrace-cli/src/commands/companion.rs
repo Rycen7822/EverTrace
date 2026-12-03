@@ -1,4 +1,3 @@
-//! Bounded version negotiation shared by the two explicit foreground launchers.
 use std::{error::Error, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, time::timeout};
 

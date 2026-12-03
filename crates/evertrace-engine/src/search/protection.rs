@@ -1,4 +1,3 @@
-//! Request-local query protection; Capture remains the only secret detector.
 use std::{collections::BTreeSet, ops::Range};
 
 use evertrace_capture::{DeviceKey, RedactionSpan, protect};
@@ -56,7 +55,6 @@ pub(crate) fn prepare(
                 if let evertrace_domain::semantic::ConstraintValue::Text(value) = &binding.value
                     && protected(value)?
                 {
-                    // Dropping an operand could turn the user's filter into a broader query.
                     return Err(QueryError::Invalid);
                 }
             }
@@ -130,8 +128,6 @@ fn known_secret_ranges(raw: &[u8], spans: &[RedactionSpan]) -> Vec<Range<usize>>
     merged
 }
 
-// Only whole lexical tokens inherit a detected value's protection. A credential
-// named `candidate` must not erase the public identifier `schema-candidate`.
 fn token_starts<'a>(text: &'a [u8], value: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
     let word =
         |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') || byte >= 128;
@@ -147,8 +143,6 @@ fn token_starts<'a>(text: &'a [u8], value: &'a [u8]) -> impl Iterator<Item = usi
 }
 
 fn touches(raw: &[u8], value: &[u8], ranges: &[Range<usize>]) -> bool {
-    // Byte windows include overlapping occurrences and never cut/rewrite a
-    // UTF-8 token. Ambiguous safe/secret occurrences stay unknown too.
     raw.windows(value.len()).enumerate().any(|(start, bytes)| {
         bytes == value
             && ranges

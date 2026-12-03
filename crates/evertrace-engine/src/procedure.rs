@@ -268,9 +268,6 @@ async fn resolve_procedure_coverage_core(
         CapabilityEvidenceLevel,
     };
     use std::collections::BTreeSet;
-    // Existing stage/usage facts do not identify natural execution of the
-    // same actions across independent tasks or account for exploration cost.
-    // False must not stand in for an observed non-redundancy determination.
     let mut coverage = CapabilityCoverageSummary {
         omissions: vec![Omission::NaturalExecutionUnobserved],
         ..CapabilityCoverageSummary::default()
@@ -506,9 +503,6 @@ async fn resolve_procedure_coverage_core(
             coverage.omissions.push(Omission::CandidateLimit);
             break;
         }
-        // Current presence is useful to the reviewer, but an inventory that
-        // completed after the source cannot prove that source's historical
-        // capability coverage, including when the same session resumes.
         let Some(inventory) = crate::repository::read_inventory_before(
             writer,
             bindings,
@@ -581,8 +575,6 @@ async fn resolve_procedure_coverage_core(
             coverage.omissions.push(Omission::ContractUnknown);
         }
     }
-    // Published procedures have their own current/scope evidence and remain
-    // comparable even when a file inventory is missing or revoked.
     let usage = usage::ProcedureUsageCurrentView::from_coverage_rows(
         frontier,
         rows,
@@ -667,8 +659,6 @@ fn extends_procedure_boundaries(
     left: &evertrace_domain::procedure::ProcedureDraft,
     right: &evertrace_domain::procedure::ProcedureDraft,
 ) -> bool {
-    // Only an authored, strict extension of the same proven contract. Changing
-    // actions, conditions or verification is not a deterministic equivalence.
     if right.pitfalls.len() <= left.pitfalls.len()
         || !left
             .pitfalls
@@ -835,8 +825,6 @@ fn accept_procedure_inner(
             return Err(SemanticServiceError::InvalidInput);
         }
     } else if draft.evidence_refs.iter().any(|reference| {
-        // Store validates both source sets. Synthesis proposals cite the
-        // digest as evidence and retain its verified direct sources here.
         !proposal.evidence_refs.contains(reference)
             && !proposal.source_cohort_refs.contains(reference)
     }) {
@@ -971,8 +959,6 @@ fn accept_procedure_inner(
             let coverage = coverage
                 .filter(|coverage| coverage.permits_auto_full(view, proposal))
                 .ok_or(SemanticServiceError::InvalidInput)?;
-            // Never trust the caller/LLM's redundancy flag. All other existing
-            // objective verifier and independent-success gates remain intact.
             evidence.redundancy_check_passed = true;
             let global = matches!(draft.scope, ProcedureScope::Global);
             if proposal.eligibility != ProposalEligibility::AutoEligibleFull

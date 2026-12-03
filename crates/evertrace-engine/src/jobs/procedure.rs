@@ -59,8 +59,6 @@ fn estimate_tokens(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(2)
 }
 
-// One planning snapshot, metadata only. Text is decoded only for a selected,
-// not-yet-reviewed cohort; unrelated surfaces are never deserialized here.
 type ReviewSurface<'a> = (&'a evertrace_domain::evidence::EvidenceSurface, u64);
 type ReviewTaskKey = (String, Option<String>, String);
 
@@ -159,8 +157,6 @@ impl<'a> ReviewInputs<'a> {
             rows.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
             rows.truncate(16);
         }
-        // Only admitted message metadata expands a taskless source cohort;
-        // tool/Stop records do not become automatic method-review triggers.
         for (instance, revision, observation) in source::review_sources(snapshot)? {
             let key = (instance, revision);
             if let Some(surface) = result.observations.get(observation.as_str()) {
@@ -202,7 +198,6 @@ fn select_input<'a>(
             worktree_id,
         } => (repository_id.to_string(), Some(worktree_id.to_string())),
         ProcedureScope::Repository { repository_id } => (repository_id.to_string(), None),
-        // A Global support-read closure is not implemented by this worker.
         ProcedureScope::Global => return Err(SemanticServiceError::InvalidInput),
     };
     if !matches!(
@@ -381,9 +376,6 @@ fn input(
     })
 }
 
-// A manual same-body acceptance records another audited proposal but does not
-// create a Procedure revision. Its base is the accepted target itself; only
-// revision-creating acceptances anchor subsequent reviews of that revision.
 fn accepted_procedure_origin(
     proposal: &RevisionProposal,
 ) -> Option<(evertrace_domain::ids::ProcedureId, RevisionId)> {
@@ -579,8 +571,6 @@ pub(crate) fn jobs(
             ));
         }
     }
-    // Durable job IDs supply fairness: unserved targets, then least recently
-    // reviewed targets. Fresh facts for an early target cannot starve the tail.
     candidates.sort_by_key(|(proposal, existing)| {
         (
             last_review
@@ -859,9 +849,6 @@ pub(crate) async fn readable_revisions(
     .await
 }
 
-/// Evaluate method proposals from a named finite closure.  The full snapshot
-/// wrapper remains for its existing consumers; normal Search supplies the
-/// exact proposal/source/scope rows this reducer needs.
 pub(crate) async fn readable_revisions_from_rows(
     writer: &crate::WriterHandle,
     all_rows: &[evertrace_store::ObjectRow],
@@ -1049,8 +1036,6 @@ pub(crate) async fn readable_revisions_from_rows(
 }
 
 pub(crate) fn needs_model(input: &Input) -> bool {
-    // A single unchanged observation supplies no distinct material to reconcile.
-    // Missing/unknown evidence is a durable no-op, not a periodic model trigger.
     input.evidence.len() > 1 && !input.duplicate
 }
 
@@ -1555,7 +1540,7 @@ mod tests {
 
     #[test]
     fn estimate_tokens_handles_utf8_cjk_without_byte_inflation() {
-        let chinese = "中文测试".repeat(750); // 9000 UTF-8 bytes, 3000 chars
+        let chinese = "中文测试".repeat(750);
         assert_eq!(chinese.len(), 9000);
         assert!(estimate_tokens(&chinese) < 2000);
     }

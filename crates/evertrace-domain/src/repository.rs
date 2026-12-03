@@ -11,7 +11,6 @@ use crate::ids::{
 mod recovery;
 pub use recovery::*;
 
-/// Canonical porcelain-v2 bytes; shared by the probe and independent contract admission.
 pub const TRACKED_DIFF_DIGEST_TAG: &str = "worktree_tracked_diff_v1";
 
 const MAX_LOCATOR_BYTES: usize = 4096;
@@ -279,10 +278,6 @@ impl RepositoryInstance {
             valid_ref(reference)?;
         }
         require_unique(&self.identity_evidence_refs)?;
-        // Identity is only ever persisted once established: the common dir,
-        // its filesystem identity, the object format and at least one
-        // identity evidence ref are unconditionally required. Unavailable
-        // probes produce no instance at all.
         if self.git_common_dir_path.is_none()
             || self.common_dir_filesystem.is_none()
             || self.object_format.is_none()
@@ -672,9 +667,6 @@ fn valid_digest(value: &str) -> Result<(), RepositoryError> {
     Ok(())
 }
 
-/// Persisted remote identity is a closed fingerprint format:
-/// `s11-remote-fp-v1:` followed by 64 lowercase hex chars. No locator text,
-/// host, username or file path is ever stored.
 fn valid_remote_fingerprint(value: &str) -> Result<(), RepositoryError> {
     let Some(hex_digits) = value.strip_prefix(REMOTE_FINGERPRINT_PREFIX) else {
         return Err(RepositoryError::InvalidIdentity);
@@ -837,19 +829,14 @@ mod tests {
     fn remote_fingerprints_are_a_closed_hashed_format() {
         let mut value = repository();
         assert_eq!(value.validate(), Ok(()));
-        // Wrong prefix.
         value.remote_fingerprints = vec![format!("s11-remote-fp-v0:{}", "ab".repeat(32))];
         assert_eq!(value.validate(), Err(RepositoryError::InvalidIdentity));
-        // Raw locators are never a valid fingerprint.
         value.remote_fingerprints = vec!["https://example.com/org/repo.git".into()];
         assert_eq!(value.validate(), Err(RepositoryError::InvalidIdentity));
-        // Wrong length.
         value.remote_fingerprints = vec![format!("{REMOTE_FINGERPRINT_PREFIX}{}", "ab".repeat(31))];
         assert_eq!(value.validate(), Err(RepositoryError::InvalidIdentity));
-        // Uppercase hex is rejected.
         value.remote_fingerprints = vec![format!("{REMOTE_FINGERPRINT_PREFIX}{}", "AB".repeat(32))];
         assert_eq!(value.validate(), Err(RepositoryError::InvalidIdentity));
-        // Non-hex is rejected.
         value.remote_fingerprints = vec![format!("{REMOTE_FINGERPRINT_PREFIX}{}", "gh".repeat(32))];
         assert_eq!(value.validate(), Err(RepositoryError::InvalidIdentity));
         value.remote_fingerprints = vec![fingerprint()];

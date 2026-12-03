@@ -81,7 +81,6 @@ pub struct SourceObservationS11Facts {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceObservationGuardInput {
     pub selector: SourceObservationGuardSelector,
-    /// Both canonical and legacy keys are present, including explicit None.
     pub source_slots: BTreeMap<String, Option<SessionImportCurrent>>,
     pub source_progress: Vec<SourceObservationProgress>,
     pub target_revision_has_facts: bool,
@@ -427,8 +426,6 @@ impl SessionImportCurrent {
                     .prospective_origin
                     .as_ref()
                     .is_some_and(|origin| !origin.closed && origin.record_start.is_some());
-                // Completed/partial archival progress survives loss of the
-                // live route. It is not permission to queue or read new bytes.
                 let archived_prospective_progress = self.metadata.prospective_origin.is_some()
                     && matches!(
                         self.body_state,

@@ -276,7 +276,6 @@ impl ActivityToken {
             if self.observed_phase_kind != Some(declared.phase_kind) {
                 return Err(DetectorError::Ineligible);
             }
-            // A changed target or entry condition is a proposal, not evidence that the old Phase finished.
             self.declared_contract_changed = (declared.phase_kind != PhaseKind::Unknown
                 && declared.phase_kind != current.phase_kind)
                 || !current.same_content(declared);

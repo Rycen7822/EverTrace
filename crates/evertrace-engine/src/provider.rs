@@ -614,8 +614,6 @@ impl SemanticProvider {
         if candidates.len() > 1 {
             candidates.clear();
         }
-        // A malformed optional seed is separable from the closed summary.
-        // Never persist the rejected JSON as a candidate or pending work.
         candidates.retain(|candidate| {
             serde_json::from_value::<ProviderSemanticCandidate>(candidate.clone()).is_ok()
         });
@@ -786,7 +784,6 @@ relative to strategy_base_revision when present, otherwise the full declared str
             return Err(ProviderError::RequestOversize);
         }
         let _permit = self.concurrency.acquire().await;
-        // A source permission may have changed while waiting for the shared slot.
         admission().await?;
         let request = self.client.post(&self.endpoint);
         let request = match self.protocol {
@@ -848,7 +845,7 @@ fn response_content(
             let mut text = String::new();
             for item in items {
                 match item["type"].as_str() {
-                    Some("reasoning") => continue, // Never expose or persist reasoning blocks.
+                    Some("reasoning") => continue,
                     Some("message")
                         if item["role"] == "assistant" && item["status"] == "completed" =>
                     {

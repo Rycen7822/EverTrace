@@ -1,7 +1,5 @@
-//! Point/window reads of published compiler output, never a rebuild or journal asset.
 use super::*;
 
-/// Published compiler records are not journal assets or independent revisions.
 #[derive(Clone, Debug)]
 enum CompiledProjectionData {
     Wiki(evertrace_domain::semantic::WikiProjection),
@@ -157,7 +155,6 @@ impl StoreState {
                     next_offset = Some(position);
                 }
             }
-            // Cursors address the published slots, even when a Core Atom is no longer current.
             position = position.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
             Ok(())
         };
@@ -253,7 +250,6 @@ impl StoreState {
                             context.complete = false;
                             continue;
                         };
-                        // Do not show the superseded Atom or treat its successor as a member.
                         let current = current.revision_id == member.atom_revision_id
                             && current.lifecycle_status == AtomLifecycleStatus::Active;
                         visit(current.then_some(CompiledSourceReference {
@@ -329,7 +325,6 @@ impl StoreState {
                 }
                 match self.compiled_scope_includes(&value, &scope, *selection, *include_global) {
                     Some(true) => {
-                        // The directory has not authorized the published input cohort.
                         metadata.source_count = None;
                         metadata.render_identity = None;
                         page.items.push(metadata);

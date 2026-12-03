@@ -61,8 +61,6 @@ pub enum AdminSessionAction {
     Revoke,
 }
 
-/// `Usage` renders the full command list; the named rejections tell a caller of
-/// the retired subcommand grammar which exact top-level mode replaced it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ParseError {
     Usage,
@@ -198,8 +196,6 @@ impl Args {
     }
 }
 
-/// A path value never absorbs a top-level mode token, so `--restore --web` is an
-/// argument error rather than a backup path. Non-UTF-8 paths stay byte-exact.
 fn argument_path(values: &mut impl Iterator<Item = OsString>) -> Result<PathBuf, ParseError> {
     let value = values.next().ok_or(ParseError::Usage)?;
     if value.as_encoded_bytes().starts_with(b"--") {

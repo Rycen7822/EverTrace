@@ -1,5 +1,3 @@
-//! One bounded checkpoint of the durable Codex session import job.
-
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -251,7 +249,6 @@ impl SessionImportWorker {
                     completed: false,
                 });
             };
-            // An already-terminal job is never handed off twice.
             if context
                 .job
                 .as_ref()
@@ -356,8 +353,6 @@ impl SessionImportWorker {
         let mut records = Vec::new();
         let mut eof = false;
         let deadline = Instant::now() + budget.max_work_time;
-        // The body turn is consumed only after the fresh claim succeeds and
-        // immediately before the first source-body read attempt.
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
         while consumed < budget.max_bytes
@@ -573,7 +568,6 @@ impl SessionImportWorker {
                 break;
             }
             let session_id = context.current.source_key();
-            // Rotate past actual attempts, including prefix-only work units.
             *self.next_session.lock().await = Some(session_id.clone());
             let budget = SessionImportBudget {
                 max_bytes: budget.max_bytes.min(remaining_bytes),
@@ -671,8 +665,6 @@ impl SessionImportWorker {
         mut background: tokio::sync::watch::Receiver<u64>,
         lease: &ClaimedImportLease,
     ) -> Result<(), SessionImportError> {
-        // The watch is only a wakeup. Keep the exact committed evidence, not
-        // the old context's repository views, across projection synchronization.
         let (frontier, watermark) = loop {
             let _ = *background.borrow_and_update();
             let context = self.context(&expected.source_key()).await?;
@@ -716,9 +708,6 @@ impl SessionImportWorker {
         {
             return Err(SessionImportError::Changed);
         }
-        // This read-only check revalidates approval, purge, current repository
-        // trust, the host root and exact file identity; no metadata discovery
-        // or second preflight command belongs in the completion handoff.
         let (root, fresh_relative, fresh_identity) = self.authorized_source(
             &report,
             &checked,
@@ -805,8 +794,6 @@ impl SessionImportWorker {
                 .await
                 .map_err(|_| SessionImportError::Unavailable)?;
             if current.hash() != self.runtime.effective_config_hash {
-                // A later session in the batch is a new claim, not permission
-                // to keep using the earlier session's configuration.
                 return Err(SessionImportError::Unavailable);
             }
         }
@@ -1138,8 +1125,6 @@ impl SessionImportWorker {
         if matches.next().is_some() {
             return Err(SessionImportError::Changed);
         }
-        // Growth may be a normal append since the last catalog refresh; defer
-        // reading until refresh and the existing protected-prefix proof.
         if identity.size > current.metadata.file_size {
             return Err(SessionImportError::Unavailable);
         }
@@ -1160,8 +1145,6 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
     let current = &context.current;
     let watermark = context.watermark.as_ref();
     if let Some(origin) = current.metadata.prospective_origin.as_ref() {
-        // Closing future admission does not revoke independent historical
-        // permission. Preflight and each record's import_scope still apply.
         let Some(fence) = origin.record_start else {
             return Ok(Vec::new());
         };
@@ -1406,7 +1389,6 @@ struct ResponseMetadata {
     _client_authored: bool,
     #[serde(rename = "fallback_token_limit_override")]
     _fallback_token_limit_override: Option<usize>,
-    // Observed native archive metadata never supplies binding or read authority.
     #[serde(rename = "retained_source")]
     _retained_source: Option<serde::de::IgnoredAny>,
     #[serde(rename = "user_input_order")]

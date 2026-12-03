@@ -1,7 +1,3 @@
-//! Concurrent WAL + shared StoreState read operations on `StoreReadHandle`.
-//! These bypass the single-writer actor channel completely while remaining
-//! fenced behind `StoreReadHandle`'s maintenance/backup quiesce barrier.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::AtomicBool},

@@ -1,5 +1,3 @@
-//! Relation and search projection derivation over a validated object snapshot.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -473,7 +471,6 @@ fn derive_l0002_projection_rows_inner(
             super::derive::closed_episode_search_row(row, &episode, &digests, is_current)?;
         exact_rows.insert(candidate.row_id.clone(), candidate);
     }
-    // The relation builders omit missing endpoints without rewriting immutable facts.
     let relation_atoms = all_values(&atoms);
     let mut relations = BTreeSet::new();
     add_physical(

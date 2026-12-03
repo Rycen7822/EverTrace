@@ -1,4 +1,3 @@
-//! Bounded kernel data reads. No presentation, diagnostics or background work.
 use super::EngineService;
 use evertrace_domain::{
     error::ErrorCode,
@@ -61,7 +60,6 @@ async fn read_job_result(
             let Ok(report) = report else {
                 return Ok(ResultKind::Unavailable);
             };
-            // The summary excludes per-file CAS identities.
             let summary = serde_json::json!({
                 "examined_files": report.examined_files, "marked_candidates": report.marked_candidates,
                 "deleted_count": report.deleted_count(), "deleted_bytes": report.deleted_bytes(),
@@ -76,7 +74,6 @@ async fn read_job_result(
         .map_err(|_| crate::WriterActorError::Store)
 }
 
-/// Canonical read-only source/repository assessment, shared with existing detail/export readers.
 pub(super) async fn check_source_access(
     writer: &crate::WriterHandle,
     report: Option<&evertrace_codex::CodexCapabilities>,
@@ -88,7 +85,6 @@ pub(super) async fn check_source_access(
     crate::search::detail::check_source_access(writer, &authority, all_rows, rows, deadline).await
 }
 
-/// A storage byte window, not the Python title/excerpt policy. Preserve scalar types and array positions.
 fn stored_value_window(
     value: serde_json::Value,
     remaining: &mut usize,
@@ -156,7 +152,6 @@ fn stored_value_window(
                     complete = false;
                     break;
                 };
-                // Share bytes across stored sibling fields; a long string must not hide every later field.
                 let allocation = available / (length - index);
                 let mut unused = allocation;
                 let Some((value, full)) = stored_value_window(value, &mut unused) else {
@@ -182,7 +177,6 @@ fn bounded_stored_fields(
     fields: serde_json::Value,
 ) -> Result<(serde_json::Value, Vec<String>), ErrorCode> {
     let limit = usize::from(evertrace_domain::query::HUMAN_CONTENT_LIMIT);
-    // Probe exact encoding with a fixed-size buffer, never a full allocation of an oversized value.
     let mut encoded = vec![0_u8; limit];
     if serde_json::to_writer(std::io::Cursor::new(encoded.as_mut_slice()), &fields).is_ok() {
         return Ok((fields, Vec::new()));
@@ -270,7 +264,6 @@ pub(super) async fn fields_access(
     fields_scope_access(writer, context, report, deadline).await
 }
 
-// Explicit source audit keeps retained evidence; ordinary derived reads still honor suppression.
 async fn source_fields_access(
     writer: &crate::WriterHandle,
     context: &evertrace_store::projections::StoredFieldsContext,
@@ -306,8 +299,6 @@ async fn fields_scope_access(
     } else {
         root
     };
-    // Project only authorization coordinates; canonical rows, sources and suppression/coherence remain intact.
-    // Work/correction reads inherit their actual member scopes, not structural Tasks' unrelated siblings.
     let scope_rows = context
         .rows
         .iter()
@@ -444,7 +435,6 @@ fn utf8_window(
     })
 }
 
-/// Serialize a single selected Domain record without allocating its complete JSON representation.
 struct RecordWindowWriter<'a> {
     start: u64,
     end: u64,
@@ -535,7 +525,6 @@ fn semantic_record<T: serde::Serialize>(
     )))
 }
 
-/// Only the selected revision supplies a CAS coordinate; external references are never opened.
 fn artifact_record(
     value: &evertrace_domain::work::WorkArtifact,
     rows: &[ObjectRow],
@@ -587,7 +576,6 @@ fn artifact_record(
                 return Err(ErrorCode::StoreCorrupt);
             };
             if expected.strip_prefix("cas:") == Some(receipt.cas_ref.as_str()) {
-                // A broken matching source proof must not fall back to a less restrictive blob read.
                 evertrace_capture::cas::SourceArchiveVerifier::new(&receipt, &observation)
                     .map_err(|_| ErrorCode::StoreCorrupt)?;
                 if source_pair.is_none() {
@@ -1435,7 +1423,6 @@ impl EngineService {
         let mut found_after = after.is_none();
         let mut count = 0_u64;
         let needle = query.name.to_lowercase();
-        // This normalization is only a Native full-domain name predicate, not a directory label.
         let matches_name = |value: &str| {
             value.to_lowercase().contains(&needle)
                 || value
@@ -1546,7 +1533,6 @@ impl EngineService {
                         record.lifecycle = Some(task.lifecycle.as_str().into());
                         record.goal_state = S::Unavailable;
                         if candidate.sources_complete {
-                            // Consume this bounded cohort instead of cloning its metadata/payload buffers.
                             let mut all = std::collections::BTreeMap::new();
                             let mut selected = std::collections::BTreeSet::new();
                             selected.insert(candidate.row.row_id.clone());
@@ -1625,7 +1611,6 @@ impl EngineService {
             page.records.truncate(usize::from(limit));
             page.next = page.records.last().map(|row| row.stable_key.clone());
         }
-        // Unknown protected names must not become an exact zero or a keyword-presence oracle.
         page.matching_count = (needle.is_empty() || page.names_complete).then_some(count);
         Ok(O::Page(Box::new(page)))
     }
@@ -1728,7 +1713,6 @@ impl EngineService {
             },
         };
         let member_cursor = after.and_then(|key| key.strip_prefix(TASK_MEMBER_CURSOR_PREFIX));
-        // The detail reader supplies a canonical row key. Don't preflight unrelated exact revisions.
         let task_key = reference.stable_key.parse::<TaskId>().is_ok()
             || reference
                 .stable_key
@@ -1828,7 +1812,6 @@ impl EngineService {
                         record.metadata = None;
                     }
                 }
-                // Resolved historical endpoints are not declared coordinates of the selected record.
                 if page.records.iter().any(|record| {
                     record.content_state != S::Ready
                         && match source_kind {
@@ -2543,7 +2526,6 @@ impl EngineService {
                     );
                 }
             }
-            // Counts and membership are fixed at batch.state, including across current-source assessments.
             if batch
                 .items
                 .iter()
@@ -3002,7 +2984,6 @@ impl CompiledProjectionReader {
             }
         }
         let title_readable = entries.iter().any(|entry| !entry.contextual);
-        // Only this window was authorized. A compiler count or a partially opened view is not a readable total.
         let matching_count = (from_start && complete && context.next_offset.is_none())
             .then_some(entries.len() as u64);
         let metadata = context.metadata.map(|mut value| {

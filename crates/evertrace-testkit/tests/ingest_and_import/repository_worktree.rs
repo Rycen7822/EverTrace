@@ -1,6 +1,3 @@
-//! S11 Repository/Worktree identity, snapshot, transition and integration
-//! proofs against real Git repositories on a real filesystem.
-
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -115,8 +112,6 @@ fn enter_reopen() -> GitReopenGate {
     GitReopenGate
 }
 
-// Git fixture helpers (the only place tests may mutate Git state)
-
 fn git(dir: &Path, args: &[&str]) -> String {
     let _child_gate = enter_git_child();
     let output = Command::new("git")
@@ -205,8 +200,6 @@ fn commit_file(dir: &Path, name: &str, content: &str) -> String {
 fn head_oid(dir: &Path) -> GitOid {
     GitOid::parse(&git(dir, &["rev-parse", "HEAD"])).unwrap()
 }
-
-// Store/probe harness: project -> view -> probe -> resolve -> commit
 
 struct Refresh {
     resolution: RepositoryResolution,
@@ -301,9 +294,6 @@ impl Harness {
         }
     }
 
-    /// Source-start boundary refresh with explicit source references and an
-    /// explicit instant, committed through the same frontier gate as every
-    /// other harness refresh.
     async fn refresh_source_start(
         &mut self,
         path: &Path,
@@ -340,7 +330,6 @@ impl Harness {
         }
     }
 
-    /// The same factory without committing, for fail-closed cases.
     async fn source_start_result(
         &mut self,
         path: &Path,
@@ -401,8 +390,6 @@ fn only_repository(view: &RepositoryCurrentView) -> &RepositoryInstance {
     view.repositories.values().next().unwrap()
 }
 
-/// Historical HEAD OIDs from the current view, handed to the probe so
-/// continuity can be proven by positive ancestry evidence.
 fn known_head_oids(view: &RepositoryCurrentView) -> Vec<GitOid> {
     view.snapshots
         .values()
@@ -446,8 +433,6 @@ fn current_snapshot_id(
     id
 }
 
-// Identity tests
-
 #[tokio::test]
 async fn repository_move_keeps_identity_and_extends_path_history() {
     let mut harness = Harness::open().await;
@@ -487,7 +472,6 @@ async fn repository_move_keeps_identity_and_extends_path_history() {
             )
     );
 
-    // The main worktree keeps its instance id across the move.
     let worktree_after = view.worktrees.get(&worktree.worktree_instance_id).unwrap();
     assert_eq!(view.worktrees.len(), 1);
     assert_eq!(worktree_after.worktree_revision, 2);
@@ -508,7 +492,6 @@ async fn repository_move_keeps_identity_and_extends_path_history() {
             )
     );
 
-    // A no-op probe after the move produces no further payloads.
     let quiet = harness.refresh(&canonical(&after)).await;
     assert_eq!(quiet.resolution.kind, Some(ResolutionKind::NoDelta));
     assert!(quiet.command.is_none());
@@ -522,7 +505,6 @@ async fn copies_reclones_and_reinit_create_new_repository_instances() {
     harness.refresh(&canonical(&origin)).await;
     let origin_id = only_repository(&harness.view().await).repository_id;
 
-    // `cp -a` copy: derived_from lineage only, never the same instance.
     let copied = harness.path("copied");
     let status = Command::new("cp")
         .arg("-a")
@@ -556,7 +538,6 @@ async fn copies_reclones_and_reinit_create_new_repository_instances() {
             )
     );
 
-    // `git clone file://`: new instance, remote fingerprint recorded.
     let cloned = harness.path("cloned");
     git(
         harness.temp.path(),
@@ -645,7 +626,6 @@ async fn linked_worktree_move_prune_and_recreate_follow_identity_rules() {
         linked_id
     );
 
-    // `git worktree move`: same instance, path history extended.
     git(
         &repo,
         &[
@@ -681,14 +661,12 @@ async fn linked_worktree_move_prune_and_recreate_follow_identity_rules() {
                 && transition.from_worktree_instance_id == linked_id)
     );
 
-    // rm -rf makes the entry prunable: missing, not removed.
     std::fs::remove_dir_all(&linked2).unwrap();
     harness.refresh(&repo).await;
     let view = harness.view().await;
     let linked_missing = view.worktrees.get(&linked_id).unwrap();
     assert_eq!(linked_missing.lifecycle, WorktreeLifecycle::Missing);
 
-    // prune terminates the instance for good.
     git(&repo, &["worktree", "prune"]);
     harness.refresh(&repo).await;
     let view = harness.view().await;
@@ -697,8 +675,6 @@ async fn linked_worktree_move_prune_and_recreate_follow_identity_rules() {
     assert!(linked_pruned.terminal_event_ref.is_some());
     assert!(linked_pruned.current_path.is_none());
 
-    // Re-adding at the same path creates a new instance linked only by
-    // recreated_from.
     git(
         &repo,
         &[
@@ -746,7 +722,6 @@ async fn branch_switch_detach_and_commit_only_create_snapshots_and_transitions()
     let worktree_id = main_worktree(&view, repository_id).worktree_instance_id;
     let first_snapshot = current_snapshot_id(&view, main_worktree(&view, repository_id));
 
-    // Branch switch.
     git(&repo, &["checkout", "-q", "-b", "topic"]);
     let switched = harness.refresh(&repo).await;
     assert!(
@@ -760,7 +735,6 @@ async fn branch_switch_detach_and_commit_only_create_snapshots_and_transitions()
             )
     );
 
-    // Detach.
     git(&repo, &["checkout", "-q", "--detach"]);
     let detached = harness.refresh(&repo).await;
     assert!(
@@ -781,7 +755,6 @@ async fn branch_switch_detach_and_commit_only_create_snapshots_and_transitions()
     assert!(snapshot.detached_head);
     assert!(snapshot.branch_ref.is_none());
 
-    // Commit while detached: head advanced.
     commit_file(&repo, "b.txt", "b");
     let committed = harness.refresh(&repo).await;
     assert!(
@@ -792,7 +765,6 @@ async fn branch_switch_detach_and_commit_only_create_snapshots_and_transitions()
             .any(|transition| transition.kind == TransitionKind::HeadAdvanced)
     );
 
-    // Merge in progress: git_operation is snapshot state, not a transition.
     git(&repo, &["checkout", "-q", "-b", "other", &base]);
     commit_file(&repo, "a.txt", "other");
     git(&repo, &["checkout", "-q", "main"]);
@@ -828,7 +800,6 @@ async fn branch_switch_detach_and_commit_only_create_snapshots_and_transitions()
         .unwrap();
     assert_eq!(snapshot.git_operation, GitOperation::Merge);
 
-    // Identity never changed across all of the above.
     assert_eq!(view.repositories.len(), 1);
     assert_eq!(view.worktrees.len(), 1);
     assert_eq!(
@@ -836,8 +807,6 @@ async fn branch_switch_detach_and_commit_only_create_snapshots_and_transitions()
         WorktreeLifecycle::Active
     );
 }
-
-// Lifecycle safety and degraded evidence
 
 #[tokio::test]
 async fn missing_is_not_removed_and_terminal_worktrees_never_revive() {
@@ -862,7 +831,6 @@ async fn missing_is_not_removed_and_terminal_worktrees_never_revive() {
         .unwrap()
         .worktree_instance_id;
 
-    // Directly probing the deleted path: missing, never removed.
     std::fs::remove_dir_all(&linked).unwrap();
     let missing = harness.refresh(&linked).await;
     assert!(
@@ -878,7 +846,6 @@ async fn missing_is_not_removed_and_terminal_worktrees_never_revive() {
     assert!(worktree.terminal_event_ref.is_none());
     assert!(worktree.current_path.is_some());
 
-    // Confirmed admin-record removal terminates the instance.
     git(&repo, &["worktree", "prune"]);
     harness.refresh(&repo).await;
     let view = harness.view().await;
@@ -887,8 +854,6 @@ async fn missing_is_not_removed_and_terminal_worktrees_never_revive() {
     assert!(worktree.terminal_event_ref.is_some());
     assert!(worktree.current_path.is_none());
 
-    // A hand-crafted revival payload is rejected twice: the lifecycle closure
-    // rejects the successor, and no journal row is appended.
     let terminal = worktree.clone();
     let mut revival = terminal.clone();
     revival.worktree_revision = terminal.worktree_revision + 1;
@@ -932,7 +897,6 @@ async fn unborn_empty_repository_resolves_create_then_no_delta_across_restart() 
     git(&repo, &["init", "-q", "-b", "main"]);
     let repo = canonical(&repo);
 
-    // First refresh establishes the instance on an unborn HEAD.
     let first = harness.refresh(&repo).await;
     assert_eq!(first.resolution.kind, Some(ResolutionKind::Create));
     let view = harness.view().await;
@@ -945,8 +909,6 @@ async fn unborn_empty_repository_resolves_create_then_no_delta_across_restart() 
     assert!(snapshot.head_oid.is_none());
     assert_eq!(snapshot.branch_ref.as_deref(), Some("refs/heads/main"));
 
-    // Second refresh: narrow unborn continuity selects the same instance and
-    // is a stable no-delta — no new objects, frontier untouched.
     let frontier = view.frontier;
     let second = harness.refresh(&repo).await;
     assert_eq!(second.resolution.kind, Some(ResolutionKind::NoDelta));
@@ -957,7 +919,6 @@ async fn unborn_empty_repository_resolves_create_then_no_delta_across_restart() 
     assert_eq!(view.worktrees.len(), 1);
     assert_eq!(view.snapshots.len(), 1);
 
-    // After a restart the rebuilt view resolves identically.
     let store_root = harness.temp.path().join("store");
     harness.writer = {
         let _reopen_gate = enter_reopen();
@@ -999,7 +960,6 @@ async fn repeated_path_missing_is_idempotent() {
         .unwrap()
         .worktree_instance_id;
 
-    // First absence: missing successor, exactly once.
     std::fs::remove_dir_all(&linked).unwrap();
     let first = harness.refresh(&linked).await;
     assert_eq!(first.resolution.kind, Some(ResolutionKind::Successor));
@@ -1019,8 +979,6 @@ async fn repeated_path_missing_is_idempotent() {
     let object_rows = harness.writer.object_rows().await.unwrap().len();
     let frontier = view.frontier;
 
-    // Repeated absence is not a new fact: no revision, no second transition,
-    // journal, objects and frontier all stay put.
     let second = harness.refresh(&linked).await;
     assert_eq!(second.resolution.kind, Some(ResolutionKind::NoDelta));
     assert!(second.command.is_none());
@@ -1069,14 +1027,12 @@ async fn unavailable_probes_yield_path_hint_without_objects() {
         assert!(!hint.evidence_refs.is_empty());
     }
 
-    // Non-Git directory.
     let plain = harness.path("plain");
     std::fs::create_dir_all(&plain).unwrap();
     let plain = canonical(&plain);
     let nongit = harness.refresh(&plain).await;
     assert_path_hint_without_objects(&nongit, &plain, ProbeUnavailableReason::NonGit);
 
-    // Corrupt admin metadata.
     let corrupt = harness.path("corrupt");
     init_repo(&corrupt);
     let corrupt = canonical(&corrupt);
@@ -1088,7 +1044,6 @@ async fn unavailable_probes_yield_path_hint_without_objects() {
         ProbeUnavailableReason::CorruptAdminMetadata,
     );
 
-    // Trust denied: no Git process is spawned at all.
     let untrusted = harness.path("untrusted");
     init_repo(&untrusted);
     let untrusted = canonical(&untrusted);
@@ -1102,8 +1057,6 @@ async fn unavailable_probes_yield_path_hint_without_objects() {
         .await;
     assert_path_hint_without_objects(&denied, &untrusted, ProbeUnavailableReason::TrustDenied);
 
-    // Permission denied (or an equivalent git-level refusal) never fabricates
-    // identity either.
     let denied_path = harness.path("denied");
     init_repo(&denied_path);
     let denied_path = canonical(&denied_path);
@@ -1126,7 +1079,6 @@ async fn unavailable_probes_yield_path_hint_without_objects() {
     assert_eq!(hint.path, denied_path.to_string_lossy().as_ref());
     assert_eq!(hint.reason, ProbeUnavailableReason::PermissionDenied);
 
-    // Re-probing the same path with the same reason still records nothing.
     let again = harness.refresh(&plain).await;
     assert_path_hint_without_objects(&again, &plain, ProbeUnavailableReason::NonGit);
 
@@ -1157,7 +1109,6 @@ async fn snapshot_capture_status_tracks_completeness() {
     assert_eq!(snapshot.capture_status, SnapshotCaptureStatus::Complete);
     assert!(snapshot.omission_reasons.is_empty());
 
-    // Partial: untracked manifest exceeds the probe budget.
     std::fs::write(repo.join("untracked-a"), "a").unwrap();
     std::fs::write(repo.join("untracked-b"), "b").unwrap();
     let limits = ProbeLimits {
@@ -1181,8 +1132,6 @@ async fn snapshot_capture_status_tracks_completeness() {
             .any(|omission| omission.reason == ProbeUnavailableReason::OutputLimitExceeded)
     );
 
-    // Unavailable: corrupt admin metadata on a known worktree records no
-    // object at all; the current-snapshot pointer stays untouched.
     let pointer_before = worktree.current_snapshot_id.unwrap();
     let snapshots_before = view.snapshots.len();
     std::fs::write(repo.join(".git/HEAD"), "not-a-ref\n").unwrap();
@@ -1204,8 +1153,6 @@ async fn snapshot_capture_status_tracks_completeness() {
             .all(|snapshot| snapshot.capture_status != SnapshotCaptureStatus::Unavailable)
     );
 }
-
-// Source-start boundary tests
 
 fn assert_source_closure(
     view: &RepositoryCurrentView,
@@ -1247,7 +1194,6 @@ async fn source_start_boundary_closes_established_repository_and_stays_no_delta(
     let repo = harness.path("repo");
     init_repo(&repo);
     let repo = canonical(&repo);
-    // Ordinary registration first: identity setup never uses the factory.
     let create = harness.refresh(&repo).await;
     assert_eq!(create.resolution.kind, Some(ResolutionKind::Create));
     let view = harness.view().await;
@@ -1258,10 +1204,6 @@ async fn source_start_boundary_closes_established_repository_and_stays_no_delta(
     let before_snapshots = view.snapshots.len();
     let before_transitions = view.transitions.len();
 
-    // A second source start on the already-established repository: a plain
-    // NoDelta identity still records exactly one boundary snapshot, one
-    // worktree successor and the source-linked singleton path observation, and
-    // fabricates no transition.
     let source = "session-rollout:source-start-1:source-start-1".to_owned();
     let boundary = 1_000_000;
     let retained_evidence = source_start_evidence(
@@ -1309,8 +1251,6 @@ async fn source_start_boundary_closes_established_repository_and_stays_no_delta(
     );
     let frontier_after = view.frontier;
 
-    // Exact retry of the same source references and instant: no object, no
-    // frontier growth, the durable closure is reused.
     let retry = harness
         .refresh_source_start(&repo, std::slice::from_ref(&source), boundary)
         .await;
@@ -1325,7 +1265,6 @@ async fn source_start_boundary_closes_established_repository_and_stays_no_delta(
         boundary
     );
 
-    // Restart: the rebuilt view still resolves the retry as NoDelta.
     let store_root = harness.temp.path().join("store");
     harness.writer = {
         let _reopen_gate = enter_reopen();
@@ -1339,8 +1278,6 @@ async fn source_start_boundary_closes_established_repository_and_stays_no_delta(
     assert!(restart.command.is_none());
     assert_eq!(harness.view().await.frontier, frontier_after);
 
-    // Lost-ACK: resubmitting the already constructed command is deduplicated
-    // by command id and adds nothing.
     let command = start.command.clone().unwrap();
     harness
         .writer
@@ -1351,15 +1288,11 @@ async fn source_start_boundary_closes_established_repository_and_stays_no_delta(
     assert_eq!(view.frontier, frontier_after);
     assert_eq!(view.snapshots.len(), before_snapshots + 1);
 
-    // The ordinary resolver keeps its exact behaviour: the same input stays a
-    // zero-object NoDelta and never creates a source boundary.
     let ordinary = harness.refresh(&repo).await;
     assert_eq!(ordinary.resolution.kind, Some(ResolutionKind::NoDelta));
     assert!(ordinary.command.is_none());
     assert_eq!(harness.view().await.frontier, frontier_after);
 
-    // Replaying original evidence after a newer physical state must neither
-    // roll back the current pointer nor append an in-call duplicate snapshot.
     commit_file(&repo, "newer.txt", "newer");
     let newer_source = "session-rollout:source-start-newer:source-start-newer".to_owned();
     harness
@@ -1404,7 +1337,6 @@ async fn source_start_boundary_fails_closed_on_contradiction_unavailable_and_old
     let revision = main_worktree(&view, only_repository(&view).repository_id).worktree_revision;
     let head = head_oid(&repo);
 
-    // The same boundary instant with a different HEAD is contradictory.
     commit_file(&repo, "b.txt", "b");
     assert_ne!(head_oid(&repo), head);
     let contradiction = harness
@@ -1417,8 +1349,6 @@ async fn source_start_boundary_fails_closed_on_contradiction_unavailable_and_old
         .await;
     assert_eq!(contradiction, Err(RepositoryResolveError::InvalidEvidence));
 
-    // Trust denied never closes, even though the ordinary resolver reports
-    // NoDelta for the already known worktree.
     let denied = harness
         .source_start_result(
             &repo,
@@ -1429,7 +1359,6 @@ async fn source_start_boundary_fails_closed_on_contradiction_unavailable_and_old
         .await;
     assert_eq!(denied, Err(RepositoryResolveError::InsufficientEvidence));
 
-    // A late fact older than the recorded revision must not roll it back.
     let old = "session-rollout:source-start-old:source-start-old".to_owned();
     let older = harness
         .source_start_result(
@@ -1441,7 +1370,6 @@ async fn source_start_boundary_fails_closed_on_contradiction_unavailable_and_old
         .await;
     assert_eq!(older, Err(RepositoryResolveError::InsufficientEvidence));
 
-    // A missing path is unavailable evidence: fail closed, never a boundary.
     let moved = harness.path("repo-moved-away");
     std::fs::rename(&repo, &moved).unwrap();
     let missing = harness
@@ -1496,8 +1424,6 @@ async fn source_start_boundary_keeps_one_boundary_per_source_and_instant() {
         &head,
     );
 
-    // A different source at the same path and HEAD still gets its own boundary
-    // snapshot and path evidence.
     let b = harness
         .refresh_source_start(&repo, &second_refs, second_at)
         .await;
@@ -1527,8 +1453,6 @@ async fn source_start_boundary_keeps_one_boundary_per_source_and_instant() {
     );
     assert_eq!(worktree_after.current_snapshot_id, Some(b_snapshot));
 
-    // The first source stays closed while the second is current: an exact
-    // retry is still NoDelta and both durable closures stay intact.
     let retry = harness
         .refresh_source_start(&repo, &first_refs, first_at)
         .await;
@@ -1605,7 +1529,6 @@ async fn resolving_identical_evidence_twice_allocates_distinct_fresh_v7_ids() {
     let second = resolve(&view);
     assert_eq!(first.kind, Some(ResolutionKind::Create));
     assert_eq!(second.kind, Some(ResolutionKind::Create));
-    // Identical (view, evidence) input still allocates real random v7 IDs.
     assert_ne!(
         first.repositories[0].repository_id,
         second.repositories[0].repository_id
@@ -1667,7 +1590,6 @@ async fn fresh_v7_ids_carry_their_allocation_time() {
         .unwrap();
     assert_allocated_within_ms(v7_millis!(transition.worktree_transition_id), before, after);
 
-    // Integration events and their transitions also allocate fresh v7 IDs.
     git(
         &repo,
         &[
@@ -1728,8 +1650,6 @@ async fn fresh_v7_ids_carry_their_allocation_time() {
     );
 }
 
-// Continuity requires positive evidence
-
 #[tokio::test]
 async fn ancestry_from_another_repository_does_not_prove_continuity() {
     let mut harness = Harness::open().await;
@@ -1737,8 +1657,6 @@ async fn ancestry_from_another_repository_does_not_prove_continuity() {
     init_repo(&repo_a);
     let repo_a = canonical(&repo_a);
     harness.refresh(&repo_a).await;
-    // B is a clone of A plus its own commit: a different filesystem identity
-    // and a head that is unrelated to A's recorded heads.
     let repo_b = harness.path("repo-b");
     git(
         harness.temp.path(),
@@ -1762,8 +1680,6 @@ async fn ancestry_from_another_repository_does_not_prove_continuity() {
         .clone();
     let b_head = head_oid(&repo_b);
 
-    // Synthetic evidence at A's path whose only ancestry claim comes from
-    // B's head: not A's head, no ref overlap with A, no A ancestor.
     let occurred = harness.tick();
     let refs = vec![format!("probe-evidence-{occurred}")];
     let known_heads = known_head_oids(&view);
@@ -1788,16 +1704,11 @@ async fn ancestry_from_another_repository_does_not_prove_continuity() {
         derived_from_hint: None,
     })
     .unwrap();
-    // Ancestors of another repository instance never prove continuity with
-    // A: the probe is complete and non-positive, so a new instance is
-    // recorded instead of reusing A.
     assert_eq!(resolution.kind, Some(ResolutionKind::Create));
     let replacement = &resolution.repositories[0];
     assert_ne!(replacement.repository_id, instance_a.repository_id);
     assert_eq!(replacement.derived_from, Some(instance_a.repository_id));
 }
-
-// Continuity probe object presence: foreign, negative and damaged
 
 #[tokio::test]
 async fn foreign_known_head_is_a_not_applicable_negative_without_omission() {
@@ -1819,10 +1730,6 @@ async fn foreign_known_head_is_a_not_applicable_negative_without_omission() {
     let view = harness.view().await;
     assert_eq!(view.repositories.len(), 2);
 
-    // Probing B with a view that also records A's head: A's head is not an
-    // object in B at all. `cat-file --batch-check` reports `missing` — a
-    // deterministic not-applicable negative, no omission and no merge-base —
-    // while B's own head still proves its ancestry.
     let occurred = harness.tick();
     let refs = vec![format!("probe-evidence-{occurred}")];
     let known_heads = known_head_oids(&view);
@@ -1840,8 +1747,6 @@ async fn foreign_known_head_is_a_not_applicable_negative_without_omission() {
     assert!(evidence.omissions.is_empty());
     assert_eq!(evidence.head_ancestors, vec![head_oid(&repo_b)]);
 
-    // A routine refresh of B stays a stable no-delta: the foreign head never
-    // turns into an ambiguity.
     let refresh = harness.refresh(&repo_b).await;
     assert_eq!(refresh.resolution.kind, Some(ResolutionKind::NoDelta));
     assert!(refresh.command.is_none());
@@ -1857,8 +1762,6 @@ async fn existing_non_ancestor_known_head_is_legitimate_negative_without_omissio
     let repo = canonical(&repo);
     let main_tip = head_oid(&repo);
     harness.refresh(&repo).await;
-    // A sibling branch tip that exists in this object store but is not an
-    // ancestor of main's HEAD.
     git(&repo, &["checkout", "-q", "-b", "sibling"]);
     commit_file(&repo, "b.txt", "b");
     harness.refresh(&repo).await;
@@ -1879,13 +1782,9 @@ async fn existing_non_ancestor_known_head_is_legitimate_negative_without_omissio
         &known_heads,
     )
     .unwrap();
-    // The sibling tip exists (batch-check: commit) but merge-base exits 1:
-    // a legitimate negative — no omission, and it is not collected.
     assert!(evidence.omissions.is_empty());
     assert_eq!(evidence.head_ancestors, vec![main_tip]);
 
-    // Resolving stays on the established instance: a legal successor
-    // snapshot for the head change, never a new repository.
     let refresh = harness.refresh(&repo).await;
     assert_eq!(refresh.resolution.kind, Some(ResolutionKind::Successor));
     let view = harness.view().await;
@@ -1905,9 +1804,6 @@ async fn damaged_object_store_yields_omission_and_never_a_new_instance() {
     let view = harness.view().await;
     assert_eq!(view.repositories.len(), 1);
 
-    // Damage the object store: HEAD's commit object is deleted while the ref
-    // still resolves, so the parent's presence check passes but merge-base
-    // can no longer run deterministically.
     let head_text = head.as_str();
     let object = repo
         .join(".git/objects")
@@ -1929,15 +1825,11 @@ async fn damaged_object_store_yields_omission_and_never_a_new_instance() {
         &known_heads,
     )
     .unwrap();
-    // Presence passes for the parent; merge-base then exits non-0/1, which
-    // is a ContinuityAncestry omission — never a negative.
     assert!(evidence.omissions.iter().any(|omission| {
         omission.field == ProbeField::ContinuityAncestry
             && omission.reason == ProbeUnavailableReason::CorruptAdminMetadata
     }));
 
-    // The resolver fails closed: ambiguous, zero objects, and the view keeps
-    // exactly the one established instance.
     let refresh = harness.refresh(&repo).await;
     assert_eq!(refresh.resolution.kind, Some(ResolutionKind::Ambiguous));
     assert_eq!(
@@ -1961,9 +1853,6 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
     let view = harness.view().await;
     let established = only_repository(&view).clone();
 
-    // Synthetic probe of the very same admin directory (identical device /
-    // inode and path, same object format) but a completely unrelated history:
-    // no recorded HEAD, no proven ancestor, no ref overlap, no host evidence.
     let occurred = harness.tick();
     let refs = vec![format!("probe-evidence-{occurred}")];
     let known_heads = known_head_oids(&view);
@@ -1992,15 +1881,12 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
         .unwrap()
     };
 
-    // Complete probe, no positive continuity evidence: never reuse the old
-    // instance; record a new one linked by derived_from.
     let resolution = resolve(&evidence);
     assert_eq!(resolution.kind, Some(ResolutionKind::Create));
     let replacement = &resolution.repositories[0];
     assert_ne!(replacement.repository_id, established.repository_id);
     assert_eq!(replacement.derived_from, Some(established.repository_id));
 
-    // The same evidence with an incomplete continuity probe fails closed.
     let clean = evidence.clone();
     evidence.omissions.push(ProbeOmission {
         field: ProbeField::RefTips,
@@ -2018,8 +1904,6 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
     assert!(ambiguous.transitions.is_empty());
     assert!(ambiguous.integrations.is_empty());
 
-    // Commit the replacement through the writer for real; the projection
-    // then carries two instances sharing one filesystem identity.
     let command = resolution
         .journal_command(occurred, CONFIG_HASH, ALGO)
         .unwrap()
@@ -2036,15 +1920,11 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
         view.repositories[&replacement_id].derived_from,
         Some(established.repository_id)
     );
-    // The old instance and its lineage stay in the view untouched.
     assert_eq!(
         view.repositories[&established.repository_id].derived_from,
         established.derived_from
     );
 
-    // Resolving the same synthetic evidence against the two-candidate view
-    // uniquely selects the replacement (its snapshot carries the foreign
-    // head) and is a stable no-delta, not a permanent ambiguity.
     let again = resolve_repository(&RepositoryResolveInput {
         view: &view,
         evidence: &clean,
@@ -2063,8 +1943,6 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
             .is_none()
     );
 
-    // Evidence whose head hits only the old instance's recorded head
-    // uniquely selects the old instance instead (state unchanged there).
     let occurred = harness.tick();
     let view = harness.view().await;
     let refs = vec![format!("probe-evidence-{occurred}")];
@@ -2090,8 +1968,6 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
     assert!(select_old.transitions.is_empty());
     assert_eq!(view.repositories.len(), 2);
 
-    // After a restart (writer reopened, projection rebuilt from the journal)
-    // the same resolve against the rebuilt view yields the same outcome.
     let store_root = harness.temp.path().join("store");
     harness.writer = {
         let _reopen_gate = enter_reopen();
@@ -2116,8 +1992,6 @@ async fn same_filesystem_identity_without_continuity_evidence_creates_new_instan
     assert!(after_restart.integrations.is_empty());
 }
 
-// Remote fingerprints never persist locator text
-
 #[tokio::test]
 async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
     let mut harness = Harness::open().await;
@@ -2134,8 +2008,6 @@ async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
         ],
     );
 
-    // A password-bearing remote fails closed: omission recorded, no
-    // fingerprint materializes.
     let occurred = harness.tick();
     let view = harness.view().await;
     let refs = vec![format!("probe-evidence-{occurred}")];
@@ -2161,7 +2033,6 @@ async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
     let view = harness.view().await;
     assert!(only_repository(&view).remote_fingerprints.is_empty());
 
-    // A clean remote yields a fingerprint in the closed hashed format.
     git(
         &repo,
         &[
@@ -2190,8 +2061,6 @@ async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
     );
     let fingerprint = fingerprint.clone();
 
-    // A non-default port is part of the remote identity and changes the
-    // fingerprint; an explicit default port collapses to the same one.
     git(
         &repo,
         &[
@@ -2225,7 +2094,6 @@ async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
         vec![fingerprint]
     );
 
-    // Leak proof: no persisted object payload contains the locator text.
     for row in harness.writer.object_rows().await.unwrap() {
         let payload = row.payload_json.as_deref().unwrap_or_default();
         assert!(
@@ -2242,8 +2110,6 @@ async fn remote_fingerprints_are_hashed_and_never_persist_locator_text() {
         );
     }
 }
-
-// Transition corrections
 
 #[tokio::test]
 async fn corrections_create_successor_revisions_and_conflicts_fail_closed() {
@@ -2304,7 +2170,6 @@ async fn corrections_create_successor_revisions_and_conflicts_fail_closed() {
         LineageAssessment::Proven
     );
 
-    // Late evidence corrects the assessment through a successor revision.
     let occurred = harness.tick();
     let view = harness.view().await;
     let current = &view.transitions[&transition_id];
@@ -2373,7 +2238,6 @@ async fn corrections_create_successor_revisions_and_conflicts_fail_closed() {
         Some("late-conflict-evidence")
     );
 
-    // A hand-crafted same-revision different-content payload is rejected.
     let mut forged = corrected.clone();
     forged.lineage_assessment = LineageAssessment::Proven;
     forged.validate().unwrap();
@@ -2404,8 +2268,6 @@ async fn corrections_create_successor_revisions_and_conflicts_fail_closed() {
         LineageAssessment::Contradicted
     );
 }
-
-// Integration events
 
 struct IntegrationFixture {
     main: WorktreeInstance,
@@ -2464,7 +2326,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
     harness.refresh(&repo).await;
     harness.refresh(&feature).await;
 
-    // fast_forward: ancestry + host event + matching heads prove lineage.
     git(&repo, &["merge", "-q", "--ff-only", "feature"]);
     harness.refresh(&repo).await;
     let fixture = integration_fixture(&harness.view().await, &feature);
@@ -2490,7 +2351,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
         TransitionKind::MergeIntegrated
     );
 
-    // ancestry = false contradicts an ancestry-based claim.
     let fixture = integration_fixture(&harness.view().await, &feature);
     let mut evidence = integration_evidence(&fixture, IntegrationKind::FastForward, 1);
     evidence.ancestry = Some(false);
@@ -2502,7 +2362,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
         LineageAssessment::Contradicted
     );
 
-    // merge_commit: divergent heads joined by a real merge.
     git(
         &repo,
         &[
@@ -2557,7 +2416,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
         LineageAssessment::Proven
     );
 
-    // branch merged does not terminate the source worktree.
     let view = harness.view().await;
     assert_eq!(
         view.worktrees
@@ -2567,7 +2425,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
         WorktreeLifecycle::Active
     );
 
-    // cherry_pick: patch equivalence proves the transfer.
     let picked = commit_file(&feature2, "picked.txt", "picked");
     let picked_base = git(&feature2, &["rev-parse", "HEAD~1"]);
     let main_before_pick = head_oid(&repo);
@@ -2615,7 +2472,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
         TransitionKind::PatchTransferred
     );
 
-    // Conflict resolution without revalidated anchors caps at partial.
     evidence.conflict_resolution_detected = true;
     evidence.occurred_at_us = 4;
     evidence.evidence_refs = vec!["integration-cherry-pick-conflict".into()];
@@ -2625,7 +2481,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
         LineageAssessment::Partial
     );
 
-    // Patch-based kinds without patch evidence are rejected.
     evidence.conflict_resolution_detected = false;
     evidence.patch_equivalence_refs = Vec::new();
     evidence.occurred_at_us = 5;
@@ -2635,7 +2490,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
         Err(RepositoryResolveError::InsufficientEvidence)
     );
 
-    // Cross-repository transfer can only ever be partial.
     git(
         harness.temp.path(),
         &[
@@ -2687,7 +2541,6 @@ async fn integration_kinds_follow_their_evidence_rules() {
     );
 }
 
-// `IntegrationEvidence` is not `Clone`; tests rebuild it field by field.
 trait CloneForTest {
     fn clone_for_test(&self) -> Self;
 }
@@ -2711,8 +2564,6 @@ impl CloneForTest for IntegrationEvidence {
         }
     }
 }
-
-// Physical identity stays independent from worktree scope
 
 fn exact_correlation(source: &str, ordinal: u32) -> HostCorrelationEvidence {
     let fields = [
@@ -2913,8 +2764,6 @@ async fn one_operation_can_span_worktrees_and_ordinals_never_merge() {
     let main_id = main_worktree(&view, repository_id).worktree_instance_id;
     let linked_id = worktree_at(&view, &linked).unwrap().worktree_instance_id;
 
-    // One exact occurrence touching two worktrees: one operation, two scope
-    // effects.
     let (receipt, result) = observation(
         "s11-result",
         exact_correlation("s11", 1),
@@ -2960,8 +2809,6 @@ async fn one_operation_can_span_worktrees_and_ordinals_never_merge() {
         .await
         .unwrap();
 
-    // The same command text executed with a different physical ordinal is a
-    // different physical execution and never deduplicates.
     let (receipt_b, second) = observation(
         "s11-result-b",
         exact_correlation("s11", 2),
@@ -2993,8 +2840,6 @@ async fn one_operation_can_span_worktrees_and_ordinals_never_merge() {
     assert_eq!(view.worktrees.len(), 2);
 }
 
-// Journal/store closure
-
 #[tokio::test]
 async fn replay_stale_frontier_no_delta_and_projection_are_closed() {
     let mut harness = Harness::open().await;
@@ -3004,8 +2849,6 @@ async fn replay_stale_frontier_no_delta_and_projection_are_closed() {
     let first = harness.refresh(&repo).await;
     let command = first.command.clone().unwrap();
 
-    // Lost-ack retry: re-submitting the identical already-constructed command
-    // hits the writer's replay path and produces no duplicate object rows.
     let view_before = harness.view().await;
     let object_rows_before = harness.writer.object_rows().await.unwrap().len();
     let replay = harness
@@ -3024,7 +2867,6 @@ async fn replay_stale_frontier_no_delta_and_projection_are_closed() {
     assert_eq!(view_after.worktrees.len(), 1);
     assert_eq!(view_after.snapshots.len(), 1);
 
-    // A stale frontier is rejected and leaves the journal untouched.
     commit_file(&repo, "b.txt", "b");
     let occurred = harness.tick();
     let view = harness.view().await;
@@ -3068,19 +2910,15 @@ async fn replay_stale_frontier_no_delta_and_projection_are_closed() {
         .await
         .unwrap();
 
-    // A no-change probe produces no command at all.
     let quiet = harness.refresh(&repo).await;
     assert_eq!(quiet.resolution.kind, Some(ResolutionKind::NoDelta));
     assert!(quiet.command.is_none());
 
-    // Incremental projection equals full reduction.
     let incremental = harness.writer.project().await.unwrap();
     let full = reduce_journal(&harness.writer.journal_rows().await.unwrap()).unwrap();
     assert_eq!(incremental, full);
     assert_eq!(incremental, harness.writer.full_projection().await.unwrap());
 
-    // An incomplete command closure (snapshot without its worktree) is
-    // rejected at admission.
     let forged = evertrace_domain::repository::WorktreeSnapshot {
         worktree_snapshot_id: WorktreeSnapshotId::from_str(
             "wts:01890f47-6a4a-7cc1-98b9-01890f476a99",
@@ -3171,7 +3009,6 @@ async fn ancestry_and_patch_probes_reflect_real_repository_topology() {
     assert!(probe_is_ancestor(&repo, &base_oid, &tip_oid, &limits).unwrap());
     assert!(!probe_is_ancestor(&repo, &tip_oid, &base_oid, &limits).unwrap());
 
-    // Equal diffs are equivalent; different diffs are not.
     let equivalent =
         probe_patch_equivalence(&repo, &base_oid, &tip_oid, &base_oid, &tip_oid, &limits).unwrap();
     assert!(equivalent.is_some());
@@ -3182,7 +3019,6 @@ async fn ancestry_and_patch_probes_reflect_real_repository_topology() {
         None
     );
 
-    // Probe entry points reject invalid input instead of guessing.
     assert_eq!(
         probe_is_ancestor(Path::new("relative"), &base_oid, &tip_oid, &limits),
         Err(evertrace_engine::repository::RepositoryProbeError::InvalidInput)
@@ -3239,7 +3075,6 @@ async fn object_rows_only_use_s11_object_kinds_for_repository_data() {
         );
     }
 
-    // Row identity stays symmetric with the current view.
     let view = harness.view().await;
     for repository in view.repositories.values() {
         let row_id = format!("object:work:repository:{}", repository.repository_id);

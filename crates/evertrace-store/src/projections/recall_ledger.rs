@@ -199,7 +199,6 @@ impl RecallLedgerState {
             .collect()
     }
 
-    /// Current folded ledger, not an immutable historical Need revision.
     pub(super) fn current_row(
         &self,
         id: RecallNeedId,
@@ -343,7 +342,6 @@ impl super::StoreState {
                     Ok(())
                 };
                 let mut current = need.clone();
-                // An outstanding claim was fenced, not proved delivered. Never leave it retryable or falsely confirmed.
                 if pending_presentation {
                     append(RecallLedgerEvent::PresentationAttempt {
                         attempt: RecallPresentationAttempt {
@@ -424,7 +422,6 @@ pub(crate) fn selected_need_row(
 ) -> Result<ObjectRow, StoreError> {
     let id = need.recall_need_id;
     let mut row = need_row(need, seq, generation)?;
-    // Adapt the finite read, not the persisted runtime row.
     row.object_id = Some(id.to_string());
     Ok(row)
 }

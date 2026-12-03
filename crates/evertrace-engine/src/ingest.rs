@@ -96,8 +96,6 @@ impl EvidenceIngestor {
                 .map_err(|_| IngestError::Snapshot)?,
         )
         .map_err(map_spool)?;
-        // Recovery never truncates an unaccounted tail. The paged reader
-        // preserves a bad carrier and the Critical lane handles its evidence.
         CasStore::open(self.snapshot.cas_dir.clone()).map_err(|_| IngestError::Cas)?;
         drop(startup_guard);
         let mut cursor = None;
@@ -178,8 +176,6 @@ impl EvidenceIngestor {
                 .transpose()
                 .map_err(|_| IngestError::Spool)?
                 .is_some();
-        // Markers do not authorize discarding a carrier or upgrading capture,
-        // but healthy independent records can supply the missing attribution.
         if cursor.is_none() {
             spool
                 .seal_active(self.snapshot.generation)
@@ -205,7 +201,6 @@ impl EvidenceIngestor {
             .await
         {
             Err(IngestError::Recovering) => {
-                // Semantic quarantine also invalidates a continuation into this carrier.
                 *cursor = None;
                 return Err(IngestError::Recovering);
             }
@@ -480,11 +475,6 @@ impl EvidenceIngestor {
         Ok(())
     }
 
-    /// Ingest pre-protected direct records straight into SQLite without
-    /// writing to or reading from the durable spool.
-    ///
-    /// The caller must hold a shared [`evertrace_capture::MaintenanceGuard`]
-    /// spanning both CAS publication and this commit call.
     pub(crate) async fn ingest_direct_records(
         &self,
         records: &[SpoolRecord],
@@ -706,8 +696,6 @@ impl EvidenceIngestor {
         let mut prefix_projection = None;
         let mut prefix_states = BTreeMap::new();
         let mut terminal_segments = Vec::new();
-        // One bounded immutable-witness recovery scan per drain, never one
-        // scan per frame or a periodic search through acknowledged history.
         let mut namespace_records = None;
         let mut remaining = if bounded {
             (64 * 1024 * 1024, 64 * 1024 * 1024)
@@ -721,7 +709,6 @@ impl EvidenceIngestor {
                 .filter(|frame| {
                     selected.is_none_or(|ids| ids.contains(&frame.record.source_observation_id))
                 })
-                // Leave malformed input to its original per-frame error path.
                 .map_while(|frame| canonical_body(&frame.record).ok())
                 .filter_map(|body| body.repository_instance_id)
                 .collect();
@@ -738,17 +725,10 @@ impl EvidenceIngestor {
             let mut shared_maintenance = None;
             let mut replay_batch = BTreeMap::new();
             for (frame_index, frame) in segment.frames().iter().enumerate() {
-                // Finish an admitted journal command before observing shutdown.
-                // A partial page is never acknowledged: restart replays its
-                // original command IDs, including any already committed frame.
                 if shutdown.is_some_and(|signal| *signal.borrow()) {
                     return Ok(progress);
                 }
                 if frame_index % evertrace_store::MAX_COMMITTED_COMMAND_READ == 0 {
-                    // Only retain this bounded chunk. A missing entry still uses
-                    // the single lookup below, including same-page duplicates
-                    // committed after prefetch. No payload is trusted from CAS
-                    // or spool in place of the validated journal command.
                     let ids: Vec<_> = segment.frames()[frame_index..]
                         .iter()
                         .take(evertrace_store::MAX_COMMITTED_COMMAND_READ)
@@ -815,9 +795,6 @@ impl EvidenceIngestor {
                         &mut prefix_states,
                     )
                     .await?;
-                // The journal validates the original whole command before
-                // returning it. Preserve its first presentation across lost ack
-                // and reload; verify every payload against this same frame/CAS.
                 let committed_command = match replay_batch.get(&verified.body.command_id) {
                     Some(command) => Some(command.clone()),
                     None => self
@@ -841,8 +818,6 @@ impl EvidenceIngestor {
                         .receipt
                         .protected_presentation
                         .clone_from(&receipt.protected_presentation);
-                    // Transport replay can relocate the same frame. Retain its first L0 receipt,
-                    // not the retry segment's offset; all source/CAS/payload fields must still match.
                     verified
                         .receipt
                         .spool_byte_range
@@ -902,10 +877,7 @@ impl EvidenceIngestor {
                         Ok(records) => {
                             self.freeze_namespace_probe(&verified, records, &cas, &mut remaining)?
                         }
-                        Err(evertrace_capture::SpoolError::ResourceExhausted) => {
-                            // Incomplete recovery cannot establish absence. Keep
-                            // this observation weak rather than remeasure.
-                        }
+                        Err(evertrace_capture::SpoolError::ResourceExhausted) => {}
                         Err(error) => return Err(map_spool(*error)),
                     }
                 }
@@ -942,7 +914,6 @@ impl EvidenceIngestor {
                 );
             }
             if invalid {
-                // No record is acknowledged or rewritten. Previously committed prefix commands stay canonical.
                 spool.quarantine_segment(segment).map_err(map_spool)?;
                 return Err(IngestError::Recovering);
             }
@@ -1283,8 +1254,6 @@ fn projected_confirmed_prefix(
     {
         return Err(IngestError::StoreCorrupt);
     }
-    // A persisted fence describes admitted history even after its live origin
-    // closes or metadata advances to another revision. It grants no new reads.
     let origin_fence = match (&watermark.earlier_prefix, origin_fence) {
         (Some(prefix), Some(fence)) if prefix.fence_byte != fence => {
             return Err(IngestError::StoreCorrupt);
@@ -1507,7 +1476,6 @@ fn map_spool_ack(error: evertrace_capture::SpoolError) -> IngestError {
 }
 
 fn map_maintenance_lock(error: evertrace_capture::CasError) -> IngestError {
-    // Contention leaves the segment pending for the ordinary ingest retry.
     if error == evertrace_capture::CasError::LockBusy {
         IngestError::Busy
     } else {

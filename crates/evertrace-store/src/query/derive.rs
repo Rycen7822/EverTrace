@@ -607,7 +607,6 @@ fn allowlisted_object_text(
         }
         JournalPayload::ProcedureRevisionRecorded(value) => {
             let mut fields = value.route_text_fields(max_text_bytes);
-            // ICU treats a colon between letters as part of the same word.
             for field in &mut fields {
                 if let Some(separator) = field.find(':') {
                     field.replace_range(separator..=separator, " ");

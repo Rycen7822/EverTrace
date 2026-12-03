@@ -115,7 +115,6 @@ fn resolve_anchor(
             if let Some(active) = active {
                 select_workspace(snapshot, active, &binding.workspace)
             } else if standalone_search {
-                // A known named shard does not establish session or Work context.
                 explicit_anchor(snapshot, &binding.workspace)
             } else {
                 None

@@ -737,8 +737,6 @@ async fn capture_backlog_selection_keeps_indexes_for_ingest_barrier() {
         spawn_writer(open_writer(&temp.path().join("store")).await.unwrap(), 16).unwrap();
     handle.sync_frontier().await.unwrap();
     let before = handle.read_diagnostics().await.unwrap();
-    // An existing capture dirty signal needs current objects for selection but
-    // does not itself request a projection rebuild or executable capture job.
     let committed = handle
         .commit(
             JournalCommand::new(
@@ -850,8 +848,6 @@ async fn real_scheduler_completes_objects_projection_once_across_restart() {
     for table in &diagnostics.tables[2..] {
         assert!(table.checkpoint.unwrap() >= target_watermark);
     }
-    // Check the job's index guarantee before refreshing its terminal object:
-    // the terminal journal append itself occurs after the projection barrier.
     let projected = handle.project().await.unwrap();
     let jobs = RuntimeSchedulerView::from_snapshot(&projected)
         .unwrap()
@@ -1103,8 +1099,6 @@ async fn config_replacement_claims_old_jobs_and_keeps_one_active_import() {
 async fn scheduler_reconciles_owned_artifact_and_replays_retained_carrier_without_new_semantics() {
     use evertrace_capture::{CaptureGapMarker, DurableSpool, GapReason};
 
-    // Compress only runtime retry history through the existing writer seam.
-    // Capture evidence, the real lock and the scheduler execution stay real.
     async fn make_retry_due(handle: &WriterHandle, failed: &DurableJob, attempt: u32) {
         let occurred_at_us = failed.backoff_until_us.unwrap();
         let mut queued = failed.clone();
@@ -1325,7 +1319,6 @@ async fn scheduler_reconciles_owned_artifact_and_replays_retained_carrier_withou
     })
     .await
     .unwrap();
-    // Dispatch can quiesce without waiting for a continuously appended backlog.
     let guard = dispatch.write().await;
     stop_tx.send(true).unwrap();
     drop(guard);
@@ -1334,8 +1327,6 @@ async fn scheduler_reconciles_owned_artifact_and_replays_retained_carrier_withou
     writer_task.await.unwrap().unwrap();
     drop(scheduler);
 
-    // The same durable carrier surviving an ACK boundary is replayed against
-    // committed Gap/Receipt facts; reopening must not duplicate either fact.
     spool.write_gap_marker(&marker).unwrap();
     let (handle, writer_task) = spawn_writer(open_writer(&store).await.unwrap(), 16).unwrap();
     let scheduler = make_scheduler(handle.clone(), runtime, reports);
@@ -1777,8 +1768,6 @@ async fn capture_scan_finishes_unadmittable_pages_and_reaches_later_targets() {
             .iter()
             .all(|job| job.target_revision != target)
     );
-    // Eighty earlier targets with a different manifest cannot consume the
-    // finite probe slots needed by the now-admittable final target.
     *current_report.write().await = Some(later_report);
     scheduler.run_once().await.unwrap();
     let after = RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap()).unwrap();
@@ -1802,7 +1791,6 @@ async fn capture_scan_finishes_unadmittable_pages_and_reaches_later_targets() {
             .count(),
         1
     );
-    // An unavailable report is never remembered as a permanent negative.
     *current_report.write().await = Some(report);
     assert!(scheduler.run_once().await.unwrap().retryable);
     scheduler.run_once().await.unwrap();
@@ -1876,14 +1864,11 @@ async fn capture_scan_retained_report_does_not_hide_coexisting_physical_dirty() 
         );
     }
     let scheduler = make_scheduler(handle.clone(), runtime, Arc::new(RwLock::new(None)));
-    // Coalescing picks reconciliation as representative, but the physical dirty
-    // still warrants the retained report's necessary-condition probe slots.
     let first = scheduler.run_once().await.unwrap();
     assert!(first.retryable);
     assert_eq!(first.completed, 0);
     assert!(!scheduler.run_once().await.unwrap().retryable);
     let after = RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap()).unwrap();
-    // The final resolver still refuses reconciliation without a current report.
     assert!(after.jobs.iter().all(|job| !matches!(
         job.kind.as_str(),
         "physical_normalization" | "capture_reconciliation"
@@ -2380,8 +2365,6 @@ async fn zero_llm_tasks_per_run_never_claims_or_calls_the_provider() {
             .find(|job| job.job_id == job_id)
             .unwrap();
         if max_llm_tasks_per_run != 0 && idle_enabled {
-            // The queued target is absent from the authoritative store. Normal
-            // scheduling terminates it without a lease or provider call.
             assert_eq!((current.state, current.attempt), (JobStatus::Failed, 1));
             assert_eq!(
                 current.terminal.as_deref().map(|audit| audit.reason),

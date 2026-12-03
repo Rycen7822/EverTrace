@@ -1,9 +1,3 @@
-//! Repository/Worktree/Snapshot/Transition resolver: consumes typed probe
-//! evidence plus the current store view and produces validated object
-//! payloads. Object and command IDs are fresh UUIDv7 values allocated at
-//! construction time; idempotent replay works because the caller re-submits
-//! the already-constructed command and the writer deduplicates by command ID.
-
 use std::collections::BTreeSet;
 
 use evertrace_domain::{
@@ -189,8 +183,6 @@ pub fn resolve_repository(
 }
 
 impl RepositoryResolveInput<'_> {
-    /// Import discovery may supply a bounded history/ancestry view. A positive
-    /// candidate is usable only if no other identity candidate is still unknown.
     pub(crate) fn resolve_with_incomplete_history(
         &self,
         incomplete_history: &BTreeSet<RepositoryId>,
@@ -270,7 +262,6 @@ pub(crate) fn complete_repository_source_start(
         .gitdir
         .as_deref()
         .ok_or(RepositoryResolveError::InvalidEvidence)?;
-    // Upserts override the same current ID without copying the whole view.
     let mut candidates = resolution
         .worktrees
         .iter()
@@ -313,8 +304,6 @@ pub(crate) fn complete_repository_source_start(
                 .iter()
                 .any(|reference| reference == source_reference)
     };
-    // Only durable evidence can establish a retry. Discard any speculative
-    // ordinary-resolution payloads instead of rolling current state backward.
     let mut recorded = input.view.snapshots.values().filter(at_boundary);
     if let Some(snapshot) = recorded.next() {
         if recorded.next().is_some() || !snapshot_matches_evidence(snapshot, evidence) {
@@ -381,8 +370,6 @@ pub(crate) fn complete_repository_source_start(
     Ok(resolution)
 }
 
-// The ordinary resolver already rejected contradictions/incomplete identity;
-// find the one positive current instance without another materialized map.
 fn established_identity_repository<'a>(
     input: &RepositoryResolveInput<'a>,
 ) -> Option<&'a RepositoryInstance> {
@@ -438,7 +425,6 @@ fn resolve_unavailable(
     match reason {
         ProbeUnavailableReason::TrustDenied => {
             if known_worktree.is_some() {
-                // Trust is orthogonal to worktree lifecycle: no state change.
                 RepositoryResolution::empty(ResolutionKind::NoDelta, Some("trust_denied".into()))
             } else {
                 RepositoryResolution::unavailable(reason, evidence)
@@ -447,15 +433,11 @@ fn resolve_unavailable(
         ProbeUnavailableReason::PathMissing => {
             if let Some(worktree) = known_worktree {
                 if worktree.lifecycle == WorktreeLifecycle::Missing {
-                    // Repeated absence of an already-missing worktree is not
-                    // a new fact: no successor revision, no second transition.
                     return RepositoryResolution::empty(
                         ResolutionKind::NoDelta,
                         Some("path_missing".into()),
                     );
                 }
-                // Temporarily inaccessible or no longer verifiable: missing,
-                // never removed.
                 let mut resolution = RepositoryResolution::empty(ResolutionKind::Successor, None);
                 let successor = worktree_successor(
                     &worktree,
@@ -490,9 +472,6 @@ fn resolve_unavailable(
         | ProbeUnavailableReason::Timeout
         | ProbeUnavailableReason::OutputLimitExceeded
         | ProbeUnavailableReason::SpawnFailed => {
-            // Identity is unavailable; no RepositoryInstance, WorktreeInstance,
-            // Snapshot, Transition or IntegrationEvent is ever fabricated for
-            // an unprobed path. A known worktree keeps its pointers untouched.
             if known_worktree.is_some() {
                 RepositoryResolution::empty(
                     ResolutionKind::Ambiguous,
@@ -517,7 +496,6 @@ fn resolve_established(
         .ok_or(RepositoryResolveError::InvalidEvidence)?;
     let (Some(filesystem), Some(format)) = (evidence.common_dir_filesystem, evidence.object_format)
     else {
-        // Essential continuity evidence is missing: never guess identity.
         return Ok(RepositoryResolution::empty(
             ResolutionKind::Ambiguous,
             Some("identity_evidence_incomplete".into()),
@@ -532,8 +510,6 @@ fn resolve_established(
         .iter()
         .any(|repository| repository.object_format != Some(format))
     {
-        // Same filesystem identity with a different object format is a
-        // contradiction (re-init would change the inode).
         return Ok(RepositoryResolution::empty(
             ResolutionKind::Ambiguous,
             Some("object_format_contradiction".into()),
@@ -552,8 +528,6 @@ fn resolve_established(
             ));
         }
         if let Some(other) = path_matches.first() {
-            // Same path, different filesystem identity: re-init or copy at a
-            // known path. Always a new instance.
             return create_repository(input, &root, Some(other.repository_id));
         }
         let hint = input
@@ -561,16 +535,12 @@ fn resolve_established(
             .filter(|hint| view.repositories.contains_key(hint));
         return create_repository(input, &root, hint);
     }
-    // Filesystem identity shared by several instances (same inode reused by
-    // an unrelated history) resolves per candidate: exactly one positive
-    // continuity proof wins; none or several never guesses.
     let complete = continuity_probe_complete(evidence);
     let positive = if complete {
         identity_matches
             .iter()
             .copied()
             .filter(|repository| {
-                // An empty bounded history cannot establish historical unbornness.
                 (evidence.head_oid.is_some()
                     || !incomplete_history.contains(&repository.repository_id))
                     && candidate_continuity_positive(input, repository)
@@ -607,12 +577,7 @@ fn resolve_established(
         }
         [] => {
             let derived_from = match identity_matches.as_slice() {
-                // A single identity candidate keeps the re-init semantics:
-                // the new instance derives from the previous occupant.
                 [repository] => Some(repository.repository_id),
-                // Several candidates: only an explicit caller hint naming an
-                // instance present in the view may supply lineage; never
-                // guess by time, path or collection order.
                 _ => input
                     .derived_from_hint
                     .filter(|hint| view.repositories.contains_key(hint)),
@@ -626,8 +591,6 @@ fn resolve_established(
     }
 }
 
-/// Evidence-level continuity probe completeness: the ref tips and the
-/// ancestry probe were not omitted. An unborn HEAD is complete on its own.
 fn continuity_probe_complete(evidence: &GitProbeEvidence) -> bool {
     !evidence.omissions.iter().any(|omission| {
         matches!(
@@ -637,12 +600,6 @@ fn continuity_probe_complete(evidence: &GitProbeEvidence) -> bool {
     })
 }
 
-/// Positive continuity evidence binding this specific repository instance:
-/// the same HEAD, a probe-proven ancestor or descendant recorded in *this*
-/// instance's history, or a verifiable ref overlap with its recorded HEADs. An unborn
-/// candidate is continuous only with an instance that is still equally
-/// unborn. Path, branch names, commit messages, temporal proximity or remote
-/// similarity never count.
 fn candidate_continuity_positive(
     input: &RepositoryResolveInput<'_>,
     repository: &RepositoryInstance,
@@ -677,7 +634,6 @@ fn candidate_continuity_positive(
     }
 }
 
-/// HEAD OIDs recorded by snapshots of every worktree of this repository.
 fn known_repository_heads(
     view: &RepositoryCurrentView,
     repository_id: RepositoryId,
@@ -720,22 +676,15 @@ fn resolve_existing_repository(
     let moved = repository.current_path != repository_root;
     let remotes_changed = repository.remote_fingerprints != evidence.remote_fingerprints;
     if !continuity_probe_complete(evidence) {
-        // An incomplete continuity probe never rewrites identity either way.
         return Ok(RepositoryResolution::empty(
             ResolutionKind::Ambiguous,
             Some("continuity_evidence_incomplete".into()),
         ));
     }
     if !candidate_continuity_positive(input, repository) {
-        // Same filesystem identity but no positive continuity evidence (same
-        // HEAD, proven ancestry or verifiable ref overlap): this is a
-        // different repository reusing the identity, recorded as a new
-        // instance with derived_from lineage.
         return create_repository(input, root, Some(repository.repository_id));
     }
     if moved {
-        // Only Git-verifiable positive continuity reaches this branch, so a
-        // proven move is always fully proven.
         let assessment = LineageAssessment::Proven;
         let mut history = repository.path_history.clone();
         history.push(path_observation(repository_root, evidence));
@@ -874,8 +823,6 @@ fn create_repository(
         assessment,
     )?;
     if let Some(source_repo) = derived_from {
-        // repository_copied / reclone: derived_from lineage only, never a
-        // proven continuity of the same instance.
         let source_worktree = input
             .view
             .worktrees
@@ -896,8 +843,6 @@ fn create_repository(
                 source.worktree_instance_id,
                 source.current_snapshot_id,
                 destination.worktree_instance_id,
-                // repository_copied records derived_from lineage only; it
-                // carries no snapshot binding on the destination side.
                 None,
                 TransitionKind::RepositoryCopied,
                 LineageAssessment::Partial,
@@ -951,7 +896,6 @@ fn reconcile_worktrees(
         .collect::<Vec<_>>();
     let mut matched_admin_paths = BTreeSet::new();
 
-    // Candidate worktree: full typed evidence exists for it.
     let candidate_admin = candidate_entry
         .gitdir
         .clone()
@@ -982,8 +926,6 @@ fn reconcile_worktrees(
         )?;
     }
 
-    // Passive reconciliation of other known worktrees from the complete
-    // worktree list.
     let common_dir = evidence.common_dir.clone();
     for worktree in known.iter().filter(|worktree| {
         !worktree.lifecycle.is_terminal() && Some(worktree.worktree_instance_id) != candidate_id
@@ -1095,8 +1037,6 @@ fn reconcile_worktrees(
                     .find(|probe| Some(&probe.path) == expected_admin.as_ref());
                 match admin_probe {
                     Some(probe) if !probe.present => {
-                        // Positive removal evidence: admin record gone from the
-                        // complete list and admin directory missing on disk.
                         let terminal =
                             if worktree.git_registration_state == GitRegistrationState::Prunable {
                                 WorktreeLifecycle::Pruned
@@ -1131,16 +1071,12 @@ fn reconcile_worktrees(
                         resolution.worktrees.push(successor);
                         resolution.transitions.push(transition);
                     }
-                    _ => {
-                        // Admin record disagreement without positive evidence:
-                        // do not guess.
-                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    // Recreated worktrees at previously terminal paths.
     for entry in &evidence.worktree_entries {
         if entry.gitdir.is_none()
             || matched_admin_paths.contains(entry.gitdir.as_deref().unwrap_or_default())
@@ -1220,7 +1156,6 @@ fn reconcile_existing_worktree(
         successor = Some(value);
     }
 
-    // Snapshot diff for the candidate worktree.
     let current_snapshot = current
         .current_snapshot_id
         .and_then(|id| view.snapshots.get(&id));
@@ -1355,8 +1290,6 @@ fn create_worktree(
                 .get(&previous)
                 .and_then(|value| value.current_snapshot_id),
             worktree.worktree_instance_id,
-            // worktree_recreated carries no snapshot binding on the new
-            // instance side; lineage is derived_from-style only.
             None,
             TransitionKind::WorktreeRecreated,
             assessment,
@@ -1397,8 +1330,6 @@ fn admin_matches(
     {
         return true;
     }
-    // A proven repository move rebases admin paths from the old common dir to
-    // the new one; only then is the rebased admin path valid evidence.
     let Some(common) = &evidence.common_dir else {
         return false;
     };

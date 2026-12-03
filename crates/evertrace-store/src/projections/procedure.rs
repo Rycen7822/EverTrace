@@ -1250,7 +1250,6 @@ impl ProcedureState {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            // Old manually suspended assets could collect confirmed evidence without a second publication event.
             let recorded_confirmation = current.is_manual_suspension()
                 && negative.level
                     == evertrace_domain::procedure::ProcedureNegativeLevel::ConfirmedHarm
@@ -1342,7 +1341,6 @@ impl ProcedureState {
                     }
                     ProcedurePublicationState::ActiveProbationary
                 } else {
-                    // Preserve the original transition for previously admitted reviews.
                     held.resume_state.ok_or(StoreError::StoreCorrupt)?
                 };
                 Ok(Some((restored, ProcedureStateReason::Manual)))
@@ -2182,7 +2180,6 @@ fn support_job_completed<'a>(
                 && job.terminal.as_ref().and_then(|audit| audit.result_ref.as_deref()) == Some(reference.as_str())))
 }
 
-/// The hold may span consecutive pending generations, but not a completed support verdict.
 fn support_hold_can_restore<'a>(
     hold: &ProcedureStateEvent,
     anchor: RevisionId,
