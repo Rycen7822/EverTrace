@@ -183,6 +183,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             mcp_bindings.clone(),
         ))
         .with_segmentation(engine.effective_config().config().segmentation.clone())
+        .with_embedding(engine.effective_config().config().embedding.clone())
         .with_config(Arc::clone(&config_reload));
         let mcp_service = McpActionService::open(
             mcp_bindings.clone(),

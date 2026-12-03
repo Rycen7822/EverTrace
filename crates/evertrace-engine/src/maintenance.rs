@@ -777,6 +777,8 @@ pub struct BackgroundScheduler {
     synthesis: SynthesisPlanner,
     dreaming: DreamingConfig,
     segmentation: evertrace_domain::config::SessionSegmentationConfig,
+    embedding: evertrace_domain::config::EmbeddingConfig,
+    embedding_daily_calls: Arc<std::sync::Mutex<(i64, u32)>>,
     capture_cursor: Arc<tokio::sync::Mutex<CaptureScan>>,
     segmentation_after: Arc<tokio::sync::Mutex<u64>>,
     artifact_scan: Arc<tokio::sync::Mutex<(tokio::time::Instant, u64, bool)>>,
@@ -811,6 +813,8 @@ impl BackgroundScheduler {
             synthesis,
             dreaming,
             segmentation: evertrace_domain::config::SessionSegmentationConfig::default(),
+            embedding: evertrace_domain::config::EmbeddingConfig::default(),
+            embedding_daily_calls: Arc::new(std::sync::Mutex::new((0, 0))),
             capture_cursor: Arc::new(tokio::sync::Mutex::new(CaptureScan::default())),
             segmentation_after: Arc::default(),
             artifact_scan: Arc::new(tokio::sync::Mutex::new((
@@ -861,6 +865,11 @@ impl BackgroundScheduler {
         self
     }
 
+    pub fn with_embedding(mut self, embedding: evertrace_domain::config::EmbeddingConfig) -> Self {
+        self.embedding = embedding;
+        self
+    }
+
     pub async fn run_once(&self) -> Result<BackgroundProgress, BackgroundSchedulerError> {
         self.run_once_with_wake()
             .await
@@ -880,6 +889,7 @@ impl BackgroundScheduler {
             operation.synthesis = config.synthesis.clone();
             operation.dreaming = config.effective.config().dreaming.clone();
             operation.segmentation = config.effective.config().segmentation.clone();
+            operation.embedding = config.effective.config().embedding.clone();
             operation.catalog = self.catalog.for_config(&config.effective);
             operation.import_settings = config.effective.config().session_import.clone();
             operation.core_automatic_enabled =
@@ -1103,32 +1113,294 @@ impl BackgroundScheduler {
         } else {
             None
         };
-        let progress = BackgroundProgress {
+        let mut progress = BackgroundProgress {
             completed,
             retryable,
         };
-        if selected.is_empty() {
-            return Ok(RunOnceOutcome {
-                progress,
-                next_wake_at,
-            });
-        }
         drop(snapshot);
         drop(view);
-        let progress = Box::pin(self.dispatch_selected(
-            &selected,
-            &mut idle,
-            optional_allowed,
-            max_synthesis_wall_time,
-            progress,
-        ))
-        .await?;
+        if !selected.is_empty() {
+            progress = Box::pin(self.dispatch_selected(
+                &selected,
+                &mut idle,
+                optional_allowed,
+                max_synthesis_wall_time,
+                progress,
+            ))
+            .await?;
+        }
+        let mut next_wake_at = next_wake_at;
+        if optional_allowed && self.embedding.enabled {
+            let backfill = self.run_embedding_backfill().await?;
+            progress.completed += backfill.completed;
+            progress.retryable |= backfill.retryable;
+            if backfill.retryable {
+                next_wake_at = None;
+            }
+        }
         Ok(RunOnceOutcome {
             progress,
             next_wake_at,
         })
     }
 
+    async fn run_embedding_backfill(&self) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        if !self.embedding.enabled {
+            return Ok(BackgroundProgress::default());
+        }
+        let now = now_us()?;
+        let utc_day = now.div_euclid(86_400_000_000);
+        let budget = self.embedding.daily_call_budget;
+        {
+            let guard = self
+                .embedding_daily_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.0 == utc_day && guard.1 >= budget {
+                return Ok(BackgroundProgress::default());
+            }
+        }
+        let Ok(provider) = crate::provider::EmbeddingProvider::new(&self.embedding) else {
+            return Ok(BackgroundProgress::default());
+        };
+        let candidates = self
+            .authorized_embedding_candidates(provider.model(), provider.dimensions())
+            .await?;
+        if candidates.is_empty() {
+            return Ok(BackgroundProgress::default());
+        }
+        let candidate_ids = candidates
+            .iter()
+            .map(|(row_id, _, _)| row_id.clone())
+            .collect::<Vec<_>>();
+        let existing = self
+            .writer
+            .existing_vector_hashes(candidate_ids)
+            .await
+            .map_err(map_writer)?;
+        let stale = candidates
+            .into_iter()
+            .filter(|(row_id, hash, _)| existing.get(row_id) != Some(hash))
+            .collect::<Vec<_>>();
+        if stale.is_empty() {
+            return Ok(BackgroundProgress::default());
+        }
+        let batch_limit = usize::from(provider.batch_size()).max(1);
+        let has_more = stale.len() > batch_limit;
+        let batch = stale.into_iter().take(batch_limit).collect::<Vec<_>>();
+        let remaining_budget = {
+            let mut guard = self
+                .embedding_daily_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.0 != utc_day {
+                *guard = (utc_day, 0);
+            }
+            if guard.1 >= budget {
+                return Ok(BackgroundProgress::default());
+            }
+            guard.1 = guard.1.saturating_add(1);
+            budget.saturating_sub(guard.1)
+        };
+        let texts = batch
+            .iter()
+            .map(|(_, _, text)| text.clone())
+            .collect::<Vec<_>>();
+        // Transient provider failures or timeouts silently skip this tick without failing maintenance.
+        let Ok(vectors) = provider.embed(&texts).await else {
+            return Ok(BackgroundProgress::default());
+        };
+        if vectors.len() != batch.len() {
+            return Ok(BackgroundProgress::default());
+        }
+        // Re-verify authorization and non-suppression after the HTTP roundtrip so
+        // concurrent Forget/purge/revocation cannot be resurrected into Zvec.
+        let still_authorized: BTreeMap<String, String> = self
+            .authorized_embedding_candidates(provider.model(), provider.dimensions())
+            .await?
+            .into_iter()
+            .map(|(row_id, hash, _)| (row_id, hash))
+            .collect();
+        let entries = batch
+            .into_iter()
+            .zip(vectors)
+            .filter(|((row_id, hash, _), _)| still_authorized.get(row_id) == Some(hash))
+            .map(|((row_id, hash, _), vector)| (row_id, hash, vector))
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return Ok(BackgroundProgress::default());
+        }
+        let written = entries.len();
+        self.writer
+            .upsert_vectors(provider.dimensions(), entries)
+            .await
+            .map_err(map_writer)?;
+        Ok(BackgroundProgress {
+            completed: usize::from(written > 0),
+            retryable: has_more && remaining_budget > 0,
+        })
+    }
+
+    async fn authorized_embedding_candidates(
+        &self,
+        model: &str,
+        dimensions: u32,
+    ) -> Result<Vec<(String, String, String)>, BackgroundSchedulerError> {
+        let data_dir = self
+            .runtime
+            .data_dir()
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let index = evertrace_store::SearchIndex::open_with_read_handle(
+            data_dir,
+            self.writer.read_handle(),
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let search_rows = index
+            .all()
+            .await
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let eligible = search_rows
+            .into_iter()
+            .filter(|row| {
+                matches!(
+                    row.object_kind.as_deref(),
+                    Some(
+                        "work_episode" | "semantic_digest" | "atom_revision" | "procedure_revision"
+                    )
+                ) && row.currentness.as_deref() == Some("current")
+                    && !row.text.trim().is_empty()
+            })
+            .collect::<Vec<_>>();
+        if eligible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let full_snap = self.writer.project().await.map_err(map_writer)?;
+        let deletions = evertrace_store::ObjectDeletionCurrentView::from_snapshot(&full_snap)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let suppressed_hashes = deletions.suppression_ref_hashes();
+        let mut deleted_objects = BTreeSet::new();
+        let mut deleted_revisions = BTreeSet::new();
+        for event in deletions.events.values() {
+            deleted_objects.insert(event.target.object_ref());
+            for rev in &event.exact_revision_ids {
+                deleted_revisions.insert(rev.to_string());
+            }
+        }
+        let scope_purges = evertrace_store::ScopePurgeCurrentView::from_snapshot(&full_snap)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let purged_repos = scope_purges
+            .events
+            .keys()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>();
+        let lookup = full_snap
+            .rows
+            .iter()
+            .map(|row| (row.row_id.as_str(), row))
+            .collect::<BTreeMap<_, _>>();
+        let mut pairs = Vec::new();
+        for search_row in eligible {
+            if search_row
+                .suppression_ref_hash
+                .as_deref()
+                .is_some_and(|hash| suppressed_hashes.contains(hash))
+                || search_row
+                    .repository_id
+                    .as_deref()
+                    .is_some_and(|repo| purged_repos.contains(repo))
+            {
+                continue;
+            }
+            let Some(obj_row_id) = search_row.row_id.strip_prefix("search:object:") else {
+                continue;
+            };
+            let Some(&obj_row) = lookup.get(obj_row_id) else {
+                continue;
+            };
+            if obj_row
+                .object_id
+                .as_deref()
+                .is_some_and(|id| deleted_objects.contains(id))
+                || obj_row
+                    .current_revision_id
+                    .as_deref()
+                    .is_some_and(|rev| deleted_revisions.contains(rev))
+            {
+                continue;
+            }
+            pairs.push((search_row, obj_row));
+        }
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let report = self.report.read().await.clone();
+        let obj_rows = pairs.iter().map(|(_, row)| *row).collect::<Vec<_>>();
+        let source_blocked = crate::session_import::blocked_source_rows_from_rows_before(
+            &self.writer,
+            report.as_ref(),
+            &full_snap.rows,
+            &obj_rows,
+            self.runtime.effective_config_hash,
+            Some(&lookup),
+            None,
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let scopes = crate::repository::row_repository_contexts_from_scopes(
+            full_snap.rows.iter(),
+            &obj_rows,
+        )
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let repo_ids = scopes.values().flatten().copied().collect::<BTreeSet<_>>();
+        let blocked_repos = crate::repository::blocked_repositories(
+            &self.writer,
+            repo_ids,
+            report.as_ref(),
+            self.runtime.effective_config_hash,
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let mut out = Vec::new();
+        for (search_row, obj_row) in pairs {
+            if source_blocked.contains(&obj_row.row_id) {
+                continue;
+            }
+            if scopes
+                .get(obj_row.row_id.as_str())
+                .is_some_and(|ids| !ids.is_disjoint(&blocked_repos))
+            {
+                continue;
+            }
+            let hash = embedding_content_hash(model, dimensions, &search_row.text)?;
+            out.push((search_row.row_id, hash, search_row.text));
+        }
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(out)
+    }
+}
+
+fn embedding_content_hash(
+    model: &str,
+    dimensions: u32,
+    text: &str,
+) -> Result<String, BackgroundSchedulerError> {
+    let dim_str = dimensions.to_string();
+    let mut bytes = Vec::with_capacity(model.len() + dim_str.len() + text.len() + 2);
+    bytes.extend_from_slice(model.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(dim_str.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(text.as_bytes());
+    evertrace_capture::copy_exact_sha256_hex(
+        &mut std::io::Cursor::new(&bytes),
+        &mut std::io::sink(),
+        bytes.len() as u64,
+    )
+    .map_err(|_| BackgroundSchedulerError::Store)
+}
+
+impl BackgroundScheduler {
     async fn refresh_snapshot_and_view(
         &self,
         snapshot: &mut CurrentFacts,
