@@ -25,6 +25,74 @@ impl McpActionService {
         Ok(())
     }
 
+    fn verify_protected_filters(
+        &self,
+        raw_input: &str,
+        declared: Option<crate::search::ExplicitSearchFilters>,
+    ) -> Result<bool, McpServiceError> {
+        let Some(expected) = declared else {
+            return Ok(true);
+        };
+        let key =
+            evertrace_capture::DeviceKeyStore::new(self.runtime_snapshot.device_key_dir.clone())
+                .load()
+                .map_err(|_| McpServiceError::Store)?;
+        let protected = evertrace_capture::protect(raw_input.as_bytes(), &key)
+            .map_err(|_| McpServiceError::Store)?;
+        let Ok(protected_text) = std::str::from_utf8(protected.protected_bytes()) else {
+            return Ok(false);
+        };
+        Ok(crate::search::explicit_search_filters(protected_text)
+            .is_ok_and(|(_, parsed)| parsed == Some(expected)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_search_candidates(
+        &self,
+        repository_report: Option<&evertrace_codex::CodexCapabilities>,
+        rows: &[ObjectRow],
+        repository_context: Option<RepositoryId>,
+        deadline: std::time::Instant,
+        candidates: Vec<SearchCandidate>,
+        classification_omitted: &mut BTreeSet<String>,
+        blocked_candidates: &mut BTreeSet<String>,
+    ) -> Result<Vec<SearchCandidate>, McpServiceError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matched = candidates
+            .iter()
+            .filter_map(|candidate| {
+                rows.iter()
+                    .find(|row| normal_search_candidate_matches_row(candidate, row))
+                    .map(|row| (candidate.candidate_id.clone(), row))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let row_refs = matched.values().copied().collect::<Vec<_>>();
+        let blocked_rows = self
+            .blocked_read_rows_from_rows(
+                repository_report,
+                rows,
+                &row_refs,
+                repository_context,
+                Some(deadline),
+            )
+            .await?;
+        let mut authorized = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let Some(row) = matched.get(&candidate.candidate_id) else {
+                classification_omitted.insert(candidate.candidate_id);
+                continue;
+            };
+            if blocked_rows.contains(&row.row_id) {
+                blocked_candidates.insert(candidate.candidate_id);
+                continue;
+            }
+            authorized.push(candidate);
+        }
+        Ok(authorized)
+    }
+
     pub(super) async fn blocked_read_rows(
         &self,
         report: Option<&evertrace_codex::CodexCapabilities>,
@@ -266,19 +334,30 @@ impl McpActionService {
                 exact_identifiers.push(slot);
             }
         }
-        let (search_cfg, embedding_cfg, rerank_cfg) = match self.operation_config.as_deref() {
-            Some(effective) => (
-                effective.config().search.clone(),
-                effective.config().embedding.clone(),
-                effective.config().rerank.clone(),
-            ),
-            None => (
-                evertrace_domain::config::SearchConfig::default(),
-                evertrace_domain::config::EmbeddingConfig::default(),
-                evertrace_domain::config::RerankConfig::default(),
-            ),
+        let (search_cfg, embedding_cfg, rerank_cfg, llm_cfg) =
+            match self.operation_config.as_deref() {
+                Some(effective) => (
+                    effective.config().search.clone(),
+                    effective.config().embedding.clone(),
+                    effective.config().rerank.clone(),
+                    effective.config().llm.clone(),
+                ),
+                None => (
+                    evertrace_domain::config::SearchConfig::default(),
+                    evertrace_domain::config::EmbeddingConfig::default(),
+                    evertrace_domain::config::RerankConfig::default(),
+                    evertrace_domain::config::LlmConfig::default(),
+                ),
+            };
+        let effective_mode = filters.mode.unwrap_or(search_cfg.default_mode);
+        let final_limit = match effective_mode {
+            evertrace_domain::config::SearchMode::Fast => {
+                u32::from(search_cfg.fast_candidate_limit.clamp(1, 10))
+            }
+            evertrace_domain::config::SearchMode::Deep => {
+                u32::from(search_cfg.deep_candidate_limit.clamp(1, 16))
+            }
         };
-        let final_limit = u32::from(search_cfg.fast_candidate_limit.clamp(1, 10));
         let retrieval_pool_limit = if rerank_cfg.enabled {
             final_limit.max(u32::from(rerank_cfg.top_n)).min(32)
         } else {
@@ -288,6 +367,8 @@ impl McpActionService {
             1_200_u32
                 .saturating_mul((retrieval_pool_limit / final_limit.max(1)).max(1))
                 .min(8_192)
+        } else if effective_mode == evertrace_domain::config::SearchMode::Deep {
+            2_400
         } else {
             1_200
         };
@@ -345,10 +426,7 @@ impl McpActionService {
             },
         };
         self.protect_search_context(&mut context)?;
-        if declared_filters.is_some()
-            && !crate::search::explicit_search_filters(&context.protected_query)
-                .is_ok_and(|(_, protected)| protected == declared_filters)
-        {
+        if !self.verify_protected_filters(input, declared_filters)? {
             return Ok(empty_result(
                 request_id,
                 McpServiceStatus::Partial,
@@ -397,7 +475,7 @@ impl McpActionService {
             now,
         ))
         .await;
-        let active_rules = if declared_filters.is_none()
+        let active_rules = if !filters.has_narrowing_filters()
             && context.query_facets.target_anchors.is_empty()
             && !evertrace_domain::query::valid_target_reference(query_text.trim())
         {
@@ -437,7 +515,9 @@ impl McpActionService {
         let mut classification_omitted = BTreeSet::new();
         let mut blocked_candidates = BTreeSet::new();
 
-        if !found.candidates.is_empty() {
+        if !found.candidates.is_empty()
+            || effective_mode == evertrace_domain::config::SearchMode::Deep
+        {
             let object_snapshot = self
                 .writer
                 .project_objects()
@@ -445,39 +525,93 @@ impl McpActionService {
                 .map_err(|_| McpServiceError::Store)?;
             let frontier = object_snapshot.frontier;
             let rows = &object_snapshot.rows;
-            let matched = found
-                .candidates
-                .iter()
-                .filter_map(|candidate| {
-                    rows.iter()
-                        .find(|row| normal_search_candidate_matches_row(candidate, row))
-                        .map(|row| (candidate.candidate_id.clone(), row))
-                })
-                .collect::<BTreeMap<_, _>>();
-            let row_refs = matched.values().copied().collect::<Vec<_>>();
-            let blocked_rows = self
-                .blocked_read_rows_from_rows(
+
+            // Strictly authorize Round-1 candidates before any external LLM rewrite or rerank call.
+            let round1_candidates = std::mem::take(&mut found.candidates);
+            let mut authorized_candidates = self
+                .authorize_search_candidates(
                     repository_report,
                     rows,
-                    &row_refs,
                     scope.anchor.repository_id,
-                    Some(scope.deadline),
+                    scope.deadline,
+                    round1_candidates,
+                    &mut classification_omitted,
+                    &mut blocked_candidates,
                 )
                 .await?;
 
-            // Strictly authorize candidates before any external rerank call.
-            let mut authorized_candidates = Vec::with_capacity(found.candidates.len());
-            for candidate in found.candidates {
-                let Some(row) = matched.get(&candidate.candidate_id) else {
-                    classification_omitted.insert(candidate.candidate_id);
-                    continue;
-                };
-                if blocked_rows.contains(&row.row_id) {
-                    blocked_candidates.insert(candidate.candidate_id);
-                    continue;
+            if effective_mode == evertrace_domain::config::SearchMode::Deep {
+                let rewritten_queries = crate::search::deep::rewrite_deep_queries(
+                    &llm_cfg,
+                    &search_cfg,
+                    &context.protected_query,
+                    &authorized_candidates,
+                    scope.deadline,
+                )
+                .await;
+                if !rewritten_queries.is_empty()
+                    && let Ok(device_key) = evertrace_capture::DeviceKeyStore::new(
+                        self.runtime_snapshot.device_key_dir.clone(),
+                    )
+                    .load()
+                {
+                    let mut round2_batches = Vec::with_capacity(rewritten_queries.len());
+                    for rewritten in &rewritten_queries {
+                        let remaining = scope
+                            .deadline
+                            .saturating_duration_since(std::time::Instant::now());
+                        let remaining_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
+                        if remaining_us == 0 {
+                            break;
+                        }
+                        let Some(r2_ctx) = crate::search::deep::prepare_round2_context(
+                            &context,
+                            rewritten,
+                            &device_key,
+                            remaining_us,
+                        ) else {
+                            continue;
+                        };
+                        let r2_embedding = crate::search::query::embed_search_query(
+                            &embedding_cfg,
+                            &r2_ctx.protected_query,
+                            scope.deadline,
+                        )
+                        .await;
+                        let Ok(r2_found) = search
+                            .search_with_embedding(r2_ctx, r2_embedding.as_deref())
+                            .await
+                        else {
+                            continue;
+                        };
+                        let Ok(r2_authorized) = self
+                            .authorize_search_candidates(
+                                repository_report,
+                                rows,
+                                scope.anchor.repository_id,
+                                scope.deadline,
+                                r2_found.candidates,
+                                &mut classification_omitted,
+                                &mut blocked_candidates,
+                            )
+                            .await
+                        else {
+                            continue;
+                        };
+                        found.omitted_refs.extend(r2_found.omitted_refs);
+                        if !r2_authorized.is_empty() {
+                            round2_batches.push(r2_authorized);
+                        }
+                    }
+                    if !round2_batches.is_empty() {
+                        authorized_candidates = crate::search::deep::fuse_round_candidates(
+                            authorized_candidates,
+                            round2_batches,
+                        );
+                    }
                 }
-                authorized_candidates.push(candidate);
             }
+
             crate::search::query::rerank_authorized_candidates(
                 &rerank_cfg,
                 &context.protected_query,
@@ -490,6 +624,9 @@ impl McpActionService {
                 for dropped in authorized_candidates.drain(keep..) {
                     found.omitted_refs.insert(dropped.candidate_id);
                 }
+            }
+            for surviving in &authorized_candidates {
+                found.omitted_refs.remove(&surviving.candidate_id);
             }
             found.candidates = authorized_candidates;
 

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MCP_TOOL_NAME: &str = "evertrace";
 pub const MCP_TOOL_DESCRIPTION: &str = concat!(
-    "Search '; filter source=user statement=unknown scope=repo:<id> lifecycle=terminal' (one+ clauses). ",
+    "Search '; filter mode=fast|deep source=user statement=unknown scope=repo:<id> lifecycle=terminal' (1+). ",
     "Get Work refs. Add {kind:work_annotation,choice:root|continue|switch|fork,task_id,goal,expected_task_revision?,from_task_id?,workstream?}. ",
     "workstream:{workstream_id,expected_revision?,parent_workstream_id?,goal,target_family,hypothesis_or_failure_family,",
     "acceptance_boundary,phase_contract:{local_goal,phase_kind,phase_label,primary_targets,entry_conditions,",
