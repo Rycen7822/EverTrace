@@ -1,0 +1,846 @@
+//! Read-only Pi `settings.json` selector parser and finite asset discovery descriptors.
+//!
+//! Reuses `evertrace_domain::inventory` and `evertrace_codex::inventory::InventoryParseError`
+//! without introducing parallel tables or bypassing `trust.json` / repository admission gates.
+
+use std::path::{Component, Path, PathBuf};
+
+use evertrace_codex::inventory::InventoryParseError;
+use evertrace_domain::inventory::{InventoryAssetKind, InventorySourceScope};
+use serde_json::Value;
+
+use crate::trust::{PiProjectTrustEvidence, normalize_lexical_absolute};
+
+pub const PI_CONTEXT_FILENAMES: &[&str] = &[
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
+];
+
+pub const PI_SYSTEM_PROMPT_FILENAMES: &[&str] = &["SYSTEM.md", "APPEND_SYSTEM.md"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PiResourceKind {
+    Skills,
+    Prompts,
+    Extensions,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PiResourceFlags {
+    pub no_skills: bool,
+    pub no_prompts: bool,
+    pub no_extensions: bool,
+    pub no_context_files: bool,
+    pub selections_observed: bool,
+}
+
+impl PiResourceFlags {
+    /// Parses Pi process `cmdline` flags for static resource-selection observability.
+    ///
+    /// Dynamic resource overrides (such as `-e`/`--extension`, `--skill`, `--prompt-template`,
+    /// `--system-prompt`, `--append-system-prompt`, `--session-dir`) mark
+    /// `selections_observed = false` fail-closed.
+    pub fn from_host_args(args: &[String]) -> Self {
+        let mut flags = Self {
+            selections_observed: true,
+            ..Self::default()
+        };
+        let mut iter = args.iter().skip(1);
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--" => break,
+                "--no-skills" | "-ns" => flags.no_skills = true,
+                "--no-prompt-templates" | "-np" => flags.no_prompts = true,
+                "--no-extensions" | "-ne" => flags.no_extensions = true,
+                "--no-context-files" | "-nc" => flags.no_context_files = true,
+                "-e"
+                | "--extension"
+                | "--skill"
+                | "--prompt-template"
+                | "--system-prompt"
+                | "--append-system-prompt"
+                | "--session-dir"
+                | "--agent-dir" => {
+                    flags.selections_observed = false;
+                    let _ = iter.next();
+                }
+                value
+                    if value.starts_with("--extension=")
+                        || value.starts_with("--skill=")
+                        || value.starts_with("--prompt-template=")
+                        || value.starts_with("--system-prompt=")
+                        || value.starts_with("--append-system-prompt=")
+                        || value.starts_with("--session-dir=")
+                        || value.starts_with("--agent-dir=") =>
+                {
+                    flags.selections_observed = false;
+                }
+                _ => {}
+            }
+        }
+        flags
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PiResourceSelectorSet {
+    /// Additional plain local paths configured in `settings.json` (resolved against layer base).
+    pub extra_paths: Vec<PathBuf>,
+    /// `!pattern` glob exclusions.
+    pub excludes: Vec<String>,
+    /// `+path` exact force-includes (override `!pattern`).
+    pub force_includes: Vec<String>,
+    /// `-path` exact force-excludes (override `+path`).
+    pub force_excludes: Vec<String>,
+}
+
+impl PiResourceSelectorSet {
+    pub fn is_empty(&self) -> bool {
+        self.extra_paths.is_empty()
+            && self.excludes.is_empty()
+            && self.force_includes.is_empty()
+            && self.force_excludes.is_empty()
+    }
+
+    /// Evaluates Pi's `isEnabledByOverrides` precedence: `!pattern` -> `+path` -> `-path`.
+    pub fn path_enabled(&self, file_path: &Path, base_dir: &Path) -> bool {
+        let mut enabled = true;
+        if !self.excludes.is_empty() && matches_any_pattern(file_path, &self.excludes, base_dir) {
+            enabled = false;
+        }
+        if !self.force_includes.is_empty()
+            && matches_any_exact(file_path, &self.force_includes, base_dir)
+        {
+            enabled = true;
+        }
+        if !self.force_excludes.is_empty()
+            && matches_any_exact(file_path, &self.force_excludes, base_dir)
+        {
+            enabled = false;
+        }
+        enabled
+    }
+
+    fn extend(&mut self, other: Self) {
+        for path in other.extra_paths {
+            if !self.extra_paths.contains(&path) {
+                self.extra_paths.push(path);
+            }
+        }
+        self.excludes.extend(other.excludes);
+        self.force_includes.extend(other.force_includes);
+        self.force_excludes.extend(other.force_excludes);
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PiSettingsLayer {
+    pub skills: PiResourceSelectorSet,
+    pub prompts: PiResourceSelectorSet,
+    pub extensions: PiResourceSelectorSet,
+    pub has_packages: bool,
+    pub observed: bool,
+}
+
+impl PiSettingsLayer {
+    /// Parses one already-authorized `settings.json` layer (global `<agent_dir>/settings.json`
+    /// with `base_dir = agent_dir`, or trusted project `<cwd>/.pi/settings.json` with
+    /// `base_dir = cwd/.pi`). Unrelated settings are ignored and never copied.
+    pub fn parse(bytes: &[u8], base_dir: &Path, home: &Path) -> Result<Self, InventoryParseError> {
+        let base_str = base_dir.to_str().ok_or(InventoryParseError)?;
+        let home_str = home.to_str().ok_or(InventoryParseError)?;
+        if normalize_lexical_absolute(base_str).is_none()
+            || normalize_lexical_absolute(home_str).is_none()
+        {
+            return Err(InventoryParseError);
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| InventoryParseError)?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let parsed: Value = serde_json::from_str(text).map_err(|_| InventoryParseError)?;
+        let object = parsed.as_object().ok_or(InventoryParseError)?;
+
+        let mut layer = Self {
+            observed: true,
+            ..Self::default()
+        };
+
+        if let Some(skills_val) = object.get("skills") {
+            let entries = extract_skills_entries(skills_val)?;
+            layer.skills = parse_selector_entries(&entries, base_dir, home, &mut layer.observed)?;
+        }
+        if let Some(prompts_val) = object.get("prompts") {
+            let entries = extract_string_array(prompts_val)?;
+            layer.prompts = parse_selector_entries(&entries, base_dir, home, &mut layer.observed)?;
+        }
+        if let Some(ext_val) = object.get("extensions") {
+            let entries = extract_string_array(ext_val)?;
+            layer.extensions =
+                parse_selector_entries(&entries, base_dir, home, &mut layer.observed)?;
+        }
+        if let Some(packages_val) = object.get("packages") {
+            let packages = packages_val.as_array().ok_or(InventoryParseError)?;
+            if !packages.is_empty() {
+                layer.has_packages = true;
+                // External/git/npm packages are outside finite static local inspection.
+                layer.observed = false;
+            }
+        }
+        Ok(layer)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PiSourceSelection {
+    pub flags: PiResourceFlags,
+    pub skills: PiResourceSelectorSet,
+    pub prompts: PiResourceSelectorSet,
+    pub extensions: PiResourceSelectorSet,
+    pub project_trusted: bool,
+    pub observed: bool,
+}
+
+impl PiSourceSelection {
+    pub fn from_layers(
+        global: Option<PiSettingsLayer>,
+        project: Option<PiSettingsLayer>,
+        trust: &PiProjectTrustEvidence,
+        flags: PiResourceFlags,
+    ) -> Self {
+        let project_trusted = trust.decision.is_trusted();
+        let mut selection = Self {
+            flags,
+            skills: PiResourceSelectorSet::default(),
+            prompts: PiResourceSelectorSet::default(),
+            extensions: PiResourceSelectorSet::default(),
+            project_trusted,
+            observed: flags.selections_observed,
+        };
+        if let Some(layer) = global {
+            selection.observed &= layer.observed;
+            selection.skills.extend(layer.skills);
+            selection.prompts.extend(layer.prompts);
+            selection.extensions.extend(layer.extensions);
+        }
+        // Project settings are strictly gated on Pi trust.json explicit trust.
+        if project_trusted && let Some(layer) = project {
+            selection.observed &= layer.observed;
+            selection.skills.extend(layer.skills);
+            selection.prompts.extend(layer.prompts);
+            selection.extensions.extend(layer.extensions);
+        }
+        selection
+    }
+
+    pub fn selector_for(&self, kind: PiResourceKind) -> &PiResourceSelectorSet {
+        match kind {
+            PiResourceKind::Skills => &self.skills,
+            PiResourceKind::Prompts => &self.prompts,
+            PiResourceKind::Extensions => &self.extensions,
+        }
+    }
+
+    pub fn kind_enabled(&self, kind: PiResourceKind) -> bool {
+        match kind {
+            PiResourceKind::Skills => !self.flags.no_skills,
+            PiResourceKind::Prompts => !self.flags.no_prompts,
+            PiResourceKind::Extensions => !self.flags.no_extensions,
+        }
+    }
+
+    pub fn asset_enabled(
+        &self,
+        kind: PiResourceKind,
+        file_path: &Path,
+        base_dir: &Path,
+        agent_dir: &Path,
+    ) -> bool {
+        if !self.kind_enabled(kind) {
+            return false;
+        }
+        if kind == PiResourceKind::Extensions
+            && is_managed_evertrace_extension(file_path, agent_dir)
+        {
+            return false;
+        }
+        self.selector_for(kind).path_enabled(file_path, base_dir)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PiAssetRootDescriptor {
+    pub scope: InventorySourceScope,
+    pub asset_kind: InventoryAssetKind,
+    pub resource_kind: Option<PiResourceKind>,
+    pub root: PathBuf,
+    /// When `false`, the root is gated out (e.g. untrusted project `.pi/` or `--no-*` flag)
+    /// and must be recorded as `observed: false` without scanning its contents.
+    pub scan_allowed: bool,
+    pub trust_gated_excluded: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PiFiniteAssetPlan {
+    pub instruction_files: Vec<(InventorySourceScope, PathBuf)>,
+    pub roots: Vec<PiAssetRootDescriptor>,
+    pub project_trusted: bool,
+    pub selections_observed: bool,
+}
+
+/// Returns true if `path` is EverTrace's own managed Pi extension (`<agent_dir>/extensions/evertrace[/index.ts]`).
+pub fn is_managed_evertrace_extension(path: &Path, agent_dir: &Path) -> bool {
+    path.starts_with(agent_dir.join("extensions").join("evertrace"))
+}
+
+/// Builds the deterministic finite Pi asset discovery plan for one `(home, agent_dir, worktree_root, cwd)`
+/// context. Untrusted project `.pi/` roots are explicitly emitted with `scan_allowed = false` and
+/// `trust_gated_excluded = true` so callers record `observed: false` and never scan them.
+pub fn pi_finite_asset_plan(
+    home: &Path,
+    agent_dir: &Path,
+    worktree_root: &Path,
+    cwd: &Path,
+    selection: &PiSourceSelection,
+) -> Result<PiFiniteAssetPlan, InventoryParseError> {
+    let home = normalize_lexical_absolute(home.to_str().ok_or(InventoryParseError)?)
+        .ok_or(InventoryParseError)?;
+    let agent_dir = normalize_lexical_absolute(agent_dir.to_str().ok_or(InventoryParseError)?)
+        .ok_or(InventoryParseError)?;
+    let worktree_root =
+        normalize_lexical_absolute(worktree_root.to_str().ok_or(InventoryParseError)?)
+            .ok_or(InventoryParseError)?;
+    let cwd = normalize_lexical_absolute(cwd.to_str().ok_or(InventoryParseError)?)
+        .ok_or(InventoryParseError)?;
+    let (home, agent_dir, worktree_root, cwd) = (
+        home.as_path(),
+        agent_dir.as_path(),
+        worktree_root.as_path(),
+        cwd.as_path(),
+    );
+    if !cwd.starts_with(worktree_root) {
+        return Err(InventoryParseError);
+    }
+    let trusted = selection.project_trusted;
+    let mut instruction_files = Vec::new();
+
+    if !selection.flags.no_context_files {
+        for filename in PI_CONTEXT_FILENAMES {
+            instruction_files.push((InventorySourceScope::User, agent_dir.join(filename)));
+        }
+        // Ancestor walk from worktree_root down to cwd (matching Pi's context file order).
+        let mut dirs = Vec::new();
+        let mut cursor = Some(cwd);
+        while let Some(dir) = cursor {
+            dirs.push(dir.to_path_buf());
+            if dir == worktree_root {
+                break;
+            }
+            cursor = dir.parent();
+        }
+        dirs.reverse();
+        for dir in dirs {
+            for filename in PI_CONTEXT_FILENAMES {
+                let candidate = dir.join(filename);
+                if !instruction_files
+                    .iter()
+                    .any(|(_, existing)| existing == &candidate)
+                {
+                    instruction_files.push((InventorySourceScope::Repository, candidate));
+                }
+            }
+        }
+    }
+
+    for filename in PI_SYSTEM_PROMPT_FILENAMES {
+        instruction_files.push((InventorySourceScope::User, agent_dir.join(filename)));
+        if trusted {
+            let cwd_prompt = cwd.join(".pi").join(filename);
+            instruction_files.push((InventorySourceScope::Repository, cwd_prompt.clone()));
+            let wt_prompt = worktree_root.join(".pi").join(filename);
+            if wt_prompt != cwd_prompt {
+                instruction_files.push((InventorySourceScope::Repository, wt_prompt));
+            }
+        }
+    }
+
+    let mut roots = Vec::new();
+    let mut push_root = |descriptor: PiAssetRootDescriptor| {
+        if !roots.iter().any(|existing: &PiAssetRootDescriptor| {
+            existing.scope == descriptor.scope
+                && existing.asset_kind == descriptor.asset_kind
+                && existing.root == descriptor.root
+        }) {
+            roots.push(descriptor);
+        }
+    };
+
+    // User-scope finite roots
+    push_root(PiAssetRootDescriptor {
+        scope: InventorySourceScope::User,
+        asset_kind: InventoryAssetKind::Skill,
+        resource_kind: Some(PiResourceKind::Skills),
+        root: agent_dir.join("skills"),
+        scan_allowed: selection.kind_enabled(PiResourceKind::Skills),
+        trust_gated_excluded: false,
+    });
+    push_root(PiAssetRootDescriptor {
+        scope: InventorySourceScope::User,
+        asset_kind: InventoryAssetKind::Skill,
+        resource_kind: Some(PiResourceKind::Skills),
+        root: home.join(".agents").join("skills"),
+        scan_allowed: selection.kind_enabled(PiResourceKind::Skills),
+        trust_gated_excluded: false,
+    });
+    push_root(PiAssetRootDescriptor {
+        scope: InventorySourceScope::User,
+        asset_kind: InventoryAssetKind::Documentation,
+        resource_kind: Some(PiResourceKind::Prompts),
+        root: agent_dir.join("prompts"),
+        scan_allowed: selection.kind_enabled(PiResourceKind::Prompts),
+        trust_gated_excluded: false,
+    });
+    push_root(PiAssetRootDescriptor {
+        scope: InventorySourceScope::User,
+        asset_kind: InventoryAssetKind::Documentation,
+        resource_kind: Some(PiResourceKind::Extensions),
+        root: agent_dir.join("extensions"),
+        scan_allowed: selection.kind_enabled(PiResourceKind::Extensions),
+        trust_gated_excluded: false,
+    });
+
+    // Project-scope `.pi/` roots (strictly trust-gated via trust.json)
+    let project_pi_dirs = if cwd == worktree_root {
+        vec![worktree_root.join(".pi")]
+    } else {
+        vec![worktree_root.join(".pi"), cwd.join(".pi")]
+    };
+    for pi_dir in project_pi_dirs {
+        for (subdir, asset_kind, resource_kind) in [
+            ("skills", InventoryAssetKind::Skill, PiResourceKind::Skills),
+            (
+                "prompts",
+                InventoryAssetKind::Documentation,
+                PiResourceKind::Prompts,
+            ),
+            (
+                "extensions",
+                InventoryAssetKind::Documentation,
+                PiResourceKind::Extensions,
+            ),
+        ] {
+            push_root(PiAssetRootDescriptor {
+                scope: InventorySourceScope::Repository,
+                asset_kind,
+                resource_kind: Some(resource_kind),
+                root: pi_dir.join(subdir),
+                scan_allowed: trusted && selection.kind_enabled(resource_kind),
+                trust_gated_excluded: !trusted,
+            });
+        }
+    }
+
+    // Extra local paths declared in settings.json layers
+    for (resource_kind, asset_kind) in [
+        (PiResourceKind::Skills, InventoryAssetKind::Skill),
+        (PiResourceKind::Prompts, InventoryAssetKind::Documentation),
+        (
+            PiResourceKind::Extensions,
+            InventoryAssetKind::Documentation,
+        ),
+    ] {
+        for extra in &selection.selector_for(resource_kind).extra_paths {
+            let scope = if extra.starts_with(worktree_root) {
+                InventorySourceScope::Repository
+            } else {
+                InventorySourceScope::User
+            };
+            let trust_blocked = scope == InventorySourceScope::Repository && !trusted;
+            push_root(PiAssetRootDescriptor {
+                scope,
+                asset_kind,
+                resource_kind: Some(resource_kind),
+                root: extra.clone(),
+                scan_allowed: !trust_blocked && selection.kind_enabled(resource_kind),
+                trust_gated_excluded: trust_blocked,
+            });
+        }
+    }
+
+    Ok(PiFiniteAssetPlan {
+        instruction_files,
+        roots,
+        project_trusted: trusted,
+        selections_observed: selection.observed,
+    })
+}
+
+fn extract_string_array(value: &Value) -> Result<Vec<String>, InventoryParseError> {
+    let array = value.as_array().ok_or(InventoryParseError)?;
+    if array.len() > 256 {
+        return Err(InventoryParseError);
+    }
+    array
+        .iter()
+        .map(|item| {
+            let text = item.as_str().ok_or(InventoryParseError)?;
+            if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
+                return Err(InventoryParseError);
+            }
+            Ok(text.to_owned())
+        })
+        .collect()
+}
+
+fn extract_skills_entries(value: &Value) -> Result<Vec<String>, InventoryParseError> {
+    if value.is_array() {
+        return extract_string_array(value);
+    }
+    let object = value.as_object().ok_or(InventoryParseError)?;
+    match object.get("customDirectories") {
+        Some(dirs) => extract_string_array(dirs),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn parse_selector_entries(
+    entries: &[String],
+    base_dir: &Path,
+    home: &Path,
+    observed: &mut bool,
+) -> Result<PiResourceSelectorSet, InventoryParseError> {
+    let mut set = PiResourceSelectorSet::default();
+    for entry in entries {
+        if let Some(pattern) = entry.strip_prefix('!') {
+            if !pattern.is_empty() {
+                set.excludes.push(pattern.to_owned());
+            }
+        } else if let Some(path) = entry.strip_prefix('+') {
+            if !path.is_empty() {
+                set.force_includes.push(normalize_exact_pattern(path, home));
+            }
+        } else if let Some(path) = entry.strip_prefix('-') {
+            if !path.is_empty() {
+                set.force_excludes.push(normalize_exact_pattern(path, home));
+            }
+        } else if entry.starts_with("builtin:") {
+            continue;
+        } else if entry.contains('*') || entry.contains('?') {
+            *observed = false;
+        } else if let Some(resolved) = resolve_local_setting_path(entry, base_dir, home) {
+            if !set.extra_paths.contains(&resolved) {
+                set.extra_paths.push(resolved);
+            }
+        } else {
+            *observed = false;
+        }
+    }
+    Ok(set)
+}
+
+fn resolve_local_setting_path(raw: &str, base_dir: &Path, home: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("npm:")
+        || trimmed.starts_with("git:")
+        || trimmed.starts_with("github:")
+        || trimmed.starts_with("http:")
+        || trimmed.starts_with("https:")
+        || trimmed.starts_with("ssh:")
+    {
+        return None;
+    }
+    let candidate = if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        base_dir.join(trimmed)
+    };
+    normalize_path_lexical(&candidate)
+}
+
+fn normalize_path_lexical(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir if out.pop() => {}
+            Component::ParentDir => return None,
+        }
+    }
+    Some(out)
+}
+
+fn normalize_exact_pattern(pattern: &str, home: &Path) -> String {
+    let stripped = pattern.strip_prefix("./").unwrap_or(pattern);
+    if stripped == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    if let Some(rest) = stripped.strip_prefix("~/") {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    stripped.to_owned()
+}
+
+fn matches_any_exact(file_path: &Path, patterns: &[String], base_dir: &Path) -> bool {
+    let rel = file_path.strip_prefix(base_dir).ok().and_then(Path::to_str);
+    let full = file_path.to_str();
+    let is_skill = file_path.file_name().and_then(|v| v.to_str()) == Some("SKILL.md");
+    let parent_dir = is_skill.then(|| file_path.parent()).flatten();
+    let parent_rel = parent_dir
+        .and_then(|dir| dir.strip_prefix(base_dir).ok())
+        .and_then(Path::to_str);
+    let parent_full = parent_dir.and_then(Path::to_str);
+
+    patterns.iter().any(|pattern| {
+        let norm = pattern.strip_prefix("./").unwrap_or(pattern);
+        rel == Some(norm)
+            || full == Some(norm)
+            || (is_skill && (parent_rel == Some(norm) || parent_full == Some(norm)))
+    })
+}
+
+fn matches_any_pattern(file_path: &Path, patterns: &[String], base_dir: &Path) -> bool {
+    let rel = file_path.strip_prefix(base_dir).ok().and_then(Path::to_str);
+    let name = file_path.file_name().and_then(|v| v.to_str());
+    let full = file_path.to_str();
+    let is_skill = name == Some("SKILL.md");
+    let parent_dir = is_skill.then(|| file_path.parent()).flatten();
+    let parent_rel = parent_dir
+        .and_then(|dir| dir.strip_prefix(base_dir).ok())
+        .and_then(Path::to_str);
+    let parent_name = parent_dir
+        .and_then(Path::file_name)
+        .and_then(|v| v.to_str());
+    let parent_full = parent_dir.and_then(Path::to_str);
+
+    patterns.iter().any(|pattern| {
+        let norm = pattern.strip_prefix("./").unwrap_or(pattern);
+        [rel, name, full]
+            .into_iter()
+            .flatten()
+            .any(|candidate| wildcard_match(norm, candidate))
+            || (is_skill
+                && [parent_rel, parent_name, parent_full]
+                    .into_iter()
+                    .flatten()
+                    .any(|candidate| wildcard_match(norm, candidate)))
+    })
+}
+
+/// Linear-space, non-backtracking wildcard matcher supporting `*` and `?`.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trust::PiTrustDecision;
+
+    #[test]
+    fn settings_parser_handles_overrides_precedence_and_unobserved_packages() {
+        let home = Path::new("/home/u");
+        let agent = Path::new("/home/u/.pi/agent");
+        let layer = PiSettingsLayer::parse(
+            br#"{
+                "skills": ["!skills/wip/*", "+skills/wip/keep/SKILL.md", "-skills/off/SKILL.md", "./extra-skills"],
+                "prompts": ["-prompts/draft.md"],
+                "extensions": ["-builtin:mcp", "-extensions/noisy.ts"]
+            }"#,
+            agent,
+            home,
+        )
+        .unwrap();
+        assert!(layer.observed);
+        assert_eq!(layer.skills.extra_paths, vec![agent.join("extra-skills")]);
+        assert!(
+            !layer
+                .skills
+                .path_enabled(&agent.join("skills/wip/drop/SKILL.md"), agent)
+        );
+        assert!(
+            layer
+                .skills
+                .path_enabled(&agent.join("skills/wip/keep/SKILL.md"), agent)
+        );
+        assert!(
+            !layer
+                .skills
+                .path_enabled(&agent.join("skills/off/SKILL.md"), agent)
+        );
+        assert!(
+            !layer
+                .prompts
+                .path_enabled(&agent.join("prompts/draft.md"), agent)
+        );
+        assert!(
+            layer
+                .prompts
+                .path_enabled(&agent.join("prompts/review.md"), agent)
+        );
+
+        let with_pkg =
+            PiSettingsLayer::parse(br#"{"packages": ["npm:@acme/pi-pack"]}"#, agent, home).unwrap();
+        assert!(with_pkg.has_packages);
+        assert!(!with_pkg.observed);
+    }
+
+    #[test]
+    fn finite_asset_plan_gates_project_dot_pi_on_trust_and_excludes_managed_evertrace() {
+        let home = Path::new("/home/u");
+        let agent = Path::new("/home/u/.pi/agent");
+        let repo = Path::new("/work/repo");
+        let cwd = Path::new("/work/repo/sub");
+
+        let global = PiSettingsLayer::parse(br#"{}"#, agent, home).unwrap();
+        let project =
+            PiSettingsLayer::parse(br#"{"skills": ["custom-skills"]}"#, &cwd.join(".pi"), home)
+                .unwrap();
+
+        let untrusted = PiProjectTrustEvidence {
+            decision: PiTrustDecision::Absent,
+            matched_path: None,
+        };
+        let untrusted_sel = PiSourceSelection::from_layers(
+            Some(global.clone()),
+            Some(project.clone()),
+            &untrusted,
+            PiResourceFlags {
+                selections_observed: true,
+                ..PiResourceFlags::default()
+            },
+        );
+        assert!(untrusted_sel.skills.extra_paths.is_empty());
+        assert!(!untrusted_sel.asset_enabled(
+            PiResourceKind::Extensions,
+            &agent.join("extensions/evertrace/index.ts"),
+            agent,
+            agent,
+        ));
+        assert!(untrusted_sel.asset_enabled(
+            PiResourceKind::Extensions,
+            &agent.join("extensions/user-ext/index.ts"),
+            agent,
+            agent,
+        ));
+        assert!(untrusted_sel.asset_enabled(
+            PiResourceKind::Extensions,
+            &agent.join("extensions/evertrace-custom/index.ts"),
+            agent,
+            agent,
+        ));
+        assert!(
+            pi_finite_asset_plan(home, agent, repo, Path::new("/outside"), &untrusted_sel).is_err()
+        );
+
+        let untrusted_plan = pi_finite_asset_plan(home, agent, repo, cwd, &untrusted_sel).unwrap();
+        assert!(!untrusted_plan.project_trusted);
+        assert!(
+            untrusted_plan
+                .roots
+                .iter()
+                .filter(|r| r.scope == InventorySourceScope::Repository)
+                .all(|r| !r.scan_allowed && r.trust_gated_excluded)
+        );
+        assert!(
+            !untrusted_plan
+                .instruction_files
+                .iter()
+                .any(|(_, p)| p.ends_with(".pi/APPEND_SYSTEM.md"))
+        );
+
+        let trusted = PiProjectTrustEvidence {
+            decision: PiTrustDecision::ExplicitTrue,
+            matched_path: Some(repo.to_path_buf()),
+        };
+        let trusted_sel = PiSourceSelection::from_layers(
+            Some(global),
+            Some(project),
+            &trusted,
+            PiResourceFlags {
+                selections_observed: true,
+                ..PiResourceFlags::default()
+            },
+        );
+        let trusted_plan = pi_finite_asset_plan(home, agent, repo, cwd, &trusted_sel).unwrap();
+        assert!(trusted_plan.project_trusted);
+        assert!(
+            trusted_plan
+                .roots
+                .iter()
+                .filter(|r| r.scope == InventorySourceScope::Repository)
+                .all(|r| r.scan_allowed && !r.trust_gated_excluded)
+        );
+        assert!(
+            trusted_plan
+                .roots
+                .iter()
+                .any(|r| r.root == cwd.join(".pi/custom-skills"))
+        );
+        assert!(
+            trusted_plan
+                .instruction_files
+                .iter()
+                .any(|(_, p)| p == &cwd.join(".pi/APPEND_SYSTEM.md"))
+        );
+    }
+
+    #[test]
+    fn host_cli_flags_track_no_resource_toggles_and_fail_closed_on_dynamic_overrides() {
+        let clean = PiResourceFlags::from_host_args(&[
+            "pi".into(),
+            "--no-skills".into(),
+            "--no-prompt-templates".into(),
+            "-nc".into(),
+            "--".into(),
+            "--extension".into(),
+            "prompt-text".into(),
+        ]);
+        assert!(clean.no_skills);
+        assert!(clean.no_prompts);
+        assert!(!clean.no_extensions);
+        assert!(clean.no_context_files);
+        assert!(clean.selections_observed);
+
+        let dynamic = PiResourceFlags::from_host_args(&[
+            "pi".into(),
+            "--extension".into(),
+            "/tmp/custom.ts".into(),
+        ]);
+        assert!(!dynamic.selections_observed);
+    }
+}

@@ -6,7 +6,10 @@
 pub mod capabilities;
 pub mod extension_assets;
 pub mod install;
+pub mod inventory;
+pub mod recovery;
 pub mod session_import;
+pub mod trust;
 
 pub const PI_LOCAL_MANIFEST_ID: &str = "pi_local_v1";
 pub const PI_ELIGIBLE_EVENT_MANIFEST: &str = "pi_host_events_v1";
