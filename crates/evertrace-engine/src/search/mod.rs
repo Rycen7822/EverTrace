@@ -1,3 +1,4 @@
+use evertrace_domain::config::SearchMode;
 use evertrace_domain::evidence::CaptureCompleteness;
 use evertrace_domain::query::{
     AnswerShape, LifecycleBoundary, Polarity, QueryError, QueryFacetSet, ScopeBoundary,
@@ -6,6 +7,7 @@ use evertrace_domain::query::{
 };
 use evertrace_domain::revision::RevisionId;
 
+pub(crate) mod deep;
 pub(crate) mod detail;
 pub(crate) mod execution;
 pub(crate) mod expand;
@@ -49,6 +51,17 @@ pub(crate) struct ExplicitSearchFilters {
     pub scope: Option<ScopeBoundary>,
     pub lifecycle: Option<LifecycleBoundary>,
     pub capture_completeness: Option<CaptureCompleteness>,
+    pub mode: Option<SearchMode>,
+}
+
+impl ExplicitSearchFilters {
+    pub(crate) fn has_narrowing_filters(&self) -> bool {
+        self.source.is_some()
+            || self.statement.is_some()
+            || self.scope.is_some()
+            || self.lifecycle.is_some()
+            || self.capture_completeness.is_some()
+    }
 }
 
 pub(crate) fn has_search_filter(input: &str) -> bool {
@@ -108,6 +121,13 @@ pub(crate) fn explicit_search_filters(
                     serde_json::from_value(serde_json::Value::String(value.into()))
                         .map_err(|_| QueryError::Invalid)?,
                 );
+            }
+            "mode" if filters.mode.is_none() => {
+                filters.mode = Some(match value {
+                    "fast" => SearchMode::Fast,
+                    "deep" => SearchMode::Deep,
+                    _ => return Err(QueryError::Invalid),
+                });
             }
             _ => return Err(QueryError::Invalid),
         }
@@ -567,4 +587,28 @@ pub(crate) fn explicit_exact_slots(input: &str, targets: &[String]) -> Option<Ve
         }
     }
     (!identifiers.is_empty()).then_some(identifiers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_search_filters_parses_mode_and_rejects_invalid_or_duplicate() {
+        let (query, parsed) = explicit_search_filters("deadlock fix; filter mode=deep").unwrap();
+        assert_eq!(query, "deadlock fix");
+        let filters = parsed.unwrap();
+        assert_eq!(filters.mode, Some(SearchMode::Deep));
+        assert!(!filters.has_narrowing_filters());
+
+        let (_, combined) =
+            explicit_search_filters("deadlock fix; filter mode=fast source=user").unwrap();
+        let combined = combined.unwrap();
+        assert_eq!(combined.mode, Some(SearchMode::Fast));
+        assert_eq!(combined.source, Some(SourceBoundary::User));
+        assert!(combined.has_narrowing_filters());
+
+        assert!(explicit_search_filters("q; filter mode=turbo").is_err());
+        assert!(explicit_search_filters("q; filter mode=fast mode=deep").is_err());
+    }
 }

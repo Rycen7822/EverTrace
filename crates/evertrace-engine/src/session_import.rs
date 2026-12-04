@@ -3307,14 +3307,27 @@ pub(crate) async fn source_rows_read_assessment(
     ),
     SessionImportServiceError,
 > {
-    let mut sources = BTreeMap::new();
-    let mut observations = BTreeMap::new();
-    let mut physical_sources = BTreeMap::new();
+    let mut row_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut surface_observations: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut derived_observations: BTreeMap<
+        String,
+        Vec<(evertrace_domain::ids::SourceObservationId, bool)>,
+    > = BTreeMap::new();
+    let mut episode_digests: Vec<(String, evertrace_domain::ids::WorkEpisodeId, Vec<String>)> =
+        Vec::new();
+    let mut physical_sources: BTreeMap<String, Vec<evertrace_domain::ids::SourceObservationId>> =
+        BTreeMap::new();
     let mut blocked = std::collections::BTreeSet::new();
     for row in rows {
         if !matches!(
             row.object_kind.as_deref(),
-            Some("source_receipt" | "source_observation" | "evidence_surface" | "semantic_digest")
+            Some(
+                "source_receipt"
+                    | "source_observation"
+                    | "evidence_surface"
+                    | "semantic_digest"
+                    | "work_episode"
+            )
         ) {
             continue;
         }
@@ -3326,71 +3339,171 @@ pub(crate) async fn source_rows_read_assessment(
         .map_err(|_| SessionImportServiceError::Corrupt)?;
         match payload {
             JournalPayload::SemanticDigestRecorded(digest) => {
-                let Some(source) = &digest.source_target else {
-                    continue;
-                };
                 digest
                     .validate()
                     .map_err(|_| SessionImportServiceError::Corrupt)?;
-                if source_summary_receipts_rows(
-                    all_rows,
-                    source,
-                    digest.from_watermark,
-                    digest.to_watermark,
-                    &digest.selected_direct_refs,
-                )
-                .is_err()
-                {
-                    blocked.insert(row.row_id.clone());
-                    continue;
+                if let Some(source) = &digest.source_target {
+                    if source_summary_receipts_rows(
+                        all_rows,
+                        source,
+                        digest.from_watermark,
+                        digest.to_watermark,
+                        &digest.selected_direct_refs,
+                    )
+                    .is_err()
+                    {
+                        blocked.insert(row.row_id.clone());
+                        continue;
+                    }
+                    row_sources
+                        .entry(row.row_id.clone())
+                        .or_default()
+                        .insert(source.source_instance_id.as_str().to_owned());
+                } else if let Some(episode_id) = digest.episode_id {
+                    episode_digests.push((
+                        row.row_id.clone(),
+                        episode_id,
+                        digest.selected_direct_refs.clone(),
+                    ));
                 }
-                sources.insert(
-                    row.row_id.clone(),
-                    source.source_instance_id.as_str().to_owned(),
-                );
+            }
+            JournalPayload::WorkEpisodeRecorded(episode) => {
+                if !episode.source_observation_refs.is_empty() {
+                    let entry = derived_observations.entry(row.row_id.clone()).or_default();
+                    let phys = physical_sources.entry(row.row_id.clone()).or_default();
+                    for obs_id in episode.source_observation_refs {
+                        entry.push((obs_id, true));
+                        phys.push(obs_id);
+                    }
+                }
             }
             JournalPayload::SourceReceiptRecorded(receipt) => {
-                physical_sources.insert(row.row_id.clone(), receipt.source_observation_id);
-                sources.insert(
-                    row.row_id.clone(),
-                    receipt.source_instance_id.as_str().to_owned(),
-                );
+                physical_sources
+                    .entry(row.row_id.clone())
+                    .or_default()
+                    .push(receipt.source_observation_id);
+                row_sources
+                    .entry(row.row_id.clone())
+                    .or_default()
+                    .insert(receipt.source_instance_id.as_str().to_owned());
             }
             JournalPayload::SourceObservationRecorded(observation) => {
-                physical_sources.insert(row.row_id.clone(), observation.source_observation_id);
-                sources.insert(
-                    row.row_id.clone(),
-                    observation.source_instance_id.as_str().to_owned(),
-                );
+                physical_sources
+                    .entry(row.row_id.clone())
+                    .or_default()
+                    .push(observation.source_observation_id);
+                row_sources
+                    .entry(row.row_id.clone())
+                    .or_default()
+                    .insert(observation.source_instance_id.as_str().to_owned());
             }
             JournalPayload::EvidenceSurfaceRecorded(surface) => {
                 physical_sources
-                    .insert(row.row_id.clone(), surface.source_observation_revision_ref);
-                observations.insert(
-                    format!(
+                    .entry(row.row_id.clone())
+                    .or_default()
+                    .push(surface.source_observation_revision_ref);
+                surface_observations
+                    .entry(format!(
                         "object:evidence:source_observation:{}",
                         surface.source_observation_revision_ref
-                    ),
-                    row.row_id.clone(),
-                );
+                    ))
+                    .or_default()
+                    .push(row.row_id.clone());
             }
             _ => return Err(SessionImportServiceError::Corrupt),
         }
     }
-    let observation_rows = match lookup {
-        Some(lookup) => observations
-            .keys()
-            .filter_map(|id| lookup.get(id.as_str()).copied())
-            .collect::<Vec<_>>(),
-        None => all_rows
+    if !episode_digests.is_empty() {
+        let ep_id_strings = episode_digests
             .iter()
-            .filter(|row| observations.contains_key(&row.row_id))
-            .collect(),
+            .map(|(_, ep_id, _)| ep_id.to_string())
+            .collect::<BTreeSet<_>>();
+        let mut episode_by_id: BTreeMap<
+            evertrace_domain::ids::WorkEpisodeId,
+            evertrace_domain::work::WorkEpisode,
+        > = BTreeMap::new();
+        for row in all_rows.iter().filter(|row| {
+            row.object_kind.as_deref() == Some("work_episode")
+                && row
+                    .object_id
+                    .as_deref()
+                    .is_some_and(|id| ep_id_strings.contains(id))
+        }) {
+            let JournalPayload::WorkEpisodeRecorded(episode) = serde_json::from_str(
+                row.payload_json
+                    .as_deref()
+                    .ok_or(SessionImportServiceError::Corrupt)?,
+            )
+            .map_err(|_| SessionImportServiceError::Corrupt)?
+            else {
+                return Err(SessionImportServiceError::Corrupt);
+            };
+            match episode_by_id.get(&episode.episode_id) {
+                Some(existing) if existing.revision_generation > episode.revision_generation => {}
+                _ => {
+                    episode_by_id.insert(episode.episode_id, *episode);
+                }
+            }
+        }
+        for (row_id, ep_id, direct_refs) in episode_digests {
+            let mut ep_obs = BTreeSet::new();
+            let mut is_session_episode = false;
+            if let Some(episode) = episode_by_id.get(&ep_id)
+                && !episode.source_observation_refs.is_empty()
+            {
+                is_session_episode = true;
+                ep_obs.extend(episode.source_observation_refs.iter().copied());
+            }
+            let entry = derived_observations.entry(row_id.clone()).or_default();
+            if is_session_episode {
+                let phys = physical_sources.entry(row_id.clone()).or_default();
+                for obs_id in &ep_obs {
+                    entry.push((*obs_id, true));
+                    phys.push(*obs_id);
+                }
+            }
+            for reference in &direct_refs {
+                if let Ok(obs_id) = reference.parse::<evertrace_domain::ids::SourceObservationId>()
+                    && !ep_obs.contains(&obs_id)
+                {
+                    entry.push((obs_id, is_session_episode));
+                    if is_session_episode {
+                        physical_sources
+                            .entry(row_id.clone())
+                            .or_default()
+                            .push(obs_id);
+                    }
+                }
+            }
+        }
+    }
+    let mut needed_obs_row_ids: BTreeSet<String> = surface_observations.keys().cloned().collect();
+    for obs_list in derived_observations.values() {
+        for (obs_id, _) in obs_list {
+            needed_obs_row_ids.insert(format!("object:evidence:source_observation:{obs_id}"));
+        }
+    }
+    let obs_rows: BTreeMap<&str, &evertrace_store::ObjectRow> = if needed_obs_row_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        match lookup {
+            Some(lookup) => needed_obs_row_ids
+                .iter()
+                .filter_map(|id| {
+                    lookup
+                        .get(id.as_str())
+                        .map(|row| (row.row_id.as_str(), *row))
+                })
+                .collect(),
+            None => all_rows
+                .iter()
+                .filter(|row| needed_obs_row_ids.contains(&row.row_id))
+                .map(|row| (row.row_id.as_str(), row))
+                .collect(),
+        }
     };
-    for row in observation_rows {
-        let Some(target) = observations.get(&row.row_id) else {
-            continue;
-        };
+    let mut obs_instances: BTreeMap<String, String> = BTreeMap::new();
+    for (row_id, row) in obs_rows {
         let JournalPayload::SourceObservationRecorded(observation) = serde_json::from_str(
             row.payload_json
                 .as_deref()
@@ -3400,24 +3513,94 @@ pub(crate) async fn source_rows_read_assessment(
         else {
             return Err(SessionImportServiceError::Corrupt);
         };
-        sources.insert(
-            target.clone(),
+        obs_instances.insert(
+            row_id.to_owned(),
             observation.source_instance_id.as_str().to_owned(),
         );
     }
-    if observations
-        .values()
-        .any(|target| !sources.contains_key(target))
-    {
-        return Err(SessionImportServiceError::Corrupt);
+    for (obs_row_id, targets) in &surface_observations {
+        let Some(instance_id) = obs_instances.get(obs_row_id) else {
+            return Err(SessionImportServiceError::Corrupt);
+        };
+        for target in targets {
+            row_sources
+                .entry(target.clone())
+                .or_default()
+                .insert(instance_id.clone());
+        }
+    }
+    for (row_id, obs_list) in derived_observations {
+        let mut session_obs_refs = BTreeSet::new();
+        for (obs_id, require_present) in obs_list {
+            let obs_row_id = format!("object:evidence:source_observation:{obs_id}");
+            match obs_instances.get(&obs_row_id) {
+                Some(instance_id) => {
+                    let is_session = evertrace_store::is_session_import_source(instance_id);
+                    if is_session || require_present {
+                        row_sources
+                            .entry(row_id.clone())
+                            .or_default()
+                            .insert(instance_id.clone());
+                        if is_session {
+                            physical_sources
+                                .entry(row_id.clone())
+                                .or_default()
+                                .push(obs_id);
+                        }
+                        session_obs_refs.insert(obs_id.to_string());
+                    }
+                }
+                None if require_present => {
+                    blocked.insert(row_id.clone());
+                    break;
+                }
+                None => {}
+            }
+        }
+        if !blocked.contains(&row_id) && !session_obs_refs.is_empty() {
+            let refs_vec: Vec<String> = session_obs_refs.into_iter().collect();
+            for chunk in refs_vec.chunks(64) {
+                let suppressed =
+                    evertrace_store::ObjectDeletionCandidateAdmissionView::for_source_refs_rows(
+                        all_rows, chunk,
+                    )
+                    .and_then(|view| view.source_refs_suppressed(chunk))
+                    .map_err(|_| SessionImportServiceError::Corrupt)?;
+                if suppressed {
+                    blocked.insert(row_id.clone());
+                    break;
+                }
+            }
+        }
+    }
+    let mut sources = BTreeMap::new();
+    let mut source_row_owners = BTreeMap::new();
+    for (row_id, instance_ids) in row_sources {
+        for (idx, instance_id) in instance_ids.into_iter().enumerate() {
+            let key = if idx == 0 {
+                row_id.clone()
+            } else {
+                let composite = format!("{row_id}#{idx}");
+                source_row_owners.insert(composite.clone(), row_id.clone());
+                composite
+            };
+            sources.insert(key, instance_id);
+        }
     }
     let deadline =
         deadline.unwrap_or_else(|| Instant::now() + crate::repository::SESSION_ROOT_PROBE_BUDGET);
     let (denied, mut revoked) =
         source_instance_read_assessment(writer, authority, sources, Some(deadline)).await?;
-    blocked.extend(denied);
+    for denied_key in denied {
+        if let Some(owner) = source_row_owners.get(&denied_key) {
+            blocked.insert(owner.clone());
+        } else {
+            blocked.insert(denied_key);
+        }
+    }
     let physical = physical_sources
         .values()
+        .flatten()
         .copied()
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -3440,10 +3623,12 @@ pub(crate) async fn source_rows_read_assessment(
         blocked.extend(
             physical_sources
                 .iter()
-                .filter(|(_, id)| {
-                    scopes
-                        .get(id)
-                        .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
+                .filter(|(_, obs_ids)| {
+                    obs_ids.iter().any(|id| {
+                        scopes
+                            .get(id)
+                            .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
+                    })
                 })
                 .map(|(row, _)| row.clone()),
         );

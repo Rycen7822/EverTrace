@@ -385,7 +385,7 @@ fn delete_and_report_inner(
 pub(crate) async fn conservative_prune(
     data_dir: &std::path::Path,
     sqlite: &SqliteHandle,
-    vector_index: Option<&crate::vector_index::ZvecVectorIndex>,
+    vector_index: &crate::connection::SharedVectorIndex,
     mut report: GcReport,
 ) -> Result<GcReport, StoreError> {
     let root = evertrace_capture::confined_read::ConfinedRoot::open_owned_private(
@@ -405,7 +405,11 @@ pub(crate) async fn conservative_prune(
         .lock()
         .map_err(|_| StoreError::StoreCorrupt)?
         .optimize_database()?;
-    if let Some(index) = vector_index {
+    if let Some(index) = vector_index
+        .read()
+        .map_err(|_| StoreError::StoreCorrupt)?
+        .as_ref()
+    {
         index.optimize()?;
     }
     report.conservative_prune[0].completed = true;

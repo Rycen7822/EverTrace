@@ -628,6 +628,13 @@ mod tests {
 
         let mut changed = initial.config().clone();
         changed.search.get_token_budget = 17;
+        changed.search.default_mode = evertrace_domain::config::SearchMode::Deep;
+        changed.search.fast_candidate_limit = 5;
+        changed.segmentation.batch_messages = 12;
+        changed.embedding.enabled = true;
+        changed.embedding.dimensions = 768;
+        changed.rerank.enabled = true;
+        changed.rerank.top_n = 8;
         let changed = EffectiveConfig::new(changed).unwrap();
         std::fs::write(&path, changed.to_toml().unwrap()).unwrap();
 

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::config_input as config;
 
-const MCP_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+const MCP_FRAME_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Lifecycle {

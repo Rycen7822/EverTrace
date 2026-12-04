@@ -4,6 +4,7 @@ mod detector;
 mod incremental;
 mod production;
 pub(crate) mod refinement;
+pub(crate) mod session_episode;
 mod token;
 
 pub(crate) use burst::{BurstFoldUpdate, OperationBurstFolder, close_burst};

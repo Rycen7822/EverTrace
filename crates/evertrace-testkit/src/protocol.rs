@@ -20,6 +20,10 @@ enum StubBody {
         review: Vec<u8>,
         summary: Vec<u8>,
     },
+    Scripted {
+        boundary: std::collections::VecDeque<Vec<u8>>,
+        synthesis: std::collections::VecDeque<Vec<u8>>,
+    },
 }
 
 impl ProviderStub {
@@ -108,6 +112,22 @@ impl ProviderStub {
         )
     }
 
+    pub async fn scripted_session(boundary: Vec<Vec<u8>>, synthesis: Vec<Vec<u8>>) -> Self {
+        let count = boundary.len() + synthesis.len();
+        Self::serve(
+            200,
+            StubBody::Scripted {
+                boundary: boundary.into(),
+                synthesis: synthesis.into(),
+            },
+            std::time::Duration::ZERO,
+            count,
+            None,
+            false,
+        )
+        .await
+    }
+
     async fn repeat_delayed(
         status: u16,
         body: Vec<u8>,
@@ -133,7 +153,7 @@ impl ProviderStub {
         let notify = std::sync::Arc::clone(&received);
         let summary = serde_json::from_slice::<serde_json::Value>(match &body {
             StubBody::Repeat(body) => body,
-            StubBody::Methods { .. } => &[],
+            StubBody::Methods { .. } | StubBody::Scripted { .. } => &[],
         })
         .ok()
         .and_then(|envelope| {
@@ -143,6 +163,7 @@ impl ProviderStub {
         })
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
         .is_some_and(|content| content.get("candidates").is_some());
+        let mut body = body;
         let task = tokio::spawn(async move {
             let mut captured = Vec::with_capacity(count);
             let mut index = 0;
@@ -178,29 +199,67 @@ impl ProviderStub {
                 let request = String::from_utf8_lossy(&bytes);
                 let method_request =
                     request.contains("Extract at most one nontrivial reusable method");
-                let method_no_op = summary && method_request;
-                let selected_body = match &body {
-                    StubBody::Repeat(body) => body.as_slice(),
-                    StubBody::Methods {
-                        source,
-                        review,
-                        summary,
-                    } => {
-                        if method_request {
-                            source
-                        } else if request.contains("Review one Procedure") {
-                            review
+                let review_request = request.contains("Review one Procedure");
+                let boundary_request = request
+                    .contains("partitioning the supplied chronological conversation messages");
+                let auto_method_no_op = (summary && method_request)
+                    || (matches!(body, StubBody::Scripted { .. })
+                        && (method_request || review_request));
+                let auto_boundary = summary && boundary_request;
+                let auto_auxiliary = auto_method_no_op || auto_boundary;
+                let auto_boundary_body = auto_boundary.then(|| auto_boundary_response(&bytes));
+                let scripted_body = match &mut body {
+                    StubBody::Scripted {
+                        boundary,
+                        synthesis,
+                    } if !auto_auxiliary => {
+                        if boundary_request {
+                            Some(boundary.pop_front().unwrap_or_else(|| {
+                                panic!(
+                                    "unexpected boundary request: {}",
+                                    &request[..request.len().min(600)]
+                                )
+                            }))
                         } else {
-                            summary
+                            Some(synthesis.pop_front().unwrap_or_else(|| {
+                                panic!(
+                                    "unexpected synthesis request: {}",
+                                    &request[..request.len().min(600)]
+                                )
+                            }))
                         }
                     }
+                    _ => None,
                 };
-                captured.push(bytes);
-                let notify_and_pause = !method_no_op
+                let selected_body: &[u8] = if let Some(ref dynamic) = auto_boundary_body {
+                    dynamic.as_slice()
+                } else if let Some(ref scripted) = scripted_body {
+                    scripted.as_slice()
+                } else {
+                    match &body {
+                        StubBody::Repeat(body) => body.as_slice(),
+                        StubBody::Methods {
+                            source,
+                            review,
+                            summary,
+                        } => {
+                            if method_request {
+                                source
+                            } else if review_request {
+                                review
+                            } else {
+                                summary
+                            }
+                        }
+                        StubBody::Scripted { .. } => &[],
+                    }
+                };
+                let notify_and_pause = !auto_auxiliary
                     && match &body {
-                        StubBody::Repeat(_) => true,
+                        StubBody::Repeat(_) | StubBody::Scripted { .. } => true,
                         StubBody::Methods { .. } => method_request,
                     };
+                captured.push(bytes);
                 if notify_and_pause {
                     notify.notify_one();
                 }
@@ -208,7 +267,7 @@ impl ProviderStub {
                     let _ = gate.await;
                 }
                 tokio::time::sleep(delay).await;
-                let status = if method_no_op {
+                let status = if auto_auxiliary {
                     200
                 } else if fail_first && index == 0 {
                     503
@@ -220,20 +279,24 @@ impl ProviderStub {
                     r#""usage":{"prompt_tokens":17,"completion_tokens":5}}"#,
                 )
                 .as_bytes();
-                let body = if method_no_op { no_op } else { selected_body };
+                let response_body = if auto_method_no_op {
+                    no_op
+                } else {
+                    selected_body
+                };
                 let reason = if status == 200 { "OK" } else { "ERROR" };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\n\
                      Content-Type: application/json\r\n\
                      Content-Length: {}\r\n\
                      Connection: close\r\n\r\n",
-                    body.len()
+                    response_body.len()
                 );
                 if stream.write_all(response.as_bytes()).await.is_ok() {
-                    let _ = stream.write_all(body).await;
+                    let _ = stream.write_all(response_body).await;
                     let _ = stream.shutdown().await;
                 }
-                if !method_no_op {
+                if !auto_auxiliary {
                     index += 1;
                 }
             }
@@ -252,8 +315,10 @@ impl ProviderStub {
         self.task.await.unwrap();
         if requests.len() > 1 {
             requests.retain(|request| {
-                !String::from_utf8_lossy(request)
-                    .contains("Extract at most one nontrivial reusable method")
+                let text = String::from_utf8_lossy(request);
+                !text.contains("Extract at most one nontrivial reusable method")
+                    && !text
+                        .contains("partitioning the supplied chronological conversation messages")
             });
         }
         assert_eq!(requests.len(), 1);
@@ -265,6 +330,36 @@ impl ProviderStub {
         self.task.await.unwrap();
         requests
     }
+}
+
+fn auto_boundary_response(raw_request: &[u8]) -> Vec<u8> {
+    let msg_count = raw_request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .and_then(|pos| serde_json::from_slice::<serde_json::Value>(&raw_request[pos + 4..]).ok())
+        .and_then(|req| {
+            req["messages"][1]["content"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        })
+        .and_then(|input| input["messages"].as_array().map(Vec::len))
+        .unwrap_or(1)
+        .max(1);
+    let content = serde_json::json!({
+        "segments": [{
+            "end_msg_idx": msg_count,
+            "phase_kind": "implement",
+            "phase_label": "session-segment",
+            "local_goal": "Complete session segment"
+        }],
+        "tail_start_msg_idx": msg_count
+    })
+    .to_string();
+    serde_json::to_vec(&serde_json::json!({
+        "choices": [{"message": {"content": content}}],
+        "usage": {"prompt_tokens": 17, "completion_tokens": 5}
+    }))
+    .unwrap()
 }
 
 fn endpoint_base(address: SocketAddr) -> String {

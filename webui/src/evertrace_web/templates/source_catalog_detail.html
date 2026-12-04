@@ -7,6 +7,68 @@
     data-archive-source="{{ item.source_instance_id }}">查看归档对话记录</button>
   <button class="button" type="button" data-archive-revisions="{{ item.source_instance_id }}">全部已保留归档修订</button>
 </div>
+{% if timeline %}
+<section class="episode-timeline" data-session-episodes data-timeline-state="{{ timeline.state }}">
+  <div class="episode-timeline-head">
+    <h3>工作片段进度</h3>
+    <div class="episode-timeline-badges">
+      {% if timeline.state == 'ready' %}
+        {% if timeline.episodes %}
+          <span class="badge">{{ timeline.matching_count if timeline.matching_count is not none else timeline.episodes|length }} 个片段</span>
+        {% elif timeline.legacy_digests %}
+          <span class="badge">历史摘要 {{ timeline.matching_count if timeline.matching_count is not none else timeline.legacy_digests|length }} 条</span>
+        {% endif %}
+        {% if timeline.pending_uncut_count > 0 %}
+          <span class="badge episode-pending-badge">待切分观察 {{ timeline.pending_uncut_count }} 条</span>
+        {% endif %}
+      {% else %}
+        <span class="badge">{{ timeline.state }}</span>
+      {% endif %}
+    </div>
+  </div>
+  {% if timeline.state == 'access_denied' %}
+    <div class="episode-empty review-reason">
+      <p>该会话当前无读取许可或仓库信任受限，未展示片段与摘要内容。</p>
+    </div>
+  {% elif timeline.state == 'missing' %}
+    <div class="episode-empty review-reason">
+      <p>该会话尚无已保留的片段或摘要记录。</p>
+    </div>
+  {% elif timeline.state != 'ready' %}
+    <div class="episode-empty review-reason">
+      <p>片段进度当前不可读取（状态：{{ timeline.state }}）。</p>
+    </div>
+  {% elif timeline.episodes %}
+    <div class="episode-timeline-list" data-session-episodes-list>
+      {% include 'session_episodes_items.html' %}
+    </div>
+  {% elif timeline.legacy_digests %}
+    <p class="muted episode-fallback-note">该会话尚未切分为工作片段，以下展示已保留的历史会话摘要。</p>
+    <div class="episode-timeline-list" data-session-episodes-list>
+      {% include 'session_episodes_items.html' %}
+    </div>
+  {% else %}
+    <div class="episode-empty review-reason">
+      {% if timeline.pending_uncut_count > 0 %}
+        <p>已收录 {{ timeline.pending_uncut_count }} 条待切分观察，等待后台完成工作片段切分。</p>
+      {% elif item.body_state in ('not_imported', 'queued', 'importing') %}
+        <p>正文尚未完成导入（{{ item.body_label }}），导入后将自动切分工作片段。</p>
+      {% else %}
+        <p>该会话暂无已生成的工作片段。</p>
+      {% endif %}
+    </div>
+  {% endif %}
+  {% if timeline.state == 'ready' and timeline.next_cursor %}
+    <div class="episode-timeline-more">
+      <button class="button" type="button"
+        data-session-episodes-next="{{ timeline.next_cursor }}"
+        data-session-id="{{ item.session_id }}"
+        data-source-instance-id="{{ item.source_instance_id }}"
+        data-frontier="{{ timeline.frontier }}">加载更多片段</button>
+    </div>
+  {% endif %}
+</section>
+{% endif %}
 <details class="compact-meta">
 <summary>目录、归属与水位元数据</summary>
 <dl class="source-metadata">
@@ -26,4 +88,4 @@
 </dl>
 </details>
 </div>
-{% else %}<div class="empty"><h3>选择一个已登记会话</h3><p>点击左侧会话即可查看归档对话记录与导入状态。</p></div>{% endif %}
+{% else %}<div class="empty"><h3>选择一个已登记会话</h3><p>点击左侧会话即可查看工作片段进度、归档对话记录与导入状态。</p></div>{% endif %}

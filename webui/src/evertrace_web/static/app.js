@@ -701,7 +701,16 @@ async function openSources(after = null) {
 }
 function followRecord(item, restore = null) {
   const current = state.selected;
-  if (!current) return;
+  if (!current) {
+    if (state.route === "sources" && sourceQuery.source_instance_id) {
+      const parent = {
+        catalog: true,
+        scroll: $("detail-body").scrollTop,
+      };
+      select({ ...item, path: [parent] }, restore);
+    }
+    return;
+  }
   const path = current.path || [];
   if (path.length >= 16) {
     notice("阅读路径已到上限，请先返回上一页。");
@@ -760,7 +769,71 @@ function returnSource() {
     openArchive(archive.query, archive.after, archive.parent, previous.scroll, archive.frontier);
     return;
   }
+  if (previous.catalog) {
+    state.selected = null;
+    state.content = null;
+    state.links = null;
+    state.revisions = null;
+    cancel();
+    $("detail-body").replaceChildren();
+    $("detail-ref").textContent = "";
+    void refresh();
+    return;
+  }
   select({ ...previous.item, path: path.slice(0, -1) }, previous);
+}
+async function loadMoreSessionEpisodes(button) {
+  const cursor = button.dataset.sessionEpisodesNext;
+  const sessionId = button.dataset.sessionId;
+  const sourceInstanceId = button.dataset.sourceInstanceId || null;
+  const frontier = button.dataset.frontier || null;
+  if (!cursor || !sessionId || button.disabled) return;
+  button.disabled = true;
+  const controller = new AbortController();
+  const prevController = state.controller;
+  let removed = false;
+  try {
+    const page = await api(
+      "read",
+      {
+        kind: "session_episodes",
+        session_id: sessionId,
+        source_instance_id: sourceInstanceId,
+        after: cursor,
+        expected_frontier: frontier,
+        limit: 32,
+      },
+      controller.signal,
+    );
+    if (
+      state.route !== "sources"
+      || state.controller !== prevController
+      || !button.isConnected
+      || document.hidden
+    ) return;
+    if (page.conflict) {
+      notice("会话片段水位已变化；请刷新后重新读取。");
+      refresh();
+      return;
+    }
+    const list = button.closest("[data-session-episodes]")?.querySelector("[data-session-episodes-list]");
+    if (list && page.html) list.append(htmlFragment(page.html));
+    if (page.next_cursor) {
+      button.dataset.sessionEpisodesNext = page.next_cursor;
+      button.dataset.frontier = page.frontier;
+    } else {
+      button.closest(".episode-timeline-more")?.remove();
+      removed = true;
+    }
+  } catch (error) {
+    if (error.name !== "AbortError" && button.isConnected) {
+      notice("更多会话片段暂不可读取。");
+    }
+  } finally {
+    if (!removed && button.isConnected) {
+      button.disabled = false;
+    }
+  }
 }
 async function readRevisions(item, after, frontier, controller, scroll = 0) {
   const result = await api(
@@ -1629,7 +1702,7 @@ $("detail-body").oninput = (event) => {
 $("detail-body").onclick = (event) => {
   const button = event.target.closest(
     `[data-archive-revisions], [data-archive-revision], [data-archive-record],
-    [data-archive-next], [data-archive-first], [data-archive-up], [data-content-open],
+    [data-archive-next], [data-archive-first], [data-archive-up], [data-session-episodes-next], [data-content-open],
     [data-content-nav], [data-revisions-open], [data-revisions-next], [data-detail-open],
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
@@ -1669,6 +1742,10 @@ $("detail-body").onclick = (event) => {
   }
   if (button.hasAttribute("data-archive-up")) {
     archiveUp();
+    return;
+  }
+  if (button.hasAttribute("data-session-episodes-next")) {
+    void loadMoreSessionEpisodes(button);
     return;
   }
   if (button.hasAttribute("data-archive-record")) {

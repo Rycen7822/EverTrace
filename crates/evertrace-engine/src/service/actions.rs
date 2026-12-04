@@ -321,9 +321,9 @@ impl McpActionService {
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
-        let (work_relation, temporal, count_unit, grounded_search) = if action
+        let (declared_mode, work_relation, temporal, count_unit, grounded_search) = if action
             == McpServiceAction::Search
-            && let Ok((text, _)) = crate::search::explicit_search_filters(&input)
+            && let Ok((text, filters)) = crate::search::explicit_search_filters(&input)
         {
             let invalid = |warning| {
                 empty_result(
@@ -347,9 +347,15 @@ impl McpActionService {
                 || crate::search::explicit_atom_relation(text, &refs).is_some()
                 || crate::search::explicit_global_support(text, &refs).is_some()
                 || crate::search::entity_list_topic(text).is_some();
-            (work_relation, temporal, count_unit, grounded)
+            (
+                filters.and_then(|f| f.mode),
+                work_relation,
+                temporal,
+                count_unit,
+                grounded,
+            )
         } else {
-            (None, None, None, false)
+            (None, None, None, None, false)
         };
         let exact_operator = temporal.is_some() || count_unit.is_some();
         let work_search = work_relation.is_none()
@@ -371,7 +377,8 @@ impl McpActionService {
                 .normal_search_current_context(request)
                 .await
                 .map_err(|_| McpServiceError::Store)?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
+            let deadline_budget = self.normal_search_deadline_budget(declared_mode);
+            let deadline = std::time::Instant::now() + deadline_budget;
             let anchor = super::scope::resolve_search_anchor(&context.scope, &binding, &client_cwd);
             let structured_search =
                 filtered_search || exact_operator || work_relation.is_some() || grounded_search;
@@ -686,13 +693,13 @@ pub(super) fn format_semantic_digest_for_mcp(
 ) -> (String, bool) {
     let mut out = String::new();
     let app = &digest.application;
-    let sections: [(&str, &[evertrace_domain::semantic::SemanticStructuredDelta]); 6] = [
-        ("progress", &app.progress_delta),
+    let high_priority_sections: [(&str, &[evertrace_domain::semantic::SemanticStructuredDelta]);
+        5] = [
         ("decisions", &app.decision_delta),
         ("failed_routes", &app.failed_routes),
-        ("resolved", &app.resolved_items),
-        ("open_loops", &app.open_loops),
         ("outcomes", &app.outcome_delta),
+        ("open_loops", &app.open_loops),
+        ("resolved", &app.resolved_items),
     ];
     let mut truncated = false;
     let push_bounded = |buf: &mut String, chunk: &str, trunc: &mut bool| {
@@ -710,6 +717,24 @@ pub(super) fn format_semantic_digest_for_mcp(
             buf.push_str(&chunk[..end]);
         }
     };
+    let push_delta_section =
+        |buf: &mut String,
+         trunc: &mut bool,
+         name: &str,
+         items: &[evertrace_domain::semantic::SemanticStructuredDelta]| {
+            if items.is_empty() || *trunc {
+                return;
+            }
+            push_bounded(buf, &format!("\n[{name}]\n"), trunc);
+            for item in items {
+                if *trunc {
+                    break;
+                }
+                let refs = item.direct_refs.join(", ");
+                let line = format!("- {}: {} [refs: {}]\n", item.label, item.value, refs);
+                push_bounded(buf, &line, trunc);
+            }
+        };
     push_bounded(
         &mut out,
         &format!(
@@ -718,19 +743,8 @@ pub(super) fn format_semantic_digest_for_mcp(
         ),
         &mut truncated,
     );
-    for (name, items) in sections {
-        if items.is_empty() || truncated {
-            continue;
-        }
-        push_bounded(&mut out, &format!("\n[{name}]\n"), &mut truncated);
-        for item in items {
-            if truncated {
-                break;
-            }
-            let refs = item.direct_refs.join(", ");
-            let line = format!("- {}: {} [refs: {}]\n", item.label, item.value, refs);
-            push_bounded(&mut out, &line, &mut truncated);
-        }
+    for (name, items) in high_priority_sections {
+        push_delta_section(&mut out, &mut truncated, name, items);
     }
     if !app.omissions.is_empty() && !truncated {
         push_bounded(&mut out, "\n[omissions]\n", &mut truncated);
@@ -743,6 +757,7 @@ pub(super) fn format_semantic_digest_for_mcp(
             push_bounded(&mut out, &line, &mut truncated);
         }
     }
+    push_delta_section(&mut out, &mut truncated, "progress", &app.progress_delta);
     (out, truncated)
 }
 
@@ -1311,5 +1326,78 @@ mod tests {
         let (short, cut) = format_semantic_digest_for_mcp(&digest, 512);
         assert!(cut);
         assert!(short.len() <= 512);
+    }
+
+    #[test]
+    fn format_semantic_digest_for_mcp_prioritizes_decisions_failures_and_outcomes_over_progress() {
+        use evertrace_domain::semantic::{
+            SemanticCompleteness, SemanticDigest, SemanticDigestApplication, SemanticDigestStatus,
+            SemanticDigestTrigger, SemanticOmission, SemanticStructuredDelta,
+        };
+
+        let delta = |label: &str, value: String| SemanticStructuredDelta {
+            label: label.into(),
+            value,
+            direct_refs: vec!["obs:aaa".into()],
+        };
+        let digest = SemanticDigest {
+            semantic_digest_id: evertrace_domain::ids::SemanticDigestId::new_v7(),
+            episode_id: None,
+            episode_revision_id: None,
+            task_id: None,
+            repository_id: None,
+            worktree_id: None,
+            from_watermark: 1,
+            to_watermark: 10,
+            episode_source_watermark: None,
+            episode_confirmation_watermark: None,
+            trigger: SemanticDigestTrigger::SourceMessages,
+            selected_direct_refs: vec!["obs:aaa".into()],
+            application: SemanticDigestApplication {
+                progress_delta: (0..8)
+                    .map(|idx| delta(&format!("step-{idx}"), "p".repeat(3_600)))
+                    .collect(),
+                decision_delta: vec![delta("decision", "keep cosine warmup schedule".into())],
+                failed_routes: vec![delta("failed", "lr=1e-2 hit CUDA OOM at step 12".into())],
+                outcome_delta: vec![delta("metric", "val_bpb=1.184 vs baseline 1.210".into())],
+                open_loops: vec![delta("todo", "verify checkpoint resume on rank 0".into())],
+                resolved_items: vec![delta("fixed", "eliminated dataloader deadlock".into())],
+                omissions: vec![SemanticOmission {
+                    category: "truncated_log".into(),
+                    reason: "stdout clipped to 4 KiB head+tail".into(),
+                    direct_refs: vec!["obs:aaa".into()],
+                }],
+                candidates: Vec::new(),
+                completeness: SemanticCompleteness::Partial,
+            },
+            model_id: "m".into(),
+            prompt_hash: [0; 32],
+            schema_version: 1,
+            algorithm_revision: "v1".into(),
+            effective_config_hash: [0; 32],
+            job_fingerprint: [0; 32],
+            status: SemanticDigestStatus::LlmEnriched,
+            created_at_us: 1,
+            source_target: None,
+        };
+        let (text, truncated) = format_semantic_digest_for_mcp(&digest, MCP_DIGEST_GET_MAX_BYTES);
+        assert!(truncated);
+        assert!(text.len() <= MCP_DIGEST_GET_MAX_BYTES);
+        let positions: Vec<usize> = [
+            "keep cosine warmup schedule",
+            "lr=1e-2 hit CUDA OOM at step 12",
+            "val_bpb=1.184 vs baseline 1.210",
+            "verify checkpoint resume on rank 0",
+            "eliminated dataloader deadlock",
+            "stdout clipped to 4 KiB head+tail",
+            "[progress]",
+        ]
+        .into_iter()
+        .map(|needle| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        })
+        .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

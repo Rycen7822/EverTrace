@@ -910,6 +910,45 @@ impl StoreReadHandle {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_session_episodes_metadata_context(
+        &self,
+        session_id: String,
+        source_instance_id: Option<String>,
+        after: Option<String>,
+        limit: u16,
+        cancelled: Arc<AtomicBool>,
+        deadline: Instant,
+        config_hash: [u8; 32],
+    ) -> Result<
+        O<(
+            ObjectReadState,
+            crate::projections::SessionEpisodesReadContext,
+        )>,
+        StoreError,
+    > {
+        self.read_live_state(move |state, binding| {
+            let read_state = read_state_for_binding(state, binding, config_hash);
+            let context = state.session_episodes_metadata(
+                &session_id,
+                source_instance_id.as_deref(),
+                after.as_deref(),
+                limit,
+                &cancelled,
+                deadline,
+            )?;
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::Io);
+            }
+            Ok(match context {
+                O::Page(context) => O::Page(Box::new((read_state, *context))),
+                O::TooLarge => O::TooLarge,
+                O::Conflict(frontier) => O::Conflict(frontier),
+            })
+        })
+        .await
+    }
+
     pub async fn read_scope_metadata_context(
         &self,
         query: ScopeDirectoryQuery,
@@ -1040,6 +1079,7 @@ fn build_metadata_batch(
         let page = match item {
             MetadataReadQuery::Scopes { .. }
             | MetadataReadQuery::Archive { .. }
+            | MetadataReadQuery::SessionEpisodes { .. }
             | MetadataReadQuery::References { .. }
             | MetadataReadQuery::ProcedureUsages { .. }
             | MetadataReadQuery::RecallLedger { .. } => return Err(StoreError::InvalidInput),

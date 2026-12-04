@@ -671,7 +671,19 @@ impl SqliteState {
         &mut self,
         journal_rows: &[JournalRow],
         delta: &AtomicProjectionDelta<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<String>, StoreError> {
+        self.commit_atomic_delta_with_before_commit(journal_rows, delta, |_| Ok(()))
+    }
+
+    pub(crate) fn commit_atomic_delta_with_before_commit<F>(
+        &mut self,
+        journal_rows: &[JournalRow],
+        delta: &AtomicProjectionDelta<'_>,
+        before_commit: F,
+    ) -> Result<Vec<String>, StoreError>
+    where
+        F: FnOnce(&[String]) -> Result<(), StoreError>,
+    {
         self.ensure_usable()?;
         self.revalidate()?;
         self.observe()?;
@@ -723,7 +735,7 @@ impl SqliteState {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|_| StoreError::Io)?;
         let mut poison = false;
-        let outcome: Result<(), StoreError> = (|| {
+        let outcome: Result<Vec<String>, StoreError> = (|| {
             revalidate_physical(&directory.0, directory.1, &file.0, file.1)?;
             let observed: i64 = connection
                 .pragma_query_value(None, "data_version", |row| row.get(0))
@@ -777,7 +789,7 @@ impl SqliteState {
             }
             sync_object_rows(connection, delta.objects)?;
             sync_relation_rows(connection, delta.relations)?;
-            sync_search_rows(connection, delta.search)?;
+            let deleted_search_rows = sync_search_rows(connection, delta.search)?;
             let updated = connection
                 .execute(
                     "UPDATE store_meta SET frontier = ?1 WHERE id = 1",
@@ -787,27 +799,31 @@ impl SqliteState {
             if updated != 1 {
                 return Err(StoreError::StoreCorrupt);
             }
-            Ok(())
+            before_commit(&deleted_search_rows)?;
+            Ok(deleted_search_rows)
         })();
-        match outcome {
-            Ok(()) if fail_commit => {
+        let deleted_search_rows = match outcome {
+            Ok(_) if fail_commit => {
                 let _ = connection.execute_batch("ROLLBACK");
                 poison = true;
+                Vec::new()
             }
-            Ok(()) => {
+            Ok(deleted) => {
                 if connection.execute_batch("COMMIT").is_err() {
                     poison = true;
                 }
+                deleted
             }
             Err(error) => {
                 let rollback = connection.execute_batch("ROLLBACK");
                 if rollback.is_err() || !connection.is_autocommit() {
                     poison = true;
+                    Vec::new()
                 } else {
                     return Err(error);
                 }
             }
-        }
+        };
         if poison {
             return Err(self.poison());
         }
@@ -816,7 +832,7 @@ impl SqliteState {
         }
         self.commit_epoch = self.commit_epoch.saturating_add(1);
         self.frontier = delta.frontier;
-        Ok(())
+        Ok(deleted_search_rows)
     }
 
     #[cfg(test)]
@@ -1280,7 +1296,7 @@ fn sync_relation_rows(
 fn sync_search_rows(
     connection: &Connection,
     expected: &[SearchProjectionRow],
-) -> Result<(), StoreError> {
+) -> Result<Vec<String>, StoreError> {
     let existing = read_search_rows_internal(connection)?;
     let existing_by_id = existing
         .iter()
@@ -1290,9 +1306,11 @@ fn sync_search_rows(
         .iter()
         .map(|row| row.row_id.as_str())
         .collect::<BTreeSet<_>>();
+    let mut deleted = Vec::new();
     for row in &existing {
         if !expected_ids.contains(row.row_id.as_str()) {
             delete_search_row(connection, &row.row_id)?;
+            deleted.push(row.row_id.clone());
         }
     }
     for row in expected {
@@ -1300,7 +1318,7 @@ fn sync_search_rows(
             upsert_search_row(connection, row)?;
         }
     }
-    Ok(())
+    Ok(deleted)
 }
 
 fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), StoreError> {
@@ -1670,6 +1688,79 @@ pub(crate) fn read_all_search_rows_ro(
 ) -> Result<Vec<SearchProjectionRow>, StoreError> {
     validate_read_header(connection)?;
     read_search_rows_internal(connection)
+}
+
+pub(crate) fn read_embedding_candidate_page_ro(
+    connection: &Connection,
+    after_row_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SearchProjectionRow>, StoreError> {
+    validate_read_header(connection)?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_sql = i64::try_from(limit).map_err(|_| StoreError::InvalidInput)?;
+    let sql = format!(
+        "SELECT {SEARCH_SELECT_COLUMNS} FROM search_rows \
+         WHERE object_kind IN ('work_episode', 'semantic_digest', 'atom_revision', 'procedure_revision') \
+           AND currentness = 'current' \
+           AND (?1 IS NULL OR row_id > ?1) \
+         ORDER BY row_id ASC LIMIT ?2"
+    );
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut queried = statement
+        .query(params![after_row_id, limit_sql])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = Vec::new();
+    while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+        let row = search_row_from_sql(sql_row)?;
+        row.validate()?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn read_search_rows_by_ids_at_frontier_ro(
+    connection: &Connection,
+    expected_frontier: u64,
+    row_ids: &[String],
+) -> Result<Vec<SearchProjectionRow>, StoreError> {
+    if row_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    let checkpoint = read_search_frontier_ro(connection)?;
+    if checkpoint != expected_frontier {
+        return Err(StoreError::StaleFrontier);
+    }
+    let mut rows = Vec::new();
+    for chunk in row_ids.chunks(256) {
+        let placeholders = (1..=chunk.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {SEARCH_SELECT_COLUMNS} FROM search_rows \
+             WHERE row_id IN ({placeholders}) ORDER BY row_id ASC"
+        );
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let mut queried = statement
+            .query(rusqlite::params_from_iter(chunk.iter()))
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+            let row = search_row_from_sql(sql_row)?;
+            row.validate()?;
+            rows.push(row);
+        }
+    }
+    rows.sort();
+    Ok(rows)
 }
 
 fn read_search_rows_internal(
@@ -3266,7 +3357,9 @@ mod tests {
 
     fn commit_journal_only(state: &mut SqliteState, rows: &[JournalRow]) -> Result<(), StoreError> {
         let frontier = rows.last().map(|row| row.seq).unwrap_or(0);
-        state.commit_atomic_delta(rows, &empty_delta(frontier))
+        state
+            .commit_atomic_delta(rows, &empty_delta(frontier))
+            .map(|_| ())
     }
 
     fn initialized_state() -> (tempfile::TempDir, PathBuf, SqliteState, JournalCommand) {

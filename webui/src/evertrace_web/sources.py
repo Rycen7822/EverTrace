@@ -3,12 +3,13 @@ import json
 from datetime import datetime
 from pathlib import PurePosixPath
 
-from .backend import BackendError, _decode, _read_boundary, normalize_source_query, normalize_archive_query
+from .backend import BackendError, _bounded_text, _decode, _read_boundary, normalize_source_query, normalize_archive_query
 from .memories import _metadata_card
 from .content import OPENABLE_DETAIL_KINDS, _decode_cursor
 
 _REFERENCE_ALGORITHM = "source_revision_reference_metadata_v23"
 _ARCHIVE_ALGORITHM = "source_archive_metadata_v1"
+_SESSION_EPISODES_ALGORITHM = "session_episodes_v1"
 _CATALOG_ALGORITHM = "scoped_source_metadata_v1"
 _SOURCE_SELECTION_LABELS = {
     "catalogue":"已登记目录", "historical_metadata":"已证明的历史归属", "prospective_origin":"实际观察后的前瞻区间",
@@ -98,9 +99,79 @@ async def read_source_catalog(backend, query=None, after=None, frontier=None, li
         groups.setdefault(entry["session_id"], []).append(entry)
     return {"kind":"source_catalog", "page":{"query":query, "entries":entries,
         "groups":[{"session_id":session, "entries":items} for session, items in groups.items()],
-        "frontier":batch["state"]["frontier"], "next_cursor":next_cursor, "matching_count":page["matching_count"], "state":page["state"],
+        "frontier":batch["state"]["frontier"], "data_identity":batch["state"]["data_identity"],
+        "next_cursor":next_cursor, "matching_count":page["matching_count"], "state":page["state"],
         "count_basis":{"unit":"source_instance", "range":{"kind":"committed_catalogue", "query":query},
                       "time_kind":"current", "accuracy":"exact" if page["matching_count"] is not None else "unknown"}}}
+
+
+async def read_session_episodes(
+    backend, session_id, source_instance_id=None, after=None, frontier=None, data_identity=None, limit=32
+):
+    if (
+        type(limit) is not int
+        or not 1 <= limit <= 32
+        or not _bounded_text(session_id, 512)
+        or (source_instance_id is not None and not _bounded_text(source_instance_id, 1024))
+    ):
+        raise BackendError("invalid_input")
+    expected, identity = _read_boundary(frontier, data_identity)
+    position = None
+    if after is not None:
+        cursor = _decode_cursor(after)
+        expected_keys = {"algorithm", "session_id", "source_instance_id", "frontier", "data_identity", "position"}
+        if (not isinstance(cursor, dict) or set(cursor) != expected_keys
+            or cursor["algorithm"] != _SESSION_EPISODES_ALGORITHM
+            or cursor["session_id"] != session_id
+            or cursor["source_instance_id"] != source_instance_id):
+            raise BackendError("invalid_input")
+        expected, identity = _read_boundary(cursor["frontier"], cursor["data_identity"])
+        if expected is None or identity is None or (frontier is not None and expected != frontier):
+            raise BackendError("invalid_input")
+        position = cursor["position"]
+        if not isinstance(position, str) or not 0 < len(position.encode()) <= 512:
+            raise BackendError("invalid_input")
+    item = {
+        "kind": "session_episodes",
+        "session_id": session_id,
+        "source_instance_id": source_instance_id,
+        "after": position,
+        "limit": limit,
+    }
+    result = await backend.read_batch([item], expected, identity)
+    if result["kind"] == "conflict":
+        return result
+    batch = result["page"]
+    if len(batch["items"]) != 1 or batch["items"][0]["kind"] != "session_episodes":
+        raise BackendError("invalid_read_response")
+    page = batch["items"][0]["page"]
+    if page["session_id"] != session_id or page["source_instance_id"] != source_instance_id:
+        raise BackendError("invalid_read_response")
+    next_cursor = None
+    if page["next"] is not None:
+        next_cursor = json.dumps(
+            {
+                "algorithm": _SESSION_EPISODES_ALGORITHM,
+                "session_id": session_id,
+                "source_instance_id": source_instance_id,
+                "frontier": batch["state"]["frontier"],
+                "data_identity": batch["state"]["data_identity"],
+                "position": page["next"],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if len(next_cursor.encode()) > 4096:
+            raise BackendError("invalid_read_response")
+    return {
+        "kind": "session_episodes",
+        "page": {
+            **page,
+            "frontier": batch["state"]["frontier"],
+            "data_identity": batch["state"]["data_identity"],
+            "next_cursor": next_cursor,
+        },
+    }
 
 
 

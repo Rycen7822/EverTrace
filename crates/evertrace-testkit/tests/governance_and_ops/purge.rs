@@ -1930,3 +1930,496 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     reopened_handle.shutdown().await.unwrap();
     reopened_task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_embedding_backfill_is_lazy_idempotent_gated_and_zero_residual_after_purge() {
+    use evertrace_domain::config::{
+        DreamingConfig, DurationValue, EmbeddingConfig, LlmConfig, ValidatedBaseUrl,
+    };
+    use evertrace_engine::{
+        BackgroundScheduler, SessionImportWorker, SynthesisPlanner,
+        session_import::SessionCatalogService,
+    };
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = TempDir::new().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = runtime_snapshot(root.path());
+    DeviceKeyStore::new(runtime.device_key_dir.clone())
+        .load_or_create()
+        .unwrap();
+    drop(evertrace_capture::CaptureRuntime::open(runtime.clone()).unwrap());
+    let store = root.path().join("store");
+    let writer = open_writer(&store).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 16).unwrap();
+
+    let trusted_repo_id = RepositoryId::new_v7();
+    let untrusted_repo_id = RepositoryId::new_v7();
+    let trusted_path = root.path().join("repo-trusted").display().to_string();
+    let untrusted_path = root.path().join("repo-untrusted").display().to_string();
+    std::fs::create_dir(&trusted_path).unwrap();
+    std::fs::create_dir(&untrusted_path).unwrap();
+    let adapter = root.path().join("adapter");
+    let dated = adapter.join("sessions/2026/09/09");
+    std::fs::create_dir_all(&dated).unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let session = "019d0000-0000-7000-8000-000000000099";
+    let transcript = dated.join(format!("rollout-2026-09-09T00-00-00-{session}.jsonl"));
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "ordinal": 0,
+                "timestamp": "2026-09-09T00:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": session,
+                    "session_id": session,
+                    "cwd": trusted_path,
+                    "originator": "host",
+                    "model_provider": "test",
+                    "git": null
+                }
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        adapter.join("config.toml"),
+        format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n[projects.{}]\ntrust_level = \"untrusted\"\n",
+            serde_json::to_string(&trusted_path).unwrap(),
+            serde_json::to_string(&untrusted_path).unwrap(),
+        ),
+    )
+    .unwrap();
+    let report = Arc::new(tokio::sync::RwLock::new(Some(
+        evertrace_engine::repository::observe_session_catalog_report(
+            transcript.to_str(),
+            session,
+            "tool",
+            None,
+        )
+        .unwrap(),
+    )));
+
+    let mk_repo = |id: RepositoryId, path: &str, key: &str, dev_off: u64| RepositoryInstance {
+        user_disabled: false,
+        capability_state: None,
+        repository_id: id,
+        repository_revision: 1,
+        predecessor_revision: None,
+        current_path: path.to_owned(),
+        path_history: vec![PathObservation {
+            path: path.to_owned(),
+            first_observed_at_us: 1,
+            last_observed_at_us: 1,
+            evidence_refs: vec![format!("path:{key}")],
+        }],
+        git_common_dir_path: Some(format!("{path}/.git")),
+        common_dir_filesystem: Some(FilesystemIdentity {
+            device: 32 + dev_off,
+            inode: 1 + dev_off,
+        }),
+        object_format: Some(GitObjectFormat::Sha1),
+        remote_fingerprints: Vec::new(),
+        derived_from: None,
+        identity_evidence_refs: vec![format!("repository:{key}")],
+        recorded_at_us: 1,
+    };
+    let (r_keep, o_keep, s_keep) = source("keep", trusted_repo_id);
+    let (r_purge, o_purge, s_purge) = source("purge", trusted_repo_id);
+    let (r_untrusted, o_untrusted, s_untrusted) = source("untrusted", untrusted_repo_id);
+
+    for (repo, receipt, obs, surface) in [
+        (
+            Some(mk_repo(trusted_repo_id, &trusted_path, "keep", 1)),
+            r_keep.clone(),
+            o_keep.clone(),
+            s_keep,
+        ),
+        (None, r_purge.clone(), o_purge.clone(), s_purge),
+        (
+            Some(mk_repo(untrusted_repo_id, &untrusted_path, "untrusted", 2)),
+            r_untrusted.clone(),
+            o_untrusted.clone(),
+            s_untrusted,
+        ),
+    ] {
+        let mut payloads = vec![
+            JournalPayload::SourceReceiptRecorded(Box::new(receipt.clone())),
+            JournalPayload::SourceObservationRecorded(Box::new(obs.clone())),
+            JournalPayload::EvidenceSurfaceRecorded(Box::new(surface)),
+            JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                source_instance_id: receipt.source_instance_id.clone(),
+                source_revision: receipt.source_revision.clone(),
+                source_sequence: 1,
+                confirmed_prefix_digest: None,
+                earlier_prefix: None,
+            }),
+            JournalPayload::DirtyTarget(evertrace_store::DirtyTarget {
+                target_kind: evertrace_store::DirtyTargetKind::EvidenceSurface,
+                target_id: obs.source_observation_id.to_string(),
+                algorithm_revision: "embed-test-v1".into(),
+                source_watermark: 1,
+            }),
+            JournalPayload::DirtyTarget(evertrace_store::DirtyTarget {
+                target_kind: evertrace_store::DirtyTargetKind::PhysicalNormalization,
+                target_id: obs.source_observation_id.to_string(),
+                algorithm_revision: "embed-test-v1".into(),
+                source_watermark: 1,
+            }),
+        ];
+        if let Some(repository) = repo {
+            payloads.push(JournalPayload::RepositoryInstanceRecorded(Box::new(
+                repository,
+            )));
+        }
+        handle
+            .commit(
+                JournalCommand::new(
+                    CommandId::new_v7(),
+                    payloads
+                        .into_iter()
+                        .map(|payload| {
+                            JournalEventDraft::runtime(1, CONFIG, "embed-test-v1", payload)
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+
+    let service = HumanGovernanceService::with_acceptance(
+        handle.clone(),
+        CONFIG,
+        runtime.clone(),
+        GlobalPromotionConfig {
+            atom: PromotionLevel::Manual,
+            procedure: PromotionLevel::Manual,
+            core_membership: PromotionLevel::Manual,
+        },
+    )
+    .with_session_report(Arc::clone(&report));
+    let proposals = RevisionProposalService;
+
+    let accept_atom = |receipt: &SourceReceipt,
+                       obs: &SourceObservation,
+                       repo_id: RepositoryId,
+                       text: &str,
+                       at: i64| {
+        let handle = handle.clone();
+        let service = service.clone();
+        let mut draft = atom_draft(receipt, obs, repo_id);
+        draft.value.text = text.to_owned();
+        let ev = receipt.source_receipt_id.to_string();
+        async move {
+            let (prop, cmd) = submit(
+                &proposals,
+                &SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap(),
+                at,
+                ProposalTargetKind::Atom,
+                ProposalPayload::Atom(Box::new(AtomProposalPayload::Create { draft })),
+                ev,
+            );
+            handle.commit(cmd, at).await.unwrap();
+            let frontier = handle.project().await.unwrap().frontier;
+            let intent = WebAcceptanceIntent::for_review(&prop, frontier, None).unwrap();
+            assert!(matches!(
+                service
+                    .acceptance()
+                    .accept_reviewed_web(
+                        &service,
+                        RequestId::new_v7(),
+                        prop.proposal_id,
+                        prop.proposal_revision_id,
+                        intent
+                    )
+                    .await
+                    .unwrap(),
+                HumanActionOutcome::Applied { .. }
+            ));
+            SemanticCurrentView::from_snapshot(&handle.project().await.unwrap())
+                .unwrap()
+                .atoms
+                .into_values()
+                .find(|a| a.accepted_proposal_id == Some(prop.proposal_id))
+                .unwrap()
+        }
+    };
+
+    let atom_keep = accept_atom(
+        &r_keep,
+        &o_keep,
+        trusted_repo_id,
+        "CUDA out of memory at batch_size 128; keep batch_size 64",
+        10,
+    )
+    .await;
+    let atom_purge = accept_atom(
+        &r_purge,
+        &o_purge,
+        trusted_repo_id,
+        "Temporary hypothesis slated for permanent deletion",
+        11,
+    )
+    .await;
+    let atom_untrusted = accept_atom(
+        &r_untrusted,
+        &o_untrusted,
+        untrusted_repo_id,
+        "Untrusted repository atom must never be embedded",
+        12,
+    )
+    .await;
+
+    let zvec_dir = evertrace_store::vector_index::vector_index_path(&store.join("store"));
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime.clone(), Arc::clone(&report)).unwrap();
+    let llm_off = LlmConfig {
+        enabled: false,
+        ..LlmConfig::default()
+    };
+
+    // (a) embedding.enabled = false never creates evertrace_search.zvec/ (0 overhead).
+    let disabled_scheduler = BackgroundScheduler::new(
+        handle.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime.clone(),
+        SynthesisPlanner::new(llm_off.clone()),
+        DreamingConfig::default(),
+    );
+    disabled_scheduler.run_once().await.unwrap();
+    assert!(
+        !zvec_dir.exists(),
+        "disabled embedding must not create Zvec dir"
+    );
+
+    // Mock OpenAI-compatible /v1/embeddings server:
+    // Request 1 returns HTTP 503 (proving transient error skips tick cleanly);
+    // Request 2+ returns deterministic 64-d unit vectors by content.
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&call_count);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut expected_total = None;
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if expected_total.is_none()
+                    && let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let header_end = pos + 4;
+                    let headers = String::from_utf8_lossy(&request[..pos]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(header_end + content_len);
+                }
+                if expected_total.is_some_and(|total| request.len() >= total) {
+                    break;
+                }
+            }
+            let seq = calls_srv.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if seq == 0 {
+                (503_u16, r#"{"error":"transient"}"#.to_owned())
+            } else {
+                let body_start = request
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .unwrap_or(request.len());
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(&request[body_start..]).unwrap();
+                let inputs = req_json["input"].as_array().unwrap();
+                let data = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, val)| {
+                        let text = val.as_str().unwrap_or("");
+                        let mut vec = vec![0.0_f32; 64];
+                        if text.contains("CUDA") {
+                            vec[0] = 1.0;
+                        } else {
+                            vec[1] = 1.0;
+                        }
+                        serde_json::json!({"index": idx, "embedding": vec})
+                    })
+                    .collect::<Vec<_>>();
+                (200_u16, serde_json::json!({"data": data}).to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} MOCK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let embed_cfg = EmbeddingConfig {
+        enabled: true,
+        base_url: ValidatedBaseUrl::parse(&format!("http://localhost:{port}/v1")).unwrap(),
+        model: "mock-embed-v1".into(),
+        api_key_env: "PATH".into(),
+        dimensions: 64,
+        timeout: DurationValue::from_seconds(5).unwrap(),
+        batch_size: 16,
+        daily_call_budget: 100,
+    };
+    let enabled_scheduler = BackgroundScheduler::new(
+        handle.clone(),
+        catalog,
+        worker,
+        Arc::clone(&report),
+        runtime,
+        SynthesisPlanner::new(llm_off),
+        DreamingConfig::default(),
+    )
+    .with_embedding(embed_cfg);
+
+    // Tick 1: transient HTTP 503 silently skips without failing maintenance or creating Zvec.
+    enabled_scheduler.run_once().await.unwrap();
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    assert!(!zvec_dir.exists());
+
+    // (b) & (c) Tick 2: backfills only trusted atoms (keep + purge), excluding untrusted atom.
+    enabled_scheduler.run_once().await.unwrap();
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    assert!(zvec_dir.exists());
+
+    let keep_row_id = format!(
+        "search:object:object:atom:atom_revision:{}",
+        atom_keep.revision_id
+    );
+    let purge_row_id = format!(
+        "search:object:object:atom:atom_revision:{}",
+        atom_purge.revision_id
+    );
+    let untrusted_row_id = format!(
+        "search:object:object:atom:atom_revision:{}",
+        atom_untrusted.revision_id
+    );
+    let hashes = handle
+        .existing_vector_hashes(vec![
+            keep_row_id.clone(),
+            purge_row_id.clone(),
+            untrusted_row_id.clone(),
+        ])
+        .await
+        .unwrap();
+    assert!(hashes.contains_key(&keep_row_id));
+    assert!(hashes.contains_key(&purge_row_id));
+    assert!(
+        !hashes.contains_key(&untrusted_row_id),
+        "untrusted repository atom must never be embedded into Zvec"
+    );
+
+    // Verify vector search via shared StoreReadHandle recalls atom_keep with zero LOCK conflict.
+    let mut query_vec = vec![0.0_f32; 64];
+    query_vec[0] = 1.0;
+    let hits = handle
+        .read_handle()
+        .search_vectors("mock-embed-v1".into(), query_vec, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].row_id, keep_row_id);
+
+    // Idempotency: Tick 3 makes 0 new HTTP calls.
+    enabled_scheduler.run_once().await.unwrap();
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        2,
+        "up-to-date vectors must incur zero repeat HTTP embedding calls"
+    );
+
+    // (d) Hard-purge atom_purge via HumanGovernanceService::forget_object -> 0 Zvec residuals.
+    let snap_before = handle.project().await.unwrap();
+    let purge_target = ObjectDeletionTarget::Atom {
+        atom_id: atom_purge.atom_id,
+    };
+    let preview = object_deletion_preview(&snap_before, purge_target).unwrap();
+    assert!(matches!(
+        service
+            .forget_object(
+                RequestId::new_v7(),
+                snap_before.frontier,
+                purge_target,
+                preview.exact_revision_ids,
+                preview.deletion_generation,
+            )
+            .await
+            .unwrap(),
+        HumanActionOutcome::Applied { .. }
+    ));
+    let deletions =
+        ObjectDeletionCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    assert_eq!(
+        deletions.events.get(&purge_target).map(|e| e.phase),
+        Some(ObjectDeletionPhase::Purged)
+    );
+    let hashes_after_purge = handle
+        .existing_vector_hashes(vec![keep_row_id.clone(), purge_row_id.clone()])
+        .await
+        .unwrap();
+    assert!(hashes_after_purge.contains_key(&keep_row_id));
+    assert!(
+        !hashes_after_purge.contains_key(&purge_row_id),
+        "purged atom must have zero residual in live Zvec"
+    );
+
+    // Tick 4: purged atom is never re-embedded (still 0 new HTTP calls).
+    enabled_scheduler.run_once().await.unwrap();
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+
+    drop((disabled_scheduler, enabled_scheduler, service));
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+    server.abort();
+
+    // Offline read-only reopen confirms 0 purged residuals persisted on disk.
+    let offline =
+        evertrace_store::vector_index::ZvecVectorIndex::open_read_only(&zvec_dir).unwrap();
+    assert_eq!(offline.stats().unwrap().doc_count, 1);
+    assert!(
+        offline
+            .existing_hashes(&[purge_row_id.as_str()])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        offline
+            .existing_hashes(&[keep_row_id.as_str()])
+            .unwrap()
+            .contains_key(&keep_row_id)
+    );
+    offline.try_close().unwrap();
+}

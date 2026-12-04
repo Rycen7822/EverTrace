@@ -18,6 +18,14 @@ import orjson
 from . import BackendError
 
 
+def _bounded_text(value, max_bytes):
+    return (
+        isinstance(value, str)
+        and 0 < len(value.encode()) <= max_bytes
+        and not any(ord(char) < 32 or 127 <= ord(char) < 160 for char in value)
+    )
+
+
 def _default_build_id():
     try:
         return package_version("evertrace-web")
@@ -578,6 +586,25 @@ class Backend:
                     after = ({"kind":"revision", "revision":after["revision"]} if query["kind"] == "revisions"
                              else {"kind":"record", "sequence":after["sequence"], "receipt":after["receipt"]})
                 value = {"kind":kind, "query":query, "after":after, "limit":item.get("limit", 32)}
+            elif kind == "session_episodes":
+                if set(item) - {"kind", "session_id", "source_instance_id", "after", "limit"}:
+                    raise BackendError("invalid_input")
+                session_id = item.get("session_id")
+                source_instance_id = item.get("source_instance_id")
+                after = item.get("after")
+                item_limit = item.get("limit", 32)
+                if (
+                    not _bounded_text(session_id, 512)
+                    or (source_instance_id is not None and not _bounded_text(source_instance_id, 1024))
+                    or (after is not None and (frontier is None or identity is None or not _bounded_text(after, 512)))
+                    or type(item_limit) is not int
+                    or not 1 <= item_limit <= 32
+                ):
+                    raise BackendError("invalid_input")
+                value = {
+                    "kind": kind, "session_id": session_id, "source_instance_id": source_instance_id,
+                    "after": after, "limit": item_limit,
+                }
             elif kind == "sources":
                 if set(item) - {"kind", "query", "after", "limit"}:
                     raise BackendError("invalid_input")

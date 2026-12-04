@@ -359,7 +359,14 @@ async fn validate_restore_jobs(
             if job.kind == "session_import_v1" && import_target_is_current(&snapshot, &job)? {
                 Some(replacement_import_job(&job, config.hash()))
             } else if job.kind == "support_closure"
-                && job_target_is_current(&snapshot, &view, &job, config.hash())?
+                && job_target_is_current(
+                    &snapshot,
+                    &view,
+                    &job,
+                    config.hash(),
+                    None,
+                    &config.config().segmentation,
+                )?
             {
                 let mut replacement = job.clone();
                 replacement.job_id = JobId::new_v7();
@@ -426,7 +433,14 @@ fn restore_job_is_current(
             return Ok(false);
         }
     }
-    job_target_is_current(snapshot, view, job, config.hash())
+    job_target_is_current(
+        snapshot,
+        view,
+        job,
+        config.hash(),
+        None,
+        &config.config().segmentation,
+    )
 }
 
 fn job_target_is_current(
@@ -434,6 +448,8 @@ fn job_target_is_current(
     view: &RuntimeSchedulerView,
     job: &DurableJob,
     config_hash: [u8; 32],
+    cas: Option<&evertrace_capture::CasStore>,
+    segmentation: &evertrace_domain::config::SessionSegmentationConfig,
 ) -> Result<bool, evertrace_store::StoreError> {
     let source_synthesis = job.kind == "semantic_synthesis_v1"
         && matches!(
@@ -502,6 +518,16 @@ fn job_target_is_current(
         crate::segmentation::refinement::KIND => {
             job.config_hash == config_hash
                 && crate::segmentation::refinement::current_episode(snapshot, job).is_some()
+        }
+        crate::segmentation::session_episode::KIND => {
+            crate::segmentation::session_episode::job_target_is_current(
+                snapshot,
+                cas,
+                job,
+                segmentation,
+                config_hash,
+            )
+            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?
         }
         PROCEDURE_USAGE_JOB_KIND => {
             job.config_hash == config_hash
@@ -750,6 +776,10 @@ pub struct BackgroundScheduler {
     runtime: RuntimeSnapshot,
     synthesis: SynthesisPlanner,
     dreaming: DreamingConfig,
+    segmentation: evertrace_domain::config::SessionSegmentationConfig,
+    embedding: evertrace_domain::config::EmbeddingConfig,
+    embedding_daily_calls: Arc<std::sync::Mutex<(i64, u32)>>,
+    embedding_state: Arc<std::sync::Mutex<EmbeddingBackfillState>>,
     capture_cursor: Arc<tokio::sync::Mutex<CaptureScan>>,
     segmentation_after: Arc<tokio::sync::Mutex<u64>>,
     artifact_scan: Arc<tokio::sync::Mutex<(tokio::time::Instant, u64, bool)>>,
@@ -771,9 +801,10 @@ impl BackgroundScheduler {
         import: SessionImportWorker,
         report: Arc<RwLock<Option<CodexCapabilities>>>,
         runtime: RuntimeSnapshot,
-        synthesis: SynthesisPlanner,
+        mut synthesis: SynthesisPlanner,
         dreaming: DreamingConfig,
     ) -> Self {
+        synthesis.share_concurrency(writer.llm_concurrency(synthesis.llm.max_concurrency));
         Self {
             writer,
             catalog,
@@ -783,6 +814,10 @@ impl BackgroundScheduler {
             runtime,
             synthesis,
             dreaming,
+            segmentation: evertrace_domain::config::SessionSegmentationConfig::default(),
+            embedding: evertrace_domain::config::EmbeddingConfig::default(),
+            embedding_daily_calls: Arc::new(std::sync::Mutex::new((0, 0))),
+            embedding_state: Arc::new(std::sync::Mutex::new(EmbeddingBackfillState::default())),
             capture_cursor: Arc::new(tokio::sync::Mutex::new(CaptureScan::default())),
             segmentation_after: Arc::default(),
             artifact_scan: Arc::new(tokio::sync::Mutex::new((
@@ -825,6 +860,19 @@ impl BackgroundScheduler {
         self
     }
 
+    pub fn with_segmentation(
+        mut self,
+        segmentation: evertrace_domain::config::SessionSegmentationConfig,
+    ) -> Self {
+        self.segmentation = segmentation;
+        self
+    }
+
+    pub fn with_embedding(mut self, embedding: evertrace_domain::config::EmbeddingConfig) -> Self {
+        self.embedding = embedding;
+        self
+    }
+
     pub async fn run_once(&self) -> Result<BackgroundProgress, BackgroundSchedulerError> {
         self.run_once_with_wake()
             .await
@@ -842,7 +890,13 @@ impl BackgroundScheduler {
                 crate::config_reload::operation_runtime(&self.runtime, &config.effective)
                     .map_err(|_| BackgroundSchedulerError::Store)?;
             operation.synthesis = config.synthesis.clone();
+            operation.synthesis.share_concurrency(
+                self.writer
+                    .llm_concurrency(operation.synthesis.llm.max_concurrency),
+            );
             operation.dreaming = config.effective.config().dreaming.clone();
+            operation.segmentation = config.effective.config().segmentation.clone();
+            operation.embedding = config.effective.config().embedding.clone();
             operation.catalog = self.catalog.for_config(&config.effective);
             operation.import_settings = config.effective.config().session_import.clone();
             operation.core_automatic_enabled =
@@ -955,6 +1009,17 @@ impl BackgroundScheduler {
             idle.refresh(&snapshot, &view)?;
         }
         let selection_time = now_us()?;
+        if optional_allowed {
+            self.plan_session_segmentation_jobs(
+                &snapshot,
+                &mut view,
+                report.as_ref(),
+                max_synthesis_wall_time,
+                selection_time,
+                &mut batch,
+            )
+            .await?;
+        }
         self.plan_synthesis_jobs(
             &snapshot,
             &mut view,
@@ -1010,12 +1075,16 @@ impl BackgroundScheduler {
             }
         }
 
+        let select_cas =
+            evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
         let selected = idle.select(
             &snapshot,
             &view,
             capture_state,
             ordinary_pending,
             &self.dreaming,
+            select_cas.as_ref(),
+            &self.segmentation,
             selection_time,
         )?;
         let paused_optional_pending = view.jobs.iter().any(|job| {
@@ -1027,6 +1096,7 @@ impl BackgroundScheduler {
                         | "semantic_synthesis_v1"
                         | crate::jobs::procedure::KIND
                         | crate::segmentation::refinement::KIND
+                        | crate::segmentation::session_episode::KIND
                         | PROCEDURE_PROMOTION_JOB_KIND
                         | PROCEDURE_USAGE_JOB_KIND
                         | evertrace_store::REPOSITORY_SCOPE_PURGE_JOB_KIND
@@ -1042,38 +1112,685 @@ impl BackgroundScheduler {
             let wake_at = tokio::time::Instant::now();
             let wake_now = now_us()?;
             Some(
-                self.next_wake_from_current(&view, &idle, &dreaming, retryable, wake_at, wake_now)
-                    .await?,
+                self.next_wake_from_current(
+                    &snapshot, &view, &idle, &dreaming, retryable, wake_at, wake_now,
+                )
+                .await?,
             )
         } else {
             None
         };
-        let progress = BackgroundProgress {
+        let mut progress = BackgroundProgress {
             completed,
             retryable,
         };
-        if selected.is_empty() {
-            return Ok(RunOnceOutcome {
-                progress,
-                next_wake_at,
-            });
-        }
         drop(snapshot);
         drop(view);
-        let progress = Box::pin(self.dispatch_selected(
-            &selected,
-            &mut idle,
-            optional_allowed,
-            max_synthesis_wall_time,
-            progress,
-        ))
-        .await?;
+        if !selected.is_empty() {
+            progress = Box::pin(self.dispatch_selected(
+                &selected,
+                &mut idle,
+                optional_allowed,
+                max_synthesis_wall_time,
+                progress,
+            ))
+            .await?;
+        }
+        let mut next_wake_at = next_wake_at;
+        if optional_allowed && self.embedding.enabled {
+            let backfill = self.run_embedding_backfill().await?;
+            progress.completed += backfill.completed;
+            progress.retryable |= backfill.retryable;
+            if backfill.retryable {
+                next_wake_at = None;
+            }
+        }
         Ok(RunOnceOutcome {
             progress,
             next_wake_at,
         })
     }
 
+    async fn cached_embedding_auth(
+        &self,
+        expected_frontier: u64,
+    ) -> Result<Arc<CachedEmbeddingAuth>, BackgroundSchedulerError> {
+        {
+            let guard = self
+                .embedding_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = &guard.auth_cache
+                && cached.frontier == expected_frontier
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let full_snap = Arc::new(self.writer.project().await.map_err(map_writer)?);
+        let deletions = evertrace_store::ObjectDeletionCurrentView::from_snapshot(&full_snap)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let suppressed_hashes = deletions.suppression_ref_hashes();
+        let mut deleted_objects = BTreeSet::new();
+        let mut deleted_revisions = BTreeSet::new();
+        for event in deletions.events.values() {
+            deleted_objects.insert(event.target.object_ref());
+            for rev in &event.exact_revision_ids {
+                deleted_revisions.insert(rev.to_string());
+            }
+        }
+        let scope_purges = evertrace_store::ScopePurgeCurrentView::from_snapshot(&full_snap)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let purged_repos = scope_purges
+            .events
+            .keys()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>();
+        let row_index = full_snap
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| (row.row_id.clone(), idx))
+            .collect::<BTreeMap<_, _>>();
+        let cached = Arc::new(CachedEmbeddingAuth {
+            frontier: full_snap.frontier,
+            snapshot: full_snap,
+            row_index,
+            suppressed_hashes,
+            deleted_objects,
+            deleted_revisions,
+            purged_repos,
+        });
+        let mut guard = self
+            .embedding_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.auth_cache = Some(Arc::clone(&cached));
+        Ok(cached)
+    }
+
+    async fn run_embedding_backfill(&self) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        if !self.embedding.enabled {
+            return Ok(BackgroundProgress::default());
+        }
+        let now = now_us()?;
+        let utc_day = now.div_euclid(86_400_000_000);
+        let budget = self.embedding.daily_call_budget;
+        {
+            let guard = self
+                .embedding_daily_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.0 == utc_day && guard.1 >= budget {
+                return Ok(BackgroundProgress::default());
+            }
+        }
+        let Ok(provider) = crate::provider::EmbeddingProvider::new(&self.embedding) else {
+            return Ok(BackgroundProgress::default());
+        };
+        let model = provider.model().to_owned();
+        let dimensions = provider.dimensions();
+        let current_frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
+        let report_before = self.report.read().await.clone();
+        let sweep_key = EmbeddingSweepKey {
+            frontier: current_frontier,
+            model: model.clone(),
+            dimensions,
+            report: report_before.clone(),
+        };
+        let cursor = {
+            let mut guard = self
+                .embedding_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.completed_sweep.as_ref() == Some(&sweep_key) {
+                guard.auth_cache = None;
+                return Ok(BackgroundProgress::default());
+            }
+            let model_changed = guard
+                .active_sweep
+                .as_ref()
+                .is_some_and(|active| active.model != model || active.dimensions != dimensions);
+            if model_changed {
+                // Model/dimension changed mid-sweep: restart from the beginning immediately.
+                guard.cursor = None;
+                guard.completed_sweep = None;
+                guard.active_sweep = Some(sweep_key.clone());
+                guard.auth_cache = None;
+            } else {
+                // Preserve forward cursor progress across ordinary capture frontier advances so
+                // late-sorting rows are never starved; track the sweep start generation so any
+                // mid-sweep frontier/report change triggers a bounded catch-up pass after the tail.
+                guard.completed_sweep = None;
+                if guard.active_sweep.is_none() {
+                    guard.active_sweep = Some(sweep_key.clone());
+                }
+                if guard
+                    .auth_cache
+                    .as_ref()
+                    .is_some_and(|cached| cached.frontier != current_frontier)
+                {
+                    guard.auth_cache = None;
+                }
+            }
+            guard.cursor.clone()
+        };
+        let data_dir = self
+            .runtime
+            .data_dir()
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        let index = evertrace_store::SearchIndex::open_with_read_handle(
+            data_dir,
+            self.writer.read_handle(),
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let batch_limit = usize::from(provider.batch_size()).max(1);
+        let page_limit = batch_limit.saturating_mul(4).clamp(64, 256);
+        let page = index
+            .embedding_candidate_page(cursor.clone(), page_limit)
+            .await
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        if page.is_empty() {
+            let need_catchup = {
+                let mut guard = self
+                    .embedding_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.cursor = None;
+                guard.auth_cache = None;
+                if guard.active_sweep.as_ref() == Some(&sweep_key) {
+                    guard.active_sweep = None;
+                    guard.completed_sweep = Some(sweep_key);
+                    false
+                } else {
+                    guard.active_sweep = Some(sweep_key);
+                    true
+                }
+            };
+            return Ok(BackgroundProgress {
+                completed: 0,
+                retryable: need_catchup,
+            });
+        }
+        let page_full = page.len() == page_limit;
+        let page_last_row_id = page.last().map(|row| row.row_id.clone());
+
+        // Check Zvec hashes BEFORE loading the authorization snapshot so already-indexed clean
+        // pages incur zero `writer.project()` calls even when ordinary capture advances frontier.
+        let mut eligible_with_hashes = Vec::with_capacity(page.len());
+        for row in page {
+            if matches!(
+                row.object_kind.as_deref(),
+                Some("work_episode" | "semantic_digest" | "atom_revision" | "procedure_revision")
+            ) && row.currentness.as_deref() == Some("current")
+                && !row.text.trim().is_empty()
+            {
+                let hash = embedding_content_hash(&model, dimensions, &row.text)?;
+                eligible_with_hashes.push((row, hash));
+            }
+        }
+        let page_row_ids = eligible_with_hashes
+            .iter()
+            .map(|(row, _)| row.row_id.clone())
+            .collect::<Vec<_>>();
+        let existing = if page_row_ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.writer
+                .existing_vector_hashes_for_model(model.clone(), dimensions, page_row_ids)
+                .await
+                .map_err(map_writer)?
+        };
+        let stale_rows = eligible_with_hashes
+            .into_iter()
+            .filter(|(row, hash)| existing.get(&row.row_id) != Some(hash))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        if stale_rows.is_empty() {
+            let retryable = {
+                let mut guard = self
+                    .embedding_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if page_full {
+                    guard.cursor = page_last_row_id;
+                    true
+                } else {
+                    guard.cursor = None;
+                    guard.auth_cache = None;
+                    if guard.active_sweep.as_ref() == Some(&sweep_key) {
+                        guard.active_sweep = None;
+                        guard.completed_sweep = Some(sweep_key);
+                        false
+                    } else {
+                        guard.active_sweep = Some(sweep_key);
+                        true
+                    }
+                }
+            };
+            return Ok(BackgroundProgress {
+                completed: 0,
+                retryable,
+            });
+        }
+
+        let auth_view = self.cached_embedding_auth(current_frontier).await?;
+        let auth_frontier = auth_view.frontier;
+        let stale = self
+            .authorize_embedding_rows(
+                stale_rows,
+                &auth_view,
+                report_before.as_ref(),
+                &model,
+                dimensions,
+            )
+            .await?;
+        if stale.is_empty() {
+            let retryable = {
+                let mut guard = self
+                    .embedding_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if page_full {
+                    guard.cursor = page_last_row_id;
+                    true
+                } else {
+                    guard.cursor = None;
+                    guard.auth_cache = None;
+                    if auth_frontier == current_frontier
+                        && guard.active_sweep.as_ref() == Some(&sweep_key)
+                    {
+                        guard.active_sweep = None;
+                        guard.completed_sweep = Some(sweep_key);
+                        false
+                    } else {
+                        guard.active_sweep = Some(EmbeddingSweepKey {
+                            frontier: auth_frontier,
+                            model,
+                            dimensions,
+                            report: report_before,
+                        });
+                        true
+                    }
+                }
+            };
+            return Ok(BackgroundProgress {
+                completed: 0,
+                retryable,
+            });
+        }
+        let max_batch_bytes = crate::provider::EMBEDDING_REQUEST_MAX_BYTES.saturating_sub(4_096);
+        let total_stale = stale.len();
+        let mut batch = Vec::with_capacity(batch_limit.min(total_stale));
+        let mut used_bytes = 256_usize;
+        for entry in stale {
+            if batch.len() >= batch_limit {
+                break;
+            }
+            let item_bytes = serde_json::to_vec(&entry.text)
+                .map(|bytes| bytes.len().saturating_add(2))
+                .unwrap_or(entry.text.len().saturating_add(16));
+            if !batch.is_empty() && used_bytes.saturating_add(item_bytes) > max_batch_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            batch.push(entry);
+        }
+        let has_more_in_page = batch.len() < total_stale;
+        let batch_last_row_id = batch.last().map(|c| c.row_id.clone());
+        let remaining_budget = {
+            let mut guard = self
+                .embedding_daily_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.0 != utc_day {
+                *guard = (utc_day, 0);
+            }
+            if guard.1 >= budget {
+                self.embedding_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .auth_cache = None;
+                return Ok(BackgroundProgress::default());
+            }
+            guard.1 = guard.1.saturating_add(1);
+            budget.saturating_sub(guard.1)
+        };
+        let texts = batch.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        // Transient provider failures or timeouts silently skip this tick without failing maintenance.
+        let Ok(vectors) = provider.embed(&texts).await else {
+            self.embedding_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .auth_cache = None;
+            return Ok(BackgroundProgress::default());
+        };
+        if vectors.len() != batch.len() {
+            self.embedding_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .auth_cache = None;
+            return Ok(BackgroundProgress::default());
+        }
+        // Re-verify after HTTP without reloading the full corpus when frontier and report are unchanged;
+        // atomic frontier checking inside `upsert_vectors` still prevents resurrecting concurrent purges.
+        let fresh_frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
+        let report_after = self.report.read().await.clone();
+        let (commit_frontier, entries) =
+            if fresh_frontier == auth_frontier && report_after == report_before {
+                let entries = batch
+                    .into_iter()
+                    .zip(vectors)
+                    .map(
+                        |(candidate, vector)| evertrace_store::vector_index::VectorUpsertEntry {
+                            row_id: candidate.row_id,
+                            content_hash: candidate.content_hash,
+                            object_kind: candidate.object_kind,
+                            repository_id: candidate.repository_id,
+                            worktree_id: candidate.worktree_id,
+                            task_id: candidate.task_id,
+                            vector,
+                        },
+                    )
+                    .collect::<Vec<_>>();
+                (fresh_frontier, entries)
+            } else {
+                let fresh_auth = self.cached_embedding_auth(fresh_frontier).await?;
+                let fresh_auth_frontier = fresh_auth.frontier;
+                let selected_ids = batch.iter().map(|c| c.row_id.clone()).collect::<Vec<_>>();
+                let fresh_rows = match index
+                    .search_rows_by_ids_at_frontier(fresh_auth_frontier, selected_ids)
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(evertrace_store::StoreError::StaleFrontier) => {
+                        let mut guard = self
+                            .embedding_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.auth_cache = None;
+                        guard.active_sweep = None;
+                        guard.completed_sweep = None;
+                        return Ok(BackgroundProgress {
+                            completed: 0,
+                            retryable: remaining_budget > 0,
+                        });
+                    }
+                    Err(_) => return Err(BackgroundSchedulerError::Store),
+                };
+                let still_authorized: BTreeMap<String, AuthorizedEmbeddingCandidate> = self
+                    .authorize_embedding_rows(
+                        fresh_rows,
+                        &fresh_auth,
+                        report_after.as_ref(),
+                        &model,
+                        dimensions,
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|c| (c.row_id.clone(), c))
+                    .collect();
+                let entries = batch
+                    .into_iter()
+                    .zip(vectors)
+                    .filter_map(|(candidate, vector)| {
+                        let current = still_authorized.get(&candidate.row_id)?;
+                        (current.content_hash == candidate.content_hash).then(|| {
+                            evertrace_store::vector_index::VectorUpsertEntry {
+                                row_id: current.row_id.clone(),
+                                content_hash: current.content_hash.clone(),
+                                object_kind: current.object_kind.clone(),
+                                repository_id: current.repository_id.clone(),
+                                worktree_id: current.worktree_id.clone(),
+                                task_id: current.task_id.clone(),
+                                vector,
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (fresh_auth_frontier, entries)
+            };
+        let written = if entries.is_empty() {
+            0
+        } else {
+            match self
+                .writer
+                .upsert_vectors(commit_frontier, model.clone(), dimensions, entries)
+                .await
+            {
+                Ok(written) => written,
+                Err(WriterActorError::StaleFrontier) => {
+                    let mut guard = self
+                        .embedding_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.auth_cache = None;
+                    guard.active_sweep = None;
+                    guard.completed_sweep = None;
+                    return Ok(BackgroundProgress {
+                        completed: 0,
+                        retryable: remaining_budget > 0,
+                    });
+                }
+                Err(error) => return Err(map_writer(error)),
+            }
+        };
+        let same_generation = commit_frontier == current_frontier
+            && auth_frontier == current_frontier
+            && report_after == report_before;
+        let retryable = {
+            let mut guard = self
+                .embedding_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if has_more_in_page {
+                guard.cursor = batch_last_row_id;
+                if !same_generation || remaining_budget == 0 {
+                    guard.auth_cache = None;
+                }
+                remaining_budget > 0
+            } else if page_full {
+                guard.cursor = page_last_row_id;
+                if !same_generation || remaining_budget == 0 {
+                    guard.auth_cache = None;
+                }
+                remaining_budget > 0
+            } else {
+                guard.cursor = None;
+                guard.auth_cache = None;
+                if same_generation && guard.active_sweep.as_ref() == Some(&sweep_key) {
+                    guard.active_sweep = None;
+                    guard.completed_sweep = Some(sweep_key);
+                    false
+                } else {
+                    // Frontier or report changed while sweeping: start a bounded catch-up pass
+                    // from the beginning on the next tick instead of starving the tail earlier.
+                    guard.active_sweep = Some(EmbeddingSweepKey {
+                        frontier: commit_frontier,
+                        model,
+                        dimensions,
+                        report: report_after,
+                    });
+                    guard.completed_sweep = None;
+                    remaining_budget > 0
+                }
+            }
+        };
+        Ok(BackgroundProgress {
+            completed: usize::from(written > 0),
+            retryable,
+        })
+    }
+
+    async fn authorize_embedding_rows(
+        &self,
+        search_rows: Vec<evertrace_store::SearchProjectionRow>,
+        auth: &CachedEmbeddingAuth,
+        report: Option<&CodexCapabilities>,
+        model: &str,
+        dimensions: u32,
+    ) -> Result<Vec<AuthorizedEmbeddingCandidate>, BackgroundSchedulerError> {
+        let eligible = search_rows
+            .into_iter()
+            .filter(|row| {
+                matches!(
+                    row.object_kind.as_deref(),
+                    Some(
+                        "work_episode" | "semantic_digest" | "atom_revision" | "procedure_revision"
+                    )
+                ) && row.currentness.as_deref() == Some("current")
+                    && !row.text.trim().is_empty()
+            })
+            .collect::<Vec<_>>();
+        if eligible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pairs = Vec::new();
+        for search_row in eligible {
+            if search_row
+                .suppression_ref_hash
+                .as_deref()
+                .is_some_and(|hash| auth.suppressed_hashes.contains(hash))
+                || search_row
+                    .repository_id
+                    .as_deref()
+                    .is_some_and(|repo| auth.purged_repos.contains(repo))
+            {
+                continue;
+            }
+            let Some(obj_row_id) = search_row.row_id.strip_prefix("search:object:") else {
+                continue;
+            };
+            let Some(&idx) = auth.row_index.get(obj_row_id) else {
+                continue;
+            };
+            let obj_row = &auth.snapshot.rows[idx];
+            if obj_row
+                .object_id
+                .as_deref()
+                .is_some_and(|id| auth.deleted_objects.contains(id))
+                || obj_row
+                    .current_revision_id
+                    .as_deref()
+                    .is_some_and(|rev| auth.deleted_revisions.contains(rev))
+            {
+                continue;
+            }
+            pairs.push((search_row, obj_row));
+        }
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let obj_rows = pairs.iter().map(|(_, row)| *row).collect::<Vec<_>>();
+        let source_blocked = crate::session_import::blocked_source_rows_from_rows_before(
+            &self.writer,
+            report,
+            &auth.snapshot.rows,
+            &obj_rows,
+            self.runtime.effective_config_hash,
+            None,
+            None,
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let scopes = crate::repository::row_repository_contexts_from_scopes(
+            auth.snapshot.rows.iter(),
+            &obj_rows,
+        )
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let repo_ids = scopes.values().flatten().copied().collect::<BTreeSet<_>>();
+        let blocked_repos = crate::repository::blocked_repositories(
+            &self.writer,
+            repo_ids,
+            report,
+            self.runtime.effective_config_hash,
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        let mut out = Vec::new();
+        for (search_row, obj_row) in pairs {
+            if source_blocked.contains(&obj_row.row_id) {
+                continue;
+            }
+            if scopes
+                .get(obj_row.row_id.as_str())
+                .is_some_and(|ids| !ids.is_disjoint(&blocked_repos))
+            {
+                continue;
+            }
+            let content_hash = embedding_content_hash(model, dimensions, &search_row.text)?;
+            out.push(AuthorizedEmbeddingCandidate {
+                row_id: search_row.row_id,
+                content_hash,
+                object_kind: search_row.object_kind.unwrap_or_default(),
+                repository_id: search_row.repository_id.unwrap_or_default(),
+                worktree_id: search_row.worktree_id.unwrap_or_default(),
+                task_id: search_row.task_id.unwrap_or_default(),
+                text: search_row.text,
+            });
+        }
+        out.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+        Ok(out)
+    }
+}
+
+struct CachedEmbeddingAuth {
+    frontier: u64,
+    snapshot: Arc<evertrace_store::ProjectionSnapshot>,
+    row_index: BTreeMap<String, usize>,
+    suppressed_hashes: BTreeSet<String>,
+    deleted_objects: BTreeSet<String>,
+    deleted_revisions: BTreeSet<String>,
+    purged_repos: BTreeSet<String>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct EmbeddingSweepKey {
+    frontier: u64,
+    model: String,
+    dimensions: u32,
+    report: Option<CodexCapabilities>,
+}
+
+#[derive(Default)]
+struct EmbeddingBackfillState {
+    cursor: Option<String>,
+    active_sweep: Option<EmbeddingSweepKey>,
+    completed_sweep: Option<EmbeddingSweepKey>,
+    auth_cache: Option<Arc<CachedEmbeddingAuth>>,
+}
+
+struct AuthorizedEmbeddingCandidate {
+    row_id: String,
+    content_hash: String,
+    object_kind: String,
+    repository_id: String,
+    worktree_id: String,
+    task_id: String,
+    text: String,
+}
+
+fn embedding_content_hash(
+    model: &str,
+    dimensions: u32,
+    text: &str,
+) -> Result<String, BackgroundSchedulerError> {
+    let dim_str = dimensions.to_string();
+    let mut bytes = Vec::with_capacity(model.len() + dim_str.len() + text.len() + 2);
+    bytes.extend_from_slice(model.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(dim_str.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(text.as_bytes());
+    evertrace_capture::copy_exact_sha256_hex(
+        &mut std::io::Cursor::new(&bytes),
+        &mut std::io::sink(),
+        bytes.len() as u64,
+    )
+    .map_err(|_| BackgroundSchedulerError::Store)
+}
+
+impl BackgroundScheduler {
     async fn refresh_snapshot_and_view(
         &self,
         snapshot: &mut CurrentFacts,
@@ -1235,6 +1952,13 @@ impl BackgroundScheduler {
                                 | crate::segmentation::refinement::KIND
                         ) && job.state == JobStatus::Queued
                             && job.config_hash != self.runtime.effective_config_hash
+                        || job.kind == crate::segmentation::session_episode::KIND
+                            && job.state == JobStatus::Queued
+                            && (job.config_hash != self.runtime.effective_config_hash
+                                || job
+                                    .model_id
+                                    .as_deref()
+                                    .is_some_and(|m| m != self.synthesis.llm.model.as_str()))
                         || job.kind == "semantic_synthesis_v1"
                             && (!self
                                 .synthesis
@@ -1616,6 +2340,41 @@ impl BackgroundScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn plan_session_segmentation_jobs(
+        &self,
+        snapshot: &CurrentFacts,
+        view: &mut RuntimeSchedulerView,
+        report: Option<&CodexCapabilities>,
+        max_synthesis_wall_time: Duration,
+        selection_time: i64,
+        batch: &mut JobPlanBatch,
+    ) -> Result<(), BackgroundSchedulerError> {
+        if !self.dreaming.idle_enabled || self.dreaming.max_llm_tasks_per_run == 0 {
+            return Ok(());
+        }
+        let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
+        let planned = crate::segmentation::session_episode::plan_jobs(
+            &self.writer,
+            snapshot,
+            view,
+            cas.as_ref(),
+            report,
+            &self.synthesis,
+            &self.segmentation,
+            self.runtime.effective_config_hash,
+            max_synthesis_wall_time,
+            selection_time,
+            PER_LANE_LIMIT,
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        for job in planned {
+            batch.push_job(view, job, selection_time, false);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn plan_synthesis_jobs(
         &self,
         snapshot: &CurrentFacts,
@@ -1653,10 +2412,21 @@ impl BackgroundScheduler {
         let mut synthesis_candidates = if self.dreaming.max_llm_tasks_per_run == 0 {
             Vec::new()
         } else {
+            let ready_list = idle
+                .ready_episodes(&self.dreaming, selection_time)
+                .collect::<Vec<_>>();
+            let retries = self.synthesis.retry_failed_session_episode_jobs(
+                &view.jobs,
+                ready_list.iter(),
+                self.runtime.effective_config_hash,
+                synthesis_budget,
+                selection_time,
+                PER_LANE_LIMIT,
+            );
             let episodes = self
                 .synthesis
                 .durable_jobs_for_episodes(
-                    idle.ready_episodes(&self.dreaming, selection_time),
+                    ready_list.into_iter(),
                     self.runtime.effective_config_hash,
                     &covered,
                     PER_LANE_LIMIT,
@@ -1685,11 +2455,14 @@ impl BackgroundScheduler {
                 )
                 .await
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-            let mut candidates = episodes
-                .iter()
-                .filter(|job| job.priority < 10)
-                .cloned()
-                .collect::<Vec<_>>();
+            let mut candidates = retries;
+            candidates.extend(
+                episodes
+                    .iter()
+                    .filter(|job| job.priority < 10)
+                    .take(PER_LANE_LIMIT.saturating_sub(candidates.len()))
+                    .cloned(),
+            );
             let mut open = episodes.into_iter().filter(|job| job.priority >= 10);
             let mut sources = sources.into_iter();
             while candidates.len() < PER_LANE_LIMIT {
@@ -1946,6 +2719,14 @@ impl BackgroundScheduler {
                     retryable |= progress.retryable;
                     continue;
                 }
+                if claimed.job.kind == crate::segmentation::session_episode::KIND {
+                    let progress = self
+                        .run_session_segmentation(claimed, remaining_wall_time)
+                        .await?;
+                    completed += progress.completed;
+                    retryable |= progress.retryable;
+                    continue;
+                }
                 if claimed.job.kind == crate::jobs::procedure::KIND {
                     let progress = self
                         .run_procedure_review(claimed, remaining_wall_time)
@@ -1980,7 +2761,6 @@ impl BackgroundScheduler {
                     report: claim_report,
                 } = claimed;
                 drop(claim_report);
-                let claim_frontier = current.frontier();
                 let execution_future = async {
                     if source_job {
                         let report = self.report.read().await.clone();
@@ -2012,7 +2792,15 @@ impl BackgroundScheduler {
                                         self.writer.project_current(true).await.map_err(|_| {
                                             crate::provider::ProviderError::Transport
                                         })?;
-                                    if current.frontier() == claim_frontier
+                                    let lease_current = RuntimeSchedulerView::from_rows(
+                                        current.frontier(),
+                                        current.other_rows(),
+                                    )
+                                    .is_ok_and(|view| view.jobs.iter().any(|cur| cur == job_ref));
+                                    if lease_current
+                                        && crate::jobs::synthesis::synthesis_target_is_current(
+                                            &current, job_ref,
+                                        )
                                         && self
                                             .synthesis_repository_allowed(&current, job_ref)
                                             .await
@@ -2053,31 +2841,9 @@ impl BackgroundScheduler {
                         break;
                     }
                     Ok(Ok(command)) => {
-                        if source_job {
-                            let result = self.commit_source_synthesis(&job, command).await?;
-                            completed += result.completed;
-                            retryable |= result.retryable;
-                            continue;
-                        }
-                        let current = self
-                            .writer
-                            .project_current(true)
-                            .await
-                            .map_err(map_writer)?;
-                        if !self.synthesis_repository_allowed(&current, &job).await? {
-                            self.fail_stale(&job, current.frontier()).await?;
-                            completed += 1;
-                            continue;
-                        }
-                        match self
-                            .writer
-                            .commit_if_frontier(command, now_us()?, claim_frontier)
-                            .await
-                        {
-                            Ok(outcome) => completed += usize::from(!outcome.replayed),
-                            Err(WriterActorError::StaleFrontier) => retryable = true,
-                            Err(error) => return Err(map_writer(error)),
-                        }
+                        let result = self.commit_source_synthesis(&job, command).await?;
+                        completed += result.completed;
+                        retryable |= result.retryable;
                     }
                     Ok(Err(_)) => {
                         let current = self
@@ -2259,6 +3025,410 @@ impl BackgroundScheduler {
             completed: 0,
             retryable: true,
         })
+    }
+
+    async fn run_session_segmentation(
+        &self,
+        claimed: ClaimedJob,
+        remaining: Duration,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        use crate::segmentation::session_episode as seg;
+        let ClaimedJob {
+            current: claimed_current,
+            job,
+            report: claim_report,
+        } = claimed;
+        drop(claim_report);
+        let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
+        let Some(buffer) = seg::derive_session_buffer(
+            &claimed_current,
+            cas.as_ref(),
+            &job.target_revision,
+            &self.segmentation,
+        )
+        .map_err(|_| BackgroundSchedulerError::Store)?
+        else {
+            return self
+                .finish_job(
+                    &job,
+                    claimed_current.frontier(),
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::StaleGeneration,
+                )
+                .await;
+        };
+        if buffer.max_journal_seq() != job.target_watermark {
+            return self
+                .finish_job(
+                    &job,
+                    claimed_current.frontier(),
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::StaleGeneration,
+                )
+                .await;
+        }
+        let all_obs = buffer
+            .items
+            .iter()
+            .map(|item| item.obs_id)
+            .collect::<Vec<_>>();
+        let report = self.report.read().await.clone();
+        if !seg::session_slice_allowed(
+            &self.writer,
+            report.as_ref(),
+            &claimed_current,
+            buffer.repository_id,
+            &all_obs,
+            job.config_hash,
+        )
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?
+        {
+            return self
+                .finish_job(
+                    &job,
+                    claimed_current.frontier(),
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::StaleGeneration,
+                )
+                .await;
+        }
+
+        let forced_fallback =
+            seg::buffer_forces_deterministic_fallback(&buffer, &self.segmentation);
+        let mut use_llm = job.model_id.is_some()
+            && !buffer.boundary_messages.is_empty()
+            && self.synthesis.llm.enabled
+            && self.synthesis.provider.is_some();
+        if use_llm {
+            let now = now_us()?;
+            let view = RuntimeSchedulerView::from_rows(
+                claimed_current.frontier(),
+                claimed_current.other_rows(),
+            )
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+            let usage = self
+                .writer
+                .llm_daily_usage(now, view.frontier, &view.jobs)
+                .await
+                .map_err(map_writer)?;
+            // `usage` already counts this leased job's claim reservation; verify total fits.
+            let llm = &self.synthesis.llm;
+            let over_budget = usage.calls > llm.daily_call_budget
+                || usage.wall_time_us
+                    > llm
+                        .daily_wall_time_budget
+                        .seconds()
+                        .saturating_mul(1_000_000)
+                || (!llm.unlimited_token_budget
+                    && (usage.input_tokens > llm.daily_input_token_budget
+                        || usage.output_tokens > llm.daily_output_token_budget));
+            if over_budget {
+                if forced_fallback {
+                    use_llm = false;
+                } else {
+                    return self.requeue_session_segmentation(&job, now).await;
+                }
+            }
+        }
+
+        drop(claimed_current);
+
+        let decision = if use_llm {
+            let provider = self
+                .synthesis
+                .provider
+                .as_ref()
+                .ok_or(BackgroundSchedulerError::Store)?;
+            let input = seg::boundary_input_for_buffer(&buffer);
+            let max_output = job
+                .budget
+                .max_output_tokens
+                .unwrap_or(seg::BOUNDARY_MAX_OUTPUT_TOKENS)
+                .clamp(1, seg::BOUNDARY_MAX_OUTPUT_TOKENS);
+            let wall = remaining.min(Duration::from_millis(job.budget.max_wall_time_ms));
+            let repo_id = buffer.repository_id;
+            let job_ref = &job;
+            let cas_ref = cas.as_ref();
+            let admission = || {
+                let obs = all_obs.clone();
+                async move {
+                    let current = self
+                        .writer
+                        .project_current(true)
+                        .await
+                        .map_err(|_| crate::provider::ProviderError::Transport)?;
+                    let lease_current =
+                        RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
+                            .is_ok_and(|view| view.jobs.iter().any(|cur| cur == job_ref));
+                    if !lease_current
+                        || !seg::job_target_is_current(
+                            &current,
+                            cas_ref,
+                            job_ref,
+                            &self.segmentation,
+                            job_ref.config_hash,
+                        )
+                        .unwrap_or(false)
+                    {
+                        return Err(crate::provider::ProviderError::Disabled);
+                    }
+                    let report = self.report.read().await.clone();
+                    let ok = seg::session_slice_allowed(
+                        &self.writer,
+                        report.as_ref(),
+                        &current,
+                        repo_id,
+                        &obs,
+                        job_ref.config_hash,
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(crate::provider::ProviderError::Disabled)
+                    }
+                }
+            };
+            let result = tokio::time::timeout(
+                wall,
+                provider.detect_session_boundaries(&input, max_output, &admission),
+            )
+            .await;
+            match result {
+                Ok(Ok(detected)) => {
+                    let reserved = crate::jobs::synthesis::claim_reservation(&job);
+                    let excess = evertrace_domain::semantic::DerivationQuotaUsage {
+                        input_tokens: detected.input_tokens.saturating_sub(reserved.input_tokens),
+                        output_tokens: detected
+                            .output_tokens
+                            .saturating_sub(reserved.output_tokens),
+                        calls: 0,
+                        wall_time_us: detected.wall_time_us.saturating_sub(reserved.wall_time_us),
+                    };
+                    if let Ok(now) = now_us() {
+                        self.writer.record_extra_llm_usage(now, excess);
+                    }
+                    detected.decision
+                }
+                Ok(Err(crate::provider::ProviderError::Disabled)) => {
+                    for _ in 0..16 {
+                        let snapshot = self
+                            .writer
+                            .project_current(true)
+                            .await
+                            .map_err(map_writer)?;
+                        let view = RuntimeSchedulerView::from_rows(
+                            snapshot.frontier(),
+                            snapshot.other_rows(),
+                        )
+                        .map_err(|_| BackgroundSchedulerError::Store)?;
+                        if !view.jobs.iter().any(|cur| cur == &job) {
+                            return Ok(BackgroundProgress::default());
+                        }
+                        let progress = self
+                            .finish_job(
+                                &job,
+                                snapshot.frontier(),
+                                JobTerminalOutcome::Failed,
+                                JobTerminalReason::StaleGeneration,
+                            )
+                            .await?;
+                        if !progress.retryable {
+                            return Ok(progress);
+                        }
+                    }
+                    return Ok(BackgroundProgress {
+                        completed: 0,
+                        retryable: true,
+                    });
+                }
+                Ok(Err(crate::provider::ProviderError::Schema)) => {
+                    seg::deterministic_boundary_decision(&buffer, &self.segmentation)
+                }
+                Ok(Err(_)) | Err(_) => {
+                    if forced_fallback {
+                        seg::deterministic_boundary_decision(&buffer, &self.segmentation)
+                    } else {
+                        let now = now_us()?;
+                        return self.requeue_session_segmentation(&job, now).await;
+                    }
+                }
+            }
+        } else {
+            seg::deterministic_boundary_decision(&buffer, &self.segmentation)
+        };
+
+        let slices =
+            seg::apply_cuts(&buffer, &decision).map_err(|_| BackgroundSchedulerError::Store)?;
+
+        for _ in 0..16 {
+            let snapshot = self
+                .writer
+                .project_current(true)
+                .await
+                .map_err(map_writer)?;
+            let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+            if !view.jobs.iter().any(|current| current == &job) {
+                return Ok(BackgroundProgress::default());
+            }
+            let current_buffer = seg::derive_session_buffer(
+                &snapshot,
+                cas.as_ref(),
+                &job.target_revision,
+                &self.segmentation,
+            )
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+            let Some(current_buffer) = current_buffer.filter(|b| {
+                b.max_journal_seq() == job.target_watermark
+                    && b.items.first().map(|i| i.obs_id) == buffer.items.first().map(|i| i.obs_id)
+            }) else {
+                let progress = self
+                    .finish_job(
+                        &job,
+                        snapshot.frontier(),
+                        JobTerminalOutcome::Failed,
+                        JobTerminalReason::StaleGeneration,
+                    )
+                    .await?;
+                if progress.retryable {
+                    continue;
+                }
+                return Ok(progress);
+            };
+            let report = self.report.read().await.clone();
+            if !seg::session_slice_allowed(
+                &self.writer,
+                report.as_ref(),
+                &snapshot,
+                current_buffer.repository_id,
+                &all_obs,
+                job.config_hash,
+            )
+            .await
+            .map_err(|_| BackgroundSchedulerError::Store)?
+            {
+                let progress = self
+                    .finish_job(
+                        &job,
+                        snapshot.frontier(),
+                        JobTerminalOutcome::Failed,
+                        JobTerminalReason::StaleGeneration,
+                    )
+                    .await?;
+                if progress.retryable {
+                    continue;
+                }
+                return Ok(progress);
+            }
+            let now = now_us()?;
+            let (mut events, episodes) = if slices.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                seg::build_session_episodes_events(
+                    &snapshot,
+                    &current_buffer,
+                    &slices,
+                    now,
+                    job.config_hash,
+                    seg::KIND,
+                )
+                .map_err(|_| BackgroundSchedulerError::Store)?
+            };
+            let mut terminal = job.clone();
+            terminal.state = JobStatus::Succeeded;
+            terminal.lease_until_us = None;
+            terminal.backoff_until_us = None;
+            terminal.terminal = Some(Box::new(JobTerminalAudit {
+                outcome: JobTerminalOutcome::Succeeded,
+                reason: JobTerminalReason::Completed,
+                result_ref: episodes
+                    .last()
+                    .map(|episode| episode.episode_id.to_string())
+                    .or_else(|| Some(job.target_revision.clone())),
+            }));
+            events.push(JournalEventDraft::runtime(
+                now,
+                terminal.config_hash,
+                terminal.algorithm_revision.clone(),
+                JournalPayload::JobState(terminal),
+            ));
+            let command = JournalCommand::new(CommandId::new_v7(), events)
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+            match self
+                .writer
+                .commit_if_frontier(command, now, snapshot.frontier())
+                .await
+            {
+                Ok(_) => {
+                    return Ok(BackgroundProgress {
+                        completed: 1,
+                        retryable: !episodes.is_empty(),
+                    });
+                }
+                Err(WriterActorError::StaleFrontier) => continue,
+                Err(error) => return Err(map_writer(error)),
+            }
+        }
+        Ok(BackgroundProgress {
+            completed: 0,
+            retryable: true,
+        })
+    }
+
+    async fn requeue_session_segmentation(
+        &self,
+        job: &DurableJob,
+        now: i64,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        let snapshot = self
+            .writer
+            .project_current(true)
+            .await
+            .map_err(map_writer)?;
+        let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        if !view.jobs.iter().any(|current| current == job) {
+            return Ok(BackgroundProgress::default());
+        }
+        if job.attempt >= 6 {
+            return self
+                .finish_job(
+                    job,
+                    snapshot.frontier(),
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::SourceUnavailable,
+                )
+                .await;
+        }
+        let mut waiting = job.clone();
+        waiting.state = JobStatus::Queued;
+        waiting.lease_until_us = None;
+        waiting.terminal = None;
+        waiting.backoff_until_us = Some(crate::segmentation::session_episode::retry_backoff_us(
+            job.attempt,
+            now,
+        ));
+        let command = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                now,
+                waiting.config_hash,
+                waiting.algorithm_revision.clone(),
+                JournalPayload::JobState(waiting),
+            )],
+        )
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        match self
+            .writer
+            .commit_if_frontier(command, now, snapshot.frontier())
+            .await
+        {
+            Ok(_) | Err(WriterActorError::StaleFrontier) => Ok(BackgroundProgress::default()),
+            Err(error) => Err(map_writer(error)),
+        }
     }
 
     async fn run_procedure_review(
@@ -2447,7 +3617,9 @@ impl BackgroundScheduler {
             if !jobs.jobs.iter().any(|current| current == job) {
                 return Ok(BackgroundProgress::default());
             }
-            if !self.synthesis_repository_allowed(&snapshot, job).await? {
+            if !crate::jobs::synthesis::synthesis_target_is_current(&snapshot, job)
+                || !self.synthesis_repository_allowed(&snapshot, job).await?
+            {
                 let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
                 self.fail_stale(job, frontier).await?;
                 return Ok(BackgroundProgress {
@@ -2507,26 +3679,65 @@ impl BackgroundScheduler {
             .await
             .map_err(|_| BackgroundSchedulerError::Store);
         }
-        let ids = snapshot
+        let episode_rows = snapshot
             .other_data_rows()
             .filter(|row| {
                 row.object_kind.as_deref() == Some("work_episode")
                     && row.current_revision_id.as_deref() == Some(job.target_revision.as_str())
             })
+            .collect::<Vec<_>>();
+        let ids = episode_rows
+            .iter()
             .filter_map(|row| row.repository_id.as_deref())
             .map(str::parse)
             .collect::<Result<std::collections::BTreeSet<_>, _>>()
             .map_err(|_| BackgroundSchedulerError::Store)?;
         let report = self.report.read().await.clone();
-        crate::repository::blocked_repositories(
+        if !crate::repository::blocked_repositories(
             &self.writer,
             ids,
             report.as_ref(),
             self.runtime.effective_config_hash,
         )
         .await
-        .map(|blocked| blocked.is_empty())
-        .map_err(map_writer)
+        .map_err(map_writer)?
+        .is_empty()
+        {
+            return Ok(false);
+        }
+        let mut obs_refs = Vec::new();
+        for row in episode_rows {
+            if let Some(payload_json) = row.payload_json.as_deref()
+                && let Ok(JournalPayload::WorkEpisodeRecorded(episode)) =
+                    serde_json::from_str::<JournalPayload>(payload_json)
+            {
+                obs_refs.extend(
+                    episode
+                        .source_observation_refs
+                        .iter()
+                        .map(ToString::to_string),
+                );
+            }
+        }
+        if !obs_refs.is_empty() {
+            obs_refs.sort();
+            obs_refs.dedup();
+            for chunk in obs_refs.chunks(64) {
+                let blocked = crate::session_import::blocked_source_observations(
+                    &self.writer,
+                    report.as_ref(),
+                    snapshot,
+                    chunk,
+                    self.runtime.effective_config_hash,
+                )
+                .await
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+                if !blocked.is_empty() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     async fn run_gc_round(&self) -> Result<usize, BackgroundSchedulerError> {
@@ -2840,8 +4051,10 @@ impl BackgroundScheduler {
         let wake_now = now_us()?;
         let mut idle = SynthesisIdle::default();
         idle.refresh(&snapshot, &view)?;
-        self.next_wake_from_current(&view, &idle, &dreaming, retryable, wake_at, wake_now)
-            .await
+        self.next_wake_from_current(
+            &snapshot, &view, &idle, &dreaming, retryable, wake_at, wake_now,
+        )
+        .await
     }
 
     async fn dreaming_for_wake(&self) -> Result<DreamingConfig, BackgroundSchedulerError> {
@@ -2858,8 +4071,33 @@ impl BackgroundScheduler {
         }
     }
 
+    async fn segmentation_for_wake(
+        &self,
+    ) -> Result<
+        (
+            evertrace_domain::config::SessionSegmentationConfig,
+            [u8; 32],
+        ),
+        BackgroundSchedulerError,
+    > {
+        if let Some(config) = &self.config {
+            let admitted = config
+                .admit()
+                .await
+                .map_err(|_| BackgroundSchedulerError::Writer)?;
+            Ok((admitted.config().segmentation.clone(), admitted.hash()))
+        } else {
+            Ok((
+                self.segmentation.clone(),
+                self.runtime.effective_config_hash,
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn next_wake_from_current(
         &self,
+        snapshot: &CurrentFacts,
         view: &RuntimeSchedulerView,
         idle: &SynthesisIdle,
         dreaming: &DreamingConfig,
@@ -2871,6 +4109,22 @@ impl BackgroundScheduler {
             let scan = self.artifact_scan.lock().await;
             scan.2.then_some(scan.0)
         };
+        let session_wake_at = if dreaming.idle_enabled && dreaming.max_llm_tasks_per_run != 0 {
+            let (segmentation, config_hash) = self.segmentation_for_wake().await?;
+            let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
+            crate::segmentation::session_episode::next_quiet_wake_delay(
+                snapshot,
+                view,
+                cas.as_ref(),
+                &segmentation,
+                config_hash,
+                now,
+            )
+            .map_err(|_| BackgroundSchedulerError::Store)?
+            .map(|delay| wake_at + delay)
+        } else {
+            None
+        };
         Ok(Self::next_wake_at_from_current(
             view,
             idle,
@@ -2879,9 +4133,11 @@ impl BackgroundScheduler {
             wake_at,
             now,
             artifact_wake_at,
+            session_wake_at,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn next_wake_at_from_current(
         view: &RuntimeSchedulerView,
         idle: &SynthesisIdle,
@@ -2890,6 +4146,7 @@ impl BackgroundScheduler {
         wake_at: tokio::time::Instant,
         now: i64,
         artifact_wake_at: Option<tokio::time::Instant>,
+        session_wake_at: Option<tokio::time::Instant>,
     ) -> tokio::time::Instant {
         let lease_at = view
             .jobs
@@ -2907,6 +4164,9 @@ impl BackgroundScheduler {
             wake_at + Duration::from_secs(dreaming.integrity_sweep_interval.seconds());
         if let Some(artifact_wake_at) = artifact_wake_at {
             next_wake_at = next_wake_at.min(artifact_wake_at);
+        }
+        if let Some(session_wake_at) = session_wake_at {
+            next_wake_at = next_wake_at.min(session_wake_at);
         }
         if let Some(idle_delay) = idle
             .episodes
@@ -2943,6 +4203,7 @@ impl BackgroundScheduler {
                         "semantic_synthesis_v1"
                             | crate::jobs::procedure::KIND
                             | crate::segmentation::refinement::KIND
+                            | crate::segmentation::session_episode::KIND
                     ))
                     && matches!(job.state, JobStatus::Queued | JobStatus::Failed)
             })
@@ -4009,11 +5270,14 @@ impl BackgroundScheduler {
         {
             return Ok(None);
         }
+        let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
         if !job_target_is_current(
             &snapshot,
             &view,
             current,
             self.runtime.effective_config_hash,
+            cas.as_ref(),
+            &self.segmentation,
         )
         .map_err(|_| BackgroundSchedulerError::Store)?
         {
@@ -4059,6 +5323,10 @@ impl BackgroundScheduler {
             if !idle.job_ready(&snapshot, current, &self.dreaming, now_us()?) {
                 return Ok(None);
             }
+        } else if current.kind == crate::segmentation::session_episode::KIND
+            && !self.dreaming.idle_enabled
+        {
+            return Ok(None);
         }
         if let Some(report) = report.as_ref() {
             let observation_id = SourceObservationId::from_str(&current.target_revision)
@@ -4096,6 +5364,7 @@ impl BackgroundScheduler {
             "semantic_synthesis_v1"
                 | crate::jobs::procedure::KIND
                 | crate::segmentation::refinement::KIND
+                | crate::segmentation::session_episode::KIND
         );
         if llm_job
             && current
@@ -4104,19 +5373,44 @@ impl BackgroundScheduler {
         {
             return Ok(None);
         }
-        let needs_model =
-            current.kind != crate::jobs::procedure::KIND || current.model_id.is_some();
+        let needs_model = !matches!(
+            current.kind.as_str(),
+            crate::jobs::procedure::KIND | crate::segmentation::session_episode::KIND
+        ) || current.model_id.is_some();
+        let _llm_admission_gate = if llm_job && needs_model {
+            Some(self.writer.lock_llm_admission().await)
+        } else {
+            None
+        };
         if llm_job && needs_model {
+            let forced_session_fallback = current.kind
+                == crate::segmentation::session_episode::KIND
+                && crate::segmentation::session_episode::derive_session_buffer(
+                    &snapshot,
+                    cas.as_ref(),
+                    &current.target_revision,
+                    &self.segmentation,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|buffer| {
+                    crate::segmentation::session_episode::buffer_forces_deterministic_fallback(
+                        &buffer,
+                        &self.segmentation,
+                    )
+                });
             let llm = &self.synthesis.llm;
-            if !llm.enabled {
+            if !llm.enabled && !forced_session_fallback {
                 return Ok(None);
             }
-            if current.attempt >= 6 {
+            if current.attempt >= 6 && !forced_session_fallback {
                 fail_exhausted_llm_job(&self.writer, current, snapshot.frontier(), occurred_at_us)
                     .await?;
                 return Ok(None);
             }
-            if defer_llm_budget(&self.writer, current, &view, llm, occurred_at_us).await? {
+            if !forced_session_fallback
+                && defer_llm_budget(&self.writer, current, &view, llm, occurred_at_us).await?
+            {
                 return Ok(None);
             }
         }
@@ -4495,6 +5789,7 @@ async fn fail_exhausted_llm_job(
             "semantic_synthesis_v1"
                 | crate::jobs::procedure::KIND
                 | crate::segmentation::refinement::KIND
+                | crate::segmentation::session_episode::KIND
         )
     {
         return Err(BackgroundSchedulerError::Store);
@@ -4593,6 +5888,7 @@ fn select_jobs_from<'a>(
                 "semantic_synthesis_v1"
                     | crate::jobs::procedure::KIND
                     | crate::segmentation::refinement::KIND
+                    | crate::segmentation::session_episode::KIND
             ) || job.backoff_until_us.is_none_or(|deadline| deadline <= now))
             && executable_job(job)
     }) {
@@ -4655,6 +5951,7 @@ fn executable_job(job: &DurableJob) -> bool {
             | "semantic_synthesis_v1"
             | crate::jobs::procedure::KIND
             | crate::segmentation::refinement::KIND
+            | crate::segmentation::session_episode::KIND
             | PROCEDURE_PROMOTION_JOB_KIND
             | PROCEDURE_USAGE_JOB_KIND
             | QUIESCED_BACKUP_CREATE_JOB_KIND
@@ -4676,7 +5973,8 @@ fn job_lane(job: &DurableJob) -> BackgroundLane {
         "session_import_v1" => BackgroundLane::Import,
         "semantic_synthesis_v1"
         | crate::jobs::procedure::KIND
-        | crate::segmentation::refinement::KIND => BackgroundLane::Synthesis,
+        | crate::segmentation::refinement::KIND
+        | crate::segmentation::session_episode::KIND => BackgroundLane::Synthesis,
         _ => BackgroundLane::Maintenance,
     }
 }
@@ -4944,6 +6242,7 @@ impl SynthesisIdle {
                 || episodes.iter().any(|(id, episode)| {
                     self.episodes.get(id).is_none_or(|old| {
                         (old.task_id, old.workstream_id) != (episode.task_id, episode.workstream_id)
+                            || old.source_observation_refs != episode.source_observation_refs
                     })
                 });
             self.episodes = episodes;
@@ -5024,6 +6323,14 @@ impl SynthesisIdle {
                     .iter()
                     .chain(&operation.result_source_observation_refs)
                 {
+                    observations
+                        .entry(*observation)
+                        .or_default()
+                        .insert(episode.episode_id);
+                }
+            }
+            for episode in self.episodes.values() {
+                for observation in &episode.source_observation_refs {
                     observations
                         .entry(*observation)
                         .or_default()
@@ -5180,6 +6487,9 @@ impl SynthesisIdle {
         config: &evertrace_domain::config::DreamingConfig,
         now: i64,
     ) -> bool {
+        if job.kind == crate::segmentation::session_episode::KIND {
+            return config.idle_enabled;
+        }
         if job.kind == crate::segmentation::refinement::KIND {
             return self
                 .episodes
@@ -5264,6 +6574,7 @@ impl SynthesisIdle {
             .map(|episode| episode.episode_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
         snapshot: &CurrentFacts,
@@ -5271,10 +6582,15 @@ impl SynthesisIdle {
         capture: CaptureAdmissionState,
         ordinary_pending: bool,
         config: &evertrace_domain::config::DreamingConfig,
+        cas: Option<&evertrace_capture::CasStore>,
+        segmentation: &evertrace_domain::config::SessionSegmentationConfig,
         now: i64,
     ) -> Result<Vec<ScheduledJob>, BackgroundSchedulerError> {
         let mut selectable = Vec::new();
         for job in &view.jobs {
+            if job.state != JobStatus::Queued {
+                continue;
+            }
             if ordinary_pending
                 && job_lane(job) != BackgroundLane::Critical
                 && !matches!(
@@ -5286,6 +6602,20 @@ impl SynthesisIdle {
             {
                 continue;
             }
+            let ready = !matches!(
+                job.kind.as_str(),
+                "semantic_synthesis_v1"
+                    | crate::jobs::procedure::KIND
+                    | crate::segmentation::refinement::KIND
+                    | crate::segmentation::session_episode::KIND
+            ) || self.job_ready(snapshot, job, config, now);
+            if ready {
+                selectable.push(job);
+                continue;
+            }
+            if !config.idle_enabled || job.kind == crate::segmentation::session_episode::KIND {
+                continue;
+            }
             let target_present = if job.kind == crate::jobs::procedure::KIND {
                 self.procedure_scopes.contains_key(&job.target_revision)
             } else {
@@ -5295,16 +6625,9 @@ impl SynthesisIdle {
                         && episode.source_watermark == job.target_watermark
                 })
             };
-            if !matches!(
-                job.kind.as_str(),
-                "semantic_synthesis_v1"
-                    | crate::jobs::procedure::KIND
-                    | crate::segmentation::refinement::KIND
-            ) || self.job_ready(snapshot, job, config, now)
-                || (config.idle_enabled
-                    && !target_present
-                    && !job_target_is_current(snapshot, view, job, job.config_hash)
-                        .map_err(|_| BackgroundSchedulerError::Store)?)
+            if !target_present
+                && !job_target_is_current(snapshot, view, job, job.config_hash, cas, segmentation)
+                    .map_err(|_| BackgroundSchedulerError::Store)?
             {
                 selectable.push(job);
             }
@@ -5444,6 +6767,7 @@ mod idle_tests {
             true,
             wake_at,
             0,
+            None,
             None,
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5843,6 +7167,8 @@ mod idle_tests {
                 CaptureAdmissionState::Normal,
                 false,
                 &config,
+                None,
+                &evertrace_domain::config::SessionSegmentationConfig::default(),
                 now
             )
             .unwrap()
@@ -5862,6 +7188,8 @@ mod idle_tests {
                 CaptureAdmissionState::Normal,
                 false,
                 &config,
+                None,
+                &evertrace_domain::config::SessionSegmentationConfig::default(),
                 now,
             )
             .unwrap();

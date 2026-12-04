@@ -11,6 +11,7 @@ struct MessageMetadata {
     source_observation_id: evertrace_domain::ids::SourceObservationId,
     source_instance_id: evertrace_domain::evidence::SourceInstanceId,
     source_revision: evertrace_domain::evidence::SourceRevision,
+    source_session_ref: String,
     source_kind: EvidenceSourceKind,
     observation_role: ObservationRole,
     unsupported_record_classification:
@@ -43,6 +44,7 @@ fn metadata(receipt: &SourceReceipt) -> MessageMetadata {
         source_observation_id: receipt.source_observation_id,
         source_instance_id: receipt.source_instance_id.clone(),
         source_revision: receipt.source_revision.clone(),
+        source_session_ref: receipt.source_session_ref.clone(),
         source_kind: receipt.source_kind,
         observation_role: receipt.observation_role,
         unsupported_record_classification: receipt.unsupported_record_classification,
@@ -401,6 +403,11 @@ impl SynthesisPlanner {
             current.frontier(),
             current.other_rows(),
         )?;
+        let session_coverage =
+            crate::segmentation::session_episode::SessionEpisodeCoverageIndex::from_current(
+                current,
+            )
+            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
         let mut output = Vec::new();
         for ((instance, revision), receipts) in groups {
             let mut unavailable = std::collections::BTreeSet::new();
@@ -418,10 +425,21 @@ impl SynthesisPlanner {
                     let observation_id = reference
                         .parse::<evertrace_domain::ids::SourceObservationId>()
                         .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
-                    if chunk.iter().any(|receipt| {
-                        receipt.source_observation_id == observation_id
-                            && receipt.target().is_none()
-                    }) || suppression.source_refs_suppressed(std::slice::from_ref(reference))?
+                    let matched = chunk
+                        .iter()
+                        .find(|receipt| receipt.source_observation_id == observation_id);
+                    let superseded_by_session_episode = matched
+                        .filter(|receipt| receipt.target().is_some())
+                        .is_some_and(|receipt| {
+                            session_coverage.has_episode_coverage(
+                                &instance,
+                                &revision,
+                                receipt.source_sequence,
+                            ) || session_coverage.session_eligible(&receipt.source_session_ref)
+                        });
+                    if matched.is_some_and(|receipt| receipt.target().is_none())
+                        || superseded_by_session_episode
+                        || suppression.source_refs_suppressed(std::slice::from_ref(reference))?
                     {
                         unavailable.insert(observation_id);
                     }
@@ -589,15 +607,10 @@ impl SynthesisPlanner {
             }
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-            let value = if text.trim().len() > 4096 {
+            let (value, was_truncated) = bounded_protected_text(text);
+            if was_truncated {
                 truncated.push(receipt.source_observation_id.to_string());
-                bounded_protected_text(&format!(
-                    "Truncated protected archive prefix: {}",
-                    text.trim()
-                ))
-            } else {
-                text.trim().to_owned()
-            };
+            }
             direct_delta.push(ProtectedDeltaItem {
                 kind: ProtectedDeltaKind::Progress,
                 value,
@@ -605,14 +618,13 @@ impl SynthesisPlanner {
             });
         }
         truncated.sort();
-        let omission = (!truncated.is_empty())
-            .then_some(evertrace_domain::semantic::SemanticOmission {
-            category: "source_input_budget".into(),
-            reason:
-                "Only bounded protected prefixes were supplied; message tails were not summarized."
-                    .into(),
-            direct_refs: truncated,
-        });
+        let omission = (!truncated.is_empty()).then_some(
+            evertrace_domain::semantic::SemanticOmission {
+                category: "source_input_budget".into(),
+                reason: "Long protected archive messages were head+tail clipped to 4096 bytes; omitted middle segments were not summarized.".into(),
+                direct_refs: truncated,
+            },
+        );
         let prepared = self.prepare(
             SynthesisRequest {
                 current: &current,
@@ -666,7 +678,7 @@ impl SynthesisPlanner {
                     .await?
             }
         };
-        durable_resolution(job, resolution, occurred_at_us, EventScope::default())
+        durable_resolution(job, resolution, occurred_at_us, EventScope::default(), true)
     }
 }
 
@@ -680,6 +692,7 @@ mod tests {
             source_observation_id: SourceObservationId::from_digest([index; 32]),
             source_instance_id: SourceInstanceId::parse("session-rollout:test:one").unwrap(),
             source_revision: SourceRevision::parse("revision-one").unwrap(),
+            source_session_ref: "test".into(),
             source_kind: EvidenceSourceKind::CodexSessionJsonl,
             observation_role: ObservationRole::Message,
             unsupported_record_classification: None,

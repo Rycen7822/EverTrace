@@ -26,7 +26,10 @@ from .jobs import read_job, read_jobs
 from .review import core_review_atom_refs, draft_changes, read_base_comparison, read_core_review_pair, review_item
 from .usage import USAGE_DETAIL_KINDS, read_procedure_detail, read_usage_detail
 from .content import DETAIL_KINDS, NATIVE_DETAIL_KINDS, read_record_content, read_record_detail, read_source_content
-from .sources import read_revisions, read_source_archive, read_source_catalog, read_source_detail, read_source_links
+from .sources import (
+    read_revisions, read_session_episodes, read_source_archive,
+    read_source_catalog, read_source_detail, read_source_links,
+)
 from .scopes import read_scopes
 from .memories import _body as _memory_preview_body, read_memories, read_overview
 from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
@@ -637,20 +640,71 @@ class App:
                         and len(page["entries"]) == 1
                         else None
                     )
+                    timeline = None
+                    conflict = False
+                    if selected is not None:
+                        timeline_result = await read_session_episodes(
+                            self.backend,
+                            selected["session_id"],
+                            selected["source_instance_id"],
+                            frontier=page["frontier"],
+                            data_identity=page["data_identity"],
+                            limit=32,
+                        )
+                        if timeline_result["kind"] == "conflict":
+                            conflict = True
+                        else:
+                            timeline = timeline_result["page"]
+                    if conflict:
+                        data = {"conflict": True}
+                    else:
+                        data = {
+                            "html": self.templates.get_template("source_catalog.html").render(
+                                groups=page["groups"], state=page["state"]
+                            ),
+                            "detail_html": self.templates.get_template(
+                                "source_catalog_detail.html"
+                            ).render(item=selected, timeline=timeline),
+                            "query": page["query"],
+                            "frontier": str(page["frontier"]),
+                            "next_cursor": page["next_cursor"],
+                            "count": len(page["entries"]),
+                            "state": page["state"],
+                            "matching_count": str(page["matching_count"]) if page["matching_count"] is not None else None,
+                            "count_basis": page["count_basis"],
+                        }
+            elif payload.get("kind") == "session_episodes" and not (
+                set(payload) - {"kind", "session_id", "source_instance_id", "after", "expected_frontier", "limit"}
+            ):
+                frontier = parse_frontier(payload.get("expected_frontier"), optional=True)
+                session_id = payload.get("session_id")
+                source_instance_id = payload.get("source_instance_id")
+                after = payload.get("after")
+                limit = payload.get("limit", 32)
+                if (
+                    not valid_ref(session_id)
+                    or not valid_ref(source_instance_id, optional=True)
+                    or not valid_ref(after, optional=True)
+                    or type(limit) is not int
+                    or not 1 <= limit <= 32
+                ):
+                    return JSONResponse({"error": "invalid_read"}, 400)
+                result = await read_session_episodes(
+                    self.backend, session_id, source_instance_id, after=after, frontier=frontier, limit=limit
+                )
+                if result["kind"] == "conflict":
+                    data = {"conflict": True}
+                else:
+                    page = result["page"]
                     data = {
-                        "html": self.templates.get_template("source_catalog.html").render(
-                            groups=page["groups"], state=page["state"]
+                        "html": self.templates.get_template("session_episodes_items.html").render(
+                            timeline=page
                         ),
-                        "detail_html": self.templates.get_template(
-                            "source_catalog_detail.html"
-                        ).render(item=selected),
-                        "query": page["query"],
+                        "state": page["state"],
                         "frontier": str(page["frontier"]),
                         "next_cursor": page["next_cursor"],
-                        "count": len(page["entries"]),
-                        "state": page["state"],
                         "matching_count": str(page["matching_count"]) if page["matching_count"] is not None else None,
-                        "count_basis": page["count_basis"],
+                        "pending_uncut_count": page["pending_uncut_count"],
                     }
             elif payload.get("kind") == "scopes" and not (
                 set(payload) - {"kind", "query", "after", "expected_frontier", "limit"}
@@ -1126,6 +1180,13 @@ _ENUM_LABELS = {
     "repository": "仓库", "worktree": "工作树", "task": "任务",
     "session_import_v1": "导入会话", "message_normalize_v1": "消息归一化",
     "semantic_synthesis_v1": "语义摘要生成", "procedure_review_v1": "方法提案生成",
+    "session_episode_segmentation_v1": "会话片段切分",
+    "orient": "定位", "inspect": "检查", "reproduce": "复现", "diagnose": "诊断",
+    "design": "设计", "implement": "实现", "verify": "验证", "execute": "执行",
+    "analyze": "分析", "recover": "恢复", "deliver": "交付",
+    "open": "进行中", "closed": "已闭合",
+    "provisional": "暂定边界", "candidate": "候选边界", "confirmed": "已确认边界",
+    "deterministic_only": "确定性汇总", "llm_enriched": "模型整理", "rejected_invalid": "生成结果未通过检查",
 }
 
 _RE_BOLD = re.compile(r"\*\*([^\n*]+?)\*\*")

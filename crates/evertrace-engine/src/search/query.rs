@@ -1,12 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use evertrace_domain::{
+    config::{EmbeddingConfig, RerankConfig},
     ids::SourceObservationId,
     query::{
         LifecycleBoundary, Polarity, QuantityConstraint, RetrievalBudget, RetrievalCompleteness,
@@ -17,14 +17,17 @@ use evertrace_domain::{
     semantic::{NormativeResolutionState, SemanticResolution},
 };
 use evertrace_store::{
-    SearchHardFilter, SearchIndex, SearchProjectionRow, StoreError,
-    vector_index::{ZvecVectorIndex, vector_index_path},
+    SearchHardFilter, SearchIndex, SearchProjectionRow, StoreError, search::RelationDirection,
 };
 use thiserror::Error;
 
 use super::expand::{detect_atom_conflicts, expand_relations};
 
 const RRF_K: f32 = 60.0;
+const JOINT_BOOST_WEIGHT: f32 = 0.25;
+const RERANK_DOC_MAX_BYTES: usize = 4_096;
+pub(crate) const LOCAL_FALLBACK_RESERVE: Duration = Duration::from_millis(250);
+const RERANK_TAIL_RESERVE: Duration = Duration::from_millis(50);
 const SEARCH_EVIDENCE_SURFACE: &str = "evidence_surface";
 const MAX_FETCH_MULTIPLIER: usize = 4;
 
@@ -43,8 +46,6 @@ pub enum SearchError {
 #[derive(Clone)]
 pub struct ProductionSearch {
     index: SearchIndex,
-    vector_index_dir: PathBuf,
-    vector_index: Arc<OnceLock<Option<ZvecVectorIndex>>>,
     procedure_revisions: Option<BTreeSet<String>>,
     method_proposal_revisions: BTreeSet<String>,
     readable_refs: Option<(u64, BTreeSet<String>)>,
@@ -57,12 +58,8 @@ pub struct ProductionSearch {
 
 impl ProductionSearch {
     pub fn new(index: SearchIndex) -> Self {
-        let native_dir = index.data_dir().join("store");
-        let vector_index_dir = vector_index_path(&native_dir);
         Self {
             index,
-            vector_index_dir,
-            vector_index: Arc::new(OnceLock::new()),
             procedure_revisions: None,
             method_proposal_revisions: BTreeSet::new(),
             readable_refs: None,
@@ -114,17 +111,6 @@ impl ProductionSearch {
         self
     }
 
-    fn lazy_vector_index(&self) -> Option<&ZvecVectorIndex> {
-        self.vector_index
-            .get_or_init(|| {
-                if !self.vector_index_dir.exists() {
-                    return None;
-                }
-                ZvecVectorIndex::open_read_only(&self.vector_index_dir).ok()
-            })
-            .as_ref()
-    }
-
     pub async fn search(&self, context: SearchContext) -> Result<SearchResult, SearchError> {
         self.search_with_embedding(context, None).await
     }
@@ -132,7 +118,7 @@ impl ProductionSearch {
     pub async fn search_with_embedding(
         &self,
         mut context: SearchContext,
-        query_embedding: Option<&[f32]>,
+        query_embedding: Option<(&str, &[f32])>,
     ) -> Result<SearchResult, SearchError> {
         context.validate()?;
         let started = Instant::now();
@@ -293,9 +279,17 @@ impl ProductionSearch {
 
         let mut vector_ranks = BTreeMap::<String, usize>::new();
         let mut extra_vector_rows = Vec::new();
-        if let Some(embedding) = query_embedding
-            && let Some(zvec) = self.lazy_vector_index()
-            && let Ok(hits) = zvec.search(embedding, fetch_limit)
+        if let Some((embedding_model, embedding)) = query_embedding
+            && let Ok(Ok(hits)) = run_before_deadline(
+                deadline,
+                snapshot.search_vectors(
+                    embedding_model,
+                    embedding.to_vec(),
+                    &object_filter,
+                    fetch_limit,
+                ),
+            )
+            .await
             && !hits.is_empty()
         {
             let existing_row_ids = exact_rows
@@ -331,7 +325,58 @@ impl ProductionSearch {
             }
         }
 
-        let mut merged = merge_and_rank(exact_rows, fts_rows, extra_vector_rows, &vector_ranks);
+        let has_episode = exact_rows
+            .iter()
+            .chain(&fts_rows)
+            .chain(&extra_vector_rows)
+            .any(|row| row.object_kind.as_deref() == Some("work_episode"));
+        let atom_ids = if has_episode {
+            exact_rows
+                .iter()
+                .chain(&fts_rows)
+                .chain(&extra_vector_rows)
+                .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))
+                .filter_map(|row| row.candidate_id.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .take(fetch_limit)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut atom_obs = BTreeMap::<String, BTreeSet<String>>::new();
+        let obs_edge_kind = ["atom_from_source_observation".to_owned()];
+        for atom_id in &atom_ids {
+            match run_before_deadline(
+                deadline,
+                snapshot.adjacent_relations(
+                    std::slice::from_ref(atom_id),
+                    &obs_edge_kind,
+                    RelationDirection::Outgoing,
+                    64,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(Some(neighbourhood))) => {
+                    for edge in neighbourhood.edges {
+                        if let (Some(src), Some(dst)) = (edge.source_id, edge.target_id) {
+                            atom_obs.entry(src).or_default().insert(dst);
+                        }
+                    }
+                }
+                Err(()) => break,
+                Ok(_) => {}
+            }
+        }
+
+        let mut merged = merge_and_rank(
+            exact_rows,
+            fts_rows,
+            extra_vector_rows,
+            &vector_ranks,
+            &atom_obs,
+        );
 
         if !context.query_facets.relation_requirements.is_empty()
             && context.budget.hops_remaining > 0
@@ -619,6 +664,7 @@ fn merge_and_rank(
     fts_rows: Vec<SearchProjectionRow>,
     extra_vector_rows: Vec<SearchProjectionRow>,
     vector_ranks: &BTreeMap<String, usize>,
+    atom_obs: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<(SearchProjectionRow, BTreeSet<String>)> {
     struct Entry {
         row: SearchProjectionRow,
@@ -645,15 +691,25 @@ fn merge_and_rank(
             .and_modify(|entry| {
                 entry.is_exact = true;
                 entry.exact_rank = entry.exact_rank.min(idx);
+                entry.vec_rank = entry.vec_rank.or(vec_rank);
                 entry.origins.insert(origin.to_owned());
+                if vec_rank.is_some() {
+                    entry.origins.insert("vector".to_owned());
+                }
             })
-            .or_insert_with(|| Entry {
-                row,
-                is_exact: true,
-                exact_rank: idx,
-                fts_rank: None,
-                vec_rank,
-                origins: BTreeSet::from([origin.to_owned()]),
+            .or_insert_with(|| {
+                let mut origins = BTreeSet::from([origin.to_owned()]);
+                if vec_rank.is_some() {
+                    origins.insert("vector".to_owned());
+                }
+                Entry {
+                    row,
+                    is_exact: true,
+                    exact_rank: idx,
+                    fts_rank: None,
+                    vec_rank,
+                    origins,
+                }
             });
     }
 
@@ -671,15 +727,25 @@ fn merge_and_rank(
             .entry(id)
             .and_modify(|entry| {
                 entry.fts_rank = Some(entry.fts_rank.map_or(idx, |cur| cur.min(idx)));
+                entry.vec_rank = entry.vec_rank.or(vec_rank);
                 entry.origins.insert(origin.to_owned());
+                if vec_rank.is_some() {
+                    entry.origins.insert("vector".to_owned());
+                }
             })
-            .or_insert_with(|| Entry {
-                row,
-                is_exact: false,
-                exact_rank: usize::MAX,
-                fts_rank: Some(idx),
-                vec_rank,
-                origins: BTreeSet::from([origin.to_owned()]),
+            .or_insert_with(|| {
+                let mut origins = BTreeSet::from([origin.to_owned()]);
+                if vec_rank.is_some() {
+                    origins.insert("vector".to_owned());
+                }
+                Entry {
+                    row,
+                    is_exact: false,
+                    exact_rank: usize::MAX,
+                    fts_rank: Some(idx),
+                    vec_rank,
+                    origins,
+                }
             });
     }
 
@@ -718,16 +784,228 @@ fn merge_and_rank(
             })
             .then_with(|| a.row.row_id.cmp(&b.row.row_id))
     });
-    ranked
+
+    // Bounded Episode/Atom/Digest joint boost strictly within the non-exact RRF tier.
+    let base_scores = ranked
+        .iter()
+        .map(|entry| rrf_score(entry.fts_rank, entry.vec_rank))
+        .collect::<Vec<_>>();
+    let mut non_exact_ranks = vec![None::<usize>; ranked.len()];
+    let mut non_exact_pos = 0usize;
+    for (idx, entry) in ranked.iter().enumerate() {
+        if !entry.is_exact {
+            non_exact_ranks[idx] = Some(non_exact_pos);
+            non_exact_pos += 1;
+        }
+    }
+    let episodes = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.row.object_kind.as_deref() == Some("work_episode"))
+        .map(|(idx, entry)| {
+            let (digests, obs) = episode_linked_tokens(&entry.row.text);
+            (
+                idx,
+                non_exact_ranks[idx].unwrap_or(0),
+                entry.row.task_id.as_deref(),
+                digests,
+                obs,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut boosts = vec![0.0_f32; ranked.len()];
+    if !episodes.is_empty() {
+        let mut best_ep_partner_rank = BTreeMap::<usize, usize>::new();
+        for (idx, entry) in ranked.iter().enumerate() {
+            let kind = entry.row.object_kind.as_deref();
+            if !matches!(kind, Some("atom_revision" | "semantic_digest")) {
+                continue;
+            }
+            let item_rank = non_exact_ranks[idx].unwrap_or(0);
+            let cand_id = entry.row.candidate_id.as_deref();
+            let item_task = entry.row.task_id.as_deref();
+            let item_obs = cand_id.and_then(|id| atom_obs.get(id));
+            let mut best_linked_ep_rank: Option<usize> = None;
+            for (ep_idx, ep_rank, ep_task, ep_digests, ep_obs) in &episodes {
+                let linked = match kind {
+                    Some("semantic_digest") => {
+                        cand_id.is_some_and(|id| ep_digests.contains(id))
+                            || (item_task.is_some() && item_task == *ep_task)
+                    }
+                    Some("atom_revision") => {
+                        item_obs.is_some_and(|obs| !obs.is_disjoint(ep_obs))
+                            || (item_task.is_some() && item_task == *ep_task)
+                    }
+                    _ => false,
+                };
+                if linked {
+                    best_linked_ep_rank =
+                        Some(best_linked_ep_rank.map_or(*ep_rank, |cur| cur.min(*ep_rank)));
+                    best_ep_partner_rank
+                        .entry(*ep_idx)
+                        .and_modify(|cur| *cur = (*cur).min(item_rank))
+                        .or_insert(item_rank);
+                }
+            }
+            if !entry.is_exact
+                && let Some(ep_rank) = best_linked_ep_rank
+            {
+                boosts[idx] = JOINT_BOOST_WEIGHT / (RRF_K + (ep_rank as f32) + 1.0);
+            }
+        }
+        for (ep_idx, partner_rank) in best_ep_partner_rank {
+            if !ranked[ep_idx].is_exact {
+                boosts[ep_idx] = JOINT_BOOST_WEIGHT / (RRF_K + (partner_rank as f32) + 1.0);
+            }
+        }
+    }
+
+    let mut order = (0..ranked.len()).collect::<Vec<_>>();
+    order.sort_by(|&a, &b| {
+        ranked[b]
+            .is_exact
+            .cmp(&ranked[a].is_exact)
+            .then_with(|| ranked[a].exact_rank.cmp(&ranked[b].exact_rank))
+            .then_with(|| {
+                let score_a = base_scores[a] + boosts[a];
+                let score_b = base_scores[b] + boosts[b];
+                score_b
+                    .partial_cmp(&score_a)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| ranked[a].row.row_id.cmp(&ranked[b].row.row_id))
+    });
+    let mut slots = ranked.into_iter().map(Some).collect::<Vec<_>>();
+    order
         .into_iter()
+        .filter_map(|idx| slots[idx].take())
         .map(|entry| (entry.row, entry.origins))
         .collect()
+}
+
+fn episode_linked_tokens(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut digests = BTreeSet::new();
+    let mut obs = BTreeSet::new();
+    for token in text.split_ascii_whitespace() {
+        let cleaned = token.trim_matches(|ch: char| {
+            matches!(ch, ',' | ';' | '.' | '(' | ')' | '[' | ']' | '"' | '\'')
+        });
+        if let Some(digest_id) = cleaned.strip_prefix("digest:") {
+            if !digest_id.is_empty() {
+                digests.insert(digest_id.to_owned());
+            }
+        } else if cleaned.starts_with("obs:") && cleaned.len() > 4 {
+            obs.insert(cleaned.to_owned());
+        }
+    }
+    (digests, obs)
 }
 
 fn rrf_score(fts_rank: Option<usize>, vec_rank: Option<usize>) -> f32 {
     let fts = fts_rank.map_or(0.0, |rank| 1.0 / (RRF_K + (rank as f32) + 1.0));
     let vec = vec_rank.map_or(0.0, |rank| 1.0 / (RRF_K + (rank as f32) + 1.0));
     fts + vec
+}
+
+pub(crate) async fn embed_search_query(
+    config: &EmbeddingConfig,
+    protected_query: &str,
+    deadline: Instant,
+) -> Option<Vec<f32>> {
+    let query = protected_query.trim();
+    if !config.enabled || query.is_empty() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let embed_budget = remaining.checked_sub(LOCAL_FALLBACK_RESERVE)?;
+    if embed_budget.is_zero() {
+        return None;
+    }
+    let provider = crate::provider::EmbeddingProvider::new(config).ok()?;
+    let budget = embed_budget.min(provider.timeout());
+    let input = [query.to_owned()];
+    match tokio::time::timeout(budget, provider.embed(&input)).await {
+        Ok(Ok(mut vectors)) if vectors.len() == 1 => vectors.pop(),
+        _ => None,
+    }
+}
+
+/// Strictly post-authorization reranking over redacted projection text.
+/// Preserves exact-ID candidates ahead of non-exact candidates and silently falls back on error/timeout.
+pub(crate) async fn rerank_authorized_candidates(
+    config: &RerankConfig,
+    protected_query: &str,
+    candidates: &mut Vec<SearchCandidate>,
+    deadline: Instant,
+) {
+    let query = protected_query.trim();
+    if !config.enabled || query.is_empty() || candidates.len() < 2 {
+        return;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Some(rerank_budget) = remaining.checked_sub(RERANK_TAIL_RESERVE) else {
+        return;
+    };
+    if rerank_budget.is_zero() {
+        return;
+    }
+    let Ok(provider) = crate::provider::RerankProvider::new(config) else {
+        return;
+    };
+    let mut exact = Vec::new();
+    let mut non_exact = Vec::new();
+    for candidate in candidates.drain(..) {
+        if candidate.retrieval_origins.contains("exact")
+            || candidate.retrieval_origins.contains("evidence_exact")
+        {
+            exact.push(candidate);
+        } else {
+            non_exact.push(candidate);
+        }
+    }
+    if non_exact.len() < 2 {
+        candidates.extend(exact);
+        candidates.extend(non_exact);
+        return;
+    }
+    let top_k = usize::from(provider.top_n()).min(non_exact.len());
+    let docs = non_exact[..top_k]
+        .iter()
+        .map(|candidate| {
+            let end = candidate
+                .text
+                .floor_char_boundary(RERANK_DOC_MAX_BYTES.min(candidate.text.len()));
+            candidate.text[..end].to_owned()
+        })
+        .collect::<Vec<_>>();
+    let budget = rerank_budget.min(provider.timeout());
+    let Ok(Ok(scores)) =
+        tokio::time::timeout(budget, provider.rerank(query, &docs, Some(top_k))).await
+    else {
+        candidates.extend(exact);
+        candidates.extend(non_exact);
+        return;
+    };
+    if scores.is_empty() {
+        candidates.extend(exact);
+        candidates.extend(non_exact);
+        return;
+    }
+    let mut rest = non_exact.split_off(top_k);
+    let mut slots = non_exact.into_iter().map(Some).collect::<Vec<_>>();
+    let mut reranked = Vec::with_capacity(slots.len());
+    for score in scores {
+        if let Some(candidate) = slots.get_mut(score.index).and_then(Option::take) {
+            reranked.push(candidate);
+        }
+    }
+    for remaining_candidate in slots.into_iter().flatten() {
+        reranked.push(remaining_candidate);
+    }
+    candidates.extend(exact);
+    candidates.extend(reranked);
+    candidates.append(&mut rest);
 }
 
 fn collect_exact_identifiers(context: &SearchContext) -> Vec<String> {
@@ -921,4 +1199,250 @@ async fn run_before_deadline<T>(
     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future)
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evertrace_domain::config::{DurationValue, ValidatedBaseUrl};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn projection_row(
+        id: &str,
+        kind: &str,
+        text: &str,
+        task_id: Option<&str>,
+    ) -> SearchProjectionRow {
+        SearchProjectionRow {
+            row_id: format!("row:{id}"),
+            row_variant: "object".into(),
+            candidate_id: Some(id.into()),
+            source_ref: Some(id.into()),
+            source_kind: None,
+            text: text.into(),
+            source_role: None,
+            content_trust: None,
+            capture_completeness: None,
+            instruction_authority: "none".into(),
+            object_kind: Some(kind.into()),
+            currentness: Some("current".into()),
+            lifecycle: Some("active".into()),
+            epistemic: None,
+            authority: None,
+            task_id: task_id.map(str::to_owned),
+            repository_id: None,
+            worktree_id: None,
+            event_time_us: 100,
+            recorded_at_us: 100,
+            source_sequence: 1,
+            time_domain: "recorded".into(),
+            retrieval_completeness: "complete".into(),
+            suppression_ref_hash: None,
+            source_event_seq: 1,
+            projection_generation: 1,
+        }
+    }
+
+    fn candidate(id: &str, text: &str, origins: &[&str]) -> SearchCandidate {
+        SearchCandidate {
+            candidate_id: id.into(),
+            source_sequence: None,
+            source_time: None,
+            validity_interval: None,
+            revision_order: None,
+            source_ref: id.into(),
+            row_variant: SearchCandidateVariant::Object,
+            currentness: Some(SearchCurrentness::Current),
+            object_kind: Some("work_episode".into()),
+            text: text.into(),
+            source_role: None,
+            content_trust: None,
+            capture_completeness: None,
+            retrieval_origins: origins.iter().map(|s| (*s).to_owned()).collect(),
+            instruction_authority: "none".into(),
+            conflicted: false,
+            semantic_resolution: None,
+        }
+    }
+
+    #[test]
+    fn merge_and_rank_joint_boosts_linked_episode_digest_and_atom_preserving_exact_priority() {
+        let exact = projection_row("rev-exact", "atom_revision", "exact target", None);
+        let standalone = projection_row("rev-solo", "atom_revision", "unlinked hit", None);
+        let episode = projection_row(
+            "rev-ep",
+            "work_episode",
+            "episode summary digest:sdig-1 obs:obs-shared",
+            Some("task-a"),
+        );
+        let digest = projection_row("sdig-1", "semantic_digest", "structured digest", None);
+        let atom = projection_row("rev-atom", "atom_revision", "linked atom", None);
+
+        // Standalone starts ahead of episode/digest/atom in FTS rank, but episode+digest+atom
+        // share corroboration via digest token and atom_obs overlap.
+        let fts_rows = vec![standalone, episode, digest, atom];
+        let mut atom_obs = BTreeMap::new();
+        atom_obs.insert("rev-atom".into(), BTreeSet::from(["obs:obs-shared".into()]));
+
+        let ranked = merge_and_rank(
+            vec![exact],
+            fts_rows,
+            Vec::new(),
+            &BTreeMap::new(),
+            &atom_obs,
+        );
+        let ids = ranked
+            .iter()
+            .filter_map(|(row, _)| row.candidate_id.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(ids[0], "rev-exact", "exact-ID match must stay first");
+        assert!(
+            ids.iter().position(|id| *id == "rev-ep") < ids.iter().position(|id| *id == "rev-solo"),
+            "corroborated episode should outrank unlinked solo row: {ids:?}"
+        );
+        assert!(
+            ids.iter().position(|id| *id == "sdig-1") < ids.iter().position(|id| *id == "rev-solo"),
+            "linked digest should outrank unlinked solo row: {ids:?}"
+        );
+        assert!(
+            ids.iter().position(|id| *id == "rev-atom")
+                < ids.iter().position(|id| *id == "rev-solo"),
+            "linked atom via observation overlap should outrank unlinked solo row: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn merge_and_rank_fuses_fts_and_vector_with_dual_origins() {
+        let fts_only = projection_row("rev-fts", "atom_revision", "fts only", None);
+        let dual = projection_row("rev-dual", "atom_revision", "fts and vector", None);
+        let vec_only = projection_row("rev-vec", "atom_revision", "vector only", None);
+        let mut vector_ranks = BTreeMap::new();
+        vector_ranks.insert(vec_only.row_id.clone(), 0);
+        vector_ranks.insert(dual.row_id.clone(), 1);
+
+        let ranked = merge_and_rank(
+            Vec::new(),
+            vec![fts_only, dual],
+            vec![vec_only],
+            &vector_ranks,
+            &BTreeMap::new(),
+        );
+        assert_eq!(ranked[0].0.candidate_id.as_deref(), Some("rev-dual"));
+        assert!(ranked[0].1.contains("fts"));
+        assert!(ranked[0].1.contains("vector"));
+        assert_eq!(ranked.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn rerank_authorized_preserves_exact_reorders_non_exact_and_falls_back_on_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    200u16,
+                    serde_json::json!({
+                        "results": [
+                            {"index": 1, "relevance_score": 0.95},
+                            {"index": 0, "relevance_score": 0.10}
+                        ]
+                    })
+                    .to_string(),
+                ),
+                (500u16, "{}".to_owned()),
+            ];
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let cfg = RerankConfig {
+            enabled: true,
+            top_n: 2,
+            timeout: DurationValue::from_seconds(2).unwrap(),
+            base_url: ValidatedBaseUrl::parse(&format!("http://localhost:{port}/v1")).unwrap(),
+            api_key_env: "PATH".into(),
+            ..Default::default()
+        };
+
+        let mut list = vec![
+            candidate("exact-0", "exact hit", &["exact"]),
+            candidate("non-0", "less relevant", &["fts"]),
+            candidate("non-1", "most relevant", &["vector"]),
+            candidate("non-2", "tail untouched", &["fts"]),
+        ];
+        rerank_authorized_candidates(
+            &cfg,
+            "query",
+            &mut list,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        let ordered = list
+            .iter()
+            .map(|c| c.candidate_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, vec!["exact-0", "non-1", "non-0", "non-2"]);
+
+        // Second call gets HTTP 500 -> silent fallback preserves current order without error.
+        rerank_authorized_candidates(
+            &cfg,
+            "query",
+            &mut list,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        let fallback_ordered = list
+            .iter()
+            .map(|c| c.candidate_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(fallback_ordered, vec!["exact-0", "non-1", "non-0", "non-2"]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_search_query_reserves_local_fallback_margin_on_hanging_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let cfg = EmbeddingConfig {
+            enabled: true,
+            base_url: ValidatedBaseUrl::parse(&format!("http://localhost:{port}/v1")).unwrap(),
+            api_key_env: "PATH".into(),
+            timeout: DurationValue::from_seconds(15).unwrap(),
+            ..Default::default()
+        };
+
+        // Remaining below LOCAL_FALLBACK_RESERVE skips HTTP immediately.
+        let tight_deadline = Instant::now() + Duration::from_millis(150);
+        let skipped = embed_search_query(&cfg, "deadlock", tight_deadline).await;
+        assert!(skipped.is_none());
+        assert!(
+            tight_deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(100),
+            "tight deadline must skip embedding without waiting"
+        );
+
+        // Hanging provider with 15s configured timeout must stop before LOCAL_FALLBACK_RESERVE.
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let timed_out = embed_search_query(&cfg, "deadlock", deadline).await;
+        assert!(timed_out.is_none());
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            left >= Duration::from_millis(150),
+            "hanging embedding starved local FTS5/auth fallback reserve: left={left:?}"
+        );
+        server.abort();
+    }
 }

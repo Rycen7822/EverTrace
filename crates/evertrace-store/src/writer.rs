@@ -542,9 +542,57 @@ fn source_observation_command_matches(
         && replacement_transition_matches
 }
 
+fn close_shared_vector_index(
+    vector_index: &crate::connection::SharedVectorIndex,
+) -> Result<(), StoreError> {
+    let mut slot = vector_index.write().map_err(|_| StoreError::StoreCorrupt)?;
+    if let Some(index) = slot.take() {
+        index.flush().and_then(|()| index.try_close())?;
+    }
+    Ok(())
+}
+
+fn command_purge_vector_targets(command: &JournalCommand) -> (bool, Vec<String>) {
+    use evertrace_domain::purge::{ObjectDeletionPhase, ObjectDeletionTarget, ScopePurgeStage};
+    let mut hard_purge = false;
+    let mut row_ids = BTreeSet::new();
+    for event in command.events() {
+        match &event.payload {
+            JournalPayload::ObjectDeletionLedgerRecorded(deletion) => {
+                if deletion.phase == ObjectDeletionPhase::Purged {
+                    hard_purge = true;
+                }
+                match deletion.target {
+                    ObjectDeletionTarget::Atom { .. } => {
+                        for rev in &deletion.exact_revision_ids {
+                            row_ids
+                                .insert(format!("search:object:object:atom:atom_revision:{rev}"));
+                        }
+                    }
+                    ObjectDeletionTarget::Procedure { procedure_id } => {
+                        for rev in &deletion.exact_revision_ids {
+                            row_ids.insert(format!(
+                                "search:object:object:procedure:{procedure_id}:{rev}"
+                            ));
+                        }
+                    }
+                    ObjectDeletionTarget::CoreMembership { .. } => {}
+                }
+            }
+            JournalPayload::ScopePurgeProgressRecorded(progress)
+                if progress.stage == ScopePurgeStage::Purged =>
+            {
+                hard_purge = true;
+            }
+            _ => {}
+        }
+    }
+    (hard_purge, row_ids.into_iter().collect())
+}
+
 pub struct JournalWriter {
     sqlite: SqliteHandle,
-    vector_index: Option<crate::vector_index::ZvecVectorIndex>,
+    vector_index: crate::connection::SharedVectorIndex,
     readers: StoreReadHandle,
     next_seq: u64,
     state: Arc<std::sync::RwLock<StoreState>>,
@@ -870,7 +918,7 @@ impl JournalWriter {
         }
         let needs_rebuild = startup.meta_frontier < journal_frontier
             || (journal_frontier > 0 && startup.object_rows_count == 0);
-        if needs_rebuild {
+        let live_search_rows = if needs_rebuild {
             let (objects, l0002) = state.materialize_commit_projections(journal_frontier)?;
             sqlite_state.commit_atomic_delta(
                 &[],
@@ -881,31 +929,44 @@ impl JournalWriter {
                     frontier: journal_frontier,
                 },
             )?;
+            l0002.search
         } else {
             if !sqlite_state.search_fts_matches_rows()? {
                 return Err(StoreError::StoreCorrupt);
             }
-            let _ = sqlite_state.search_rows()?;
-        }
+            sqlite_state.search_rows()?
+        };
         let next_seq = journal_frontier
             .checked_add(1)
             .ok_or(StoreError::StoreCorrupt)?;
         let sqlite = sqlite_state.handle();
         let native_dir = crate::connection::native_root(data_dir);
         let zvec_path = native_dir.join(crate::vector_index::VECTOR_INDEX_DIR);
-        let vector_index = match fs::symlink_metadata(&zvec_path) {
+        // Validate existing Zvec directory confinement fail-closed, reconcile any crash-interrupted
+        // vector deletions/purges against live SQLite search_rows, and keep the handle lazy (`None`).
+        match fs::symlink_metadata(&zvec_path) {
             Ok(_) => {
                 evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
                     .map_err(|_| StoreError::StoreCorrupt)?;
-                Some(crate::vector_index::ZvecVectorIndex::open_read_only(
-                    &zvec_path,
-                )?)
+                if needs_rebuild || crate::vector_index::has_pending_cleanup(&zvec_path) {
+                    let live_refs = live_search_rows
+                        .iter()
+                        .map(|row| row.row_id.as_str())
+                        .collect::<Vec<_>>();
+                    crate::vector_index::reconcile_pending_cleanup(
+                        &zvec_path,
+                        &live_refs,
+                        needs_rebuild,
+                    )?;
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err(StoreError::Io),
-        };
+        }
+        let vector_index: crate::connection::SharedVectorIndex =
+            Arc::new(std::sync::RwLock::new(None));
         let state = Arc::new(std::sync::RwLock::new(state));
-        readers.publish_writer_binding(&sqlite, Arc::clone(&state))?;
+        readers.publish_writer_binding(&sqlite, Arc::clone(&state), Arc::clone(&vector_index))?;
         Ok(Self {
             _lock: lock,
             sqlite,
@@ -1030,9 +1091,7 @@ impl JournalWriter {
         &mut self,
     ) -> Result<Option<tokio::sync::OwnedRwLockWriteGuard<()>>, StoreError> {
         let guard = self.readers.quiesce().await;
-        if let Some(index) = self.vector_index.take()
-            && let Err(error) = index.flush().and_then(|()| index.try_close())
-        {
+        if let Err(error) = close_shared_vector_index(&self.vector_index) {
             self.readers.revoke();
             drop(guard);
             return Err(error);
@@ -1072,15 +1131,12 @@ impl JournalWriter {
             _lock,
         } = self;
         readers.revoke();
-        let vector_closed = match vector_index {
-            Some(index) => index.try_close(),
-            None => Ok(()),
-        };
+        let vector_closed = close_shared_vector_index(&vector_index);
         let closed = match sqlite.lock() {
             Ok(mut state) => state.close_connection(),
             Err(_) => Err(StoreError::StoreCorrupt),
         };
-        drop((next_seq, state));
+        drop((next_seq, state, vector_index));
         drop(sqlite);
         drop(readers);
         drop(guard);
@@ -1102,10 +1158,8 @@ impl JournalWriter {
             state: store_state,
         } = self;
         readers.revoke();
-        if let Some(index) = vector_index {
-            index.try_close()?;
-        }
-        drop((next_seq, store_state));
+        close_shared_vector_index(&vector_index)?;
+        drop((next_seq, store_state, vector_index));
         let state = Arc::try_unwrap(sqlite)
             .map_err(|_| StoreError::Io)?
             .into_inner()
@@ -1119,6 +1173,146 @@ impl JournalWriter {
             readers,
             guard: Some(guard),
         })
+    }
+
+    pub fn upsert_vectors(
+        &mut self,
+        expected_frontier: u64,
+        model: &str,
+        dimension: u32,
+        entries: &[crate::vector_index::VectorUpsertEntry],
+    ) -> Result<usize, StoreError> {
+        self._lock.validate_held()?;
+        if self.frontier() != expected_frontier {
+            return Err(StoreError::StaleFrontier);
+        }
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let zvec_path = self.zvec_path();
+        let mut slot = self
+            .vector_index
+            .write()
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let need_reopen = match slot.as_ref() {
+            Some(existing) => {
+                existing.model() != Some(model.trim()) || existing.dimension() != Some(dimension)
+            }
+            None => true,
+        };
+        if need_reopen {
+            if let Some(existing) = slot.take() {
+                existing.try_close()?;
+            }
+            *slot = Some(crate::vector_index::ZvecVectorIndex::create_or_open(
+                &zvec_path, model, dimension,
+            )?);
+        }
+        let index = slot.as_ref().ok_or(StoreError::SearchEngine)?;
+        index.upsert_entries(entries)?;
+        index.flush()?;
+        Ok(entries.len())
+    }
+
+    pub fn delete_vectors(&mut self, row_ids: &[String], optimize: bool) -> Result<(), StoreError> {
+        self._lock.validate_held()?;
+        if row_ids.is_empty() && !optimize {
+            return Ok(());
+        }
+        let zvec_path = self.zvec_path();
+        let mut slot = self
+            .vector_index
+            .write()
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        if slot.is_none() {
+            match fs::symlink_metadata(&zvec_path) {
+                Ok(_) => {
+                    evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                    *slot = Some(
+                        crate::vector_index::ZvecVectorIndex::open_writable_existing(&zvec_path)?,
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(StoreError::Io),
+            }
+        }
+        let index = slot.as_ref().ok_or(StoreError::SearchEngine)?;
+        if !row_ids.is_empty() {
+            let refs = row_ids.iter().map(String::as_str).collect::<Vec<_>>();
+            index.delete(&refs)?;
+        }
+        if optimize {
+            index.optimize()
+        } else {
+            index.flush()
+        }
+    }
+
+    fn zvec_path(&self) -> PathBuf {
+        crate::connection::native_root(self._lock.data_dir())
+            .join(crate::vector_index::VECTOR_INDEX_DIR)
+    }
+
+    fn sync_vector_deletions_after_commit(
+        &self,
+        deleted_search_rows: &[String],
+        purged_target_rows: &[String],
+        live_search_rows: &[crate::SearchProjectionRow],
+        hard_purge: bool,
+    ) -> Result<(), StoreError> {
+        if !hard_purge && deleted_search_rows.is_empty() && purged_target_rows.is_empty() {
+            return Ok(());
+        }
+        let zvec_path = self.zvec_path();
+        let mut slot = self
+            .vector_index
+            .write()
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        if slot.is_none() {
+            match fs::symlink_metadata(&zvec_path) {
+                Ok(_) => {
+                    evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                    *slot = Some(
+                        crate::vector_index::ZvecVectorIndex::open_writable_existing(&zvec_path)?,
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(StoreError::Io),
+            }
+        }
+        let mut to_delete = BTreeSet::new();
+        to_delete.extend(deleted_search_rows.iter().map(String::as_str));
+        to_delete.extend(purged_target_rows.iter().map(String::as_str));
+        let delete_refs = to_delete.into_iter().collect::<Vec<_>>();
+        let index = slot.as_ref().ok_or(StoreError::SearchEngine)?;
+        if !delete_refs.is_empty() {
+            index.delete(&delete_refs)?;
+        }
+        if hard_purge {
+            index.optimize()?;
+            if !delete_refs.is_empty() && !index.existing_hashes(&delete_refs)?.is_empty() {
+                return Err(StoreError::StoreCorrupt);
+            }
+            let live_refs = live_search_rows
+                .iter()
+                .map(|row| row.row_id.as_str())
+                .collect::<Vec<_>>();
+            let live_in_zvec = index.existing_hashes(&live_refs)?.len() as u64;
+            if index.stats()?.doc_count > live_in_zvec {
+                // Wipe derived vector index if any orphaned residual outside live search_rows remains.
+                if let Some(stale) = slot.take() {
+                    stale.try_close()?;
+                }
+                fs::remove_dir_all(&zvec_path).map_err(|_| StoreError::Io)?;
+                return Ok(());
+            }
+        } else if !delete_refs.is_empty() {
+            index.flush()?;
+        }
+        crate::vector_index::clear_pending_cleanup(&zvec_path)?;
+        Ok(())
     }
 
     pub fn lock_path(&self) -> &Path {
@@ -1137,9 +1331,10 @@ impl JournalWriter {
         self.validate_restore_lock()?;
         let expected = self.full_projection().await?;
         let l0002 = crate::query::derive_l0002_projections(&expected)?;
-        let commit_epoch = {
+        let zvec_path = self.zvec_path();
+        let (commit_epoch, deleted_search_rows) = {
             let mut sqlite = self.lock_sqlite()?;
-            sqlite.commit_atomic_delta(
+            let deleted = sqlite.commit_atomic_delta_with_before_commit(
                 &[],
                 &AtomicProjectionDelta {
                     objects: &expected.rows,
@@ -1147,9 +1342,18 @@ impl JournalWriter {
                     search: &l0002.search,
                     frontier: expected.frontier,
                 },
+                |deleted_search_rows| {
+                    crate::vector_index::mark_pending_cleanup(
+                        &zvec_path,
+                        deleted_search_rows,
+                        &[],
+                        true,
+                    )
+                },
             )?;
-            sqlite.commit_epoch()
+            (sqlite.commit_epoch(), deleted)
         };
+        self.sync_vector_deletions_after_commit(&deleted_search_rows, &[], &l0002.search, true)?;
         self.readers.note_commit_epoch(commit_epoch);
         self.validate_restore_lock()
     }
@@ -1177,10 +1381,12 @@ impl JournalWriter {
             let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
             self.validate_restore_lock()?;
             reserve_range(&mut self.next_seq, prepared.event_count)?;
+            let zvec_path = self.zvec_path();
+            let (hard_purge, purged_targets) = command_purge_vector_targets(&command);
             let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
-            let commit_epoch = {
+            let (commit_epoch, deleted_search_rows) = {
                 let mut sqlite = self.lock_sqlite()?;
-                sqlite.commit_atomic_delta(
+                let deleted = sqlite.commit_atomic_delta_with_before_commit(
                     &rows,
                     &AtomicProjectionDelta {
                         objects: &objects,
@@ -1188,12 +1394,32 @@ impl JournalWriter {
                         search: &l0002.search,
                         frontier: last_seq,
                     },
+                    |deleted_search_rows| {
+                        if hard_purge
+                            || !purged_targets.is_empty()
+                            || !deleted_search_rows.is_empty()
+                        {
+                            crate::vector_index::mark_pending_cleanup(
+                                &zvec_path,
+                                deleted_search_rows,
+                                &purged_targets,
+                                hard_purge,
+                            )?;
+                        }
+                        Ok(())
+                    },
                 )?;
-                sqlite.commit_epoch()
+                (sqlite.commit_epoch(), deleted)
             };
             self._lock.validate_held()?;
             *state_guard = next_state;
             drop(state_guard);
+            self.sync_vector_deletions_after_commit(
+                &deleted_search_rows,
+                &purged_targets,
+                &l0002.search,
+                hard_purge,
+            )?;
             self.readers.note_commit_epoch(commit_epoch);
         }
         Ok(support)
@@ -1339,10 +1565,12 @@ impl JournalWriter {
             .prepare_command(command, &retirements, &rows)?;
         let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
         let first_seq = reserve_range(&mut self.next_seq, prepared.event_count)?;
+        let zvec_path = self.zvec_path();
+        let (hard_purge, purged_targets) = command_purge_vector_targets(command);
         let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
-        let commit_epoch = {
+        let (commit_epoch, deleted_search_rows) = {
             let mut sqlite = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            sqlite.commit_atomic_delta(
+            let deleted = sqlite.commit_atomic_delta_with_before_commit(
                 &rows,
                 &AtomicProjectionDelta {
                     objects: &objects,
@@ -1350,12 +1578,29 @@ impl JournalWriter {
                     search: &l0002.search,
                     frontier: last_seq,
                 },
+                |deleted_search_rows| {
+                    if hard_purge || !purged_targets.is_empty() || !deleted_search_rows.is_empty() {
+                        crate::vector_index::mark_pending_cleanup(
+                            &zvec_path,
+                            deleted_search_rows,
+                            &purged_targets,
+                            hard_purge,
+                        )?;
+                    }
+                    Ok(())
+                },
             )?;
-            sqlite.commit_epoch()
+            (sqlite.commit_epoch(), deleted)
         };
         self._lock.validate_held()?;
         *state_guard = next_state;
         drop(state_guard);
+        self.sync_vector_deletions_after_commit(
+            &deleted_search_rows,
+            &purged_targets,
+            &l0002.search,
+            hard_purge,
+        )?;
         self.readers.note_commit_epoch(commit_epoch);
         Ok(CommitOutcome {
             command_id: prepared.command_id,
@@ -1652,6 +1897,41 @@ impl JournalWriter {
         let context = self
             .state_read()?
             .source_archive_metadata(query, after, limit, cancelled, deadline)?;
+        self.finish_metadata_read(before, cancelled)?;
+        Ok(match context {
+            O::Page(context) => O::Page(Box::new((state, *context))),
+            O::TooLarge => O::TooLarge,
+            O::Conflict(frontier) => O::Conflict(frontier),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_session_episodes_metadata_context(
+        &self,
+        session_id: &str,
+        source_instance_id: Option<&str>,
+        after: Option<&str>,
+        limit: u16,
+        cancelled: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+        config_hash: [u8; 32],
+    ) -> Result<
+        evertrace_domain::query::MetadataReadOutcome<(
+            evertrace_domain::query::ObjectReadState,
+            crate::projections::SessionEpisodesReadContext,
+        )>,
+        StoreError,
+    > {
+        use evertrace_domain::query::MetadataReadOutcome as O;
+        let (before, state) = self.metadata_read_boundary(config_hash)?;
+        let context = self.state_read()?.session_episodes_metadata(
+            session_id,
+            source_instance_id,
+            after,
+            limit,
+            cancelled,
+            deadline,
+        )?;
         self.finish_metadata_read(before, cancelled)?;
         Ok(match context {
             O::Page(context) => O::Page(Box::new((state, *context))),
@@ -1998,6 +2278,7 @@ impl JournalWriter {
                 let page = match item {
                     MetadataReadQuery::Scopes { .. }
                     | MetadataReadQuery::Archive { .. }
+                    | MetadataReadQuery::SessionEpisodes { .. }
                     | MetadataReadQuery::References { .. }
                     | MetadataReadQuery::ProcedureUsages { .. }
                     | MetadataReadQuery::RecallLedger { .. } => {
@@ -2188,6 +2469,7 @@ impl JournalWriter {
             | MetadataReadQuery::Scopes { .. }
             | MetadataReadQuery::Sources { .. }
             | MetadataReadQuery::Archive { .. }
+            | MetadataReadQuery::SessionEpisodes { .. }
             | MetadataReadQuery::References { .. }
             | MetadataReadQuery::ProcedureUsages { .. }
             | MetadataReadQuery::RecallLedger { .. } => false,
@@ -2569,7 +2851,7 @@ impl JournalWriter {
         crate::optimize::conservative_prune(
             self._lock.data_dir(),
             &self.sqlite,
-            self.vector_index.as_ref(),
+            &self.vector_index,
             report,
         )
         .await
@@ -4317,5 +4599,237 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn shared_writer_vector_index_supports_concurrent_search_quiesce_and_hard_purge_cleanup()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let root = private_store_root(&temp);
+        chmod_private(temp.path());
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let readers = writer.read_handle();
+        let zvec_path =
+            crate::connection::native_root(&root).join(crate::vector_index::VECTOR_INDEX_DIR);
+        // Lazy open: no Zvec directory or initialization when unused.
+        assert!(!zvec_path.exists());
+        assert!(
+            readers
+                .search_vectors("embed-a".into(), vec![1.0, 0.0, 0.0, 0.0], None, 4)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!zvec_path.exists());
+
+        let frontier = writer.frontier();
+        let mk = |row_id: &str, hash: &str, repo: &str, vec: Vec<f32>| {
+            crate::vector_index::VectorUpsertEntry {
+                row_id: row_id.into(),
+                content_hash: hash.into(),
+                object_kind: "work_episode".into(),
+                repository_id: repo.into(),
+                worktree_id: String::new(),
+                task_id: String::new(),
+                vector: vec,
+            }
+        };
+        // Stale frontier rejects upsert atomically before touching Zvec.
+        assert_eq!(
+            writer.upsert_vectors(
+                frontier + 1,
+                "embed-a",
+                4,
+                &[mk("row:stale", "hs", "repo:1", vec![1.0, 0.0, 0.0, 0.0])],
+            ),
+            Err(StoreError::StaleFrontier)
+        );
+        assert!(!zvec_path.exists());
+
+        assert_eq!(
+            writer
+                .upsert_vectors(
+                    frontier,
+                    "embed-a",
+                    4,
+                    &[
+                        mk("row:keep", "h1", "repo:1", vec![1.0, 0.0, 0.0, 0.0]),
+                        mk("row:purge", "h2", "repo:2", vec![0.0, 1.0, 0.0, 0.0]),
+                    ],
+                )
+                .unwrap(),
+            2
+        );
+        assert!(zvec_path.exists());
+
+        // Live reads through StoreReadHandle and SearchIndex share the writer's Zvec handle (no LOCK conflict).
+        let hits = readers
+            .search_vectors("embed-a".into(), vec![1.0, 0.0, 0.0, 0.0], None, 2)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].row_id, "row:keep");
+        let index = crate::SearchIndex::open_with_read_handle(&root, readers.clone())
+            .await
+            .unwrap();
+        let snap = index.snapshot().await.unwrap();
+        let snap_hits = snap
+            .search_vectors(
+                "embed-a",
+                vec![0.0, 1.0, 0.0, 0.0],
+                &crate::SearchHardFilter::default(),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_hits[0].row_id, "row:purge");
+        drop(snap);
+
+        // Quiesce + close_for_backup cleanly flushes and releases the Zvec LOCK for offline inspection.
+        let guard = writer
+            .quiesce_for_backup()
+            .await
+            .unwrap()
+            .expect("quiesce should succeed");
+        let closed = writer.close_for_backup(guard).unwrap();
+        let offline = crate::vector_index::ZvecVectorIndex::open_read_only(&zvec_path).unwrap();
+        assert_eq!(offline.stats().unwrap().doc_count, 2);
+        offline.try_close().unwrap();
+
+        // Reopen stays lazy, then lazy shared search reads persisted vectors.
+        let writer = closed.reopen().await.unwrap();
+        assert!(writer.vector_index.read().unwrap().is_none());
+        let after_reopen = readers
+            .existing_vector_hashes(vec!["row:keep".into(), "row:purge".into()])
+            .await
+            .unwrap();
+        assert_eq!(after_reopen.get("row:keep").map(String::as_str), Some("h1"));
+        assert_eq!(
+            after_reopen.get("row:purge").map(String::as_str),
+            Some("h2")
+        );
+
+        // Hard-purge deletion + optimize verifies zero residuals for purged IDs and removes orphans outside live search_rows.
+        writer
+            .sync_vector_deletions_after_commit(&["row:purge".into()], &[], &[], true)
+            .unwrap();
+        assert!(
+            readers
+                .existing_vector_hashes(vec!["row:purge".into(), "row:keep".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vector_deletion_crash_recovery_reconciles_pending_cleanup_on_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = private_store_root(&temp);
+        chmod_private(temp.path());
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let zvec_path =
+            crate::connection::native_root(&root).join(crate::vector_index::VECTOR_INDEX_DIR);
+
+        // Commit a real searchable Task so SQLite search_rows contains a live row_id.
+        let task_id = evertrace_domain::ids::TaskId::new_v7();
+        let rev_id = evertrace_domain::revision::RevisionId::new_v7();
+        let command = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                1_000,
+                [1u8; 32],
+                "zvec-crash-recovery-test",
+                JournalPayload::TaskRecorded(Box::new(evertrace_domain::work::Task {
+                    task_id,
+                    revision_id: rev_id,
+                    predecessor_revision_id: None,
+                    request_root_refs: vec!["req:zvec-recovery".into()],
+                    canonical_goal: "Live task survives vector cleanup crash recovery".into(),
+                    scope_memberships: Vec::new(),
+                    identity_confidence: evertrace_domain::work::TaskIdentityConfidence::Explicit,
+                    lifecycle: evertrace_domain::work::TaskLifecycle::Active,
+                    continuation_of_task_id: None,
+                    split_from_task_id: None,
+                    split_into_task_ids: Vec::new(),
+                    merged_from_task_ids: Vec::new(),
+                    merged_into_task_id: None,
+                    created_at_us: 1_000,
+                    closed_at_us: None,
+                    source_watermark: 1,
+                })),
+            )],
+        )
+        .unwrap();
+        writer.commit(&command, 1_000).await.unwrap();
+        let frontier = writer.frontier();
+        let live_row_id = writer
+            .search_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("committed task should materialize at least one live search_row")
+            .row_id;
+        let mk = |row_id: &str, hash: &str, vec: Vec<f32>| crate::vector_index::VectorUpsertEntry {
+            row_id: row_id.into(),
+            content_hash: hash.into(),
+            object_kind: "task".into(),
+            repository_id: String::new(),
+            worktree_id: String::new(),
+            task_id: task_id.to_string(),
+            vector: vec,
+        };
+        assert_eq!(
+            writer
+                .upsert_vectors(
+                    frontier,
+                    "embed-a",
+                    4,
+                    &[
+                        mk(&live_row_id, "h-live", vec![1.0, 0.0, 0.0, 0.0]),
+                        mk(
+                            "row:deleted-before-crash",
+                            "h-del",
+                            vec![0.0, 1.0, 0.0, 0.0]
+                        ),
+                    ],
+                )
+                .unwrap(),
+            2
+        );
+        // Simulate a crash after pre-commit pending_cleanup marker + SQLite commit, before Zvec delete ran.
+        crate::vector_index::mark_pending_cleanup(
+            &zvec_path,
+            &["row:deleted-before-crash".into()],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(crate::vector_index::has_pending_cleanup(&zvec_path));
+        writer.shutdown().await.unwrap();
+
+        // Standalone read-only handle skips dirty Zvec until writer recovery completes.
+        let standalone = crate::StoreReadHandle::open_read_only(&root).await.unwrap();
+        assert!(
+            standalone
+                .search_vectors("embed-a".into(), vec![0.0, 1.0, 0.0, 0.0], None, 4)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Reopen reconciles pending_cleanup, keeps startup lazy, removes deleted vector, and preserves live vector.
+        let reopened = JournalWriter::open(&root).await.unwrap();
+        assert!(reopened.vector_index.read().unwrap().is_none());
+        assert!(!crate::vector_index::has_pending_cleanup(&zvec_path));
+        let readers = reopened.read_handle();
+        let hashes = readers
+            .existing_vector_hashes(vec![live_row_id.clone(), "row:deleted-before-crash".into()])
+            .await
+            .unwrap();
+        assert_eq!(hashes.get(&live_row_id).map(String::as_str), Some("h-live"));
+        assert!(!hashes.contains_key("row:deleted-before-crash"));
+        reopened.shutdown().await.unwrap();
     }
 }

@@ -2167,6 +2167,12 @@ pub enum MetadataReadQuery {
         after: Option<crate::source::SourceArchivePosition>,
         limit: u16,
     },
+    SessionEpisodes {
+        session_id: String,
+        source_instance_id: Option<String>,
+        after: Option<String>,
+        limit: u16,
+    },
     Sources {
         query: crate::source::SourceCatalogQuery,
         after: Option<String>,
@@ -2210,6 +2216,7 @@ impl MetadataReadQuery {
             | Self::Scopes { limit, .. }
             | Self::Sources { limit, .. }
             | Self::Archive { limit, .. }
+            | Self::SessionEpisodes { limit, .. }
             | Self::References { limit, .. }
             | Self::ProcedureUsages { limit, .. }
             | Self::RecallLedger { limit, .. } => *limit,
@@ -2248,6 +2255,27 @@ impl MetadataReadQuery {
                     && (1..=32).contains(limit)
                     && after.as_ref().is_none_or(|position| {
                         position.validate_for(query)
+                            && batch.expected_frontier.is_some()
+                            && batch.expected_data_identity.is_some()
+                    })
+            }
+            Self::SessionEpisodes {
+                session_id,
+                source_instance_id,
+                after,
+                limit,
+            } => {
+                !session_id.is_empty()
+                    && session_id.len() <= 512
+                    && !session_id.chars().any(char::is_control)
+                    && source_instance_id.as_deref().is_none_or(|value| {
+                        !value.is_empty()
+                            && value.len() <= 1024
+                            && !value.chars().any(char::is_control)
+                    })
+                    && (1..=32).contains(limit)
+                    && after.as_deref().is_none_or(|cursor| {
+                        valid_session_episodes_cursor(cursor)
                             && batch.expected_frontier.is_some()
                             && batch.expected_data_identity.is_some()
                     })
@@ -2396,6 +2424,9 @@ pub enum MetadataReadPage {
     },
     Archive {
         page: Box<crate::source::SourceArchiveMetadataPage>,
+    },
+    SessionEpisodes {
+        page: Box<SessionEpisodesPage>,
     },
     Sources {
         page: Box<crate::source::SourceMetadataPage>,
@@ -2603,6 +2634,148 @@ pub fn valid_procedure_usage_cursor(token: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionEpisodesCursor {
+    Episode {
+        source_watermark: u64,
+        episode_id: WorkEpisodeId,
+    },
+    LegacyDigest {
+        from_watermark: u64,
+        semantic_digest_id: crate::ids::SemanticDigestId,
+    },
+}
+
+impl SessionEpisodesCursor {
+    pub fn encode(self) -> String {
+        match self {
+            Self::Episode {
+                source_watermark,
+                episode_id,
+            } => format!("ep:{source_watermark}:{episode_id}"),
+            Self::LegacyDigest {
+                from_watermark,
+                semantic_digest_id,
+            } => format!("dg:{from_watermark}:{semantic_digest_id}"),
+        }
+    }
+
+    pub fn parse(cursor: &str) -> Option<Self> {
+        if cursor.is_empty() || cursor.len() > 512 || cursor.chars().any(char::is_control) {
+            return None;
+        }
+        let (prefix, rest) = cursor.split_once(':')?;
+        let (watermark_raw, id_raw) = rest.split_once(':')?;
+        let watermark = watermark_raw.parse::<u64>().ok()?;
+        if watermark.to_string() != watermark_raw {
+            return None;
+        }
+        match prefix {
+            "ep" => Some(Self::Episode {
+                source_watermark: watermark,
+                episode_id: id_raw.parse().ok()?,
+            }),
+            "dg" => Some(Self::LegacyDigest {
+                from_watermark: watermark,
+                semantic_digest_id: id_raw.parse().ok()?,
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub fn valid_session_episodes_cursor(cursor: &str) -> bool {
+    SessionEpisodesCursor::parse(cursor).is_some()
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDigestCard {
+    pub semantic_digest_id: crate::ids::SemanticDigestId,
+    pub status: crate::semantic::SemanticDigestStatus,
+    pub completeness: crate::semantic::SemanticCompleteness,
+    pub trigger: crate::semantic::SemanticDigestTrigger,
+    pub created_at_us: i64,
+    pub from_watermark: u64,
+    pub to_watermark: u64,
+    pub decision_delta: Vec<crate::semantic::SemanticStructuredDelta>,
+    pub failed_routes: Vec<crate::semantic::SemanticStructuredDelta>,
+    pub outcome_delta: Vec<crate::semantic::SemanticStructuredDelta>,
+    pub open_loops: Vec<crate::semantic::SemanticStructuredDelta>,
+    pub resolved_items: Vec<crate::semantic::SemanticStructuredDelta>,
+    pub progress_delta: Vec<crate::semantic::SemanticStructuredDelta>,
+    pub omissions: Vec<crate::semantic::SemanticOmission>,
+    pub selected_direct_refs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEpisodeTimelineItem {
+    pub episode_id: WorkEpisodeId,
+    pub episode_revision_id: RevisionId,
+    pub phase_kind: crate::work::PhaseKind,
+    pub phase_label: String,
+    pub local_goal: String,
+    pub lifecycle_status: crate::work::EpisodeLifecycle,
+    pub boundary_status: crate::work::BoundaryStatus,
+    pub source_watermark: u64,
+    pub observation_count: u32,
+    pub digests: Vec<SessionDigestCard>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEpisodesPage {
+    pub session_id: String,
+    pub source_instance_id: Option<String>,
+    pub state: HumanContentState,
+    pub episodes: Vec<SessionEpisodeTimelineItem>,
+    pub legacy_digests: Vec<SessionDigestCard>,
+    pub pending_uncut_count: u32,
+    pub matching_count: Option<u64>,
+    pub next: Option<String>,
+}
+
+impl SessionEpisodesPage {
+    pub fn len(&self) -> usize {
+        self.episodes.len() + self.legacy_digests.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&mut self, state: HumanContentState) {
+        self.state = state;
+        self.episodes.clear();
+        self.legacy_digests.clear();
+        self.pending_uncut_count = 0;
+        self.matching_count = None;
+        self.next = None;
+    }
+
+    pub fn validate(&self) -> bool {
+        !self.session_id.is_empty()
+            && self.session_id.len() <= 512
+            && !self.session_id.chars().any(char::is_control)
+            && self.source_instance_id.as_deref().is_none_or(|value| {
+                !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+            })
+            && self
+                .next
+                .as_deref()
+                .is_none_or(valid_session_episodes_cursor)
+            && !(!self.episodes.is_empty() && !self.legacy_digests.is_empty())
+            && self.len() <= 32
+            && (self.state == HumanContentState::Ready
+                || (self.episodes.is_empty()
+                    && self.legacy_digests.is_empty()
+                    && self.pending_uncut_count == 0
+                    && self.matching_count.is_none()
+                    && self.next.is_none()))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcedureUsageMetadataRecord {
@@ -2736,6 +2909,10 @@ impl ObjectReadBatch {
                     page.validate()
                 }
                 MetadataReadPage::Archive { page } => {
+                    count += page.len();
+                    page.validate()
+                }
+                MetadataReadPage::SessionEpisodes { page } => {
                     count += page.len();
                     page.validate()
                 }

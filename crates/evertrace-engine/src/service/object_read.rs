@@ -1689,6 +1689,84 @@ impl EngineService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn read_session_episodes_metadata(
+        writer: &crate::WriterHandle,
+        session_id: &str,
+        source_instance_id: Option<&str>,
+        after: Option<&str>,
+        limit: u16,
+        state: &evertrace_domain::query::ObjectReadState,
+        config_hash: [u8; 32],
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: Instant,
+        report: &std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
+    ) -> Result<
+        evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::SessionEpisodesPage>,
+        crate::WriterActorError,
+    > {
+        use evertrace_domain::query::{HumanContentState as S, MetadataReadOutcome as O};
+        let (current, context) = match writer
+            .read_session_episodes_metadata_context(
+                session_id,
+                source_instance_id,
+                after,
+                limit,
+                cancelled.clone(),
+                deadline,
+                config_hash,
+            )
+            .await?
+        {
+            O::Page(context) => *context,
+            O::TooLarge => return Ok(O::TooLarge),
+            O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
+        };
+        if current != *state {
+            return Ok(O::Conflict(current.frontier));
+        }
+        let mut page = context.page;
+        if page.state == S::Ready {
+            if context.legacy_blocked {
+                page.clear(S::AccessDenied);
+            } else {
+                let host = report.read().await.clone();
+                let authority = crate::repository::RepositoryReadAuthority::retained(host.as_ref());
+                let sources = context
+                    .source_instances
+                    .iter()
+                    .map(|source| (source.clone(), source.clone()))
+                    .collect();
+                let source = crate::session_import::source_instance_read_assessment(
+                    writer,
+                    &authority,
+                    sources,
+                    Some(deadline),
+                )
+                .await
+                .map_err(|_| crate::WriterActorError::StoreCorrupt)?;
+                let references = context.references.iter().collect::<Vec<_>>();
+                let scopes = crate::repository::row_repository_contexts_from_scopes(
+                    context.scope_rows.iter(),
+                    &references,
+                )?;
+                let mut repo_ids = context.repository_ids;
+                repo_ids.extend(scopes.values().flatten().copied());
+                let repositories = crate::repository::repository_read_assessment(
+                    writer, repo_ids, &authority, deadline,
+                )
+                .await?;
+                if !source.0.is_empty() || !repositories.0.is_empty() {
+                    page.clear(S::AccessDenied);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(O::TooLarge);
+            }
+        }
+        Ok(O::Page(Box::new(page)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn read_reference_metadata(
         writer: &crate::WriterHandle,
         reference: &evertrace_domain::query::ExactRecordRef,
@@ -1982,6 +2060,7 @@ impl EngineService {
                     item,
                     Q::Scopes { .. }
                         | Q::Archive { .. }
+                        | Q::SessionEpisodes { .. }
                         | Q::References { .. }
                         | Q::RecallLedger { .. }
                         | Q::ProcedureUsages { .. }
@@ -2016,6 +2095,7 @@ impl EngineService {
                         item,
                         Q::Scopes { .. }
                             | Q::Archive { .. }
+                            | Q::SessionEpisodes { .. }
                             | Q::References { .. }
                             | Q::RecallLedger { .. }
                             | Q::ProcedureUsages { .. }
@@ -2140,6 +2220,31 @@ impl EngineService {
                         .await?
                         {
                             O::Page(page) => P::Archive { page },
+                            O::TooLarge => return Ok(O::TooLarge),
+                            O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
+                        }
+                    } else if let Q::SessionEpisodes {
+                        session_id,
+                        source_instance_id,
+                        after,
+                        limit,
+                    } = item
+                    {
+                        match Self::read_session_episodes_metadata(
+                            &writer,
+                            session_id,
+                            source_instance_id.as_deref(),
+                            after.as_deref(),
+                            *limit,
+                            &state,
+                            effective_config_hash,
+                            &cancelled,
+                            deadline,
+                            &report,
+                        )
+                        .await?
+                        {
+                            O::Page(page) => P::SessionEpisodes { page },
                             O::TooLarge => return Ok(O::TooLarge),
                             O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
                         }
