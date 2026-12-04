@@ -542,7 +542,7 @@ impl ProviderConcurrency {
         self.changed.notify_waiters();
     }
 
-    async fn acquire(self: &Arc<Self>) -> ProviderPermit {
+    pub(crate) async fn acquire(self: &Arc<Self>) -> ProviderPermit {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -562,7 +562,7 @@ impl ProviderConcurrency {
     }
 }
 
-struct ProviderPermit(Arc<ProviderConcurrency>);
+pub(crate) struct ProviderPermit(Arc<ProviderConcurrency>);
 impl Drop for ProviderPermit {
     fn drop(&mut self) {
         self.0
@@ -935,19 +935,15 @@ relative to strategy_base_revision when present, otherwise the full declared str
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
         let msg_count = u32::try_from(input.messages.len()).map_err(|_| ProviderError::Schema)?;
-        if msg_count == 0 {
+        let capped_output = max_output_tokens.min(self.max_output_tokens);
+        if msg_count == 0 || capped_output == 0 {
             return Err(ProviderError::Schema);
         }
         let started = std::time::Instant::now();
         let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
         let envelope = tokio::time::timeout(
             self.timeout,
-            self.complete_json(
-                BOUNDARY_SYSTEM_PROMPT,
-                input_json,
-                Some(max_output_tokens),
-                admission,
-            ),
+            self.complete_json_capped(BOUNDARY_SYSTEM_PROMPT, input_json, capped_output, admission),
         )
         .await
         .map_err(|_| ProviderError::Timeout)??;
@@ -963,26 +959,32 @@ relative to strategy_base_revision when present, otherwise the full declared str
         })
     }
 
-    pub(crate) async fn evaluate_deep_search(
+    pub(crate) async fn evaluate_deep_search<F, Fut>(
         &self,
         input: &DeepSearchRewriteInput,
         max_output_tokens: u64,
         max_wall: Duration,
-    ) -> Result<DeepSearchRewriteOutcome, ProviderError> {
-        if input.query.trim().is_empty() || max_wall.is_zero() || max_output_tokens == 0 {
+        admission: &F,
+    ) -> Result<DeepSearchRewriteOutcome, ProviderError>
+    where
+        F: Fn() -> Fut + Sync,
+        Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
+    {
+        let capped_output = max_output_tokens
+            .min(DEEP_SEARCH_MAX_OUTPUT_TOKENS)
+            .min(self.max_output_tokens);
+        if input.query.trim().is_empty() || max_wall.is_zero() || capped_output == 0 {
             return Err(ProviderError::Schema);
         }
         let started = std::time::Instant::now();
         let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
-        let noop_admission = || async { Ok(()) };
-        let capped_output = max_output_tokens.min(DEEP_SEARCH_MAX_OUTPUT_TOKENS);
         let envelope = tokio::time::timeout(
             max_wall.min(self.timeout),
             self.complete_json_capped(
                 DEEP_SEARCH_SYSTEM_PROMPT,
                 input_json,
                 capped_output,
-                &noop_admission,
+                admission,
             ),
         )
         .await
@@ -1994,6 +1996,105 @@ mod tests {
             client.rerank("q", &docs, None).await,
             Err(ProviderError::Timeout)
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn detect_session_boundaries_enforces_reserved_max_output_tokens_cap() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_cap = std::sync::Arc::new(std::sync::Mutex::new(None::<u64>));
+        let captured_cap_srv = std::sync::Arc::clone(&captured_cap);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            if let Some(end) = header_end
+                && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&buf[end..])
+            {
+                *captured_cap_srv.lock().unwrap() =
+                    parsed.get("max_tokens").and_then(serde_json::Value::as_u64);
+            }
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({
+                            "segments": [{
+                                "end_msg_idx": 1,
+                                "phase_kind": "verify",
+                                "phase_label": "Verify cap",
+                                "local_goal": "Check reserved output cap."
+                            }],
+                            "tail_start_msg_idx": 1
+                        })
+                        .to_string()
+                    }
+                }],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 20}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let cfg = LlmConfig {
+            enabled: true,
+            base_url: evertrace_domain::config::ValidatedBaseUrl::parse(&format!(
+                "http://localhost:{port}/v1"
+            ))
+            .unwrap(),
+            api_key_env: "PATH".into(),
+            ..LlmConfig::default()
+        };
+        let provider = SemanticProvider::new(&cfg).unwrap();
+        let input = SessionBoundaryInput {
+            session_id: "sess-cap-test".into(),
+            is_final: true,
+            messages: vec![BoundaryMessageInput {
+                idx: 0,
+                role: "user",
+                timestamp_us: 1_000,
+                text: "Verify strict output token cap.".into(),
+            }],
+        };
+        let detected = provider
+            .detect_session_boundaries(&input, 1024, &|| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(detected.decision.segments.len(), 1);
+        assert_eq!(*captured_cap.lock().unwrap(), Some(1024));
         server.await.unwrap();
     }
 }

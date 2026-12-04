@@ -225,20 +225,6 @@ impl DeepSearchLlmReservation {
         self.finished = true;
     }
 
-    /// Release a reservation for a request that definitely failed before leaving the process
-    /// (for example `MissingSecret` or `RequestOversize`) without charging daily quota.
-    pub(crate) fn cancel(mut self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.utc_day == self.utc_day {
-            guard.reserved = sub_quota_usage(guard.reserved, self.reserved);
-            guard.persist();
-        }
-        self.finished = true;
-    }
-
     fn settle(&self, actual: evertrace_domain::semantic::DerivationQuotaUsage) {
         let mut guard = self
             .state
@@ -344,11 +330,34 @@ impl WriterHandle {
         Arc::clone(&self.llm_admission).lock_owned().await
     }
 
+    pub(crate) fn record_extra_llm_usage(
+        &self,
+        at: i64,
+        extra: evertrace_domain::semantic::DerivationQuotaUsage,
+    ) {
+        if extra.input_tokens == 0
+            && extra.output_tokens == 0
+            && extra.calls == 0
+            && extra.wall_time_us == 0
+        {
+            return;
+        }
+        let utc_day = at.div_euclid(86_400_000_000);
+        let mut guard = self
+            .interactive_llm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sync_day(utc_day);
+        guard.committed = add_quota_usage(guard.committed, extra);
+        guard.persist();
+    }
+
     pub(crate) async fn try_reserve_deep_search_llm(
         &self,
         at: i64,
         llm: &evertrace_domain::config::LlmConfig,
-        reserve: evertrace_domain::semantic::DerivationQuotaUsage,
+        mut reserve: evertrace_domain::semantic::DerivationQuotaUsage,
+        reserve_deadline: Option<std::time::Instant>,
     ) -> Result<Option<DeepSearchLlmReservation>, WriterActorError> {
         let _gate = self.lock_llm_admission().await;
         let current_snap = self.project().await?;
@@ -358,6 +367,16 @@ impl WriterHandle {
         let persisted = self
             .persisted_llm_daily_usage(at, current_snap.frontier, &scheduler_view.jobs)
             .await?;
+        if let Some(deadline) = reserve_deadline {
+            let Some(remaining) = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|duration| !duration.is_zero())
+            else {
+                return Ok(None);
+            };
+            let capped_wall = remaining.min(std::time::Duration::from_secs(llm.timeout.seconds()));
+            reserve.wall_time_us = u64::try_from(capped_wall.as_micros()).unwrap_or(u64::MAX);
+        }
         let utc_day = at.div_euclid(86_400_000_000);
         let max_wall_us = llm
             .daily_wall_time_budget

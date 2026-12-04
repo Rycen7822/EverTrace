@@ -890,6 +890,10 @@ impl BackgroundScheduler {
                 crate::config_reload::operation_runtime(&self.runtime, &config.effective)
                     .map_err(|_| BackgroundSchedulerError::Store)?;
             operation.synthesis = config.synthesis.clone();
+            operation.synthesis.share_concurrency(
+                self.writer
+                    .llm_concurrency(operation.synthesis.llm.max_concurrency),
+            );
             operation.dreaming = config.effective.config().dreaming.clone();
             operation.segmentation = config.effective.config().segmentation.clone();
             operation.embedding = config.effective.config().embedding.clone();
@@ -1242,12 +1246,24 @@ impl BackgroundScheduler {
                 guard.auth_cache = None;
                 return Ok(BackgroundProgress::default());
             }
-            if guard.active_sweep.as_ref() != Some(&sweep_key) {
-                // Generation changed mid-sweep (frontier, model/dimensions, or report):
-                // restart from the start so prefix rows cannot be skipped, and drop stale cache.
+            let model_changed = guard
+                .active_sweep
+                .as_ref()
+                .is_some_and(|active| active.model != model || active.dimensions != dimensions);
+            if model_changed {
+                // Model/dimension changed mid-sweep: restart from the beginning immediately.
                 guard.cursor = None;
                 guard.completed_sweep = None;
                 guard.active_sweep = Some(sweep_key.clone());
+                guard.auth_cache = None;
+            } else {
+                // Preserve forward cursor progress across ordinary capture frontier advances so
+                // late-sorting rows are never starved; track the sweep start generation so any
+                // mid-sweep frontier/report change triggers a bounded catch-up pass after the tail.
+                guard.completed_sweep = None;
+                if guard.active_sweep.is_none() {
+                    guard.active_sweep = Some(sweep_key.clone());
+                }
                 if guard
                     .auth_cache
                     .as_ref()
@@ -1275,63 +1291,132 @@ impl BackgroundScheduler {
             .await
             .map_err(|_| BackgroundSchedulerError::Store)?;
         if page.is_empty() {
-            let mut guard = self
-                .embedding_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.cursor = None;
-            guard.auth_cache = None;
-            if guard.active_sweep.as_ref() == Some(&sweep_key) {
-                guard.active_sweep = None;
-                guard.completed_sweep = Some(sweep_key);
-            }
-            return Ok(BackgroundProgress::default());
+            let need_catchup = {
+                let mut guard = self
+                    .embedding_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.cursor = None;
+                guard.auth_cache = None;
+                if guard.active_sweep.as_ref() == Some(&sweep_key) {
+                    guard.active_sweep = None;
+                    guard.completed_sweep = Some(sweep_key);
+                    false
+                } else {
+                    guard.active_sweep = Some(sweep_key);
+                    true
+                }
+            };
+            return Ok(BackgroundProgress {
+                completed: 0,
+                retryable: need_catchup,
+            });
         }
         let page_full = page.len() == page_limit;
         let page_last_row_id = page.last().map(|row| row.row_id.clone());
-        let auth_view = self.cached_embedding_auth(current_frontier).await?;
-        let auth_frontier = auth_view.frontier;
-        let candidates = self
-            .authorize_embedding_rows(page, &auth_view, report_before.as_ref(), &model, dimensions)
-            .await?;
-        let candidate_ids = candidates
+
+        // Check Zvec hashes BEFORE loading the authorization snapshot so already-indexed clean
+        // pages incur zero `writer.project()` calls even when ordinary capture advances frontier.
+        let mut eligible_with_hashes = Vec::with_capacity(page.len());
+        for row in page {
+            if matches!(
+                row.object_kind.as_deref(),
+                Some("work_episode" | "semantic_digest" | "atom_revision" | "procedure_revision")
+            ) && row.currentness.as_deref() == Some("current")
+                && !row.text.trim().is_empty()
+            {
+                let hash = embedding_content_hash(&model, dimensions, &row.text)?;
+                eligible_with_hashes.push((row, hash));
+            }
+        }
+        let page_row_ids = eligible_with_hashes
             .iter()
-            .map(|c| c.row_id.clone())
+            .map(|(row, _)| row.row_id.clone())
             .collect::<Vec<_>>();
-        let existing = if candidate_ids.is_empty() {
+        let existing = if page_row_ids.is_empty() {
             BTreeMap::new()
         } else {
             self.writer
-                .existing_vector_hashes_for_model(model.clone(), dimensions, candidate_ids)
+                .existing_vector_hashes_for_model(model.clone(), dimensions, page_row_ids)
                 .await
                 .map_err(map_writer)?
         };
-        let stale = candidates
+        let stale_rows = eligible_with_hashes
             .into_iter()
-            .filter(|c| existing.get(&c.row_id) != Some(&c.content_hash))
+            .filter(|(row, hash)| existing.get(&row.row_id) != Some(hash))
+            .map(|(row, _)| row)
             .collect::<Vec<_>>();
-        if stale.is_empty() {
-            let mut guard = self
-                .embedding_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if page_full {
-                guard.cursor = page_last_row_id;
-            } else {
-                guard.cursor = None;
-                guard.auth_cache = None;
-                if auth_frontier == current_frontier
-                    && guard.active_sweep.as_ref() == Some(&sweep_key)
-                {
-                    guard.active_sweep = None;
-                    guard.completed_sweep = Some(sweep_key);
+        if stale_rows.is_empty() {
+            let retryable = {
+                let mut guard = self
+                    .embedding_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if page_full {
+                    guard.cursor = page_last_row_id;
+                    true
                 } else {
-                    guard.active_sweep = None;
+                    guard.cursor = None;
+                    guard.auth_cache = None;
+                    if guard.active_sweep.as_ref() == Some(&sweep_key) {
+                        guard.active_sweep = None;
+                        guard.completed_sweep = Some(sweep_key);
+                        false
+                    } else {
+                        guard.active_sweep = Some(sweep_key);
+                        true
+                    }
                 }
-            }
+            };
             return Ok(BackgroundProgress {
                 completed: 0,
-                retryable: page_full,
+                retryable,
+            });
+        }
+
+        let auth_view = self.cached_embedding_auth(current_frontier).await?;
+        let auth_frontier = auth_view.frontier;
+        let stale = self
+            .authorize_embedding_rows(
+                stale_rows,
+                &auth_view,
+                report_before.as_ref(),
+                &model,
+                dimensions,
+            )
+            .await?;
+        if stale.is_empty() {
+            let retryable = {
+                let mut guard = self
+                    .embedding_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if page_full {
+                    guard.cursor = page_last_row_id;
+                    true
+                } else {
+                    guard.cursor = None;
+                    guard.auth_cache = None;
+                    if auth_frontier == current_frontier
+                        && guard.active_sweep.as_ref() == Some(&sweep_key)
+                    {
+                        guard.active_sweep = None;
+                        guard.completed_sweep = Some(sweep_key);
+                        false
+                    } else {
+                        guard.active_sweep = Some(EmbeddingSweepKey {
+                            frontier: auth_frontier,
+                            model,
+                            dimensions,
+                            report: report_before,
+                        });
+                        true
+                    }
+                }
+            };
+            return Ok(BackgroundProgress {
+                completed: 0,
+                retryable,
             });
         }
         let max_batch_bytes = crate::provider::EMBEDDING_REQUEST_MAX_BYTES.saturating_sub(4_096);
@@ -1498,34 +1583,37 @@ impl BackgroundScheduler {
                 .embedding_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !same_generation {
-                guard.cursor = None;
-                guard.active_sweep = None;
-                guard.completed_sweep = None;
-                guard.auth_cache = None;
-                remaining_budget > 0
-            } else if has_more_in_page {
+            if has_more_in_page {
                 guard.cursor = batch_last_row_id;
-                if remaining_budget == 0 {
+                if !same_generation || remaining_budget == 0 {
                     guard.auth_cache = None;
                 }
                 remaining_budget > 0
             } else if page_full {
                 guard.cursor = page_last_row_id;
-                if remaining_budget == 0 {
+                if !same_generation || remaining_budget == 0 {
                     guard.auth_cache = None;
                 }
                 remaining_budget > 0
             } else {
                 guard.cursor = None;
                 guard.auth_cache = None;
-                if guard.active_sweep.as_ref() == Some(&sweep_key) {
+                if same_generation && guard.active_sweep.as_ref() == Some(&sweep_key) {
                     guard.active_sweep = None;
                     guard.completed_sweep = Some(sweep_key);
+                    false
                 } else {
-                    guard.active_sweep = None;
+                    // Frontier or report changed while sweeping: start a bounded catch-up pass
+                    // from the beginning on the next tick instead of starving the tail earlier.
+                    guard.active_sweep = Some(EmbeddingSweepKey {
+                        frontier: commit_frontier,
+                        model,
+                        dimensions,
+                        report: report_after,
+                    });
+                    guard.completed_sweep = None;
+                    remaining_budget > 0
                 }
-                false
             }
         };
         Ok(BackgroundProgress {
@@ -3109,7 +3197,21 @@ impl BackgroundScheduler {
             )
             .await;
             match result {
-                Ok(Ok(detected)) => detected.decision,
+                Ok(Ok(detected)) => {
+                    let reserved = crate::jobs::synthesis::claim_reservation(&job);
+                    let excess = evertrace_domain::semantic::DerivationQuotaUsage {
+                        input_tokens: detected.input_tokens.saturating_sub(reserved.input_tokens),
+                        output_tokens: detected
+                            .output_tokens
+                            .saturating_sub(reserved.output_tokens),
+                        calls: 0,
+                        wall_time_us: detected.wall_time_us.saturating_sub(reserved.wall_time_us),
+                    };
+                    if let Ok(now) = now_us() {
+                        self.writer.record_extra_llm_usage(now, excess);
+                    }
+                    detected.decision
+                }
                 Ok(Err(crate::provider::ProviderError::Disabled)) => {
                     for _ in 0..16 {
                         let snapshot = self

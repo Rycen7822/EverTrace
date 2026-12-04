@@ -83,54 +83,66 @@ pub(crate) async fn rewrite_deep_queries(
     let max_output_tokens = llm_cfg
         .daily_output_token_budget
         .clamp(1, DEEP_SEARCH_MAX_OUTPUT_TOKENS);
-    let reservation = if let Some(writer) = writer {
-        let Some(now_us) = current_utc_us() else {
-            return Vec::new();
+    let input_bytes = serde_json::to_vec(&input)
+        .map(|bytes| bytes.len())
+        .unwrap_or(query.len());
+    let reserve_deadline = deadline.checked_sub(DEEP_REWRITE_SAFETY_MARGIN);
+    let base_input_tokens = u64::try_from(input_bytes.div_ceil(4))
+        .unwrap_or(u64::MAX)
+        .max(1);
+    // Acquire the durable quota reservation inside the provider admission hook (after pre-send
+    // secret/size checks and after obtaining the shared concurrency permit, all bounded by
+    // `llm_wall`) so requests that fail pre-send or time out waiting for permits/admission are
+    // never charged and never overrun the Deep-search deadline.
+    let reservation_slot = std::sync::Mutex::new(None);
+    let admission = || async {
+        let Some(fresh_wall) = reserve_deadline
+            .and_then(|limit| limit.checked_duration_since(Instant::now()))
+            .filter(|duration| !duration.is_zero())
+        else {
+            return Err(crate::provider::ProviderError::Timeout);
         };
-        let input_bytes = serde_json::to_vec(&input)
-            .map(|bytes| bytes.len())
-            .unwrap_or(query.len());
+        let Some(writer) = writer else {
+            return Ok(());
+        };
+        let Some(now_us) = current_utc_us() else {
+            return Err(crate::provider::ProviderError::Disabled);
+        };
         let reserve = DerivationQuotaUsage {
-            input_tokens: u64::try_from(input_bytes.div_ceil(4))
-                .unwrap_or(u64::MAX)
-                .max(1),
+            input_tokens: base_input_tokens,
             output_tokens: max_output_tokens,
             calls: 1,
             wall_time_us: u64::try_from(
-                llm_wall
+                fresh_wall
                     .min(Duration::from_secs(llm_cfg.timeout.seconds()))
                     .as_micros(),
             )
             .unwrap_or(u64::MAX),
         };
         match writer
-            .try_reserve_deep_search_llm(now_us, llm_cfg, reserve)
+            .try_reserve_deep_search_llm(now_us, llm_cfg, reserve, reserve_deadline)
             .await
         {
-            Ok(Some(reservation)) => Some(reservation),
-            Ok(None) | Err(_) => return Vec::new(),
-        }
-    } else {
-        None
-    };
-    let outcome = match provider
-        .evaluate_deep_search(&input, max_output_tokens, llm_wall)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(
-            crate::provider::ProviderError::MissingSecret
-            | crate::provider::ProviderError::RequestOversize
-            | crate::provider::ProviderError::Disabled,
-        ) => {
-            if let Some(reservation) = reservation {
-                reservation.cancel();
+            Ok(Some(reservation)) => {
+                *reservation_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reservation);
+                Ok(())
             }
-            return Vec::new();
+            Ok(None) | Err(_) => Err(crate::provider::ProviderError::Disabled),
         }
-        Err(_) => return Vec::new(),
     };
-    if let Some(reservation) = reservation {
+    let Ok(outcome) = provider
+        .evaluate_deep_search(&input, max_output_tokens, llm_wall, &admission)
+        .await
+    else {
+        return Vec::new();
+    };
+    if let Some(reservation) = reservation_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
         reservation.finish(
             outcome.input_tokens,
             outcome.output_tokens,
@@ -630,6 +642,56 @@ mod tests {
         assert_eq!(after_pre_send.calls, 0);
         assert_eq!(after_pre_send.input_tokens, 0);
         assert_eq!(after_pre_send.output_tokens, 0);
+
+        // 0b. Queue timeout waiting for shared concurrency permit must NOT consume daily quota.
+        {
+            let pool = writer.llm_concurrency(1);
+            let _held = pool.acquire().await;
+            let queued_cfg = LlmConfig {
+                max_concurrency: 1,
+                ..llm_cfg.clone()
+            };
+            let queued_timeout = rewrite_deep_queries(
+                &queued_cfg,
+                &search_cfg,
+                Some(&writer),
+                "显存爆了",
+                &r1,
+                Instant::now() + Duration::from_millis(650),
+            )
+            .await;
+            assert!(queued_timeout.is_empty());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let after_queue_timeout = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
+        assert_eq!(after_queue_timeout.calls, 0);
+        assert_eq!(after_queue_timeout.input_tokens, 0);
+        assert_eq!(after_queue_timeout.output_tokens, 0);
+
+        // 0c. Contended quota admission mutex must be bounded by the Deep-search deadline and charge 0.
+        {
+            let _admission_gate = writer.lock_llm_admission().await;
+            let started = Instant::now();
+            let admission_timeout = rewrite_deep_queries(
+                &llm_cfg,
+                &search_cfg,
+                Some(&writer),
+                "显存爆了",
+                &r1,
+                Instant::now() + Duration::from_millis(650),
+            )
+            .await;
+            assert!(admission_timeout.is_empty());
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "quota admission should abort before the Deep-search deadline safety margin"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let after_admission_timeout = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
+        assert_eq!(after_admission_timeout.calls, 0);
+        assert_eq!(after_admission_timeout.input_tokens, 0);
+        assert_eq!(after_admission_timeout.output_tokens, 0);
 
         // 1. Invalid schema response still settles provider-reported tokens and uses strict 512 cap.
         let bad = rewrite_deep_queries(
