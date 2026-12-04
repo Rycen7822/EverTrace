@@ -1165,12 +1165,17 @@ impl JournalWriter {
 
     pub fn upsert_vectors(
         &mut self,
+        expected_frontier: u64,
+        model: &str,
         dimension: u32,
-        entries: &[(String, String, Vec<f32>)],
-    ) -> Result<(), StoreError> {
+        entries: &[crate::vector_index::VectorUpsertEntry],
+    ) -> Result<usize, StoreError> {
         self._lock.validate_held()?;
+        if self.frontier() != expected_frontier {
+            return Err(StoreError::StaleFrontier);
+        }
         if entries.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let zvec_path = self.zvec_path();
         let mut slot = self
@@ -1178,7 +1183,9 @@ impl JournalWriter {
             .write()
             .map_err(|_| StoreError::StoreCorrupt)?;
         let need_reopen = match slot.as_ref() {
-            Some(existing) => existing.dimension() != Some(dimension),
+            Some(existing) => {
+                existing.model() != Some(model.trim()) || existing.dimension() != Some(dimension)
+            }
             None => true,
         };
         if need_reopen {
@@ -1186,16 +1193,13 @@ impl JournalWriter {
                 existing.try_close()?;
             }
             *slot = Some(crate::vector_index::ZvecVectorIndex::create_or_open(
-                &zvec_path, dimension,
+                &zvec_path, model, dimension,
             )?);
         }
         let index = slot.as_ref().ok_or(StoreError::SearchEngine)?;
-        let refs = entries
-            .iter()
-            .map(|(row_id, hash, vec)| (row_id.as_str(), hash.as_str(), vec.as_slice()))
-            .collect::<Vec<_>>();
-        index.upsert_with_hashes(&refs)?;
-        index.flush()
+        index.upsert_entries(entries)?;
+        index.flush()?;
+        Ok(entries.len())
     }
 
     pub fn delete_vectors(&mut self, row_ids: &[String], optimize: bool) -> Result<(), StoreError> {
@@ -4561,27 +4565,56 @@ mod tests {
         assert!(!zvec_path.exists());
         assert!(
             readers
-                .search_vectors(vec![1.0, 0.0, 0.0, 0.0], 4)
+                .search_vectors("embed-a".into(), vec![1.0, 0.0, 0.0, 0.0], None, 4)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(!zvec_path.exists());
 
-        writer
-            .upsert_vectors(
+        let frontier = writer.frontier();
+        let mk = |row_id: &str, hash: &str, repo: &str, vec: Vec<f32>| {
+            crate::vector_index::VectorUpsertEntry {
+                row_id: row_id.into(),
+                content_hash: hash.into(),
+                object_kind: "work_episode".into(),
+                repository_id: repo.into(),
+                worktree_id: String::new(),
+                task_id: String::new(),
+                vector: vec,
+            }
+        };
+        // Stale frontier rejects upsert atomically before touching Zvec.
+        assert_eq!(
+            writer.upsert_vectors(
+                frontier + 1,
+                "embed-a",
                 4,
-                &[
-                    ("row:keep".into(), "h1".into(), vec![1.0, 0.0, 0.0, 0.0]),
-                    ("row:purge".into(), "h2".into(), vec![0.0, 1.0, 0.0, 0.0]),
-                ],
-            )
-            .unwrap();
+                &[mk("row:stale", "hs", "repo:1", vec![1.0, 0.0, 0.0, 0.0])],
+            ),
+            Err(StoreError::StaleFrontier)
+        );
+        assert!(!zvec_path.exists());
+
+        assert_eq!(
+            writer
+                .upsert_vectors(
+                    frontier,
+                    "embed-a",
+                    4,
+                    &[
+                        mk("row:keep", "h1", "repo:1", vec![1.0, 0.0, 0.0, 0.0]),
+                        mk("row:purge", "h2", "repo:2", vec![0.0, 1.0, 0.0, 0.0]),
+                    ],
+                )
+                .unwrap(),
+            2
+        );
         assert!(zvec_path.exists());
 
         // Live reads through StoreReadHandle and SearchIndex share the writer's Zvec handle (no LOCK conflict).
         let hits = readers
-            .search_vectors(vec![1.0, 0.0, 0.0, 0.0], 2)
+            .search_vectors("embed-a".into(), vec![1.0, 0.0, 0.0, 0.0], None, 2)
             .await
             .unwrap();
         assert_eq!(hits[0].row_id, "row:keep");
@@ -4590,7 +4623,12 @@ mod tests {
             .unwrap();
         let snap = index.snapshot().await.unwrap();
         let snap_hits = snap
-            .search_vectors(vec![0.0, 1.0, 0.0, 0.0], 2)
+            .search_vectors(
+                "embed-a",
+                vec![0.0, 1.0, 0.0, 0.0],
+                &crate::SearchHardFilter::default(),
+                2,
+            )
             .await
             .unwrap();
         assert_eq!(snap_hits[0].row_id, "row:purge");

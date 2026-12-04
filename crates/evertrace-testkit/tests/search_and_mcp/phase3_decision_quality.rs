@@ -1292,7 +1292,8 @@ async fn end_to_end_coding_and_autoresearch_six_decision_quality_criteria() {
     // Offline check confirms 0 purged vectors persisted on disk (either wiped clean or 0 matching hits).
     if zvec_dir.exists() {
         let offline = ZvecVectorIndex::open_read_only(&zvec_dir).unwrap();
-        let offline_hits = offline.search(&unit_vec(0), 16).unwrap();
+        let model = offline.model().unwrap_or("").to_owned();
+        let offline_hits = offline.search(&model, &unit_vec(0), None, 16).unwrap();
         assert!(
             !offline_hits
                 .iter()

@@ -118,7 +118,7 @@ impl ProductionSearch {
     pub async fn search_with_embedding(
         &self,
         mut context: SearchContext,
-        query_embedding: Option<&[f32]>,
+        query_embedding: Option<(&str, &[f32])>,
     ) -> Result<SearchResult, SearchError> {
         context.validate()?;
         let started = Instant::now();
@@ -279,10 +279,15 @@ impl ProductionSearch {
 
         let mut vector_ranks = BTreeMap::<String, usize>::new();
         let mut extra_vector_rows = Vec::new();
-        if let Some(embedding) = query_embedding
+        if let Some((embedding_model, embedding)) = query_embedding
             && let Ok(Ok(hits)) = run_before_deadline(
                 deadline,
-                snapshot.search_vectors(embedding.to_vec(), fetch_limit),
+                snapshot.search_vectors(
+                    embedding_model,
+                    embedding.to_vec(),
+                    &object_filter,
+                    fetch_limit,
+                ),
             )
             .await
             && !hits.is_empty()

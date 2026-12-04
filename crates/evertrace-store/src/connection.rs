@@ -284,10 +284,16 @@ impl ReadHandleInner {
     fn search_vectors_sync(
         &self,
         identity: ReadBinding,
+        expected_model: &str,
         vector: &[f32],
+        filter: Option<&str>,
         topk: usize,
     ) -> Result<Vec<crate::vector_index::VectorSearchHit>, crate::StoreError> {
-        self.with_vector_index(identity, |index| index.search(vector, topk), Vec::new())
+        self.with_vector_index(
+            identity,
+            |index| index.search(expected_model, vector, filter, topk),
+            Vec::new(),
+        )
     }
 
     fn existing_vector_hashes_sync(
@@ -299,6 +305,21 @@ impl ReadHandleInner {
         self.with_vector_index(
             identity,
             |index| index.existing_hashes(&refs),
+            std::collections::BTreeMap::new(),
+        )
+    }
+
+    fn existing_vector_hashes_for_model_sync(
+        &self,
+        identity: ReadBinding,
+        expected_model: &str,
+        expected_dimension: u32,
+        row_ids: &[String],
+    ) -> Result<std::collections::BTreeMap<String, String>, crate::StoreError> {
+        let refs = row_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        self.with_vector_index(
+            identity,
+            |index| index.existing_hashes_for_model(expected_model, expected_dimension, &refs),
             std::collections::BTreeMap::new(),
         )
     }
@@ -811,16 +832,18 @@ impl StoreReadHandle {
 
     pub async fn search_vectors(
         &self,
+        expected_model: String,
         vector: Vec<f32>,
+        filter: Option<String>,
         topk: usize,
     ) -> Result<Vec<crate::vector_index::VectorSearchHit>, crate::StoreError> {
-        if topk == 0 || vector.is_empty() {
+        if topk == 0 || vector.is_empty() || expected_model.trim().is_empty() {
             return Ok(Vec::new());
         }
         let inner = Arc::clone(&self.inner);
         self.read_blocking_bound(move |cancel, identity| {
             cancel.check()?;
-            inner.search_vectors_sync(identity, &vector, topk)
+            inner.search_vectors_sync(identity, &expected_model, &vector, filter.as_deref(), topk)
         })
         .await
     }
@@ -840,13 +863,37 @@ impl StoreReadHandle {
         .await
     }
 
+    pub async fn existing_vector_hashes_for_model(
+        &self,
+        expected_model: String,
+        expected_dimension: u32,
+        row_ids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, crate::StoreError> {
+        if row_ids.is_empty() || expected_model.trim().is_empty() || expected_dimension == 0 {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let inner = Arc::clone(&self.inner);
+        self.read_blocking_bound(move |cancel, identity| {
+            cancel.check()?;
+            inner.existing_vector_hashes_for_model_sync(
+                identity,
+                &expected_model,
+                expected_dimension,
+                &row_ids,
+            )
+        })
+        .await
+    }
+
     pub(crate) async fn lease_search_vectors(
         &self,
         lease: &StoreReadLease,
+        expected_model: String,
         vector: Vec<f32>,
+        filter: Option<String>,
         topk: usize,
     ) -> Result<Vec<crate::vector_index::VectorSearchHit>, crate::StoreError> {
-        if topk == 0 || vector.is_empty() {
+        if topk == 0 || vector.is_empty() || expected_model.trim().is_empty() {
             return Ok(Vec::new());
         }
         let permit = Arc::clone(&self.inner.permits)
@@ -864,7 +911,7 @@ impl StoreReadHandle {
         tokio::task::spawn_blocking(move || {
             let _lease = task_lease;
             let _permit = permit;
-            inner.search_vectors_sync(identity, &vector, topk)
+            inner.search_vectors_sync(identity, &expected_model, &vector, filter.as_deref(), topk)
         })
         .await
         .map_err(|_| crate::StoreError::Io)?

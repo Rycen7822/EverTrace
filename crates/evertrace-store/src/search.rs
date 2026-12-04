@@ -195,12 +195,61 @@ impl SearchIndex {
             .await
     }
 
+    pub async fn embedding_candidate_page(
+        &self,
+        after_row_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<SearchProjectionRow>, StoreError> {
+        let snapshot = self.snapshot().await?;
+        snapshot
+            .readers
+            .lease_read(&snapshot._lease, move |connection, cancel| {
+                cancel.check()?;
+                crate::sqlite_state::read_embedding_candidate_page_ro(
+                    connection,
+                    after_row_id.as_deref(),
+                    limit,
+                )
+            })
+            .await
+    }
+
+    pub async fn search_rows_by_ids_at_frontier(
+        &self,
+        expected_frontier: u64,
+        row_ids: Vec<String>,
+    ) -> Result<Vec<SearchProjectionRow>, StoreError> {
+        let snapshot = self
+            .snapshot_after_validated_frontier(expected_frontier)
+            .await?;
+        if snapshot.frontier() != expected_frontier
+            || snapshot.authoritative_frontier() != expected_frontier
+        {
+            return Err(StoreError::StaleFrontier);
+        }
+        snapshot
+            .readers
+            .lease_read(&snapshot._lease, move |connection, cancel| {
+                cancel.check()?;
+                crate::sqlite_state::read_search_rows_by_ids_at_frontier_ro(
+                    connection,
+                    expected_frontier,
+                    &row_ids,
+                )
+            })
+            .await
+    }
+
     pub async fn search_vectors(
         &self,
+        model: &str,
         vector: Vec<f32>,
+        filter: &SearchHardFilter,
         topk: usize,
     ) -> Result<Vec<crate::vector_index::VectorSearchHit>, StoreError> {
-        self.readers.search_vectors(vector, topk).await
+        self.readers
+            .search_vectors(model.to_owned(), vector, zvec_scope_filter(filter), topk)
+            .await
     }
 
     pub async fn snapshot(&self) -> Result<SearchSnapshot, StoreError> {
@@ -290,11 +339,19 @@ impl SearchSnapshot {
 
     pub async fn search_vectors(
         &self,
+        model: &str,
         vector: Vec<f32>,
+        filter: &SearchHardFilter,
         topk: usize,
     ) -> Result<Vec<crate::vector_index::VectorSearchHit>, StoreError> {
         self.readers
-            .lease_search_vectors(&self._lease, vector, topk)
+            .lease_search_vectors(
+                &self._lease,
+                model.to_owned(),
+                vector,
+                zvec_scope_filter(filter),
+                topk,
+            )
             .await
     }
 
@@ -837,6 +894,67 @@ fn ensure_unique_row_ids(rows: &[SearchProjectionRow]) -> Result<(), StoreError>
         return Err(StoreError::StoreCorrupt);
     }
     Ok(())
+}
+
+fn zvec_string_literal(value: &str) -> Option<String> {
+    if value.contains('\'') || value.contains('\\') || value.contains('\0') {
+        return None;
+    }
+    Some(format!("'{value}'"))
+}
+
+/// Builds a safe Zvec scalar pre-filter expression that is guaranteed to be a
+/// superset of `SearchHardFilter` so in-scope semantic matches are never displaced
+/// by higher-scoring out-of-scope rows before SQLite post-filtering.
+pub fn zvec_scope_filter(filter: &SearchHardFilter) -> Option<String> {
+    let mut clauses = Vec::new();
+    for kind in [
+        filter.object_kind.as_ref(),
+        filter.requested_object_kind.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(lit) = zvec_string_literal(kind) {
+            clauses.push(format!("object_kind = {lit}"));
+        }
+    }
+    if filter.global_only {
+        clauses.push("task_id = '' AND repository_id = '' AND worktree_id = ''".into());
+    }
+    let scope_fields = [
+        ("task_id", filter.task_id.as_ref()),
+        ("repository_id", filter.repository_id.as_ref()),
+        ("worktree_id", filter.worktree_id.as_ref()),
+    ];
+    let has_scope = scope_fields.iter().any(|(_, v)| v.is_some());
+    if has_scope {
+        let mut scope = Vec::new();
+        let mut all_safe = true;
+        for (column, value) in scope_fields {
+            if let Some(value) = value {
+                if let Some(lit) = zvec_string_literal(value) {
+                    scope.push(format!("{column} = {lit}"));
+                } else {
+                    all_safe = false;
+                }
+            }
+        }
+        if all_safe && !scope.is_empty() {
+            if !filter.inherited_global_constraints.is_empty() {
+                scope.push(
+                    "(object_kind = 'atom_revision' AND task_id = '' AND repository_id = '' AND worktree_id = '')"
+                        .into(),
+                );
+            }
+            clauses.push(format!("({})", scope.join(" OR ")));
+        }
+    }
+    if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses.join(" AND "))
+    }
 }
 
 fn filter_sql(filter: &SearchHardFilter) -> Option<String> {

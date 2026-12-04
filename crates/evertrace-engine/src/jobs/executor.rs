@@ -53,9 +53,11 @@ enum WriterRequest {
         reply: oneshot::Sender<Result<Result<BackupSummary, BackupError>, WriterActorError>>,
     },
     UpsertVectors {
+        expected_frontier: u64,
+        model: String,
         dimension: u32,
-        entries: Vec<(String, String, Vec<f32>)>,
-        reply: oneshot::Sender<Result<(), WriterActorError>>,
+        entries: Vec<evertrace_store::vector_index::VectorUpsertEntry>,
+        reply: oneshot::Sender<Result<usize, WriterActorError>>,
     },
     DeleteVectors {
         row_ids: Vec<String>,
@@ -903,12 +905,16 @@ impl WriterHandle {
 
     pub async fn upsert_vectors(
         &self,
+        expected_frontier: u64,
+        model: String,
         dimension: u32,
-        entries: Vec<(String, String, Vec<f32>)>,
-    ) -> Result<(), WriterActorError> {
+        entries: Vec<evertrace_store::vector_index::VectorUpsertEntry>,
+    ) -> Result<usize, WriterActorError> {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(WriterRequest::UpsertVectors {
+                expected_frontier,
+                model,
                 dimension,
                 entries,
                 reply,
@@ -942,6 +948,19 @@ impl WriterHandle {
         self.readers()
             .await?
             .existing_vector_hashes(row_ids)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn existing_vector_hashes_for_model(
+        &self,
+        model: String,
+        dimension: u32,
+        row_ids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, WriterActorError> {
+        self.readers()
+            .await?
+            .existing_vector_hashes_for_model(model, dimension, row_ids)
             .await
             .map_err(map_store_error)
     }
@@ -1254,6 +1273,8 @@ async fn run_writer(
                     }
                 }
                 WriterRequest::UpsertVectors {
+                    expected_frontier,
+                    model,
                     dimension,
                     entries,
                     reply,
@@ -1261,7 +1282,7 @@ async fn run_writer(
                     let result = writer
                         .as_mut()
                         .ok_or(WriterActorError::Stopped)?
-                        .upsert_vectors(dimension, &entries)
+                        .upsert_vectors(expected_frontier, &model, dimension, &entries)
                         .map_err(map_store_error);
                     let _ = reply.send(result);
                 }

@@ -608,11 +608,21 @@ async fn hybrid_cross_lingual_zvec_post_gate_rerank_limits_and_silent_fallback()
         } else {
             continue;
         };
-        vec_entries.push((row.row_id.clone(), format!("hash:{cid}"), vec));
+        vec_entries.push(evertrace_store::vector_index::VectorUpsertEntry {
+            row_id: row.row_id.clone(),
+            content_hash: format!("hash:{cid}"),
+            object_kind: row.object_kind.clone().unwrap_or_default(),
+            repository_id: row.repository_id.clone().unwrap_or_default(),
+            worktree_id: row.worktree_id.clone().unwrap_or_default(),
+            task_id: row.task_id.clone().unwrap_or_default(),
+            vector: vec,
+        });
     }
     let denied_rev = denied_surface_id.expect("unapproved session surface row indexed");
+    let frontier = handle.sync_frontier().await.unwrap();
+    let default_embed_model = EffectiveConfig::default().config().embedding.model.clone();
     handle
-        .upsert_vectors(TEST_DIMS as u32, vec_entries)
+        .upsert_vectors(frontier, default_embed_model, TEST_DIMS as u32, vec_entries)
         .await
         .unwrap();
 

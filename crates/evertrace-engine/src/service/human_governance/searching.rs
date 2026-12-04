@@ -209,7 +209,12 @@ impl HumanGovernanceService {
             search = search.with_state_revisions(revisions);
         }
         let mut result = search
-            .search_with_embedding(context, query_embedding.as_deref())
+            .search_with_embedding(
+                context,
+                query_embedding
+                    .as_deref()
+                    .map(|vec| (embedding_cfg.model.as_str(), vec)),
+            )
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
 

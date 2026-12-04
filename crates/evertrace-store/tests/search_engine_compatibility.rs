@@ -43,17 +43,29 @@ fn sqlite_fts5_normalizer_handles_mixed_cjk_english_and_operators() {
     assert_eq!(build_match_query("() * : ---"), None);
 }
 
+fn vec_entry(row_id: &str, vec: &[f32]) -> evertrace_store::vector_index::VectorUpsertEntry {
+    evertrace_store::vector_index::VectorUpsertEntry {
+        row_id: row_id.to_owned(),
+        content_hash: format!("hash:{row_id}"),
+        object_kind: "work_episode".to_owned(),
+        repository_id: String::new(),
+        worktree_id: String::new(),
+        task_id: String::new(),
+        vector: vec.to_vec(),
+    }
+}
+
 #[test]
 fn zvec_vector_index_supports_snapshot_reopen_delete_and_optimize() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("source.zvec");
     let snapshot = temp.path().join("snapshot.zvec");
 
-    let index = ZvecVectorIndex::create_or_open(&source, 8).unwrap();
+    let index = ZvecVectorIndex::create_or_open(&source, "compat-embed", 8).unwrap();
     index
-        .upsert(&[
-            ("row:alpha", &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-            ("row:beta", &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        .upsert_entries(&[
+            vec_entry("row:alpha", &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            vec_entry("row:beta", &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
         ])
         .unwrap();
     index.flush().unwrap();
@@ -61,18 +73,28 @@ fn zvec_vector_index_supports_snapshot_reopen_delete_and_optimize() {
 
     copy_dir_recursive(&source, &snapshot);
 
-    let live = ZvecVectorIndex::create_or_open(&source, 8).unwrap();
+    let live = ZvecVectorIndex::create_or_open(&source, "compat-embed", 8).unwrap();
     live.delete(&["row:alpha"]).unwrap();
     live.optimize().unwrap();
     let live_hits = live
-        .search(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 4)
+        .search(
+            "compat-embed",
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            None,
+            4,
+        )
         .unwrap();
     assert!(live_hits.iter().all(|hit| hit.row_id != "row:alpha"));
     live.try_close().unwrap();
 
     let snap = ZvecVectorIndex::open_read_only(&snapshot).unwrap();
     let snap_hits = snap
-        .search(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 4)
+        .search(
+            "compat-embed",
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            None,
+            4,
+        )
         .unwrap();
     assert_eq!(snap_hits[0].row_id, "row:alpha");
     snap.try_close().unwrap();
@@ -81,9 +103,9 @@ fn zvec_vector_index_supports_snapshot_reopen_delete_and_optimize() {
 #[test]
 fn zvec_crash_wal_reopen_recovers_after_child_abort() {
     if let Ok(dir) = std::env::var(CRASH_CHILD_ENV) {
-        let index = ZvecVectorIndex::create_or_open(Path::new(&dir), 8).unwrap();
+        let index = ZvecVectorIndex::create_or_open(Path::new(&dir), "compat-embed", 8).unwrap();
         index
-            .upsert(&[(
+            .upsert_entries(&[vec_entry(
                 "row:wal-survived",
                 &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             )])
@@ -102,9 +124,14 @@ fn zvec_crash_wal_reopen_recovers_after_child_abort() {
         .unwrap();
     assert!(!status.success(), "child must terminate via abort");
 
-    let reopened = ZvecVectorIndex::create_or_open(&dir, 8).unwrap();
+    let reopened = ZvecVectorIndex::create_or_open(&dir, "compat-embed", 8).unwrap();
     let hits = reopened
-        .search(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 4)
+        .search(
+            "compat-embed",
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            None,
+            4,
+        )
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].row_id, "row:wal-survived");
@@ -121,9 +148,12 @@ fn zvec_corrupt_manifest_returns_typed_error_in_isolated_child() {
 
     let temp = TempDir::new().unwrap();
     let dir = temp.path().join("corrupt.zvec");
-    let index = ZvecVectorIndex::create_or_open(&dir, 8).unwrap();
+    let index = ZvecVectorIndex::create_or_open(&dir, "compat-embed", 8).unwrap();
     index
-        .upsert(&[("row:ok", &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])])
+        .upsert_entries(&[vec_entry(
+            "row:ok",
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )])
         .unwrap();
     index.flush().unwrap();
     index.try_close().unwrap();

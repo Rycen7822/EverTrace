@@ -160,7 +160,12 @@ impl McpActionService {
             }
             r2_ctx.budget.latency_us_remaining = r2_remaining_us;
             let Ok(r2_found) = search
-                .search_with_embedding(r2_ctx, r2_embedding.as_deref())
+                .search_with_embedding(
+                    r2_ctx,
+                    r2_embedding
+                        .as_deref()
+                        .map(|vec| (embedding_cfg.model.as_str(), vec)),
+                )
                 .await
             else {
                 continue;
@@ -676,7 +681,12 @@ impl McpActionService {
             .with_method_proposal_revisions(methods)
             .with_active_rule_revisions(active_rules);
         let mut found = search
-            .search_with_embedding(context.clone(), query_embedding.as_deref())
+            .search_with_embedding(
+                context.clone(),
+                query_embedding
+                    .as_deref()
+                    .map(|vec| (embedding_cfg.model.as_str(), vec)),
+            )
             .await
             .map_err(|_| McpServiceError::Store)?;
 

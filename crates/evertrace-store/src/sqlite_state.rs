@@ -1677,6 +1677,79 @@ pub(crate) fn read_all_search_rows_ro(
     read_search_rows_internal(connection)
 }
 
+pub(crate) fn read_embedding_candidate_page_ro(
+    connection: &Connection,
+    after_row_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SearchProjectionRow>, StoreError> {
+    validate_read_header(connection)?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_sql = i64::try_from(limit).map_err(|_| StoreError::InvalidInput)?;
+    let sql = format!(
+        "SELECT {SEARCH_SELECT_COLUMNS} FROM search_rows \
+         WHERE object_kind IN ('work_episode', 'semantic_digest', 'atom_revision', 'procedure_revision') \
+           AND currentness = 'current' \
+           AND (?1 IS NULL OR row_id > ?1) \
+         ORDER BY row_id ASC LIMIT ?2"
+    );
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut queried = statement
+        .query(params![after_row_id, limit_sql])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = Vec::new();
+    while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+        let row = search_row_from_sql(sql_row)?;
+        row.validate()?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn read_search_rows_by_ids_at_frontier_ro(
+    connection: &Connection,
+    expected_frontier: u64,
+    row_ids: &[String],
+) -> Result<Vec<SearchProjectionRow>, StoreError> {
+    if row_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    let checkpoint = read_search_frontier_ro(connection)?;
+    if checkpoint != expected_frontier {
+        return Err(StoreError::StaleFrontier);
+    }
+    let mut rows = Vec::new();
+    for chunk in row_ids.chunks(256) {
+        let placeholders = (1..=chunk.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {SEARCH_SELECT_COLUMNS} FROM search_rows \
+             WHERE row_id IN ({placeholders}) ORDER BY row_id ASC"
+        );
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let mut queried = statement
+            .query(rusqlite::params_from_iter(chunk.iter()))
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+            let row = search_row_from_sql(sql_row)?;
+            row.validate()?;
+            rows.push(row);
+        }
+    }
+    rows.sort();
+    Ok(rows)
+}
+
 fn read_search_rows_internal(
     connection: &Connection,
 ) -> Result<Vec<SearchProjectionRow>, StoreError> {
