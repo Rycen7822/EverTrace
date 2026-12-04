@@ -1,6 +1,13 @@
 """System diagnostics, session/repository admission, and registered host check controllers."""
 
-from .backend import BackendError, _valid_prefixed_id, _valid_uuid7, _valid_wire_ref, parse_frontier
+from .backend import (
+    REGISTERED_HOST_IDS,
+    BackendError,
+    _valid_prefixed_id,
+    _valid_uuid7,
+    _valid_wire_ref,
+    parse_frontier,
+)
 
 _STATE_LABELS = {
     "checked": "已核验",
@@ -109,11 +116,14 @@ async def submit_repository_access(backend, payload):
 
 
 async def submit_host_check(backend, payload):
-    if set(payload) != {"host_id"} or payload["host_id"] != "codex_installed":
+    if set(payload) != {"host_id"}:
         raise BackendError("invalid_input")
-    diagnostic = await backend.run_registered_host_canary(payload["host_id"])
+    host_id = payload["host_id"]
+    if not isinstance(host_id, str) or host_id not in REGISTERED_HOST_IDS:
+        raise BackendError("invalid_input")
+    diagnostic = await backend.run_registered_host_canary(host_id)
     return {
-        "host_id": payload["host_id"],
+        "host_id": host_id,
         "diagnostic": diagnostic,
         "paid_provider_authorized": False,
     }

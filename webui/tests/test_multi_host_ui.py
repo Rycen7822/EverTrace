@@ -1,0 +1,368 @@
+"""Unit and ASGI tests for multi-host WebUI support (pi_hook detail and pi_installed canary)."""
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from evertrace_web.backend import Backend, BackendError  # noqa: E402
+from evertrace_web.server import App  # noqa: E402
+from evertrace_web.sources import read_source_detail  # noqa: E402
+from evertrace_web.system import read_system_overview  # noqa: E402
+
+
+DATA_IDENTITY = {"database_device": 1, "database_inode": 2, "incarnation": 3}
+CONFIG_HASH = "a" * 64
+
+
+def _make_app_session(app):
+    token = "t" * 64
+    csrf = "c" * 64
+    now = time.monotonic()
+    app.session = {"token": token, "csrf": csrf, "started": now, "seen": now}
+    return token, csrf
+
+
+async def _post_json(app, path, body):
+    token, csrf = _make_app_session(app)
+    raw = json.dumps(body).encode("utf-8")
+    sent = False
+    done = asyncio.Event()
+    messages = []
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            await done.wait()
+            return {"type": "http.disconnect"}
+        sent = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    async def send(msg):
+        messages.append(msg)
+        if msg["type"] == "http.response.body" and not msg.get("more_body", False):
+            done.set()
+
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(raw)).encode()),
+            (b"cookie", f"{app.cookie}={token}".encode()),
+            (b"x-evertrace-web", b"1"),
+            (b"x-evertrace-csrf", csrf.encode()),
+        ],
+        "client": ("127.0.0.1", 55555),
+        "server": ("127.0.0.1", 8765),
+    }
+    await app(scope, receive, send)
+    status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+    payload = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return status, json.loads(payload)
+
+
+class _SourceDetailBackend:
+    """Minimal backend stub for read_source_detail and detail.html rendering."""
+
+    confirmation_available = False
+
+    def __init__(self, source_kind, payload_text, session_ref="sess-pi-01"):
+        self.ref = "obs:" + "1" * 64
+        self.rev = "rev:" + "2" * 64
+        self.source_kind = source_kind
+        self.payload_text = payload_text
+        self.payload_bytes = payload_text.encode("utf-8")
+        self.session_ref = session_ref
+        self.selection = {
+            "object_kind": "source_observation",
+            "object_ref": self.ref,
+            "revision_ref": self.rev,
+            "source_event_seq": 10,
+        }
+        self.source = {
+            "observation_ref": self.rev,
+            "receipt_ref": "src:" + "3" * 64,
+            "source_instance_ref": f"hook:{session_ref}",
+            "source_revision": "b" * 64,
+            "source_record_identity": "pi-hook-delivery-v1:1",
+            "payload_fingerprint": "d" * 64,
+            "protected_bytes": len(self.payload_bytes),
+            "original_bytes": len(self.payload_bytes),
+        }
+
+    async def read_record_window(self, reference, revision, **_kwargs):
+        return {
+            "kind": "record_window",
+            "page": {
+                "state": {
+                    "frontier": 55,
+                    "data_identity": DATA_IDENTITY,
+                    "effective_config_hash": CONFIG_HASH,
+                },
+                "metadata": {
+                    "row_id": reference,
+                    "object_id": reference,
+                    "object_kind": "source_observation",
+                    "current_revision_id": revision or self.rev,
+                },
+                "content_state": "ready",
+                "selection": self.selection,
+                "info": {
+                    "kind": "source",
+                    "source_kind": self.source_kind,
+                    "source_session_ref": self.session_ref,
+                    "record": {
+                        "presentation": "inline",
+                        "default_retrieval_suppressed": False,
+                        "event_time_us": 1_700_000_000_000_000,
+                        "recorded_at_us": 1_700_000_000_000_000,
+                        "event_time_provenance": "observed",
+                        "observation_role": "tool_call",
+                        "source_role": "host",
+                        "content_trust": "observed",
+                        "completeness": "complete",
+                        "archive_mode": "inline",
+                    },
+                    "source": self.source,
+                },
+            },
+        }
+
+    async def read_source_window(self, _ref, _rev, byte_range, _identity, _source, field="presentation"):
+        offset = byte_range["offset"]
+        chunk = self.payload_bytes[offset : offset + byte_range["length"]]
+        return {
+            "kind": "source_window",
+            "page": {
+                "field": field,
+                "content_state": "ready",
+                "state": {
+                    "frontier": 55,
+                    "data_identity": DATA_IDENTITY,
+                    "effective_config_hash": CONFIG_HASH,
+                },
+                "source": self.source,
+                "selection": self.selection,
+                "default_retrieval_suppressed": False,
+                "window": {
+                    "start": offset,
+                    "end": offset + len(chunk),
+                    "total_bytes": len(self.payload_bytes),
+                    "text": chunk.decode("utf-8"),
+                },
+            },
+        }
+
+    async def read_batch(self, _items, expected_frontier=None, expected_data_identity=None):
+        return {
+            "kind": "metadata_batch",
+            "page": {
+                "state": {
+                    "frontier": 55,
+                    "data_identity": expected_data_identity or DATA_IDENTITY,
+                    "effective_config_hash": CONFIG_HASH,
+                },
+                "items": [{"kind": "sources", "page": {"records": []}}],
+            },
+        }
+
+
+class _SystemBackend:
+    """Minimal backend stub for system overview rendering and /api/host-check."""
+
+    def __init__(self):
+        self.canary_calls = []
+
+    async def diagnostics(self):
+        return {
+            "frontier": 88,
+            "diagnostics": {
+                "config_version": 2,
+                "algorithm_revision": 1,
+                "config_hash": CONFIG_HASH,
+                "tables": [{"version": 1, "checkpoint": 88}] * 4,
+                "checks": [{"name": "host_wiring", "state": "checked", "count": 2, "limit": 2}],
+                "host": {
+                    "status": "observed",
+                    "native_delivery_observed": True,
+                    "mcp_claim_consumed": True,
+                },
+            },
+            "registered_hosts": [
+                {"host_id": "codex_installed", "label": "Codex (受管接入)", "wiring_verified": True},
+                {"host_id": "pi_installed", "label": "Pi (受管接入)", "wiring_verified": True},
+            ],
+        }
+
+    async def repository_access_overview(self, limit=64):
+        return {"frontier": 88, "items": [], "next_cursor": None}
+
+    async def config_read(self):
+        return None
+
+    async def run_registered_host_canary(self, host_id):
+        self.canary_calls.append(host_id)
+        return {
+            "status": "observed",
+            "native_delivery_observed": True,
+            "mcp_claim_consumed": True,
+            "capture_receipt_observed": True,
+        }
+
+
+class MultiHostUiTests(unittest.TestCase):
+    def test_pi_hook_source_detail_extracts_inline_directory_and_renders_html(self):
+        payload_text = json.dumps(
+            {
+                "host_kind": "pi",
+                "session_id": "sess-pi-01",
+                "cwd": "/workspace/pi-app",
+                "tool_name": "mcp__evertrace__evertrace",
+            },
+            separators=(",", ":"),
+        )
+        backend = _SourceDetailBackend("pi_hook", payload_text)
+
+        detail = asyncio.run(
+            read_source_detail(backend, backend.ref, 55, backend.rev, "source_observation")
+        )
+        item = detail["items"][0]
+        self.assertEqual(item["evidence_detail"]["source_kind"], "pi_hook")
+        self.assertEqual(
+            item["source_context"]["directory"],
+            {"path": "/workspace/pi-app", "origin": "record"},
+        )
+
+        app = App(backend, "127.0.0.1:8765")
+        status, resp = asyncio.run(
+            _post_json(
+                app,
+                "/api/read",
+                {
+                    "kind": "detail",
+                    "surface": "explorer",
+                    "object_kind": "source_observation",
+                    "reference": backend.ref,
+                    "revision": backend.rev,
+                    "frontier": "55",
+                },
+            )
+        )
+        self.assertEqual(status, 200, resp)
+        self.assertEqual(resp["source_preview"], payload_text)
+        self.assertIn("来源：pi_hook", resp["html"])
+        self.assertIn("目录：/workspace/pi-app", resp["html"])
+
+        codex_backend = _SourceDetailBackend("codex_hook", payload_text)
+        codex_detail = asyncio.run(
+            read_source_detail(codex_backend, codex_backend.ref, 55, codex_backend.rev, "source_observation")
+        )
+        self.assertEqual(
+            codex_detail["items"][0]["source_context"]["directory"],
+            {"path": "/workspace/pi-app", "origin": "record"},
+        )
+
+    def test_inline_directory_rejects_non_hook_mismatched_session_and_traversal(self):
+        valid_payload = json.dumps(
+            {"session_id": "sess-pi-01", "cwd": "/workspace/pi-app"}, separators=(",", ":")
+        )
+        non_hook = _SourceDetailBackend("pi_session_jsonl", valid_payload)
+        non_hook_detail = asyncio.run(
+            read_source_detail(non_hook, non_hook.ref, 55, non_hook.rev, "source_observation")
+        )
+        self.assertIsNone(non_hook_detail["items"][0]["source_context"]["directory"])
+
+        mismatch_payload = json.dumps(
+            {"session_id": "sess-other", "cwd": "/workspace/pi-app"}, separators=(",", ":")
+        )
+        mismatch = _SourceDetailBackend("pi_hook", mismatch_payload)
+        mismatch_detail = asyncio.run(
+            read_source_detail(mismatch, mismatch.ref, 55, mismatch.rev, "source_observation")
+        )
+        self.assertIsNone(mismatch_detail["items"][0]["source_context"]["directory"])
+
+        traversal_payload = json.dumps(
+            {"session_id": "sess-pi-01", "cwd": "/workspace/../etc"}, separators=(",", ":")
+        )
+        traversal = _SourceDetailBackend("pi_hook", traversal_payload)
+        traversal_detail = asyncio.run(
+            read_source_detail(traversal, traversal.ref, 55, traversal.rev, "source_observation")
+        )
+        self.assertIsNone(traversal_detail["items"][0]["source_context"]["directory"])
+
+    def test_backend_run_registered_host_canary_allows_codex_and_pi_only(self):
+        captured = []
+
+        class StubBackend(Backend):
+            def __init__(self):
+                self.config_hash = CONFIG_HASH
+
+            async def _request(self, read, *, write=False, raw_command=None, timeout=5.0, **_kwargs):
+                captured.append({"read": read, "write": write, "raw_command": raw_command, "timeout": timeout})
+                return {"host_canary": {"status": "observed"}}
+
+        backend = StubBackend()
+        for host_id in ("codex_installed", "pi_installed"):
+            result = asyncio.run(backend.run_registered_host_canary(host_id))
+            self.assertEqual(result, {"status": "observed"})
+
+        self.assertEqual(
+            [entry["raw_command"] for entry in captured],
+            [
+                {"run_registered_host_canary": {"host_id": "codex_installed"}},
+                {"run_registered_host_canary": {"host_id": "pi_installed"}},
+            ],
+        )
+
+        for bad_host in ("unknown_host", "", None, 123, ["pi_installed"], {"host_id": "pi_installed"}):
+            with self.assertRaises(BackendError) as ctx:
+                asyncio.run(backend.run_registered_host_canary(bad_host))
+            self.assertEqual(ctx.exception.code, "invalid_input")
+
+    def test_system_overview_and_host_check_endpoint_support_pi_installed(self):
+        backend = _SystemBackend()
+        app = App(backend, "127.0.0.1:8765")
+
+        overview = asyncio.run(read_system_overview(backend, app.templates))
+        self.assertIn('data-run-host-check="codex_installed"', overview["html"])
+        self.assertIn('data-run-host-check="pi_installed"', overview["html"])
+        self.assertIn("Pi (受管接入)", overview["html"])
+
+        status, resp = asyncio.run(_post_json(app, "/api/host-check", {"host_id": "pi_installed"}))
+        self.assertEqual(status, 200, resp)
+        self.assertEqual(resp["host_id"], "pi_installed")
+        self.assertFalse(resp["paid_provider_authorized"])
+        self.assertEqual(resp["diagnostic"]["status"], "observed")
+        self.assertTrue(resp["diagnostic"]["capture_receipt_observed"])
+
+        status_codex, resp_codex = asyncio.run(
+            _post_json(app, "/api/host-check", {"host_id": "codex_installed"})
+        )
+        self.assertEqual(status_codex, 200, resp_codex)
+        self.assertEqual(resp_codex["host_id"], "codex_installed")
+        self.assertEqual(backend.canary_calls, ["pi_installed", "codex_installed"])
+
+        for bad_payload in (
+            {"host_id": "other_host"},
+            {"host_id": ["pi_installed"]},
+            {"host_id": "pi_installed", "extra": True},
+            {},
+        ):
+            bad_status, bad_resp = asyncio.run(_post_json(app, "/api/host-check", bad_payload))
+            self.assertEqual(bad_status, 400, bad_resp)
+            self.assertEqual(bad_resp, {"error": "invalid_input"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -176,7 +176,7 @@ async def read_session_episodes(
 
 
 def _inline_directory(text, info, total):
-    if info["source_kind"] != "codex_hook" or info["record"]["presentation"] != "inline" or total > 32768:
+    if info["source_kind"] not in ("codex_hook", "pi_hook") or info["record"]["presentation"] != "inline" or total > 32768:
         return None
     if total != info["source"]["protected_bytes"] or len(text.encode()) != total:
         return None

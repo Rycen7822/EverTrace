@@ -98,6 +98,7 @@ def normalize_time_range(value):
 
 MAX_FRAME = 1_048_576
 HEALTH_CACHE_TTL = 2.0
+REGISTERED_HOST_IDS = frozenset({"codex_installed", "pi_installed"})
 _NON_RETRYABLE_CODES = frozenset({
     "version_mismatch",
     "unsafe_namespace",
@@ -1047,7 +1048,7 @@ class Backend:
         return result["result"]
 
     async def run_registered_host_canary(self, host_id):
-        if host_id != "codex_installed":
+        if not isinstance(host_id, str) or host_id not in REGISTERED_HOST_IDS:
             raise BackendError("invalid_input")
         reply = await self._request(
             None,
