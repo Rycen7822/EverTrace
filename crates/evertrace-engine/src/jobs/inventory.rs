@@ -12,11 +12,19 @@ use evertrace_capture::{
 };
 use evertrace_codex::{
     CodexCapabilities,
+    binding::NativeHostKind,
     inventory::{FiniteSourceSelection, source_selection},
 };
 use evertrace_domain::inventory::{
     CapabilityInventorySnapshot, CapabilitySignature, InventoryAssetKind, InventoryContext,
     InventoryPathIdentity, InventoryPathState, InventorySource, InventorySourceScope,
+};
+use evertrace_pi::{
+    inventory::{
+        PI_CONTEXT_FILENAMES, PiResourceKind, PiResourceSelectorSet, PiSettingsLayer,
+        PiSourceSelection, is_managed_evertrace_extension, pi_finite_asset_plan,
+    },
+    trust::PiTrustStore,
 };
 use evertrace_store::JobBudget;
 
@@ -1018,6 +1026,17 @@ impl FileProof {
     }
 }
 
+#[derive(Clone)]
+enum DirectoryScanMode {
+    CodexSkills,
+    Pi {
+        asset_kind: InventoryAssetKind,
+        resource_kind: Option<PiResourceKind>,
+        base_dir: PathBuf,
+        agent_dir: PathBuf,
+    },
+}
+
 struct DirectoryScan {
     root: ConfinedRoot,
     path: PathBuf,
@@ -1025,6 +1044,7 @@ struct DirectoryScan {
     scope: InventorySourceScope,
     depth: usize,
     identity: InventoryPathIdentity,
+    mode: DirectoryScanMode,
 }
 
 impl DirectoryScan {
@@ -1032,6 +1052,15 @@ impl DirectoryScan {
         path: PathBuf,
         scope: InventorySourceScope,
         depth: usize,
+    ) -> Result<Self, InventoryScanError> {
+        Self::open_with_mode(path, scope, depth, DirectoryScanMode::CodexSkills)
+    }
+
+    fn open_with_mode(
+        path: PathBuf,
+        scope: InventorySourceScope,
+        depth: usize,
+        mode: DirectoryScanMode,
     ) -> Result<Self, InventoryScanError> {
         let root = ConfinedRoot::open_external_source(&path)
             .map_err(|_| InventoryScanError::Unavailable)?;
@@ -1048,6 +1077,7 @@ impl DirectoryScan {
             scope,
             depth,
             identity,
+            mode,
         })
     }
 
@@ -1057,30 +1087,130 @@ impl DirectoryScan {
         if name.starts_with('.') {
             return Ok(None);
         }
+        let path = self.path.join(name);
+        if let DirectoryScanMode::Pi {
+            resource_kind: Some(PiResourceKind::Extensions),
+            agent_dir,
+            ..
+        } = &self.mode
+            && is_managed_evertrace_extension(&path, agent_dir)
+        {
+            return Ok(None);
+        }
+        if matches!(&self.mode, DirectoryScanMode::Pi { .. }) && name == "node_modules" {
+            return Ok(None);
+        }
         let file_type = entry
             .file_type()
             .map_err(|_| InventoryScanError::Unavailable)?;
-        let path = self.path.join(name);
         if file_type.is_symlink() {
             return Err(InventoryScanError::Unavailable);
         }
-        if file_type.is_dir() {
-            if self.depth >= MAX_SKILL_DEPTH {
-                return Err(InventoryScanError::Budget);
+        match &self.mode {
+            DirectoryScanMode::CodexSkills => {
+                if file_type.is_dir() {
+                    if self.depth >= MAX_SKILL_DEPTH {
+                        return Err(InventoryScanError::Budget);
+                    }
+                    Ok(Some(ScanItem::SkillRoot(
+                        path,
+                        self.scope.clone(),
+                        self.depth + 1,
+                    )))
+                } else if file_type.is_file() && name == "SKILL.md" {
+                    Ok(Some(ScanItem::File(
+                        path,
+                        self.scope.clone(),
+                        InventoryAssetKind::Skill,
+                    )))
+                } else {
+                    Ok(None)
+                }
             }
-            Ok(Some(ScanItem::SkillRoot(
-                path,
-                self.scope.clone(),
-                self.depth + 1,
-            )))
-        } else if file_type.is_file() && name == "SKILL.md" {
-            Ok(Some(ScanItem::File(
-                path,
-                self.scope.clone(),
-                InventoryAssetKind::Skill,
-            )))
-        } else {
-            Ok(None)
+            DirectoryScanMode::Pi {
+                asset_kind,
+                resource_kind,
+                base_dir,
+                ..
+            } => match resource_kind {
+                Some(PiResourceKind::Skills) => {
+                    if file_type.is_dir() {
+                        if self.depth >= MAX_SKILL_DEPTH {
+                            return Err(InventoryScanError::Budget);
+                        }
+                        Ok(Some(ScanItem::PiAssetRoot {
+                            path,
+                            scope: self.scope.clone(),
+                            asset_kind: *asset_kind,
+                            resource_kind: *resource_kind,
+                            base_dir: base_dir.clone(),
+                            depth: self.depth + 1,
+                        }))
+                    } else if file_type.is_file()
+                        && (name == "SKILL.md" || (self.depth == 0 && name.ends_with(".md")))
+                    {
+                        Ok(Some(ScanItem::PiFile {
+                            path,
+                            scope: self.scope.clone(),
+                            asset_kind: *asset_kind,
+                            resource_kind: *resource_kind,
+                            base_dir: base_dir.clone(),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Some(PiResourceKind::Prompts) => {
+                    if self.depth == 0 && file_type.is_file() && name.ends_with(".md") {
+                        Ok(Some(ScanItem::PiFile {
+                            path,
+                            scope: self.scope.clone(),
+                            asset_kind: *asset_kind,
+                            resource_kind: *resource_kind,
+                            base_dir: base_dir.clone(),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Some(PiResourceKind::Extensions) => {
+                    if self.depth == 0
+                        && file_type.is_file()
+                        && (name.ends_with(".ts") || name.ends_with(".js"))
+                    {
+                        Ok(Some(ScanItem::PiFile {
+                            path,
+                            scope: self.scope.clone(),
+                            asset_kind: *asset_kind,
+                            resource_kind: *resource_kind,
+                            base_dir: base_dir.clone(),
+                        }))
+                    } else if self.depth == 0 && file_type.is_dir() {
+                        Ok(Some(ScanItem::PiAssetRoot {
+                            path,
+                            scope: self.scope.clone(),
+                            asset_kind: *asset_kind,
+                            resource_kind: *resource_kind,
+                            base_dir: base_dir.clone(),
+                            depth: 1,
+                        }))
+                    } else if self.depth == 1
+                        && file_type.is_file()
+                        && matches!(name, "index.ts" | "index.js")
+                    {
+                        Ok(Some(ScanItem::PiFile {
+                            path,
+                            scope: self.scope.clone(),
+                            asset_kind: *asset_kind,
+                            resource_kind: *resource_kind,
+                            base_dir: base_dir.clone(),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                None => Ok(None),
+            },
         }
     }
 
@@ -1123,13 +1253,51 @@ enum ScanItem {
     SkillRoot(PathBuf, InventorySourceScope, usize),
     File(PathBuf, InventorySourceScope, InventoryAssetKind),
     Instructions(PathBuf, InventorySourceScope),
+    PiContextDirectory(PathBuf, InventorySourceScope),
+    PiOptionalInstruction(PathBuf, InventorySourceScope),
+    PiAssetRoot {
+        path: PathBuf,
+        scope: InventorySourceScope,
+        asset_kind: InventoryAssetKind,
+        resource_kind: Option<PiResourceKind>,
+        base_dir: PathBuf,
+        depth: usize,
+    },
+    PiFile {
+        path: PathBuf,
+        scope: InventorySourceScope,
+        asset_kind: InventoryAssetKind,
+        resource_kind: Option<PiResourceKind>,
+        base_dir: PathBuf,
+    },
+}
+
+enum HostSelection {
+    Codex(FiniteSourceSelection),
+    Pi(PiSourceSelection),
+}
+
+impl HostSelection {
+    fn codex(&self) -> Result<&FiniteSourceSelection, InventoryScanError> {
+        match self {
+            Self::Codex(selection) => Ok(selection),
+            Self::Pi(_) => Err(InventoryScanError::Unavailable),
+        }
+    }
+
+    fn pi(&self) -> Result<&PiSourceSelection, InventoryScanError> {
+        match self {
+            Self::Pi(selection) => Ok(selection),
+            Self::Codex(_) => Err(InventoryScanError::Unavailable),
+        }
+    }
 }
 
 pub(crate) struct InventoryScan {
     pub(crate) host: Arc<crate::repository::NativeHostContext>,
     pub(crate) snapshot: CapabilityInventorySnapshot,
     pub(crate) protected: BTreeMap<String, ProtectedPayload>,
-    selection: FiniteSourceSelection,
+    selection: HostSelection,
     work: VecDeque<ScanItem>,
     directories: Vec<DirectoryScan>,
     directory_proofs: Vec<DirectoryProof>,
@@ -1172,6 +1340,21 @@ impl InventoryScan {
         {
             return Err(InventoryScanError::Unavailable);
         }
+        match host.host_kind {
+            NativeHostKind::Codex => {
+                Self::new_codex(host, worktree_root, budget, started, deadline)
+            }
+            NativeHostKind::Pi => Self::new_pi(host, worktree_root, budget, started, deadline),
+        }
+    }
+
+    fn new_codex(
+        host: Arc<crate::repository::NativeHostContext>,
+        worktree_root: &Path,
+        budget: &JobBudget,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<Self, InventoryScanError> {
         let root = ConfinedRoot::open_external_source(&host.config_root)
             .map_err(|_| InventoryScanError::Unavailable)?;
         let config = root
@@ -1204,7 +1387,7 @@ impl InventoryScan {
                 signatures: Vec::new(),
             },
             protected: BTreeMap::new(),
-            selection,
+            selection: HostSelection::Codex(selection),
             work: VecDeque::new(),
             directories: Vec::new(),
             directory_proofs: Vec::new(),
@@ -1241,16 +1424,203 @@ impl InventoryScan {
         Ok(scan)
     }
 
+    fn new_pi(
+        host: Arc<crate::repository::NativeHostContext>,
+        worktree_root: &Path,
+        budget: &JobBudget,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<Self, InventoryScanError> {
+        let pi_flags = host.pi_flags.ok_or(InventoryScanError::Unavailable)?;
+        if !pi_flags.selections_observed {
+            return Err(InventoryScanError::Unavailable);
+        }
+        let config_root = ConfinedRoot::open_external_source(&host.config_root)
+            .map_err(|_| InventoryScanError::Unavailable)?;
+        let mcp_identity = config_root
+            .probe_regular_file(Path::new("mcp.json"), deadline)
+            .map_err(|_| InventoryScanError::Unavailable)?
+            .ok_or(InventoryScanError::Unavailable)?;
+        let placeholder = PiSourceSelection::from_layers(
+            None,
+            None,
+            &evertrace_pi::trust::PiProjectTrustEvidence {
+                decision: evertrace_pi::trust::PiTrustDecision::Absent,
+                matched_path: None,
+            },
+            pi_flags,
+        );
+        let max_bytes = budget.max_bytes.unwrap_or(256 * 1024);
+        let mut scan = Self {
+            host: Arc::clone(&host),
+            snapshot: CapabilityInventorySnapshot {
+                sources: Vec::new(),
+                signatures: Vec::new(),
+            },
+            protected: BTreeMap::new(),
+            selection: HostSelection::Pi(placeholder),
+            work: VecDeque::new(),
+            directories: Vec::new(),
+            directory_proofs: Vec::new(),
+            marker_proofs: Vec::new(),
+            file_proofs: vec![FileProof {
+                path: host.config_root.join("mcp.json"),
+                root: config_root,
+                relative: PathBuf::from("mcp.json"),
+                identity: Some(mcp_identity),
+            }],
+            verified_proofs: 0,
+            verified_entries: BTreeMap::new(),
+            remaining_items: budget.max_items - 1,
+            remaining_bytes: max_bytes,
+            remaining_time: Duration::from_millis(budget.max_wall_time_ms),
+            remaining_instruction_bytes: max_bytes,
+        };
+        scan.add_unobserved_source(InventorySourceScope::OtherHost);
+        scan.add_source(host.config_root.clone(), InventorySourceScope::User);
+        scan.add_source(worktree_root.to_owned(), InventorySourceScope::Repository);
+
+        scan.consume_item()?;
+        let trust_store =
+            match scan.read_optional(&host.config_root.join("trust.json"), deadline)? {
+                Some(bytes) => {
+                    PiTrustStore::parse(&bytes).map_err(|_| InventoryScanError::Unavailable)?
+                }
+                None => PiTrustStore::default(),
+            };
+        let trust_evidence = trust_store
+            .lookup(&host.cwd)
+            .map_err(|_| InventoryScanError::Unavailable)?;
+
+        scan.consume_item()?;
+        let global_settings =
+            match scan.read_optional(&host.config_root.join("settings.json"), deadline)? {
+                Some(bytes) => Some(
+                    PiSettingsLayer::parse(&bytes, &host.config_root, &host.home)
+                        .map_err(|_| InventoryScanError::Unavailable)?,
+                ),
+                None => None,
+            };
+
+        let project_settings = if trust_evidence.decision.is_trusted() {
+            let mut merged: Option<PiSettingsLayer> = None;
+            let mut dirs = vec![worktree_root.to_path_buf()];
+            if host.cwd != worktree_root {
+                dirs.push(host.cwd.clone());
+            }
+            for dir in dirs {
+                scan.consume_item()?;
+                let pi_dir = dir.join(".pi");
+                if let Some(bytes) = scan.read_optional(&pi_dir.join("settings.json"), deadline)? {
+                    let layer = PiSettingsLayer::parse(&bytes, &pi_dir, &host.home)
+                        .map_err(|_| InventoryScanError::Unavailable)?;
+                    merged = Some(match merged {
+                        Some(existing) => merge_pi_settings_layers(existing, layer),
+                        None => layer,
+                    });
+                }
+            }
+            merged
+        } else {
+            None
+        };
+
+        let selection = PiSourceSelection::from_layers(
+            global_settings,
+            project_settings,
+            &trust_evidence,
+            pi_flags,
+        );
+        if !selection.observed {
+            return Err(InventoryScanError::Unavailable);
+        }
+        let plan = pi_finite_asset_plan(
+            &host.home,
+            &host.config_root,
+            worktree_root,
+            &host.cwd,
+            &selection,
+        )
+        .map_err(|_| InventoryScanError::Unavailable)?;
+        scan.selection = HostSelection::Pi(selection);
+
+        let mut seen_context_dirs: Vec<(InventorySourceScope, PathBuf)> = Vec::new();
+        for (scope, path) in plan.instruction_files {
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if PI_CONTEXT_FILENAMES.contains(&name) {
+                let Some(parent) = path.parent().map(Path::to_path_buf) else {
+                    continue;
+                };
+                let key = (scope.clone(), parent.clone());
+                if !seen_context_dirs.contains(&key) {
+                    seen_context_dirs.push(key);
+                    scan.work
+                        .push_back(ScanItem::PiContextDirectory(parent, scope));
+                }
+            } else {
+                scan.work
+                    .push_back(ScanItem::PiOptionalInstruction(path, scope));
+            }
+        }
+
+        for descriptor in plan.roots {
+            if descriptor.scan_allowed {
+                scan.add_source(descriptor.root.clone(), descriptor.scope.clone());
+                let base_dir = pi_selector_base_dir(
+                    &descriptor.root,
+                    &descriptor.scope,
+                    &host.config_root,
+                    worktree_root,
+                    &host.cwd,
+                );
+                scan.work.push_back(ScanItem::PiAssetRoot {
+                    path: descriptor.root,
+                    scope: descriptor.scope,
+                    asset_kind: descriptor.asset_kind,
+                    resource_kind: descriptor.resource_kind,
+                    base_dir,
+                    depth: 0,
+                });
+            } else {
+                scan.add_unobserved_source(descriptor.scope);
+            }
+        }
+
+        scan.remaining_time = scan.remaining_time.saturating_sub(started.elapsed());
+        if scan.remaining_time.is_zero() {
+            return Err(InventoryScanError::Budget);
+        }
+        Ok(scan)
+    }
+
+    fn consume_item(&mut self) -> Result<(), InventoryScanError> {
+        self.remaining_items = self
+            .remaining_items
+            .checked_sub(1)
+            .ok_or(InventoryScanError::Budget)?;
+        Ok(())
+    }
+
     fn plan_roots(&mut self, worktree: &Path, deadline: Instant) -> Result<(), InventoryScanError> {
         let user = InventorySourceScope::User;
-        let selectors = self
-            .selection
+        let selection = self.selection.codex()?;
+        let selectors = selection
             .skill_rules
             .iter()
             .filter_map(|rule| match &rule.selector {
                 evertrace_codex::inventory::SkillSelector::Path(path) => Some(path.clone()),
                 evertrace_codex::inventory::SkillSelector::Name(_) => None,
             })
+            .collect::<Vec<_>>();
+        let user_instruction_file = selection.user_instruction_file.clone();
+        let root_markers = selection.root_markers.clone();
+        let enabled_plugins = selection
+            .enabled_plugins
+            .iter()
+            .filter(|(_, enabled)| selection.plugins_enabled && **enabled)
+            .map(|(plugin_id, _)| plugin_id.clone())
             .collect::<Vec<_>>();
         for path in selectors {
             self.remaining_items = self
@@ -1276,8 +1646,7 @@ impl InventoryScan {
         }
         self.add_root(self.host.config_root.join("skills"), user.clone());
         self.add_root(self.host.home.join(".agents/skills"), user.clone());
-        if let Some(path) = &self.selection.user_instruction_file {
-            let path = path.clone();
+        if let Some(path) = user_instruction_file {
             self.add_source(
                 path.parent()
                     .ok_or(InventoryScanError::Unavailable)?
@@ -1300,16 +1669,14 @@ impl InventoryScan {
         self.add_source(worktree.to_owned(), InventorySourceScope::Repository);
         let (boundary, proofs) = select_root_boundary(
             &ancestors,
-            &self.selection.root_markers,
+            &root_markers,
             &mut self.remaining_items,
             deadline,
         )?;
         self.marker_proofs.extend(proofs);
         queue_repository_directories(&mut self.work, ancestors, &boundary);
-        for (plugin_id, enabled) in &self.selection.enabled_plugins {
-            if self.selection.plugins_enabled && *enabled {
-                self.work.push_back(ScanItem::Plugin(plugin_id.clone()));
-            }
+        for plugin_id in enabled_plugins {
+            self.work.push_back(ScanItem::Plugin(plugin_id));
         }
         Ok(())
     }
@@ -1451,6 +1818,18 @@ impl InventoryScan {
             scope,
             root: Some(path.to_string_lossy().into_owned()),
             observed: true,
+            entries: Vec::new(),
+        };
+        if !self.snapshot.sources.contains(&source) {
+            self.snapshot.sources.push(source);
+        }
+    }
+
+    fn add_unobserved_source(&mut self, scope: InventorySourceScope) {
+        let source = InventorySource {
+            scope,
+            root: None,
+            observed: false,
             entries: Vec::new(),
         };
         if !self.snapshot.sources.contains(&source) {
@@ -1608,9 +1987,10 @@ impl InventoryScan {
                     if self.remaining_instruction_bytes == 0 {
                         continue;
                     }
+                    let fallback = self.selection.codex()?.instruction_fallback_names.clone();
                     let names = ["AGENTS.override.md".to_owned(), "AGENTS.md".to_owned()]
                         .into_iter()
-                        .chain(self.selection.instruction_fallback_names.clone())
+                        .chain(fallback)
                         .collect::<Vec<_>>();
                     for name in names {
                         let candidate = path.join(name);
@@ -1640,6 +2020,104 @@ impl InventoryScan {
                         .ok_or(InventoryScanError::Changed)?;
                     self.record(path, scope, kind, bytes, key)?;
                 }
+                ScanItem::PiContextDirectory(directory, scope) => {
+                    for name in PI_CONTEXT_FILENAMES {
+                        let candidate = directory.join(name);
+                        if let Some(bytes) = self.read_optional(&candidate, deadline)? {
+                            if !String::from_utf8_lossy(&bytes).trim().is_empty() {
+                                self.record_pi(
+                                    candidate,
+                                    scope,
+                                    InventoryAssetKind::Instruction,
+                                    None,
+                                    &directory,
+                                    bytes,
+                                    key,
+                                )?;
+                            }
+                            break;
+                        }
+                    }
+                }
+                ScanItem::PiOptionalInstruction(path, scope) => {
+                    if let Some(bytes) = self.read_optional(&path, deadline)?
+                        && !String::from_utf8_lossy(&bytes).trim().is_empty()
+                    {
+                        let base_dir = self.host.config_root.clone();
+                        self.record_pi(
+                            path,
+                            scope,
+                            InventoryAssetKind::Instruction,
+                            None,
+                            &base_dir,
+                            bytes,
+                            key,
+                        )?;
+                    }
+                }
+                ScanItem::PiAssetRoot {
+                    path,
+                    scope,
+                    asset_kind,
+                    resource_kind,
+                    base_dir,
+                    depth,
+                } => match fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if self.read_optional(&path, deadline)?.is_some() {
+                            return Err(InventoryScanError::Changed);
+                        }
+                    }
+                    Err(_) => return Err(InventoryScanError::Unavailable),
+                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                        let mode = DirectoryScanMode::Pi {
+                            asset_kind,
+                            resource_kind,
+                            base_dir,
+                            agent_dir: self.host.config_root.clone(),
+                        };
+                        self.directories
+                            .push(DirectoryScan::open_with_mode(path, scope, depth, mode)?);
+                    }
+                    Ok(metadata)
+                        if depth == 0
+                            && metadata.is_file()
+                            && !metadata.file_type().is_symlink() =>
+                    {
+                        if !(resource_kind == Some(PiResourceKind::Extensions)
+                            && is_managed_evertrace_extension(&path, &self.host.config_root))
+                        {
+                            self.work.push_back(ScanItem::PiFile {
+                                path,
+                                scope,
+                                asset_kind,
+                                resource_kind,
+                                base_dir,
+                            });
+                        }
+                    }
+                    Ok(_) => return Err(InventoryScanError::Unavailable),
+                },
+                ScanItem::PiFile {
+                    path,
+                    scope,
+                    asset_kind,
+                    resource_kind,
+                    base_dir,
+                } => {
+                    let bytes = self
+                        .read_optional(&path, deadline)?
+                        .ok_or(InventoryScanError::Changed)?;
+                    self.record_pi(
+                        path,
+                        scope,
+                        asset_kind,
+                        resource_kind,
+                        &base_dir,
+                        bytes,
+                        key,
+                    )?;
+                }
             }
         }
         Ok(false)
@@ -1653,12 +2131,45 @@ impl InventoryScan {
         bytes: Vec<u8>,
         key: &DeviceKey,
     ) -> Result<(), InventoryScanError> {
+        let selection = self.selection.codex()?;
         if let Some((signature, payload)) =
-            inventory_asset(&path, scope, asset_kind, &bytes, key, &self.selection)?
+            inventory_asset(&path, scope, asset_kind, &bytes, key, selection)?
         {
             self.protected
                 .insert(signature.content_cas_ref.clone(), payload);
             self.snapshot.signatures.push(signature);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_pi(
+        &mut self,
+        path: PathBuf,
+        scope: InventorySourceScope,
+        asset_kind: InventoryAssetKind,
+        resource_kind: Option<PiResourceKind>,
+        base_dir: &Path,
+        bytes: Vec<u8>,
+        key: &DeviceKey,
+    ) -> Result<(), InventoryScanError> {
+        let selection = self.selection.pi()?;
+        if let Some(kind) = resource_kind
+            && !selection.asset_enabled(kind, &path, base_dir, &self.host.config_root)
+        {
+            return Ok(());
+        }
+        if let Some((signature, payload)) =
+            inventory_pi_asset(&path, scope, asset_kind, &bytes, key)?
+        {
+            let duplicate = self.snapshot.signatures.iter().any(|existing| {
+                existing.scope == signature.scope && existing.source_path == signature.source_path
+            });
+            if !duplicate {
+                self.protected
+                    .insert(signature.content_cas_ref.clone(), payload);
+                self.snapshot.signatures.push(signature);
+            }
         }
         Ok(())
     }
@@ -1795,6 +2306,46 @@ fn inventory_asset(
             }
         }
     }
+    protect_and_sign_asset(path, scope, asset_kind, bytes, key, fallback).map(Some)
+}
+
+fn inventory_pi_asset(
+    path: &Path,
+    scope: InventorySourceScope,
+    asset_kind: InventoryAssetKind,
+    bytes: &[u8],
+    key: &DeviceKey,
+) -> Result<Option<(CapabilitySignature, ProtectedPayload)>, InventoryScanError> {
+    let fallback = if path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .ok_or(InventoryScanError::Unavailable)?
+    } else {
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or(InventoryScanError::Unavailable)?
+    };
+    if asset_kind == InventoryAssetKind::Skill {
+        match evertrace_codex::inventory::authored_skill_fields(bytes, fallback) {
+            Ok(_) => {}
+            Err(evertrace_codex::inventory::InventoryAssetError::Invalid) => return Ok(None),
+            Err(evertrace_codex::inventory::InventoryAssetError::Unsupported) => {
+                return Err(InventoryScanError::Unavailable);
+            }
+        }
+    }
+    protect_and_sign_asset(path, scope, asset_kind, bytes, key, fallback).map(Some)
+}
+
+fn protect_and_sign_asset(
+    path: &Path,
+    scope: InventorySourceScope,
+    asset_kind: InventoryAssetKind,
+    bytes: &[u8],
+    key: &DeviceKey,
+    fallback: &str,
+) -> Result<(CapabilitySignature, ProtectedPayload), InventoryScanError> {
     let payload = protect(bytes, key).map_err(|_| InventoryScanError::Protection)?;
     let content_cas_ref =
         evertrace_capture::CasDigest::for_protected_bytes(payload.protected_bytes()).to_string();
@@ -1810,7 +2361,7 @@ fn inventory_asset(
     } else {
         (None, None)
     };
-    Ok(Some((
+    Ok((
         CapabilitySignature {
             asset_kind,
             source_path: path.to_string_lossy().into_owned(),
@@ -1826,7 +2377,54 @@ fn inventory_asset(
             failure_boundaries: None,
         },
         payload,
-    )))
+    ))
+}
+
+fn merge_pi_selector_sets(
+    mut base: PiResourceSelectorSet,
+    overlay: PiResourceSelectorSet,
+) -> PiResourceSelectorSet {
+    for path in overlay.extra_paths {
+        if !base.extra_paths.contains(&path) {
+            base.extra_paths.push(path);
+        }
+    }
+    base.excludes.extend(overlay.excludes);
+    base.force_includes.extend(overlay.force_includes);
+    base.force_excludes.extend(overlay.force_excludes);
+    base
+}
+
+fn merge_pi_settings_layers(base: PiSettingsLayer, overlay: PiSettingsLayer) -> PiSettingsLayer {
+    PiSettingsLayer {
+        skills: merge_pi_selector_sets(base.skills, overlay.skills),
+        prompts: merge_pi_selector_sets(base.prompts, overlay.prompts),
+        extensions: merge_pi_selector_sets(base.extensions, overlay.extensions),
+        has_packages: base.has_packages || overlay.has_packages,
+        observed: base.observed && overlay.observed,
+    }
+}
+
+fn pi_selector_base_dir(
+    root: &Path,
+    scope: &InventorySourceScope,
+    agent_dir: &Path,
+    worktree_root: &Path,
+    cwd: &Path,
+) -> PathBuf {
+    let cwd_pi = cwd.join(".pi");
+    if root.starts_with(&cwd_pi) {
+        return cwd_pi;
+    }
+    let worktree_pi = worktree_root.join(".pi");
+    if root.starts_with(&worktree_pi) {
+        return worktree_pi;
+    }
+    if *scope == InventorySourceScope::Repository {
+        worktree_root.to_path_buf()
+    } else {
+        agent_dir.to_path_buf()
+    }
 }
 
 pub(crate) fn inventory_snapshot_current(
