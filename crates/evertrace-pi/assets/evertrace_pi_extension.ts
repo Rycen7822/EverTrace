@@ -182,7 +182,8 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
       return undefined;
     }
     if (toolName === "bash") {
-      const out = invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_PAYLOAD_BYTES) }, 1500);
+      // Allow evertrace-hook's own recovery_preflight_timeout_ms to finish or emit explicit deny.
+      const out = invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_PAYLOAD_BYTES) }, 15000);
       return extractBlockDecision(out) ?? undefined;
     }
     invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES) }, 500);

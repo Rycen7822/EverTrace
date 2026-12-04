@@ -306,6 +306,7 @@ impl McpActionService {
                 && let Some(report) = binding.repository_report.as_ref()
             {
                 let observation = evertrace_codex::inventory::InventoryHostObservation {
+                    host_kind: host.host_kind,
                     home: host.home.clone(),
                     config_root: host.config_root.clone(),
                     cwd: host.cwd.clone(),

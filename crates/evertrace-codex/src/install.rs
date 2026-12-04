@@ -1070,6 +1070,158 @@ pub fn managed_uninstall_with_service(
     managed_install_inner(paths, config_bytes, true, manage_service, || Ok(()))
 }
 
+pub struct ManagedTransactionSpec<'a> {
+    pub paths: &'a ManagedInstallPaths,
+    pub uninstall: bool,
+    pub manage_service: bool,
+    pub host_hooks_enabled: Option<bool>,
+    pub unit_edit_index: Option<usize>,
+    pub unit_exists: bool,
+}
+
+pub fn execute_managed_transaction(
+    spec: ManagedTransactionSpec<'_>,
+    edits: &mut [InstallFile],
+    ensure_runtime: impl FnOnce() -> Result<(), InstallError>,
+    post_publish: impl FnOnce(),
+) -> Result<ManagedInstallResult, ManagedInstallError> {
+    let paths = spec.paths;
+    let uninstall = spec.uninstall;
+    let manage_service = spec.manage_service;
+    let mut service_started = false;
+    let mut service_attempted = false;
+    let mut previous_service = None;
+    let mut stage = "service probe";
+    let result = (|| {
+        let service_available = if manage_service {
+            probe_user_service(
+                &paths.systemctl,
+                &paths.unit,
+                spec.unit_exists,
+                &mut previous_service,
+            )?
+        } else {
+            false
+        };
+        if !uninstall {
+            stage = "package assets";
+            for asset in [&paths.cli, &paths.mcp, &paths.daemon, &paths.hook] {
+                package_metadata(asset)?;
+            }
+            ensure_install_parent(&paths.data_root)?;
+            stage = "runtime preparation";
+            ensure_runtime()?;
+        }
+        if manage_service && service_available && uninstall && spec.unit_exists {
+            stage = "service removal";
+            for edit in edits.iter() {
+                edit.revalidate(edit.original_identity())?;
+            }
+            service_attempted = true;
+            require_service(
+                &paths.systemctl,
+                &["disable", "--now", "evertraced.service"],
+            )?;
+        }
+        stage = "configuration publication";
+        for edit in edits.iter_mut() {
+            edit.publish()?;
+        }
+        stage = "service publication";
+        if manage_service
+            && service_available
+            && (uninstall && spec.unit_exists || !uninstall && !spec.unit_exists)
+        {
+            for edit in edits.iter() {
+                let expected = if edit.is_unchanged_from_original() {
+                    edit.original_identity()
+                } else {
+                    edit.published_identity()
+                };
+                edit.revalidate(expected)?;
+            }
+            service_attempted = true;
+            require_service(&paths.systemctl, &["daemon-reload"])?;
+            if !uninstall {
+                service_started = true;
+                require_service(&paths.systemctl, &["enable", "--now", "evertraced.service"])?;
+            }
+        }
+        post_publish();
+        Ok(ManagedInstallResult {
+            service_available,
+            backups: edits
+                .iter()
+                .filter_map(|edit| edit.backup().map(Path::to_path_buf))
+                .collect(),
+            manual_command: format!(
+                "{} --config {}",
+                shell_path(&paths.daemon)?,
+                shell_path(&paths.config)?
+            ),
+            host_hooks_enabled: spec.host_hooks_enabled,
+        })
+    })();
+    result.map_err(|cause| {
+        let mut preserved = Vec::new();
+        let unit_owned = spec
+            .unit_edit_index
+            .and_then(|idx| edits.get(idx))
+            .is_some_and(|edit| {
+                edit.revalidate(if edit.is_changed() {
+                    edit.published_identity()
+                } else {
+                    edit.original_identity()
+                })
+                .is_ok()
+            });
+        let mut rollback_complete = !service_started
+            || unit_owned
+                && require_service(
+                    &paths.systemctl,
+                    &["disable", "--now", "evertraced.service"],
+                )
+                .is_ok();
+        if !rollback_complete {
+            preserved.push(paths.unit.clone());
+        }
+        for edit in edits.iter().rev() {
+            if edit.rollback().is_err() {
+                rollback_complete = false;
+                preserved.push(edit.path().to_path_buf());
+            }
+            preserved.extend(edit.temporary().map(Path::to_path_buf));
+            if let Some(backup) = edit.backup()
+                && backup.exists()
+            {
+                preserved.push(backup.to_path_buf());
+            }
+        }
+        if service_attempted && unit_owned && rollback_complete {
+            if require_service(&paths.systemctl, &["daemon-reload"]).is_err() {
+                preserved.push(paths.unit.clone());
+            }
+            if let Some((enabled, active)) = previous_service {
+                for action in [
+                    if enabled { "enable" } else { "disable" },
+                    if active { "start" } else { "stop" },
+                ] {
+                    if require_service(&paths.systemctl, &[action, "evertraced.service"]).is_err() {
+                        preserved.push(paths.unit.clone());
+                    }
+                }
+            }
+        } else if service_attempted {
+            preserved.push(paths.unit.clone());
+        }
+        ManagedInstallError {
+            stage,
+            cause,
+            preserved,
+        }
+    })
+}
+
 fn managed_install_inner(
     paths: &ManagedInstallPaths,
     config_bytes: &[u8],
@@ -1079,11 +1231,8 @@ fn managed_install_inner(
 ) -> Result<ManagedInstallResult, ManagedInstallError> {
     let mut edits: Vec<InstallFile> = Vec::new();
     let mut unit_edit_index: Option<usize> = None;
-    let mut service_started = false;
-    let mut service_attempted = false;
-    let mut previous_service = None;
     let mut stage = "host probe";
-    let result = (|| {
+    let prepared = (|| {
         if manage_service
             && paths.unit.file_name().and_then(|name| name.to_str()) != Some("evertraced.service")
         {
@@ -1203,134 +1352,26 @@ fn managed_install_inner(
             unit_edit_index = Some(edits.len());
             edits.push(unit);
         }
-        stage = "service probe";
-        let service_available = if manage_service {
-            probe_user_service(
-                &paths.systemctl,
-                &paths.unit,
-                unit_exists,
-                &mut previous_service,
-            )?
-        } else {
-            false
-        };
-        if !uninstall {
-            stage = "package assets";
-            package_metadata(&paths.cli)?;
-            package_metadata(&paths.mcp)?;
-            package_metadata(&paths.daemon)?;
-            package_metadata(&paths.hook)?;
-            ensure_install_parent(&paths.data_root)?;
-            stage = "runtime preparation";
-            ensure_runtime()?;
-        }
-        if manage_service && service_available && uninstall && unit_exists {
-            stage = "service removal";
-            for edit in &edits {
-                edit.revalidate(edit.original.as_ref().map(|(id, _)| id))?;
-            }
-            service_attempted = true;
-            require_service(
-                &paths.systemctl,
-                &["disable", "--now", "evertraced.service"],
-            )?;
-        }
-        stage = "configuration publication";
-        for edit in &mut edits {
-            edit.publish()?;
-        }
-        stage = "service publication";
-        if manage_service
-            && service_available
-            && (uninstall && unit_exists || !uninstall && !unit_exists)
-        {
-            for edit in &edits {
-                let expected =
-                    if edit.original.as_ref().map(|(_, bytes)| bytes) == edit.desired.as_ref() {
-                        edit.original.as_ref().map(|(id, _)| id)
-                    } else {
-                        edit.published.as_ref()
-                    };
-                edit.revalidate(expected)?;
-            }
-            service_attempted = true;
-            require_service(&paths.systemctl, &["daemon-reload"])?;
-            if !uninstall {
-                service_started = true;
-                require_service(&paths.systemctl, &["enable", "--now", "evertraced.service"])?;
-            }
-        }
-        Ok(ManagedInstallResult {
-            service_available,
-            backups: edits
-                .iter()
-                .filter_map(|edit| edit.backup.clone())
-                .collect(),
-            manual_command: format!(
-                "{} --config {}",
-                shell_path(&paths.daemon)?,
-                shell_path(&paths.config)?
-            ),
-            host_hooks_enabled,
-        })
+        Ok((host_hooks_enabled, unit_exists))
     })();
-    result.map_err(|cause| {
-        let mut preserved = Vec::new();
-        let unit_owned = unit_edit_index
-            .and_then(|idx| edits.get(idx))
-            .is_some_and(|edit| {
-                edit.revalidate(if edit.changed {
-                    edit.published.as_ref()
-                } else {
-                    edit.original.as_ref().map(|(id, _)| id)
-                })
-                .is_ok()
-            });
-        let mut rollback_complete = !service_started
-            || unit_owned
-                && require_service(
-                    &paths.systemctl,
-                    &["disable", "--now", "evertraced.service"],
-                )
-                .is_ok();
-        if !rollback_complete {
-            preserved.push(paths.unit.clone());
-        }
-        for edit in edits.iter().rev() {
-            if edit.rollback().is_err() {
-                rollback_complete = false;
-                preserved.push(edit.path.clone());
-            }
-            preserved.extend(edit.temporary.clone());
-            if let Some(backup) = &edit.backup
-                && backup.exists()
-            {
-                preserved.push(backup.clone());
-            }
-        }
-        if service_attempted && unit_owned && rollback_complete {
-            if require_service(&paths.systemctl, &["daemon-reload"]).is_err() {
-                preserved.push(paths.unit.clone());
-            }
-            if let Some((enabled, active)) = previous_service {
-                for action in [
-                    if enabled { "enable" } else { "disable" },
-                    if active { "start" } else { "stop" },
-                ] {
-                    if require_service(&paths.systemctl, &[action, "evertraced.service"]).is_err() {
-                        preserved.push(paths.unit.clone());
-                    }
-                }
-            }
-        } else if service_attempted {
-            preserved.push(paths.unit.clone());
-        }
-        ManagedInstallError {
-            stage,
-            cause,
-            preserved,
-        }
-    })
+    let (host_hooks_enabled, unit_exists) = prepared.map_err(|cause| ManagedInstallError {
+        stage,
+        cause,
+        preserved: Vec::new(),
+    })?;
+    execute_managed_transaction(
+        ManagedTransactionSpec {
+            paths,
+            uninstall,
+            manage_service,
+            host_hooks_enabled,
+            unit_edit_index,
+            unit_exists,
+        },
+        &mut edits,
+        ensure_runtime,
+        || {},
+    )
 }
 
 pub fn current_uid() -> Result<u32, InstallError> {

@@ -1707,26 +1707,27 @@ fn load_pi_fork_prefix_state(
     })
 }
 
-fn scan_pi_parent_entry_ids(
+fn scan_pi_body_lines(
     root: &ConfinedRoot,
-    parent_rel: &Path,
-    parent_identity: ConfinedFileIdentity,
+    rel: &Path,
+    identity: ConfinedFileIdentity,
+    limit_offset: u64,
     deadline: Instant,
-) -> Option<HashSet<String>> {
-    let mut ids = HashSet::new();
+    mut on_body_line: impl FnMut(&[u8]) -> bool,
+) -> Option<bool> {
     let mut cursor = 0_u64;
     let mut pending = Vec::new();
     let mut seen_header = false;
     let mut read_total = 0_usize;
-    while cursor < parent_identity.size {
+    while cursor < limit_offset {
         if Instant::now() >= deadline || read_total >= MAX_FORK_PARENT_SCAN_BYTES {
             return None;
         }
         let max_len = CHUNK_BYTES
             .min(MAX_FORK_PARENT_SCAN_BYTES - read_total)
-            .min(usize::try_from(parent_identity.size - cursor).ok()?);
+            .min(usize::try_from(limit_offset - cursor).ok()?);
         let chunk = root
-            .read_range(parent_rel, parent_identity, cursor, max_len, deadline)
+            .read_range(rel, identity, cursor, max_len, deadline)
             .ok()?;
         if chunk.bytes.is_empty() {
             return None;
@@ -1742,13 +1743,8 @@ fn scan_pi_parent_entry_ids(
             }
             if !seen_header {
                 seen_header = true;
-            } else if let Some(entry_id) =
-                evertrace_pi::session_import::extract_entry_id(&pending[used..end])
-            {
-                ids.insert(entry_id);
-                if ids.len() > MAX_FORK_PARENT_ENTRY_IDS {
-                    return None;
-                }
+            } else if !on_body_line(&pending[used..end]) {
+                return None;
             }
             used = end + 1;
         }
@@ -1757,6 +1753,32 @@ fn scan_pi_parent_entry_ids(
             return None;
         }
     }
+    Some(seen_header && pending.is_empty())
+}
+
+fn scan_pi_parent_entry_ids(
+    root: &ConfinedRoot,
+    parent_rel: &Path,
+    parent_identity: ConfinedFileIdentity,
+    deadline: Instant,
+) -> Option<HashSet<String>> {
+    let mut ids = HashSet::new();
+    scan_pi_body_lines(
+        root,
+        parent_rel,
+        parent_identity,
+        parent_identity.size,
+        deadline,
+        |line| {
+            if let Some(entry_id) = evertrace_pi::session_import::extract_entry_id(line) {
+                ids.insert(entry_id);
+                if ids.len() > MAX_FORK_PARENT_ENTRY_IDS {
+                    return false;
+                }
+            }
+            true
+        },
+    )?;
     root.revalidate_file(parent_rel, parent_identity).ok()?;
     Some(ids)
 }
@@ -1769,50 +1791,11 @@ fn pi_prefix_matches_parent(
     parent_ids: &HashSet<String>,
     deadline: Instant,
 ) -> bool {
-    let mut cursor = 0_u64;
-    let mut pending = Vec::new();
-    let mut seen_header = false;
-    let mut read_total = 0_usize;
-    while cursor < offset {
-        if Instant::now() >= deadline || read_total >= MAX_FORK_PARENT_SCAN_BYTES {
-            return false;
-        }
-        let Ok(remaining) = usize::try_from(offset - cursor) else {
-            return false;
-        };
-        let max_len = CHUNK_BYTES
-            .min(MAX_FORK_PARENT_SCAN_BYTES - read_total)
-            .min(remaining);
-        let Ok(chunk) = root.read_range(relative, identity, cursor, max_len, deadline) else {
-            return false;
-        };
-        if chunk.bytes.is_empty() {
-            return false;
-        }
-        read_total += chunk.bytes.len();
-        pending.extend_from_slice(&chunk.bytes);
-        cursor = chunk.next_offset;
-        let mut used = 0_usize;
-        while let Some(pos) = pending[used..].iter().position(|byte| *byte == b'\n') {
-            let end = used + pos;
-            if end - used > MAX_RECORD_BYTES {
-                return false;
-            }
-            if !seen_header {
-                seen_header = true;
-            } else if !evertrace_pi::session_import::extract_entry_id(&pending[used..end])
-                .is_some_and(|id| parent_ids.contains(&id))
-            {
-                return false;
-            }
-            used = end + 1;
-        }
-        pending.drain(..used);
-        if pending.len() > MAX_RECORD_BYTES {
-            return false;
-        }
-    }
-    seen_header && pending.is_empty()
+    scan_pi_body_lines(root, relative, identity, offset, deadline, |line| {
+        evertrace_pi::session_import::extract_entry_id(line)
+            .is_some_and(|id| parent_ids.contains(&id))
+    })
+    .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]

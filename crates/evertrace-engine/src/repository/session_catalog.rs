@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use evertrace_capture::{ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
+use evertrace_capture::{ConfinedFile, ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
 use evertrace_codex::{
-    CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, SessionCatalogRootKind,
+    CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, NativeHostKind, SessionCatalogRootKind,
     SessionCatalogRootResult, SessionCatalogRootState,
     policy::{RepositoryTrustResult, RepositoryTrustState, parse_repository_trust},
     qualify_requested_session_root,
@@ -300,7 +300,10 @@ pub(crate) fn read_report_path_trust_before(
         canonical_repository_path: None,
         evidence_refs: Vec::new(),
     };
-    let codex_trust = if let Some(host) = report.inventory_host() {
+    let inventory_host = report.inventory_host();
+    let codex_trust = if let Some(host) =
+        inventory_host.filter(|host| host.host_kind == NativeHostKind::Codex)
+    {
         Some(read_repository_trust_at(
             &host.config_root,
             repository_path,
@@ -310,8 +313,18 @@ pub(crate) fn read_report_path_trust_before(
         qualified_adapter_root(report, SessionCatalogRootKind::CodexSessions)
             .map(|adapter_root| read_repository_trust_at(&adapter_root, repository_path, deadline))
     };
-    let pi_trust = qualified_adapter_root(report, SessionCatalogRootKind::PiSessions)
-        .map(|adapter_root| read_pi_repository_trust_at(&adapter_root, repository_path, deadline));
+    let pi_trust =
+        if let Some(host) = inventory_host.filter(|host| host.host_kind == NativeHostKind::Pi) {
+            Some(read_pi_repository_trust_at(
+                &host.config_root,
+                repository_path,
+                deadline,
+            ))
+        } else {
+            qualified_adapter_root(report, SessionCatalogRootKind::PiSessions).map(|adapter_root| {
+                read_pi_repository_trust_at(&adapter_root, repository_path, deadline)
+            })
+        };
     match (codex_trust, pi_trust) {
         (None, None) => unknown(),
         (Some(result), None) | (None, Some(result)) => result,
@@ -379,52 +392,60 @@ fn combine_repository_trust(
     }
 }
 
+fn read_confined_owner_file(
+    adapter_root: &Path,
+    file_name: &str,
+    deadline: Instant,
+) -> Option<ConfinedFile> {
+    let confined = ConfinedRoot::open_external_source(adapter_root).ok()?;
+    let file = confined
+        .read(
+            Path::new(file_name),
+            ConfinedReadLimits {
+                single_file_remaining: 256 * 1024,
+                untracked_total_remaining: 256 * 1024,
+                bundle_remaining: 256 * 1024,
+                deadline,
+            },
+        )
+        .ok()?;
+    let metadata = std::fs::symlink_metadata(adapter_root.join(file_name)).ok()?;
+    let process = std::fs::metadata("/proc/self").ok()?;
+    if !metadata.file_type().is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != process.uid()
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.dev() != file.identity.device
+        || metadata.ino() != file.identity.inode
+        || metadata.size() != file.identity.size
+        || confined.revalidate().is_err()
+    {
+        return None;
+    }
+    Some(file)
+}
+
+fn unknown_repository_trust() -> RepositoryTrustResult {
+    RepositoryTrustResult {
+        state: RepositoryTrustState::Unknown,
+        canonical_repository_path: None,
+        evidence_refs: Vec::new(),
+    }
+}
+
 pub(super) fn read_repository_trust_at(
     adapter_root: &Path,
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
-    let unknown = || RepositoryTrustResult {
-        state: RepositoryTrustState::Unknown,
-        canonical_repository_path: None,
-        evidence_refs: Vec::new(),
-    };
     let Some(path) = repository_path else {
-        return unknown();
+        return unknown_repository_trust();
     };
-    let Ok(confined) = ConfinedRoot::open_external_source(adapter_root) else {
-        return unknown();
+    let Some(config) = read_confined_owner_file(adapter_root, "config.toml", deadline) else {
+        return unknown_repository_trust();
     };
-    let Ok(config) = confined.read(
-        Path::new("config.toml"),
-        ConfinedReadLimits {
-            single_file_remaining: 256 * 1024,
-            untracked_total_remaining: 256 * 1024,
-            bundle_remaining: 256 * 1024,
-            deadline,
-        },
-    ) else {
-        return unknown();
-    };
-    let Ok(metadata) = std::fs::symlink_metadata(adapter_root.join("config.toml")) else {
-        return unknown();
-    };
-    let Ok(process) = std::fs::metadata("/proc/self") else {
-        return unknown();
-    };
-    if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != process.uid()
-        || metadata.permissions().mode() & 0o022 != 0
-        || metadata.dev() != config.identity.device
-        || metadata.ino() != config.identity.inode
-        || metadata.size() != config.identity.size
-        || confined.revalidate().is_err()
-    {
-        return unknown();
-    }
     let Ok(state) = parse_repository_trust(&config.bytes, path) else {
-        return unknown();
+        return unknown_repository_trust();
     };
     RepositoryTrustResult {
         state,
@@ -441,50 +462,17 @@ fn read_pi_repository_trust_at(
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
-    let unknown = || RepositoryTrustResult {
-        state: RepositoryTrustState::Unknown,
-        canonical_repository_path: None,
-        evidence_refs: Vec::new(),
-    };
     let Some(path) = repository_path else {
-        return unknown();
+        return unknown_repository_trust();
     };
-    let Ok(confined) = ConfinedRoot::open_external_source(adapter_root) else {
-        return unknown();
+    let Some(config) = read_confined_owner_file(adapter_root, "trust.json", deadline) else {
+        return unknown_repository_trust();
     };
-    let Ok(config) = confined.read(
-        Path::new("trust.json"),
-        ConfinedReadLimits {
-            single_file_remaining: 256 * 1024,
-            untracked_total_remaining: 256 * 1024,
-            bundle_remaining: 256 * 1024,
-            deadline,
-        },
-    ) else {
-        return unknown();
-    };
-    let Ok(metadata) = std::fs::symlink_metadata(adapter_root.join("trust.json")) else {
-        return unknown();
-    };
-    let Ok(process) = std::fs::metadata("/proc/self") else {
-        return unknown();
-    };
-    if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != process.uid()
-        || metadata.permissions().mode() & 0o022 != 0
-        || metadata.dev() != config.identity.device
-        || metadata.ino() != config.identity.inode
-        || metadata.size() != config.identity.size
-        || confined.revalidate().is_err()
-    {
-        return unknown();
-    }
     let Ok(store) = PiTrustStore::parse(&config.bytes) else {
-        return unknown();
+        return unknown_repository_trust();
     };
     let Ok(evidence) = store.lookup(Path::new(path)) else {
-        return unknown();
+        return unknown_repository_trust();
     };
     let state = match evidence.decision {
         PiTrustDecision::ExplicitTrue => RepositoryTrustState::Trusted,
@@ -511,4 +499,56 @@ fn session_path_kind(
         return Ok((SessionCatalogRootKind::PiSessions, root, relative));
     }
     Err(SessionCatalogObservationError::UnsupportedLayout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn pi_inventory_host_routes_trust_to_trust_json_without_codex_config() {
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-session-catalog-pi-trust-{}",
+            evertrace_domain::ids::JobId::new_v7()
+        ));
+        let agent = root.join("pi-agent");
+        let repo = root.join("repo");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        for dir in [&root, &agent, &repo] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let trust_json = agent.join("trust.json");
+        fs::write(
+            &trust_json,
+            format!("{{\"{}\": true}}\n", repo.to_string_lossy()),
+        )
+        .unwrap();
+        fs::set_permissions(&trust_json, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = CodexCapabilities::unobserved("pi-test")
+            .with_inventory_host(evertrace_codex::inventory::InventoryHostObservation {
+                host_kind: NativeHostKind::Pi,
+                home: root.clone(),
+                config_root: agent.clone(),
+                cwd: repo.clone(),
+                profile: None,
+                selections_observed: true,
+            })
+            .unwrap();
+        let trust = read_report_path_trust_before(
+            &report,
+            repo.to_str(),
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(trust.state, RepositoryTrustState::Trusted);
+        assert!(
+            trust
+                .evidence_refs
+                .iter()
+                .any(|r| r.starts_with("pi_trust:"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

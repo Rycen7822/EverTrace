@@ -589,16 +589,22 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
     // Wait for mock daemon to exit so socket is now unreachable.
     server.join().unwrap();
 
-    // Complex shell ($var, pipe) stays Unknown -> no barrier RPC, no false block.
-    assert!(invoke_bash("call_3", "git reset --hard && echo $VAR").is_empty());
+    // Complex shell ($var, leading complex segment, pipe) stays Unknown -> no barrier RPC, no false block.
+    assert!(invoke_bash("call_3", "rm -rf $VAR").is_empty());
+    assert!(invoke_bash("call_3b", "echo $VAR && git reset --hard").is_empty());
     assert!(invoke_bash("call_4", "cat a | rm tracked.txt").is_empty());
 
-    // Matched destructive command when daemon is unreachable -> fail-closed deny output.
-    let offline_out = invoke_bash("call_5", "rm tracked.txt && cargo test");
-    assert!(
-        offline_out.contains("\"permissionDecision\":\"deny\""),
-        "expected fail-closed deny when daemon unreachable, got: {offline_out}"
-    );
+    // Matched destructive command (incl. trailing pipe/var after matched segment) when daemon is unreachable -> fail-closed deny.
+    for (id, cmd) in [
+        ("call_5", "rm tracked.txt && cargo test"),
+        ("call_6", "git reset --hard && cargo test 2>&1 | tail -n 20"),
+    ] {
+        let offline_out = invoke_bash(id, cmd);
+        assert!(
+            offline_out.contains("\"permissionDecision\":\"deny\""),
+            "expected fail-closed deny for `{cmd}` when daemon unreachable, got: {offline_out}"
+        );
+    }
 
     fs::remove_dir_all(root).unwrap();
 }

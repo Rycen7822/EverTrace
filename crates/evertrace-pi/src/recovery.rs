@@ -10,6 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use crate::normalize_absolute_path as normalize_absolute;
 pub use evertrace_codex::recovery::{DestructiveClassification, ProtectedPath, ProtectedPathKind};
 use evertrace_codex::recovery::{DestructiveCommandInput, classify_destructive_command};
 use evertrace_domain::repository::{
@@ -118,6 +119,14 @@ pub fn classify_pi_bash_command(input: &PiBashCommandInput) -> DestructiveClassi
         return unknown(fp, "ambiguous_worktree");
     }
     let segments = split_bash_chain(&input.command, &input.cwd);
+    classify_segments(fp, segments, input)
+}
+
+fn classify_segments(
+    fp: String,
+    segments: Vec<BashChainSegment>,
+    input: &PiBashCommandInput,
+) -> DestructiveClassification {
     if segments.is_empty() {
         return unsupported(fp, "empty_command");
     }
@@ -127,7 +136,15 @@ pub fn classify_pi_bash_command(input: &PiBashCommandInput) -> DestructiveClassi
 
     for segment in segments {
         let result = match segment {
-            BashChainSegment::ComplexShell { reason } => return unknown(fp, reason),
+            BashChainSegment::ComplexShell { reason } => {
+                // Preserve already-matched earlier destructive segments rather than dropping backup
+                // snapshots on chains like `git reset --hard && cargo test 2>&1 | tail -n 20`.
+                return if matched_hits.is_empty() {
+                    unknown(fp, reason)
+                } else {
+                    merge_matched_hits(fp, matched_hits)
+                };
+            }
             BashChainSegment::Command {
                 program,
                 args,
@@ -136,7 +153,13 @@ pub fn classify_pi_bash_command(input: &PiBashCommandInput) -> DestructiveClassi
             } => classify_segment(program, args, effective_cwd, cwd_known, input),
         };
         match result.detection_status {
-            DestructiveDetectionStatus::Unknown => return unknown(fp, result.reason_code),
+            DestructiveDetectionStatus::Unknown => {
+                return if matched_hits.is_empty() {
+                    unknown(fp, result.reason_code)
+                } else {
+                    merge_matched_hits(fp, matched_hits)
+                };
+            }
             DestructiveDetectionStatus::Matched => matched_hits.push(result),
             DestructiveDetectionStatus::Unsupported => {
                 last_unsupported_reason = result.reason_code;
@@ -208,13 +231,15 @@ pub fn classify_pi_bash_pretool_candidate(
         }
     }
 
-    classify_pi_bash_command(&PiBashCommandInput {
+    let input = PiBashCommandInput {
         command,
         cwd: norm_cwd.clone(),
         worktree_root: norm_cwd,
         known_worktree_roots,
         protected_paths,
-    })
+    };
+    let chain_fp = chain_fingerprint(&input.command, &input.cwd);
+    classify_segments(chain_fp, segments, &input)
 }
 
 fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
@@ -519,34 +544,56 @@ enum RawSegment {
     Complex(&'static str),
 }
 
+#[derive(Default)]
+struct ChainLexer {
+    segments: Vec<RawSegment>,
+    tokens: Vec<LexToken>,
+    current: String,
+    in_token: bool,
+    unquoted_eq: bool,
+    has_unquoted_tilde: bool,
+    segment_complex: Option<&'static str>,
+    expect_segment: bool,
+}
+
+impl ChainLexer {
+    fn flush_token(&mut self) {
+        if self.in_token {
+            self.tokens.push(LexToken {
+                text: std::mem::take(&mut self.current),
+                unquoted_eq: self.unquoted_eq,
+                has_unquoted_tilde: self.has_unquoted_tilde,
+            });
+            self.in_token = false;
+            self.unquoted_eq = false;
+            self.has_unquoted_tilde = false;
+        }
+    }
+
+    fn finish_segment(&mut self, require_non_empty: bool) {
+        self.flush_token();
+        if let Some(reason) = self.segment_complex.take() {
+            self.segments.push(RawSegment::Complex(reason));
+            self.tokens.clear();
+        } else if !self.tokens.is_empty() {
+            self.segments
+                .push(RawSegment::Tokens(std::mem::take(&mut self.tokens)));
+        } else if require_non_empty || self.expect_segment || self.segments.is_empty() {
+            self.segments.push(RawSegment::Complex("complex_shell"));
+        }
+    }
+
+    fn abort_complex(mut self, reason: &'static str) -> Vec<RawSegment> {
+        self.segment_complex = Some(reason);
+        self.finish_segment(false);
+        self.segments
+    }
+}
+
 fn lex_raw_segments(command: &str) -> Vec<RawSegment> {
     let bytes = command.as_bytes();
     let mut i = 0usize;
-    let mut segments = Vec::new();
-    let mut tokens: Vec<LexToken> = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut unquoted_eq = false;
-    let mut has_unquoted_tilde = false;
-    let mut segment_complex: Option<&'static str> = None;
-    let mut expect_segment = false;
-
-    let flush_token = |tokens: &mut Vec<LexToken>,
-                       current: &mut String,
-                       in_token: &mut bool,
-                       unquoted_eq: &mut bool,
-                       has_unquoted_tilde: &mut bool| {
-        if *in_token {
-            tokens.push(LexToken {
-                text: std::mem::take(current),
-                unquoted_eq: *unquoted_eq,
-                has_unquoted_tilde: *has_unquoted_tilde,
-            });
-            *in_token = false;
-            *unquoted_eq = false;
-            *has_unquoted_tilde = false;
-        }
-    };
+    let mut lx = ChainLexer::default();
 
     while i < bytes.len() {
         let ch = command[i..].chars().next().expect("valid utf-8 boundary");
@@ -554,71 +601,31 @@ fn lex_raw_segments(command: &str) -> Vec<RawSegment> {
 
         match ch {
             ' ' | '\t' => {
-                flush_token(
-                    &mut tokens,
-                    &mut current,
-                    &mut in_token,
-                    &mut unquoted_eq,
-                    &mut has_unquoted_tilde,
-                );
+                lx.flush_token();
                 i += len;
             }
-            '\n' | '\r' => {
-                return vec![RawSegment::Complex("complex_shell")];
-            }
+            '\n' | '\r' => return lx.abort_complex("complex_shell"),
             ';' => {
-                flush_token(
-                    &mut tokens,
-                    &mut current,
-                    &mut in_token,
-                    &mut unquoted_eq,
-                    &mut has_unquoted_tilde,
-                );
                 if bytes.get(i + 1) == Some(&b';') {
                     return vec![RawSegment::Complex("complex_shell")];
                 }
-                if let Some(reason) = segment_complex.take() {
-                    segments.push(RawSegment::Complex(reason));
-                    tokens.clear();
-                } else if tokens.is_empty() && expect_segment {
-                    segments.push(RawSegment::Complex("complex_shell"));
-                } else if !tokens.is_empty() {
-                    segments.push(RawSegment::Tokens(std::mem::take(&mut tokens)));
-                } else if segments.is_empty() {
-                    segments.push(RawSegment::Complex("complex_shell"));
-                }
-                expect_segment = false;
+                lx.finish_segment(false);
+                lx.expect_segment = false;
                 i += 1;
             }
             '&' => {
-                flush_token(
-                    &mut tokens,
-                    &mut current,
-                    &mut in_token,
-                    &mut unquoted_eq,
-                    &mut has_unquoted_tilde,
-                );
                 if bytes.get(i + 1) != Some(&b'&') || bytes.get(i + 2) == Some(&b'&') {
-                    return vec![RawSegment::Complex("complex_shell")];
+                    return lx.abort_complex("complex_shell");
                 }
-                if let Some(reason) = segment_complex.take() {
-                    segments.push(RawSegment::Complex(reason));
-                    tokens.clear();
-                } else if tokens.is_empty() {
-                    segments.push(RawSegment::Complex("complex_shell"));
-                } else {
-                    segments.push(RawSegment::Tokens(std::mem::take(&mut tokens)));
-                }
-                expect_segment = true;
+                lx.finish_segment(true);
+                lx.expect_segment = true;
                 i += 2;
             }
             '|' | '>' | '<' | '(' | ')' | '{' | '}' | '$' | '`' | '*' | '?' | '[' | ']' => {
-                segment_complex = Some("complex_shell");
+                lx.segment_complex = Some("complex_shell");
                 i += len;
             }
-            '#' if !in_token => {
-                return vec![RawSegment::Complex("complex_shell")];
-            }
+            '#' if !lx.in_token => return lx.abort_complex("complex_shell"),
             '\\' => {
                 i += 1;
                 let Some(next) = command[i..].chars().next() else {
@@ -627,12 +634,12 @@ fn lex_raw_segments(command: &str) -> Vec<RawSegment> {
                 if matches!(next, '\n' | '\r') {
                     return vec![RawSegment::Complex("complex_shell")];
                 }
-                in_token = true;
-                current.push(next);
+                lx.in_token = true;
+                lx.current.push(next);
                 i += next.len_utf8();
             }
             '\'' => {
-                in_token = true;
+                lx.in_token = true;
                 i += 1;
                 let mut closed = false;
                 while i < bytes.len() {
@@ -645,14 +652,14 @@ fn lex_raw_segments(command: &str) -> Vec<RawSegment> {
                     if matches!(qch, '\n' | '\r') {
                         return vec![RawSegment::Complex("complex_shell")];
                     }
-                    current.push(qch);
+                    lx.current.push(qch);
                 }
                 if !closed {
                     return vec![RawSegment::Complex("unclosed_quote")];
                 }
             }
             '"' => {
-                in_token = true;
+                lx.in_token = true;
                 i += 1;
                 let mut closed = false;
                 while i < bytes.len() {
@@ -663,26 +670,24 @@ fn lex_raw_segments(command: &str) -> Vec<RawSegment> {
                             closed = true;
                             break;
                         }
-                        '$' | '`' | '\n' | '\r' => {
-                            segment_complex = Some("complex_shell");
-                        }
+                        '$' | '`' | '\n' | '\r' => lx.segment_complex = Some("complex_shell"),
                         '\\' => {
                             let Some(esc) = command[i..].chars().next() else {
                                 return vec![RawSegment::Complex("unclosed_quote")];
                             };
                             i += esc.len_utf8();
                             match esc {
-                                '"' | '\\' => current.push(esc),
+                                '"' | '\\' => lx.current.push(esc),
                                 '$' | '`' | '\n' | '\r' => {
-                                    segment_complex = Some("complex_shell");
+                                    lx.segment_complex = Some("complex_shell");
                                 }
                                 other => {
-                                    current.push('\\');
-                                    current.push(other);
+                                    lx.current.push('\\');
+                                    lx.current.push(other);
                                 }
                             }
                         }
-                        other => current.push(other),
+                        other => lx.current.push(other),
                     }
                 }
                 if !closed {
@@ -690,34 +695,28 @@ fn lex_raw_segments(command: &str) -> Vec<RawSegment> {
                 }
             }
             other => {
-                if !in_token && other == '~' {
-                    has_unquoted_tilde = true;
+                if !lx.in_token && other == '~' {
+                    lx.has_unquoted_tilde = true;
                 }
                 if other == '=' {
-                    unquoted_eq = true;
+                    lx.unquoted_eq = true;
                 }
-                in_token = true;
-                current.push(other);
+                lx.in_token = true;
+                lx.current.push(other);
                 i += len;
             }
         }
     }
 
-    flush_token(
-        &mut tokens,
-        &mut current,
-        &mut in_token,
-        &mut unquoted_eq,
-        &mut has_unquoted_tilde,
-    );
-    if let Some(reason) = segment_complex {
-        segments.push(RawSegment::Complex(reason));
-    } else if !tokens.is_empty() {
-        segments.push(RawSegment::Tokens(tokens));
-    } else if expect_segment {
-        segments.push(RawSegment::Complex("complex_shell"));
+    lx.flush_token();
+    if let Some(reason) = lx.segment_complex {
+        lx.segments.push(RawSegment::Complex(reason));
+    } else if !lx.tokens.is_empty() {
+        lx.segments.push(RawSegment::Tokens(lx.tokens));
+    } else if lx.expect_segment {
+        lx.segments.push(RawSegment::Complex("complex_shell"));
     }
-    segments
+    lx.segments
 }
 
 fn is_env_assignment(word: &str, unquoted_eq: bool) -> bool {
@@ -782,24 +781,6 @@ fn resolve_path(cwd: &Path, path: &Path) -> Option<PathBuf> {
     } else {
         normalize_absolute(&cwd.join(path))
     }
-}
-
-fn normalize_absolute(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut output = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
-                output.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir if output.pop() => {}
-            Component::ParentDir => return None,
-        }
-    }
-    Some(output)
 }
 
 fn chain_fingerprint(command: &str, cwd: &Path) -> String {
@@ -1001,6 +982,34 @@ mod tests {
                 "expected Unknown for `{cmd}`, got {res:?}"
             );
         }
+
+        // Trailing complex shell after an already-matched destructive segment must still snapshot.
+        let trailing_pipe = classify("git reset --hard && cargo test 2>&1 | tail -n 20", vec![]);
+        assert_eq!(
+            trailing_pipe.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            trailing_pipe.destructive_class,
+            Some(DestructiveClass::GitResetHard)
+        );
+        let trailing_var = classify(
+            "rm -rf src && echo $STATUS",
+            vec![tracked("/repo/src/lib.rs")],
+        );
+        assert_eq!(
+            trailing_var.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            trailing_var.target_paths,
+            vec![PathBuf::from("/repo/src/lib.rs")]
+        );
+        // Leading complex shell before destructive command stays Unknown (cwd/effect unknown).
+        assert_eq!(
+            classify("echo $STATUS && git reset --hard", vec![]).detection_status,
+            DestructiveDetectionStatus::Unknown
+        );
     }
 
     #[test]

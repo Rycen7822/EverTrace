@@ -26,3 +26,22 @@ pub const PI_MCP_SERVER_DESCRIPTION: &str = concat!(
 pub use capabilities::{
     PiHostProbe, default_pi_agent_dir, inventory_profile_version, probe_pi_host, valid_pi_version,
 };
+
+pub(crate) fn normalize_absolute_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir if out.pop() => {}
+            Component::ParentDir => return None,
+        }
+    }
+    Some(out)
+}

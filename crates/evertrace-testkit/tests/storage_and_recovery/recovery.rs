@@ -2890,10 +2890,11 @@ async fn pi_bash_recovery_barrier_captures_single_and_chained_and_rejects_comple
         DestructiveClass::TrackedFileRemove
     );
 
-    // 4. Complex shell ($var, pipe) classifies Unknown and is rejected NotAdmitted by daemon.
+    // 4. Complex shell ($var / dynamic cd / pipe) classifies Unknown and is rejected NotAdmitted by daemon.
     for (seq, complex_cmd) in [
-        (4_u64, "cd sub && git reset --hard && echo $VAR"),
+        (4_u64, "cd $DIR && git reset --hard"),
         (5_u64, "cat sub/tracked.txt | git reset --hard"),
+        (6_u64, "rm -rf $TARGET"),
     ] {
         let (req, input) = make_pi_input(seq, complex_cmd, false);
         let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();

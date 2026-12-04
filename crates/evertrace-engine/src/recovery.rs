@@ -682,43 +682,11 @@ impl HostCanaryService {
         result
     }
 
-    async fn run_local_hook_smoke(
+    fn prepare_smoke_snapshot(
         &self,
-        identity: &CanaryIdentity,
-        directory: &std::path::Path,
-        nonce: &str,
-        timeout: std::time::Duration,
-    ) -> Result<bool, HostCanaryStatus> {
-        use std::{
-            io::Write,
-            os::unix::fs::DirBuilderExt,
-            process::{Command, Stdio},
-            time::{Duration, Instant},
-        };
-        struct ChildKillOnDrop(Option<std::process::Child>);
-        impl Drop for ChildKillOnDrop {
-            fn drop(&mut self) {
-                if let Some(mut child) = self.0.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
-        let smoke_data = directory.join("data");
-        if std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&smoke_data)
-            .is_err()
-            || std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(smoke_data.join("runtime"))
-                .is_err()
-            || evertrace_capture::DeviceKeyStore::new(smoke_data.join("keys"))
-                .load_or_create()
-                .is_err()
-        {
-            return Err(HostCanaryStatus::Unavailable);
-        }
+        smoke_data: &std::path::Path,
+        generation: u64,
+    ) -> Result<(std::path::PathBuf, evertrace_capture::SpoolLimits), HostCanaryStatus> {
         let limits = evertrace_capture::SpoolLimits {
             high_watermark_bytes: 1 << 20,
             low_watermark_bytes: 512 << 10,
@@ -726,8 +694,8 @@ impl HostCanaryService {
             emergency_slots: 1,
         };
         let Ok(snapshot) = evertrace_capture::RuntimeSnapshot::for_data_dir(
-            &smoke_data,
-            identity.generation,
+            smoke_data,
+            generation,
             limits,
             evertrace_capture::RecoverySnapshotSettings {
                 gate: evertrace_capture::RecoveryGateMode::Disabled,
@@ -744,10 +712,38 @@ impl HostCanaryService {
         ) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let snapshot_path = evertrace_capture::RuntimeSnapshot::snapshot_path(&smoke_data);
+        let snapshot_path = evertrace_capture::RuntimeSnapshot::snapshot_path(smoke_data);
         if snapshot.publish(&snapshot_path).is_err() {
             return Err(HostCanaryStatus::Unavailable);
         }
+        Ok((snapshot_path, limits))
+    }
+
+    async fn run_local_hook_smoke(
+        &self,
+        identity: &CanaryIdentity,
+        directory: &std::path::Path,
+        nonce: &str,
+        timeout: std::time::Duration,
+    ) -> Result<bool, HostCanaryStatus> {
+        use std::{os::unix::fs::DirBuilderExt, time::Instant};
+        let smoke_data = directory.join("data");
+        if std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&smoke_data)
+            .is_err()
+            || std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(smoke_data.join("runtime"))
+                .is_err()
+            || evertrace_capture::DeviceKeyStore::new(smoke_data.join("keys"))
+                .load_or_create()
+                .is_err()
+        {
+            return Err(HostCanaryStatus::Unavailable);
+        }
+        let (snapshot_path, limits) =
+            self.prepare_smoke_snapshot(&smoke_data, identity.generation)?;
         let Ok(payload) = serde_json::to_vec(&evertrace_codex::binding::NativeToolUse {
             host_kind: evertrace_codex::binding::NativeHostKind::Codex,
             cwd: directory.to_string_lossy().into_owned(),
@@ -766,59 +762,14 @@ impl HostCanaryService {
         }) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let mut child = Command::new(&identity.hook)
-            .arg("--runtime-snapshot")
-            .arg(&snapshot_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| HostCanaryStatus::Unavailable)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&payload);
-        }
-        let mut owned = ChildKillOnDrop(Some(child));
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match owned
-                .0
-                .as_mut()
-                .expect("child present")
-                .try_wait()
-                .map_err(|_| HostCanaryStatus::Unavailable)?
-            {
-                Some(status) => {
-                    owned.0 = None;
-                    break status;
-                }
-                None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
-                None => tokio::time::sleep(Duration::from_millis(10)).await,
-            }
-        };
-        if !status.success() {
-            return Ok(false);
-        }
-        let Ok(spool) =
-            evertrace_capture::DurableSpool::open_read_only(smoke_data.join("spool"), limits)
-        else {
-            return Ok(false);
-        };
-        let Ok(records) = spool.read_durable_records(4, 1 << 20) else {
-            return Ok(false);
-        };
-        let [record] = records.as_slice() else {
-            return Ok(false);
-        };
-        let Ok((body, _)) = evertrace_capture::decode_validated_record_body(record) else {
-            return Ok(false);
-        };
-        let Ok(cas) = evertrace_capture::CasStore::open_existing(smoke_data.join("cas")) else {
-            return Ok(false);
-        };
-        let Ok(digest) = evertrace_capture::CasStore::parse_digest(&body.cas_ref) else {
-            return Ok(false);
-        };
-        Ok(cas.read_bounded(&digest, 1 << 20, 1 << 20).is_ok())
+        let status = spawn_hook_and_wait(
+            &identity.hook,
+            &snapshot_path,
+            &payload,
+            Instant::now() + timeout,
+        )
+        .await?;
+        Ok(status.success() && verify_single_smoke_receipt(&smoke_data, limits, None))
     }
 
     async fn run_pi_local_smoke(
@@ -851,15 +802,6 @@ impl HostCanaryService {
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
-        struct ChildKillOnDrop(Option<std::process::Child>);
-        impl Drop for ChildKillOnDrop {
-            fn drop(&mut self) {
-                if let Some(mut child) = self.0.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
 
         let deadline = Instant::now() + timeout;
         let short_nonce = &nonce[..nonce.len().min(12)];
@@ -896,36 +838,8 @@ impl HostCanaryService {
             .map_err(|_| HostCanaryStatus::Unavailable)?;
         let listener = tokio::net::UnixListener::from_std(std_listener)
             .map_err(|_| HostCanaryStatus::Unavailable)?;
-
-        let limits = evertrace_capture::SpoolLimits {
-            high_watermark_bytes: 1 << 20,
-            low_watermark_bytes: 512 << 10,
-            max_main_files: 4,
-            emergency_slots: 1,
-        };
-        let Ok(snapshot) = evertrace_capture::RuntimeSnapshot::for_data_dir(
-            &smoke_data,
-            identity.generation,
-            limits,
-            evertrace_capture::RecoverySnapshotSettings {
-                gate: evertrace_capture::RecoveryGateMode::Disabled,
-                preflight_timeout_ms: 1_000,
-                effective_config_hash: self.config_hash,
-                adapter_manifest_id: None,
-                classifier_revision: evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION,
-                max_bundle_bytes: 1 << 20,
-                max_untracked_file_bytes: 512 << 10,
-                max_untracked_total_bytes: 512 << 10,
-                recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
-                recall_cue_adapter_manifest_id: None,
-            },
-        ) else {
-            return Err(HostCanaryStatus::Unavailable);
-        };
-        let snapshot_path = evertrace_capture::RuntimeSnapshot::snapshot_path(&smoke_data);
-        if snapshot.publish(&snapshot_path).is_err() {
-            return Err(HostCanaryStatus::Unavailable);
-        }
+        let (snapshot_path, limits) =
+            self.prepare_smoke_snapshot(&smoke_data, identity.generation)?;
 
         // Step 1: PreToolUse(mcp__evertrace__evertrace) with nested codemode tool_use_id "call_1/0".
         let session_id = format!("pi-smoke-{nonce}");
@@ -964,7 +878,7 @@ impl HostCanaryService {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(&pretool_payload);
         }
-        let mut owned = ChildKillOnDrop(Some(child));
+        let mut owned = SmokeChildGuard(Some(child));
         let mut native_binding_rpc_seen = false;
         let pretool_status = loop {
             if !native_binding_rpc_seen {
@@ -1121,60 +1035,15 @@ impl HostCanaryService {
         }) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let mut post_child = Command::new(&identity.hook)
-            .arg("--runtime-snapshot")
-            .arg(&snapshot_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| HostCanaryStatus::Unavailable)?;
-        if let Some(mut stdin) = post_child.stdin.take() {
-            let _ = stdin.write_all(&posttool_payload);
-        }
-        let mut owned_post = ChildKillOnDrop(Some(post_child));
-        let post_status = loop {
-            match owned_post
-                .0
-                .as_mut()
-                .expect("child present")
-                .try_wait()
-                .map_err(|_| HostCanaryStatus::Unavailable)?
-            {
-                Some(status) => {
-                    owned_post.0 = None;
-                    break status;
-                }
-                None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
-                None => tokio::time::sleep(Duration::from_millis(10)).await,
-            }
-        };
+        let post_status =
+            spawn_hook_and_wait(&identity.hook, &snapshot_path, &posttool_payload, deadline)
+                .await?;
         let capture_receipt_observed = post_status.success()
-            && evertrace_capture::DurableSpool::open_read_only(smoke_data.join("spool"), limits)
-                .ok()
-                .and_then(|spool| spool.read_durable_records(4, 1 << 20).ok())
-                .is_some_and(|records| {
-                    let [record] = records.as_slice() else {
-                        return false;
-                    };
-                    let Ok((body, _)) = evertrace_capture::decode_validated_record_body(record)
-                    else {
-                        return false;
-                    };
-                    if body.source_kind != evertrace_domain::evidence::EvidenceSourceKind::PiHook {
-                        return false;
-                    }
-                    let Ok(cas) =
-                        evertrace_capture::CasStore::open_existing(smoke_data.join("cas"))
-                    else {
-                        return false;
-                    };
-                    let Ok(digest) = evertrace_capture::CasStore::parse_digest(&body.cas_ref)
-                    else {
-                        return false;
-                    };
-                    cas.read_bounded(&digest, 1 << 20, 1 << 20).is_ok()
-                });
+            && verify_single_smoke_receipt(
+                &smoke_data,
+                limits,
+                Some(evertrace_domain::evidence::EvidenceSourceKind::PiHook),
+            );
         let native_delivery_observed = native_binding_rpc_seen && capture_receipt_observed;
         Ok((
             native_delivery_observed,
@@ -1213,6 +1082,89 @@ impl HostCanaryService {
                     .is_some_and(|anchor| anchor.session_id == session_id)
         })
     }
+}
+
+struct SmokeChildGuard(Option<std::process::Child>);
+
+impl Drop for SmokeChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+async fn spawn_hook_and_wait(
+    hook: &std::path::Path,
+    snapshot_path: &std::path::Path,
+    payload: &[u8],
+    deadline: std::time::Instant,
+) -> Result<std::process::ExitStatus, HostCanaryStatus> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let mut child = Command::new(hook)
+        .arg("--runtime-snapshot")
+        .arg(snapshot_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| HostCanaryStatus::Unavailable)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload);
+    }
+    let mut owned = SmokeChildGuard(Some(child));
+    loop {
+        match owned
+            .0
+            .as_mut()
+            .expect("child present")
+            .try_wait()
+            .map_err(|_| HostCanaryStatus::Unavailable)?
+        {
+            Some(status) => {
+                owned.0 = None;
+                return Ok(status);
+            }
+            None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
+            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+fn verify_single_smoke_receipt(
+    smoke_data: &std::path::Path,
+    limits: evertrace_capture::SpoolLimits,
+    expected_source_kind: Option<evertrace_domain::evidence::EvidenceSourceKind>,
+) -> bool {
+    let Ok(spool) =
+        evertrace_capture::DurableSpool::open_read_only(smoke_data.join("spool"), limits)
+    else {
+        return false;
+    };
+    let Ok(records) = spool.read_durable_records(4, 1 << 20) else {
+        return false;
+    };
+    let [record] = records.as_slice() else {
+        return false;
+    };
+    let Ok((body, _)) = evertrace_capture::decode_validated_record_body(record) else {
+        return false;
+    };
+    if expected_source_kind.is_some_and(|expected| body.source_kind != expected) {
+        return false;
+    }
+    let Ok(cas) = evertrace_capture::CasStore::open_existing(smoke_data.join("cas")) else {
+        return false;
+    };
+    let Ok(digest) = evertrace_capture::CasStore::parse_digest(&body.cas_ref) else {
+        return false;
+    };
+    cas.read_bounded(&digest, 1 << 20, 1 << 20).is_ok()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

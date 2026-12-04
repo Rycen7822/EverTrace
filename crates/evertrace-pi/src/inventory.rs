@@ -3,7 +3,7 @@
 //! Reuses `evertrace_domain::inventory` and `evertrace_codex::inventory::InventoryParseError`
 //! without introducing parallel tables or bypassing `trust.json` / repository admission gates.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use evertrace_codex::inventory::InventoryParseError;
 use evertrace_domain::inventory::{InventoryAssetKind, InventorySourceScope};
@@ -560,25 +560,7 @@ fn resolve_local_setting_path(raw: &str, base_dir: &Path, home: &Path) -> Option
     } else {
         base_dir.join(trimmed)
     };
-    normalize_path_lexical(&candidate)
-}
-
-fn normalize_path_lexical(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
-                out.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir if out.pop() => {}
-            Component::ParentDir => return None,
-        }
-    }
-    Some(out)
+    crate::normalize_absolute_path(&candidate)
 }
 
 fn normalize_exact_pattern(pattern: &str, home: &Path) -> String {

@@ -591,22 +591,23 @@ fn resolve_pi_agent_dir_env(bytes: &[u8], home: &Path) -> Option<PathBuf> {
     evertrace_pi::default_pi_agent_dir(home, env_value.map(OsStr::new)).ok()
 }
 
-fn resolve_pi_host_canonical(host_path: &Path, owner_uid: u32) -> Option<(PathBuf, bool)> {
-    let path_str = host_path.to_str()?;
-    if !evertrace_codex::binding::valid_lexical_absolute_path(path_str) {
-        return None;
-    }
-    let parent = host_path.parent()?;
-    for ancestor in parent.ancestors() {
+fn validate_owned_dir_chain(dir: &Path, owner_uid: u32) -> Option<()> {
+    for ancestor in dir.ancestors() {
         let meta = fs::symlink_metadata(ancestor).ok()?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
             return None;
         }
     }
-    let parent_meta = fs::symlink_metadata(parent).ok()?;
-    if ![0, owner_uid].contains(&parent_meta.uid()) || parent_meta.mode() & 0o022 != 0 {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    ([0, owner_uid].contains(&meta.uid()) && meta.mode() & 0o022 == 0).then_some(())
+}
+
+fn resolve_pi_host_canonical(host_path: &Path, owner_uid: u32) -> Option<(PathBuf, bool)> {
+    let path_str = host_path.to_str()?;
+    if !evertrace_codex::binding::valid_lexical_absolute_path(path_str) {
         return None;
     }
+    validate_owned_dir_chain(host_path.parent()?, owner_uid)?;
     let meta = fs::symlink_metadata(host_path).ok()?;
     if meta.file_type().is_symlink() {
         if ![0, owner_uid].contains(&meta.uid()) {
@@ -622,19 +623,7 @@ fn resolve_pi_host_canonical(host_path: &Path, owner_uid: u32) -> Option<(PathBu
         {
             return None;
         }
-        let canon_parent = canonical.parent()?;
-        for ancestor in canon_parent.ancestors() {
-            let ancestor_meta = fs::symlink_metadata(ancestor).ok()?;
-            if !ancestor_meta.is_dir() || ancestor_meta.file_type().is_symlink() {
-                return None;
-            }
-        }
-        let canon_parent_meta = fs::symlink_metadata(canon_parent).ok()?;
-        if ![0, owner_uid].contains(&canon_parent_meta.uid())
-            || canon_parent_meta.mode() & 0o022 != 0
-        {
-            return None;
-        }
+        validate_owned_dir_chain(canonical.parent()?, owner_uid)?;
         Some((canonical, true))
     } else if meta.is_file()
         && [0, owner_uid].contains(&meta.uid())
