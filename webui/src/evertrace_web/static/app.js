@@ -791,6 +791,7 @@ async function loadMoreSessionEpisodes(button) {
   button.disabled = true;
   const controller = new AbortController();
   const prevController = state.controller;
+  let removed = false;
   try {
     const page = await api(
       "read",
@@ -820,14 +821,17 @@ async function loadMoreSessionEpisodes(button) {
     if (page.next_cursor) {
       button.dataset.sessionEpisodesNext = page.next_cursor;
       button.dataset.frontier = page.frontier;
-      button.disabled = false;
     } else {
       button.closest(".episode-timeline-more")?.remove();
+      removed = true;
     }
   } catch (error) {
     if (error.name !== "AbortError" && button.isConnected) {
-      button.disabled = false;
       notice("更多会话片段暂不可读取。");
+    }
+  } finally {
+    if (!removed && button.isConnected) {
+      button.disabled = false;
     }
   }
 }
