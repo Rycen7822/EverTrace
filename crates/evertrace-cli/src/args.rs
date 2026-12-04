@@ -18,14 +18,17 @@ pub enum Command {
         socket: Option<PathBuf>,
     },
     Doctor {
-        refresh_host: Option<PathBuf>,
+        refresh_host: Option<RefreshHostSpec>,
     },
     Upgrade,
     Install {
+        host: Option<HostTarget>,
         host_executable: PathBuf,
         live_canary: bool,
     },
-    Uninstall,
+    Uninstall {
+        host: UninstallHostTarget,
+    },
     Export {
         refs: Vec<String>,
     },
@@ -53,6 +56,46 @@ pub enum Command {
         worktree_id: Option<evertrace_domain::ids::WorktreeId>,
         inventory_ref: Option<evertrace_domain::ids::JobId>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostTarget {
+    Codex,
+    Pi,
+}
+
+impl HostTarget {
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn registered_host_id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex_installed",
+            Self::Pi => "pi_installed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UninstallHostTarget {
+    Codex,
+    Pi,
+    All,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RefreshHostSpec {
+    Executable {
+        host: Option<HostTarget>,
+        executable: PathBuf,
+    },
+    Registered(HostTarget),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +130,8 @@ const ADMIN_REQUIRED: &str = "--admin requires a valid session or repository act
 const BACKUP_REQUIRED: &str = "--backup requires create or verify BACKUP_JOB_ID";
 const HOST_REQUIRED: &str =
     "--install requires an absolute Host executable path; run --uninstall to remove wiring";
+const HOST_TARGET_REQUIRED: &str = "--host requires codex or pi";
+const UNINSTALL_HOST_REQUIRED: &str = "--uninstall --host requires codex, pi, or all";
 const WEB_PORT_REQUIRED: &str = "--web --port requires a decimal port from 0 to 65535";
 const MCP_LOCATOR_REQUIRED: &str = "--mcp host observation requires --host-executable ABSOLUTE_HOST_EXECUTABLE --host-config ABSOLUTE_CONFIG_PATH";
 
@@ -137,20 +182,12 @@ impl Args {
                 },
             },
             b"--doctor" => Command::Doctor {
-                refresh_host: match values.next() {
-                    None => None,
-                    Some(flag) if flag == "--refresh-host" => Some(argument_path(&mut values)?),
-                    _ => return Err(ParseError::Usage),
-                },
+                refresh_host: parse_doctor_refresh(&mut values)?,
             },
-            b"--install" => Command::Install {
-                host_executable: argument_path(&mut values).map_err(|error| match error {
-                    ParseError::Usage => ParseError::Rejected(HOST_REQUIRED),
-                    other => other,
-                })?,
-                live_canary: trailing_flag(&mut values, "--live-canary")?,
+            b"--install" => parse_install(&mut values)?,
+            b"--uninstall" => Command::Uninstall {
+                host: parse_uninstall_host(&mut values)?,
             },
-            b"--uninstall" => Command::Uninstall,
             b"--upgrade" => Command::Upgrade,
             b"--backup" => match values.next().as_deref().and_then(|value| value.to_str()) {
                 Some("create") => Command::BackupCreate,
@@ -211,6 +248,106 @@ fn trailing_flag(
     match values.next() {
         None => Ok(false),
         Some(value) if value == flag => Ok(true),
+        _ => Err(ParseError::Usage),
+    }
+}
+
+fn parse_host_target(
+    values: &mut impl Iterator<Item = OsString>,
+) -> Result<HostTarget, ParseError> {
+    match values.next().as_deref().and_then(|value| value.to_str()) {
+        Some("codex") => Ok(HostTarget::Codex),
+        Some("pi") => Ok(HostTarget::Pi),
+        _ => Err(ParseError::Rejected(HOST_TARGET_REQUIRED)),
+    }
+}
+
+fn parse_install(values: &mut impl Iterator<Item = OsString>) -> Result<Command, ParseError> {
+    let mut host = None;
+    let mut host_executable = None;
+    let mut live_canary = false;
+    while let Some(arg) = values.next() {
+        if arg == "--host" {
+            if host.is_some() {
+                return Err(ParseError::Usage);
+            }
+            host = Some(parse_host_target(values)?);
+        } else if arg == "--live-canary" {
+            if live_canary {
+                return Err(ParseError::Usage);
+            }
+            live_canary = true;
+        } else if arg.as_encoded_bytes().starts_with(b"--") {
+            return Err(if host_executable.is_some() {
+                ParseError::Usage
+            } else {
+                ParseError::Rejected(PATH_REQUIRED)
+            });
+        } else if host_executable.is_none() {
+            host_executable = Some(PathBuf::from(arg));
+        } else {
+            return Err(ParseError::Usage);
+        }
+    }
+    let host_executable = host_executable.ok_or(ParseError::Rejected(HOST_REQUIRED))?;
+    Ok(Command::Install {
+        host,
+        host_executable,
+        live_canary,
+    })
+}
+
+fn parse_uninstall_host(
+    values: &mut impl Iterator<Item = OsString>,
+) -> Result<UninstallHostTarget, ParseError> {
+    match values.next() {
+        None => Ok(UninstallHostTarget::Codex),
+        Some(flag) if flag == "--host" => {
+            match values.next().as_deref().and_then(|value| value.to_str()) {
+                Some("codex") => Ok(UninstallHostTarget::Codex),
+                Some("pi") => Ok(UninstallHostTarget::Pi),
+                Some("all") => Ok(UninstallHostTarget::All),
+                _ => Err(ParseError::Rejected(UNINSTALL_HOST_REQUIRED)),
+            }
+        }
+        _ => Err(ParseError::Usage),
+    }
+}
+
+fn parse_doctor_refresh(
+    values: &mut impl Iterator<Item = OsString>,
+) -> Result<Option<RefreshHostSpec>, ParseError> {
+    match values.next() {
+        None => Ok(None),
+        Some(flag) if flag == "--refresh-host" => {
+            let mut host = None;
+            let mut executable = None;
+            while let Some(arg) = values.next() {
+                if arg == "--host" {
+                    if host.is_some() {
+                        return Err(ParseError::Usage);
+                    }
+                    host = Some(parse_host_target(values)?);
+                } else if arg.as_encoded_bytes().starts_with(b"--") {
+                    return Err(if executable.is_some() {
+                        ParseError::Usage
+                    } else {
+                        ParseError::Rejected(PATH_REQUIRED)
+                    });
+                } else if executable.is_none() {
+                    executable = Some(PathBuf::from(arg));
+                } else {
+                    return Err(ParseError::Usage);
+                }
+            }
+            match (host, executable) {
+                (host, Some(executable)) => {
+                    Ok(Some(RefreshHostSpec::Executable { host, executable }))
+                }
+                (Some(host), None) => Ok(Some(RefreshHostSpec::Registered(host))),
+                (None, None) => Err(ParseError::Usage),
+            }
+        }
         _ => Err(ParseError::Usage),
     }
 }
@@ -326,12 +463,12 @@ Modes:
   --web [--port PORT]
       Run the optional same-package Python Web component in the foreground.
       Default: 127.0.0.1 with an ephemeral port. No daemon or dependency installation.
-  --doctor [--refresh-host HOST_EXECUTABLE]
+  --doctor [--refresh-host [--host codex|pi] [HOST_EXECUTABLE]]
   --config-check
   --config-show
   --config-reload [--socket ABSOLUTE_SOCKET_PATH]
-  --install HOST_EXECUTABLE [--live-canary]
-  --uninstall
+  --install HOST_EXECUTABLE [--host codex|pi] [--live-canary]
+  --uninstall [--host codex|pi|all]
   --upgrade
       Verify the existing native store offline.
   --backup create
@@ -421,5 +558,93 @@ mod tests {
         assert_eq!(parse(&["--upgrade"]).unwrap().command, Command::Upgrade);
         assert!(parse(&["--upgrade", "--check", "/package"]).is_err());
         assert!(parse(&["--upgrade", "--live-host", "/host"]).is_err());
+    }
+
+    #[test]
+    fn multi_host_flags_preserve_defaults_and_reject_invalid_targets() {
+        let parse = |args: &[&str]| Args::parse(args.iter().map(OsString::from));
+        assert_eq!(
+            parse(&["--install", "--host", "pi", "/bin/pi", "--live-canary"])
+                .unwrap()
+                .command,
+            Command::Install {
+                host: Some(HostTarget::Pi),
+                host_executable: PathBuf::from("/bin/pi"),
+                live_canary: true,
+            }
+        );
+        assert_eq!(
+            parse(&["--install", "/bin/codex"]).unwrap().command,
+            Command::Install {
+                host: None,
+                host_executable: PathBuf::from("/bin/codex"),
+                live_canary: false,
+            }
+        );
+        assert!(parse(&["--install", "--host", "all", "/bin/pi"]).is_err());
+        assert!(parse(&["--install", "--host", "pi"]).is_err());
+        assert_eq!(
+            parse(&["--install", "/bin/pi", "--unknown"]),
+            Err(ParseError::Usage)
+        );
+        assert_eq!(
+            parse(&["--doctor", "--refresh-host", "/bin/pi", "--unknown"]),
+            Err(ParseError::Usage)
+        );
+        assert!(usage().contains("--install HOST_EXECUTABLE"));
+
+        assert_eq!(
+            parse(&["--uninstall"]).unwrap().command,
+            Command::Uninstall {
+                host: UninstallHostTarget::Codex,
+            }
+        );
+        assert_eq!(
+            parse(&["--uninstall", "--host", "pi"]).unwrap().command,
+            Command::Uninstall {
+                host: UninstallHostTarget::Pi,
+            }
+        );
+        assert_eq!(
+            parse(&["--uninstall", "--host", "all"]).unwrap().command,
+            Command::Uninstall {
+                host: UninstallHostTarget::All,
+            }
+        );
+        assert!(parse(&["--uninstall", "--host", "other"]).is_err());
+        assert!(parse(&["--uninstall", "--host", "pi", "extra"]).is_err());
+
+        assert_eq!(
+            parse(&["--doctor", "--refresh-host", "/bin/pi"])
+                .unwrap()
+                .command,
+            Command::Doctor {
+                refresh_host: Some(RefreshHostSpec::Executable {
+                    host: None,
+                    executable: PathBuf::from("/bin/pi"),
+                }),
+            }
+        );
+        assert_eq!(
+            parse(&["--doctor", "--refresh-host", "--host", "pi", "/bin/pi"])
+                .unwrap()
+                .command,
+            Command::Doctor {
+                refresh_host: Some(RefreshHostSpec::Executable {
+                    host: Some(HostTarget::Pi),
+                    executable: PathBuf::from("/bin/pi"),
+                }),
+            }
+        );
+        assert_eq!(
+            parse(&["--doctor", "--refresh-host", "--host", "pi"])
+                .unwrap()
+                .command,
+            Command::Doctor {
+                refresh_host: Some(RefreshHostSpec::Registered(HostTarget::Pi)),
+            }
+        );
+        assert!(parse(&["--doctor", "--refresh-host"]).is_err());
+        assert!(parse(&["--doctor", "--host", "pi"]).is_err());
     }
 }

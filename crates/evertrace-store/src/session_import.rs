@@ -154,7 +154,7 @@ pub struct SessionImportPrefixPage {
 }
 
 pub fn is_session_import_source(instance: &str) -> bool {
-    instance.starts_with("session-rollout:")
+    instance.starts_with("session-rollout:") || instance.starts_with("session-pi:")
 }
 
 pub use evertrace_domain::source::{
@@ -909,7 +909,20 @@ fn valid_source_instance(session: &str, source: Option<&str>) -> bool {
                         }
                     })
             })
+            || source
+                .strip_prefix("session-pi:")
+                .is_some_and(|id| id == session && valid_pi_session_id(id))
     })
+}
+
+fn valid_pi_session_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn valid_text(value: &str, max: usize) -> bool {
@@ -1540,5 +1553,59 @@ mod tests {
         assert_eq!(restore_current(&row).unwrap(), Some(current));
         row.authority = Some("forged".into());
         assert_eq!(restore_current(&row), Err(StoreError::StoreCorrupt));
+    }
+
+    #[test]
+    fn pi_session_source_instance_prefix_is_recognized_and_validated() {
+        let digest = "1".repeat(64);
+        assert!(is_session_import_source(
+            "session-pi:019d0000-0000-7000-8000-000000000001"
+        ));
+        assert!(is_session_import_source(TEST_SOURCE_INSTANCE));
+        assert!(!is_session_import_source("other:session-a"));
+
+        for session_id in [
+            "019d0000-0000-7000-8000-000000000001",
+            "custom_pi.session-1",
+        ] {
+            let source = format!("session-pi:{session_id}");
+            let mut pi_meta = metadata(&digest, &digest);
+            pi_meta.source_format = "pi_session_jsonl_v1".into();
+            pi_meta.source_path =
+                format!("--workspace-project--/2026-12-04T08-00-00-000Z_{session_id}.jsonl");
+            let observed = SessionImportEvent {
+                source_instance_id: Some(source.clone()),
+                session_id: session_id.into(),
+                revision: 1,
+                predecessor_revision: None,
+                occurred_at_us: 1,
+                event: SessionImportEventKind::MetadataObserved {
+                    metadata: Box::new(pi_meta),
+                },
+            };
+            let current = apply_session_event(None, &observed, 1).unwrap();
+            assert_eq!(current.source_instance(), source);
+            let row = current_row(&current, 1).unwrap();
+            assert_eq!(restore_current(&row).unwrap(), Some(current));
+        }
+
+        for (session_id, source) in [
+            ("session-a", "session-pi:session-b"),
+            ("../bad", "session-pi:../bad"),
+            ("-leading", "session-pi:-leading"),
+            ("trailing-", "session-pi:trailing-"),
+        ] {
+            let invalid = SessionImportEvent {
+                source_instance_id: Some(source.into()),
+                session_id: session_id.into(),
+                revision: 1,
+                predecessor_revision: None,
+                occurred_at_us: 1,
+                event: SessionImportEventKind::MetadataObserved {
+                    metadata: Box::new(metadata(&digest, &digest)),
+                },
+            };
+            assert!(apply_session_event(None, &invalid, 1).is_err());
+        }
     }
 }

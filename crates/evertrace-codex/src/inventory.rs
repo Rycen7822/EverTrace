@@ -10,6 +10,11 @@ use thiserror::Error;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryHostObservation {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binding::NativeHostKind::is_codex"
+    )]
+    pub host_kind: crate::binding::NativeHostKind,
     pub home: PathBuf,
     pub config_root: PathBuf,
     pub cwd: PathBuf,

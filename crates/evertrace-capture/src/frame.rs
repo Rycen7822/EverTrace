@@ -162,9 +162,16 @@ impl CaptureRecordBody {
             evidence
                 .validate(self.observation_role)
                 .map_err(|_| SpoolFrameError::Invalid)?;
-            if self.source_kind != evertrace_domain::evidence::EvidenceSourceKind::CodexHook
-                || self.identity_domain != "native-hook-delivery-v1"
-            {
+            if !matches!(
+                (self.source_kind, self.identity_domain.as_str()),
+                (
+                    evertrace_domain::evidence::EvidenceSourceKind::CodexHook,
+                    "native-hook-delivery-v1"
+                ) | (
+                    evertrace_domain::evidence::EvidenceSourceKind::PiHook,
+                    "pi-hook-delivery-v1"
+                )
+            ) {
                 return Err(SpoolFrameError::Invalid);
             }
         }
@@ -270,17 +277,23 @@ impl CaptureRecordBody {
             }
             previous_end = span.end;
         }
-        if let Some(intent) = &self.recovery_preflight
-            && (intent.pending_command_id == self.command_id
-                || self.repository_instance_id.is_none()
-                || self.worktree_instance_id.is_none()
+        if let Some(intent) = &self.recovery_preflight {
+            let scope_valid =
+                if self.source_kind == evertrace_domain::evidence::EvidenceSourceKind::PiHook {
+                    self.repository_instance_id.is_some() == self.worktree_instance_id.is_some()
+                } else {
+                    self.repository_instance_id.is_some() && self.worktree_instance_id.is_some()
+                };
+            if intent.pending_command_id == self.command_id
+                || !scope_valid
                 || intent.adapter_manifest_id != self.adapter_manifest_ref
                 || intent.classifier_revision == 0
                 || !intent.observed_cwd.starts_with('/')
                 || intent.observed_cwd.len() > 4096
-                || intent.observed_cwd.chars().any(char::is_control))
-        {
-            return Err(SpoolFrameError::Invalid);
+                || intent.observed_cwd.chars().any(char::is_control)
+            {
+                return Err(SpoolFrameError::Invalid);
+            }
         }
         Ok(())
     }

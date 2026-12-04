@@ -68,6 +68,124 @@ struct CaptureAndCommitContext<'a> {
     captured_at_us: i64,
 }
 
+enum ParsedRecoveryCommand {
+    Codex(evertrace_codex::recovery::CodexLocalCommandPayload),
+    PiBash { command: String, cwd: String },
+}
+
+impl ParsedRecoveryCommand {
+    fn cwd(&self) -> &str {
+        match self {
+            Self::Codex(command) => &command.cwd,
+            Self::PiBash { cwd, .. } => cwd,
+        }
+    }
+}
+
+fn parse_pi_bash_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let object = parsed.as_object()?;
+    if let Some(tool_name) = object.get("tool_name").and_then(serde_json::Value::as_str) {
+        if tool_name != "bash" {
+            return None;
+        }
+        let command = object
+            .get("tool_input")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|input| input.get("command"))
+            .and_then(serde_json::Value::as_str)?;
+        let cwd = object
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(observed_cwd);
+        return Some(ParsedRecoveryCommand::PiBash {
+            command: command.to_owned(),
+            cwd: cwd.to_owned(),
+        });
+    }
+    let command = object.get("command").and_then(serde_json::Value::as_str)?;
+    Some(ParsedRecoveryCommand::PiBash {
+        command: command.to_owned(),
+        cwd: observed_cwd.to_owned(),
+    })
+}
+
+fn classify_recovery_command(
+    command: &ParsedRecoveryCommand,
+    worktree_root: std::path::PathBuf,
+    known_worktree_roots: Vec<std::path::PathBuf>,
+    protected_paths: Vec<evertrace_codex::recovery::ProtectedPath>,
+) -> evertrace_codex::recovery::DestructiveClassification {
+    match command {
+        ParsedRecoveryCommand::Codex(command) => {
+            evertrace_codex::recovery::classify_destructive_command(
+                &evertrace_codex::recovery::DestructiveCommandInput {
+                    program: command.program.clone(),
+                    args: command.args.clone(),
+                    cwd: std::path::PathBuf::from(&command.cwd),
+                    worktree_root,
+                    known_worktree_roots,
+                    protected_paths,
+                },
+            )
+        }
+        ParsedRecoveryCommand::PiBash { command, cwd } => {
+            evertrace_pi::recovery::classify_pi_bash_command(
+                &evertrace_pi::recovery::PiBashCommandInput {
+                    command: command.clone(),
+                    cwd: std::path::PathBuf::from(cwd),
+                    worktree_root,
+                    known_worktree_roots,
+                    protected_paths,
+                },
+            )
+        }
+    }
+}
+
+fn resolve_active_worktree_for_cwd<'a>(
+    repository_view: &'a evertrace_store::repository::RepositoryCurrentView,
+    cwd: &std::path::Path,
+) -> Option<&'a evertrace_domain::repository::WorktreeInstance> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let mut best: Option<(usize, &'a evertrace_domain::repository::WorktreeInstance)> = None;
+    let mut tied = false;
+    for worktree in repository_view.worktrees.values() {
+        if worktree.lifecycle != evertrace_domain::repository::WorktreeLifecycle::Active
+            || !repository_view
+                .repositories
+                .contains_key(&worktree.repository_instance_id)
+        {
+            continue;
+        }
+        let Some(root) = worktree.current_path.as_deref() else {
+            continue;
+        };
+        let root_path = std::path::Path::new(root);
+        if !root_path.is_absolute() || !cwd.starts_with(root_path) {
+            continue;
+        }
+        let depth = root_path.components().count();
+        match best {
+            None => {
+                best = Some((depth, worktree));
+                tied = false;
+            }
+            Some((best_depth, _)) if depth > best_depth => {
+                best = Some((depth, worktree));
+                tied = false;
+            }
+            Some((best_depth, _)) if depth == best_depth => {
+                tied = true;
+            }
+            Some(_) => {}
+        }
+    }
+    (!tied).then(|| best.map(|(_, wt)| wt)).flatten()
+}
+
 impl RecoveryFenceLease {
     fn acquire(
         fenced: Arc<Mutex<BTreeSet<evertrace_domain::ids::WorktreeId>>>,
@@ -250,16 +368,28 @@ impl RecoveryBarrierService {
         let raw = std::str::from_utf8(&raw).map_err(|_| RecoveryError::NotAdmitted)?;
         let repository_view =
             evertrace_store::repository::RepositoryCurrentView::from_snapshot(&projected)?;
-        let source_worktree_id = body
-            .worktree_instance_id
-            .ok_or(RecoveryError::NotAdmitted)?;
-        let source_repository_id = body
-            .repository_instance_id
-            .ok_or(RecoveryError::NotAdmitted)?;
-        let source_worktree = repository_view
-            .worktrees
-            .get(&source_worktree_id)
-            .ok_or(RecoveryError::NotAdmitted)?;
+        let (source_repository_id, source_worktree) = match (
+            body.repository_instance_id,
+            body.worktree_instance_id,
+            body.source_kind,
+        ) {
+            (Some(repo_id), Some(wt_id), _) => {
+                let wt = repository_view
+                    .worktrees
+                    .get(&wt_id)
+                    .ok_or(RecoveryError::NotAdmitted)?;
+                (repo_id, wt)
+            }
+            (None, None, evertrace_domain::evidence::EvidenceSourceKind::PiHook) => {
+                let wt = resolve_active_worktree_for_cwd(
+                    &repository_view,
+                    std::path::Path::new(&candidate.observed_cwd),
+                )
+                .ok_or(RecoveryError::NotAdmitted)?;
+                (wt.repository_instance_id, wt)
+            }
+            _ => return Err(RecoveryError::NotAdmitted),
+        };
         let source_root = source_worktree
             .current_path
             .as_deref()
@@ -273,10 +403,21 @@ impl RecoveryBarrierService {
         {
             return Err(RecoveryError::NotAdmitted);
         }
-        let command = evertrace_codex::recovery::parse_codex_pretool_payload(raw)
-            .ok_or(RecoveryError::NotAdmitted)?;
-        if command.cwd != candidate.observed_cwd
-            || !std::path::Path::new(&command.cwd).starts_with(&source_root)
+        let command = match body.source_kind {
+            evertrace_domain::evidence::EvidenceSourceKind::CodexHook => {
+                ParsedRecoveryCommand::Codex(
+                    evertrace_codex::recovery::parse_codex_pretool_payload(raw)
+                        .ok_or(RecoveryError::NotAdmitted)?,
+                )
+            }
+            evertrace_domain::evidence::EvidenceSourceKind::PiHook => {
+                parse_pi_bash_barrier_payload(raw, &candidate.observed_cwd)
+                    .ok_or(RecoveryError::NotAdmitted)?
+            }
+            _ => return Err(RecoveryError::NotAdmitted),
+        };
+        if command.cwd() != candidate.observed_cwd
+            || !std::path::Path::new(command.cwd()).starts_with(&source_root)
         {
             return Err(RecoveryError::NotAdmitted);
         }
@@ -293,15 +434,11 @@ impl RecoveryBarrierService {
             .filter_map(|value| value.current_path.as_deref())
             .map(std::path::PathBuf::from)
             .collect::<Vec<_>>();
-        let preliminary = evertrace_codex::recovery::classify_destructive_command(
-            &evertrace_codex::recovery::DestructiveCommandInput {
-                program: command.program.clone(),
-                args: command.args.clone(),
-                cwd: std::path::PathBuf::from(&command.cwd),
-                worktree_root: source_root.clone(),
-                known_worktree_roots: known_worktree_roots.clone(),
-                protected_paths: Vec::new(),
-            },
+        let preliminary = classify_recovery_command(
+            &command,
+            source_root.clone(),
+            known_worktree_roots.clone(),
+            Vec::new(),
         );
         let target_path = if preliminary.destructive_class
             == Some(evertrace_domain::repository::DestructiveClass::GitWorktreeRemove)
@@ -379,28 +516,24 @@ impl RecoveryBarrierService {
         })
         .await;
         if deadline.expired() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Deadline);
         }
         let (evidence, target_probe, lease, pinned_root) = evidence
-            .map_err(|_| RecoveryError::NotAdmitted)?
-            .map_err(|_| RecoveryError::NotAdmitted)?;
+            .map_err(|_| RecoveryError::Probe)?
+            .map_err(|_| RecoveryError::Probe)?;
         let protected_paths = tracked_paths(&target_path, evidence.index_entries.as_deref());
         if deadline.expired() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Deadline);
         }
         let protected_paths = protected_paths?;
-        let classification = evertrace_codex::recovery::classify_destructive_command(
-            &evertrace_codex::recovery::DestructiveCommandInput {
-                program: command.program,
-                args: command.args,
-                cwd: std::path::PathBuf::from(command.cwd),
-                worktree_root: target_path.clone(),
-                known_worktree_roots,
-                protected_paths,
-            },
+        let classification = classify_recovery_command(
+            &command,
+            target_path.clone(),
+            known_worktree_roots,
+            protected_paths,
         );
         if deadline.expired() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Deadline);
         }
         if classification.detection_status
             != evertrace_domain::repository::DestructiveDetectionStatus::Matched

@@ -24,7 +24,7 @@ struct MessageMetadata {
 
 impl MessageMetadata {
     fn target(&self) -> Option<SemanticSourceTarget> {
-        if self.source_kind != EvidenceSourceKind::CodexSessionJsonl
+        if !self.source_kind.is_session_transcript()
             || self.observation_role != ObservationRole::Message
             || self.unsupported_record_classification.is_some()
         {
@@ -78,7 +78,7 @@ fn message_groups(
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (receipt, _) in current.source_receipts() {
         let receipt = metadata(receipt);
-        if receipt.source_kind != EvidenceSourceKind::CodexSessionJsonl
+        if !receipt.source_kind.is_session_transcript()
             || receipt.observation_role != ObservationRole::Message
             || !evertrace_store::is_session_import_source(receipt.source_instance_id.as_str())
         {

@@ -4,6 +4,7 @@ members = [
     "crates/evertrace-capture",
     "crates/evertrace-store",
     "crates/evertrace-codex",
+    "crates/evertrace-pi",
     "crates/evertrace-engine",
     "crates/evertrace-protocol",
     "crates/evertrace-hook",
@@ -20,6 +21,7 @@ rust-version = "1.97.1"
 version = "0.0.0"
 
 [workspace.dependencies]
+evertrace-pi = { path = "crates/evertrace-pi" }
 fs2 = "=0.4.3"
 hmac = "=0.12.1"
 reqwest = { version = "=0.12.24", default-features = false, features = ["json", "rustls-tls"] }

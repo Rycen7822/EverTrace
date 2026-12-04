@@ -5,6 +5,8 @@ mod ingest_and_import {
     mod evidence_ingest;
     mod host_probe;
     mod occurrence_operation;
+    mod pi_host_inventory;
+    mod pi_session_import;
     mod repository_worktree;
     mod session_import;
     mod spool_hook;

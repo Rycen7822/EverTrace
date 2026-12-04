@@ -71,6 +71,7 @@ pub enum MaxHostResolvedScope {
 #[serde(rename_all = "snake_case")]
 pub enum SessionCatalogRootKind {
     CodexSessions,
+    PiSessions,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -160,6 +161,8 @@ pub struct CodexCapabilities {
     pub project_policy: Option<crate::policy::ProjectPolicyEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_host: Option<crate::inventory::InventoryHostObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_pi_config_roots: Vec<String>,
 }
 
 impl CodexCapabilities {
@@ -181,6 +184,7 @@ impl CodexCapabilities {
             session_catalog_roots: Vec::new(),
             project_policy: None,
             inventory_host: None,
+            verified_pi_config_roots: Vec::new(),
         }
     }
 
@@ -230,6 +234,13 @@ impl CodexCapabilities {
                 return Err(CapabilityError::Invalid);
             }
         }
+        if self
+            .verified_pi_config_roots
+            .iter()
+            .any(|path| !lexical_absolute(Path::new(path)))
+        {
+            return Err(CapabilityError::Invalid);
+        }
         Ok(())
     }
 
@@ -253,6 +264,53 @@ impl CodexCapabilities {
 
     pub fn session_catalog_roots(&self) -> &[SessionCatalogRootResult] {
         &self.session_catalog_roots
+    }
+
+    pub fn verified_pi_config_roots(&self) -> &[String] {
+        &self.verified_pi_config_roots
+    }
+
+    pub fn merge_verified_pi_config_root(&mut self, path: &Path) -> Result<(), CapabilityError> {
+        let Some(text) = path.to_str() else {
+            return Err(CapabilityError::Invalid);
+        };
+        if !lexical_absolute(path) {
+            return Err(CapabilityError::Invalid);
+        }
+        if !self
+            .verified_pi_config_roots
+            .iter()
+            .any(|existing| existing == text)
+        {
+            self.verified_pi_config_roots.push(text.to_owned());
+            self.verified_pi_config_roots.sort();
+        }
+        Ok(())
+    }
+
+    pub fn merge_session_root(&mut self, root: SessionCatalogRootResult) {
+        if root.canonical_absolute_path.is_none() {
+            self.session_catalog_roots
+                .retain(|existing| existing.root_kind != root.root_kind);
+            self.session_catalog_roots.push(root);
+        } else {
+            self.session_catalog_roots.retain(|existing| {
+                !(existing.root_kind == root.root_kind
+                    && existing.canonical_absolute_path.is_none())
+            });
+            if let Some(existing) = self.session_catalog_roots.iter_mut().find(|existing| {
+                existing.root_kind == root.root_kind
+                    && existing.canonical_absolute_path == root.canonical_absolute_path
+            }) {
+                *existing = root;
+            } else {
+                self.session_catalog_roots.push(root);
+            }
+        }
+        self.session_catalog_roots.sort_by(|left, right| {
+            (left.root_kind, left.canonical_absolute_path.as_deref())
+                .cmp(&(right.root_kind, right.canonical_absolute_path.as_deref()))
+        });
     }
 
     pub fn recovery_barrier_active(&self) -> bool {
@@ -357,12 +415,22 @@ pub fn qualify_requested_session_root(
     root_kind: SessionCatalogRootKind,
     requested_path: &Path,
 ) -> Result<QualifiedSessionCatalogRoot, SessionCatalogRootError> {
-    let mut roots = capabilities
+    let ready_roots: Vec<&SessionCatalogRootResult> = capabilities
         .session_catalog_roots()
         .iter()
-        .filter(|root| root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready);
-    let root = roots.next().ok_or(SessionCatalogRootError::Unavailable)?;
-    if roots.next().is_some() {
+        .filter(|root| root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready)
+        .collect();
+    if ready_roots.is_empty() {
+        return Err(SessionCatalogRootError::Unavailable);
+    }
+    let requested = requested_path
+        .to_str()
+        .ok_or(SessionCatalogRootError::Mismatch)?;
+    let mut matching = ready_roots
+        .into_iter()
+        .filter(|root| root.canonical_absolute_path.as_deref() == Some(requested));
+    let root = matching.next().ok_or(SessionCatalogRootError::Mismatch)?;
+    if matching.next().is_some() {
         return Err(SessionCatalogRootError::Unavailable);
     }
     let canonical = PathBuf::from(
@@ -370,8 +438,12 @@ pub fn qualify_requested_session_root(
             .as_deref()
             .ok_or(SessionCatalogRootError::Unavailable)?,
     );
+    let expected_layout = match root_kind {
+        SessionCatalogRootKind::CodexSessions => CODEX_SESSION_LAYOUT_REVISION,
+        SessionCatalogRootKind::PiSessions => "pi_session_jsonl_v1",
+    };
     if requested_path != canonical
-        || root.layout_revision != CODEX_SESSION_LAYOUT_REVISION
+        || root.layout_revision != expected_layout
         || !lexical_absolute(&canonical)
     {
         return Err(SessionCatalogRootError::Mismatch);
@@ -466,5 +538,82 @@ mod tests {
         assert!(!caps.recovery_barrier_active());
         assert!(!caps.recall_cue_active());
         assert!(caps.current_project_policy_evidence().is_none());
+    }
+
+    #[test]
+    fn merge_session_root_preserves_distinct_hosts_and_updates_in_place() {
+        use super::{
+            CODEX_SESSION_LAYOUT_REVISION, SessionCatalogRootKind, SessionCatalogRootResult,
+            SessionCatalogRootState,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&SessionCatalogRootKind::PiSessions).unwrap(),
+            "\"pi_sessions\""
+        );
+        let mut caps = CodexCapabilities::unobserved(CODEX_LOCAL_MANIFEST_ID);
+        let codex_root = SessionCatalogRootResult {
+            root_kind: SessionCatalogRootKind::CodexSessions,
+            state: SessionCatalogRootState::Ready,
+            canonical_absolute_path: Some("/home/test/.codex/sessions".into()),
+            layout_revision: CODEX_SESSION_LAYOUT_REVISION.into(),
+            filesystem_device: Some(1),
+            filesystem_inode: Some(10),
+            evidence_refs: vec!["codex:1".into()],
+        };
+        let pi_root = SessionCatalogRootResult {
+            root_kind: SessionCatalogRootKind::PiSessions,
+            state: SessionCatalogRootState::Ready,
+            canonical_absolute_path: Some("/home/test/.pi/agent/sessions".into()),
+            layout_revision: "pi_session_jsonl_v1".into(),
+            filesystem_device: Some(1),
+            filesystem_inode: Some(20),
+            evidence_refs: vec!["pi:1".into()],
+        };
+        caps.merge_session_root(pi_root.clone());
+        caps.merge_session_root(codex_root.clone());
+        assert_eq!(caps.session_catalog_roots().len(), 2);
+        assert_eq!(caps.session_catalog_roots()[0], codex_root);
+        assert_eq!(caps.session_catalog_roots()[1], pi_root);
+
+        let mut updated_pi = pi_root;
+        updated_pi.evidence_refs = vec!["pi:2".into()];
+        caps.merge_session_root(updated_pi.clone());
+        assert_eq!(caps.session_catalog_roots().len(), 2);
+        assert_eq!(caps.session_catalog_roots()[0], codex_root);
+        assert_eq!(caps.session_catalog_roots()[1], updated_pi);
+
+        // Unavailable(None) -> Ready(Some) -> CanaryFailed(None) preserves the other host's root.
+        let unavailable_pi = SessionCatalogRootResult {
+            root_kind: SessionCatalogRootKind::PiSessions,
+            state: SessionCatalogRootState::Unavailable,
+            canonical_absolute_path: None,
+            layout_revision: "pi_session_jsonl_v1".into(),
+            filesystem_device: None,
+            filesystem_inode: None,
+            evidence_refs: vec!["pi:unavail".into()],
+        };
+        let canary_failed_pi = SessionCatalogRootResult {
+            state: SessionCatalogRootState::CanaryFailed,
+            evidence_refs: vec!["pi:canary_failed".into()],
+            ..unavailable_pi.clone()
+        };
+        let mut transitions = CodexCapabilities::unobserved(CODEX_LOCAL_MANIFEST_ID);
+        transitions.merge_session_root(codex_root.clone());
+        transitions.merge_session_root(unavailable_pi.clone());
+        assert_eq!(
+            transitions.session_catalog_roots(),
+            &[codex_root.clone(), unavailable_pi]
+        );
+        transitions.merge_session_root(updated_pi.clone());
+        assert_eq!(
+            transitions.session_catalog_roots(),
+            &[codex_root.clone(), updated_pi]
+        );
+        transitions.merge_session_root(canary_failed_pi.clone());
+        assert_eq!(
+            transitions.session_catalog_roots(),
+            &[codex_root, canary_failed_pi]
+        );
     }
 }

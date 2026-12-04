@@ -2712,3 +2712,245 @@ async fn typed_async_dispatcher_serves_the_bounded_sync_hook_client_over_uds() {
     shutdown_tx.send(true).unwrap();
     server_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn pi_bash_recovery_barrier_captures_single_and_chained_and_rejects_complex_shell() {
+    let root = TempDir::new().unwrap();
+    std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let data = root.path().join("data");
+    let worktree = root.path().join("worktree");
+    let sub = worktree.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::set_permissions(&worktree, PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&sub, PermissionsExt::from_mode(0o700)).unwrap();
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&worktree)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "evertrace@example.test"]);
+    git(&["config", "user.name", "EverTrace"]);
+    std::fs::write(sub.join("tracked.txt"), b"baseline\n").unwrap();
+    git(&["add", "sub/tracked.txt"]);
+    git(&["commit", "-q", "-m", "baseline"]);
+    std::fs::write(sub.join("tracked.txt"), b"dirty tracked change\n").unwrap();
+    std::fs::write(worktree.join("untracked.txt"), b"untracked note\n").unwrap();
+
+    let snapshot = runtime_snapshot(
+        &data,
+        1,
+        SpoolLimits {
+            high_watermark_bytes: 1 << 20,
+            low_watermark_bytes: 1,
+            max_main_files: 4,
+            emergency_slots: 1,
+        },
+        RecoveryGateMode::Active,
+        10_000,
+    );
+    let seed_req = pending();
+    let mut writer = JournalWriter::open(&data).await.unwrap();
+    DeviceKeyStore::new(&snapshot.device_key_dir)
+        .load_or_create()
+        .unwrap();
+    writer
+        .commit(&repository_seed_command(&seed_req, &worktree), 1)
+        .await
+        .unwrap();
+    let (handle, task) = spawn_writer(writer, 8).unwrap();
+    let barrier = RecoveryBarrierService::new(snapshot.clone(), handle.clone());
+
+    let make_pi_input = |seq: u64, cmd: &str, with_ids: bool| {
+        let mut req = pending();
+        req.repository_instance_id = seed_req.repository_instance_id;
+        req.worktree_instance_id = seed_req.worktree_instance_id;
+        req.started_at_us = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros(),
+        )
+        .unwrap();
+        let mut input = capture_input(&req);
+        input.spool_record_id = Some(format!("pi-spool-record-{seq}"));
+        input.source_record_identity = Some(format!("pi-pretool-{seq}"));
+        input.source_kind = EvidenceSourceKind::PiHook;
+        input.identity_domain = "pi-hook-delivery-v1".into();
+        input.eligible_event_manifest_ref = "pi_host_events_v1".into();
+        input.source_sequence = seq;
+        if !with_ids {
+            input.repository_instance_id = None;
+            input.worktree_instance_id = None;
+        }
+        input.raw_payload = serde_json::to_vec(&serde_json::json!({
+            "host_kind": "pi",
+            "cwd": worktree.to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "model": "claude-sonnet-4-5",
+            "permission_mode": "default",
+            "session_id": "pi-recovery-session",
+            "tool_name": "bash",
+            "tool_use_id": format!("call_{seq}"),
+            "tool_input": { "command": cmd },
+            "transcript_path": null,
+            "turn_id": "turn-1",
+        }))
+        .unwrap();
+        (req, input)
+    };
+
+    // 1. Single destructive command (NativeToolUse with repository/worktree resolved from store).
+    let (req1, input1) = make_pi_input(1, "git reset --hard", false);
+    let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();
+    let CaptureOutcome::Durable {
+        spool_record_id: spool1,
+        recovery_preflight: Some(loc1),
+        ..
+    } = rt
+        .capture_with_recovery_preflight(input1, preflight(&req1, &worktree))
+        .unwrap()
+    else {
+        panic!("expected durable preflight for single Pi bash command");
+    };
+    drop(rt);
+    let ack1 = barrier
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id: spool1,
+            recovery_capture_request_id: loc1.request_id,
+            pending_revision_id: loc1.pending_revision_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack1.status, RecoveryRequestStatus::Complete);
+    assert!(ack1.recovery_bundle_id.is_some());
+
+    // 2. Chained `cd sub && git reset --hard` captures Complete recovery bundle.
+    let (req2, input2) = make_pi_input(2, "cd sub && git reset --hard", false);
+    let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();
+    let CaptureOutcome::Durable {
+        spool_record_id: spool2,
+        recovery_preflight: Some(loc2),
+        ..
+    } = rt
+        .capture_with_recovery_preflight(input2, preflight(&req2, &worktree))
+        .unwrap()
+    else {
+        panic!("expected durable preflight for chained Pi bash command");
+    };
+    drop(rt);
+    let ack2 = barrier
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id: spool2,
+            recovery_capture_request_id: loc2.request_id,
+            pending_revision_id: loc2.pending_revision_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack2.status, RecoveryRequestStatus::Complete);
+    let current = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    let bundle2 = &current.state.bundles[&ack2.recovery_bundle_id.unwrap()];
+    assert!(!bundle2.tracked_diff_blob_refs.is_empty());
+
+    // 3. Chained `rm sub/tracked.txt && cargo test` matches tracked file via store git index.
+    let (req3, input3) = make_pi_input(3, "rm sub/tracked.txt && cargo test", false);
+    let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();
+    let CaptureOutcome::Durable {
+        spool_record_id: spool3,
+        recovery_preflight: Some(loc3),
+        ..
+    } = rt
+        .capture_with_recovery_preflight(input3, preflight(&req3, &worktree))
+        .unwrap()
+    else {
+        panic!("expected durable preflight for rm chain");
+    };
+    drop(rt);
+    let ack3 = barrier
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id: spool3,
+            recovery_capture_request_id: loc3.request_id,
+            pending_revision_id: loc3.pending_revision_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack3.status, RecoveryRequestStatus::Complete);
+    let current3 = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    assert_eq!(
+        current3
+            .terminal_request(loc3.request_id)
+            .unwrap()
+            .destructive_class,
+        DestructiveClass::TrackedFileRemove
+    );
+
+    // 4. Complex shell ($var / dynamic cd / pipe) classifies Unknown and is rejected NotAdmitted by daemon.
+    for (seq, complex_cmd) in [
+        (4_u64, "cd $DIR && git reset --hard"),
+        (5_u64, "cat sub/tracked.txt | git reset --hard"),
+        (6_u64, "rm -rf $TARGET"),
+    ] {
+        let (req, input) = make_pi_input(seq, complex_cmd, false);
+        let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();
+        let CaptureOutcome::Durable {
+            spool_record_id,
+            recovery_preflight: Some(loc),
+            ..
+        } = rt
+            .capture_with_recovery_preflight(input, preflight(&req, &worktree))
+            .unwrap()
+        else {
+            panic!("expected durable spool record");
+        };
+        drop(rt);
+        let err = barrier
+            .handle(evertrace_engine::RecoveryBarrierLocator {
+                spool_record_id,
+                recovery_capture_request_id: loc.request_id,
+                pending_revision_id: loc.pending_revision_id,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, evertrace_engine::RecoveryError::NotAdmitted);
+    }
+
+    // 5. Truncated `git ls-files --stage` probe (tiny bundle cap) fails with Probe, NOT NotAdmitted.
+    let mut tiny_snapshot = snapshot.clone();
+    tiny_snapshot.recovery_max_bundle_bytes = 16;
+    tiny_snapshot.recovery_max_untracked_total_bytes = 16;
+    tiny_snapshot.recovery_max_untracked_file_bytes = 16;
+    let tiny_barrier = RecoveryBarrierService::new(tiny_snapshot.clone(), handle.clone());
+    let (req_trunc, input_trunc) = make_pi_input(7_u64, "git reset --hard", false);
+    let mut rt = CaptureRuntime::open(tiny_snapshot).unwrap();
+    let CaptureOutcome::Durable {
+        spool_record_id: spool_trunc,
+        recovery_preflight: Some(loc_trunc),
+        ..
+    } = rt
+        .capture_with_recovery_preflight(input_trunc, preflight(&req_trunc, &worktree))
+        .unwrap()
+    else {
+        panic!("expected durable preflight for truncated probe test");
+    };
+    drop(rt);
+    let trunc_err = tiny_barrier
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id: spool_trunc,
+            recovery_capture_request_id: loc_trunc.request_id,
+            pending_revision_id: loc_trunc.pending_revision_id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(trunc_err, evertrace_engine::RecoveryError::Probe);
+
+    drop(tiny_barrier);
+    drop(barrier);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}

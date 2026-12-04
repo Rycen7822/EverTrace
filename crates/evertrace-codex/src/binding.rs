@@ -157,6 +157,20 @@ pub fn validated_bound_workspace(
     Ok(issued_workspace.into())
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeHostKind {
+    #[default]
+    Codex,
+    Pi,
+}
+
+impl NativeHostKind {
+    pub const fn is_codex(&self) -> bool {
+        matches!(self, Self::Codex)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum NativePermissionMode {
     #[serde(rename = "default")]
@@ -174,6 +188,8 @@ pub enum NativePermissionMode {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeToolUse<T> {
+    #[serde(default, skip_serializing_if = "NativeHostKind::is_codex")]
+    pub host_kind: NativeHostKind,
     pub cwd: String,
     pub hook_event_name: NativeToolUseEvent,
     pub model: String,
@@ -201,6 +217,8 @@ pub enum NativeToolUseEvent {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeInputSubmission {
+    #[serde(default, skip_serializing_if = "NativeHostKind::is_codex")]
+    pub host_kind: NativeHostKind,
     pub cwd: String,
     pub hook_event_name: NativeSubmissionEvent,
     pub model: String,
@@ -226,6 +244,8 @@ pub enum NativeSubmissionEvent {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeSessionStart {
+    #[serde(default, skip_serializing_if = "NativeHostKind::is_codex")]
+    pub host_kind: NativeHostKind,
     pub cwd: String,
     pub hook_event_name: String,
     pub model: String,
@@ -243,14 +263,69 @@ impl NativeSessionStart {
     }
 
     pub fn validate_host_fields(&self) -> Result<(), BindingError> {
+        let valid_source = match self.host_kind {
+            NativeHostKind::Codex => self.source == "startup",
+            NativeHostKind::Pi => matches!(
+                self.source.as_str(),
+                "startup" | "new" | "resume" | "fork" | "reload"
+            ),
+        };
         if self.hook_event_name != "SessionStart"
-            || self.source != "startup"
+            || !valid_source
             || !valid_lexical_absolute_path(&self.cwd)
             || [&self.model, &self.session_id].into_iter().any(|value| {
                 value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
             })
             || self.transcript_path.as_deref().is_some_and(|value| {
                 value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control)
+            })
+        {
+            return Err(BindingError::InvalidAnchor);
+        }
+        Ok(())
+    }
+}
+
+/// Fixed native Stop lifecycle signal. It prompts incremental session refresh
+/// without claiming a tool action or user prompt submission.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeStop {
+    #[serde(default, skip_serializing_if = "NativeHostKind::is_codex")]
+    pub host_kind: NativeHostKind,
+    pub cwd: String,
+    pub hook_event_name: String,
+    pub model: String,
+    pub permission_mode: NativePermissionMode,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl NativeStop {
+    pub fn from_json(bytes: &[u8]) -> Result<Self, BindingError> {
+        let value: Self = serde_json::from_slice(bytes).map_err(|_| BindingError::InvalidCall)?;
+        value.validate_host_fields()?;
+        Ok(value)
+    }
+
+    pub fn validate_host_fields(&self) -> Result<(), BindingError> {
+        if self.hook_event_name != "Stop"
+            || !valid_lexical_absolute_path(&self.cwd)
+            || [&self.model, &self.session_id].into_iter().any(|value| {
+                value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
+            })
+            || self.turn_id.as_deref().is_some_and(|value| {
+                value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
+            })
+            || self.transcript_path.as_deref().is_some_and(|value| {
+                value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control)
+            })
+            || self.reason.as_deref().is_some_and(|value| {
+                value.is_empty() || value.len() > 128 || value.chars().any(char::is_control)
             })
         {
             return Err(BindingError::InvalidAnchor);
@@ -523,5 +598,74 @@ mod tests {
                 .unwrap()
                 .targets_evertrace()
         );
+    }
+
+    #[test]
+    fn pi_host_envelopes_allow_pi_sources_nested_ids_and_stop() {
+        for source in ["startup", "new", "resume", "fork", "reload"] {
+            let raw = serde_json::json!({
+                "host_kind": "pi",
+                "cwd": "/workspace/project",
+                "hook_event_name": "SessionStart",
+                "model": "claude-sonnet-4-5",
+                "permission_mode": "default",
+                "session_id": "019d0000-0000-7000-8000-000000000001",
+                "source": source,
+                "transcript_path": null
+            });
+            let parsed = NativeSessionStart::from_json(&serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(parsed.host_kind, NativeHostKind::Pi);
+        }
+        let codex_resume = serde_json::json!({
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionStart",
+            "model": "gpt-5",
+            "permission_mode": "default",
+            "session_id": "session-a",
+            "source": "resume",
+            "transcript_path": null
+        });
+        assert!(
+            NativeSessionStart::from_json(&serde_json::to_vec(&codex_resume).unwrap()).is_err()
+        );
+
+        let stop = NativeStop::from_json(
+            &serde_json::to_vec(&serde_json::json!({
+                "host_kind": "pi",
+                "cwd": "/workspace/project",
+                "hook_event_name": "Stop",
+                "model": "claude-sonnet-4-5",
+                "permission_mode": "default",
+                "session_id": "019d0000-0000-7000-8000-000000000001",
+                "turn_id": "turn-1",
+                "transcript_path": "/tmp/sessions/--workspace-project--/2026-12-04T08-00-00-000Z_019d0000-0000-7000-8000-000000000001.jsonl",
+                "reason": "agent_end"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stop.host_kind, NativeHostKind::Pi);
+        assert_eq!(stop.reason.as_deref(), Some("agent_end"));
+
+        let nested = NativeToolUse::<TestToolInput>::from_json(
+            &serde_json::to_vec(&serde_json::json!({
+                "host_kind": "pi",
+                "cwd": "/workspace/project",
+                "hook_event_name": "PreToolUse",
+                "model": "claude-sonnet-4-5",
+                "permission_mode": "default",
+                "session_id": "019d0000-0000-7000-8000-000000000001",
+                "tool_input": {"action":"search","workspace":"@active","input":"needle","refs":[]},
+                "tool_name": CODEX_EVERTRACE_TOOL_NAME,
+                "tool_use_id": "call_1/0",
+                "transcript_path": null,
+                "turn_id": "turn-1"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        nested.validate_host_fields().unwrap();
+        assert_eq!(nested.host_kind, NativeHostKind::Pi);
+        assert!(nested.targets_evertrace());
     }
 }

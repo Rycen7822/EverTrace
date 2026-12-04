@@ -78,6 +78,22 @@ pub(crate) fn notify_session_import(wakeup: &watch::Sender<u64>) {
     wakeup.send_replace(next);
 }
 
+pub(super) fn merge_session_catalog_report(
+    slot: &mut Option<evertrace_engine::CodexCapabilities>,
+    incoming: evertrace_engine::CodexCapabilities,
+) {
+    if let Some(existing) = slot.as_mut() {
+        for root in incoming.session_catalog_roots {
+            existing.merge_session_root(root);
+        }
+        for root in incoming.verified_pi_config_roots {
+            let _ = existing.merge_verified_pi_config_root(std::path::Path::new(&root));
+        }
+    } else {
+        *slot = Some(incoming);
+    }
+}
+
 pub(crate) fn map_human_error(error: HumanGovernanceError) -> ErrorCode {
     match error {
         HumanGovernanceError::InvalidInput => ErrorCode::InvalidInput,

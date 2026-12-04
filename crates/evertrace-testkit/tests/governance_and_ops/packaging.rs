@@ -1261,6 +1261,7 @@ async fn daemon_routes_root_and_child_session_source_locators_to_their_own_trans
                 session_id: root_thread.to_owned(),
                 transcript_path: root_transcript.to_str().unwrap().to_owned(),
                 agent_id: None,
+                fresh_session_cwd: None,
             }),
         )
         .await
@@ -1301,6 +1302,7 @@ async fn daemon_routes_root_and_child_session_source_locators_to_their_own_trans
                 session_id: root_thread.to_owned(),
                 transcript_path: child_transcript.to_str().unwrap().to_owned(),
                 agent_id: Some(child_thread.to_owned()),
+                fresh_session_cwd: None,
             }),
         )
         .await
@@ -3365,4 +3367,388 @@ fn unsupported_host_and_bounded_service_probe_never_publish_wiring() {
     assert!(started.elapsed() < std::time::Duration::from_secs(6));
     assert!(!paths.host_config.exists());
     assert!(!paths.unit.exists());
+}
+
+#[tokio::test]
+async fn multi_host_codex_and_pi_install_uninstall_coexistence_and_pi_canary() {
+    use evertrace_engine::{
+        HostCanaryRequest, HostCanaryService, HostCanaryStatus, McpBindingAuthority,
+    };
+
+    let (root, codex_paths, config) = fixture();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    service(&codex_paths, "exit 0");
+    let config_bytes = fs::read(&codex_paths.config).unwrap();
+
+    // 1. Install Codex offline.
+    let codex_installed = install_offline(&codex_paths, false).unwrap();
+    assert!(codex_installed.service_available);
+    assert!(codex_paths.host_config.exists());
+    assert!(codex_paths.unit.exists());
+
+    // 2. Install Pi offline alongside Codex using a managed symlink launcher (like ~/.local/bin/pi).
+    let pi_agent_dir = root.path().join("pi-agent");
+    let pi_target_dir = pi_agent_dir.join("bin");
+    let pi_link_dir = root.path().join("bin");
+    for dir in [&pi_agent_dir, &pi_target_dir, &pi_link_dir] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let pi_target = pi_target_dir.join("pi");
+    fs::write(
+        &pi_target,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '0.42.0'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pi_target, fs::Permissions::from_mode(0o700)).unwrap();
+    let pi_executable = pi_link_dir.join("pi");
+    std::os::unix::fs::symlink(&pi_target, &pi_executable).unwrap();
+    let pi_paths = ManagedInstallPaths {
+        data_root: codex_paths.data_root.clone(),
+        host_config: pi_agent_dir.join("mcp.json"),
+        unit: codex_paths.unit.clone(),
+        config: codex_paths.config.clone(),
+        cli: codex_paths.cli.clone(),
+        mcp: codex_paths.mcp.clone(),
+        hook: codex_paths.hook.clone(),
+        daemon: codex_paths.daemon.clone(),
+        systemctl: codex_paths.systemctl.clone(),
+        host_executable: pi_executable.clone(),
+    };
+    let pi_installed =
+        evertrace_pi::install::install_offline(&pi_paths, &config_bytes, || Ok(())).unwrap();
+    assert!(pi_installed.service_available);
+    let pi_ext = evertrace_pi::install::managed_extension_path(&pi_paths.host_config).unwrap();
+    assert!(pi_paths.host_config.exists());
+    assert!(pi_ext.exists());
+    assert!(codex_paths.host_config.exists());
+    let mcp_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&pi_paths.host_config).unwrap()).unwrap();
+    let entry = &mcp_json["mcpServers"]["evertrace"];
+    assert_eq!(entry["exposure"].as_str(), Some("deferred"));
+    assert!(entry["description"].as_str().unwrap().chars().count() < 250);
+
+    // 3. Multi-host HostCanaryService runs Codex and Pi independently without clobbering.
+    let writer = JournalWriter::open(&codex_paths.data_root).await.unwrap();
+    let (handle, actor) = spawn_writer(writer, 16).unwrap();
+    let bindings =
+        McpBindingAuthority::from_device_key_dir(&codex_paths.data_root.join("keys")).unwrap();
+    let canary = HostCanaryService::new(
+        handle.clone(),
+        codex_paths.data_root.clone(),
+        codex_paths.config.clone(),
+        config.hash(),
+        bindings,
+    );
+    let hosts = canary.registered_hosts();
+    assert!(hosts.iter().any(|h| h.host_id == "codex_installed"));
+    assert!(hosts.iter().any(|h| h.host_id == "pi_installed"));
+    assert!(canary.run_registered("unknown_host").await.is_err());
+
+    let codex_diag = canary
+        .run(HostCanaryRequest {
+            host_executable: codex_paths.host_executable.to_string_lossy().into_owned(),
+            host_config: codex_paths.host_config.to_string_lossy().into_owned(),
+        })
+        .await;
+    assert_eq!(codex_diag.status, HostCanaryStatus::Observed);
+    assert!(codex_diag.native_delivery_observed && codex_diag.mcp_claim_consumed);
+
+    let pi_diag = canary
+        .run(HostCanaryRequest {
+            host_executable: pi_paths.host_executable.to_string_lossy().into_owned(),
+            host_config: pi_paths.host_config.to_string_lossy().into_owned(),
+        })
+        .await;
+    assert_eq!(pi_diag.status, HostCanaryStatus::Observed);
+    assert!(pi_diag.installed_path_observed());
+    assert!(
+        pi_diag.native_delivery_observed
+            && pi_diag.mcp_claim_consumed
+            && pi_diag.capture_receipt_observed
+    );
+    // Per-host state isolation: Codex status remains Observed after Pi ran.
+    assert_eq!(
+        canary.current_for_host("codex_installed"),
+        Some(codex_diag.clone())
+    );
+    assert_eq!(canary.current_for_host("pi_installed"), Some(pi_diag));
+
+    // Mutating Pi's managed extension invalidates ONLY pi_installed, not codex_installed.
+    let original_ext = fs::read(&pi_ext).unwrap();
+    let mut tampered_ext = original_ext.clone();
+    tampered_ext.extend_from_slice(b"\n// tampered\n");
+    fs::write(&pi_ext, &tampered_ext).unwrap();
+    assert_eq!(
+        canary.current_for_host("pi_installed").unwrap().status,
+        HostCanaryStatus::IdentityChanged
+    );
+    assert_eq!(
+        canary.current_for_host("codex_installed").unwrap().status,
+        HostCanaryStatus::Observed
+    );
+    fs::write(&pi_ext, &original_ext).unwrap();
+
+    // No leaked smoke workspaces in data_root/runtime.
+    assert!(
+        fs::read_dir(codex_paths.data_root.join("runtime"))
+            .unwrap()
+            .all(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                !name.starts_with("smoke-")
+            })
+    );
+
+    // 4. Uninstall Pi only -> Codex wiring and shared evertraced.service stay intact.
+    evertrace_pi::install::uninstall_offline(&pi_paths, &config_bytes, false).unwrap();
+    assert!(!pi_ext.exists());
+    assert!(codex_paths.host_config.exists());
+    assert!(codex_paths.unit.exists());
+    assert!(
+        evertrace_codex::install::validate_installed_wiring(
+            &codex_paths.data_root,
+            &codex_paths.config,
+            &codex_paths.host_config,
+        )
+        .is_ok()
+    );
+
+    // 5. Uninstall last remaining host (Codex) -> removes Codex wiring and shared service unit.
+    evertrace_codex::install::managed_uninstall_with_service(&codex_paths, &config_bytes, true)
+        .unwrap();
+    assert!(!codex_paths.unit.exists());
+
+    drop(canary);
+    drop(handle);
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pi_flat_session_dir_and_fresh_first_turn_work_on_fresh_daemon_via_real_hook() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let (root, codex_paths, _) = fixture();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    service(&codex_paths, "exit 0");
+    let config_bytes = fs::read(&codex_paths.config).unwrap();
+
+    // Workspace git repo trusted ONLY in Pi's `trust.json` (no Codex config.toml trust).
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "--allow-empty", "-qm", "pi flat hook e2e"][..],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let workspace = fs::canonicalize(workspace).unwrap();
+
+    // Install Pi offline under a custom PI_CODING_AGENT_DIR with NO standard `sessions/` dir.
+    let pi_agent_dir = root.path().join("pi-agent");
+    let pi_bin_dir = root.path().join("bin");
+    for dir in [&pi_agent_dir, &pi_bin_dir] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        pi_agent_dir.join("trust.json"),
+        serde_json::json!({ workspace.to_string_lossy().to_string(): true }).to_string(),
+    )
+    .unwrap();
+    let pi_exe = pi_bin_dir.join("pi");
+    fs::write(
+        &pi_exe,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '1.8.0'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pi_exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let pi_paths = ManagedInstallPaths {
+        data_root: codex_paths.data_root.clone(),
+        host_config: pi_agent_dir.join("mcp.json"),
+        unit: codex_paths.unit.clone(),
+        config: codex_paths.config.clone(),
+        cli: codex_paths.cli.clone(),
+        mcp: codex_paths.mcp.clone(),
+        hook: codex_paths.hook.clone(),
+        daemon: codex_paths.daemon.clone(),
+        systemctl: codex_paths.systemctl.clone(),
+        host_executable: pi_exe,
+    };
+    evertrace_pi::install::install_offline(&pi_paths, &config_bytes, || Ok(())).unwrap();
+
+    // Custom flat `--session-dir` completely outside `pi-agent/sessions/`.
+    let flat_dir = root.path().join("custom-flat-sessions");
+    fs::create_dir(&flat_dir).unwrap();
+    fs::set_permissions(&flat_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let session_id = "019d0000-0000-7000-8000-00000000f201";
+    let flat_transcript = flat_dir.join(format!("2026-10-18T12-34-56-789Z_{session_id}.jsonl"));
+
+    // Start a brand-new daemon (`session_catalog_report` starts as `None`).
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let daemon = Daemon(
+        Command::new(&pi_paths.daemon)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", std::env::var_os("PATH").expect("test PATH"))
+            .arg("--config")
+            .arg(&pi_paths.config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(root.path().join("pi-flat-daemon.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let socket = pi_paths.data_root.join("runtime/evertraced-v1.sock");
+    let snapshot_path = evertrace_capture::RuntimeSnapshot::snapshot_path(&pi_paths.data_root);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !package_health(socket.clone()).await || !snapshot_path.exists() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let invoke_hook = |payload: serde_json::Value| {
+        let mut child = Command::new(&pi_paths.hook)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PI_CODING_AGENT_DIR", &pi_agent_dir)
+            .env("PATH", std::env::var_os("PATH").expect("test PATH"))
+            .args(["--runtime-snapshot", snapshot_path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    // 1. SessionStart fires BEFORE Pi creates the flat `.jsonl` file.
+    invoke_hook(serde_json::json!({
+        "host_kind": "pi",
+        "cwd": workspace,
+        "hook_event_name": "SessionStart",
+        "model": "claude-sonnet-4-5",
+        "permission_mode": "default",
+        "session_id": session_id,
+        "source": "startup",
+        "transcript_path": flat_transcript,
+    }));
+
+    // 2. Pi lazily creates the flat `.jsonl` on Turn 1 and fires Stop.
+    let lines = [
+        serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": session_id,
+            "timestamp": "2026-10-18T12:34:56.789Z",
+            "cwd": workspace,
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "message",
+            "id": "u1",
+            "parentId": serde_json::Value::Null,
+            "timestamp": "2026-10-18T12:35:00.000Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "FLAT_TURN_1_PROMPT"}]}
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "message",
+            "id": "a1",
+            "parentId": "u1",
+            "timestamp": "2026-10-18T12:35:01.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "FLAT_TURN_1_REPLY"}]}
+        })
+        .to_string(),
+    ];
+    fs::write(&flat_transcript, format!("{}\n", lines.join("\n"))).unwrap();
+    fs::set_permissions(&flat_transcript, fs::Permissions::from_mode(0o600)).unwrap();
+
+    invoke_hook(serde_json::json!({
+        "host_kind": "pi",
+        "cwd": workspace,
+        "hook_event_name": "Stop",
+        "model": "claude-sonnet-4-5",
+        "permission_mode": "default",
+        "session_id": session_id,
+        "turn_id": "turn-0-abc12345",
+        "reason": "agent_end",
+        "transcript_path": flat_transcript,
+    }));
+
+    // Give the running daemon's BackgroundScheduler time to import Turn 1 automatically.
+    let source_key = format!("session-pi:{session_id}");
+    let import_deadline = Instant::now() + Duration::from_secs(10);
+    let mut imported_turn_1 = false;
+    while Instant::now() < import_deadline {
+        if let Ok(reader) =
+            evertrace_store::StoreReadHandle::open_read_only(&pi_paths.data_root).await
+            && let Ok(rows) = reader.journal_rows().await
+        {
+            let has_prompt = rows.iter().any(|row| {
+                matches!(
+                    row.payload(),
+                    Ok(evertrace_store::JournalPayload::EvidenceSurfaceRecorded(surface))
+                        if surface.protected_text.contains("FLAT_TURN_1_PROMPT")
+                )
+            });
+            if has_prompt {
+                imported_turn_1 = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(daemon);
+
+    assert!(
+        imported_turn_1,
+        "expected fresh daemon to resolve verified Pi trust.json for flat --session-dir and import Turn 1"
+    );
+    let writer = JournalWriter::open(&pi_paths.data_root).await.unwrap();
+    let (handle, actor) = spawn_writer(writer, 16).unwrap();
+    let ctx = handle
+        .session_import_context(&source_key)
+        .await
+        .unwrap()
+        .expect("flat Pi session must be observed");
+    assert_eq!(
+        ctx.current
+            .metadata
+            .prospective_origin
+            .expect("prospective origin")
+            .observed_end,
+        0
+    );
+    drop(handle);
+    actor.await.unwrap().unwrap();
 }

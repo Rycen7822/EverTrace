@@ -118,6 +118,8 @@ pub struct ObserveSessionSourceCommand {
     pub session_id: String,
     pub transcript_path: String,
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_session_cwd: Option<String>,
 }
 
 impl ObserveSessionSourceCommand {
@@ -133,6 +135,15 @@ impl ObserveSessionSourceCommand {
             && !self.transcript_path.chars().any(char::is_control)
             && self.agent_id.as_deref().is_none_or(|value| {
                 !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+            })
+            && self.fresh_session_cwd.as_deref().is_none_or(|value| {
+                !value.is_empty()
+                    && value.len() <= 4096
+                    && Path::new(value).is_absolute()
+                    && !Path::new(value).components().any(|component| {
+                        matches!(component, Component::CurDir | Component::ParentDir)
+                    })
+                    && !value.chars().any(char::is_control)
             })
     }
 }

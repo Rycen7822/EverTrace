@@ -4993,12 +4993,27 @@ fn is_verified_importer_weak_normalization(
         && observation.source_record_identity == receipt.source_record_identity
         && observation.source_receipt_ref == receipt.source_receipt_id
         && receipt.source_observation_id == observation.source_observation_id
-        && receipt.source_kind == evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl
         && evertrace_store::is_session_import_source(receipt.source_instance_id.as_str())
-        && receipt.identity_domain == "codex-session-jsonl-v1"
+        && matches!(
+            (
+                receipt.source_kind,
+                receipt.identity_domain.as_str(),
+                receipt.adapter_manifest_ref.as_str(),
+                receipt.eligible_event_manifest_ref.as_str(),
+            ),
+            (
+                evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl,
+                "codex-session-jsonl-v1",
+                "codex-session-import-v1",
+                "codex-session-import-events-v1",
+            ) | (
+                evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl,
+                evertrace_pi::PI_IDENTITY_DOMAIN,
+                "pi-session-import-v1",
+                "pi-session-import-events-v1",
+            )
+        )
         && receipt.source_ref.strip_prefix("session:") == Some(receipt.source_session_ref.as_str())
-        && receipt.adapter_manifest_ref == "codex-session-import-v1"
-        && receipt.eligible_event_manifest_ref == "codex-session-import-events-v1"
         && receipt.adapter_revision == 1
         && matches!(receipt.parser_revision, 1 | 2)
         && receipt.canonicalization_revision == 1
@@ -5712,8 +5727,7 @@ impl SynthesisIdle {
             receipt
                 .validate()
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-            if receipt.source_kind
-                == evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl
+            if receipt.source_kind.is_session_transcript()
                 && receipt.observation_role == evertrace_domain::evidence::ObservationRole::Message
                 && let (Some(repository), Some(worktree)) =
                     (receipt.repository_instance_id, receipt.worktree_instance_id)

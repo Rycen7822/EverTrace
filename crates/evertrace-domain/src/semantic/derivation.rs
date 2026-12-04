@@ -56,7 +56,7 @@ impl SemanticSourceTarget {
         after_sequence: u64,
         through_sequence: u64,
     ) -> bool {
-        receipt.source_kind == crate::evidence::EvidenceSourceKind::CodexSessionJsonl
+        receipt.source_kind.is_session_transcript()
             && receipt.observation_role == crate::evidence::ObservationRole::Message
             && receipt.unsupported_record_classification.is_none()
             && receipt.source_instance_id == self.source_instance_id

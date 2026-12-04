@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use evertrace_engine::{
     McpBindingIssue, McpServiceAction, McpServiceRequest, RecallCueOutcome,
-    repository::observe_session_catalog_report,
+    repository::{
+        NativeHostPeer, is_pi_transcript_path, observe_session_catalog_report,
+        observe_verified_pi_hook_config_root,
+    },
 };
 use evertrace_protocol::{
     command::{McpBindingIssueCommand, McpCallCommand, RecallCueCommand},
@@ -22,13 +25,31 @@ pub(super) async fn handle_issue_mcp_binding(
     if req.context.client_kind != ClientKind::Hook {
         return Err(ErrorCode::Untrusted);
     }
-    let observed = observe_session_catalog_report(
+    let mut observed = observe_session_catalog_report(
         issue.transcript_path.as_deref(),
         &issue.session_id,
         &issue.tool_use_id,
         issue.agent_id.as_deref(),
     )
     .ok();
+    if let (Some(report), Some(peer), Some(transcript)) = (
+        observed.as_mut(),
+        req.context.peer_credentials,
+        issue.transcript_path.as_deref(),
+    ) && is_pi_transcript_path(transcript)
+        && let Some(agent_dir) = observe_verified_pi_hook_config_root(
+            NativeHostPeer {
+                pid: peer.pid,
+                uid: peer.uid,
+                gid: peer.gid,
+            },
+            &req.services.data_dir,
+            &req.services.config_path,
+            std::time::Instant::now() + std::time::Duration::from_millis(500),
+        )
+    {
+        let _ = report.merge_verified_pi_config_root(&agent_dir);
+    }
     let grant = req
         .services
         .mcp_bindings
@@ -47,7 +68,10 @@ pub(super) async fn handle_issue_mcp_binding(
             observed.clone().map(Arc::new),
         )
         .map_err(|_| ErrorCode::Untrusted)?;
-    *req.services.session_catalog_report.write().await = observed;
+    if let Some(report) = observed {
+        let mut slot = req.services.session_catalog_report.write().await;
+        super::merge_session_catalog_report(&mut slot, report);
+    }
     notify_session_import(&req.services.session_import_wakeup);
     Ok(Response::McpBindingIssued(McpBindingIssuedResponse {
         bound_workspace: grant.bound_workspace,

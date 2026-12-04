@@ -29,6 +29,8 @@ use tokio::{
 use crate::dispatch::{RequestServices, dispatch_command, hex, notify_session_import};
 
 pub(crate) struct DaemonServices {
+    pub config_path: PathBuf,
+    pub data_dir: PathBuf,
     pub engine: Arc<EngineService>,
     pub config_reload: Arc<ConfigReloadService>,
     pub shutdown: watch::Sender<bool>,

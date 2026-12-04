@@ -182,10 +182,12 @@ dependencies = [
  "evertrace-codex",
  "evertrace-domain",
  "evertrace-engine",
+ "evertrace-pi",
  "evertrace-protocol",
  "evertrace-store",
  "rustix",
  "serde_json",
+ "tempfile",
  "tokio",
  "zvec-rust-build",
 ]
@@ -225,6 +227,7 @@ dependencies = [
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
+ "evertrace-pi",
  "evertrace-protocol",
  "evertrace-store",
  "reqwest",
@@ -245,7 +248,20 @@ dependencies = [
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
+ "evertrace-pi",
  "evertrace-protocol",
+]
+
+[[package]]
+name = "evertrace-pi"
+version = "0.0.0"
+dependencies = [
+ "evertrace-codex",
+ "evertrace-domain",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -285,6 +301,7 @@ dependencies = [
  "evertrace-codex",
  "evertrace-domain",
  "evertrace-engine",
+ "evertrace-pi",
  "evertrace-protocol",
  "evertrace-store",
  "rusqlite",

@@ -70,7 +70,7 @@ pub struct InstalledWiringTargets {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FileIdentity {
+pub struct FileIdentity {
     device: u64,
     inode: u64,
     length: u64,
@@ -116,7 +116,7 @@ fn install_nonce() -> String {
     )
 }
 
-struct InstallFile {
+pub struct InstallFile {
     path: PathBuf,
     parent: File,
     original: Option<(FileIdentity, Vec<u8>)>,
@@ -130,7 +130,7 @@ struct InstallFile {
 }
 
 impl InstallFile {
-    fn read(path: &Path) -> Result<Self, InstallError> {
+    pub fn read(path: &Path) -> Result<Self, InstallError> {
         let parent_path = path.parent().ok_or(InstallError::InvalidType)?;
         for ancestor in parent_path.ancestors() {
             let metadata = fs::symlink_metadata(ancestor).map_err(map_io)?;
@@ -179,7 +179,43 @@ impl InstallFile {
         })
     }
 
-    fn revalidate(&self, expected: Option<&FileIdentity>) -> Result<(), InstallError> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn original_bytes(&self) -> Option<&[u8]> {
+        self.original.as_ref().map(|(_, bytes)| bytes.as_slice())
+    }
+
+    pub fn original_identity(&self) -> Option<&FileIdentity> {
+        self.original.as_ref().map(|(id, _)| id)
+    }
+
+    pub fn published_identity(&self) -> Option<&FileIdentity> {
+        self.published.as_ref()
+    }
+
+    pub fn set_desired(&mut self, desired: Option<Vec<u8>>) {
+        self.desired = desired;
+    }
+
+    pub fn backup(&self) -> Option<&Path> {
+        self.backup.as_deref()
+    }
+
+    pub fn temporary(&self) -> Option<&Path> {
+        self.temporary.as_deref()
+    }
+
+    pub fn is_changed(&self) -> bool {
+        self.changed
+    }
+
+    pub fn is_unchanged_from_original(&self) -> bool {
+        self.original.as_ref().map(|(_, bytes)| bytes) == self.desired.as_ref()
+    }
+
+    pub fn revalidate(&self, expected: Option<&FileIdentity>) -> Result<(), InstallError> {
         let current_parent =
             fs::symlink_metadata(self.path.parent().ok_or(InstallError::InvalidType)?)
                 .map_err(map_io)?;
@@ -203,7 +239,7 @@ impl InstallFile {
         }
     }
 
-    fn publish(&mut self) -> Result<(), InstallError> {
+    pub fn publish(&mut self) -> Result<(), InstallError> {
         self.revalidate(self.original.as_ref().map(|(id, _)| id))?;
         if self.original.as_ref().map(|(_, bytes)| bytes) == self.desired.as_ref() {
             return Ok(());
@@ -270,7 +306,7 @@ impl InstallFile {
         }
     }
 
-    fn rollback(&self) -> Result<(), InstallError> {
+    pub fn rollback(&self) -> Result<(), InstallError> {
         if self.original.as_ref().map(|(_, bytes)| bytes) == self.desired.as_ref() || !self.changed
         {
             return self.revalidate(self.original.as_ref().map(|(id, _)| id));
@@ -293,7 +329,7 @@ impl InstallFile {
     }
 }
 
-fn shell_path(path: &Path) -> Result<String, InstallError> {
+pub fn shell_path(path: &Path) -> Result<String, InstallError> {
     let text = path.to_str().ok_or(InstallError::InvalidType)?;
     if !path.is_absolute() || text.chars().any(char::is_control) {
         return Err(InstallError::InvalidType);
@@ -800,7 +836,7 @@ fn wiring_host_locator(bytes: &[u8]) -> Result<Option<(PathBuf, PathBuf)>, Insta
     }
 }
 
-fn ensure_install_parent(path: &Path) -> Result<(), InstallError> {
+pub fn ensure_install_parent(path: &Path) -> Result<(), InstallError> {
     let mut missing = Vec::new();
     for parent in path.ancestors() {
         match fs::symlink_metadata(parent) {
@@ -819,30 +855,31 @@ fn ensure_install_parent(path: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn package_metadata(path: &Path) -> Result<fs::Metadata, InstallError> {
+pub fn package_metadata(path: &Path) -> Result<fs::Metadata, InstallError> {
     for parent in path.parent().ok_or(InstallError::InvalidType)?.ancestors() {
         let metadata = fs::symlink_metadata(parent).map_err(map_io)?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(InstallError::InvalidType);
         }
     }
+    let uid = current_uid()?;
     let metadata = fs::symlink_metadata(path).map_err(map_io)?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
-        || ![0, current_uid()?].contains(&metadata.uid())
+        || ![0, uid].contains(&metadata.uid())
         || metadata.mode() & 0o022 != 0
         || metadata.mode() & 0o111 == 0
     {
         return Err(InstallError::InvalidType);
     }
     let parent = fs::metadata(path.parent().ok_or(InstallError::InvalidType)?).map_err(map_io)?;
-    if ![0, current_uid()?].contains(&parent.uid()) || parent.mode() & 0o022 != 0 {
+    if ![0, uid].contains(&parent.uid()) || parent.mode() & 0o022 != 0 {
         return Err(InstallError::InvalidPermissions);
     }
     Ok(metadata)
 }
 
-fn unit_bytes(daemon: &Path, config: &Path) -> Result<Vec<u8>, InstallError> {
+pub fn unit_bytes(daemon: &Path, config: &Path) -> Result<Vec<u8>, InstallError> {
     let quote = |path: &Path| -> Result<String, InstallError> {
         let value = path.to_str().ok_or(InstallError::InvalidType)?;
         if !path.is_absolute() || value.chars().any(char::is_control) {
@@ -884,6 +921,20 @@ pub(crate) fn bounded_install_command_before(
     host_home: Option<&Path>,
     deadline: std::time::Instant,
 ) -> Result<(i32, String), InstallError> {
+    bounded_command_with_env(
+        executable,
+        arguments,
+        host_home.map(|home| ("CODEX_HOME", home)),
+        deadline,
+    )
+}
+
+pub fn bounded_command_with_env(
+    executable: &Path,
+    arguments: &[&str],
+    env: Option<(&str, &Path)>,
+    deadline: std::time::Instant,
+) -> Result<(i32, String), InstallError> {
     use std::{
         os::fd::OwnedFd,
         os::unix::net::UnixStream,
@@ -902,8 +953,8 @@ pub(crate) fn bounded_install_command_before(
         .stdin(Stdio::null())
         .stdout(Stdio::from(descriptor))
         .stderr(Stdio::null());
-    if let Some(home) = host_home {
-        command.env("CODEX_HOME", home);
+    if let Some((key, value)) = env {
+        command.env(key, value);
     }
     let mut child = command.spawn().map_err(map_io)?;
     let mut bytes = Vec::new();
@@ -952,7 +1003,50 @@ fn user_service(executable: &Path, arguments: &[&str]) -> Result<(i32, String), 
     bounded_install_command(executable, &args, None)
 }
 
-fn require_service(executable: &Path, arguments: &[&str]) -> Result<(), InstallError> {
+pub fn probe_user_service(
+    systemctl: &Path,
+    unit: &Path,
+    unit_exists: bool,
+    previous_service: &mut Option<(bool, bool)>,
+) -> Result<bool, InstallError> {
+    match fs::symlink_metadata(systemctl) {
+        Ok(_) => {
+            package_metadata(systemctl)?;
+            let (success, fragment) = user_service(
+                systemctl,
+                &[
+                    "show",
+                    "evertraced.service",
+                    "--property=FragmentPath",
+                    "--value",
+                ],
+            )?;
+            if success == 0
+                && !fragment.trim().is_empty()
+                && (!unit_exists
+                    || fragment.trim() != unit.to_str().ok_or(InstallError::InvalidType)?)
+            {
+                return Err(InstallError::InvalidType);
+            }
+            if success == 0 && unit_exists {
+                let enabled = user_service(systemctl, &["is-enabled", "evertraced.service"])?;
+                let active = user_service(systemctl, &["is-active", "evertraced.service"])?;
+                if !matches!(enabled.1.trim(), "enabled" | "disabled")
+                    || !matches!(active.1.trim(), "active" | "inactive" | "failed")
+                {
+                    return Err(InstallError::InvalidType);
+                }
+                *previous_service =
+                    Some((enabled.1.trim() == "enabled", active.1.trim() == "active"));
+            }
+            Ok(success == 0)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(map_io(error)),
+    }
+}
+
+pub fn require_service(executable: &Path, arguments: &[&str]) -> Result<(), InstallError> {
     match user_service(executable, arguments)?.0 {
         0 => Ok(()),
         code => Err(InstallError::ServiceExit(code)),
@@ -965,13 +1059,183 @@ pub fn managed_install(
     uninstall: bool,
     ensure_runtime: impl FnOnce() -> Result<(), InstallError>,
 ) -> Result<ManagedInstallResult, ManagedInstallError> {
-    let mut edits: Vec<InstallFile> = Vec::new();
+    managed_install_inner(paths, config_bytes, uninstall, true, ensure_runtime)
+}
+
+pub fn managed_uninstall_with_service(
+    paths: &ManagedInstallPaths,
+    config_bytes: &[u8],
+    manage_service: bool,
+) -> Result<ManagedInstallResult, ManagedInstallError> {
+    managed_install_inner(paths, config_bytes, true, manage_service, || Ok(()))
+}
+
+pub struct ManagedTransactionSpec<'a> {
+    pub paths: &'a ManagedInstallPaths,
+    pub uninstall: bool,
+    pub manage_service: bool,
+    pub host_hooks_enabled: Option<bool>,
+    pub unit_edit_index: Option<usize>,
+    pub unit_exists: bool,
+}
+
+pub fn execute_managed_transaction(
+    spec: ManagedTransactionSpec<'_>,
+    edits: &mut [InstallFile],
+    ensure_runtime: impl FnOnce() -> Result<(), InstallError>,
+    post_publish: impl FnOnce(),
+) -> Result<ManagedInstallResult, ManagedInstallError> {
+    let paths = spec.paths;
+    let uninstall = spec.uninstall;
+    let manage_service = spec.manage_service;
     let mut service_started = false;
     let mut service_attempted = false;
     let mut previous_service = None;
-    let mut stage = "host probe";
+    let mut stage = "service probe";
     let result = (|| {
-        if paths.unit.file_name().and_then(|name| name.to_str()) != Some("evertraced.service") {
+        let service_available = if manage_service {
+            probe_user_service(
+                &paths.systemctl,
+                &paths.unit,
+                spec.unit_exists,
+                &mut previous_service,
+            )?
+        } else {
+            false
+        };
+        if !uninstall {
+            stage = "package assets";
+            for asset in [&paths.cli, &paths.mcp, &paths.daemon, &paths.hook] {
+                package_metadata(asset)?;
+            }
+            ensure_install_parent(&paths.data_root)?;
+            stage = "runtime preparation";
+            ensure_runtime()?;
+        }
+        if manage_service && service_available && uninstall && spec.unit_exists {
+            stage = "service removal";
+            for edit in edits.iter() {
+                edit.revalidate(edit.original_identity())?;
+            }
+            service_attempted = true;
+            require_service(
+                &paths.systemctl,
+                &["disable", "--now", "evertraced.service"],
+            )?;
+        }
+        stage = "configuration publication";
+        for edit in edits.iter_mut() {
+            edit.publish()?;
+        }
+        stage = "service publication";
+        if manage_service
+            && service_available
+            && (uninstall && spec.unit_exists || !uninstall && !spec.unit_exists)
+        {
+            for edit in edits.iter() {
+                let expected = if edit.is_unchanged_from_original() {
+                    edit.original_identity()
+                } else {
+                    edit.published_identity()
+                };
+                edit.revalidate(expected)?;
+            }
+            service_attempted = true;
+            require_service(&paths.systemctl, &["daemon-reload"])?;
+            if !uninstall {
+                service_started = true;
+                require_service(&paths.systemctl, &["enable", "--now", "evertraced.service"])?;
+            }
+        }
+        post_publish();
+        Ok(ManagedInstallResult {
+            service_available,
+            backups: edits
+                .iter()
+                .filter_map(|edit| edit.backup().map(Path::to_path_buf))
+                .collect(),
+            manual_command: format!(
+                "{} --config {}",
+                shell_path(&paths.daemon)?,
+                shell_path(&paths.config)?
+            ),
+            host_hooks_enabled: spec.host_hooks_enabled,
+        })
+    })();
+    result.map_err(|cause| {
+        let mut preserved = Vec::new();
+        let unit_owned = spec
+            .unit_edit_index
+            .and_then(|idx| edits.get(idx))
+            .is_some_and(|edit| {
+                edit.revalidate(if edit.is_changed() {
+                    edit.published_identity()
+                } else {
+                    edit.original_identity()
+                })
+                .is_ok()
+            });
+        let mut rollback_complete = !service_started
+            || unit_owned
+                && require_service(
+                    &paths.systemctl,
+                    &["disable", "--now", "evertraced.service"],
+                )
+                .is_ok();
+        if !rollback_complete {
+            preserved.push(paths.unit.clone());
+        }
+        for edit in edits.iter().rev() {
+            if edit.rollback().is_err() {
+                rollback_complete = false;
+                preserved.push(edit.path().to_path_buf());
+            }
+            preserved.extend(edit.temporary().map(Path::to_path_buf));
+            if let Some(backup) = edit.backup()
+                && backup.exists()
+            {
+                preserved.push(backup.to_path_buf());
+            }
+        }
+        if service_attempted && unit_owned && rollback_complete {
+            if require_service(&paths.systemctl, &["daemon-reload"]).is_err() {
+                preserved.push(paths.unit.clone());
+            }
+            if let Some((enabled, active)) = previous_service {
+                for action in [
+                    if enabled { "enable" } else { "disable" },
+                    if active { "start" } else { "stop" },
+                ] {
+                    if require_service(&paths.systemctl, &[action, "evertraced.service"]).is_err() {
+                        preserved.push(paths.unit.clone());
+                    }
+                }
+            }
+        } else if service_attempted {
+            preserved.push(paths.unit.clone());
+        }
+        ManagedInstallError {
+            stage,
+            cause,
+            preserved,
+        }
+    })
+}
+
+fn managed_install_inner(
+    paths: &ManagedInstallPaths,
+    config_bytes: &[u8],
+    uninstall: bool,
+    manage_service: bool,
+    ensure_runtime: impl FnOnce() -> Result<(), InstallError>,
+) -> Result<ManagedInstallResult, ManagedInstallError> {
+    let mut edits: Vec<InstallFile> = Vec::new();
+    let mut unit_edit_index: Option<usize> = None;
+    let mut stage = "host probe";
+    let prepared = (|| {
+        if manage_service
+            && paths.unit.file_name().and_then(|name| name.to_str()) != Some("evertraced.service")
+        {
             return Err(InstallError::InvalidType);
         }
         let host_hooks_enabled = if uninstall {
@@ -989,8 +1253,17 @@ pub fn managed_install(
                 .hooks_enabled,
             )
         };
-        for path in [&paths.host_config, &paths.unit, &paths.config] {
-            ensure_install_parent(path.parent().ok_or(InstallError::InvalidType)?)?;
+        if manage_service {
+            for path in [&paths.host_config, &paths.unit, &paths.config] {
+                ensure_install_parent(path.parent().ok_or(InstallError::InvalidType)?)?;
+            }
+        } else {
+            ensure_install_parent(
+                paths
+                    .host_config
+                    .parent()
+                    .ok_or(InstallError::InvalidType)?,
+            )?;
         }
         stage = "host wiring";
         let mut host = InstallFile::read(&paths.host_config)?;
@@ -1048,183 +1321,60 @@ pub fn managed_install(
             Some(merged)
         };
         stage = "unit ownership";
-        let mut unit = InstallFile::read(&paths.unit)?;
-        let expected_unit = unit_bytes(&paths.daemon, &paths.config)?;
-        if unit
-            .original
-            .as_ref()
-            .is_some_and(|(_, original)| *original != expected_unit)
-        {
-            return Err(InstallError::InvalidType);
-        }
-        let unit_exists = unit.original.is_some();
-        unit.desired = (!uninstall).then_some(expected_unit);
-        let mut config = InstallFile::read(&paths.config)?;
-        if let Some((_, bytes)) = &config.original
-            && bytes != config_bytes
-        {
-            return Err(InstallError::InvalidType);
-        }
-        config.desired = config
-            .original
-            .as_ref()
-            .map(|(_, bytes)| bytes.clone())
-            .or_else(|| (!uninstall).then(|| config_bytes.to_vec()));
-        edits.extend([config, host, unit]);
-        stage = "service probe";
-        let service_available = match fs::symlink_metadata(&paths.systemctl) {
-            Ok(_) => {
-                package_metadata(&paths.systemctl)?;
-                let (success, fragment) = user_service(
-                    &paths.systemctl,
-                    &[
-                        "show",
-                        "evertraced.service",
-                        "--property=FragmentPath",
-                        "--value",
-                    ],
-                )?;
-                if success == 0
-                    && !fragment.trim().is_empty()
-                    && (!unit_exists
-                        || fragment.trim()
-                            != paths.unit.to_str().ok_or(InstallError::InvalidType)?)
-                {
-                    return Err(InstallError::InvalidType);
-                }
-                if success == 0 && unit_exists {
-                    let enabled =
-                        user_service(&paths.systemctl, &["is-enabled", "evertraced.service"])?;
-                    let active =
-                        user_service(&paths.systemctl, &["is-active", "evertraced.service"])?;
-                    if !matches!(enabled.1.trim(), "enabled" | "disabled")
-                        || !matches!(active.1.trim(), "active" | "inactive" | "failed")
-                    {
-                        return Err(InstallError::InvalidType);
-                    }
-                    previous_service =
-                        Some((enabled.1.trim() == "enabled", active.1.trim() == "active"));
-                }
-                success == 0
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(map_io(error)),
-        };
-        if !uninstall {
-            stage = "package assets";
-            package_metadata(&paths.cli)?;
-            package_metadata(&paths.mcp)?;
-            package_metadata(&paths.daemon)?;
-            package_metadata(&paths.hook)?;
-            ensure_install_parent(&paths.data_root)?;
-            stage = "runtime preparation";
-            ensure_runtime()?;
-        }
-        if service_available && uninstall && unit_exists {
-            stage = "service removal";
-            for edit in &edits {
-                edit.revalidate(edit.original.as_ref().map(|(id, _)| id))?;
-            }
-            service_attempted = true;
-            require_service(
-                &paths.systemctl,
-                &["disable", "--now", "evertraced.service"],
-            )?;
-        }
-        stage = "configuration publication";
-        for edit in &mut edits {
-            edit.publish()?;
-        }
-        stage = "service publication";
-        if service_available && (uninstall && unit_exists || !uninstall && !unit_exists) {
-            for edit in &edits {
-                let expected =
-                    if edit.original.as_ref().map(|(_, bytes)| bytes) == edit.desired.as_ref() {
-                        edit.original.as_ref().map(|(id, _)| id)
-                    } else {
-                        edit.published.as_ref()
-                    };
-                edit.revalidate(expected)?;
-            }
-            service_attempted = true;
-            require_service(&paths.systemctl, &["daemon-reload"])?;
-            if !uninstall {
-                service_started = true;
-                require_service(&paths.systemctl, &["enable", "--now", "evertraced.service"])?;
-            }
-        }
-        Ok(ManagedInstallResult {
-            service_available,
-            backups: edits
-                .iter()
-                .filter_map(|edit| edit.backup.clone())
-                .collect(),
-            manual_command: format!(
-                "{} --config {}",
-                shell_path(&paths.daemon)?,
-                shell_path(&paths.config)?
-            ),
-            host_hooks_enabled,
-        })
-    })();
-    result.map_err(|cause| {
-        let mut preserved = Vec::new();
-        let unit_owned = edits.get(2).is_some_and(|edit| {
-            edit.revalidate(if edit.changed {
-                edit.published.as_ref()
-            } else {
-                edit.original.as_ref().map(|(id, _)| id)
-            })
-            .is_ok()
-        });
-        let mut rollback_complete = !service_started
-            || unit_owned
-                && require_service(
-                    &paths.systemctl,
-                    &["disable", "--now", "evertraced.service"],
-                )
-                .is_ok();
-        if !rollback_complete {
-            preserved.push(paths.unit.clone());
-        }
-        for edit in edits.iter().rev() {
-            if edit.rollback().is_err() {
-                rollback_complete = false;
-                preserved.push(edit.path.clone());
-            }
-            preserved.extend(edit.temporary.clone());
-            if let Some(backup) = &edit.backup
-                && backup.exists()
+        let mut unit_exists = false;
+        if manage_service {
+            let mut config = InstallFile::read(&paths.config)?;
+            if let Some((_, bytes)) = &config.original
+                && bytes != config_bytes
             {
-                preserved.push(backup.clone());
+                return Err(InstallError::InvalidType);
             }
+            config.desired = config
+                .original
+                .as_ref()
+                .map(|(_, bytes)| bytes.clone())
+                .or_else(|| (!uninstall).then(|| config_bytes.to_vec()));
+            edits.push(config);
         }
-        if service_attempted && unit_owned && rollback_complete {
-            if require_service(&paths.systemctl, &["daemon-reload"]).is_err() {
-                preserved.push(paths.unit.clone());
+        edits.push(host);
+        if manage_service {
+            let mut unit = InstallFile::read(&paths.unit)?;
+            let expected_unit = unit_bytes(&paths.daemon, &paths.config)?;
+            if unit
+                .original
+                .as_ref()
+                .is_some_and(|(_, original)| *original != expected_unit)
+            {
+                return Err(InstallError::InvalidType);
             }
-            if let Some((enabled, active)) = previous_service {
-                for action in [
-                    if enabled { "enable" } else { "disable" },
-                    if active { "start" } else { "stop" },
-                ] {
-                    if require_service(&paths.systemctl, &[action, "evertraced.service"]).is_err() {
-                        preserved.push(paths.unit.clone());
-                    }
-                }
-            }
-        } else if service_attempted {
-            preserved.push(paths.unit.clone());
+            unit_exists = unit.original.is_some();
+            unit.desired = (!uninstall).then_some(expected_unit);
+            unit_edit_index = Some(edits.len());
+            edits.push(unit);
         }
-        ManagedInstallError {
-            stage,
-            cause,
-            preserved,
-        }
-    })
+        Ok((host_hooks_enabled, unit_exists))
+    })();
+    let (host_hooks_enabled, unit_exists) = prepared.map_err(|cause| ManagedInstallError {
+        stage,
+        cause,
+        preserved: Vec::new(),
+    })?;
+    execute_managed_transaction(
+        ManagedTransactionSpec {
+            paths,
+            uninstall,
+            manage_service,
+            host_hooks_enabled,
+            unit_edit_index,
+            unit_exists,
+        },
+        &mut edits,
+        ensure_runtime,
+        || {},
+    )
 }
 
-fn current_uid() -> Result<u32, InstallError> {
+pub fn current_uid() -> Result<u32, InstallError> {
     fs::metadata("/proc/self")
         .map(|value| value.uid())
         .map_err(map_io)

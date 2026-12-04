@@ -276,7 +276,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let maintenance_active = Arc::new(AtomicBool::new(false));
+    let absolute_config_path = std::path::absolute(&config_path)?;
     let services = Arc::new(DaemonServices {
+        config_path: absolute_config_path,
+        data_dir: data_dir.clone(),
         engine: Arc::clone(&engine),
         config_reload: Arc::clone(&config_reload),
         shutdown: shutdown_tx.clone(),

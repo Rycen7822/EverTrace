@@ -39,7 +39,7 @@ impl From<&evertrace_domain::evidence::SourceReceipt> for Metadata {
 
 impl Metadata {
     fn scope(&self) -> Option<SemanticSourceTarget> {
-        (self.source_kind == EvidenceSourceKind::CodexSessionJsonl
+        (self.source_kind.is_session_transcript()
             && self.observation_role == ObservationRole::Message
             && self.unsupported_record_classification.is_none()
             && evertrace_store::is_session_import_source(self.source_instance_id.as_str()))

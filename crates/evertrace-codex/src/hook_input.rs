@@ -23,6 +23,9 @@ pub enum HookEventKind {
 
 pub const CAPTURE_HOOK_INPUT_VERSION: u16 = 5;
 pub const MAX_CAPTURE_HOOK_INPUT: usize = 1_048_576;
+const CODEX_HOOK_IDENTITY_DOMAIN: &str = "native-hook-delivery-v1";
+const PI_HOOK_IDENTITY_DOMAIN: &str = "pi-hook-delivery-v1";
+const PI_ELIGIBLE_EVENT_MANIFEST: &str = "pi_host_events_v1";
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -82,12 +85,22 @@ impl CaptureHookInput {
     /// Recognizes only the ordinary, independently weak native-delivery profile.
     /// Internal v5 callers do not gain namespace authority by supplying a field.
     pub fn native_source_call(&self) -> Option<evertrace_domain::evidence::SourceLocalNativeCall> {
-        if self.identity_domain != "native-hook-delivery-v1"
-            || self.source_kind != EvidenceSourceKind::CodexHook
-        {
+        let expected_host = match (self.source_kind, self.identity_domain.as_str()) {
+            (EvidenceSourceKind::CodexHook, CODEX_HOOK_IDENTITY_DOMAIN) => {
+                crate::binding::NativeHostKind::Codex
+            }
+            (EvidenceSourceKind::PiHook, PI_HOOK_IDENTITY_DOMAIN) => {
+                crate::binding::NativeHostKind::Pi
+            }
+            _ => return None,
+        };
+        let raw =
+            crate::binding::NativeToolUse::<serde_json::Value>::from_json(self.payload.as_bytes())
+                .ok()?;
+        if raw.host_kind != expected_host {
             return None;
         }
-        let call = native_call_from_raw(self.payload.as_bytes(), self.correlation.pairing_role)?;
+        let call = native_call_from_parsed(raw, self.correlation.pairing_role)?;
         if call.session_id != self.session_id
             || Some(&call.turn_id) != self.turn_id.as_ref()
             || Some(&call.request_id) != self.tool_use_id.as_ref()
@@ -103,6 +116,13 @@ pub fn native_call_from_raw(
     role: evertrace_domain::evidence::ObservationRole,
 ) -> Option<evertrace_domain::evidence::SourceLocalNativeCall> {
     let raw = crate::binding::NativeToolUse::<serde_json::Value>::from_json(bytes).ok()?;
+    native_call_from_parsed(raw, role)
+}
+
+fn native_call_from_parsed(
+    raw: crate::binding::NativeToolUse<serde_json::Value>,
+    role: evertrace_domain::evidence::ObservationRole,
+) -> Option<evertrace_domain::evidence::SourceLocalNativeCall> {
     raw.validate_host_fields().ok()?;
     let actual_role = match raw.hook_event_name {
         crate::binding::NativeToolUseEvent::PreToolUse => {
@@ -146,8 +166,10 @@ impl CaptureHookInput {
             crate::binding::NativeToolUseEvent::PreToolUse => HookEventKind::PreToolUse,
             crate::binding::NativeToolUseEvent::PostToolUse => HookEventKind::PostToolUse,
         };
+        let host_kind = input.host_kind;
         let payload = serde_json::to_string(&input).map_err(|_| HookInputError::Invalid)?;
         Self::native_delivery(
+            host_kind,
             input.session_id,
             Some(input.turn_id),
             Some(input.tool_use_id),
@@ -164,8 +186,10 @@ impl CaptureHookInput {
         input
             .validate_host_fields()
             .map_err(|_| HookInputError::Invalid)?;
+        let host_kind = input.host_kind;
         let payload = serde_json::to_string(&input).map_err(|_| HookInputError::Invalid)?;
         Self::native_delivery(
+            host_kind,
             input.session_id,
             Some(input.turn_id),
             None,
@@ -182,8 +206,10 @@ impl CaptureHookInput {
         input
             .validate_host_fields()
             .map_err(|_| HookInputError::Invalid)?;
+        let host_kind = input.host_kind;
         let payload = serde_json::to_string(&input).map_err(|_| HookInputError::Invalid)?;
         Self::native_delivery(
+            host_kind,
             input.session_id,
             None,
             None,
@@ -193,7 +219,28 @@ impl CaptureHookInput {
         )
     }
 
+    pub fn from_stop(
+        input: crate::binding::NativeStop,
+        generation: u64,
+    ) -> Result<Self, HookInputError> {
+        input
+            .validate_host_fields()
+            .map_err(|_| HookInputError::Invalid)?;
+        let host_kind = input.host_kind;
+        let payload = serde_json::to_string(&input).map_err(|_| HookInputError::Invalid)?;
+        Self::native_delivery(
+            host_kind,
+            input.session_id,
+            input.turn_id,
+            None,
+            HookEventKind::ParentSessionEnd,
+            payload,
+            generation,
+        )
+    }
+
     fn native_delivery(
+        host_kind: crate::binding::NativeHostKind,
         session_id: String,
         turn_id: Option<String>,
         request: Option<String>,
@@ -207,11 +254,24 @@ impl CaptureHookInput {
         let report = native_generation_report(generation)?;
         let manifest = report.adapter_manifest_id;
         let source = SourceInstanceId::new_v7().as_str().to_owned();
+        let (source_kind, identity_domain, eligible_event_manifest_ref) = match host_kind {
+            crate::binding::NativeHostKind::Codex => (
+                EvidenceSourceKind::CodexHook,
+                CODEX_HOOK_IDENTITY_DOMAIN,
+                crate::CODEX_ELIGIBLE_EVENT_MANIFEST,
+            ),
+            crate::binding::NativeHostKind::Pi => (
+                EvidenceSourceKind::PiHook,
+                PI_HOOK_IDENTITY_DOMAIN,
+                PI_ELIGIBLE_EVENT_MANIFEST,
+            ),
+        };
         let role = match event_kind {
             HookEventKind::PreToolUse => ObservationRole::Intent,
             HookEventKind::PostToolUse => ObservationRole::Result,
             HookEventKind::InputSubmitted => ObservationRole::Message,
             HookEventKind::SessionStarted => ObservationRole::StateProbe,
+            HookEventKind::ParentSessionEnd => ObservationRole::Lifecycle,
             _ => return Err(HookInputError::Invalid),
         };
         let field_provenance = request
@@ -231,10 +291,10 @@ impl CaptureHookInput {
             source_revision: "initial".into(),
             source_record_identity: None,
             identity_strength: Some(IdentityStrength::SynthesizedBestEffort),
-            source_kind: EvidenceSourceKind::CodexHook,
-            identity_domain: "native-hook-delivery-v1".into(),
+            source_kind,
+            identity_domain: identity_domain.into(),
             adapter_manifest_ref: manifest.clone(),
-            eligible_event_manifest_ref: crate::CODEX_ELIGIBLE_EVENT_MANIFEST.into(),
+            eligible_event_manifest_ref: eligible_event_manifest_ref.into(),
             source_revision_mode: SourceRevisionMode::Append,
             previous_source_revision: None,
             source_ref: source.clone(),
@@ -310,7 +370,7 @@ impl CaptureHookInput {
             || self
                 .tool_use_id
                 .as_deref()
-                .is_some_and(|value| !valid_ref(value))
+                .is_some_and(|value| !valid_tool_ref(value))
             || self.event_time_us.is_some_and(|value| value < 0)
             || self
                 .source_sequence_origin
@@ -378,4 +438,110 @@ fn valid_ref(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+}
+
+fn valid_tool_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b':' | b'.' | b'/' | b'|' | b'+' | b'=')
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binding::{
+        NativeHostKind, NativeInputSubmission, NativePermissionMode, NativeSessionStart,
+        NativeStop, NativeSubmissionEvent, NativeToolUse, NativeToolUseEvent,
+    };
+
+    #[test]
+    fn pi_native_envelopes_emit_pi_hook_metadata_and_recognize_nested_tool_calls() {
+        let tool = NativeToolUse {
+            host_kind: NativeHostKind::Pi,
+            cwd: "/workspace/project".into(),
+            hook_event_name: NativeToolUseEvent::PostToolUse,
+            model: "claude-sonnet-4-5".into(),
+            permission_mode: NativePermissionMode::Default,
+            session_id: "019d0000-0000-7000-8000-000000000001".into(),
+            tool_input: serde_json::json!({ "command": "ls" }),
+            tool_response: Some(serde_json::json!({ "output": "ok" })),
+            tool_name: "bash".into(),
+            tool_use_id: "call_1|fc_2+x=/0".into(),
+            transcript_path: None,
+            turn_id: "turn-1".into(),
+            agent_id: None,
+            agent_type: None,
+        };
+        let captured = CaptureHookInput::from_native(tool, 1).unwrap();
+        assert_eq!(captured.source_kind, EvidenceSourceKind::PiHook);
+        assert_eq!(captured.identity_domain, PI_HOOK_IDENTITY_DOMAIN);
+        assert_eq!(
+            captured.eligible_event_manifest_ref,
+            PI_ELIGIBLE_EVENT_MANIFEST
+        );
+        let call = captured.native_source_call().unwrap();
+        assert_eq!(call.request_id, "call_1|fc_2+x=/0");
+
+        let mut spoofed = captured;
+        spoofed.source_kind = EvidenceSourceKind::CodexHook;
+        spoofed.identity_domain = CODEX_HOOK_IDENTITY_DOMAIN.into();
+        assert!(spoofed.native_source_call().is_none());
+
+        let start = CaptureHookInput::from_session_start(
+            NativeSessionStart {
+                host_kind: NativeHostKind::Pi,
+                cwd: "/workspace/project".into(),
+                hook_event_name: "SessionStart".into(),
+                model: "claude-sonnet-4-5".into(),
+                permission_mode: NativePermissionMode::Default,
+                session_id: "019d0000-0000-7000-8000-000000000001".into(),
+                source: "fork".into(),
+                transcript_path: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(start.source_kind, EvidenceSourceKind::PiHook);
+        assert_eq!(start.identity_domain, PI_HOOK_IDENTITY_DOMAIN);
+
+        let submitted = CaptureHookInput::from_submission(
+            NativeInputSubmission {
+                host_kind: NativeHostKind::Pi,
+                cwd: "/workspace/project".into(),
+                hook_event_name: NativeSubmissionEvent::Submitted,
+                model: "claude-sonnet-4-5".into(),
+                permission_mode: NativePermissionMode::Default,
+                session_id: "019d0000-0000-7000-8000-000000000001".into(),
+                turn_id: "turn-1".into(),
+                transcript_path: None,
+                agent_id: None,
+                agent_type: None,
+                prompt: "hello".into(),
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(submitted.source_kind, EvidenceSourceKind::PiHook);
+
+        let stopped = CaptureHookInput::from_stop(
+            NativeStop {
+                host_kind: NativeHostKind::Pi,
+                cwd: "/workspace/project".into(),
+                hook_event_name: "Stop".into(),
+                model: "claude-sonnet-4-5".into(),
+                permission_mode: NativePermissionMode::Default,
+                session_id: "019d0000-0000-7000-8000-000000000001".into(),
+                turn_id: Some("turn-1".into()),
+                transcript_path: None,
+                reason: Some("agent_end".into()),
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(stopped.source_kind, EvidenceSourceKind::PiHook);
+        assert_eq!(stopped.event_kind, HookEventKind::ParentSessionEnd);
+    }
 }

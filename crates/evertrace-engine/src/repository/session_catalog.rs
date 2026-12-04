@@ -4,14 +4,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use evertrace_capture::{ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
+use evertrace_capture::{ConfinedFile, ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
 use evertrace_codex::{
-    CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, SessionCatalogRootKind,
+    CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, NativeHostKind, SessionCatalogRootKind,
     SessionCatalogRootResult, SessionCatalogRootState,
     policy::{RepositoryTrustResult, RepositoryTrustState, parse_repository_trust},
     qualify_requested_session_root,
 };
 use evertrace_domain::ids::WorktreeId;
+use evertrace_pi::trust::{PiTrustDecision, PiTrustStore};
 use evertrace_store::repository::RepositoryCurrentView;
 use thiserror::Error;
 
@@ -20,11 +21,9 @@ pub(crate) const SESSION_ROOT_PROBE_BUDGET: Duration = Duration::from_millis(50)
 pub(crate) fn freeze_native_namespace(
     call: &evertrace_domain::evidence::SourceLocalNativeCall,
 ) -> Option<evertrace_domain::evidence::SourceLocalNamespaceWitness> {
-    use evertrace_codex::session_import::{
-        MAX_RECORD_BYTES, namespace_from_header, native_session_path,
-    };
     let deadline = Instant::now() + SESSION_ROOT_PROBE_BUDGET;
-    let (root, relative) = native_session_path(call.transcript_path.as_deref()?).ok()?;
+    let transcript = call.transcript_path.as_deref()?;
+    let (root_kind, root, relative) = session_path_kind(transcript).ok()?;
     let root = ConfinedRoot::open_external_source(&root).ok()?;
     let identity = match root.read(
         &relative,
@@ -39,24 +38,43 @@ pub(crate) fn freeze_native_namespace(
         Err(ConfinedReadError::LimitExceeded { metadata, .. }) => metadata.identity,
         Err(_) => return None,
     };
-    let mut remaining = MAX_RECORD_BYTES + 1;
+    let mut remaining = evertrace_codex::session_import::MAX_RECORD_BYTES + 1;
     let bytes = root
         .read_first_record(
             &relative,
             identity,
-            MAX_RECORD_BYTES,
+            evertrace_codex::session_import::MAX_RECORD_BYTES,
             &mut remaining,
             deadline,
         )
         .ok()?;
-    namespace_from_header(call, &bytes, identity.device, identity.inode, identity.size).ok()
+    match root_kind {
+        SessionCatalogRootKind::CodexSessions => {
+            evertrace_codex::session_import::namespace_from_header(
+                call,
+                &bytes,
+                identity.device,
+                identity.inode,
+                identity.size,
+            )
+            .ok()
+        }
+        SessionCatalogRootKind::PiSessions => evertrace_pi::session_import::namespace_from_header(
+            call,
+            &bytes,
+            identity.device,
+            identity.inode,
+            identity.size,
+        )
+        .ok(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SessionCatalogObservationError {
     #[error("native pre-tool input is invalid")]
     InvalidNativeInput,
-    #[error("transcript path does not match the closed Codex session layout")]
+    #[error("transcript path does not match a supported native session layout")]
     UnsupportedLayout,
     #[error("session catalog root or transcript identity is unsafe")]
     UnsafeIdentity,
@@ -150,7 +168,7 @@ fn observe_session_source_root_at(
         return Err(SessionCatalogObservationError::InvalidNativeInput);
     }
     let transcript = transcript_path.ok_or(SessionCatalogObservationError::UnsupportedLayout)?;
-    let (root, relative) = codex_session_path(transcript)?;
+    let (root_kind, root, relative) = session_path_kind(transcript)?;
     let confined = ConfinedRoot::open_external_source(&root)
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
     let observed_identity = match confined.read(
@@ -194,7 +212,8 @@ fn observe_session_source_root_at(
         return Err(SessionCatalogObservationError::UnsafeIdentity);
     }
     let mut remaining = crate::session_import::MAX_RECORD_BYTES + 1;
-    let header = crate::session_import::read_session_header(
+    let header = crate::session_import::read_normalized_session_header(
+        root_kind,
         &confined,
         &relative,
         observed_identity,
@@ -202,8 +221,8 @@ fn observe_session_source_root_at(
         deadline,
     )
     .map_err(|_| SessionCatalogObservationError::UnsupportedLayout)?;
-    if header.payload.session_id.as_deref() != Some(session_id)
-        || agent_id.is_some_and(|agent| agent != header.payload.id)
+    if header.session_id.as_deref() != Some(session_id)
+        || agent_id.is_some_and(|agent| agent != header.id)
     {
         return Err(SessionCatalogObservationError::InvalidNativeInput);
     }
@@ -211,11 +230,15 @@ fn observe_session_source_root_at(
         .revalidate()
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
     let root_identity = confined.identity();
+    let layout_revision = match root_kind {
+        SessionCatalogRootKind::CodexSessions => CODEX_SESSION_LAYOUT_REVISION,
+        SessionCatalogRootKind::PiSessions => evertrace_pi::PI_SESSION_LAYOUT_REVISION,
+    };
     let evidence = SessionCatalogRootResult {
-        root_kind: SessionCatalogRootKind::CodexSessions,
+        root_kind,
         state: SessionCatalogRootState::Ready,
         canonical_absolute_path: Some(root.to_string_lossy().into_owned()),
-        layout_revision: CODEX_SESSION_LAYOUT_REVISION.into(),
+        layout_revision: layout_revision.into(),
         filesystem_device: Some(root_identity.device),
         filesystem_inode: Some(root_identity.inode),
         evidence_refs: vec![source_reference.to_owned()],
@@ -272,32 +295,174 @@ pub(crate) fn read_report_path_trust_before(
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
-    if let Some(host) = report.inventory_host() {
-        return read_repository_trust_at(&host.config_root, repository_path, deadline);
-    }
     let unknown = || RepositoryTrustResult {
         state: RepositoryTrustState::Unknown,
         canonical_repository_path: None,
         evidence_refs: Vec::new(),
     };
-    let Some(path) = report
+    let inventory_host = report.inventory_host();
+    let codex_trust = if let Some(host) =
+        inventory_host.filter(|host| host.host_kind == NativeHostKind::Codex)
+    {
+        Some(read_repository_trust_at(
+            &host.config_root,
+            repository_path,
+            deadline,
+        ))
+    } else {
+        qualified_adapter_roots(report, SessionCatalogRootKind::CodexSessions)
+            .into_iter()
+            .map(|adapter_root| read_repository_trust_at(&adapter_root, repository_path, deadline))
+            .reduce(combine_repository_trust)
+    };
+    let pi_trust =
+        if let Some(host) = inventory_host.filter(|host| host.host_kind == NativeHostKind::Pi) {
+            Some(read_pi_repository_trust_at(
+                &host.config_root,
+                repository_path,
+                deadline,
+            ))
+        } else {
+            qualified_adapter_roots(report, SessionCatalogRootKind::PiSessions)
+                .into_iter()
+                .map(|adapter_root| {
+                    read_pi_repository_trust_at(&adapter_root, repository_path, deadline)
+                })
+                .reduce(combine_repository_trust)
+        };
+    match (codex_trust, pi_trust) {
+        (None, None) => unknown(),
+        (Some(result), None) | (None, Some(result)) => result,
+        (Some(codex), Some(pi)) => combine_repository_trust(codex, pi),
+    }
+}
+
+fn qualified_adapter_roots(
+    report: &CodexCapabilities,
+    root_kind: SessionCatalogRootKind,
+) -> Vec<PathBuf> {
+    let mut adapter_roots = Vec::new();
+    for root in report
         .session_catalog_roots()
         .iter()
-        .find(|root| root.root_kind == SessionCatalogRootKind::CodexSessions)
-        .and_then(|root| root.canonical_absolute_path.as_deref())
-        .map(PathBuf::from)
-    else {
-        return unknown();
-    };
-    let Ok(qualified) =
-        qualify_requested_session_root(report, SessionCatalogRootKind::CodexSessions, &path)
-    else {
-        return unknown();
-    };
-    let Some(adapter_root) = qualified.path().parent() else {
-        return unknown();
-    };
-    read_repository_trust_at(adapter_root, repository_path, deadline)
+        .filter(|root| root.root_kind == root_kind)
+    {
+        let Some(path) = root.canonical_absolute_path.as_deref() else {
+            continue;
+        };
+        let Ok(qualified) = qualify_requested_session_root(report, root_kind, Path::new(path))
+        else {
+            continue;
+        };
+        // Only standard `<agent_dir>/sessions` roots map their parent to a Pi agent_dir;
+        // flat `--session-dir` roots do not imply a sibling `trust.json`.
+        if root_kind == SessionCatalogRootKind::PiSessions
+            && qualified.path().file_name().and_then(|v| v.to_str()) != Some("sessions")
+        {
+            continue;
+        }
+        if let Some(parent) = qualified.path().parent().map(Path::to_path_buf)
+            && !adapter_roots.contains(&parent)
+        {
+            adapter_roots.push(parent);
+        }
+    }
+    if root_kind == SessionCatalogRootKind::PiSessions {
+        for verified in report.verified_pi_config_roots() {
+            let path = PathBuf::from(verified);
+            if !adapter_roots.contains(&path) {
+                adapter_roots.push(path);
+            }
+        }
+    }
+    adapter_roots
+}
+
+fn combine_repository_trust(
+    codex: RepositoryTrustResult,
+    pi: RepositoryTrustResult,
+) -> RepositoryTrustResult {
+    let canonical_repository_path = codex
+        .canonical_repository_path
+        .clone()
+        .or_else(|| pi.canonical_repository_path.clone());
+    if codex.state == RepositoryTrustState::Untrusted || pi.state == RepositoryTrustState::Untrusted
+    {
+        let mut evidence_refs = Vec::new();
+        if codex.state == RepositoryTrustState::Untrusted {
+            evidence_refs.extend(codex.evidence_refs);
+        }
+        if pi.state == RepositoryTrustState::Untrusted {
+            evidence_refs.extend(pi.evidence_refs);
+        }
+        return RepositoryTrustResult {
+            state: RepositoryTrustState::Untrusted,
+            canonical_repository_path,
+            evidence_refs,
+        };
+    }
+    if codex.state == RepositoryTrustState::Trusted || pi.state == RepositoryTrustState::Trusted {
+        let mut evidence_refs = Vec::new();
+        if codex.state == RepositoryTrustState::Trusted {
+            evidence_refs.extend(codex.evidence_refs);
+        }
+        if pi.state == RepositoryTrustState::Trusted {
+            evidence_refs.extend(pi.evidence_refs);
+        }
+        return RepositoryTrustResult {
+            state: RepositoryTrustState::Trusted,
+            canonical_repository_path,
+            evidence_refs,
+        };
+    }
+    let mut evidence_refs = codex.evidence_refs;
+    evidence_refs.extend(pi.evidence_refs);
+    RepositoryTrustResult {
+        state: RepositoryTrustState::Unknown,
+        canonical_repository_path,
+        evidence_refs,
+    }
+}
+
+fn read_confined_owner_file(
+    adapter_root: &Path,
+    file_name: &str,
+    deadline: Instant,
+) -> Option<ConfinedFile> {
+    let confined = ConfinedRoot::open_external_source(adapter_root).ok()?;
+    let file = confined
+        .read(
+            Path::new(file_name),
+            ConfinedReadLimits {
+                single_file_remaining: 256 * 1024,
+                untracked_total_remaining: 256 * 1024,
+                bundle_remaining: 256 * 1024,
+                deadline,
+            },
+        )
+        .ok()?;
+    let metadata = std::fs::symlink_metadata(adapter_root.join(file_name)).ok()?;
+    let process = std::fs::metadata("/proc/self").ok()?;
+    if !metadata.file_type().is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != process.uid()
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.dev() != file.identity.device
+        || metadata.ino() != file.identity.inode
+        || metadata.size() != file.identity.size
+        || confined.revalidate().is_err()
+    {
+        return None;
+    }
+    Some(file)
+}
+
+fn unknown_repository_trust() -> RepositoryTrustResult {
+    RepositoryTrustResult {
+        state: RepositoryTrustState::Unknown,
+        canonical_repository_path: None,
+        evidence_refs: Vec::new(),
+    }
 }
 
 pub(super) fn read_repository_trust_at(
@@ -305,47 +470,14 @@ pub(super) fn read_repository_trust_at(
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
-    let unknown = || RepositoryTrustResult {
-        state: RepositoryTrustState::Unknown,
-        canonical_repository_path: None,
-        evidence_refs: Vec::new(),
-    };
     let Some(path) = repository_path else {
-        return unknown();
+        return unknown_repository_trust();
     };
-    let Ok(confined) = ConfinedRoot::open_external_source(adapter_root) else {
-        return unknown();
+    let Some(config) = read_confined_owner_file(adapter_root, "config.toml", deadline) else {
+        return unknown_repository_trust();
     };
-    let Ok(config) = confined.read(
-        Path::new("config.toml"),
-        ConfinedReadLimits {
-            single_file_remaining: 256 * 1024,
-            untracked_total_remaining: 256 * 1024,
-            bundle_remaining: 256 * 1024,
-            deadline,
-        },
-    ) else {
-        return unknown();
-    };
-    let Ok(metadata) = std::fs::symlink_metadata(adapter_root.join("config.toml")) else {
-        return unknown();
-    };
-    let Ok(process) = std::fs::metadata("/proc/self") else {
-        return unknown();
-    };
-    if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != process.uid()
-        || metadata.permissions().mode() & 0o022 != 0
-        || metadata.dev() != config.identity.device
-        || metadata.ino() != config.identity.inode
-        || metadata.size() != config.identity.size
-        || confined.revalidate().is_err()
-    {
-        return unknown();
-    }
     let Ok(state) = parse_repository_trust(&config.bytes, path) else {
-        return unknown();
+        return unknown_repository_trust();
     };
     RepositoryTrustResult {
         state,
@@ -357,9 +489,98 @@ pub(super) fn read_repository_trust_at(
     }
 }
 
-fn codex_session_path(
+fn read_pi_repository_trust_at(
+    adapter_root: &Path,
+    repository_path: Option<&str>,
+    deadline: Instant,
+) -> RepositoryTrustResult {
+    let Some(path) = repository_path else {
+        return unknown_repository_trust();
+    };
+    let Some(config) = read_confined_owner_file(adapter_root, "trust.json", deadline) else {
+        return unknown_repository_trust();
+    };
+    let Ok(store) = PiTrustStore::parse(&config.bytes) else {
+        return unknown_repository_trust();
+    };
+    let Ok(evidence) = store.lookup(Path::new(path)) else {
+        return unknown_repository_trust();
+    };
+    let state = match evidence.decision {
+        PiTrustDecision::ExplicitTrue => RepositoryTrustState::Trusted,
+        PiTrustDecision::ExplicitFalse => RepositoryTrustState::Untrusted,
+        PiTrustDecision::ExplicitNull | PiTrustDecision::Absent => RepositoryTrustState::Unknown,
+    };
+    RepositoryTrustResult {
+        state,
+        canonical_repository_path: Some(path.to_owned()),
+        evidence_refs: vec![format!(
+            "pi_trust:{}:{}",
+            config.identity.device, config.identity.inode
+        )],
+    }
+}
+
+fn session_path_kind(
     transcript: &str,
-) -> Result<(PathBuf, PathBuf), SessionCatalogObservationError> {
-    evertrace_codex::session_import::native_session_path(transcript)
-        .map_err(|_| SessionCatalogObservationError::UnsupportedLayout)
+) -> Result<(SessionCatalogRootKind, PathBuf, PathBuf), SessionCatalogObservationError> {
+    if let Ok((root, relative)) = evertrace_codex::session_import::native_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::CodexSessions, root, relative));
+    }
+    if let Ok((root, relative)) = evertrace_pi::session_import::pi_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::PiSessions, root, relative));
+    }
+    Err(SessionCatalogObservationError::UnsupportedLayout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn pi_inventory_host_routes_trust_to_trust_json_without_codex_config() {
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-session-catalog-pi-trust-{}",
+            evertrace_domain::ids::JobId::new_v7()
+        ));
+        let agent = root.join("pi-agent");
+        let repo = root.join("repo");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        for dir in [&root, &agent, &repo] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let trust_json = agent.join("trust.json");
+        fs::write(
+            &trust_json,
+            format!("{{\"{}\": true}}\n", repo.to_string_lossy()),
+        )
+        .unwrap();
+        fs::set_permissions(&trust_json, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = CodexCapabilities::unobserved("pi-test")
+            .with_inventory_host(evertrace_codex::inventory::InventoryHostObservation {
+                host_kind: NativeHostKind::Pi,
+                home: root.clone(),
+                config_root: agent.clone(),
+                cwd: repo.clone(),
+                profile: None,
+                selections_observed: true,
+            })
+            .unwrap();
+        let trust = read_report_path_trust_before(
+            &report,
+            repo.to_str(),
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(trust.state, RepositoryTrustState::Trusted);
+        assert!(
+            trust
+                .evidence_refs
+                .iter()
+                .any(|r| r.starts_with("pi_trust:"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }
