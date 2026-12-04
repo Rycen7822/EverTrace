@@ -16,7 +16,13 @@ pub async fn health(socket: &Path) -> Result<HealthResponse, ProtocolError> {
 
 pub async fn system_diagnostics(
     socket: &Path,
-) -> Result<evertrace_protocol::dto::HumanDiagnostics, ProtocolError> {
+) -> Result<
+    (
+        evertrace_protocol::dto::HumanDiagnostics,
+        Vec<evertrace_protocol::dto::RegisteredHostInfo>,
+    ),
+    ProtocolError,
+> {
     use evertrace_protocol::dto::{
         HumanGovernanceRequest, HumanGovernanceResponse, HumanReadRequest,
     };
@@ -36,11 +42,11 @@ pub async fn system_diagnostics(
         )
         .await?
     {
-        Response::HumanGovernance(HumanGovernanceResponse::Diagnostics { diagnostics, .. })
-            if diagnostics.validate() =>
-        {
-            Ok(*diagnostics)
-        }
+        Response::HumanGovernance(HumanGovernanceResponse::Diagnostics {
+            diagnostics,
+            registered_hosts,
+            ..
+        }) if diagnostics.validate() => Ok((*diagnostics, registered_hosts)),
         _ => Err(ProtocolError::UnexpectedMessage),
     }
 }
@@ -70,6 +76,33 @@ pub async fn run_host_canary(
                 host_executable: host_executable.to_string_lossy().into_owned(),
                 host_config: host_config.to_string_lossy().into_owned(),
             }),
+        )
+        .await?
+    {
+        Response::HostCanary(result) if result.validate() => Ok(result),
+        _ => Err(ProtocolError::UnexpectedMessage),
+    }
+}
+
+pub async fn run_registered_host_canary(
+    socket: &Path,
+    host_id: &str,
+) -> Result<evertrace_protocol::dto::HostCanaryDiagnostic, ProtocolError> {
+    let mut client = LocalClient::connect(
+        socket,
+        env!("CARGO_PKG_VERSION"),
+        ClientKind::Cli,
+        Duration::from_secs(35),
+    )
+    .await?;
+    match client
+        .request(
+            RequestId::new_v7(),
+            Command::RunRegisteredHostCanary(
+                evertrace_protocol::command::RunRegisteredHostCanaryCommand {
+                    host_id: host_id.to_owned(),
+                },
+            ),
         )
         .await?
     {

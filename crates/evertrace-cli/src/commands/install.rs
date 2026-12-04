@@ -1,62 +1,107 @@
-use std::{env, error::Error, path::PathBuf};
+use std::{
+    env,
+    error::Error,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
-pub async fn run(
+use evertrace_codex::install::{
+    InstallError, ManagedInstallError, ManagedInstallPaths, ManagedInstallResult,
+};
+
+use crate::args::{HostTarget, UninstallHostTarget};
+
+pub(super) struct HostHomeRoots {
+    pub codex_home: PathBuf,
+    pub pi_agent_dir: PathBuf,
+}
+
+pub(super) fn resolve_host_homes(
+    home: &Path,
+    codex_home_env: Option<&OsStr>,
+    pi_agent_dir_env: Option<&OsStr>,
+) -> Result<HostHomeRoots, Box<dyn Error>> {
+    let codex_home = match codex_home_env {
+        Some(value) if !value.is_empty() => std::path::absolute(PathBuf::from(value))?,
+        _ => std::path::absolute(home.join(".codex"))?,
+    };
+    let pi_agent_dir = evertrace_pi::default_pi_agent_dir(home, pi_agent_dir_env)?;
+    Ok(HostHomeRoots {
+        codex_home,
+        pi_agent_dir,
+    })
+}
+
+pub(super) fn host_config_path(homes: &HostHomeRoots, target: HostTarget) -> PathBuf {
+    match target {
+        HostTarget::Codex => homes.codex_home.join("config.toml"),
+        HostTarget::Pi => homes.pi_agent_dir.join("mcp.json"),
+    }
+}
+
+pub(super) fn detect_host_target(
+    executable: &Path,
+    homes: &HostHomeRoots,
+    requested: Option<HostTarget>,
+) -> Result<HostTarget, Box<dyn Error>> {
+    if !executable.is_absolute() {
+        return Err("Host executable must be an explicit absolute path".into());
+    }
+    let codex_ok = evertrace_codex::probe_install_host(executable, &homes.codex_home).is_ok();
+    let pi_ok = evertrace_pi::probe_pi_host(executable, &homes.pi_agent_dir).is_ok();
+    match requested {
+        Some(HostTarget::Codex) => {
+            if codex_ok && !pi_ok {
+                Ok(HostTarget::Codex)
+            } else if pi_ok {
+                Err("host mismatch: executable probed as pi, expected codex".into())
+            } else {
+                Err("host probe failed for codex executable".into())
+            }
+        }
+        Some(HostTarget::Pi) => {
+            if pi_ok && !codex_ok {
+                Ok(HostTarget::Pi)
+            } else if codex_ok {
+                Err("host mismatch: executable probed as codex, expected pi".into())
+            } else {
+                Err("host probe failed for pi executable".into())
+            }
+        }
+        None => match (codex_ok, pi_ok) {
+            (true, false) => Ok(HostTarget::Codex),
+            (false, true) => Ok(HostTarget::Pi),
+            (true, true) => {
+                Err("ambiguous host executable: matched both codex and pi; pass --host".into())
+            }
+            (false, false) => {
+                Err("unsupported or invalid host executable: failed codex and pi probes".into())
+            }
+        },
+    }
+}
+
+pub async fn run_install(
     config: Option<PathBuf>,
-    host_executable: Option<PathBuf>,
+    requested_host: Option<HostTarget>,
+    host_executable: PathBuf,
     live_canary: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let uninstall = host_executable.is_none();
-    if host_executable
-        .as_ref()
-        .is_some_and(|path| !path.is_absolute())
-    {
-        return Err("Codex executable must be an explicit absolute path".into());
+    if !host_executable.is_absolute() {
+        return Err("Host executable must be an explicit absolute path".into());
     }
-    let config = std::path::absolute(crate::resolve_config_path(config)?)?;
-    let effective = if config.try_exists()? {
-        super::config::load(Some(config.clone()))?
-    } else {
-        evertrace_domain::config::EffectiveConfig::default()
+    let env_layout = HostInstallEnv::from_process(config)?;
+    let target = detect_host_target(&host_executable, &env_layout.homes, requested_host)?;
+    let paths = env_layout.paths_for(target, host_executable);
+    let result = install_host_offline(target, &paths)?;
+    let hook_note = match target {
+        HostTarget::Codex => "wired_unobserved; review /hooks trust",
+        HostTarget::Pi => "wired_unobserved; restart pi or run /reload",
     };
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME unavailable")?;
-    let host = env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
-    let configuration = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let cli = env::current_exe()?;
-    let package = cli
-        .parent()
-        .ok_or("installation package directory unavailable")?;
-    let mcp = package.join("evertrace-mcp");
-    let paths = evertrace_codex::install::ManagedInstallPaths {
-        data_root: evertrace_protocol::resolve_data_dir(
-            &effective.config().runtime.data_dir,
-            Some(&home),
-            |name| env::var_os(name),
-        )?,
-        host_config: std::path::absolute(host.join("config.toml"))?,
-        unit: std::path::absolute(configuration.join("systemd/user/evertraced.service"))?,
-        hook: package.join("evertrace-hook"),
-        daemon: package.join("evertraced"),
-        cli,
-        mcp,
-        config,
-        systemctl: PathBuf::from("/usr/bin/systemctl"),
-        host_executable: host_executable.unwrap_or_default(),
-    };
-    let result = evertrace_engine::maintenance::install_offline(&paths, uninstall)?;
     println!(
-        "{}: hook={} systemd_available={}",
-        if uninstall { "uninstall" } else { "install" },
-        if uninstall {
-            "unwired"
-        } else {
-            "wired_unobserved; review /hooks trust"
-        },
+        "install: host={} hook={} systemd_available={}",
+        target.as_str(),
+        hook_note,
         result.service_available
     );
     if !result.service_available {
@@ -72,12 +117,11 @@ pub async fn run(
         println!("config_backup={}", backup.display());
     }
     println!("data_preserved={}", paths.data_root.display());
-    if !uninstall && !live_canary {
+    if !live_canary {
         println!(
             "host_canary=not_run: explicit --live-canary or evertrace --doctor --refresh-host required"
         );
-    }
-    if !uninstall && live_canary {
+    } else {
         crate::daemon_client::explain_live_host();
         let socket = paths.data_root.join("runtime/evertraced-v1.sock");
         match crate::daemon_client::health(&socket).await {
@@ -97,4 +141,394 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+pub async fn run_uninstall(
+    config: Option<PathBuf>,
+    target: UninstallHostTarget,
+) -> Result<(), Box<dyn Error>> {
+    let env_layout = HostInstallEnv::from_process(config)?;
+    let outcome = uninstall_host_offline(&env_layout, target)?;
+    let label = match target {
+        UninstallHostTarget::Codex => "codex",
+        UninstallHostTarget::Pi => "pi",
+        UninstallHostTarget::All => "all",
+    };
+    println!(
+        "uninstall: host={} hook=unwired systemd_available={} service_preserved={}",
+        label, outcome.result.service_available, outcome.service_preserved
+    );
+    if !outcome.result.service_available && !outcome.service_preserved {
+        println!(
+            "manual daemon command (service not managed): {}",
+            outcome.result.manual_command
+        );
+    }
+    for backup in outcome.result.backups {
+        println!("config_backup={}", backup.display());
+    }
+    println!("data_preserved={}", env_layout.data_root.display());
+    Ok(())
+}
+
+struct HostInstallEnv {
+    data_root: PathBuf,
+    homes: HostHomeRoots,
+    unit: PathBuf,
+    config: PathBuf,
+    cli: PathBuf,
+    mcp: PathBuf,
+    hook: PathBuf,
+    daemon: PathBuf,
+    systemctl: PathBuf,
+}
+
+impl HostInstallEnv {
+    fn from_process(config: Option<PathBuf>) -> Result<Self, Box<dyn Error>> {
+        let config = std::path::absolute(crate::resolve_config_path(config)?)?;
+        let effective = if config.try_exists()? {
+            super::config::load(Some(config.clone()))?
+        } else {
+            evertrace_domain::config::EffectiveConfig::default()
+        };
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME unavailable")?;
+        let homes = resolve_host_homes(
+            &home,
+            env::var_os("CODEX_HOME").as_deref(),
+            env::var_os("PI_CODING_AGENT_DIR").as_deref(),
+        )?;
+        let configuration = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let cli = env::current_exe()?;
+        let package = cli
+            .parent()
+            .ok_or("installation package directory unavailable")?;
+        let data_root = evertrace_protocol::resolve_data_dir(
+            &effective.config().runtime.data_dir,
+            Some(&home),
+            |name| env::var_os(name),
+        )?;
+        Ok(Self {
+            data_root,
+            homes,
+            unit: std::path::absolute(configuration.join("systemd/user/evertraced.service"))?,
+            config,
+            mcp: package.join("evertrace-mcp"),
+            hook: package.join("evertrace-hook"),
+            daemon: package.join("evertraced"),
+            cli,
+            systemctl: PathBuf::from("/usr/bin/systemctl"),
+        })
+    }
+
+    fn paths_for(&self, target: HostTarget, host_executable: PathBuf) -> ManagedInstallPaths {
+        ManagedInstallPaths {
+            data_root: self.data_root.clone(),
+            host_config: host_config_path(&self.homes, target),
+            unit: self.unit.clone(),
+            config: self.config.clone(),
+            cli: self.cli.clone(),
+            mcp: self.mcp.clone(),
+            hook: self.hook.clone(),
+            daemon: self.daemon.clone(),
+            systemctl: self.systemctl.clone(),
+            host_executable,
+        }
+    }
+}
+
+struct UninstallOutcome {
+    result: ManagedInstallResult,
+    service_preserved: bool,
+}
+
+fn prepare_offline_config(
+    config_path: &Path,
+) -> Result<(evertrace_domain::config::EffectiveConfig, Vec<u8>), ManagedInstallError> {
+    let invalid = || ManagedInstallError {
+        stage: "configuration",
+        cause: InstallError::InvalidType,
+        preserved: Vec::new(),
+    };
+    match std::fs::symlink_metadata(config_path) {
+        Ok(metadata)
+            if metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.len() <= 1024 * 1024 =>
+        {
+            let bytes = std::fs::read(config_path).map_err(|_| invalid())?;
+            let config = evertrace_domain::config::EffectiveConfig::parse_toml(
+                std::str::from_utf8(&bytes).map_err(|_| invalid())?,
+            )
+            .map_err(|_| invalid())?;
+            Ok((config, bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let config = evertrace_domain::config::EffectiveConfig::default();
+            let bytes = config.to_toml().map_err(|_| invalid())?.into_bytes();
+            Ok((config, bytes))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn ensure_runtime_snapshot(
+    data_root: &Path,
+    config: &evertrace_domain::config::EffectiveConfig,
+) -> Result<(), InstallError> {
+    let snapshot_path = evertrace_engine::RuntimeSnapshot::snapshot_path(data_root);
+    match std::fs::symlink_metadata(&snapshot_path) {
+        Ok(_) => {
+            evertrace_engine::RuntimeSnapshot::load(&snapshot_path)
+                .map_err(|_| InstallError::InvalidType)?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _lock = evertrace_store::SiblingWriterLock::acquire(data_root)
+                .map_err(|_| InstallError::LockBusy)?;
+            if snapshot_path.try_exists().map_err(|_| InstallError::Io)? {
+                return Err(InstallError::InvalidType);
+            }
+            evertrace_engine::publish_recovery_runtime(data_root, config, None)
+                .map(|_| ())
+                .map_err(|_| InstallError::InvalidType)
+        }
+        Err(_) => Err(InstallError::Io),
+    }
+}
+
+fn install_host_offline(
+    target: HostTarget,
+    paths: &ManagedInstallPaths,
+) -> Result<ManagedInstallResult, ManagedInstallError> {
+    match target {
+        HostTarget::Codex => evertrace_engine::maintenance::install_offline(paths, false),
+        HostTarget::Pi => {
+            let (config, bytes) = prepare_offline_config(&paths.config)?;
+            evertrace_pi::install::install_offline(paths, &bytes, || {
+                ensure_runtime_snapshot(&paths.data_root, &config)
+            })
+        }
+    }
+}
+
+fn codex_wiring_present(env: &HostInstallEnv) -> bool {
+    let config_path = host_config_path(&env.homes, HostTarget::Codex);
+    evertrace_codex::install::installed_wiring_targets(&env.data_root, &env.config, &config_path)
+        .is_ok()
+}
+
+fn pi_wiring_present(env: &HostInstallEnv) -> bool {
+    let config_path = host_config_path(&env.homes, HostTarget::Pi);
+    evertrace_pi::install::installed_wiring_targets(&env.data_root, &env.config, &config_path)
+        .is_ok()
+        || evertrace_pi::install::inspect_mcp_exposure(&config_path).is_ok()
+}
+
+fn uninstall_host_offline(
+    env: &HostInstallEnv,
+    target: UninstallHostTarget,
+) -> Result<UninstallOutcome, ManagedInstallError> {
+    let (_, config_bytes) = prepare_offline_config(&env.config)?;
+    match target {
+        UninstallHostTarget::Codex => {
+            let other_present = pi_wiring_present(env);
+            let paths = env.paths_for(HostTarget::Codex, PathBuf::new());
+            let result = evertrace_codex::install::managed_uninstall_with_service(
+                &paths,
+                &config_bytes,
+                !other_present,
+            )?;
+            Ok(UninstallOutcome {
+                result,
+                service_preserved: other_present,
+            })
+        }
+        UninstallHostTarget::Pi => {
+            let other_present = codex_wiring_present(env);
+            let paths = env.paths_for(HostTarget::Pi, PathBuf::new());
+            let result =
+                evertrace_pi::install::uninstall_offline(&paths, &config_bytes, !other_present)?;
+            Ok(UninstallOutcome {
+                result,
+                service_preserved: other_present,
+            })
+        }
+        UninstallHostTarget::All => {
+            let codex_present = codex_wiring_present(env);
+            let pi_present = pi_wiring_present(env);
+            let pi_paths = env.paths_for(HostTarget::Pi, PathBuf::new());
+            let codex_paths = env.paths_for(HostTarget::Codex, PathBuf::new());
+            let result = match (codex_present, pi_present) {
+                (true, true) => {
+                    let mut backups =
+                        evertrace_pi::install::uninstall_offline(&pi_paths, &config_bytes, false)?
+                            .backups;
+                    let mut codex_result =
+                        evertrace_codex::install::managed_uninstall_with_service(
+                            &codex_paths,
+                            &config_bytes,
+                            true,
+                        )?;
+                    backups.append(&mut codex_result.backups);
+                    codex_result.backups = backups;
+                    codex_result
+                }
+                (false, true) => {
+                    evertrace_pi::install::uninstall_offline(&pi_paths, &config_bytes, true)?
+                }
+                (true, false) | (false, false) => {
+                    evertrace_codex::install::managed_uninstall_with_service(
+                        &codex_paths,
+                        &config_bytes,
+                        true,
+                    )?
+                }
+            };
+            Ok(UninstallOutcome {
+                result,
+                service_preserved: false,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn write_exec(path: &Path, script: &[u8]) {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn make_env() -> (tempfile::TempDir, HostInstallEnv, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = dir.path();
+        let bin = root.join("bin");
+        let codex_home = root.join("codex");
+        let pi_agent = root.join("pi-agent");
+        for sub in [&bin, &codex_home, &pi_agent] {
+            fs::create_dir_all(sub).unwrap();
+            fs::set_permissions(sub, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let codex_exe = bin.join("codex");
+        write_exec(
+            &codex_exe,
+            b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.154.0'; else echo 'codex_hooks true'; fi\n",
+        );
+        let pi_exe = bin.join("pi");
+        write_exec(&pi_exe, b"#!/bin/sh\necho '1.8.0'\n");
+        for name in ["evertrace", "evertrace-mcp", "evertrace-hook", "evertraced"] {
+            write_exec(&bin.join(name), b"#!/bin/sh\nexit 0\n");
+        }
+        let env = HostInstallEnv {
+            data_root: root.join("data"),
+            homes: HostHomeRoots {
+                codex_home,
+                pi_agent_dir: pi_agent,
+            },
+            unit: root.join("systemd/evertraced.service"),
+            config: root.join("evertrace/config.toml"),
+            cli: bin.join("evertrace"),
+            mcp: bin.join("evertrace-mcp"),
+            hook: bin.join("evertrace-hook"),
+            daemon: bin.join("evertraced"),
+            systemctl: root.join("no-systemctl"),
+        };
+        (dir, env, codex_exe, pi_exe)
+    }
+
+    #[test]
+    fn host_detection_auto_detects_and_fails_closed_on_mismatch_or_unknown() {
+        let (dir, env, codex_exe, pi_exe) = make_env();
+        assert_eq!(
+            detect_host_target(&codex_exe, &env.homes, None).unwrap(),
+            HostTarget::Codex
+        );
+        assert_eq!(
+            detect_host_target(&pi_exe, &env.homes, None).unwrap(),
+            HostTarget::Pi
+        );
+        assert_eq!(
+            detect_host_target(&pi_exe, &env.homes, Some(HostTarget::Pi)).unwrap(),
+            HostTarget::Pi
+        );
+        assert!(detect_host_target(&pi_exe, &env.homes, Some(HostTarget::Codex)).is_err());
+        assert!(detect_host_target(&codex_exe, &env.homes, Some(HostTarget::Pi)).is_err());
+
+        let unknown = dir.path().join("bin/npm");
+        write_exec(&unknown, b"#!/bin/sh\necho '10.8.2'\n");
+        assert!(detect_host_target(&unknown, &env.homes, None).is_err());
+    }
+
+    #[test]
+    fn dual_host_install_and_selective_uninstall_preserve_shared_service_until_last_host() {
+        let (_dir, env, codex_exe, pi_exe) = make_env();
+
+        let codex_paths = env.paths_for(HostTarget::Codex, codex_exe.clone());
+        let pi_paths = env.paths_for(HostTarget::Pi, pi_exe.clone());
+        install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
+        install_host_offline(HostTarget::Pi, &pi_paths).unwrap();
+        assert!(codex_wiring_present(&env));
+        assert!(pi_wiring_present(&env));
+        assert!(env.unit.exists());
+
+        // Uninstall Pi only -> Codex wiring and shared evertraced.service stay intact.
+        let pi_removed = uninstall_host_offline(&env, UninstallHostTarget::Pi).unwrap();
+        assert!(pi_removed.service_preserved);
+        assert!(!pi_wiring_present(&env));
+        assert!(codex_wiring_present(&env));
+        assert!(env.unit.exists());
+
+        // Re-install Pi, then uninstall Codex only -> Pi wiring and shared service stay intact.
+        install_host_offline(HostTarget::Pi, &pi_paths).unwrap();
+        let codex_removed = uninstall_host_offline(&env, UninstallHostTarget::Codex).unwrap();
+        assert!(codex_removed.service_preserved);
+        assert!(!codex_wiring_present(&env));
+        assert!(pi_wiring_present(&env));
+        assert!(env.unit.exists());
+
+        // Re-install Codex, then uninstall all -> both hosts and shared service removed.
+        install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
+        let all_removed = uninstall_host_offline(&env, UninstallHostTarget::All).unwrap();
+        assert!(!all_removed.service_preserved);
+        assert!(!codex_wiring_present(&env));
+        assert!(!pi_wiring_present(&env));
+        assert!(!env.unit.exists());
+
+        // Disabled Pi entry still counts as present during Codex-only uninstall.
+        install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
+        install_host_offline(HostTarget::Pi, &pi_paths).unwrap();
+        let pi_cfg = host_config_path(&env.homes, HostTarget::Pi);
+        let mut parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&pi_cfg).unwrap()).unwrap();
+        parsed["mcpServers"]["evertrace"]["enabled"] = serde_json::Value::Bool(false);
+        fs::write(&pi_cfg, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+        let codex_only = uninstall_host_offline(&env, UninstallHostTarget::Codex).unwrap();
+        assert!(codex_only.service_preserved);
+        assert!(env.unit.exists());
+    }
+
+    #[test]
+    fn uninstall_all_skips_uninstalled_pi_dir_with_unrelated_user_files() {
+        let (_dir, env, codex_exe, _) = make_env();
+        let codex_paths = env.paths_for(HostTarget::Codex, codex_exe);
+        install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
+
+        let custom_ext = env.homes.pi_agent_dir.join("extensions/evertrace/index.ts");
+        fs::create_dir_all(custom_ext.parent().unwrap()).unwrap();
+        fs::write(&custom_ext, b"// user custom extension\n").unwrap();
+
+        let removed = uninstall_host_offline(&env, UninstallHostTarget::All).unwrap();
+        assert!(!removed.service_preserved);
+        assert!(!codex_wiring_present(&env));
+        assert!(!env.unit.exists());
+        assert!(custom_ext.exists());
+    }
 }

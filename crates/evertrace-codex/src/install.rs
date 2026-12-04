@@ -1059,13 +1059,34 @@ pub fn managed_install(
     uninstall: bool,
     ensure_runtime: impl FnOnce() -> Result<(), InstallError>,
 ) -> Result<ManagedInstallResult, ManagedInstallError> {
+    managed_install_inner(paths, config_bytes, uninstall, true, ensure_runtime)
+}
+
+pub fn managed_uninstall_with_service(
+    paths: &ManagedInstallPaths,
+    config_bytes: &[u8],
+    manage_service: bool,
+) -> Result<ManagedInstallResult, ManagedInstallError> {
+    managed_install_inner(paths, config_bytes, true, manage_service, || Ok(()))
+}
+
+fn managed_install_inner(
+    paths: &ManagedInstallPaths,
+    config_bytes: &[u8],
+    uninstall: bool,
+    manage_service: bool,
+    ensure_runtime: impl FnOnce() -> Result<(), InstallError>,
+) -> Result<ManagedInstallResult, ManagedInstallError> {
     let mut edits: Vec<InstallFile> = Vec::new();
+    let mut unit_edit_index: Option<usize> = None;
     let mut service_started = false;
     let mut service_attempted = false;
     let mut previous_service = None;
     let mut stage = "host probe";
     let result = (|| {
-        if paths.unit.file_name().and_then(|name| name.to_str()) != Some("evertraced.service") {
+        if manage_service
+            && paths.unit.file_name().and_then(|name| name.to_str()) != Some("evertraced.service")
+        {
             return Err(InstallError::InvalidType);
         }
         let host_hooks_enabled = if uninstall {
@@ -1083,8 +1104,17 @@ pub fn managed_install(
                 .hooks_enabled,
             )
         };
-        for path in [&paths.host_config, &paths.unit, &paths.config] {
-            ensure_install_parent(path.parent().ok_or(InstallError::InvalidType)?)?;
+        if manage_service {
+            for path in [&paths.host_config, &paths.unit, &paths.config] {
+                ensure_install_parent(path.parent().ok_or(InstallError::InvalidType)?)?;
+            }
+        } else {
+            ensure_install_parent(
+                paths
+                    .host_config
+                    .parent()
+                    .ok_or(InstallError::InvalidType)?,
+            )?;
         }
         stage = "host wiring";
         let mut host = InstallFile::read(&paths.host_config)?;
@@ -1142,36 +1172,48 @@ pub fn managed_install(
             Some(merged)
         };
         stage = "unit ownership";
-        let mut unit = InstallFile::read(&paths.unit)?;
-        let expected_unit = unit_bytes(&paths.daemon, &paths.config)?;
-        if unit
-            .original
-            .as_ref()
-            .is_some_and(|(_, original)| *original != expected_unit)
-        {
-            return Err(InstallError::InvalidType);
+        let mut unit_exists = false;
+        if manage_service {
+            let mut config = InstallFile::read(&paths.config)?;
+            if let Some((_, bytes)) = &config.original
+                && bytes != config_bytes
+            {
+                return Err(InstallError::InvalidType);
+            }
+            config.desired = config
+                .original
+                .as_ref()
+                .map(|(_, bytes)| bytes.clone())
+                .or_else(|| (!uninstall).then(|| config_bytes.to_vec()));
+            edits.push(config);
         }
-        let unit_exists = unit.original.is_some();
-        unit.desired = (!uninstall).then_some(expected_unit);
-        let mut config = InstallFile::read(&paths.config)?;
-        if let Some((_, bytes)) = &config.original
-            && bytes != config_bytes
-        {
-            return Err(InstallError::InvalidType);
+        edits.push(host);
+        if manage_service {
+            let mut unit = InstallFile::read(&paths.unit)?;
+            let expected_unit = unit_bytes(&paths.daemon, &paths.config)?;
+            if unit
+                .original
+                .as_ref()
+                .is_some_and(|(_, original)| *original != expected_unit)
+            {
+                return Err(InstallError::InvalidType);
+            }
+            unit_exists = unit.original.is_some();
+            unit.desired = (!uninstall).then_some(expected_unit);
+            unit_edit_index = Some(edits.len());
+            edits.push(unit);
         }
-        config.desired = config
-            .original
-            .as_ref()
-            .map(|(_, bytes)| bytes.clone())
-            .or_else(|| (!uninstall).then(|| config_bytes.to_vec()));
-        edits.extend([config, host, unit]);
         stage = "service probe";
-        let service_available = probe_user_service(
-            &paths.systemctl,
-            &paths.unit,
-            unit_exists,
-            &mut previous_service,
-        )?;
+        let service_available = if manage_service {
+            probe_user_service(
+                &paths.systemctl,
+                &paths.unit,
+                unit_exists,
+                &mut previous_service,
+            )?
+        } else {
+            false
+        };
         if !uninstall {
             stage = "package assets";
             package_metadata(&paths.cli)?;
@@ -1182,7 +1224,7 @@ pub fn managed_install(
             stage = "runtime preparation";
             ensure_runtime()?;
         }
-        if service_available && uninstall && unit_exists {
+        if manage_service && service_available && uninstall && unit_exists {
             stage = "service removal";
             for edit in &edits {
                 edit.revalidate(edit.original.as_ref().map(|(id, _)| id))?;
@@ -1198,7 +1240,10 @@ pub fn managed_install(
             edit.publish()?;
         }
         stage = "service publication";
-        if service_available && (uninstall && unit_exists || !uninstall && !unit_exists) {
+        if manage_service
+            && service_available
+            && (uninstall && unit_exists || !uninstall && !unit_exists)
+        {
             for edit in &edits {
                 let expected =
                     if edit.original.as_ref().map(|(_, bytes)| bytes) == edit.desired.as_ref() {
@@ -1231,14 +1276,16 @@ pub fn managed_install(
     })();
     result.map_err(|cause| {
         let mut preserved = Vec::new();
-        let unit_owned = edits.get(2).is_some_and(|edit| {
-            edit.revalidate(if edit.changed {
-                edit.published.as_ref()
-            } else {
-                edit.original.as_ref().map(|(id, _)| id)
-            })
-            .is_ok()
-        });
+        let unit_owned = unit_edit_index
+            .and_then(|idx| edits.get(idx))
+            .is_some_and(|edit| {
+                edit.revalidate(if edit.changed {
+                    edit.published.as_ref()
+                } else {
+                    edit.original.as_ref().map(|(id, _)| id)
+                })
+                .is_ok()
+            });
         let mut rollback_complete = !service_started
             || unit_owned
                 && require_service(

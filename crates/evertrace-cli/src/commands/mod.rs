@@ -27,10 +27,11 @@ pub async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Command::Doctor { refresh_host } => doctor::run(args.config, refresh_host).await,
         Command::Upgrade => restore::upgrade(args.config).await,
         Command::Install {
+            host,
             host_executable,
             live_canary,
-        } => install::run(args.config, Some(host_executable), live_canary).await,
-        Command::Uninstall => install::run(args.config, None, false).await,
+        } => install::run_install(args.config, host, host_executable, live_canary).await,
+        Command::Uninstall { host } => install::run_uninstall(args.config, host).await,
         Command::BackupCreate => backup::run(args.config, None).await,
         Command::Export { refs } => export::run(args.config, refs).await,
         Command::BackupVerify { backup_job_id } => {

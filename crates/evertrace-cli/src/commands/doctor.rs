@@ -7,7 +7,11 @@ use std::{
 
 use evertrace_protocol::resolve_data_dir;
 
-use crate::{commands::config, daemon_client};
+use crate::{
+    args::RefreshHostSpec,
+    commands::{config, install},
+    daemon_client,
+};
 
 fn print_canary(result: &evertrace_protocol::dto::HostCanaryDiagnostic) {
     println!(
@@ -21,7 +25,7 @@ fn print_canary(result: &evertrace_protocol::dto::HostCanaryDiagnostic) {
 
 pub async fn run(
     config_path: Option<PathBuf>,
-    refresh_host: Option<PathBuf>,
+    refresh_host: Option<RefreshHostSpec>,
 ) -> Result<(), Box<dyn Error>> {
     let selected_config = crate::resolve_config_path(config_path)?;
     print_local_metadata("config", &selected_config, false);
@@ -55,34 +59,44 @@ pub async fn run(
         print_local_metadata(label, &path, true);
     }
     println!("local_checks=metadata_only; native_content=not_checked; acceptance_a_f=not_run");
-    if let Some(host) = refresh_host {
+    let socket = data_dir.join("runtime/evertraced-v1.sock");
+    if let Some(refresh) = refresh_host {
         daemon_client::explain_live_host();
-        if !host.is_absolute() {
-            return Err("Host executable must be absolute".into());
-        }
-        let host_home = env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|home| home.join(".codex")))
-            .ok_or("Host home unavailable")?;
-        let result = daemon_client::run_host_canary(
-            &data_dir.join("runtime/evertraced-v1.sock"),
-            &host,
-            &host_home.join("config.toml"),
-        )
-        .await?;
+        let result = match refresh {
+            RefreshHostSpec::Registered(target) => {
+                daemon_client::run_registered_host_canary(&socket, target.registered_host_id())
+                    .await?
+            }
+            RefreshHostSpec::Executable { host, executable } => {
+                let home_dir = home.as_deref().ok_or("Host home unavailable")?;
+                let homes = install::resolve_host_homes(
+                    home_dir,
+                    env::var_os("CODEX_HOME").as_deref(),
+                    env::var_os("PI_CODING_AGENT_DIR").as_deref(),
+                )?;
+                let target = install::detect_host_target(&executable, &homes, host)?;
+                let host_config = install::host_config_path(&homes, target);
+                daemon_client::run_host_canary(&socket, &executable, &host_config).await?
+            }
+        };
         print_canary(&result);
     }
-    let socket = data_dir.join("runtime/evertraced-v1.sock");
     let health = daemon_client::health(&socket).await.map_err(|_| {
         println!("daemon=unavailable; protocol=unavailable; current_diagnostics=unavailable; local checks retained");
         "daemon unavailable"
     })?;
-    let diagnostics = daemon_client::system_diagnostics(&socket).await?;
+    let (diagnostics, registered_hosts) = daemon_client::system_diagnostics(&socket).await?;
     match &diagnostics.host {
         Some(result) => print_canary(result),
         None => println!("host_canary=not_run: no current observation in this daemon"),
     }
-    println!("refresh: evertrace --doctor --refresh-host /absolute/host");
+    for host in &registered_hosts {
+        println!(
+            "registered_host={} label={} wiring_verified={}",
+            host.host_id, host.label, host.wiring_verified
+        );
+    }
+    println!("refresh: evertrace --doctor --refresh-host [--host codex|pi] [/absolute/host]");
     println!(
         "protocol_version={} mode={:?} config_version={} config_hash={} algorithm_revision={}",
         health.protocol_version,
