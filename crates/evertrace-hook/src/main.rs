@@ -207,15 +207,24 @@ fn capture(
         && input.event_kind == HookEventKind::PreToolUse
         && evertrace_pi::recovery::is_pi_bash_pretool_payload(&input.payload);
     let gate = snapshot.recovery_gate;
-    if is_pi_bash
-        && gate == RecoveryGateMode::Active
-        && !evertrace_pi::recovery::has_pi_bash_command(&input.payload)
-    {
-        let _ = emit_pi_recovery_block(
-            io::stdout().lock(),
-            "Blocked by EverTrace recovery barrier: bash command missing or truncated",
-        );
-        return Ok(());
+    if is_pi_bash && gate == RecoveryGateMode::Active {
+        match evertrace_pi::recovery::check_pi_bash_command_budget(&input.payload) {
+            evertrace_pi::recovery::PiBashInputCheck::Classifiable => {}
+            evertrace_pi::recovery::PiBashInputCheck::MissingOrTruncated => {
+                let _ = emit_pi_recovery_block(
+                    io::stdout().lock(),
+                    "Blocked by EverTrace recovery barrier: bash command missing or truncated",
+                );
+                return Ok(());
+            }
+            evertrace_pi::recovery::PiBashInputCheck::ExceedsClassifierBudget => {
+                let _ = emit_pi_recovery_block(
+                    io::stdout().lock(),
+                    "Blocked by EverTrace recovery barrier: bash command exceeds classifier budget",
+                );
+                return Ok(());
+            }
+        }
     }
     let preflight = recovery_preflight(&snapshot, &input, native_cwd.as_deref());
     let mut runtime = match CaptureRuntime::open_for_admission(snapshot.clone()) {

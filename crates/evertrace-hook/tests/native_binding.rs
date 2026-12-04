@@ -814,9 +814,12 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
     assert_eq!(run_ext(&fail_hook), "null");
     assert_eq!(run_ext(&silent_exit0_hook), "null");
 
-    // R3-2: 40-KiB bash command with 40,000 backslashes (serializes > 64 KiB) is preserved intact
-    // under Active recovery and reaches real evertrace-hook -> fail-closed block (daemon offline),
-    // while an input exceeding MAX_ACTIVE_BASH_BYTES (256 KiB) is blocked directly by the extension.
+    // R3-2 + R4-1:
+    // - r1: 40-KiB bash command with 40,000 backslashes (serializes > 64 KiB, <= 256 KiB) is preserved
+    //   intact and reaches real evertrace-hook -> classified & denied when daemon is offline.
+    // - r2: > 256 KiB serialized bash input is blocked directly by the extension.
+    // - r3: 70-KiB raw command (valid transport <= 256 KiB, but > 64 KiB classifier MAX_COMMAND_BYTES)
+    //   MUST be denied fail-closed by real evertrace-hook instead of returning allow on command_too_large!
     active_snap.publish(&snap_path).unwrap();
     let real_hook = std::path::Path::new(env!("CARGO_BIN_EXE_evertrace-hook"));
     let rendered_real =
@@ -828,12 +831,15 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
             "import ext from \"{ext}\";\n",
             "const handlers: Record<string, any> = {{}};\n",
             "ext({{ on(ev, fn) {{ handlers[ev] = fn; }} }});\n",
-            "const ctx = {{ cwd: \"{cwd}\", sessionManager: {{ getSessionId: () => 'sid-bs', getSessionFile: () => undefined }} }};\n",
+            "const ctx = {{ cwd: \"{cwd}\", sessionManager: {{ ",
+            "getSessionId: () => 'sid-bs', getSessionFile: () => undefined }} }};\n",
             "const escapedCmd = \"git reset --hard && printf '\" + \"\\\\\".repeat(40000) + \"'\";\n",
             "const r1 = handlers.tool_call({{ toolName: 'bash', toolCallId: 'tc-bs', input: {{ command: escapedCmd }} }}, ctx);\n",
             "const hugeCmd = \"echo \" + \"a\".repeat(270000);\n",
             "const r2 = handlers.tool_call({{ toolName: 'bash', toolCallId: 'tc-huge', input: {{ command: hugeCmd }} }}, ctx);\n",
-            "process.stdout.write(JSON.stringify({{ r1: r1 ?? null, r2: r2 ?? null }}));\n",
+            "const overClassifierCmd = \"echo \" + \"x\".repeat(70000) + \" && git reset --hard\";\n",
+            "const r3 = handlers.tool_call({{ toolName: 'bash', toolCallId: 'tc-over', input: {{ command: overClassifierCmd }} }}, ctx);\n",
+            "process.stdout.write(JSON.stringify({{ r1: r1 ?? null, r2: r2 ?? null, r3: r3 ?? null }}));\n",
         ),
         ext = ext_real.display(),
         cwd = root.display(),
@@ -853,9 +859,24 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
     assert!(
         bs_text.contains("\"r1\":{\"block\":true")
             && bs_text.contains("\"r2\":{\"block\":true")
-            && bs_text.contains("exceeds preflight size limit"),
-        "expected both 40k-backslash and >256KiB active bash calls to block fail-closed, got: {bs_text}"
+            && bs_text.contains("exceeds preflight size limit")
+            && bs_text.contains("\"r3\":{\"block\":true")
+            && bs_text.contains("exceeds classifier budget"),
+        "expected 40k-backslash, >256KiB, and >64KiB-classifier bash calls to block fail-closed, got: {bs_text}"
     );
+    // Disabled mode still allows the 70-KiB command (no false block when recovery is off).
+    disabled_snap.publish(&snap_path).unwrap();
+    let dis_out = Command::new("node")
+        .arg(&bs_driver_file)
+        .output()
+        .expect("node must run disabled over-budget check");
+    assert!(dis_out.status.success());
+    let dis_text = String::from_utf8(dis_out.stdout).unwrap();
+    assert_eq!(
+        dis_text, "{\"r1\":null,\"r2\":null,\"r3\":null}",
+        "disabled mode must not block bash commands, got: {dis_text}"
+    );
+    active_snap.publish(&snap_path).unwrap();
 
     // R3-5: Extension confirms a brand-new session on `message_start` right after the lazily-created
     // JSONL file appears on disk, without waiting for `agent_end` / `Stop`.

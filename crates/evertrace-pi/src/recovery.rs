@@ -19,7 +19,14 @@ use evertrace_domain::repository::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const MAX_COMMAND_BYTES: usize = 64 * 1024;
+pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PiBashInputCheck {
+    Classifiable,
+    MissingOrTruncated,
+    ExceedsClassifierBudget,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BashChainSegment {
@@ -258,9 +265,16 @@ pub fn is_pi_bash_pretool_payload(payload: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `true` when `payload` contains an intact string `command` for Pi `bash` classification.
-pub fn has_pi_bash_command(payload: &str) -> bool {
-    parse_pi_bash_payload(payload).is_some()
+/// Validates that a Pi `bash` `PreToolUse` payload carries a string `command` within
+/// [`MAX_COMMAND_BYTES`] so active recovery never silently degrades `command_too_large` to allow.
+pub fn check_pi_bash_command_budget(payload: &str) -> PiBashInputCheck {
+    match parse_pi_bash_payload(payload) {
+        None => PiBashInputCheck::MissingOrTruncated,
+        Some((cmd, _)) if cmd.len() > MAX_COMMAND_BYTES => {
+            PiBashInputCheck::ExceedsClassifierBudget
+        }
+        Some(_) => PiBashInputCheck::Classifiable,
+    }
 }
 
 fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
