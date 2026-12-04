@@ -12,6 +12,7 @@ use evertrace_codex::{
     qualify_requested_session_root,
 };
 use evertrace_domain::ids::WorktreeId;
+use evertrace_pi::trust::{PiTrustDecision, PiTrustStore};
 use evertrace_store::repository::RepositoryCurrentView;
 use thiserror::Error;
 
@@ -20,11 +21,9 @@ pub(crate) const SESSION_ROOT_PROBE_BUDGET: Duration = Duration::from_millis(50)
 pub(crate) fn freeze_native_namespace(
     call: &evertrace_domain::evidence::SourceLocalNativeCall,
 ) -> Option<evertrace_domain::evidence::SourceLocalNamespaceWitness> {
-    use evertrace_codex::session_import::{
-        MAX_RECORD_BYTES, namespace_from_header, native_session_path,
-    };
     let deadline = Instant::now() + SESSION_ROOT_PROBE_BUDGET;
-    let (root, relative) = native_session_path(call.transcript_path.as_deref()?).ok()?;
+    let transcript = call.transcript_path.as_deref()?;
+    let (root_kind, root, relative) = session_path_kind(transcript).ok()?;
     let root = ConfinedRoot::open_external_source(&root).ok()?;
     let identity = match root.read(
         &relative,
@@ -39,24 +38,43 @@ pub(crate) fn freeze_native_namespace(
         Err(ConfinedReadError::LimitExceeded { metadata, .. }) => metadata.identity,
         Err(_) => return None,
     };
-    let mut remaining = MAX_RECORD_BYTES + 1;
+    let mut remaining = evertrace_codex::session_import::MAX_RECORD_BYTES + 1;
     let bytes = root
         .read_first_record(
             &relative,
             identity,
-            MAX_RECORD_BYTES,
+            evertrace_codex::session_import::MAX_RECORD_BYTES,
             &mut remaining,
             deadline,
         )
         .ok()?;
-    namespace_from_header(call, &bytes, identity.device, identity.inode, identity.size).ok()
+    match root_kind {
+        SessionCatalogRootKind::CodexSessions => {
+            evertrace_codex::session_import::namespace_from_header(
+                call,
+                &bytes,
+                identity.device,
+                identity.inode,
+                identity.size,
+            )
+            .ok()
+        }
+        SessionCatalogRootKind::PiSessions => evertrace_pi::session_import::namespace_from_header(
+            call,
+            &bytes,
+            identity.device,
+            identity.inode,
+            identity.size,
+        )
+        .ok(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SessionCatalogObservationError {
     #[error("native pre-tool input is invalid")]
     InvalidNativeInput,
-    #[error("transcript path does not match the closed Codex session layout")]
+    #[error("transcript path does not match a supported native session layout")]
     UnsupportedLayout,
     #[error("session catalog root or transcript identity is unsafe")]
     UnsafeIdentity,
@@ -150,7 +168,7 @@ fn observe_session_source_root_at(
         return Err(SessionCatalogObservationError::InvalidNativeInput);
     }
     let transcript = transcript_path.ok_or(SessionCatalogObservationError::UnsupportedLayout)?;
-    let (root, relative) = codex_session_path(transcript)?;
+    let (root_kind, root, relative) = session_path_kind(transcript)?;
     let confined = ConfinedRoot::open_external_source(&root)
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
     let observed_identity = match confined.read(
@@ -194,7 +212,8 @@ fn observe_session_source_root_at(
         return Err(SessionCatalogObservationError::UnsafeIdentity);
     }
     let mut remaining = crate::session_import::MAX_RECORD_BYTES + 1;
-    let header = crate::session_import::read_session_header(
+    let header = crate::session_import::read_normalized_session_header(
+        root_kind,
         &confined,
         &relative,
         observed_identity,
@@ -202,8 +221,8 @@ fn observe_session_source_root_at(
         deadline,
     )
     .map_err(|_| SessionCatalogObservationError::UnsupportedLayout)?;
-    if header.payload.session_id.as_deref() != Some(session_id)
-        || agent_id.is_some_and(|agent| agent != header.payload.id)
+    if header.session_id.as_deref() != Some(session_id)
+        || agent_id.is_some_and(|agent| agent != header.id)
     {
         return Err(SessionCatalogObservationError::InvalidNativeInput);
     }
@@ -211,11 +230,15 @@ fn observe_session_source_root_at(
         .revalidate()
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
     let root_identity = confined.identity();
+    let layout_revision = match root_kind {
+        SessionCatalogRootKind::CodexSessions => CODEX_SESSION_LAYOUT_REVISION,
+        SessionCatalogRootKind::PiSessions => evertrace_pi::PI_SESSION_LAYOUT_REVISION,
+    };
     let evidence = SessionCatalogRootResult {
-        root_kind: SessionCatalogRootKind::CodexSessions,
+        root_kind,
         state: SessionCatalogRootState::Ready,
         canonical_absolute_path: Some(root.to_string_lossy().into_owned()),
-        layout_revision: CODEX_SESSION_LAYOUT_REVISION.into(),
+        layout_revision: layout_revision.into(),
         filesystem_device: Some(root_identity.device),
         filesystem_inode: Some(root_identity.inode),
         evidence_refs: vec![source_reference.to_owned()],
@@ -272,32 +295,88 @@ pub(crate) fn read_report_path_trust_before(
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
-    if let Some(host) = report.inventory_host() {
-        return read_repository_trust_at(&host.config_root, repository_path, deadline);
-    }
     let unknown = || RepositoryTrustResult {
         state: RepositoryTrustState::Unknown,
         canonical_repository_path: None,
         evidence_refs: Vec::new(),
     };
-    let Some(path) = report
+    let codex_trust = if let Some(host) = report.inventory_host() {
+        Some(read_repository_trust_at(
+            &host.config_root,
+            repository_path,
+            deadline,
+        ))
+    } else {
+        qualified_adapter_root(report, SessionCatalogRootKind::CodexSessions)
+            .map(|adapter_root| read_repository_trust_at(&adapter_root, repository_path, deadline))
+    };
+    let pi_trust = qualified_adapter_root(report, SessionCatalogRootKind::PiSessions)
+        .map(|adapter_root| read_pi_repository_trust_at(&adapter_root, repository_path, deadline));
+    match (codex_trust, pi_trust) {
+        (None, None) => unknown(),
+        (Some(result), None) | (None, Some(result)) => result,
+        (Some(codex), Some(pi)) => combine_repository_trust(codex, pi),
+    }
+}
+
+fn qualified_adapter_root(
+    report: &CodexCapabilities,
+    root_kind: SessionCatalogRootKind,
+) -> Option<PathBuf> {
+    let path = report
         .session_catalog_roots()
         .iter()
-        .find(|root| root.root_kind == SessionCatalogRootKind::CodexSessions)
+        .find(|root| root.root_kind == root_kind)
         .and_then(|root| root.canonical_absolute_path.as_deref())
-        .map(PathBuf::from)
-    else {
-        return unknown();
-    };
-    let Ok(qualified) =
-        qualify_requested_session_root(report, SessionCatalogRootKind::CodexSessions, &path)
-    else {
-        return unknown();
-    };
-    let Some(adapter_root) = qualified.path().parent() else {
-        return unknown();
-    };
-    read_repository_trust_at(adapter_root, repository_path, deadline)
+        .map(PathBuf::from)?;
+    let qualified = qualify_requested_session_root(report, root_kind, &path).ok()?;
+    qualified.path().parent().map(Path::to_path_buf)
+}
+
+fn combine_repository_trust(
+    codex: RepositoryTrustResult,
+    pi: RepositoryTrustResult,
+) -> RepositoryTrustResult {
+    let canonical_repository_path = codex
+        .canonical_repository_path
+        .clone()
+        .or_else(|| pi.canonical_repository_path.clone());
+    if codex.state == RepositoryTrustState::Untrusted || pi.state == RepositoryTrustState::Untrusted
+    {
+        let mut evidence_refs = Vec::new();
+        if codex.state == RepositoryTrustState::Untrusted {
+            evidence_refs.extend(codex.evidence_refs);
+        }
+        if pi.state == RepositoryTrustState::Untrusted {
+            evidence_refs.extend(pi.evidence_refs);
+        }
+        return RepositoryTrustResult {
+            state: RepositoryTrustState::Untrusted,
+            canonical_repository_path,
+            evidence_refs,
+        };
+    }
+    if codex.state == RepositoryTrustState::Trusted || pi.state == RepositoryTrustState::Trusted {
+        let mut evidence_refs = Vec::new();
+        if codex.state == RepositoryTrustState::Trusted {
+            evidence_refs.extend(codex.evidence_refs);
+        }
+        if pi.state == RepositoryTrustState::Trusted {
+            evidence_refs.extend(pi.evidence_refs);
+        }
+        return RepositoryTrustResult {
+            state: RepositoryTrustState::Trusted,
+            canonical_repository_path,
+            evidence_refs,
+        };
+    }
+    let mut evidence_refs = codex.evidence_refs;
+    evidence_refs.extend(pi.evidence_refs);
+    RepositoryTrustResult {
+        state: RepositoryTrustState::Unknown,
+        canonical_repository_path,
+        evidence_refs,
+    }
 }
 
 pub(super) fn read_repository_trust_at(
@@ -357,9 +436,79 @@ pub(super) fn read_repository_trust_at(
     }
 }
 
-fn codex_session_path(
+fn read_pi_repository_trust_at(
+    adapter_root: &Path,
+    repository_path: Option<&str>,
+    deadline: Instant,
+) -> RepositoryTrustResult {
+    let unknown = || RepositoryTrustResult {
+        state: RepositoryTrustState::Unknown,
+        canonical_repository_path: None,
+        evidence_refs: Vec::new(),
+    };
+    let Some(path) = repository_path else {
+        return unknown();
+    };
+    let Ok(confined) = ConfinedRoot::open_external_source(adapter_root) else {
+        return unknown();
+    };
+    let Ok(config) = confined.read(
+        Path::new("trust.json"),
+        ConfinedReadLimits {
+            single_file_remaining: 256 * 1024,
+            untracked_total_remaining: 256 * 1024,
+            bundle_remaining: 256 * 1024,
+            deadline,
+        },
+    ) else {
+        return unknown();
+    };
+    let Ok(metadata) = std::fs::symlink_metadata(adapter_root.join("trust.json")) else {
+        return unknown();
+    };
+    let Ok(process) = std::fs::metadata("/proc/self") else {
+        return unknown();
+    };
+    if !metadata.file_type().is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != process.uid()
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.dev() != config.identity.device
+        || metadata.ino() != config.identity.inode
+        || metadata.size() != config.identity.size
+        || confined.revalidate().is_err()
+    {
+        return unknown();
+    }
+    let Ok(store) = PiTrustStore::parse(&config.bytes) else {
+        return unknown();
+    };
+    let Ok(evidence) = store.lookup(Path::new(path)) else {
+        return unknown();
+    };
+    let state = match evidence.decision {
+        PiTrustDecision::ExplicitTrue => RepositoryTrustState::Trusted,
+        PiTrustDecision::ExplicitFalse => RepositoryTrustState::Untrusted,
+        PiTrustDecision::ExplicitNull | PiTrustDecision::Absent => RepositoryTrustState::Unknown,
+    };
+    RepositoryTrustResult {
+        state,
+        canonical_repository_path: Some(path.to_owned()),
+        evidence_refs: vec![format!(
+            "pi_trust:{}:{}",
+            config.identity.device, config.identity.inode
+        )],
+    }
+}
+
+fn session_path_kind(
     transcript: &str,
-) -> Result<(PathBuf, PathBuf), SessionCatalogObservationError> {
-    evertrace_codex::session_import::native_session_path(transcript)
-        .map_err(|_| SessionCatalogObservationError::UnsupportedLayout)
+) -> Result<(SessionCatalogRootKind, PathBuf, PathBuf), SessionCatalogObservationError> {
+    if let Ok((root, relative)) = evertrace_codex::session_import::native_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::CodexSessions, root, relative));
+    }
+    if let Ok((root, relative)) = evertrace_pi::session_import::pi_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::PiSessions, root, relative));
+    }
+    Err(SessionCatalogObservationError::UnsupportedLayout)
 }

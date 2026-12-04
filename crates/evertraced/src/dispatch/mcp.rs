@@ -47,7 +47,10 @@ pub(super) async fn handle_issue_mcp_binding(
             observed.clone().map(Arc::new),
         )
         .map_err(|_| ErrorCode::Untrusted)?;
-    *req.services.session_catalog_report.write().await = observed;
+    if let Some(report) = observed {
+        let mut slot = req.services.session_catalog_report.write().await;
+        super::merge_session_catalog_report(&mut slot, report);
+    }
     notify_session_import(&req.services.session_import_wakeup);
     Ok(Response::McpBindingIssued(McpBindingIssuedResponse {
         bound_workspace: grant.bound_workspace,

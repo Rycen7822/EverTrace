@@ -196,7 +196,8 @@ pub(super) async fn handle_observe_session_source(
         .map_err(|_| ErrorCode::Untrusted)??;
     if let Some(report) = report {
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
-            *req.services.session_catalog_report.write().await = Some(report);
+            let mut slot = req.services.session_catalog_report.write().await;
+            super::merge_session_catalog_report(&mut slot, report);
         })
         .await
         .map_err(|_| ErrorCode::Untrusted)?;

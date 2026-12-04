@@ -173,10 +173,17 @@ fn verify_capture_record_with_range(
         body.event_time_provenance,
         Some(evertrace_domain::evidence::EventTimeProvenance::SourceTimestamp { .. })
     ) {
-        let timestamp = evertrace_codex::source_time::record_source_timestamp(&protected)
-            .ok_or(IngestError::InvalidRecord)?;
-        if body.source_kind != evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl
-            || timestamp.timestamp_us != body.event_time_us
+        let timestamp = match body.source_kind {
+            evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl => {
+                evertrace_codex::source_time::record_source_timestamp(&protected)
+            }
+            evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl => {
+                pi_record_source_timestamp(&protected)
+            }
+            _ => None,
+        }
+        .ok_or(IngestError::InvalidRecord)?;
+        if timestamp.timestamp_us != body.event_time_us
             || Some(timestamp.provenance) != body.event_time_provenance
         {
             return Err(IngestError::InvalidRecord);
@@ -269,13 +276,20 @@ fn verify_capture_record_with_range(
         .map_err(|_| IngestError::InvalidRecord)?;
     let surface = build_evidence_surface(&receipt, &observation, &protected, body.surface_eligible)
         .map_err(|_| IngestError::InvalidRecord)?;
-    let native_call = if body.identity_domain == "native-hook-delivery-v1"
-        && body.source_kind == evertrace_domain::evidence::EvidenceSourceKind::CodexHook
-        && matches!(
-            body.observation_role,
-            evertrace_domain::evidence::ObservationRole::Intent
-                | evertrace_domain::evidence::ObservationRole::Result
-        ) {
+    let native_call = if matches!(
+        (body.source_kind, body.identity_domain.as_str()),
+        (
+            evertrace_domain::evidence::EvidenceSourceKind::CodexHook,
+            "native-hook-delivery-v1"
+        ) | (
+            evertrace_domain::evidence::EvidenceSourceKind::PiHook,
+            evertrace_pi::PI_HOOK_IDENTITY_DOMAIN
+        )
+    ) && matches!(
+        body.observation_role,
+        evertrace_domain::evidence::ObservationRole::Intent
+            | evertrace_domain::evidence::ObservationRole::Result
+    ) {
         evertrace_codex::hook_input::native_call_from_raw(&protected, body.observation_role).filter(
             |call| {
                 call.session_id == body.source_session_ref
@@ -406,6 +420,37 @@ fn effective_import_completeness(
     } else {
         body.capture_completeness
     }
+}
+
+pub(crate) fn pi_record_source_timestamp(
+    bytes: &[u8],
+) -> Option<evertrace_codex::source_time::ParsedSourceTimestamp> {
+    if let Some(parsed) = evertrace_codex::source_time::record_source_timestamp(bytes) {
+        return Some(parsed);
+    }
+    #[derive(serde::Deserialize)]
+    struct PiMessageTimestampRecord {
+        #[serde(default)]
+        message: Option<PiMessageTimestamp>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PiMessageTimestamp {
+        #[serde(default)]
+        timestamp: Option<i64>,
+    }
+    let ms = serde_json::from_slice::<PiMessageTimestampRecord>(bytes)
+        .ok()?
+        .message?
+        .timestamp?;
+    let timestamp_us = ms.checked_mul(1_000)?;
+    (timestamp_us >= 0).then_some(evertrace_codex::source_time::ParsedSourceTimestamp {
+        timestamp_us,
+        provenance: evertrace_domain::evidence::EventTimeProvenance::SourceTimestamp {
+            utc_offset_seconds: 0,
+            precision_us: 1_000,
+            uncertainty_us: None,
+        },
+    })
 }
 
 fn parse_digest(value: &str) -> Result<[u8; 32], IngestError> {

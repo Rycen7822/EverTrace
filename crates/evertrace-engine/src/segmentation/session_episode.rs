@@ -12,8 +12,8 @@ use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
     config::{LlmConfig, SessionSegmentationConfig},
     evidence::{
-        ObservationRole, ProtectedPresentation, SourceInstanceId, SourceReceipt, SourceRevision,
-        SourceRole,
+        EvidenceSourceKind, ObservationRole, ProtectedPresentation, SourceInstanceId,
+        SourceReceipt, SourceRevision, SourceRole,
     },
     ids::{
         JobId, RepositoryId, SourceObservationId, TaskId, WorkEpisodeId, WorkstreamId, WorktreeId,
@@ -1669,6 +1669,7 @@ fn session_import_gate_from_views(
         }
     }
     let rollout_prefix = format!("session-rollout:{session_id}:");
+    let pi_source_key = format!("session-pi:{session_id}");
     let active_import = active_rollout_body
         || jobs.jobs.iter().any(|job| {
             job.kind == "session_import_v1"
@@ -1678,6 +1679,7 @@ fn session_import_gate_from_views(
                     .strip_prefix("session_import:")
                     .is_some_and(|key| {
                         key == session_id
+                            || key == pi_source_key
                             || source_keys.contains(key)
                             || key.starts_with(&rollout_prefix)
                     })
@@ -1989,6 +1991,9 @@ fn parse_receipt_content(
     receipt: &SourceReceipt,
     need_tool_text: bool,
 ) -> Option<ParsedReceiptContent> {
+    if receipt.source_kind == EvidenceSourceKind::PiSessionJsonl {
+        return parse_pi_receipt_content(current, cas, receipt, need_tool_text);
+    }
     let surface = current.evidence_surface(receipt.source_observation_id);
     let surface_role = surface.map(|(s, _)| s.source_role);
     match receipt.observation_role {
@@ -2082,6 +2087,193 @@ fn parse_receipt_content(
         }
         ObservationRole::StateProbe | ObservationRole::Lifecycle => None,
     }
+}
+
+fn parse_pi_receipt_content(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    receipt: &SourceReceipt,
+    need_tool_text: bool,
+) -> Option<ParsedReceiptContent> {
+    if matches!(
+        receipt.observation_role,
+        ObservationRole::StateProbe | ObservationRole::Lifecycle
+    ) || receipt.unsupported_record_classification.is_some()
+    {
+        return None;
+    }
+    let raw = read_receipt_text(current, cas, receipt)?;
+    let json = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    match json.get("type").and_then(serde_json::Value::as_str)? {
+        "branch_summary" => {
+            let summary = json
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())?;
+            Some(ParsedReceiptContent::Tool {
+                text: need_tool_text.then(|| format!("[branch_abandoned] {summary}")),
+            })
+        }
+        "custom_message" => {
+            let text = json.get("content").and_then(extract_pi_text_only)?;
+            Some(ParsedReceiptContent::Tool {
+                text: need_tool_text.then(|| format!("[context] {text}")),
+            })
+        }
+        "message" => {
+            let message = json.get("message")?.as_object()?;
+            match message.get("role").and_then(serde_json::Value::as_str)? {
+                "user" => {
+                    let text = message.get("content").and_then(extract_pi_text_only)?;
+                    Some(ParsedReceiptContent::Message { role: "user", text })
+                }
+                "assistant" => {
+                    let content = message.get("content")?;
+                    let text = extract_pi_text_only(content);
+                    let tool_calls = extract_pi_tool_calls(content);
+                    if let Some(mut text) = text {
+                        if need_tool_text && !tool_calls.is_empty() {
+                            text.push('\n');
+                            text.push_str(&tool_calls.join("\n"));
+                        }
+                        Some(ParsedReceiptContent::Message {
+                            role: "assistant",
+                            text,
+                        })
+                    } else if !tool_calls.is_empty() {
+                        Some(ParsedReceiptContent::Tool {
+                            text: need_tool_text.then(|| tool_calls.join("\n")),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                "toolResult" => {
+                    let tool_name = message
+                        .get("toolName")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("tool");
+                    let is_error = message
+                        .get("isError")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let suffix = if is_error { ":err" } else { "" };
+                    let text = if need_tool_text {
+                        let body = message
+                            .get("content")
+                            .and_then(extract_pi_text_only)
+                            .unwrap_or_default();
+                        if body.is_empty() {
+                            Some(format!("[tool_output:{tool_name}{suffix}]"))
+                        } else {
+                            Some(format!("[tool_output:{tool_name}{suffix}] {body}"))
+                        }
+                    } else {
+                        None
+                    };
+                    Some(ParsedReceiptContent::Tool { text })
+                }
+                "bashExecution" => {
+                    if message
+                        .get("excludeFromContext")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        return None;
+                    }
+                    let text = if need_tool_text {
+                        let command = message
+                            .get("command")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let output = message
+                            .get("output")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let exit_code = message
+                            .get("exitCode")
+                            .and_then(serde_json::Value::as_i64)
+                            .map_or_else(|| "?".to_owned(), |code| code.to_string());
+                        if output.is_empty() {
+                            Some(format!("[bash exit={exit_code}] $ {command}"))
+                        } else {
+                            Some(format!("[bash exit={exit_code}] $ {command}\n{output}"))
+                        }
+                    } else {
+                        None
+                    };
+                    Some(ParsedReceiptContent::Tool { text })
+                }
+                "branchSummary" => {
+                    let summary = message
+                        .get("summary")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())?;
+                    Some(ParsedReceiptContent::Tool {
+                        text: need_tool_text.then(|| format!("[branch_abandoned] {summary}")),
+                    })
+                }
+                "custom" => {
+                    let text = message.get("content").and_then(extract_pi_text_only)?;
+                    Some(ParsedReceiptContent::Tool {
+                        text: need_tool_text.then(|| format!("[context] {text}")),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_pi_text_only(content: &serde_json::Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let parts = content
+        .as_array()?
+        .iter()
+        .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn extract_pi_tool_calls(content: &serde_json::Value) -> Vec<String> {
+    let Some(blocks) = content.as_array() else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("toolCall"))
+        .map(|block| {
+            let name = block
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("tool");
+            let args = block
+                .get("arguments")
+                .and_then(|value| serde_json::to_string(value).ok())
+                .filter(|value| value != "{}" && value != "null")
+                .unwrap_or_default();
+            if args.is_empty() {
+                format!("[tool_call:{name}]")
+            } else {
+                format!("[tool_call:{name}] {args}")
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn extract_synthesis_text(
@@ -2254,9 +2446,9 @@ fn collect_boundary_messages(items: &[SessionBufferItem]) -> Vec<(usize, Project
 mod tests {
     use super::*;
     use evertrace_domain::evidence::{
-        CaptureCompleteness, ContentTrust, EvidenceByteRange, EvidenceSourceKind, EvidenceSurface,
-        IdentityStrength, InstructionAuthority, SourceArchiveMode, SourceRecordIdentity,
-        SourceRevisionMode, UnsupportedRecordClassification, evidence_span_hash,
+        CaptureCompleteness, ContentTrust, EvidenceByteRange, EvidenceSurface, IdentityStrength,
+        InstructionAuthority, SourceArchiveMode, SourceRecordIdentity, SourceRevisionMode,
+        UnsupportedRecordClassification, evidence_span_hash,
     };
     use evertrace_store::{
         MetadataState, ObjectFamily, ObjectRow, ObjectRowClass, ProjectionSnapshot,
@@ -3510,5 +3702,163 @@ mod tests {
                 "late rollout message 4",
             ]
         );
+    }
+
+    #[test]
+    fn pi_receipt_content_filters_thinking_excluded_bash_and_formats_synthesis_text() {
+        let current = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 1,
+            rows: Vec::new(),
+        })
+        .unwrap();
+        let make_pi_receipt = |seq: u64,
+                               role: ObservationRole,
+                               unsupported: Option<UnsupportedRecordClassification>,
+                               payload: &str| {
+            let src = SourceInstanceId::parse("session-pi:pi-parse-test").unwrap();
+            let rev = SourceRevision::parse("rev-pi-1").unwrap();
+            let rec_id = SourceRecordIdentity::parse(format!("bytes:{seq}-{}", seq + 1)).unwrap();
+            let obs_id =
+                evertrace_domain::evidence::source_observation_id(&src, &rev, &rec_id).unwrap();
+            let receipt_id =
+                evertrace_domain::evidence::source_receipt_id(&src, &rev, &rec_id).unwrap();
+            SourceReceipt {
+                source_receipt_id: receipt_id,
+                source_observation_id: obs_id,
+                source_instance_id: src,
+                source_kind: EvidenceSourceKind::PiSessionJsonl,
+                identity_domain: evertrace_pi::PI_IDENTITY_DOMAIN.into(),
+                source_ref: "session:pi-parse-test".into(),
+                source_session_ref: "pi-parse-test".into(),
+                source_revision: rev,
+                source_record_identity: rec_id,
+                identity_strength: IdentityStrength::StableSourceSequence,
+                source_sequence: seq + 1,
+                source_sequence_origin: Some(0),
+                task_id: None,
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                source_byte_range: Some(EvidenceByteRange {
+                    start: seq,
+                    end: seq + 1,
+                }),
+                spool_byte_range: EvidenceByteRange {
+                    start: seq,
+                    end: seq + 1,
+                },
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                close_watermark: None,
+                observation_role: role,
+                unsupported_record_classification: unsupported,
+                capture_completeness: if unsupported.is_some() {
+                    CaptureCompleteness::Partial
+                } else {
+                    CaptureCompleteness::Complete
+                },
+                archive_mode: SourceArchiveMode::Exact,
+                cas_ref: "a".repeat(64),
+                protected_length: payload.len() as u64,
+                protected_presentation: Some(ProtectedPresentation::Inline {
+                    text: payload.to_owned(),
+                }),
+                original_length: payload.len() as u64,
+                protected_secret_digest: None,
+                redaction_spans: Vec::new(),
+                adapter_revision: 1,
+                adapter_manifest_ref: "pi-session-import-v1".into(),
+                eligible_event_manifest_ref: "pi-session-import-events-v1".into(),
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                event_time_us: 1_000,
+                recorded_at_us: 1_000,
+                event_time_provenance: None,
+                lifecycle: None,
+            }
+        };
+
+        let mixed_assistant = make_pi_receipt(
+            1,
+            ObservationRole::Message,
+            None,
+            concat!(
+                r#"{"type":"message","id":"m1","message":{"role":"assistant","content":["#,
+                r#"{"type":"thinking","thinking":"SECRET_THOUGHT"},"#,
+                r#"{"type":"text","text":"Visible answer"},"#,
+                r#"{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"src/lib.rs"}}"#,
+                r#"]}}"#,
+            ),
+        );
+        let (is_msg, synth) = extract_synthesis_text(&current, None, &mixed_assistant).unwrap();
+        assert!(is_msg);
+        assert!(!synth.contains("SECRET_THOUGHT"));
+        assert!(synth.contains("[assistant] Visible answer"));
+        assert!(synth.contains(r#"[tool_call:read] {"path":"src/lib.rs"}"#));
+
+        let thinking_only = make_pi_receipt(
+            2,
+            ObservationRole::Other,
+            Some(UnsupportedRecordClassification::Reasoning),
+            concat!(
+                r#"{"type":"message","id":"m2","message":{"role":"assistant","content":["#,
+                r#"{"type":"thinking","thinking":"ONLY_THOUGHT"}]}}"#,
+            ),
+        );
+        assert!(parse_receipt_content(&current, None, &thinking_only, false).is_none());
+        assert!(extract_synthesis_text(&current, None, &thinking_only).is_none());
+
+        let excluded_bash = make_pi_receipt(
+            3,
+            ObservationRole::Result,
+            None,
+            concat!(
+                r#"{"type":"message","id":"m3","message":{"role":"bashExecution","#,
+                r#""command":"secret-cmd","output":"PRIVATE","exitCode":0,"#,
+                r#""excludeFromContext":true}}"#,
+            ),
+        );
+        assert!(parse_receipt_content(&current, None, &excluded_bash, false).is_none());
+        assert!(extract_synthesis_text(&current, None, &excluded_bash).is_none());
+
+        let included_bash = make_pi_receipt(
+            4,
+            ObservationRole::Result,
+            None,
+            concat!(
+                r#"{"type":"message","id":"m4","message":{"role":"bashExecution","#,
+                r#""command":"cargo test","output":"ok","exitCode":0,"#,
+                r#""excludeFromContext":false}}"#,
+            ),
+        );
+        let (is_msg, bash_synth) = extract_synthesis_text(&current, None, &included_bash).unwrap();
+        assert!(!is_msg);
+        assert_eq!(bash_synth, "[bash exit=0] $ cargo test\nok");
+
+        let branch_summary = make_pi_receipt(
+            5,
+            ObservationRole::Other,
+            None,
+            r#"{"type":"branch_summary","id":"b1","summary":"Dropped prototype approach"}"#,
+        );
+        let (is_msg, branch_synth) =
+            extract_synthesis_text(&current, None, &branch_summary).unwrap();
+        assert!(!is_msg);
+        assert_eq!(
+            branch_synth,
+            "[branch_abandoned] Dropped prototype approach"
+        );
+
+        let custom_msg = make_pi_receipt(
+            6,
+            ObservationRole::Other,
+            None,
+            r#"{"type":"custom_message","id":"cm1","customType":"ext","content":"Injected note"}"#,
+        );
+        let (is_msg, custom_synth) = extract_synthesis_text(&current, None, &custom_msg).unwrap();
+        assert!(!is_msg);
+        assert_eq!(custom_synth, "[context] Injected note");
     }
 }

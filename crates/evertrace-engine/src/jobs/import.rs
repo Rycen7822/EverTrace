@@ -1,15 +1,15 @@
 use std::{
-    collections::BTreeMap,
-    path::PathBuf,
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use evertrace_capture::{
-    CaptureRecordInput, CasStore, ConfinedEntryType, ConfinedFileIdentity, ConfinedRoot,
-    DeviceKeyStore, MaintenanceFence, RuntimeSnapshot, prepare_direct_record,
+    CaptureRecordInput, CasStore, ConfinedEntryType, ConfinedFileIdentity, ConfinedRoot, DeviceKey,
+    DeviceKeyStore, MaintenanceFence, RuntimeSnapshot, SpoolRecord, prepare_direct_record,
 };
-use evertrace_codex::{CodexCapabilities, SessionCatalogRootKind, qualify_requested_session_root};
+use evertrace_codex::{CodexCapabilities, SessionCatalogRootState, qualify_requested_session_root};
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceByteRange,
@@ -31,11 +31,16 @@ use tokio::sync::{Mutex, RwLock};
 use crate::{
     EvidenceIngestor, WriterHandle,
     repository::SESSION_ROOT_PROBE_BUDGET,
-    session_import::{MAX_RECORD_BYTES, session_source_fingerprint},
+    session_import::{
+        MAX_RECORD_BYTES, PI_SOURCE_FORMAT, session_root_kind_for_format,
+        session_source_fingerprint, source_ids_from_name,
+    },
 };
 
 const CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RECORDS: usize = 16;
+const MAX_FORK_PARENT_SCAN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FORK_PARENT_ENTRY_IDS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionImportBudget {
@@ -353,6 +358,12 @@ impl SessionImportWorker {
         let mut records = Vec::new();
         let mut eof = false;
         let deadline = Instant::now() + budget.max_work_time;
+        let mut fork_prefix = if current.metadata.source_format == PI_SOURCE_FORMAT {
+            load_pi_fork_prefix_state(&root, &relative, identity, offset, deadline)
+        } else {
+            None
+        };
+        let mut skipped_span: Option<(u64, u64, usize)> = None;
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
         while consumed < budget.max_bytes
@@ -403,35 +414,57 @@ impl SessionImportWorker {
                         u64::try_from(line.len() + 1).map_err(|_| SessionImportError::Budget)?,
                     )
                     .ok_or(SessionImportError::Budget)?;
-                let visibility = classify_record(line)?;
-                let mode = if context.watermark.is_none()
-                    && records.is_empty()
-                    && previous_revision.is_some()
+                if line_start > 0
+                    && let Some(prefix) = fork_prefix.as_mut()
+                    && prefix.in_prefix
                 {
-                    SourceRevisionMode::Replacement
-                } else {
-                    SourceRevisionMode::Append
-                };
-                let byte_range = EvidenceByteRange {
-                    start: line_start,
-                    end: line_end,
-                };
-                let (repository_instance_id, worktree_instance_id) =
-                    import_scope_for_range(&context, &byte_range)?;
-                let mut input = capture_input(
-                    current,
+                    if evertrace_pi::session_import::extract_entry_id(line)
+                        .is_some_and(|id| prefix.parent_ids.contains(&id))
+                    {
+                        match &mut skipped_span {
+                            Some((_, span_end, count)) => {
+                                *span_end = line_end;
+                                *count += 1;
+                            }
+                            None => {
+                                skipped_span = Some((line_start, line_end, 1));
+                            }
+                        }
+                        used = end + 1;
+                        continue;
+                    }
+                    prefix.in_prefix = false;
+                    if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
+                        let record = prepare_fork_skip_record(
+                            &self.runtime,
+                            &cas,
+                            &key,
+                            &context,
+                            previous_revision.as_ref(),
+                            records.is_empty(),
+                            skip_start,
+                            skip_end,
+                            skip_count,
+                        )?;
+                        records.push(record);
+                        if records.len() == budget.max_records {
+                            break;
+                        }
+                    }
+                }
+                let visibility = classify_record_for_format(&current.metadata.source_format, line)?;
+                let record = prepare_import_record(
+                    &self.runtime,
+                    &cas,
+                    &key,
+                    &context,
+                    previous_revision.as_ref(),
+                    records.is_empty(),
                     line,
                     line_start,
                     line_end,
-                    mode,
-                    previous_revision.as_ref(),
                     visibility,
-                );
-                input.repository_instance_id = repository_instance_id;
-                input.worktree_instance_id = worktree_instance_id;
-                let record =
-                    prepare_direct_record(&self.runtime, &cas, &key, input, CommandId::new_v7())
-                        .map_err(|_| SessionImportError::Persistence)?;
+                )?;
                 records.push(record);
                 used = end + 1;
             }
@@ -449,6 +482,20 @@ impl SessionImportWorker {
             if eof || records.len() == budget.max_records {
                 break;
             }
+        }
+        if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
+            let record = prepare_fork_skip_record(
+                &self.runtime,
+                &cas,
+                &key,
+                &context,
+                previous_revision.as_ref(),
+                records.is_empty(),
+                skip_start,
+                skip_end,
+                skip_count,
+            )?;
+            records.push(record);
         }
         if records.is_empty() {
             drop(maintenance);
@@ -1081,39 +1128,39 @@ impl SessionImportWorker {
         {
             return Err(SessionImportError::Unavailable);
         }
+        let root_kind = session_root_kind_for_format(&current.metadata.source_format)
+            .ok_or(SessionImportError::Unavailable)?;
         let root_path = report
             .session_catalog_roots()
             .iter()
-            .find(|root| root.root_kind == SessionCatalogRootKind::CodexSessions)
+            .find(|root| {
+                root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready
+            })
             .and_then(|root| root.canonical_absolute_path.as_deref())
             .map(PathBuf::from)
             .ok_or(SessionImportError::Unavailable)?;
-        let qualified = qualify_requested_session_root(
-            report,
-            SessionCatalogRootKind::CodexSessions,
-            &root_path,
-        )
-        .map_err(|_| SessionImportError::Unavailable)?;
+        let qualified = qualify_requested_session_root(report, root_kind, &root_path)
+            .map_err(|_| SessionImportError::Unavailable)?;
         let relative = PathBuf::from(&current.metadata.source_path);
         let parent = relative.parent().ok_or(SessionImportError::Unsupported)?;
         let file_name = relative
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or(SessionImportError::Unsupported)?;
-        let (thread, rollout) = evertrace_codex::session_import::rollout_ids_from_name(file_name)
+        let (thread, expected_source) = source_ids_from_name(root_kind, file_name)
             .map_err(|_| SessionImportError::Unavailable)?;
         if thread != current.session_id
             || current
                 .source_instance_id
                 .as_ref()
-                .is_some_and(|source| source != &format!("session-rollout:{thread}:{rollout}"))
+                .is_some_and(|source| source != &expected_source)
         {
             return Err(SessionImportError::Unavailable);
         }
         let root = ConfinedRoot::open_external_source(qualified.path())
             .map_err(|_| SessionImportError::Unavailable)?;
         let entries = root
-            .list_directory(Some(parent), 1024, deadline)
+            .list_directory(Some(parent), 4096, deadline)
             .map_err(map_source_read)?;
         let mut matches = entries
             .iter()
@@ -1589,6 +1636,489 @@ fn completed_item_visibility(payload: &serde_json::Value) -> RecordVisibility {
     }
 }
 
+struct PiForkPrefixState {
+    parent_ids: HashSet<String>,
+    in_prefix: bool,
+}
+
+fn load_pi_fork_prefix_state(
+    root: &ConfinedRoot,
+    relative: &Path,
+    identity: ConfinedFileIdentity,
+    offset: u64,
+    deadline: Instant,
+) -> Option<PiForkPrefixState> {
+    let file_name = relative.file_name()?.to_str()?;
+    let mut header_budget = MAX_RECORD_BYTES + 1;
+    let header_bytes = root
+        .read_first_record(
+            relative,
+            identity,
+            MAX_RECORD_BYTES,
+            &mut header_budget,
+            deadline,
+        )
+        .ok()?;
+    let header =
+        evertrace_pi::session_import::parse_session_header(file_name, &header_bytes).ok()?;
+    let parent_session = header.parent_session.as_deref()?;
+    let (parent_root_path, parent_rel) =
+        evertrace_pi::session_import::pi_session_path(parent_session).ok()?;
+    if parent_rel == relative {
+        return None;
+    }
+    let parent_confined = ConfinedRoot::open_external_source(&parent_root_path).ok()?;
+    if parent_confined.identity() != root.identity() {
+        return None;
+    }
+    let parent_identity = root.probe_regular_file(&parent_rel, deadline).ok()??;
+    if parent_identity.device == identity.device && parent_identity.inode == identity.inode {
+        return None;
+    }
+    let parent_name = parent_rel.file_name()?.to_str()?;
+    let mut parent_header_budget = MAX_RECORD_BYTES + 1;
+    let parent_header_bytes = root
+        .read_first_record(
+            &parent_rel,
+            parent_identity,
+            MAX_RECORD_BYTES,
+            &mut parent_header_budget,
+            deadline,
+        )
+        .ok()?;
+    let parent_header =
+        evertrace_pi::session_import::parse_session_header(parent_name, &parent_header_bytes)
+            .ok()?;
+    if parent_header.cwd != header.cwd || parent_header.id == header.id {
+        return None;
+    }
+    let parent_ids = scan_pi_parent_entry_ids(root, &parent_rel, parent_identity, deadline)?;
+    if parent_ids.is_empty() {
+        return None;
+    }
+    if offset > 0
+        && !pi_prefix_matches_parent(root, relative, identity, offset, &parent_ids, deadline)
+    {
+        return None;
+    }
+    Some(PiForkPrefixState {
+        parent_ids,
+        in_prefix: true,
+    })
+}
+
+fn scan_pi_parent_entry_ids(
+    root: &ConfinedRoot,
+    parent_rel: &Path,
+    parent_identity: ConfinedFileIdentity,
+    deadline: Instant,
+) -> Option<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let mut cursor = 0_u64;
+    let mut pending = Vec::new();
+    let mut seen_header = false;
+    let mut read_total = 0_usize;
+    while cursor < parent_identity.size {
+        if Instant::now() >= deadline || read_total >= MAX_FORK_PARENT_SCAN_BYTES {
+            return None;
+        }
+        let max_len = CHUNK_BYTES
+            .min(MAX_FORK_PARENT_SCAN_BYTES - read_total)
+            .min(usize::try_from(parent_identity.size - cursor).ok()?);
+        let chunk = root
+            .read_range(parent_rel, parent_identity, cursor, max_len, deadline)
+            .ok()?;
+        if chunk.bytes.is_empty() {
+            return None;
+        }
+        read_total += chunk.bytes.len();
+        pending.extend_from_slice(&chunk.bytes);
+        cursor = chunk.next_offset;
+        let mut used = 0_usize;
+        while let Some(pos) = pending[used..].iter().position(|byte| *byte == b'\n') {
+            let end = used + pos;
+            if end - used > MAX_RECORD_BYTES {
+                return None;
+            }
+            if !seen_header {
+                seen_header = true;
+            } else if let Some(entry_id) =
+                evertrace_pi::session_import::extract_entry_id(&pending[used..end])
+            {
+                ids.insert(entry_id);
+                if ids.len() > MAX_FORK_PARENT_ENTRY_IDS {
+                    return None;
+                }
+            }
+            used = end + 1;
+        }
+        pending.drain(..used);
+        if pending.len() > MAX_RECORD_BYTES {
+            return None;
+        }
+    }
+    root.revalidate_file(parent_rel, parent_identity).ok()?;
+    Some(ids)
+}
+
+fn pi_prefix_matches_parent(
+    root: &ConfinedRoot,
+    relative: &Path,
+    identity: ConfinedFileIdentity,
+    offset: u64,
+    parent_ids: &HashSet<String>,
+    deadline: Instant,
+) -> bool {
+    let mut cursor = 0_u64;
+    let mut pending = Vec::new();
+    let mut seen_header = false;
+    let mut read_total = 0_usize;
+    while cursor < offset {
+        if Instant::now() >= deadline || read_total >= MAX_FORK_PARENT_SCAN_BYTES {
+            return false;
+        }
+        let Ok(remaining) = usize::try_from(offset - cursor) else {
+            return false;
+        };
+        let max_len = CHUNK_BYTES
+            .min(MAX_FORK_PARENT_SCAN_BYTES - read_total)
+            .min(remaining);
+        let Ok(chunk) = root.read_range(relative, identity, cursor, max_len, deadline) else {
+            return false;
+        };
+        if chunk.bytes.is_empty() {
+            return false;
+        }
+        read_total += chunk.bytes.len();
+        pending.extend_from_slice(&chunk.bytes);
+        cursor = chunk.next_offset;
+        let mut used = 0_usize;
+        while let Some(pos) = pending[used..].iter().position(|byte| *byte == b'\n') {
+            let end = used + pos;
+            if end - used > MAX_RECORD_BYTES {
+                return false;
+            }
+            if !seen_header {
+                seen_header = true;
+            } else if !evertrace_pi::session_import::extract_entry_id(&pending[used..end])
+                .is_some_and(|id| parent_ids.contains(&id))
+            {
+                return false;
+            }
+            used = end + 1;
+        }
+        pending.drain(..used);
+        if pending.len() > MAX_RECORD_BYTES {
+            return false;
+        }
+    }
+    seen_header && pending.is_empty()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_fork_skip_record(
+    runtime: &RuntimeSnapshot,
+    cas: &CasStore,
+    key: &DeviceKey,
+    context: &SessionImportContext,
+    previous_revision: Option<&SourceRevision>,
+    records_empty: bool,
+    start: u64,
+    end: u64,
+    skipped_entries: usize,
+) -> Result<SpoolRecord, SessionImportError> {
+    let payload = format!(
+        "{{\"type\":\"fork_prefix_dedup\",\"skipped_entries\":{skipped_entries},\"start_byte\":{start},\"end_byte\":{end}}}"
+    );
+    prepare_import_record(
+        runtime,
+        cas,
+        key,
+        context,
+        previous_revision,
+        records_empty,
+        payload.as_bytes(),
+        start,
+        end,
+        RecordVisibility {
+            source_time: None,
+            role: ObservationRole::StateProbe,
+            unsupported: None,
+            surface_eligible: false,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_import_record(
+    runtime: &RuntimeSnapshot,
+    cas: &CasStore,
+    key: &DeviceKey,
+    context: &SessionImportContext,
+    previous_revision: Option<&SourceRevision>,
+    records_empty: bool,
+    line: &[u8],
+    line_start: u64,
+    line_end: u64,
+    visibility: RecordVisibility,
+) -> Result<SpoolRecord, SessionImportError> {
+    let mode = if context.watermark.is_none() && records_empty && previous_revision.is_some() {
+        SourceRevisionMode::Replacement
+    } else {
+        SourceRevisionMode::Append
+    };
+    let byte_range = EvidenceByteRange {
+        start: line_start,
+        end: line_end,
+    };
+    let (repository_instance_id, worktree_instance_id) =
+        import_scope_for_range(context, &byte_range)?;
+    let mut input = capture_input(
+        &context.current,
+        line,
+        line_start,
+        line_end,
+        mode,
+        previous_revision,
+        visibility,
+    );
+    input.repository_instance_id = repository_instance_id;
+    input.worktree_instance_id = worktree_instance_id;
+    prepare_direct_record(runtime, cas, key, input, CommandId::new_v7())
+        .map_err(|_| SessionImportError::Persistence)
+}
+
+fn classify_record_for_format(
+    source_format: &str,
+    bytes: &[u8],
+) -> Result<RecordVisibility, SessionImportError> {
+    if source_format == PI_SOURCE_FORMAT {
+        classify_pi_record(bytes)
+    } else {
+        classify_record(bytes)
+    }
+}
+
+fn pi_content_has_non_empty_text(content: &serde_json::Value) -> bool {
+    if let Some(text) = content.as_str() {
+        return !text.trim().is_empty();
+    }
+    content.as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| {
+            block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                && block
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    })
+}
+
+fn classify_pi_record(bytes: &[u8]) -> Result<RecordVisibility, SessionImportError> {
+    let record: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| SessionImportError::Unsupported)?;
+    let record_type = record
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(SessionImportError::Unsupported)?;
+    let source_time = crate::capture::pi_record_source_timestamp(bytes);
+    let mut visibility = match record_type {
+        "session"
+        | "model_change"
+        | "thinking_level_change"
+        | "usage"
+        | "label"
+        | "session_info"
+        | "compaction"
+        | "context_edit"
+        | "custom"
+        | "system" => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::StateProbe,
+            unsupported: None,
+            surface_eligible: false,
+        },
+        "branch_summary" => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: None,
+            surface_eligible: record
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty()),
+        },
+        "custom_message" => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: None,
+            surface_eligible: record
+                .get("content")
+                .is_some_and(pi_content_has_non_empty_text),
+        },
+        "message" => classify_pi_message(record.get("message")),
+        _ => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        },
+    };
+    visibility.source_time = source_time;
+    Ok(visibility)
+}
+
+fn classify_pi_message(message: Option<&serde_json::Value>) -> RecordVisibility {
+    let Some(message) = message.and_then(serde_json::Value::as_object) else {
+        return RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        };
+    };
+    match message.get("role").and_then(serde_json::Value::as_str) {
+        Some("user") => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Message,
+            unsupported: None,
+            surface_eligible: message
+                .get("content")
+                .is_some_and(pi_content_has_non_empty_text),
+        },
+        Some("assistant") => classify_pi_assistant_content(message.get("content")),
+        Some("toolResult") => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Result,
+            unsupported: None,
+            surface_eligible: true,
+        },
+        Some("bashExecution") => {
+            let excluded = message
+                .get("excludeFromContext")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Result,
+                unsupported: None,
+                surface_eligible: !excluded,
+            }
+        }
+        Some("branchSummary") => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: None,
+            surface_eligible: message
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty()),
+        },
+        Some("custom") => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: None,
+            surface_eligible: message
+                .get("content")
+                .is_some_and(pi_content_has_non_empty_text),
+        },
+        Some("compactionSummary" | "system") => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::StateProbe,
+            unsupported: None,
+            surface_eligible: false,
+        },
+        _ => RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        },
+    }
+}
+
+fn classify_pi_assistant_content(content: Option<&serde_json::Value>) -> RecordVisibility {
+    let Some(content) = content else {
+        return RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        };
+    };
+    if let Some(text) = content.as_str() {
+        return if !text.trim().is_empty() {
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Message,
+                unsupported: None,
+                surface_eligible: true,
+            }
+        } else {
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Other,
+                unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+                surface_eligible: false,
+            }
+        };
+    }
+    let Some(blocks) = content.as_array() else {
+        return RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        };
+    };
+    let mut has_text = false;
+    let mut has_tool_call = false;
+    let mut has_thinking = false;
+    for block in blocks {
+        match block.get("type").and_then(serde_json::Value::as_str) {
+            Some("text")
+                if block
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty()) =>
+            {
+                has_text = true;
+            }
+            Some("toolCall") => has_tool_call = true,
+            Some("thinking") => has_thinking = true,
+            _ => {}
+        }
+    }
+    if has_text {
+        RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Message,
+            unsupported: None,
+            surface_eligible: true,
+        }
+    } else if has_tool_call {
+        RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Intent,
+            unsupported: None,
+            surface_eligible: true,
+        }
+    } else if has_thinking {
+        RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::Reasoning),
+            surface_eligible: false,
+        }
+    } else {
+        RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::UnknownRecordType),
+            surface_eligible: false,
+        }
+    }
+}
+
 fn classify_record(bytes: &[u8]) -> Result<RecordVisibility, SessionImportError> {
     let record: RecordKind =
         serde_json::from_slice(bytes).map_err(|_| SessionImportError::Unsupported)?;
@@ -1689,6 +2219,22 @@ fn capture_input(
     previous: Option<&SourceRevision>,
     visibility: RecordVisibility,
 ) -> CaptureRecordInput {
+    let (source_kind, identity_domain, adapter_manifest_ref, eligible_event_manifest_ref) =
+        if current.metadata.source_format == PI_SOURCE_FORMAT {
+            (
+                EvidenceSourceKind::PiSessionJsonl,
+                evertrace_pi::PI_IDENTITY_DOMAIN,
+                "pi-session-import-v1",
+                "pi-session-import-events-v1",
+            )
+        } else {
+            (
+                EvidenceSourceKind::CodexSessionJsonl,
+                "codex-session-jsonl-v1",
+                "codex-session-import-v1",
+                "codex-session-import-events-v1",
+            )
+        };
     CaptureRecordInput {
         source_local_evidence: None,
         spool_record_id: Some(import_record_id(current, start, end)),
@@ -1697,8 +2243,8 @@ fn capture_input(
         source_revision: current.metadata.source_revision.as_str().to_owned(),
         source_record_identity: Some(format!("bytes:{start}-{end}")),
         identity_strength: Some(IdentityStrength::StableSourceSequence),
-        source_kind: EvidenceSourceKind::CodexSessionJsonl,
-        identity_domain: "codex-session-jsonl-v1".into(),
+        source_kind,
+        identity_domain: identity_domain.into(),
         source_ref: format!("session:{}", current.session_id),
         session_ref: current.session_id.clone(),
         turn_ref: None,
@@ -1733,7 +2279,7 @@ fn capture_input(
             physical_execution_ordinal: None,
             pairing_role: visibility.role,
             field_provenance: Vec::new(),
-            adapter_manifest_ref: "codex-session-import-v1".into(),
+            adapter_manifest_ref: adapter_manifest_ref.into(),
             adapter_revision: 1,
             strong_gate_receipt_ref: None,
             admission: CorrelationAdmission::Unavailable,
@@ -1752,8 +2298,8 @@ fn capture_input(
         },
         surface_eligible: visibility.surface_eligible,
         adapter_revision: 1,
-        adapter_manifest_ref: "codex-session-import-v1".into(),
-        eligible_event_manifest_ref: "codex-session-import-events-v1".into(),
+        adapter_manifest_ref: adapter_manifest_ref.into(),
+        eligible_event_manifest_ref: eligible_event_manifest_ref.into(),
         parser_revision: 2,
         canonicalization_revision: 1,
         event_time_us: visibility.source_time.map(|time| time.timestamp_us),

@@ -9,8 +9,9 @@ use evertrace_capture::{
     CasDigest, ConfinedEntryType, ConfinedFileIdentity, ConfinedReadError, ConfinedRoot,
 };
 use evertrace_codex::{
-    CodexCapabilities, SessionCatalogRootError, SessionCatalogRootKind,
-    policy::RepositoryTrustState, qualify_requested_session_root, source_time::source_timestamp_us,
+    CodexCapabilities, QualifiedSessionCatalogRoot, SessionCatalogRootError,
+    SessionCatalogRootKind, SessionCatalogRootState, policy::RepositoryTrustState,
+    qualify_requested_session_root, source_time::source_timestamp_us,
 };
 use evertrace_domain::{
     evidence::SourceRevision,
@@ -35,6 +36,69 @@ use crate::{WriterActorError, WriterHandle};
 
 pub(crate) use evertrace_codex::session_import::MAX_RECORD_BYTES;
 const SOURCE_FORMAT: &str = "codex_rollout_jsonl_v1";
+pub(crate) const PI_SOURCE_FORMAT: &str = evertrace_pi::PI_SOURCE_FORMAT;
+
+pub(crate) struct NormalizedSessionHeader {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub timestamp: String,
+    pub cwd: Option<String>,
+    pub originator: Option<String>,
+    pub model_provider: Option<String>,
+    pub git: SessionGit,
+}
+
+pub(crate) fn session_root_kind_for_format(format: &str) -> Option<SessionCatalogRootKind> {
+    match format {
+        SOURCE_FORMAT => Some(SessionCatalogRootKind::CodexSessions),
+        PI_SOURCE_FORMAT => Some(SessionCatalogRootKind::PiSessions),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_transcript_path(
+    transcript: &str,
+) -> Result<(SessionCatalogRootKind, PathBuf, PathBuf), SessionCatalogError> {
+    if let Ok((root, relative)) = evertrace_codex::session_import::native_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::CodexSessions, root, relative));
+    }
+    if let Ok((root, relative)) = evertrace_pi::session_import::pi_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::PiSessions, root, relative));
+    }
+    Err(SessionCatalogError::Unsupported)
+}
+
+pub(crate) fn source_ids_from_name(
+    root_kind: SessionCatalogRootKind,
+    name: &str,
+) -> Result<(String, String), SessionCatalogError> {
+    match root_kind {
+        SessionCatalogRootKind::CodexSessions => {
+            let (thread, rollout) = evertrace_codex::session_import::rollout_ids_from_name(name)
+                .map_err(|_| SessionCatalogError::Unsupported)?;
+            let source_instance_id = format!("session-rollout:{thread}:{rollout}");
+            Ok((thread, source_instance_id))
+        }
+        SessionCatalogRootKind::PiSessions => {
+            let session_id = evertrace_pi::session_import::session_id_from_name(name)
+                .map_err(|_| SessionCatalogError::Unsupported)?;
+            let source_instance_id = format!("session-pi:{session_id}");
+            Ok((session_id, source_instance_id))
+        }
+    }
+}
+
+fn qualified_root_for_kind(
+    report: &CodexCapabilities,
+    root_kind: SessionCatalogRootKind,
+) -> Option<QualifiedSessionCatalogRoot> {
+    let path = report
+        .session_catalog_roots()
+        .iter()
+        .find(|root| root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready)
+        .and_then(|root| root.canonical_absolute_path.as_deref())?;
+    qualify_requested_session_root(report, root_kind, Path::new(path)).ok()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionCatalogBudget {
@@ -121,11 +185,34 @@ impl ObservationCommitSeam {
 
 #[derive(Clone, Default)]
 struct CatalogCursor {
-    after: Option<String>,
+    roots: BTreeMap<SessionCatalogRootKind, RootCatalogCursor>,
     live_after: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct RootCatalogCursor {
+    after: Option<String>,
     round_root: Option<(u64, u64)>,
     recovery: BTreeMap<String, SourceObservation>,
     recovery_after: Option<String>,
+}
+
+impl CatalogCursor {
+    fn root_mut(&mut self, root_kind: SessionCatalogRootKind) -> &mut RootCatalogCursor {
+        self.roots.entry(root_kind).or_default()
+    }
+
+    fn invalidate_root(&mut self, root_kind: SessionCatalogRootKind) {
+        if let Some(cursor) = self.roots.get_mut(&root_kind) {
+            cursor.invalidate();
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        for cursor in self.roots.values_mut() {
+            cursor.invalidate();
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -148,8 +235,13 @@ impl SourceObservation {
     }
 }
 
-impl CatalogCursor {
-    fn begin_round(&mut self, current: &SessionImportCurrentView, root: ConfinedFileIdentity) {
+impl RootCatalogCursor {
+    fn begin_round(
+        &mut self,
+        root_kind: SessionCatalogRootKind,
+        current: &SessionImportCurrentView,
+        root: ConfinedFileIdentity,
+    ) {
         let identity = (root.device, root.inode);
         if self.after.is_some() {
             if self.round_root != Some(identity) {
@@ -161,6 +253,7 @@ impl CatalogCursor {
         self.recovery.clear();
         let eligible = current.sessions.iter().filter(|(_, source)| {
             source.metadata.workspace_resolution_kind == WorkspaceResolutionKind::Unavailable
+                && session_root_kind_for_format(&source.metadata.source_format) == Some(root_kind)
         });
         let mut last = None;
         for (key, _) in eligible
@@ -270,15 +363,10 @@ impl SessionCatalogService {
             max_metadata_bytes: 4 * 1024 * 1024,
             deadline,
         };
-        let (expected_root, relative) =
-            evertrace_codex::session_import::native_session_path(transcript_path)
-                .map_err(|_| SessionImportServiceError::Unavailable)?;
-        let qualified = qualify_requested_session_root(
-            report,
-            SessionCatalogRootKind::CodexSessions,
-            &expected_root,
-        )
-        .map_err(|_| SessionImportServiceError::Unavailable)?;
+        let (root_kind, expected_root, relative) = parse_transcript_path(transcript_path)
+            .map_err(|_| SessionImportServiceError::Unavailable)?;
+        let qualified = qualify_requested_session_root(report, root_kind, &expected_root)
+            .map_err(|_| SessionImportServiceError::Unavailable)?;
         let catalog = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             self.writer.session_catalog_current_context(),
@@ -289,6 +377,7 @@ impl SessionCatalogService {
         let frontier = catalog.frontier;
         let mut repositories = catalog.repositories;
         let mut page = CatalogPage {
+            root_kind,
             root: ConfinedRoot::open_external_source(qualified.path())
                 .map_err(|_| SessionImportServiceError::Unavailable)?,
             sessions: Vec::new(),
@@ -812,17 +901,12 @@ impl SessionCatalogService {
         report: Option<&CodexCapabilities>,
         deadline: Instant,
     ) -> Result<bool, SessionImportServiceError> {
-        let (root, relative) =
-            evertrace_codex::session_import::native_session_path(transcript_path)
-                .map_err(|_| SessionImportServiceError::Unavailable)?;
+        let (root_kind, root, relative) = parse_transcript_path(transcript_path)
+            .map_err(|_| SessionImportServiceError::Unavailable)?;
         let Some(report) = report else {
             return Ok(false);
         };
-        let qualified = match qualify_requested_session_root(
-            report,
-            SessionCatalogRootKind::CodexSessions,
-            &root,
-        ) {
+        let qualified = match qualify_requested_session_root(report, root_kind, &root) {
             Ok(qualified) => qualified,
             Err(_) => return Ok(false),
         };
@@ -830,12 +914,11 @@ impl SessionCatalogService {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(SessionImportServiceError::Unavailable)?;
-        let (thread, rollout) = evertrace_codex::session_import::rollout_ids_from_name(name)
+        let (thread, source_key) = source_ids_from_name(root_kind, name)
             .map_err(|_| SessionImportServiceError::Unavailable)?;
         if thread != session_id {
             return Ok(false);
         }
-        let source_key = format!("session-rollout:{thread}:{rollout}");
         let context = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             self.writer.session_import_context(&source_key),
@@ -876,39 +959,63 @@ impl SessionCatalogService {
         let frontier = catalog.frontier;
         let mut repositories = catalog.repositories;
         let current = catalog.sessions;
-        let path = report
+        let roots = report
             .session_catalog_roots()
             .iter()
-            .find(|root| root.root_kind == SessionCatalogRootKind::CodexSessions)
-            .and_then(|root| root.canonical_absolute_path.as_deref())
-            .map(PathBuf::from)
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        let mut page = catalog_codex_sessions_after(
-            report,
-            &path,
-            &repositories,
-            SessionCatalogBudget {
-                max_entries: 4096,
-                max_metadata_bytes: 4 * 1024 * 1024,
-                deadline: Instant::now() + std::time::Duration::from_millis(250),
-            },
-            cursor.after.as_deref(),
-            64,
-        )
-        .map_err(|_| {
-            cursor.invalidate();
-            SessionImportServiceError::Unavailable
-        })?;
+            .filter(|root| root.state == SessionCatalogRootState::Ready)
+            .filter_map(|root| {
+                let path = root.canonical_absolute_path.as_deref()?;
+                Some((root.root_kind, PathBuf::from(path)))
+            })
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            return Err(SessionImportServiceError::Unavailable);
+        }
         let mut next_cursor = cursor.clone();
-        let updates = reconcile_catalog_page(&mut page, &repositories, &current, &mut next_cursor)
+        let mut pages: BTreeMap<SessionCatalogRootKind, CatalogPage> = BTreeMap::new();
+        let mut updates: Vec<(SessionCatalogRootKind, String, CatalogedSession)> = Vec::new();
+        let mut any_has_more = false;
+        let mut any_unavailable = false;
+        for (root_kind, path) in roots {
+            let root_cursor = next_cursor.root_mut(root_kind);
+            let mut page = catalog_sessions_after(
+                report,
+                root_kind,
+                &path,
+                &repositories,
+                SessionCatalogBudget {
+                    max_entries: 4096,
+                    max_metadata_bytes: 4 * 1024 * 1024,
+                    deadline: Instant::now() + std::time::Duration::from_millis(250),
+                },
+                root_cursor.after.as_deref(),
+                64,
+            )
             .map_err(|_| {
-                cursor.invalidate();
+                cursor.invalidate_root(root_kind);
                 SessionImportServiceError::Unavailable
             })?;
+            let root_updates =
+                reconcile_catalog_page(&mut page, &repositories, &current, root_cursor).map_err(
+                    |_| {
+                        cursor.invalidate_root(root_kind);
+                        SessionImportServiceError::Unavailable
+                    },
+                )?;
+            any_has_more |= page.has_more;
+            any_unavailable |= page.unavailable;
+            for (source_key, item) in root_updates {
+                updates.push((root_kind, source_key, item));
+            }
+            pages.insert(root_kind, page);
+        }
         let occurred_at_us = now_us().map_err(|_| SessionImportServiceError::Corrupt)?;
         let mut payloads = Vec::new();
         let preflight_deadline = Instant::now() + std::time::Duration::from_millis(250);
-        for (source_key, mut item) in updates {
+        for (root_kind, source_key, mut item) in updates {
+            let page = pages
+                .get(&root_kind)
+                .ok_or(SessionImportServiceError::Unavailable)?;
             let old = current.sessions.get(&source_key);
             if let Some(old) = old
                 && old.metadata.source_revision == item.metadata.source_revision
@@ -1032,10 +1139,10 @@ impl SessionCatalogService {
         }
         if payloads.is_empty() {
             *cursor = next_cursor;
-            return if page.unavailable {
+            return if any_unavailable {
                 Err(SessionImportServiceError::Unavailable)
             } else {
-                Ok(usize::from(page.has_more))
+                Ok(usize::from(any_has_more))
             };
         }
         let terminal_sessions = payloads
@@ -1103,11 +1210,11 @@ impl SessionCatalogService {
             .commit_if_frontier(command, occurred_at_us, frontier)
             .await
             .map_err(|error| {
-                cursor.invalidate();
+                cursor.invalidate_all();
                 map_writer(error)
             })?;
         *cursor = next_cursor;
-        if page.unavailable {
+        if any_unavailable {
             Err(SessionImportServiceError::Unavailable)
         } else {
             Ok(count)
@@ -1128,35 +1235,46 @@ impl SessionCatalogService {
             .await
             .map_err(map_writer)?;
         let frontier = catalog.frontier;
-        let root_path = report
+        let deadline = Instant::now() + std::time::Duration::from_millis(250);
+        let mut pages: BTreeMap<
+            SessionCatalogRootKind,
+            (QualifiedSessionCatalogRoot, CatalogPage),
+        > = BTreeMap::new();
+        for root in report
             .session_catalog_roots()
             .iter()
-            .find(|root| root.root_kind == SessionCatalogRootKind::CodexSessions)
-            .and_then(|root| root.canonical_absolute_path.as_deref())
-            .map(PathBuf::from)
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        let qualified = qualify_requested_session_root(
-            report,
-            SessionCatalogRootKind::CodexSessions,
-            &root_path,
-        )
-        .map_err(|_| SessionImportServiceError::Unavailable)?;
-        let deadline = Instant::now() + std::time::Duration::from_millis(250);
-        let mut page = CatalogPage {
-            root: ConfinedRoot::open_external_source(qualified.path())
-                .map_err(|_| SessionImportServiceError::Unavailable)?,
-            sessions: Vec::new(),
-            last_scanned: None,
-            has_more: false,
-            unavailable: false,
-            remaining: SessionCatalogBudget {
-                max_entries: 4096,
-                max_metadata_bytes: 4 * 1024 * 1024,
-                deadline,
-            },
-        };
+            .filter(|root| root.state == SessionCatalogRootState::Ready)
+        {
+            let Some(root_path) = root.canonical_absolute_path.as_deref() else {
+                continue;
+            };
+            let qualified =
+                qualify_requested_session_root(report, root.root_kind, Path::new(root_path))
+                    .map_err(|_| SessionImportServiceError::Unavailable)?;
+            let page = CatalogPage {
+                root_kind: root.root_kind,
+                root: ConfinedRoot::open_external_source(qualified.path())
+                    .map_err(|_| SessionImportServiceError::Unavailable)?,
+                sessions: Vec::new(),
+                last_scanned: None,
+                has_more: false,
+                unavailable: false,
+                remaining: SessionCatalogBudget {
+                    max_entries: 4096,
+                    max_metadata_bytes: 4 * 1024 * 1024,
+                    deadline,
+                },
+            };
+            pages.insert(root.root_kind, (qualified, page));
+        }
+        if pages.is_empty() {
+            return Err(SessionImportServiceError::Unavailable);
+        }
         let eligible = catalog.sessions.sessions.iter().filter(|(_, current)| {
-            current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
+            session_root_kind_for_format(&current.metadata.source_format)
+                .is_some_and(|kind| pages.contains_key(&kind))
+                && current.metadata.workspace_resolution_kind
+                    != WorkspaceResolutionKind::Unavailable
                 && current
                     .metadata
                     .prospective_origin
@@ -1207,6 +1325,12 @@ impl SessionCatalogService {
             {
                 continue;
             }
+            let Some(root_kind) = session_root_kind_for_format(&old.metadata.source_format) else {
+                continue;
+            };
+            let Some((_, page)) = pages.get_mut(&root_kind) else {
+                continue;
+            };
             let Some(mut item) = page
                 .probe(&old.metadata.source_path, &catalog.repositories)
                 .map_err(|_| SessionImportServiceError::Unavailable)?
@@ -1297,9 +1421,11 @@ impl SessionCatalogService {
                 &mut payloads,
             )?;
         }
-        qualified
-            .revalidate()
-            .map_err(|_| SessionImportServiceError::Unavailable)?;
+        for (qualified, _) in pages.values() {
+            qualified
+                .revalidate()
+                .map_err(|_| SessionImportServiceError::Unavailable)?;
+        }
         if payloads.is_empty() {
             return Ok(0);
         }
@@ -1667,8 +1793,15 @@ fn catalog_codex_sessions(
     repositories: &RepositoryCurrentView,
     budget: SessionCatalogBudget,
 ) -> Result<Vec<CatalogedSession>, SessionCatalogError> {
-    let page =
-        catalog_codex_sessions_after(report, requested_root, repositories, budget, None, 256)?;
+    let page = catalog_sessions_after(
+        report,
+        SessionCatalogRootKind::CodexSessions,
+        requested_root,
+        repositories,
+        budget,
+        None,
+        256,
+    )?;
     if page.unavailable {
         return Err(SessionCatalogError::Unsupported);
     }
@@ -1686,6 +1819,7 @@ fn catalog_codex_sessions(
 }
 
 struct CatalogPage {
+    root_kind: SessionCatalogRootKind,
     root: ConfinedRoot,
     sessions: Vec<CatalogedSession>,
     last_scanned: Option<String>,
@@ -1694,8 +1828,29 @@ struct CatalogPage {
     remaining: SessionCatalogBudget,
 }
 
+#[cfg(test)]
 fn catalog_codex_sessions_after(
     report: &CodexCapabilities,
+    requested_root: &Path,
+    repositories: &RepositoryCurrentView,
+    budget: SessionCatalogBudget,
+    after: Option<&str>,
+    max_sessions: usize,
+) -> Result<CatalogPage, SessionCatalogError> {
+    catalog_sessions_after(
+        report,
+        SessionCatalogRootKind::CodexSessions,
+        requested_root,
+        repositories,
+        budget,
+        after,
+        max_sessions,
+    )
+}
+
+fn catalog_sessions_after(
+    report: &CodexCapabilities,
+    root_kind: SessionCatalogRootKind,
     requested_root: &Path,
     repositories: &RepositoryCurrentView,
     budget: SessionCatalogBudget,
@@ -1705,14 +1860,11 @@ fn catalog_codex_sessions_after(
     if budget.max_entries == 0 || budget.max_metadata_bytes == 0 {
         return Err(SessionCatalogError::Budget);
     }
-    let qualified = qualify_requested_session_root(
-        report,
-        SessionCatalogRootKind::CodexSessions,
-        requested_root,
-    )
-    .map_err(map_root)?;
+    let qualified =
+        qualify_requested_session_root(report, root_kind, requested_root).map_err(map_root)?;
     let root = ConfinedRoot::open_external_source(qualified.path()).map_err(map_read)?;
     let mut reader = CatalogReader {
+        root_kind,
         root: &root,
         repositories,
         budget,
@@ -1731,6 +1883,7 @@ fn catalog_codex_sessions_after(
         .sessions
         .sort_by(|left, right| left.metadata.source_path.cmp(&right.metadata.source_path));
     Ok(CatalogPage {
+        root_kind,
         sessions: reader.sessions,
         last_scanned: reader.last_scanned,
         has_more: reader.has_more,
@@ -1745,6 +1898,7 @@ fn catalog_codex_sessions_after(
 }
 
 struct CatalogReader<'a> {
+    root_kind: SessionCatalogRootKind,
     root: &'a ConfinedRoot,
     repositories: &'a RepositoryCurrentView,
     budget: SessionCatalogBudget,
@@ -1769,9 +1923,12 @@ fn current_catalog_source<'a>(
             Path::new(&old.metadata.source_path)
                 .file_name()
                 .and_then(|name| name.to_str())
-                .and_then(|name| evertrace_codex::session_import::rollout_ids_from_name(name).ok())
-                .is_some_and(|(thread, rollout)| {
-                    item.source_instance_id == format!("session-rollout:{thread}:{rollout}")
+                .and_then(|name| {
+                    session_root_kind_for_format(&old.metadata.source_format)
+                        .and_then(|kind| source_ids_from_name(kind, name).ok())
+                })
+                .is_some_and(|(_, source_instance_id)| {
+                    item.source_instance_id == source_instance_id
                 })
         })
         .or_else(|| current.sessions.get(&item.source_instance_id))
@@ -1895,6 +2052,7 @@ impl CatalogPage {
             return Ok(None);
         };
         let mut reader = CatalogReader {
+            root_kind: self.root_kind,
             root: &self.root,
             repositories,
             budget: self.remaining,
@@ -1993,9 +2151,9 @@ fn reconcile_catalog_page(
     page: &mut CatalogPage,
     repositories: &RepositoryCurrentView,
     current: &SessionImportCurrentView,
-    cursor: &mut CatalogCursor,
+    cursor: &mut RootCatalogCursor,
 ) -> Result<BTreeMap<String, CatalogedSession>, SessionCatalogError> {
-    cursor.begin_round(current, page.root.identity());
+    cursor.begin_round(page.root_kind, current, page.root.identity());
     if page.unavailable {
         cursor.invalidate();
     }
@@ -2119,6 +2277,13 @@ fn reconcile_source_revision(
 
 impl CatalogReader<'_> {
     fn walk(&mut self) -> Result<(), SessionCatalogError> {
+        match self.root_kind {
+            SessionCatalogRootKind::CodexSessions => self.walk_codex(),
+            SessionCatalogRootKind::PiSessions => self.walk_pi(),
+        }
+    }
+
+    fn walk_codex(&mut self) -> Result<(), SessionCatalogError> {
         for year in self.directory(None)? {
             require_directory_component(&year.name, 4, &year.entry_type)?;
             if self.completed_directory(&year.name) {
@@ -2168,6 +2333,53 @@ impl CatalogReader<'_> {
         Ok(())
     }
 
+    fn walk_pi(&mut self) -> Result<(), SessionCatalogError> {
+        for workspace in self.directory(None)? {
+            if workspace.entry_type != ConfinedEntryType::Directory
+                || !evertrace_pi::session_import::valid_encoded_cwd_dir(&workspace.name)
+            {
+                return Err(SessionCatalogError::Unsupported);
+            }
+            if self.completed_directory(&workspace.name) {
+                continue;
+            }
+            let workspace_path = PathBuf::from(&workspace.name);
+            let mut entries = self
+                .directory(Some(&workspace_path))?
+                .into_iter()
+                .peekable();
+            while let Some(entry) = entries.next() {
+                if entry.entry_type == ConfinedEntryType::Directory
+                    && entry.name.ends_with("-blobs")
+                {
+                    continue;
+                }
+                if entry.entry_type != ConfinedEntryType::File {
+                    return Err(SessionCatalogError::Unsupported);
+                }
+                let relative = workspace_path.join(&entry.name);
+                let key = relative.to_string_lossy().into_owned();
+                if self.after.is_some_and(|after| key.as_str() <= after) {
+                    continue;
+                }
+                self.last_scanned = Some(key);
+                match self.read_header(relative, entry.identity) {
+                    Ok(item) => self.sessions.push(item),
+                    Err(SessionCatalogError::Unsupported) => self.unavailable = true,
+                    Err(error) => return Err(error),
+                }
+                if self.sessions.len() == self.max_sessions {
+                    self.has_more = true;
+                    if entries.peek().is_none() {
+                        self.last_scanned = Some(format!("{}/", workspace_path.to_string_lossy()));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn completed_directory(&self, path: &str) -> bool {
         self.after.is_some_and(|after| {
             path < after
@@ -2203,19 +2415,19 @@ impl CatalogReader<'_> {
         relative: PathBuf,
         identity: ConfinedFileIdentity,
     ) -> Result<CatalogedSession, SessionCatalogError> {
-        let session_id = session_id_from_name(
-            relative
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(SessionCatalogError::Unsupported)?,
-        )?;
+        let name = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(SessionCatalogError::Unsupported)?;
+        let (session_id, source_instance_id) = source_ids_from_name(self.root_kind, name)?;
         let mut remaining = self
             .budget
             .max_metadata_bytes
             .checked_sub(self.read_bytes)
             .filter(|value| *value != 0)
             .ok_or(SessionCatalogError::Budget)?;
-        let result = read_session_header(
+        let result = read_normalized_session_header(
+            self.root_kind,
             self.root,
             &relative,
             identity,
@@ -2224,44 +2436,31 @@ impl CatalogReader<'_> {
         );
         self.read_bytes = self.budget.max_metadata_bytes - remaining;
         let header = result?;
-        let workspace = header.payload.cwd.as_deref();
-        let (_, rollout) = evertrace_codex::session_import::rollout_ids_from_name(
-            relative
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(SessionCatalogError::Unsupported)?,
-        )
-        .map_err(|_| SessionCatalogError::Unsupported)?;
-        let source_instance = format!("session-rollout:{session_id}:{rollout}");
+        let workspace = header.cwd.as_deref();
         let started_at_us = source_timestamp_us(&header.timestamp);
         let (resolution, repository_id, worktree_id) = resolve_workspace(
             workspace,
-            &header.payload.git,
-            started_at_us.map(|time| (source_instance.as_str(), time)),
+            &header.git,
+            started_at_us.map(|time| (source_instance_id.as_str(), time)),
             self.repositories,
         )?;
         let fingerprint = session_source_fingerprint(identity);
         let source_revision =
             session_source_revision(identity).map_err(|_| SessionCatalogError::Unsupported)?;
+        let source_format = match self.root_kind {
+            SessionCatalogRootKind::CodexSessions => SOURCE_FORMAT,
+            SessionCatalogRootKind::PiSessions => PI_SOURCE_FORMAT,
+        };
         Ok(CatalogedSession {
-            source_instance_id: {
-                let name = relative
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or(SessionCatalogError::Unsupported)?;
-                let (thread, rollout) =
-                    evertrace_codex::session_import::rollout_ids_from_name(name)
-                        .map_err(|_| SessionCatalogError::Unsupported)?;
-                format!("session-rollout:{thread}:{rollout}")
-            },
+            source_instance_id,
             session_id,
             metadata: SessionMetadata {
                 source_path: relative.to_string_lossy().into_owned(),
-                source_format: SOURCE_FORMAT.into(),
+                source_format: source_format.into(),
                 started_at_us,
                 ended_at_us: None,
-                host: header.payload.originator,
-                model_profile: header.payload.model_provider,
+                host: header.originator,
+                model_profile: header.model_provider,
                 workspace_hint: workspace.map(ToOwned::to_owned),
                 repository_hint: None,
                 worktree_hint: None,
@@ -2287,9 +2486,9 @@ impl CatalogReader<'_> {
     }
 }
 
-use evertrace_codex::session_import::{SessionGit, SessionMetaRecord};
+use evertrace_codex::session_import::SessionGit;
 #[cfg(test)]
-use evertrace_codex::session_import::{SessionGitObject, SessionMetaPayload};
+use evertrace_codex::session_import::{SessionGitObject, SessionMetaPayload, SessionMetaRecord};
 
 fn retain_read_restrictions(
     metadata: &mut SessionMetadata,
@@ -2756,8 +2955,7 @@ pub(crate) fn source_ingest_read_allowed(
         }
     }
     source_header_current(report, current, deadline).is_some_and(|header| {
-        !matches!(header.payload.git, SessionGit::Object(_))
-            || !context.read_repositories.is_empty()
+        !matches!(header.git, SessionGit::Object(_)) || !context.read_repositories.is_empty()
     })
 }
 
@@ -2765,19 +2963,9 @@ fn source_header_current(
     report: &CodexCapabilities,
     current: &SessionImportCurrent,
     deadline: Instant,
-) -> Option<SessionMetaRecord> {
-    let path = report
-        .session_catalog_roots()
-        .iter()
-        .find(|root| root.root_kind == SessionCatalogRootKind::CodexSessions)
-        .and_then(|root| root.canonical_absolute_path.as_deref())?;
-    let Ok(qualified) = qualify_requested_session_root(
-        report,
-        SessionCatalogRootKind::CodexSessions,
-        Path::new(path),
-    ) else {
-        return None;
-    };
+) -> Option<NormalizedSessionHeader> {
+    let root_kind = session_root_kind_for_format(&current.metadata.source_format)?;
+    let qualified = qualified_root_for_kind(report, root_kind)?;
     let Ok(root) = ConfinedRoot::open_external_source(qualified.path()) else {
         return None;
     };
@@ -2789,11 +2977,17 @@ fn source_header_current(
         return None;
     }
     let mut remaining = MAX_RECORD_BYTES;
-    let Ok(header) = read_session_header(&root, relative, identity, &mut remaining, deadline)
-    else {
+    let Ok(header) = read_normalized_session_header(
+        root_kind,
+        &root,
+        relative,
+        identity,
+        &mut remaining,
+        deadline,
+    ) else {
         return None;
     };
-    if header.payload.id != current.session_id || Instant::now() >= deadline {
+    if header.id != current.session_id || Instant::now() >= deadline {
         return None;
     }
     Some(header)
@@ -2918,18 +3112,10 @@ pub(crate) async fn preflight_import_context(
     let header = source_header_current(report, current, deadline)
         .ok_or(SessionImportServiceError::Unavailable)?;
     if resolve_closed_fence {
-        let root_path = report
-            .session_catalog_roots()
-            .iter()
-            .find(|root| root.root_kind == SessionCatalogRootKind::CodexSessions)
-            .and_then(|root| root.canonical_absolute_path.as_deref())
+        let root_kind = session_root_kind_for_format(&current.metadata.source_format)
             .ok_or(SessionImportServiceError::Unavailable)?;
-        let qualified = qualify_requested_session_root(
-            report,
-            SessionCatalogRootKind::CodexSessions,
-            Path::new(root_path),
-        )
-        .map_err(|_| SessionImportServiceError::Unavailable)?;
+        let qualified = qualified_root_for_kind(report, root_kind)
+            .ok_or(SessionImportServiceError::Unavailable)?;
         let source_root = ConfinedRoot::open_external_source(qualified.path())
             .map_err(|_| SessionImportServiceError::Unavailable)?;
         let relative = Path::new(&current.metadata.source_path);
@@ -2938,7 +3124,7 @@ pub(crate) async fn preflight_import_context(
             .map_err(|_| SessionImportServiceError::Unavailable)?
             .ok_or(SessionImportServiceError::Unavailable)?;
         if session_source_fingerprint(identity).to_string() != current.metadata.source_fingerprint
-            || header.payload.id != current.session_id
+            || header.id != current.session_id
         {
             return Err(SessionImportServiceError::Unavailable);
         }
@@ -3001,7 +3187,7 @@ pub(crate) async fn preflight_import_context(
         let source = current.source_instance();
         let (kind, repository, worktree) = resolve_workspace(
             metadata.workspace_hint.as_deref(),
-            &header.payload.git,
+            &header.git,
             metadata.started_at_us.map(|at| (source.as_str(), at)),
             &repositories,
         )
@@ -3766,28 +3952,56 @@ fn resolve_workspace(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn session_id_from_name(name: &str) -> Result<String, SessionCatalogError> {
     evertrace_codex::session_import::session_id_from_name(name)
         .map_err(|_| SessionCatalogError::Unsupported)
 }
 
-pub(crate) fn read_session_header(
+pub(crate) fn read_normalized_session_header(
+    root_kind: SessionCatalogRootKind,
     root: &ConfinedRoot,
     relative: &Path,
     identity: ConfinedFileIdentity,
     remaining: &mut usize,
     deadline: Instant,
-) -> Result<SessionMetaRecord, SessionCatalogError> {
+) -> Result<NormalizedSessionHeader, SessionCatalogError> {
     let name = relative
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or(SessionCatalogError::Unsupported)?;
-    session_id_from_name(name)?;
+    source_ids_from_name(root_kind, name)?;
     let bytes = root
         .read_first_record(relative, identity, MAX_RECORD_BYTES, remaining, deadline)
         .map_err(map_read)?;
-    evertrace_codex::session_import::parse_session_header(name, &bytes)
-        .map_err(|_| SessionCatalogError::Unsupported)
+    match root_kind {
+        SessionCatalogRootKind::CodexSessions => {
+            let header = evertrace_codex::session_import::parse_session_header(name, &bytes)
+                .map_err(|_| SessionCatalogError::Unsupported)?;
+            Ok(NormalizedSessionHeader {
+                id: header.payload.id,
+                session_id: header.payload.session_id,
+                timestamp: header.timestamp,
+                cwd: header.payload.cwd,
+                originator: header.payload.originator,
+                model_provider: header.payload.model_provider,
+                git: header.payload.git,
+            })
+        }
+        SessionCatalogRootKind::PiSessions => {
+            let header = evertrace_pi::session_import::parse_session_header(name, &bytes)
+                .map_err(|_| SessionCatalogError::Unsupported)?;
+            Ok(NormalizedSessionHeader {
+                session_id: Some(header.id.clone()),
+                id: header.id,
+                timestamp: header.timestamp,
+                cwd: Some(header.cwd),
+                originator: Some("pi".to_owned()),
+                model_provider: None,
+                git: SessionGit::Missing,
+            })
+        }
+    }
 }
 
 fn require_directory_component(
@@ -4307,9 +4521,11 @@ fn valid_session_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && !value.chars().any(char::is_control)
+        && value != "."
+        && !value.contains("..")
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn now_us() -> Result<i64, ()> {
@@ -5901,69 +6117,70 @@ mod tests {
         }
         let report =
             observe_session_catalog_report(a.to_str(), thread, "cross-page", None).unwrap();
-        let mut cursor = CatalogCursor::default();
+        let mut cursor = RootCatalogCursor::default();
         let mut current = SessionImportCurrentView {
             frontier: 0,
             sessions: BTreeMap::new(),
         };
-        let scan = |cursor: &mut CatalogCursor, current: &mut SessionImportCurrentView, bytes| {
-            let page = catalog_codex_sessions_after(
-                &report,
-                &sessions,
-                &RepositoryCurrentView::default(),
-                SessionCatalogBudget {
-                    max_entries: 32,
-                    max_metadata_bytes: bytes,
-                    deadline: Instant::now() + Duration::from_secs(1),
-                },
-                cursor.after.as_deref(),
-                1,
-            );
-            let mut page = match page {
-                Ok(page) => page,
-                Err(error) => {
-                    cursor.invalidate();
-                    return Err(error);
+        let scan =
+            |cursor: &mut RootCatalogCursor, current: &mut SessionImportCurrentView, bytes| {
+                let page = catalog_codex_sessions_after(
+                    &report,
+                    &sessions,
+                    &RepositoryCurrentView::default(),
+                    SessionCatalogBudget {
+                        max_entries: 32,
+                        max_metadata_bytes: bytes,
+                        deadline: Instant::now() + Duration::from_secs(1),
+                    },
+                    cursor.after.as_deref(),
+                    1,
+                );
+                let mut page = match page {
+                    Ok(page) => page,
+                    Err(error) => {
+                        cursor.invalidate();
+                        return Err(error);
+                    }
+                };
+                let updates = reconcile_catalog_page(
+                    &mut page,
+                    &RepositoryCurrentView::default(),
+                    current,
+                    cursor,
+                )?;
+                let mut changed = 0;
+                for (key, item) in updates {
+                    match current.sessions.get_mut(&key) {
+                        Some(old) if old.metadata != item.metadata => {
+                            old.metadata = item.metadata;
+                            old.revision += 1;
+                            changed += 1;
+                        }
+                        Some(_) => {}
+                        None => {
+                            current.sessions.insert(
+                                key,
+                                SessionImportCurrent {
+                                    session_id: item.session_id,
+                                    source_instance_id: Some(item.source_instance_id),
+                                    revision: 1,
+                                    metadata: item.metadata,
+                                    access_decision: None,
+                                    body_state: SessionBodyState::NotImported,
+                                    source_event_seq: 0,
+                                },
+                            );
+                            changed += 1;
+                        }
+                    }
+                }
+                if page.unavailable {
+                    Err(SessionCatalogError::Unavailable)
+                } else {
+                    Ok(changed)
                 }
             };
-            let updates = reconcile_catalog_page(
-                &mut page,
-                &RepositoryCurrentView::default(),
-                current,
-                cursor,
-            )?;
-            let mut changed = 0;
-            for (key, item) in updates {
-                match current.sessions.get_mut(&key) {
-                    Some(old) if old.metadata != item.metadata => {
-                        old.metadata = item.metadata;
-                        old.revision += 1;
-                        changed += 1;
-                    }
-                    Some(_) => {}
-                    None => {
-                        current.sessions.insert(
-                            key,
-                            SessionImportCurrent {
-                                session_id: item.session_id,
-                                source_instance_id: Some(item.source_instance_id),
-                                revision: 1,
-                                metadata: item.metadata,
-                                access_decision: None,
-                                body_state: SessionBodyState::NotImported,
-                                source_event_seq: 0,
-                            },
-                        );
-                        changed += 1;
-                    }
-                }
-            }
-            if page.unavailable {
-                Err(SessionCatalogError::Unavailable)
-            } else {
-                Ok(changed)
-            }
-        };
         for _ in 0..4 {
             scan(&mut cursor, &mut current, 8192).unwrap();
         }
@@ -5988,7 +6205,7 @@ mod tests {
         assert_eq!(current.sessions[&source], incumbent);
 
         fs::remove_file(&duplicate).unwrap();
-        cursor = CatalogCursor::default();
+        cursor = RootCatalogCursor::default();
         assert_eq!(scan(&mut cursor, &mut current, 8192).unwrap(), 0);
         assert_eq!(current.sessions[&source], incumbent);
         assert_eq!(
@@ -6015,7 +6232,7 @@ mod tests {
             current.sessions[&source].metadata.workspace_resolution_kind,
             WorkspaceResolutionKind::Unavailable
         );
-        cursor = CatalogCursor::default();
+        cursor = RootCatalogCursor::default();
         scan(&mut cursor, &mut current, 8192).unwrap();
         fs::set_permissions(&a, fs::Permissions::from_mode(0o666)).unwrap();
         scan(&mut cursor, &mut current, 8192).unwrap();
@@ -6030,7 +6247,7 @@ mod tests {
         fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
         scan(&mut cursor, &mut current, 8192).unwrap();
         fs::remove_file(&a).unwrap();
-        cursor = CatalogCursor::default();
+        cursor = RootCatalogCursor::default();
         scan(&mut cursor, &mut current, 8192).unwrap();
         scan(&mut cursor, &mut current, 8192).unwrap();
         assert_eq!(

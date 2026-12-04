@@ -236,7 +236,7 @@ fn submitted(
     session: &str,
 ) -> bool {
     receipt.source_session_ref == session
-        && receipt.source_kind == EvidenceSourceKind::CodexHook
+        && receipt.source_kind.is_host_hook()
         && receipt.observation_role == ObservationRole::Message
         && observation.observation_role == ObservationRole::Message
         && observation.source_role == SourceRole::Host
@@ -251,7 +251,7 @@ fn archived_claim(
     session: &str,
 ) -> bool {
     receipt.source_session_ref == session
-        && receipt.source_kind == EvidenceSourceKind::CodexSessionJsonl
+        && receipt.source_kind.is_session_transcript()
         && evertrace_store::is_session_import_source(receipt.source_instance_id.as_str())
         && observation.source_role == SourceRole::Imported
         && observation.content_trust == ContentTrust::ImportedClaim

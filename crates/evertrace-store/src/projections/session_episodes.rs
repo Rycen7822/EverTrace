@@ -129,6 +129,9 @@ impl StoreState {
             }
         } else {
             let prefix = format!("session-rollout:{session_id}:");
+            let pi_entry = self
+                .session_imports
+                .get(&format!("session-pi:{session_id}"));
             let legacy = self
                 .session_imports
                 .get(session_id)
@@ -138,7 +141,7 @@ impl StoreState {
                 .range(prefix.clone()..)
                 .take_while(|(key, _)| key.starts_with(&prefix))
                 .map(|(_, current)| current);
-            for current in legacy.into_iter().chain(rollouts) {
+            for current in legacy.into_iter().chain(pi_entry).chain(rollouts) {
                 check()?;
                 if std::time::Instant::now() >= deadline {
                     return Ok(O::TooLarge);
