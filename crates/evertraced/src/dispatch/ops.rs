@@ -2,7 +2,8 @@ use evertrace_engine::{
     CodexCapabilities, HealthDispatchError, RecoveryActionOutcome,
     RecoveryBarrierLocator as EngineRecoveryLocator, RecoveryError, RecoveryRequest,
     repository::{
-        NativeHostPeer, observe_session_source_report, observe_verified_pi_hook_config_root,
+        NativeHostPeer, is_pi_transcript_path, observe_session_source_report,
+        observe_verified_pi_hook_config_root,
     },
     session_import::SessionImportAdminOutcome,
 };
@@ -148,6 +149,7 @@ pub(super) async fn handle_observe_session_source(
                 .unwrap_or_else(|| CodexCapabilities::unobserved("pi-hook-session-source-v1"));
             let mut learned_pi_root = false;
             if let Some(peer) = req.context.peer_credentials
+                && is_pi_transcript_path(&observation.transcript_path)
                 && let Some(agent_dir) = observe_verified_pi_hook_config_root(
                     NativeHostPeer {
                         pid: peer.pid,

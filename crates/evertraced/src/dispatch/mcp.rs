@@ -3,7 +3,8 @@ use std::sync::Arc;
 use evertrace_engine::{
     McpBindingIssue, McpServiceAction, McpServiceRequest, RecallCueOutcome,
     repository::{
-        NativeHostPeer, observe_session_catalog_report, observe_verified_pi_hook_config_root,
+        NativeHostPeer, is_pi_transcript_path, observe_session_catalog_report,
+        observe_verified_pi_hook_config_root,
     },
 };
 use evertrace_protocol::{
@@ -31,7 +32,11 @@ pub(super) async fn handle_issue_mcp_binding(
         issue.agent_id.as_deref(),
     )
     .ok();
-    if let (Some(report), Some(peer)) = (observed.as_mut(), req.context.peer_credentials)
+    if let (Some(report), Some(peer), Some(transcript)) = (
+        observed.as_mut(),
+        req.context.peer_credentials,
+        issue.transcript_path.as_deref(),
+    ) && is_pi_transcript_path(transcript)
         && let Some(agent_dir) = observe_verified_pi_hook_config_root(
             NativeHostPeer {
                 pid: peer.pid,

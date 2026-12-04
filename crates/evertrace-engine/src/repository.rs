@@ -25,6 +25,10 @@ pub(crate) use access::{
 };
 pub(crate) use host_context::NativeHostContext;
 pub use host_context::{NativeHostPeer, observe_verified_pi_hook_config_root};
+
+pub fn is_pi_transcript_path(path: &str) -> bool {
+    evertrace_pi::session_import::pi_session_path(path).is_ok()
+}
 pub(crate) use session_catalog::{
     SESSION_ROOT_PROBE_BUDGET, freeze_native_namespace, read_report_path_trust_before,
     read_report_worktree_trust_before,

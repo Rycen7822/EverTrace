@@ -300,14 +300,15 @@ pub(super) fn validate_recovery_target(
         .iter()
         .filter(|entry| entry.path == target)
         .count();
+    if probe.unavailable_reason.is_some() || !probe.worktree_list_complete {
+        return Err(RecoveryError::Probe);
+    }
     if worktree.lifecycle != WorktreeLifecycle::Active
         || worktree.repository_instance_id != pending.repository_instance_id
         || worktree.current_path.as_deref() != Some(target)
-        || probe.unavailable_reason.is_some()
         || probe.worktree_root.as_deref() != Some(target)
         || probe.common_dir_filesystem != repository.common_dir_filesystem
         || probe.object_format != repository.object_format
-        || !probe.worktree_list_complete
         || matching_entries != 1
         || probe.git_dir.as_deref() != latest_admin
     {
@@ -338,7 +339,7 @@ pub(super) fn tracked_paths(
 ) -> Result<Vec<evertrace_codex::recovery::ProtectedPath>, RecoveryError> {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
-    let entries = index_entries.ok_or(RecoveryError::NotAdmitted)?;
+    let entries = index_entries.ok_or(RecoveryError::Probe)?;
     let mut paths = BTreeSet::new();
     for record in entries
         .split(|byte| *byte == 0)
@@ -347,17 +348,16 @@ pub(super) fn tracked_paths(
         let tab = record
             .iter()
             .position(|byte| *byte == b'\t')
-            .ok_or(RecoveryError::NotAdmitted)?;
+            .ok_or(RecoveryError::Probe)?;
         let raw = &record[tab + 1..];
         if raw.is_empty() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Probe);
         }
         #[cfg(unix)]
         let relative = std::path::PathBuf::from(std::ffi::OsString::from_vec(raw.to_vec()));
         #[cfg(not(unix))]
-        let relative = std::path::PathBuf::from(
-            std::str::from_utf8(raw).map_err(|_| RecoveryError::NotAdmitted)?,
-        );
+        let relative =
+            std::path::PathBuf::from(std::str::from_utf8(raw).map_err(|_| RecoveryError::Probe)?);
         if relative.is_absolute()
             || relative.components().any(|component| {
                 matches!(
@@ -368,7 +368,7 @@ pub(super) fn tracked_paths(
                 )
             })
         {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Probe);
         }
         paths.insert(root.join(relative));
     }

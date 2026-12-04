@@ -2920,6 +2920,36 @@ async fn pi_bash_recovery_barrier_captures_single_and_chained_and_rejects_comple
         assert_eq!(err, evertrace_engine::RecoveryError::NotAdmitted);
     }
 
+    // 5. Truncated `git ls-files --stage` probe (tiny bundle cap) fails with Probe, NOT NotAdmitted.
+    let mut tiny_snapshot = snapshot.clone();
+    tiny_snapshot.recovery_max_bundle_bytes = 16;
+    tiny_snapshot.recovery_max_untracked_total_bytes = 16;
+    tiny_snapshot.recovery_max_untracked_file_bytes = 16;
+    let tiny_barrier = RecoveryBarrierService::new(tiny_snapshot.clone(), handle.clone());
+    let (req_trunc, input_trunc) = make_pi_input(7_u64, "git reset --hard", false);
+    let mut rt = CaptureRuntime::open(tiny_snapshot).unwrap();
+    let CaptureOutcome::Durable {
+        spool_record_id: spool_trunc,
+        recovery_preflight: Some(loc_trunc),
+        ..
+    } = rt
+        .capture_with_recovery_preflight(input_trunc, preflight(&req_trunc, &worktree))
+        .unwrap()
+    else {
+        panic!("expected durable preflight for truncated probe test");
+    };
+    drop(rt);
+    let trunc_err = tiny_barrier
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id: spool_trunc,
+            recovery_capture_request_id: loc_trunc.request_id,
+            pending_revision_id: loc_trunc.pending_revision_id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(trunc_err, evertrace_engine::RecoveryError::Probe);
+
+    drop(tiny_barrier);
     drop(barrier);
     drop(handle);
     task.await.unwrap().unwrap();

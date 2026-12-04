@@ -516,14 +516,14 @@ impl RecoveryBarrierService {
         })
         .await;
         if deadline.expired() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Deadline);
         }
         let (evidence, target_probe, lease, pinned_root) = evidence
-            .map_err(|_| RecoveryError::NotAdmitted)?
-            .map_err(|_| RecoveryError::NotAdmitted)?;
+            .map_err(|_| RecoveryError::Probe)?
+            .map_err(|_| RecoveryError::Probe)?;
         let protected_paths = tracked_paths(&target_path, evidence.index_entries.as_deref());
         if deadline.expired() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Deadline);
         }
         let protected_paths = protected_paths?;
         let classification = classify_recovery_command(
@@ -533,7 +533,7 @@ impl RecoveryBarrierService {
             protected_paths,
         );
         if deadline.expired() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Deadline);
         }
         if classification.detection_status
             != evertrace_domain::repository::DestructiveDetectionStatus::Matched

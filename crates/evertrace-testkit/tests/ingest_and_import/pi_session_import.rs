@@ -1842,3 +1842,234 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     drop(handle);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_pi_session_dir_does_not_block_refresh_or_import_of_healthy_root() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let (agent_dir, std_project_dir) = setup_pi_agent_dir(temp.path(), &repo);
+    let temp_flat_dir = temp.path().join("ephemeral-flat-dir");
+    fs::create_dir(&temp_flat_dir).unwrap();
+    fs::set_permissions(&temp_flat_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let std_sid = "019d0000-0000-7000-8000-00000000d101";
+    let flat_sid = "019d0000-0000-7000-8000-00000000d102";
+    let std_path = write_pi_session(
+        &std_project_dir,
+        "2026-10-18T12-34-56-789Z",
+        std_sid,
+        &[pi_header_line(std_sid, &repo, None)],
+    );
+    let flat_path = write_pi_session(
+        &temp_flat_dir,
+        "2026-10-18T12-35-00-000Z",
+        flat_sid,
+        &[pi_header_line(flat_sid, &repo, None)],
+    );
+
+    let mut combined =
+        observe_session_catalog_report(std_path.to_str(), std_sid, "pi-healthy-root", None)
+            .unwrap();
+    let flat_obs =
+        observe_session_catalog_report(flat_path.to_str(), flat_sid, "pi-temp-flat", None).unwrap();
+    for root in flat_obs.session_catalog_roots().iter().cloned() {
+        combined.merge_session_root(root);
+    }
+    combined.merge_verified_pi_config_root(&agent_dir).unwrap();
+    assert_eq!(combined.session_catalog_roots().len(), 2);
+
+    let report = Arc::new(RwLock::new(Some(combined.clone())));
+    let writer = open_writer(&temp.path().join("data")).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for (sid, path, tag) in [(std_sid, &std_path, "std"), (flat_sid, &flat_path, "flat")] {
+        assert!(
+            catalog
+                .observe_native_session_source(
+                    RequestId::new_v7(),
+                    &combined,
+                    sid,
+                    path.to_str().unwrap(),
+                    tag,
+                    deadline,
+                )
+                .await
+                .unwrap()
+        );
+    }
+
+    // User deletes the temporary `--session-dir` while the default Pi session continues.
+    fs::remove_dir_all(&temp_flat_dir).unwrap();
+    append_lines(
+        &std_path,
+        &[pi_user_line(
+            "u1",
+            None,
+            "2026-10-18T12:36:00.000Z",
+            "HEALTHY_ROOT_AFTER_DELETE_REFRESH",
+        )],
+    );
+    // Both `refresh` and `refresh_active` must skip the deleted root and commit healthy updates.
+    assert!(catalog.refresh(&combined).await.unwrap() >= 1);
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let std_key = format!("session-pi:{std_sid}");
+    run_import_to_completion(&worker, &std_key, 16).await;
+
+    append_lines(
+        &std_path,
+        &[pi_assistant_text_line(
+            "a1",
+            Some("u1"),
+            "2026-10-18T12:36:05.000Z",
+            "HEALTHY_ROOT_AFTER_DELETE_LIVE",
+        )],
+    );
+    assert_eq!(catalog.refresh_active(&combined).await.unwrap(), 1);
+    run_import_to_completion(&worker, &std_key, 16).await;
+
+    let snapshot = handle.project().await.unwrap();
+    let surfaces = surface_texts_for_source(&snapshot, &std_key);
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("HEALTHY_ROOT_AFTER_DELETE_REFRESH"))
+    );
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("HEALTHY_ROOT_AFTER_DELETE_LIVE"))
+    );
+
+    drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_corrupt_short_line_is_audited_and_subsequent_valid_records_remain_searchable() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let (_, project_dir) = setup_pi_agent_dir(temp.path(), &repo);
+    let sid = "019d0000-0000-7000-8000-00000000c101";
+
+    let transcript = write_pi_session(
+        &project_dir,
+        "2026-10-18T12-34-56-789Z",
+        sid,
+        &[pi_header_line(sid, &repo, None)],
+    );
+    let observed =
+        observe_session_catalog_report(transcript.to_str(), sid, "pi-corrupt-line", None).unwrap();
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+
+    let writer = open_writer(&temp.path().join("data")).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &observed,
+                sid,
+                transcript.to_str().unwrap(),
+                "pi-corrupt-obs",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+    );
+
+    // Valid turn -> interrupted/corrupt short JSON line -> subsequent valid turn (Pi 1.8 recovery).
+    append_lines(
+        &transcript,
+        &[
+            pi_user_line(
+                "u1",
+                None,
+                "2026-10-18T12:35:00.000Z",
+                "BEFORE_CORRUPT_LINE",
+            ),
+            "{\"type\":\"message\",\"id\":\"broken\",\"CORRUPT_SECRET_FRAGMENT".to_owned(),
+            pi_user_line(
+                "u2",
+                Some("u1"),
+                "2026-10-18T12:35:05.000Z",
+                "AFTER_CORRUPT_LINE",
+            ),
+            pi_assistant_text_line(
+                "a2",
+                Some("u2"),
+                "2026-10-18T12:35:06.000Z",
+                "RECOVERED_AFTER_CORRUPT_REPLY",
+            ),
+        ],
+    );
+    assert_eq!(catalog.refresh_active(&observed).await.unwrap(), 1);
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let source_key = format!("session-pi:{sid}");
+    run_import_to_completion(&worker, &source_key, 16).await;
+
+    let ctx = handle
+        .session_import_context(&source_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            ctx.current.body_state,
+            SessionBodyState::Partial | SessionBodyState::Imported
+        ),
+        "corrupt short line must not fail session import: {:?}",
+        ctx.current.body_state
+    );
+
+    let snapshot = handle.project().await.unwrap();
+    let facts = CurrentFacts::try_from(snapshot.clone()).unwrap();
+    let receipts = receipts_for_source(&snapshot, &source_key);
+    assert_eq!(receipts.len(), 4);
+    assert_eq!(
+        receipts[1].unsupported_record_classification,
+        Some(UnsupportedRecordClassification::UnknownRecordType)
+    );
+    assert!(receipts[1].source_byte_range.is_some());
+    assert!(
+        facts
+            .evidence_surface(receipts[1].source_observation_id)
+            .is_none()
+    );
+
+    let surfaces = surface_texts_for_source(&snapshot, &source_key);
+    assert!(surfaces.iter().any(|t| t.contains("BEFORE_CORRUPT_LINE")));
+    assert!(surfaces.iter().any(|t| t.contains("AFTER_CORRUPT_LINE")));
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("RECOVERED_AFTER_CORRUPT_REPLY"))
+    );
+    assert!(
+        surfaces
+            .iter()
+            .all(|t| !t.contains("CORRUPT_SECRET_FRAGMENT"))
+    );
+
+    drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}

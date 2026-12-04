@@ -206,8 +206,18 @@ fn capture(
     let is_pi_bash = cue_host_kind == NativeHostKind::Pi
         && input.event_kind == HookEventKind::PreToolUse
         && evertrace_pi::recovery::is_pi_bash_pretool_payload(&input.payload);
-    let preflight = recovery_preflight(&snapshot, &input, native_cwd.as_deref());
     let gate = snapshot.recovery_gate;
+    if is_pi_bash
+        && gate == RecoveryGateMode::Active
+        && !evertrace_pi::recovery::has_pi_bash_command(&input.payload)
+    {
+        let _ = emit_pi_recovery_block(
+            io::stdout().lock(),
+            "Blocked by EverTrace recovery barrier: bash command missing or truncated",
+        );
+        return Ok(());
+    }
+    let preflight = recovery_preflight(&snapshot, &input, native_cwd.as_deref());
     let mut runtime = match CaptureRuntime::open_for_admission(snapshot.clone()) {
         Ok(runtime) => runtime,
         Err(_) => {
@@ -456,11 +466,12 @@ fn source_observation_request(
         }
         HookEventKind::InputSubmitted => {
             let native = NativeInputSubmission::from_json(input.payload.as_bytes()).ok()?;
+            let fresh_cwd = (input.source_kind == EvidenceSourceKind::PiHook).then_some(native.cwd);
             (
                 native.session_id,
                 native.transcript_path?,
                 native.agent_id,
-                None,
+                fresh_cwd,
             )
         }
         HookEventKind::ParentSessionEnd => {

@@ -553,7 +553,12 @@ fn parse_selector_entries(
     for entry in entries {
         if let Some(pattern) = entry.strip_prefix('!') {
             if !pattern.is_empty() {
-                set.excludes.push(pattern.to_owned());
+                let norm = pattern.strip_prefix("./").unwrap_or(pattern);
+                if is_supported_glob_pattern(norm) {
+                    set.excludes.push(pattern.to_owned());
+                } else {
+                    *observed = false;
+                }
             }
         } else if let Some(path) = entry.strip_prefix('+') {
             if !path.is_empty() {
@@ -565,7 +570,11 @@ fn parse_selector_entries(
             }
         } else if entry.starts_with("builtin:") {
             continue;
-        } else if entry.contains('*') || entry.contains('?') {
+        } else if entry.contains('*')
+            || entry.contains('?')
+            || entry.contains('[')
+            || entry.contains('{')
+        {
             *observed = false;
         } else if let Some(resolved) = resolve_local_setting_path(entry, base_dir, home) {
             if !set.extra_paths.contains(&resolved) {
@@ -650,41 +659,166 @@ fn matches_any_pattern(file_path: &Path, patterns: &[String], base_dir: &Path) -
         [rel, name, full]
             .into_iter()
             .flatten()
-            .any(|candidate| wildcard_match(norm, candidate))
+            .any(|candidate| glob_match(norm, candidate))
             || (is_skill
                 && [parent_rel, parent_name, parent_full]
                     .into_iter()
                     .flatten()
-                    .any(|candidate| wildcard_match(norm, candidate)))
+                    .any(|candidate| glob_match(norm, candidate)))
     })
 }
 
-/// Linear-space, non-backtracking wildcard matcher supporting `*` and `?`.
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
+/// Validates that `pattern` uses only the minimatch subset faithfully emulated by `glob_match`.
+/// Unsupported minimatch syntax (brace expansion, extglobs, escapes, POSIX classes, embedded `**`,
+/// or malformed brackets) causes the settings layer to be marked unobserved (fail-closed).
+fn is_supported_glob_pattern(pattern: &str) -> bool {
+    if pattern.contains('{') || pattern.contains('}') || pattern.contains('\\') {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    for pair in bytes.windows(2) {
+        if pair[1] == b'(' && matches!(pair[0], b'@' | b'!' | b'+' | b'*' | b'?') {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
+    for seg in pattern.split('/') {
+        if seg.contains("**") && seg != "**" {
+            return false;
+        }
+        let s = seg.as_bytes();
+        let mut i = 0;
+        while i < s.len() {
+            if s[i] == b'[' {
+                let mut j = i + 1;
+                if j < s.len() && matches!(s[j], b'!' | b'^') {
+                    j += 1;
+                }
+                let start = j;
+                while j < s.len() && s[j] != b']' {
+                    if s[j] == b'[' {
+                        return false;
+                    }
+                    j += 1;
+                }
+                if j >= s.len() || j == start {
+                    return false;
+                }
+                i = j + 1;
+            } else if s[i] == b']' {
+                return false;
+            } else {
+                i += 1;
+            }
+        }
     }
-    pi == p.len()
+    true
+}
+
+/// Segment-aware glob matcher faithful to Pi's default `minimatch` (`dot: false`):
+/// `*` and `?` and `[...]` never cross `/`, and `**` matches 0+ non-dot path segments.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p_segs: Vec<&str> = pattern.split('/').collect();
+    let t_segs: Vec<&str> = text.split('/').collect();
+    let mut dp = vec![false; t_segs.len() + 1];
+    dp[0] = true;
+    for &p_seg in &p_segs {
+        let mut next = vec![false; t_segs.len() + 1];
+        if p_seg == "**" {
+            next[0] = dp[0];
+            for (ti, &t_seg) in t_segs.iter().enumerate() {
+                next[ti + 1] = dp[ti + 1] || (next[ti] && !t_seg.starts_with('.'));
+            }
+        } else {
+            for (ti, &t_seg) in t_segs.iter().enumerate() {
+                if dp[ti] && segment_glob_match(p_seg, t_seg) {
+                    next[ti + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t_segs.len()]
+}
+
+fn segment_glob_match(pattern: &str, text: &str) -> bool {
+    if text.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    let mut pi = 0;
+    while pi < p.len() {
+        let mut next = vec![false; t.len() + 1];
+        match p[pi] {
+            '*' => {
+                next[0] = dp[0];
+                for ti in 0..t.len() {
+                    next[ti + 1] = dp[ti + 1] || next[ti];
+                }
+                pi += 1;
+            }
+            '?' => {
+                next[1..=t.len()].copy_from_slice(&dp[..t.len()]);
+                pi += 1;
+            }
+            '[' => {
+                let mut end = pi + 1;
+                if end < p.len() && matches!(p[end], '!' | '^') {
+                    end += 1;
+                }
+                while end < p.len() && p[end] != ']' {
+                    end += 1;
+                }
+                if end >= p.len() {
+                    return false;
+                }
+                let class = &p[pi + 1..end];
+                for (ti, &ch) in t.iter().enumerate() {
+                    if dp[ti] && char_class_matches(class, ch) {
+                        next[ti + 1] = true;
+                    }
+                }
+                pi = end + 1;
+            }
+            lit => {
+                for (ti, &ch) in t.iter().enumerate() {
+                    if dp[ti] && ch == lit {
+                        next[ti + 1] = true;
+                    }
+                }
+                pi += 1;
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
+}
+
+fn char_class_matches(class: &[char], ch: char) -> bool {
+    let (negated, body) = match class.first() {
+        Some('!' | '^') => (true, &class[1..]),
+        _ => (false, class),
+    };
+    let mut matched = false;
+    let mut i = 0;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i + 1] == '-' {
+            if ch >= body[i] && ch <= body[i + 2] {
+                matched = true;
+                break;
+            }
+            i += 3;
+        } else {
+            if ch == body[i] {
+                matched = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if negated { !matched } else { matched }
 }
 
 #[cfg(test)]
@@ -948,5 +1082,112 @@ mod tests {
             "/tmp/custom.ts".into(),
         ]);
         assert!(!dynamic.selections_observed);
+    }
+
+    #[test]
+    fn glob_exclusions_match_pi_minimatch_and_mark_unsupported_syntax_unobserved() {
+        let home = Path::new("/home/u");
+        let agent = Path::new("/home/u/.pi/agent");
+        let absent_trust = PiProjectTrustEvidence {
+            decision: PiTrustDecision::Absent,
+            matched_path: None,
+        };
+
+        // `[ab]*` matches alpha/beta, not charlie; single `*` does NOT cross `/`.
+        let layer = PiSettingsLayer::parse(
+            br#"{"skills": ["!skills/[ab]*/SKILL.md", "!skills/*/SKILL.md"]}"#,
+            agent,
+            home,
+        )
+        .unwrap();
+        assert!(layer.observed);
+        let sel = PiSourceSelection::from_layers(
+            Some(layer),
+            None,
+            &absent_trust,
+            PiResourceFlags {
+                selections_observed: true,
+                ..PiResourceFlags::default()
+            },
+        );
+        assert!(!sel.asset_enabled(
+            &InventorySourceScope::User,
+            PiResourceKind::Skills,
+            &agent.join("skills/alpha/SKILL.md"),
+            agent,
+            agent,
+        ));
+        assert!(sel.asset_enabled(
+            &InventorySourceScope::User,
+            PiResourceKind::Skills,
+            &agent.join("skills/group/alpha/SKILL.md"),
+            agent,
+            agent,
+        ));
+
+        // Character class alone: `[ab]*` excludes alpha but keeps charlie.
+        let class_layer =
+            PiSettingsLayer::parse(br#"{"skills": ["!skills/[ab]*/SKILL.md"]}"#, agent, home)
+                .unwrap();
+        assert!(class_layer.observed);
+        let class_sel = PiSourceSelection::from_layers(
+            Some(class_layer),
+            None,
+            &absent_trust,
+            PiResourceFlags {
+                selections_observed: true,
+                ..PiResourceFlags::default()
+            },
+        );
+        assert!(!class_sel.asset_enabled(
+            &InventorySourceScope::User,
+            PiResourceKind::Skills,
+            &agent.join("skills/alpha/SKILL.md"),
+            agent,
+            agent,
+        ));
+        assert!(class_sel.asset_enabled(
+            &InventorySourceScope::User,
+            PiResourceKind::Skills,
+            &agent.join("skills/charlie/SKILL.md"),
+            agent,
+            agent,
+        ));
+
+        // `**` crosses nested segments.
+        let deep_layer =
+            PiSettingsLayer::parse(br#"{"skills": ["!skills/**/SKILL.md"]}"#, agent, home).unwrap();
+        assert!(deep_layer.observed);
+        let deep_sel = PiSourceSelection::from_layers(
+            Some(deep_layer),
+            None,
+            &absent_trust,
+            PiResourceFlags {
+                selections_observed: true,
+                ..PiResourceFlags::default()
+            },
+        );
+        assert!(!deep_sel.asset_enabled(
+            &InventorySourceScope::User,
+            PiResourceKind::Skills,
+            &agent.join("skills/group/alpha/SKILL.md"),
+            agent,
+            agent,
+        ));
+
+        // Unsupported minimatch constructs fail closed to `observed == false`.
+        for unsupported in [
+            r#"{"skills": ["!skills/{a,b}/SKILL.md"]}"#,
+            r#"{"skills": ["!skills/+(a|b)/SKILL.md"]}"#,
+            r#"{"skills": ["!skills/a\\*b/SKILL.md"]}"#,
+            r#"{"skills": ["!skills/a**b/SKILL.md"]}"#,
+            r#"{"skills": ["!skills/[unclosed/SKILL.md"]}"#,
+        ] {
+            let parsed = PiSettingsLayer::parse(unsupported.as_bytes(), agent, home).unwrap();
+            assert!(
+                !parsed.observed,
+                "expected unsupported glob `{unsupported}` to mark observed=false"
+            );
+        }
     }
 }

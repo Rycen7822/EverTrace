@@ -258,6 +258,11 @@ pub fn is_pi_bash_pretool_payload(payload: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when `payload` contains an intact string `command` for Pi `bash` classification.
+pub fn has_pi_bash_command(payload: &str) -> bool {
+    parse_pi_bash_payload(payload).is_some()
+}
+
 fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
     let parsed: Value = serde_json::from_str(payload).ok()?;
     let object = parsed.as_object()?;

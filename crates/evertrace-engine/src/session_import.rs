@@ -1136,10 +1136,12 @@ impl SessionCatalogService {
         let mut seen_keys: BTreeMap<String, usize> = BTreeMap::new();
         let mut any_has_more = false;
         let mut any_unavailable = false;
+        let mut any_page_unavailable = false;
+        let mut healthy_roots = 0usize;
         for (root_kind, path) in roots {
             let root_key = (root_kind, path.clone());
             let root_cursor = next_cursor.root_mut(root_kind, &path);
-            let mut page = catalog_sessions_after(
+            let Ok(mut page) = catalog_sessions_after(
                 report,
                 root_kind,
                 &path,
@@ -1151,20 +1153,23 @@ impl SessionCatalogService {
                 },
                 root_cursor.after.as_deref(),
                 64,
-            )
-            .map_err(|_| {
+            ) else {
                 cursor.invalidate_root(root_kind, &path);
-                SessionImportServiceError::Unavailable
-            })?;
-            let root_updates =
-                reconcile_catalog_page(&mut page, &repositories, &current, root_cursor).map_err(
-                    |_| {
-                        cursor.invalidate_root(root_kind, &path);
-                        SessionImportServiceError::Unavailable
-                    },
-                )?;
+                next_cursor.invalidate_root(root_kind, &path);
+                any_unavailable = true;
+                continue;
+            };
+            let Ok(root_updates) =
+                reconcile_catalog_page(&mut page, &repositories, &current, root_cursor)
+            else {
+                cursor.invalidate_root(root_kind, &path);
+                next_cursor.invalidate_root(root_kind, &path);
+                any_unavailable = true;
+                continue;
+            };
+            healthy_roots += 1;
             any_has_more |= page.has_more;
-            any_unavailable |= page.unavailable;
+            any_page_unavailable |= page.unavailable;
             for (source_key, item) in root_updates {
                 if let Some(&existing_idx) = seen_keys.get(&source_key) {
                     let old = current.sessions.get(&source_key);
@@ -1207,21 +1212,24 @@ impl SessionCatalogService {
                     && !origin.closed
                     && origin.record_start.is_none()
                 {
-                    let identity = page
-                        .root
-                        .probe_regular_file(
-                            Path::new(&item.metadata.source_path),
-                            preflight_deadline,
-                        )
-                        .map_err(|_| SessionImportServiceError::Unavailable)?
-                        .ok_or(SessionImportServiceError::Unavailable)?;
-                    origin.record_start = prospective_record_start(
+                    let Ok(Some(identity)) = page.root.probe_regular_file(
+                        Path::new(&item.metadata.source_path),
+                        preflight_deadline,
+                    ) else {
+                        any_unavailable = true;
+                        continue;
+                    };
+                    let Ok(record_start) = prospective_record_start(
                         &page.root,
                         &item.metadata.source_path,
                         identity,
                         origin.observed_end,
                         preflight_deadline,
-                    )?;
+                    ) else {
+                        any_unavailable = true;
+                        continue;
+                    };
+                    origin.record_start = record_start;
                 }
             }
             let location = workspace_location(&item.metadata, preflight_deadline)
@@ -1320,7 +1328,7 @@ impl SessionCatalogService {
         }
         if payloads.is_empty() {
             *cursor = next_cursor;
-            return if any_unavailable {
+            return if any_page_unavailable || (any_unavailable && healthy_roots == 0) {
                 Err(SessionImportServiceError::Unavailable)
             } else {
                 Ok(usize::from(any_has_more))
@@ -1401,7 +1409,7 @@ impl SessionCatalogService {
                 map_writer(error)
             })?;
         *cursor = next_cursor;
-        if any_unavailable {
+        if any_page_unavailable {
             Err(SessionImportServiceError::Unavailable)
         } else {
             Ok(count)
@@ -1436,13 +1444,17 @@ impl SessionCatalogService {
             let Some(root_path) = root.canonical_absolute_path.as_deref() else {
                 continue;
             };
-            let qualified =
+            let Ok(qualified) =
                 qualify_requested_session_root(report, root.root_kind, Path::new(root_path))
-                    .map_err(|_| SessionImportServiceError::Unavailable)?;
+            else {
+                continue;
+            };
+            let Ok(confined) = ConfinedRoot::open_external_source(qualified.path()) else {
+                continue;
+            };
             let page = CatalogPage {
                 root_kind: root.root_kind,
-                root: ConfinedRoot::open_external_source(qualified.path())
-                    .map_err(|_| SessionImportServiceError::Unavailable)?,
+                root: confined,
                 sessions: Vec::new(),
                 last_scanned: None,
                 has_more: false,
@@ -1492,7 +1504,7 @@ impl SessionCatalogService {
             .take(64)
             .map(|(key, current)| (key.clone(), current.clone()))
             .collect::<Vec<_>>();
-        let mut payloads = Vec::new();
+        let mut page_payloads: Vec<Vec<JournalPayload>> = vec![Vec::new(); pages.len()];
         let occurred_at_us = now_us().map_err(|_| SessionImportServiceError::Corrupt)?;
         for (source_key, old) in selected {
             if Instant::now() >= deadline {
@@ -1521,9 +1533,8 @@ impl SessionCatalogService {
                 if *page_kind != root_kind {
                     continue;
                 }
-                if let Some(candidate) = page
-                    .probe(&old.metadata.source_path, &catalog.repositories)
-                    .map_err(|_| SessionImportServiceError::Unavailable)?
+                if let Ok(Some(candidate)) =
+                    page.probe(&old.metadata.source_path, &catalog.repositories)
                     && candidate.source_instance_id == old.source_instance()
                 {
                     matched.push((idx, candidate));
@@ -1557,18 +1568,22 @@ impl SessionCatalogService {
                 if let Some(origin) = item.metadata.prospective_origin.as_mut()
                     && origin.record_start.is_none()
                 {
-                    let identity = page
+                    let Ok(Some(identity)) = page
                         .root
                         .probe_regular_file(Path::new(&item.metadata.source_path), deadline)
-                        .map_err(|_| SessionImportServiceError::Unavailable)?
-                        .ok_or(SessionImportServiceError::Unavailable)?;
-                    origin.record_start = prospective_record_start(
+                    else {
+                        continue;
+                    };
+                    let Ok(record_start) = prospective_record_start(
                         &page.root,
                         &item.metadata.source_path,
                         identity,
                         origin.observed_end,
                         deadline,
-                    )?;
+                    ) else {
+                        continue;
+                    };
+                    origin.record_start = record_start;
                 }
             } else {
                 let location = workspace_location(&item.metadata, deadline).ok().flatten();
@@ -1628,13 +1643,19 @@ impl SessionCatalogService {
                 item.metadata,
                 occurred_at_us,
                 queue_live,
-                &mut payloads,
+                &mut page_payloads[page_idx],
             )?;
         }
-        for (_, qualified, _) in &pages {
-            qualified
-                .revalidate()
-                .map_err(|_| SessionImportServiceError::Unavailable)?;
+        let mut payloads = Vec::new();
+        let mut any_revalidated_root = false;
+        for (idx, (_, qualified, _)) in pages.iter().enumerate() {
+            if qualified.revalidate().is_ok() {
+                any_revalidated_root = true;
+                payloads.append(&mut page_payloads[idx]);
+            }
+        }
+        if !any_revalidated_root {
+            return Err(SessionImportServiceError::Unavailable);
         }
         if payloads.is_empty() {
             return Ok(0);
@@ -6702,5 +6723,25 @@ mod tests {
         }
         assert_eq!(visited, 3);
         fs::remove_dir_all(adapter).unwrap();
+    }
+
+    #[test]
+    fn pending_fresh_pi_ttl_expires_unless_renewed_before_turn_start() {
+        let mut cursor = CatalogCursor::default();
+        let sid = "019d0000-0000-7000-8000-00000000f801";
+        let path = "/tmp/pi/sessions/--repo--/2026-10-18T12-34-56-789Z_019d0000-0000-7000-8000-00000000f801.jsonl";
+        cursor.register_fresh_pi(sid, path, "/repo");
+
+        // Simulate idle Pi session left open past the 10-minute TTL without sleeping.
+        let key = (sid.to_owned(), path.to_owned());
+        cursor.pending_fresh_pi.get_mut(&key).unwrap().registered_at =
+            Instant::now() - PENDING_FRESH_PI_TTL - Duration::from_secs(5);
+        assert!(!cursor.has_matching_fresh_pi(sid, path, "/repo", false));
+
+        // UserPromptSubmit renews the marker while the transcript still does not exist on disk.
+        cursor.register_fresh_pi(sid, path, "/repo");
+        assert!(cursor.has_matching_fresh_pi(sid, path, "/repo", false));
+        assert!(!cursor.has_matching_fresh_pi(sid, path, "/repo", true));
+        assert!(!cursor.has_matching_fresh_pi(sid, path, "/other", false));
     }
 }

@@ -497,19 +497,36 @@ impl SessionImportWorker {
                         }
                     }
                 }
-                let visibility = classify_record_for_format(&current.metadata.source_format, line)?;
-                let record = prepare_import_record(
-                    &self.runtime,
-                    &cas,
-                    &key,
-                    &context,
-                    previous_revision.as_ref(),
-                    records.is_empty(),
-                    line,
-                    line_start,
-                    line_end,
-                    visibility,
-                )?;
+                let record = match classify_record_for_format(&current.metadata.source_format, line)
+                {
+                    Ok(visibility) => prepare_import_record(
+                        &self.runtime,
+                        &cas,
+                        &key,
+                        &context,
+                        previous_revision.as_ref(),
+                        records.is_empty(),
+                        line,
+                        line_start,
+                        line_end,
+                        visibility,
+                    )?,
+                    Err(SessionImportError::Unsupported) if is_pi && line_start > 0 => {
+                        prepare_pi_gap_record(
+                            &self.runtime,
+                            &cas,
+                            &key,
+                            &context,
+                            previous_revision.as_ref(),
+                            records.is_empty(),
+                            line_start,
+                            line_end,
+                            "corrupt_record",
+                            UnsupportedRecordClassification::UnknownRecordType,
+                        )?
+                    }
+                    Err(error) => return Err(error),
+                };
                 records.push(record);
                 used = end + 1;
             }
@@ -1963,12 +1980,40 @@ fn prepare_oversized_pi_record(
     start: u64,
     end: u64,
 ) -> Result<SpoolRecord, SessionImportError> {
+    prepare_pi_gap_record(
+        runtime,
+        cas,
+        key,
+        context,
+        previous_revision,
+        records_empty,
+        start,
+        end,
+        "oversized_record",
+        UnsupportedRecordClassification::Binary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pi_gap_record(
+    runtime: &RuntimeSnapshot,
+    cas: &CasStore,
+    key: &DeviceKey,
+    context: &SessionImportContext,
+    previous_revision: Option<&SourceRevision>,
+    records_empty: bool,
+    start: u64,
+    end: u64,
+    gap_kind: &str,
+    classification: UnsupportedRecordClassification,
+) -> Result<SpoolRecord, SessionImportError> {
     let byte_length = end.saturating_sub(start);
     let payload = format!(
         concat!(
-            "{{\"type\":\"oversized_record\",\"source_format\":\"{fmt}\",",
+            "{{\"type\":\"{gap_kind}\",\"source_format\":\"{fmt}\",",
             "\"byte_length\":{byte_length},\"start_byte\":{start},\"end_byte\":{end}}}"
         ),
+        gap_kind = gap_kind,
         fmt = PI_SOURCE_FORMAT,
         byte_length = byte_length,
         start = start,
@@ -1987,7 +2032,7 @@ fn prepare_oversized_pi_record(
         RecordVisibility {
             source_time: None,
             role: ObservationRole::Other,
-            unsupported: Some(UnsupportedRecordClassification::Binary),
+            unsupported: Some(classification),
             surface_eligible: false,
         },
     )

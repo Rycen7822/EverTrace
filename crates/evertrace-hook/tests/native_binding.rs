@@ -484,7 +484,7 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
     snapshot.publish(&snapshot_path).unwrap();
 
     let server = thread::spawn(move || {
-        for step in 0..3 {
+        for step in 0..4 {
             let (mut stream, _) = listener.accept().unwrap();
             let ClientEnvelope::Handshake(handshake) =
                 read_frame_sync(&mut stream, MAX_FRAME_SIZE).unwrap()
@@ -513,6 +513,11 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
             let reply = if step == 2 {
                 ServerEnvelope::Error(WireError {
                     code: ErrorCode::Untrusted,
+                    request_id: Some(command.request_id),
+                })
+            } else if step == 3 {
+                ServerEnvelope::Error(WireError {
+                    code: ErrorCode::Internal,
                     request_id: Some(command.request_id),
                 })
             } else {
@@ -595,8 +600,45 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
         "expected explicit allow after NotAdmitted, got: {allow_2b}"
     );
 
+    // Step 3: daemon probe failure (ErrorCode::Internal) -> fail-closed deny (NOT allow).
+    let probe_err_out = invoke_bash("call_2c", "git reset --hard");
+    assert!(
+        probe_err_out.contains("\"permissionDecision\":\"deny\""),
+        "expected fail-closed deny on probe Internal error, got: {probe_err_out}"
+    );
+
     // Wait for mock daemon to exit so socket is now unreachable.
     server.join().unwrap();
+
+    // Truncated bash tool_input (`{_truncated:true}`) under Active mode -> explicit fail-closed deny.
+    let trunc_payload = format!(
+        concat!(
+            "{{\"host_kind\":\"pi\",\"cwd\":\"{}\",\"hook_event_name\":\"PreToolUse\",",
+            "\"model\":\"claude-sonnet-4-5\",\"permission_mode\":\"default\",",
+            "\"session_id\":\"pi-recovery-sess\",\"tool_input\":{{\"_truncated\":true}},",
+            "\"tool_name\":\"bash\",\"tool_use_id\":\"call_trunc\",",
+            "\"transcript_path\":null,\"turn_id\":\"turn-1\"}}"
+        ),
+        worktree.display()
+    );
+    let mut trunc_child = Command::new(env!("CARGO_BIN_EXE_evertrace-hook"))
+        .args(["--runtime-snapshot", snapshot_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    trunc_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(trunc_payload.as_bytes())
+        .unwrap();
+    let trunc_out = String::from_utf8(trunc_child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(
+        trunc_out.contains("\"permissionDecision\":\"deny\""),
+        "expected fail-closed deny on truncated bash input, got: {trunc_out}"
+    );
 
     // Complex shell ($var, leading complex segment, pipe) stays Unknown -> explicit allow without barrier RPC.
     for (id, cmd) in [
@@ -771,6 +813,107 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
     disabled_snap.publish(&snap_path).unwrap();
     assert_eq!(run_ext(&fail_hook), "null");
     assert_eq!(run_ext(&silent_exit0_hook), "null");
+
+    // R3-2: 40-KiB bash command with 40,000 backslashes (serializes > 64 KiB) is preserved intact
+    // under Active recovery and reaches real evertrace-hook -> fail-closed block (daemon offline),
+    // while an input exceeding MAX_ACTIVE_BASH_BYTES (256 KiB) is blocked directly by the extension.
+    active_snap.publish(&snap_path).unwrap();
+    let real_hook = std::path::Path::new(env!("CARGO_BIN_EXE_evertrace-hook"));
+    let rendered_real =
+        evertrace_pi::extension_assets::render_managed_extension(real_hook, &snap_path).unwrap();
+    let ext_real = root.join("ext-real.ts");
+    fs::write(&ext_real, &rendered_real).unwrap();
+    let backslash_driver = format!(
+        concat!(
+            "import ext from \"{ext}\";\n",
+            "const handlers: Record<string, any> = {{}};\n",
+            "ext({{ on(ev, fn) {{ handlers[ev] = fn; }} }});\n",
+            "const ctx = {{ cwd: \"{cwd}\", sessionManager: {{ getSessionId: () => 'sid-bs', getSessionFile: () => undefined }} }};\n",
+            "const escapedCmd = \"git reset --hard && printf '\" + \"\\\\\".repeat(40000) + \"'\";\n",
+            "const r1 = handlers.tool_call({{ toolName: 'bash', toolCallId: 'tc-bs', input: {{ command: escapedCmd }} }}, ctx);\n",
+            "const hugeCmd = \"echo \" + \"a\".repeat(270000);\n",
+            "const r2 = handlers.tool_call({{ toolName: 'bash', toolCallId: 'tc-huge', input: {{ command: hugeCmd }} }}, ctx);\n",
+            "process.stdout.write(JSON.stringify({{ r1: r1 ?? null, r2: r2 ?? null }}));\n",
+        ),
+        ext = ext_real.display(),
+        cwd = root.display(),
+    );
+    let bs_driver_file = root.join("driver-bs.mts");
+    fs::write(&bs_driver_file, backslash_driver).unwrap();
+    let bs_out = Command::new("node")
+        .arg(&bs_driver_file)
+        .output()
+        .expect("node must run backslash bash test");
+    assert!(
+        bs_out.status.success(),
+        "backslash driver failed: {}",
+        String::from_utf8_lossy(&bs_out.stderr)
+    );
+    let bs_text = String::from_utf8(bs_out.stdout).unwrap();
+    assert!(
+        bs_text.contains("\"r1\":{\"block\":true")
+            && bs_text.contains("\"r2\":{\"block\":true")
+            && bs_text.contains("exceeds preflight size limit"),
+        "expected both 40k-backslash and >256KiB active bash calls to block fail-closed, got: {bs_text}"
+    );
+
+    // R3-5: Extension confirms a brand-new session on `message_start` right after the lazily-created
+    // JSONL file appears on disk, without waiting for `agent_end` / `Stop`.
+    let log_file = root.join("fresh-events.log");
+    let log_hook = write_stub(
+        "hook-log.sh",
+        format!(
+            "#!/bin/sh\ncat >> \"{}\"\nprintf '\\n' >> \"{}\"\nexit 0\n",
+            log_file.display(),
+            log_file.display()
+        )
+        .as_bytes(),
+    );
+    let rendered_log =
+        evertrace_pi::extension_assets::render_managed_extension(&log_hook, &snap_path).unwrap();
+    let ext_log = root.join("ext-log.ts");
+    fs::write(&ext_log, &rendered_log).unwrap();
+    let lazy_session =
+        root.join("2026-10-18T12-34-56-789Z_019d0000-0000-7000-8000-00000000f901.jsonl");
+    let fresh_driver = format!(
+        concat!(
+            "import {{ writeFileSync }} from 'node:fs';\n",
+            "import ext from \"{ext}\";\n",
+            "const handlers: Record<string, any> = {{}};\n",
+            "ext({{ on(ev, fn) {{ handlers[ev] = fn; }} }});\n",
+            "const ctx = {{ cwd: \"{cwd}\", sessionManager: {{ ",
+            "getSessionId: () => '019d0000-0000-7000-8000-00000000f901', getSessionFile: () => \"{sess}\" }} }};\n",
+            "handlers.session_start({{ reason: 'startup' }}, ctx);\n",
+            "handlers.before_agent_start({{ messageType: 'user', prompt: 'hi' }}, ctx);\n",
+            "handlers.message_start({{}}, ctx);\n",
+            "writeFileSync(\"{sess}\", '{{\"type\":\"session\",\"version\":3}}\\n');\n",
+            "handlers.message_start({{}}, ctx);\n",
+            "handlers.message_start({{}}, ctx);\n",
+        ),
+        ext = ext_log.display(),
+        cwd = root.display(),
+        sess = lazy_session.display(),
+    );
+    let fresh_driver_file = root.join("driver-fresh.mts");
+    fs::write(&fresh_driver_file, fresh_driver).unwrap();
+    let fresh_out = Command::new("node")
+        .arg(&fresh_driver_file)
+        .output()
+        .expect("node must run fresh confirm test");
+    assert!(
+        fresh_out.status.success(),
+        "fresh driver failed: {}",
+        String::from_utf8_lossy(&fresh_out.stderr)
+    );
+    let logged = fs::read_to_string(&log_file).unwrap();
+    let session_starts = logged
+        .lines()
+        .filter(|line| line.contains("\"hook_event_name\":\"SessionStart\""))
+        .count();
+    assert_eq!(
+        session_starts, 2,
+        "expected initial SessionStart plus exactly one early confirmation on message_start after file creation, got:\n{logged}"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
