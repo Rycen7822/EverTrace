@@ -8,7 +8,7 @@ use std::{
 use evertrace_protocol::resolve_data_dir;
 
 use crate::{
-    args::RefreshHostSpec,
+    args::{HostTarget, RefreshHostSpec},
     commands::{config, install},
     daemon_client,
 };
@@ -35,7 +35,7 @@ pub async fn run(
         println!("config=invalid_or_unreadable; daemon_location=unavailable; no repair attempted");
         return Err("configuration is not a bounded regular file".into());
     }
-    let effective = config::load(Some(selected_config)).map_err(|_| {
+    let effective = config::load(Some(selected_config.clone())).map_err(|_| {
         println!("config=invalid_or_unreadable; daemon_location=unavailable; no repair attempted");
         "configuration invalid or unreadable"
     })?;
@@ -74,7 +74,8 @@ pub async fn run(
                     env::var_os("CODEX_HOME").as_deref(),
                     env::var_os("PI_CODING_AGENT_DIR").as_deref(),
                 )?;
-                let target = install::detect_host_target(&executable, &homes, host)?;
+                let target =
+                    resolve_refresh_target(host, &executable, &data_dir, &selected_config, &homes);
                 let host_config = install::host_config_path(&homes, target);
                 daemon_client::run_host_canary(&socket, &executable, &host_config).await?
             }
@@ -135,6 +136,31 @@ pub async fn run(
         "metadata is not content integrity; failed jobs/backup counts are historical, not current global failure; daily usage is recorded usage, not next-request eligibility"
     );
     Ok(())
+}
+
+fn resolve_refresh_target(
+    host: Option<HostTarget>,
+    executable: &Path,
+    data_dir: &Path,
+    config_path: &Path,
+    homes: &install::HostHomeRoots,
+) -> HostTarget {
+    if let Some(target) = host {
+        return target;
+    }
+    let codex_config = install::host_config_path(homes, HostTarget::Codex);
+    let pi_config = install::host_config_path(homes, HostTarget::Pi);
+    let codex_matches =
+        evertrace_codex::install::inventory_wiring_locators(data_dir, config_path, &codex_config)
+            .is_ok_and(|(_, exe)| exe == executable);
+    let pi_matches =
+        evertrace_pi::install::inventory_wiring_locators(data_dir, config_path, &pi_config)
+            .is_ok_and(|(_, exe)| exe == executable);
+    match (codex_matches, pi_matches) {
+        (true, false) => HostTarget::Codex,
+        (false, true) => HostTarget::Pi,
+        _ => install::detect_host_target(executable, homes, None).unwrap_or(HostTarget::Codex),
+    }
 }
 
 fn print_local_metadata(label: &str, path: &Path, directory: bool) {
