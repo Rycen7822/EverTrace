@@ -620,6 +620,7 @@ select {
 .archive-meta-toggle { display: inline-flex; align-items: center; gap: 6px; margin: 8px 0 4px; font-size: 13px; color: var(--muted); cursor: pointer; }
 .source-archive[data-hide-meta="1"] .chat-turn[data-archive-meta="1"] { display: none; }
 .detail-episode-jump { margin: 10px 0 14px; }
+.is-loading { opacity: 0.72; transition: opacity 120ms ease; pointer-events: none; }
 .chat-bubble.chat-role-tool { font-family: var(--font-mono); font-size: 13px; }
 .chat-turn-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 .chat-turn-body { font-size: 13px; line-height: 1.55; max-height: 220px; overflow: hidden; }

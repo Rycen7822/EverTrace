@@ -688,6 +688,177 @@ class SessionEpisodesUiTests(unittest.TestCase):
         self.assertIn("片段对话与操作明细", ep_html)
         self.assertIn("排查显存 OOM", ep_html)
 
+    def test_anti_flicker_frontier_advancement_and_stable_overview_html(self):
+        from evertrace_web.memories import read_overview
+        from evertrace_web.sources import read_source_archive
+
+        # 1. read_source_archive allows harmless frontier advancement on final recheck
+        # while still failing closed on data_identity replacement or access revocation.
+        query = {
+            "kind": "records",
+            "source_instance_id": "session-pi:s1",
+            "source_revision": "b" * 64,
+            "from_sequence": None,
+            "until_sequence": None,
+        }
+        rec = {
+            "stable_key": "obs:" + "1" * 64,
+            "observation_id": "obs:" + "1" * 64,
+            "receipt_id": "src:" + "2" * 64,
+            "source_sequence": 1,
+            "event_time_us": 1_700_000_000_000_000,
+            "recorded_at_us": 1_700_000_000_000_000,
+            "source_role": "user",
+            "presentation": "inline",
+            "default_retrieval_suppressed": False,
+        }
+        archive_calls = {"batch": 0}
+
+        class ArchiveBackend:
+            async def read_batch(self, items, frontier=None, identity=None):
+                archive_calls["batch"] += 1
+                # Final recheck sees higher frontier (105 > 100) with same data_identity and entries.
+                cur_frontier = 100 if archive_calls["batch"] == 1 else 105
+                if frontier is not None and frontier != cur_frontier:
+                    return {"kind": "conflict"}
+                return {
+                    "kind": "metadata_batch",
+                    "page": {
+                        "state": {
+                            "frontier": cur_frontier,
+                            "data_identity": DATA_IDENTITY,
+                            "effective_config_hash": CONFIG_HASH,
+                        },
+                        "items": [
+                            {
+                                "kind": "archive",
+                                "page": {
+                                    "query": items[0]["query"],
+                                    "state": "ready",
+                                    "entries": {"kind": "records", "records": [rec]},
+                                    "progress": None,
+                                    "matching_count": 1,
+                                    "next": None,
+                                },
+                            }
+                        ],
+                    },
+                }
+
+            async def read_source_window(self, *_args, **_kwargs):
+                return {
+                    "kind": "source_window",
+                    "page": {
+                        "state": {
+                            "frontier": 102,
+                            "data_identity": DATA_IDENTITY,
+                            "effective_config_hash": CONFIG_HASH,
+                        },
+                        "content_state": "ready",
+                        "default_retrieval_suppressed": False,
+                        "source": {
+                            "source_instance_ref": query["source_instance_id"],
+                            "source_revision": query["source_revision"],
+                            "observation_ref": rec["observation_id"],
+                            "receipt_ref": rec["receipt_id"],
+                        },
+                        "window": {"start": 0, "end": 5, "total_bytes": 5, "text": "hello"},
+                    },
+                }
+
+        res = asyncio.run(read_source_archive(ArchiveBackend(), query))
+        self.assertEqual(res["kind"], "source_archive")
+        self.assertEqual(res["page"]["frontier"], 105)
+        self.assertEqual(res["page"]["entries"]["records"][0]["preview"], "hello")
+
+        # 2. read_overview transparently retries a transient mid-write conflict when expected_frontier=None.
+        overview_attempts = {"calls": 0}
+
+        class OverviewBackend:
+            def _overview_query(self, q):
+                return {
+                    "selection": {"kind": "all"},
+                    "include_global": False,
+                    "time_range": None,
+                    "limit": 16,
+                    **q,
+                }
+
+            async def read_batch(self, items, frontier=None, identity=None):
+                overview_attempts["calls"] += 1
+                # Fail on the second batch of attempt 1, succeed cleanly on attempt 2.
+                if overview_attempts["calls"] == 2:
+                    return {"kind": "conflict"}
+                out_items = []
+                for item in items:
+                    if item["kind"] == "memories":
+                        out_items.append(
+                            {
+                                "kind": "memories",
+                                "page": {
+                                    "scope_available": True,
+                                    "counts_complete": True,
+                                    "matching_count": 0,
+                                    "records": [],
+                                },
+                            }
+                        )
+                    elif item["kind"] == "work":
+                        out_items.append(
+                            {
+                                "kind": "work",
+                                "page": {
+                                    "scope_available": True,
+                                    "counts_complete": True,
+                                    "loop_count": 0,
+                                    "records": [],
+                                    "llm_enabled": True,
+                                    "episode_enrichment_enabled": True,
+                                    "no_inputs": True,
+                                    "open_work_count": 0,
+                                    "last_run": None,
+                                },
+                            }
+                        )
+                    else:
+                        out_items.append(
+                            {
+                                "kind": "review",
+                                "page": {
+                                    "scope_available": True,
+                                    "counts_complete": True,
+                                    "matching_count": 0,
+                                    "records": [],
+                                    "metadata_only_refs": [],
+                                    "reasons": {},
+                                },
+                            }
+                        )
+                return {
+                    "kind": "metadata_batch",
+                    "page": {
+                        "state": {
+                            "frontier": 55,
+                            "data_identity": DATA_IDENTITY,
+                            "effective_config_hash": CONFIG_HASH,
+                        },
+                        "items": out_items,
+                    },
+                }
+
+        ov = asyncio.run(read_overview(OverviewBackend(), {}))
+        self.assertEqual(ov["kind"], "memory_overview")
+        self.assertEqual(ov["page"]["frontier"], 55)
+
+        # 3. overview.html is byte-identical across different observed_at_us at the same frontier.
+        app = App(FakeBackend(lambda *_args: {"kind": "conflict"}), "127.0.0.1:8765")
+        p1 = {**ov["page"], "observed_at_us": 1_700_000_000_000_000}
+        p2 = {**ov["page"], "observed_at_us": 1_700_000_005_000_000}
+        h1 = app.templates.get_template("overview.html").render(page=p1)
+        h2 = app.templates.get_template("overview.html").render(page=p2)
+        self.assertEqual(h1, h2)
+        self.assertIn("data-overview-observed", h1)
+
 
 if __name__ == "__main__":
     unittest.main()

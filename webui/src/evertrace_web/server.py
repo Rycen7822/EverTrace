@@ -546,6 +546,7 @@ class App:
                         "html": self.templates.get_template("overview.html").render(page=page),
                         "frontier": str(page["frontier"]),
                         "observed_at_us": str(page["observed_at_us"]),
+                        "observed_label": _format_local_time(page["observed_at_us"], seconds=True),
                         "query": present_memory_query(page["query"]),
                         "scope_available": page["scope_available"],
                         "complete": page["complete"],
@@ -645,11 +646,13 @@ class App:
                     timeline = None
                     conflict = False
                     if selected is not None:
+                        # Pin data_identity (fail-closed on DB replacement/purge) rather than exact
+                        # frontier so harmless background appends between IPCs do not cause flicker.
                         timeline_result = await read_session_episodes(
                             self.backend,
                             selected["session_id"],
                             selected["source_instance_id"],
-                            frontier=page["frontier"],
+                            frontier=None,
                             data_identity=page["data_identity"],
                             limit=32,
                         )
@@ -660,6 +663,11 @@ class App:
                     if conflict:
                         data = {"conflict": True}
                     else:
+                        effective_frontier = (
+                            max(int(page["frontier"]), int(timeline["frontier"]))
+                            if timeline is not None
+                            else int(page["frontier"])
+                        )
                         data = {
                             "html": self.templates.get_template("source_catalog.html").render(
                                 groups=page["groups"], state=page["state"]
@@ -668,7 +676,7 @@ class App:
                                 "source_catalog_detail.html"
                             ).render(item=selected, timeline=timeline),
                             "query": page["query"],
-                            "frontier": str(page["frontier"]),
+                            "frontier": str(effective_frontier),
                             "next_cursor": page["next_cursor"],
                             "count": len(page["entries"]),
                             "state": page["state"],

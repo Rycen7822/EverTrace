@@ -8,7 +8,7 @@
   'not_read': '未取得足以说明生成状态的记录。'
 } %}
 <div class="overview-observation">
-  <p title="原生微秒 {{ page.observed_at_us }} µs">更新于 {{ page.observed_at_us|local_time(true) }} · 水位 #{{ page.frontier }}</p>
+  <p><span data-overview-observed>更新中</span> · 水位 #{{ page.frontier }}</p>
   {% if not page.scope_available %}
   <p>所选范围当前不可用，计数未知。</p>
   {% elif not page.complete %}

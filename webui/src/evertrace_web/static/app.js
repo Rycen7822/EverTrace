@@ -51,9 +51,14 @@ function clearRendered(el) {
   resetRendered(el);
   el.replaceChildren();
 }
+function setLoading(el, on) {
+  if (el) el.classList.toggle("is-loading", Boolean(on));
+}
 function clear() {
   $("source-picked").textContent = "";
   $("time-applied").textContent = "";
+  setLoading($("memory-items"), false);
+  setLoading($("detail-body"), false);
   clearRendered($("memory-items"));
   clearRendered($("detail-body"));
   resetRendered($("system-overview"));
@@ -156,10 +161,43 @@ function htmlFragment(html) {
   template.innerHTML = html;
   return template.content;
 }
+function summaryKey(detailsEl) {
+  const text = detailsEl.querySelector(":scope > summary")?.textContent?.trim() || "";
+  return text.split(/[（(]/, 1)[0].trim().slice(0, 24);
+}
+function captureUiState(target) {
+  const openDetails = new Set();
+  for (const d of target.querySelectorAll("details[open]")) {
+    const key = summaryKey(d);
+    if (key) openDetails.add(key);
+  }
+  const metaToggle = target.querySelector("[data-archive-hide-meta]");
+  return {
+    openDetails,
+    hideMeta: metaToggle ? metaToggle.checked : null,
+  };
+}
+function restoreUiState(fragment, ui) {
+  if (ui.openDetails.size > 0) {
+    for (const d of fragment.querySelectorAll("details")) {
+      const key = summaryKey(d);
+      if (key && ui.openDetails.has(key)) d.open = true;
+    }
+  }
+  if (ui.hideMeta !== null) {
+    const metaToggle = fragment.querySelector("[data-archive-hide-meta]");
+    const container = fragment.querySelector(".source-archive");
+    if (metaToggle) metaToggle.checked = ui.hideMeta;
+    if (container) container.dataset.hideMeta = ui.hideMeta ? "1" : "0";
+  }
+}
 function fragmentInto(target, html) {
+  const ui = captureUiState(target);
+  const fresh = htmlFragment(html);
+  restoreUiState(fresh, ui);
   target._lastHtml = html;
   target._lastDetailSig = null;
-  target.replaceChildren(htmlFragment(html));
+  target.replaceChildren(fresh);
 }
 function patchHtml(target, html) {
   if (target._lastHtml === html) return false;
@@ -668,12 +706,14 @@ async function readSources(item, after, frontier, controller, scroll = 0) {
     navigationControls();
     return;
   }
-  fragmentInto($("detail-body"), result.html);
+  if (patchHtml($("detail-body"), result.html)) {
+    $("detail-body").scrollTop = scroll;
+  }
   navigationControls();
   $("detail-ref").textContent = item.revision;
-  $("detail-body").scrollTop = scroll;
   state.links = { after, frontier: result.frontier, next: result.next_cursor };
-  $("detail-body").querySelector("[data-sources-next]").disabled = !result.next_cursor;
+  const nextBtn = $("detail-body").querySelector("[data-sources-next]");
+  if (nextBtn) nextBtn.disabled = !result.next_cursor;
 }
 async function openSources(after = null) {
   const item = state.selected;
@@ -686,8 +726,7 @@ async function openSources(after = null) {
   state.content = null;
   state.revisions = null;
   state.links = { after, frontier, next: null };
-  $("detail-body").replaceChildren();
-  $("detail-ref").textContent = "";
+  setLoading($("detail-body"), true);
   try {
     await readSources(item, after, frontier, controller);
   } catch {
@@ -696,7 +735,10 @@ async function openSources(after = null) {
       notice("来源关联暂不可读取，旧内容已清除。");
     }
   } finally {
-    if (state.controller === controller) state.controller = null;
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading($("detail-body"), false);
+    }
   }
 }
 function followRecord(item, restore = null) {
@@ -816,7 +858,12 @@ async function loadMoreSessionEpisodes(button) {
       refresh();
       return;
     }
-    const list = button.closest("[data-session-episodes]")?.querySelector("[data-session-episodes-list]");
+    const section = button.closest("[data-session-episodes]");
+    const list = section?.querySelector("[data-session-episodes-list]");
+    if (section) {
+      section.dataset.paginated = "1";
+      section.dataset.sourceInstanceId = sourceInstanceId || "";
+    }
     if (list && page.html) list.append(htmlFragment(page.html));
     if (page.next_cursor) {
       button.dataset.sessionEpisodesNext = page.next_cursor;
@@ -854,12 +901,14 @@ async function readRevisions(item, after, frontier, controller, scroll = 0) {
     navigationControls();
     return;
   }
-  fragmentInto($("detail-body"), result.html);
+  if (patchHtml($("detail-body"), result.html)) {
+    $("detail-body").scrollTop = scroll;
+  }
   navigationControls();
   $("detail-ref").textContent = item.revision;
-  $("detail-body").scrollTop = scroll;
   state.revisions = { after, frontier: result.frontier, next: result.next_cursor };
-  $("detail-body").querySelector("[data-revisions-next]").disabled = !result.next_cursor;
+  const nextBtn = $("detail-body").querySelector("[data-revisions-next]");
+  if (nextBtn) nextBtn.disabled = !result.next_cursor;
 }
 async function openRevisions(after = null) {
   const item = state.selected;
@@ -872,8 +921,7 @@ async function openRevisions(after = null) {
   state.links = null;
   state.content = null;
   state.revisions = { after, frontier, next: null };
-  $("detail-body").replaceChildren();
-  $("detail-ref").textContent = "";
+  setLoading($("detail-body"), true);
   try {
     await readRevisions(item, after, frontier, controller);
   } catch {
@@ -882,7 +930,10 @@ async function openRevisions(after = null) {
       notice("历史暂时不可读取，旧内容已清除。");
     }
   } finally {
-    if (state.controller === controller) state.controller = null;
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading($("detail-body"), false);
+    }
   }
 }
 async function readContent(item, representation, after, controller, scroll = 0) {
@@ -901,11 +952,16 @@ async function readContent(item, representation, after, controller, scroll = 0) 
     navigationControls();
     return;
   }
-  fragmentInto($("detail-body"), result.html);
+  const bodyEl = $("detail-body");
+  const contentSig = JSON.stringify([result.html, result.text ?? null]);
+  if (bodyEl._lastDetailSig !== contentSig) {
+    fragmentInto(bodyEl, result.html);
+    bodyEl._lastDetailSig = contentSig;
+    const chunk = bodyEl.querySelector(".chunk-text");
+    if (chunk) chunk.textContent = result.text;
+    bodyEl.scrollTop = scroll;
+  }
   navigationControls();
-  const body = $("detail-body").querySelector(".chunk-text");
-  if (body) body.textContent = result.text;
-  $("detail-body").scrollTop = scroll;
   // Retain only the requested identity/cursor for fresh authorization checks;
   // never retain text, previews, ranges or byte counts outside the DOM.
   state.content = {
@@ -925,8 +981,7 @@ async function openContent(representation, after = null) {
   state.links = null;
   state.revisions = null;
   state.content = { representation, after };
-  $("detail-body").replaceChildren();
-  $("detail-ref").textContent = "";
+  setLoading($("detail-body"), true);
   try {
     await readContent(item, representation, after, controller);
   } catch {
@@ -936,7 +991,10 @@ async function openContent(representation, after = null) {
       notice("分段读取失败，旧正文和区间已清除。");
     }
   } finally {
-    if (state.controller === controller) state.controller = null;
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading($("detail-body"), false);
+    }
   }
 }
 async function select(item, restore = null) {
@@ -948,9 +1006,7 @@ async function select(item, restore = null) {
   state.controller = controller;
   state.selected = item;
   markSelectedItem();
-  $("detail-ref").textContent = "";
-  resetRendered($("detail-body"));
-  $("detail-body").textContent = "正在读取…";
+  setLoading($("detail-body"), true);
   try {
     await readSelection(item, controller, restore?.scroll || 0);
   } catch {
@@ -959,7 +1015,10 @@ async function select(item, restore = null) {
       notice("读取失败，旧内容已清除。");
     }
   } finally {
-    if (state.controller === controller) state.controller = null;
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading($("detail-body"), false);
+    }
   }
 }
 async function readSelection(item, controller, scroll = 0) {
@@ -987,7 +1046,7 @@ async function readSelection(item, controller, scroll = 0) {
     );
   else await detail(item, state.frontier, controller, scroll);
 }
-async function readArchive(controller, scroll = 0) {
+async function readArchive(controller, scroll = 0, { background = false, retried = false } = {}) {
   const current = archive;
   const page = await api(
     "read",
@@ -1003,6 +1062,13 @@ async function readArchive(controller, scroll = 0) {
   if (state.controller !== controller || document.hidden || archive !== current) return;
   $("detail-ref").textContent = "";
   if (page.conflict) {
+    if (!current.after && !retried) {
+      return readArchive(controller, scroll, { background, retried: true });
+    }
+    if (background) {
+      notice("归档目录水位已更新；点击「本组首页」可查看最新记录。");
+      return;
+    }
     archive = { ...current, after: null, frontier: null, next: null };
     fragmentInto(
       $("detail-body"),
@@ -1026,8 +1092,7 @@ async function openArchive(query, after = null, parent = null, scroll = 0, front
   state.revisions = null;
   state.comparison = null;
   archive = { query, after, parent, frontier, next: null };
-  $("detail-body").replaceChildren();
-  $("detail-ref").textContent = "";
+  setLoading($("detail-body"), true);
   try {
     await readArchive(controller, scroll);
   } catch {
@@ -1036,7 +1101,10 @@ async function openArchive(query, after = null, parent = null, scroll = 0, front
       notice("归档记录读取不可用，旧字段和续页引用已清除。");
     }
   } finally {
-    if (state.controller === controller) state.controller = null;
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading($("detail-body"), false);
+    }
   }
 }
 function archiveUp() {
@@ -1045,13 +1113,13 @@ function archiveUp() {
     openArchive(parent.query, parent.after, null, parent.scroll, parent.frontier);
   } else {
     cancel();
-    clear();
     archive = null;
     state.selected = null;
+    setLoading($("detail-body"), true);
     refresh();
   }
 }
-async function readCatalogue(controller) {
+async function readCatalogue(controller, { background = false, retried = false } = {}) {
   const page = await api(
     "read",
     {
@@ -1066,6 +1134,13 @@ async function readCatalogue(controller) {
   const listScroll = $("memory-items").scrollTop,
     detailScroll = $("detail-body").scrollTop;
   if (page.conflict) {
+    if (!state.after && !retried) {
+      return readCatalogue(controller, { background, retried: true });
+    }
+    if (background) {
+      notice("来源目录水位已更新；点击「返回首页」或「刷新」读取最新内容。");
+      return;
+    }
     clear();
     state.after = null;
     state.frontier = null;
@@ -1084,8 +1159,28 @@ async function readCatalogue(controller) {
   updateListHtml(page.html, listScroll);
   // A known exact source record need not belong to the current catalogue page.
   if (state.selected) await readSelection(state.selected, controller, detailScroll);
-  else if (archive) await readArchive(controller, detailScroll);
-  else if (patchHtml($("detail-body"), page.detail_html)) $("detail-body").scrollTop = detailScroll;
+  else if (archive) await readArchive(controller, detailScroll, { background });
+  else {
+    const body = $("detail-body");
+    const paginated = body.querySelector("[data-session-episodes][data-paginated='1']");
+    if (
+      background
+      && paginated
+      && page.query.source_instance_id
+      && paginated.dataset.sourceInstanceId === page.query.source_instance_id
+    ) {
+      // Preserve expanded multi-page Episode timeline during 5s background polls; update badges in place.
+      const fresh = htmlFragment(page.detail_html);
+      const freshBadges = fresh.querySelector(".episode-timeline-badges");
+      const curBadges = paginated.querySelector(".episode-timeline-badges");
+      if (freshBadges && curBadges) curBadges.replaceChildren(...freshBadges.childNodes);
+      const freshSub = fresh.querySelector(".source-subtitle");
+      const curSub = body.querySelector(".source-subtitle");
+      if (freshSub && curSub) curSub.textContent = freshSub.textContent;
+    } else if (patchHtml(body, page.detail_html)) {
+      body.scrollTop = detailScroll;
+    }
+  }
   const count = page.matching_count === null ? "未知" : page.matching_count;
   $("page-count").textContent = `本页 ${page.count} / 匹配 ${count} 个已登记来源`;
   const conditions = [scopeLabel(page.query.selection)];
@@ -1102,7 +1197,6 @@ async function readCatalogue(controller) {
 }
 function changeSourceQuery(patch) {
   cancel();
-  clear();
   archive = null;
   state.selected = null;
   state.content = null;
@@ -1112,6 +1206,8 @@ function changeSourceQuery(patch) {
   state.after = null;
   state.frontier = null;
   state.next = null;
+  setLoading($("detail-body"), true);
+  markSelectedItem();
   refresh();
 }
 $("source-filter").onsubmit = (event) => {
@@ -1250,7 +1346,7 @@ async function loadSystemOverview(force = false) {
     if (overviewController === controller) overviewController = null;
   }
 }
-async function readObservations(controller, health) {
+async function readObservations(controller, health, { background = false, retried = false } = {}) {
   const system = state.route === "system";
   const view = $("review-view").value;
   const automatic = !system && view === "automatic";
@@ -1274,6 +1370,13 @@ async function readObservations(controller, health) {
     void loadSystemOverview(false);
   }
   if (page.conflict) {
+    if (!state.after && !retried) {
+      return readObservations(controller, health, { background, retried: true });
+    }
+    if (background) {
+      notice("列表水位已更新；点击「返回首页」或「刷新」读取最新列表。");
+      return;
+    }
     clear();
     state.after = null;
     state.frontier = null;
@@ -1351,7 +1454,7 @@ $("job-lookup").onsubmit = async (event) => {
     if (state.controller === controller) state.controller = null;
   }
 };
-async function readOverview(controller) {
+async function readOverview(controller, { background = false, retried = false } = {}) {
   const selected = state.selected;
   const listScroll = $("memory-items").scrollTop,
     detailScroll = $("detail-body").scrollTop;
@@ -1371,6 +1474,13 @@ async function readOverview(controller) {
   );
   if (state.controller !== controller || document.hidden || state.route !== "overview") return;
   if (page.conflict) {
+    if (!retried) {
+      return readOverview(controller, { background, retried: true });
+    }
+    if (background) {
+      notice("读取水位正在更新，稍后自动同步。");
+      return;
+    }
     clear();
     state.frontier = null;
     state.selected = null;
@@ -1379,6 +1489,11 @@ async function readOverview(controller) {
   }
   state.frontier = page.frontier;
   updateListHtml(page.html, listScroll);
+  const obsEl = $("memory-items").querySelector("[data-overview-observed]");
+  if (obsEl) {
+    obsEl.textContent = "更新于 " + (page.observed_label || displayTime(page.observed_at_us));
+    obsEl.title = "原生微秒 " + page.observed_at_us + " µs";
+  }
   showTimeRange(
     page.query.time_range,
     page.query.time_range?.basis === "event" ? "event_newest" : "recorded_newest",
@@ -1501,7 +1616,8 @@ $("search-form").oninput = () => {
   notice("条件已变化，按回车或点击“搜索”刷新结果。");
 };
 
-async function refresh(restore = null) {
+async function refresh(restore = null, options = {}) {
+  const background = Boolean(options?.background);
   if (!state.active || document.hidden || $("atom-create-dialog").open) return;
   if ($("scope-dialog").open) {
     await loadDirectory(true);
@@ -1525,19 +1641,19 @@ async function refresh(restore = null) {
       return;
     }
     if (state.route === "system" || state.route === "review") {
-      await readObservations(controller, health);
+      await readObservations(controller, health, { background });
       return;
     }
     if (state.route === "sources") {
-      await readCatalogue(controller);
+      await readCatalogue(controller, { background });
       return;
     }
     if (state.route === "overview") {
-      await readOverview(controller);
+      await readOverview(controller, { background });
       return;
     }
     if (state.route !== "memories") return;
-    const page = await api(
+    let page = await api(
       "read",
       {
         kind: "list",
@@ -1548,9 +1664,21 @@ async function refresh(restore = null) {
       controller.signal,
     );
     if (state.controller !== controller || document.hidden) return;
+    if (page.conflict && !state.after) {
+      page = await api(
+        "read",
+        { kind: "list", query: state.query, after: null, expected_frontier: null },
+        controller.signal,
+      );
+      if (state.controller !== controller || document.hidden) return;
+    }
     const listScroll = $("memory-items").scrollTop,
       detailScroll = $("detail-body").scrollTop;
     if (page.conflict) {
+      if (background) {
+        notice("列表水位已更新；点击「返回首页」或「刷新」读取最新列表。");
+        return;
+      }
       clear();
       state.after = null;
       state.frontier = null;
@@ -1604,6 +1732,11 @@ async function refresh(restore = null) {
     }
   } catch {
     if (state.controller === controller && !controller.signal.aborted) {
+      if (background && state.active) {
+        $("connection-status").textContent = "连接波动，稍后重试";
+        notice("读取暂时波动，已保留当前内容，稍后自动重试。");
+        return;
+      }
       clear();
       if (state.route === "search") {
         if (search) search = { ...search, stale: true };
@@ -1621,7 +1754,11 @@ async function refresh(restore = null) {
       notice("daemon 或读取暂不可用，旧内容已清除。");
     }
   } finally {
-    if (state.controller === controller) state.controller = null;
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading($("memory-items"), false);
+      setLoading($("detail-body"), false);
+    }
   }
 }
 function route(name) {
@@ -1946,6 +2083,10 @@ async function loadDirectory(silent = false) {
     );
     if (directory.controller !== controller || document.hidden || !$("scope-dialog").open) return;
     if (page.conflict) {
+      if (silent) {
+        $("scope-notice").textContent = "目录有更新；点击「回到首页」可刷新列表。";
+        return;
+      }
       clearRendered($("scope-items"));
       directory.after = null;
       directory.frontier = null;
@@ -1969,6 +2110,10 @@ async function loadDirectory(silent = false) {
           : `共 ${page.matching_count} 个匹配身份，按稳定身份排列；目录可见不代表正文可读。`;
   } catch {
     if (directory.controller === controller && !controller.signal.aborted) {
+      if (silent) {
+        $("scope-notice").textContent = "目录刷新暂时波动，保留当前列表。";
+        return;
+      }
       clearRendered($("scope-items"));
       $("scope-notice").textContent = "目录读取不可用，旧名称和路径已清除。";
     }
@@ -2063,13 +2208,14 @@ $("include-global").onchange = () => changeQuery();
 $("overview-limit").onchange = () => changeQuery();
 function changeQuery() {
   cancel();
-  clear();
   state.after = null;
   state.frontier = null;
   state.selected = null;
   state.content = null;
   state.revisions = null;
   state.next = null;
+  setLoading($("memory-items"), true);
+  setLoading($("detail-body"), true);
   const atomAxes = ["all", "facts_and_constraints"].includes($("reading-kind").value);
   for (const id of ["epistemic-filter", "authority-filter", "lifecycle-filter"]) {
     $(id).disabled = !atomAxes;
@@ -2180,7 +2326,6 @@ $("first-page").onclick = () => {
     return;
   }
   cancel();
-  clear();
   if (state.route === "sources") {
     archive = null;
     sourceQuery = { ...sourceQuery, source_instance_id: null };
@@ -2190,6 +2335,8 @@ $("first-page").onclick = () => {
   state.selected = null;
   state.content = null;
   state.revisions = null;
+  setLoading($("memory-items"), true);
+  setLoading($("detail-body"), true);
   refresh();
 };
 $("next-page").onclick = () => {
@@ -2199,11 +2346,12 @@ $("next-page").onclick = () => {
   }
   if (state.next) {
     cancel();
-    clear();
     state.after = state.next;
     state.selected = null;
     state.content = null;
     state.revisions = null;
+    setLoading($("memory-items"), true);
+    setLoading($("detail-body"), true);
     refresh();
   }
 };
@@ -2433,8 +2581,17 @@ document.addEventListener("visibilitychange", () => {
     directory.controller?.abort();
     directory.controller = null;
   } else if (state.active) {
-    if (!poller) poller = setInterval(refresh, 5000);
-    refresh();
+    if (!poller) poller = setInterval(() => refresh(null, { background: true }), 5000);
+    refresh(null, { background: true });
+  }
+});
+window.addEventListener("hashchange", () => {
+  if (state.active) return;
+  const hash = location.hash.slice(1);
+  if (/^bootstrap=[0-9a-f]{64}$/.test(hash)) {
+    bootstrap = hash.slice(10);
+    history.replaceState(null, "", "#memories");
+    void start();
   }
 });
 window.addEventListener("pagehide", () => closed("网页会话已离开。"));
@@ -2449,7 +2606,7 @@ async function start() {
     state.active = true;
     $("search-open").disabled = false;
     clearInterval(poller);
-    poller = setInterval(refresh, 5000);
+    poller = setInterval(() => refresh(null, { background: true }), 5000);
     route("memories");
   } catch {
     bootstrap = null;

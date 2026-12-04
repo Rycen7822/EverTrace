@@ -246,15 +246,24 @@ async def read_overview(backend, query, expected_frontier=None):
     requests = [{"kind": "memories", "query": {**scope, "kind": kind, "order": order}, "limit": limit}
                 for kind in ("summaries", "facts_and_constraints", "methods")]
     requests.extend({"kind": kind, "query": query} for kind in ("work", "review"))
-    parts, boundary, identity = [], None, None
     batch_size = max(1, 64 // limit)
-    for start in range(0, len(requests), batch_size):
-        result = await backend.read_batch(requests[start:start + batch_size], expected_frontier, identity)
-        if result["kind"] == "conflict":
-            return result
-        boundary = result["page"]["state"]
-        expected_frontier, identity = boundary["frontier"], boundary["data_identity"]
-        parts.extend(part["page"] for part in result["page"]["items"])
+    attempts = 3 if expected_frontier is None else 1
+    parts, boundary = [], None
+    for _ in range(attempts):
+        parts, boundary, batch_frontier, identity = [], None, expected_frontier, None
+        conflicted = False
+        for start in range(0, len(requests), batch_size):
+            result = await backend.read_batch(requests[start:start + batch_size], batch_frontier, identity)
+            if result["kind"] == "conflict":
+                conflicted = True
+                break
+            boundary = result["page"]["state"]
+            batch_frontier, identity = boundary["frontier"], boundary["data_identity"]
+            parts.extend(part["page"] for part in result["page"]["items"])
+        if not conflicted:
+            break
+    else:
+        return {"kind": "conflict"}
     summaries, facts, methods, work, reviews = parts
     scope_available = all(page["scope_available"] for page in (summaries, facts, methods, work, reviews))
     metadata_complete = all(page["counts_complete"] for page in (summaries, facts, methods, work, reviews))

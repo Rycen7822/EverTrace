@@ -83,11 +83,15 @@ async def read_source_catalog(backend, query=None, after=None, frontier=None, li
     entries = [_source_entry(record) for record in page["records"]]
     if query["selection"]["kind"] == "task" and page["state"] == "ready":
         final = await backend.read_batch([{"kind":"sources", "query":query, "after":position, "limit":limit}],
-            batch["state"]["frontier"], batch["state"]["data_identity"])
+            None, batch["state"]["data_identity"])
         if final["kind"] == "conflict":
             return final
+        final_state = final["page"]["state"]
         current = final["page"]["items"][0]["page"]
-        if (final["page"]["state"] != batch["state"] or current["query"] != query
+        if (final_state["data_identity"] != batch["state"]["data_identity"]
+            or final_state["effective_config_hash"] != batch["state"]["effective_config_hash"]
+            or final_state["frontier"] < batch["state"]["frontier"]
+            or current["query"] != query
             or current["state"] == "ready" and current["selection_ref"] != page["selection_ref"]):
             return {"kind":"conflict"}
         page = current
@@ -313,13 +317,17 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
     state, page = batch["state"], batch["items"][0]["page"]
     if expected is not None and state["frontier"] < expected:
         return {"kind":"conflict"}
-    final = await backend.read_batch([item], state["frontier"], state["data_identity"])
+    final = await backend.read_batch([item], None, state["data_identity"])
     if final["kind"] == "conflict":
         return final
+    final_state = final["page"]["state"]
     current = final["page"]["items"][0]["page"]
-    if (final["page"]["state"] != state
+    if (final_state["data_identity"] != state["data_identity"]
+        or final_state["effective_config_hash"] != state["effective_config_hash"]
+        or final_state["frontier"] < state["frontier"]
         or current["content_state"] == "ready" and current["selection"] != page["selection"]):
         return {"kind":"conflict"}
+    state = final_state
     page = current
     items, unavailable = [], []
     selection = page["selection"]
@@ -447,15 +455,22 @@ async def read_source_archive(backend, query, after=None, frontier=None, limit=3
                 row["preview"], row["preview_truncated"] = window["text"], window["end"] < window["total_bytes"]
             records.append(row)
         page["entries"] = {"kind":"records", "records":records}
-        # The list is fixed-watermark metadata. Recheck after all finite field projections, including current permissions.
-        final = await backend.read_batch([item], expected, identity)
+        # Recheck current permissions/visibility on the same data_identity without rejecting
+        # harmless background appends that advance frontier during preview reads.
+        final = await backend.read_batch([item], None, identity)
         if final["kind"] == "conflict":
             return final
+        final_state = final["page"]["state"]
         current = final["page"]["items"][0]["page"]
         if current["state"] != "ready":
             page = {**current}
-        elif current != original or final["page"]["state"] != batch["state"]:
+        elif (final_state["data_identity"] != identity
+              or final_state["effective_config_hash"] != batch["state"]["effective_config_hash"]
+              or final_state["frontier"] < expected
+              or current["entries"] != original["entries"]):
             return {"kind":"conflict"}
+        else:
+            expected = final_state["frontier"]
     next_cursor = None
     if page["next"] is not None:
         next_cursor = json.dumps({"algorithm":_ARCHIVE_ALGORITHM, "query":query, "frontier":expected,
