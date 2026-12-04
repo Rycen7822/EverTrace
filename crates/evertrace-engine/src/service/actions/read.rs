@@ -99,23 +99,19 @@ impl McpActionService {
         search_cfg: &evertrace_domain::config::SearchConfig,
         embedding_cfg: &evertrace_domain::config::EmbeddingConfig,
         repository_report: Option<&evertrace_codex::CodexCapabilities>,
-        frontier: u64,
         rows: &[ObjectRow],
         repository_context: Option<RepositoryId>,
         deadline: std::time::Instant,
         authorized_candidates: Vec<SearchCandidate>,
+        completeness: &mut evertrace_domain::query::RetrievalCompleteness,
         found_omitted_refs: &mut BTreeSet<String>,
         classification_omitted: &mut BTreeSet<String>,
         blocked_candidates: &mut BTreeSet<String>,
     ) -> Vec<SearchCandidate> {
-        let Ok(scheduler_view) = evertrace_store::RuntimeSchedulerView::from_rows(frontier, rows)
-        else {
-            return authorized_candidates;
-        };
         let rewritten_queries = crate::search::deep::rewrite_deep_queries(
             llm_cfg,
             search_cfg,
-            Some((&self.writer, frontier, &scheduler_view.jobs)),
+            Some(&self.writer),
             &context.protected_query,
             &authorized_candidates,
             deadline,
@@ -211,6 +207,12 @@ impl McpActionService {
             }
             found_omitted_refs.extend(r2_found.omitted_refs);
             if !r2_authorized.is_empty() {
+                if r2_found.completeness
+                    == evertrace_domain::query::RetrievalCompleteness::Conflicted
+                    || r2_authorized.iter().any(|candidate| candidate.conflicted)
+                {
+                    *completeness = evertrace_domain::query::RetrievalCompleteness::Conflicted;
+                }
                 round2_batches.push(r2_authorized);
             }
         }
@@ -734,11 +736,11 @@ impl McpActionService {
                         &search_cfg,
                         &embedding_cfg,
                         repository_report,
-                        frontier,
                         rows,
                         scope.anchor.repository_id,
                         scope.deadline,
                         authorized_candidates,
+                        &mut found.completeness,
                         &mut found.omitted_refs,
                         &mut classification_omitted,
                         &mut blocked_candidates,

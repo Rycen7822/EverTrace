@@ -345,22 +345,28 @@ impl ProductionSearch {
             Vec::new()
         };
         let mut atom_obs = BTreeMap::<String, BTreeSet<String>>::new();
-        if !atom_ids.is_empty()
-            && let Ok(Ok(Some(neighbourhood))) = run_before_deadline(
+        let obs_edge_kind = ["atom_from_source_observation".to_owned()];
+        for atom_id in &atom_ids {
+            match run_before_deadline(
                 deadline,
                 snapshot.adjacent_relations(
-                    &atom_ids,
-                    &["atom_from_source_observation".to_owned()],
+                    std::slice::from_ref(atom_id),
+                    &obs_edge_kind,
                     RelationDirection::Outgoing,
                     64,
                 ),
             )
             .await
-        {
-            for edge in neighbourhood.edges {
-                if let (Some(src), Some(dst)) = (edge.source_id, edge.target_id) {
-                    atom_obs.entry(src).or_default().insert(dst);
+            {
+                Ok(Ok(Some(neighbourhood))) => {
+                    for edge in neighbourhood.edges {
+                        if let (Some(src), Some(dst)) = (edge.source_id, edge.target_id) {
+                            atom_obs.entry(src).or_default().insert(dst);
+                        }
+                    }
                 }
+                Err(()) => break,
+                Ok(_) => {}
             }
         }
 
